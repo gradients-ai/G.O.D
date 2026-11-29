@@ -74,26 +74,33 @@ changes:
     shipped_on: null
 
   - id: reward-split-and-fees
-    title: New emission split, reign-based place shares and lower entry fees
+    title: New emission split, place shares that reward beating the boss and lower entry fees
     summary: >-
       This sets the numbers for the reward split announced in "Threshold recalibration and reward split".
       Guaranteed minimums become text 0.25, compression 0.15 and image 0.15, and the share that floats by
-      participation grows from 0.25 to 0.45. Compression's floating share is no longer phased in: it competes for
-      it like text and image from day one. Participation now counts contenders, miners ranked above the boss in round 1,
-      rather than sign-ups. 1st place gets 85% of a tournament's share when a new boss takes the crown
-      and in its first defence, then 1.5625 points less per defence down to 60% at the 17th defence. The rest goes
-      75/25 to 2nd and 3rd, so 2nd rises to 30% and 3rd to 10%. Entry fees drop to 0.6 TAO for text (from 0.7) and 0.5 TAO for compression (from
-      0.6). Image stays at 0.4 TAO.
+      participation grows from 0.25 to 0.45, so the largest share of emissions now floats based on dynamic entries
+      rather than fixed values. Compression's floating share is no longer phased in: it competes for it like text
+      and image from day one. Participation now counts contenders, miners ranked above the boss in round 1,
+      rather than sign-ups. Within a tournament, 1st place starts at 85% of the tournament's share, 2nd at 10%
+      and 3rd at 5%. 2nd place gains 5 points for every task on which it beats the boss by that task's winning
+      margin, the same margin used to decide the crown, counted over rounds 1 to 3 and the boss-round tasks.
+      3rd place gains 2.5 points for every round 1 to 3 task on which it beats the boss by that margin. These
+      points come out of 1st place's share. If the challenger can no longer reach the crown after round 3, the
+      tournament stops early and no boss round is played, so there are no boss-round tasks to earn points on;
+      the same applies to any boss-round task skipped once the crown is out of reach. When the challenger takes
+      the crown, the old boss finishes 2nd and gets the flat 10%. Entry fees drop to 0.6 TAO for text (from 0.7)
+      and 0.5 TAO for compression (from 0.6). Image stays at 0.4 TAO.
     why: >-
-      A long-held crown should leave more on the table for the miners closing in on it, while a new boss still gets
-      a strong reward for taking it. A larger floating share lets emissions follow where competition is thin, and
-      counting only miners who beat the boss in round 1 keeps that share tied to real competition. Lower fees make
-      it cheaper to compete.
+      Miners who beat the boss on tasks should be paid for it even when they do not take the crown, while a new
+      boss still gets a strong share for taking it. A larger floating share lets emissions follow where
+      competition is thin, and counting only miners who beat the boss in round 1 keeps that share tied to real
+      competition. Lower fees make it cheaper to compete.
     areas: [text, image, compression]
     status: in_progress
     date: 2026-12-07
     miner_action: >-
-      Nothing. Only miners that rank above the boss in round 1 count toward a tournament's share of emissions.
+      Nothing. Only miners that rank above the boss in round 1 count toward a tournament's share of emissions,
+      and 2nd and 3rd place earn more for every task on which they beat the boss by the winning margin.
     prs: [1481]
     docs: [docs/miner.md]
     shipped_on: null
