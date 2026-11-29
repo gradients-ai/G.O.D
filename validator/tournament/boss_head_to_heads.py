@@ -121,11 +121,17 @@ async def boss_head_to_head_records(
 async def record_boss_head_to_heads(
     tournament_id: str, second_place: str | None, third_place: str | None, psql_db: PSQLDB
 ) -> None:
-    """Store the head-to-heads against the boss of the miners in 2nd and 3rd place, unless the tournament already has some:
-    the stored rows of a tournament are never recomputed. Never raises: a failure is logged and nothing is stored, so the
-    places are paid their base shares."""
+    """Store the head-to-heads against the boss of the miners in 2nd and 3rd place, for each place that has none stored yet:
+    a place's stored rows are never recomputed, and a place left without rows by an earlier failure is filled by the next
+    call. Never raises: a failure is logged and nothing is stored for the places affected, so they are paid their base
+    shares."""
     try:
-        if await get_boss_head_to_heads(tournament_id, psql_db):
+        stored = {(record.final_position, record.hotkey) for record in await get_boss_head_to_heads(tournament_id, psql_db)}
+        if (_SECOND_PLACE, second_place) in stored:
+            second_place = None
+        if (_THIRD_PLACE, third_place) in stored:
+            third_place = None
+        if second_place is None and third_place is None and stored:
             logger.info(f"Tournament {tournament_id} already has its boss head-to-heads stored; they are kept")
             return
         tournament = await get_tournament(tournament_id, psql_db)

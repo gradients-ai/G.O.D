@@ -197,7 +197,7 @@ The miners in 2nd and 3rd place are paid a base share plus a bonus for each task
 - A task that cannot be decided, such as an image task with missing evaluation data, has no stored outcome and earns nothing.
 - A tournament that does not play the round plan has no stored outcomes and pays the base shares. So does a tournament in `_QUANT_PLACEMENT_OVERRIDES`.
 
-The outcomes are computed once at completion and stored in `tournament_boss_head_to_heads`, one row per miner and task (`record_boss_head_to_heads` in `boss_head_to_heads.py`). A tournament that already has rows is not computed again, so a completed tournament is paid on the outcomes it completed with. The weight setter, the audit data (`TournamentResultsWithWinners.boss_head_to_heads`) and the tournament details endpoint all read the stored rows.
+The outcomes are computed once at completion and stored in `tournament_boss_head_to_heads`, one row per miner and task (`record_boss_head_to_heads` in `boss_head_to_heads.py`). A place that already has rows is not computed again, so a completed tournament is paid on the outcomes it completed with; a place left without rows is filled by the next call. The weight setter, the audit data (`TournamentResultsWithWinners.boss_head_to_heads`) and the tournament details endpoint all read the stored rows.
 
 `ops/tools/tournament/backfill_boss_head_to_heads.py` stores the rows of a tournament that completed without them.
 

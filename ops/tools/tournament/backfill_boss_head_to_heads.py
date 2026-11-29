@@ -4,7 +4,7 @@
 A tournament that plays the round plan stores, when it completes, the head-to-heads against the boss of the miners in 2nd
 and 3rd place (validator/tournament/boss_head_to_heads.py); each win adds a bonus to that place's share of the pool. This
 tool computes and stores the same rows for a tournament that has none, from its stored results and final positions. A
-tournament that already has rows is left as it is.
+place that already has rows is left as it is.
 
 Usage
 -----
@@ -60,18 +60,25 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
 
     print(f"\n=== {tournament.tournament_type.value.upper()}  {tournament_id} ===")
 
-    stored = await get_boss_head_to_heads(tournament_id, psql_db)
-    if stored:
-        print(f"  {len(stored)} head-to-head(s) already stored; nothing to backfill")
-        _print_records(stored)
-        return
-
     participants = await get_tournament_participants(tournament_id, psql_db)
     by_position = {p.final_position: p.hotkey for p in participants if p.final_position is not None}
     second_place, third_place = by_position.get(2), by_position.get(3)
     print(f"  position 1: {by_position.get(1)}")
     print(f"  position 2: {second_place}")
     print(f"  position 3: {third_place}")
+
+    stored = await get_boss_head_to_heads(tournament_id, psql_db)
+    stored_places = {(record.final_position, record.hotkey) for record in stored}
+    if (2, second_place) in stored_places:
+        second_place = None
+    if (3, third_place) in stored_places:
+        third_place = None
+    if stored:
+        print(f"  {len(stored)} head-to-head(s) already stored; those places are kept")
+        _print_records(stored)
+    if second_place is None and third_place is None:
+        print("  nothing to backfill")
+        return
 
     if not apply:
         records = await boss_head_to_head_records(tournament, second_place, third_place, psql_db)

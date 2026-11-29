@@ -2,8 +2,8 @@
 Participation-driven emission split: guaranteed minimums plus a balanced flex pool.
 
 Each type gets a fixed guaranteed minimum (cts.TOURNAMENT_*_WEIGHT). Only the remaining
-cts.EMISSION_FLEX_POOL moves with participation: it is split from how many miners actually
-entered the last few tournaments of each type, on raw counts: a type with more contenders cedes
+cts.EMISSION_FLEX_POOL moves with participation: it is split from the contender counts (challengers
+ranked above the boss in round 1) of the last few tournaments of each type, on raw counts: a type with more contenders cedes
 flex to one with fewer, driving miners toward the under-contested modality. The minimums are
 floors only; they do not set what participation counts as balanced.
 The swing is therefore bounded by construction: a type's base always lies in

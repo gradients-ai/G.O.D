@@ -269,10 +269,11 @@ class TestRecording:
         ]
 
     async def test_stored_rows_are_never_recomputed(self, monkeypatch):
-        await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
         stored = Stored(monkeypatch)
 
-        await bh.record_boss_head_to_heads(TID, CHALLENGER, None, None)
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None)
         first = list(stored.rows)
         recompute = AsyncMock(side_effect=AssertionError("recomputed"))
         monkeypatch.setattr(bh, "challenger_head_to_heads", recompute)
@@ -280,6 +281,18 @@ class TestRecording:
 
         assert stored.rows == first and stored.stores == 1
         recompute.assert_not_awaited()
+
+    async def test_a_place_without_rows_is_filled_by_a_later_call(self, monkeypatch):
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
+        stored = Stored(monkeypatch)
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, None, None)
+        second_rows = list(stored.of(CHALLENGER))
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None)
+
+        assert stored.of(CHALLENGER) == second_rows
+        assert [outcome for _, _, outcome in stored.of(THIRD)] == [HeadToHeadOutcome.WIN] * 3
 
     async def test_a_tournament_that_does_not_play_the_round_plan_stores_nothing(self, monkeypatch):
         await _quant(monkeypatch, [WIN] * 7)
