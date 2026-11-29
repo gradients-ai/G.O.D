@@ -90,6 +90,7 @@ changes:
       the same applies to any boss-round task skipped once the crown is out of reach. When the challenger takes
       the crown, the old boss finishes 2nd and gets the flat 10%. Entry fees drop to 0.6 TAO for text (from 0.7)
       and 0.5 TAO for compression (from 0.6). Image stays at 0.4 TAO.
+      Full details are in PR #1483 (https://github.com/gradients-ai/G.O.D/pull/1483).
     why: >-
       Miners who beat the boss on tasks should be paid for it even when they do not take the crown, while a new
       boss still gets a strong share for taking it. A larger floating share lets emissions follow where
@@ -101,7 +102,7 @@ changes:
     miner_action: >-
       Nothing. Only miners that rank above the boss in round 1 count toward a tournament's share of emissions,
       and 2nd and 3rd place earn more for every task on which they beat the boss by the winning margin.
-    prs: [1481]
+    prs: [1483]
     docs: [docs/miner.md]
     shipped_on: null
 
