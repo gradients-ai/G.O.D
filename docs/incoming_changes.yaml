@@ -85,7 +85,7 @@ changes:
       place's share. If the challenger can no longer reach the crown after round 3, we stop the tournament early
       and play no boss round, so there are no boss-round tasks to earn points on; the same applies to any
       boss-round task we skip once the crown is out of reach. When the challenger takes the crown, the old boss
-      finishes 2nd and gets the flat 10%. The rest of the split stays as announced: guaranteed minimums become
+      finishes 2nd and gets the flat 10%. The split between tournament types also changes: guaranteed minimums become
       text 0.25, compression 0.15 and image 0.15, and the share that floats by participation grows from 0.25 to
       0.45, so the largest share of emissions floats based on dynamic entries rather than fixed values.
       Compression's floating share is no longer phased in: it competes for it like text and image from day one.
