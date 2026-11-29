@@ -76,24 +76,25 @@ changes:
   - id: reward-split-and-fees
     title: New emission split, place shares that reward beating the boss and lower entry fees
     summary: >-
-      This sets the numbers for the reward split announced in "Threshold recalibration and reward split".
-      Guaranteed minimums become text 0.25, compression 0.15 and image 0.15, and the share that floats by
-      participation grows from 0.25 to 0.45, so the largest share of emissions now floats based on dynamic entries
-      rather than fixed values. Compression's floating share is no longer phased in: it competes for it like text
-      and image from day one. Participation now counts contenders, miners ranked above the boss in round 1,
-      rather than sign-ups. Within a tournament, 1st place starts at 85% of the tournament's share, 2nd at 10%
-      and 3rd at 5%. 2nd place gains 5 points for every task on which it beats the boss by that task's winning
-      margin, the same margin used to decide the crown, counted over rounds 1 to 3 and the boss-round tasks.
-      3rd place gains 2.5 points for every round 1 to 3 task on which it beats the boss by that margin. These
-      points come out of 1st place's share. If the challenger can no longer reach the crown after round 3, the
-      tournament stops early and no boss round is played, so there are no boss-round tasks to earn points on;
-      the same applies to any boss-round task skipped once the crown is out of reach. When the challenger takes
-      the crown, the old boss finishes 2nd and gets the flat 10%. Entry fees drop to 0.6 TAO for text (from 0.7)
-      and 0.5 TAO for compression (from 0.6). Image stays at 0.4 TAO.
-      Full details are in PR #1483 (https://github.com/gradients-ai/G.O.D/pull/1483).
+      Change of direction on the previous reward split: we have dropped the reign-based place shares, where 1st
+      place declined from 85% to 60% over a boss's defences. Instead, we pay 2nd and 3rd for beating the boss on
+      tasks. Within a tournament, 1st place starts at 85% of the tournament's share, 2nd at 10% and 3rd at 5%. 2nd
+      place gains 5 points for every task on which it beats the boss by that task's winning margin, the same
+      margin we use to decide the crown, counted over rounds 1 to 3 and the boss-round tasks. 3rd place gains 2.5
+      points for every round 1 to 3 task on which it beats the boss by that margin. These points come out of 1st
+      place's share. If the challenger can no longer reach the crown after round 3, we stop the tournament early
+      and play no boss round, so there are no boss-round tasks to earn points on; the same applies to any
+      boss-round task we skip once the crown is out of reach. When the challenger takes the crown, the old boss
+      finishes 2nd and gets the flat 10%. The rest of the split stays as announced: guaranteed minimums become
+      text 0.25, compression 0.15 and image 0.15, and the share that floats by participation grows from 0.25 to
+      0.45, so the largest share of emissions floats based on dynamic entries rather than fixed values.
+      Compression's floating share is no longer phased in: it competes for it like text and image from day one.
+      Participation counts contenders, miners ranked above the boss in round 1, rather than sign-ups. Entry fees
+      drop to 0.6 TAO for text (from 0.7) and 0.5 TAO for compression (from 0.6). Image stays at 0.4 TAO. Full
+      details are in PR #1483 (https://github.com/gradients-ai/G.O.D/pull/1483).
     why: >-
-      Miners who beat the boss on tasks should be paid for it even when they do not take the crown, while a new
-      boss still gets a strong share for taking it. A larger floating share lets emissions follow where
+      We want miners who beat the boss on tasks to be paid for it even when they do not take the crown, while a
+      new boss still gets a strong share for taking it. A larger floating share lets emissions follow where
       competition is thin, and counting only miners who beat the boss in round 1 keeps that share tied to real
       competition. Lower fees make it cheaper to compete.
     areas: [text, image, compression]
