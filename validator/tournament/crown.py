@@ -12,7 +12,6 @@ allowance and the other within the larger one.
 """
 
 import math
-from enum import Enum
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -21,17 +20,9 @@ from core.models.task_models import TaskType
 from core.models.task_models import higher_is_better
 from validator.scoring.models import MinerResultsText
 from validator.tournament import constants as t_cst
+from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import PairedLossComparison
 from validator.tournament.thresholds import challenger_beats_boss
-
-
-class HeadToHeadOutcome(str, Enum):
-    """How one task went for the challenger against the boss."""
-
-    WIN = "win"
-    WITHIN_SMALLER = "within_smaller"  # a non-win strictly better than the boss
-    WITHIN_LARGER = "within_larger"  # a non-win level with the boss or worse by at most CROWN_LARGER_ALLOWANCE
-    BEYOND = "beyond"  # a non-win worse by more than CROWN_LARGER_ALLOWANCE: it rules the crown out
 
 
 class HeadToHead(BaseModel):

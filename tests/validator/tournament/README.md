@@ -74,6 +74,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_text_boss_round_crown.py` | The text boss round: its tasks, the crown, the early stop and the flow around them. |
 | `test_image_boss_round_crown.py` | The planned image boss round: the crown, the early stop after round 3, the evaluation-fault hold and third place. |
 | `test_quant_boss_crown_rule.py` | The compression crown over seven head-to-heads. |
+| `test_boss_head_to_heads.py` | The stored head-to-heads against the boss of places 2 and 3, and that the crown is decided on the same reading. |
 | `test_quant_early_stop.py` | The compression early stop, and retirement of unattached seeds. |
 | `test_paired_boss_round.py` | The paired per-example test. |
 | `test_paired_example_reporting.py` | The per-example split reported to analytics. |

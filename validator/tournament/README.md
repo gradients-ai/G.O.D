@@ -9,6 +9,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | Path | Purpose |
 | --- | --- |
 | `benchmark_utils.py` | Benchmark task copies for a tournament winner. |
+| `boss_head_to_heads.py` | Place bonuses: the stored head-to-heads against the boss of the miners in 2nd and 3rd place. |
 | `boss_rank_shares.py` | Per-contender rule: each paid contender's average rank against the boss's. |
 | `brackets.py` | Bracket creation and advancement helpers. |
 | `chaining.py` | Read-only helpers for chained compression tasks (`upstream_task_id`). |
@@ -181,11 +182,30 @@ When the compression viability cut left the challenger alone in round 3, the rou
 
 How the paid places split a tournament's emission is in [Payouts](../../docs/miner.md#payouts).
 
+### Place bonuses
+
+The miners in 2nd and 3rd place are paid a base share plus a bonus for each task they won head-to-head against the boss. The numbers are in [Payouts](../../docs/miner.md#split-over-the-paid-places).
+
+| Place | Head-to-heads that count |
+| --- | --- |
+| 2nd | The task of each of rounds 1-3 and, if it played the boss round, every boss-round task that was created. |
+| 3rd | The task of each of rounds 1-3. |
+
+- A win is `HeadToHeadOutcome.WIN` of the crown rule. The other outcomes earn nothing.
+- The outcomes come from `challenger_head_to_heads` in `round_results.py`, the function the crown is decided on.
+- The boss has no head-to-heads. When the challenger takes the crown, the old boss in 2nd is paid the base share, and 3rd's head-to-heads are against that old boss.
+- A task that cannot be decided, such as an image task with missing evaluation data, has no stored outcome and earns nothing.
+- A tournament that does not play the round plan has no stored outcomes and pays the base shares. So does a tournament in `_QUANT_PLACEMENT_OVERRIDES`.
+
+The outcomes are computed once at completion and stored in `tournament_boss_head_to_heads`, one row per miner and task (`record_boss_head_to_heads` in `boss_head_to_heads.py`). A tournament that already has rows is not computed again, so a completed tournament is paid on the outcomes it completed with. The weight setter, the audit data (`TournamentResultsWithWinners.boss_head_to_heads`) and the tournament details endpoint all read the stored rows.
+
+`ops/tools/tournament/backfill_boss_head_to_heads.py` stores the rows of a tournament that completed without them.
+
 ### Per-contender rule
 
 A contender is a miner in a paid place (2nd or 3rd). When the boss keeps the crown, each contender is compared with the boss on average rank over the rounds of 1-3 that rank both.
 
-- If the boss's average rank is strictly better, that place's share goes to the defending champion's hotkey.
+- If the boss's average rank is strictly better, that place's whole share, its bonus included, goes to the defending champion's hotkey.
 - On a tie, or if the contender ranks better, the contender is paid.
 
 It is decided per contender. If the boss outranks the 3rd-place contender and not the 2nd, 2nd is paid and 3rd's share goes to the defending champion.

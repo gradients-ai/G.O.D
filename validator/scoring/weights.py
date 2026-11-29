@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 from validator.db.sql.auditing import store_latest_scores_url
 from validator.db.sql.tournaments import get_active_tournament_participants
+from validator.db.sql.tournaments import get_boss_head_to_heads
 from validator.db.sql.tournaments import get_boss_rank_comparisons
 from validator.db.sql.tournaments import get_latest_completed_tournament
 from validator.db.sql.tournaments import get_tournament_full_results
@@ -14,6 +15,7 @@ from validator.db.sql.tournaments import get_tournament_participants
 from validator.db.sql.tournaments import get_weekly_task_participation_data
 from validator.scoring.tournaments import get_quant_tournament_weights_from_data
 from validator.scoring.tournaments import get_tournament_weights_from_data
+from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import BossRankComparison
 from validator.tournament.models import NodeWeightsResult
 from validator.tournament.models import TournamentAuditData
@@ -330,10 +332,22 @@ async def stored_boss_rank_comparisons(tournament_id: str, psql_db) -> list[Boss
         return []
 
 
+async def stored_boss_head_to_heads(tournament_id: str, psql_db) -> list[BossHeadToHeadRecord]:
+    """The tournament's stored boss head-to-heads; none (the places are paid their base shares) when they cannot be read."""
+    try:
+        return await get_boss_head_to_heads(tournament_id, psql_db)
+    except Exception as e:
+        logger.warning(
+            f"Boss head-to-heads of tournament {tournament_id} could not be read ({type(e).__name__}: {e}); "
+            f"the places are paid their base shares"
+        )
+        return []
+
+
 async def get_latest_paying_tournament(psql_db, tournament_type: TournamentType) -> TournamentData | None:
     """The latest completed tournament of a type; for quant with none completed, the latest completed text one.
 
-    That fallback pays quant's pool as it stands, flex phase-in included, to the text placements."""
+    That fallback pays quant's pool as it stands to the text placements."""
     tournament = await get_latest_completed_tournament(psql_db, tournament_type)
     if tournament is None and tournament_type == TournamentType.QUANT:
         tournament = await get_latest_completed_tournament(psql_db, TournamentType.TEXT)
@@ -369,6 +383,7 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
             winner_hotkey=text_tournament.winner_hotkey,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
             boss_rank_comparisons=await stored_boss_rank_comparisons(text_tournament.tournament_id, psql_db),
+            boss_head_to_heads=await stored_boss_head_to_heads(text_tournament.tournament_id, psql_db),
         )
 
     # Fetch quant tournament data
@@ -383,6 +398,7 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
             winner_hotkey=quant_tournament.winner_hotkey,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
             boss_rank_comparisons=await stored_boss_rank_comparisons(quant_tournament.tournament_id, psql_db),
+            boss_head_to_heads=await stored_boss_head_to_heads(quant_tournament.tournament_id, psql_db),
         )
 
     # Fetch image tournament data
@@ -396,6 +412,7 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
             base_winner_hotkey=image_tournament.base_winner_hotkey,
             winner_hotkey=image_tournament.winner_hotkey,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
+            boss_head_to_heads=await stored_boss_head_to_heads(image_tournament.tournament_id, psql_db),
         )
 
     # Fetch participants

@@ -52,9 +52,9 @@ Three tournaments run every week. Times are UTC. `quant` is the API value of the
 
 | Tournament | Endpoint on your miner | Weekly start | Entry fee | Guide |
 | --- | --- | --- | --- | --- |
-| Text | `GET /training_repo/text` | Monday 08:00 | `0.7 TAO` | [Text guide](miner_text.md) |
+| Text | `GET /training_repo/text` | Monday 08:00 | `0.6 TAO` | [Text guide](miner_text.md) |
 | Image | `GET /training_repo/image` | Monday 12:00 | `0.4 TAO` | [Image guide](miner_image.md) |
-| Compression | `GET /training_repo/quant` | Monday 10:00 | `0.6 TAO` | [Compression guide](miner_compression.md) |
+| Compression | `GET /training_repo/quant` | Monday 10:00 | `0.5 TAO` | [Compression guide](miner_compression.md) |
 
 Each tournament is entered on its endpoint and charges one fee per entry. Entering two tournaments is two entries and two fees.
 
@@ -365,22 +365,43 @@ Shares are fractions of the subnet's miner emission.
 
 | Tournament | Base minimum | Maximum |
 | --- | --- | --- |
-| Text | 0.15 | 0.40 |
-| Image | 0.25 | 0.50 |
-| Compression | 0.35 | 0.60 |
+| Text | 0.25 | 0.70 |
+| Image | 0.15 | 0.60 |
+| Compression | 0.15 | 0.60 |
 
-The minimums sum to 0.75. The other 0.25 floats between the tournaments by participation. A maximum is the minimum plus the whole 0.25. How the floating share is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
+The minimums sum to 0.55. The other 0.45 floats between the tournaments by participation: a tournament with fewer contenders gets more of it. A maximum is the minimum plus the whole 0.45.
 
-Compression always gets its 0.35 minimum. Its part of the floating 0.25 phases in linearly over 28 days from a start date set in the validator. Before the start it gets none of the floating share. During the phase-in its part is scaled by the fraction of the 28 days that has passed, and the rest goes to text and image in proportion to their own parts. Once the 28 days have passed the split is as described above. Details: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
+Participation counts contenders, not sign-ups. A contender is a miner that ranked above the boss in round 1. How the floating share is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
 
 ### Split over the paid places
 
-| Paid places | 1st | 2nd | 3rd |
-| --- | --- | --- | --- |
-| Three | 76.2% | 19.0% | 4.8% |
-| Two | 80% | 20% | |
+Each paid place has a base share of its tournament's share. 2nd and 3rd add a bonus for each task they won head-to-head against the boss. The bonuses come out of 1st place's share, so the three places always add up to the whole.
 
-Each paid place gets a quarter of the one above. Two places are paid when the tournament has no third-place miner.
+| Place | Base | Bonus per win against the boss | Tasks that count | Maximum |
+| --- | --- | --- | --- | --- |
+| 1st | 85% | | | |
+| 2nd | 10% | +5 points | Rounds 1-3 and the boss-round tasks it played | 40% |
+| 3rd | 5% | +2.5 points | Rounds 1-3 | 12.5% |
+
+1st is paid what 2nd and 3rd leave: 85% with no bonuses, never less than 47.5%. 2nd reaches its maximum at six wins.
+
+A win is the win of the [crown rule](../validator/tournament/README.md#seven-head-to-heads), with the same margin. A task that was close but not a win earns nothing. Only tasks that were played count: a tournament that ends after round 3 has no boss-round tasks, and a text boss round whose big task was not created has no big task to win.
+
+| Example | 1st | 2nd | 3rd |
+| --- | --- | --- | --- |
+| No wins against the boss | 85% | 10% | 5% |
+| 2nd won 3 tasks, 3rd won 1 | 67.5% | 25% | 7.5% |
+| 2nd won 5 tasks, 3rd won 2 | 55% | 35% | 10% |
+| 2nd won 6 tasks, 3rd won all 3 | 47.5% | 40% | 12.5% |
+
+- When the challenger takes the crown, the old boss holds 2nd and is paid the base 10%. 3rd's wins are still its wins against that old boss.
+- A share that goes to the defending champion under the average-rank comparison above goes whole, bonus included.
+- Two places are paid when the tournament has no third-place miner: 2nd is paid as above and 1st takes the rest, 90% with no bonus. A tournament with one paid place pays it the whole share.
+- A tournament that did not play rounds 1-3 against the boss pays the base shares.
+
+The head-to-head results are stored when the tournament completes, and the stored results set the shares for as long as the tournament is paid. `GET /tournament/{tournament_id}/details` returns them in `boss_head_to_heads`, with each place's share in `place_shares`.
+
+Source: [`place_share`](../validator/scoring/tournaments.py), [`boss_head_to_heads.py`](../validator/tournament/boss_head_to_heads.py).
 
 ### Other rules
 

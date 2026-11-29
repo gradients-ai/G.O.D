@@ -65,6 +65,7 @@ from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tasks.models import AnyTypeTask
 from validator.tournament import constants as t_cst
 from validator.tournament.benchmark_utils import create_benchmark_tasks_for_tournament_winner
+from validator.tournament.boss_head_to_heads import record_boss_head_to_heads
 from validator.tournament.boss_rank_shares import boss_rank_comparisons
 from validator.tournament.challenger_code_review import evaluate_round2_code_reviews
 from validator.tournament.challenger_code_review import resolve_stored_boss_code_review
@@ -701,7 +702,8 @@ async def _complete_without_boss_round(
     attached are retired untrained (retire_unattached_quant_seeds). Image has no seeds and no lineage, so
     nothing is retired or carried. Then the placements are written: the
     boss first, the last contender second and third whoever a played and lost boss round would have placed third (the
-    runner-up of round 3's standings); this also sets the winner, which is the re-entry guard. Then the same completion
+    runner-up of round 3's standings); this also sets the winner, which is the re-entry guard. Before them, the boss rank
+    comparisons and the head-to-heads against the boss of places 2 and 3 are stored. Then the same completion
     steps as a retained boss run. _complete_with_defending_champion only sets the winner and uploads the boss's
     repository, so it leaves the placements as they are.
     """
@@ -716,6 +718,7 @@ async def _complete_without_boss_round(
     # Like a challenger beaten in a boss round, it is out: it must not keep drawing participation weight.
     await eliminate_tournament_participants(tournament.tournament_id, completed_round.round_id, [challenger_hotkey], psql_db)
     await _record_boss_rank_comparisons(tournament.tournament_id, challenger_hotkey, third_place, psql_db)
+    await record_boss_head_to_heads(tournament.tournament_id, challenger_hotkey, third_place, psql_db)
     await update_tournament_placements(tournament.tournament_id, EMISSION_BURN_HOTKEY, challenger_hotkey, third_place, psql_db)
     await _complete_with_defending_champion(
         tournament,
@@ -1029,6 +1032,9 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
 
             if winner == EMISSION_BURN_HOTKEY and plays_plan:
                 await _record_boss_rank_comparisons(tournament.tournament_id, second_place, third_place, psql_db)
+            if plays_plan:
+                # Crown taken or kept: the head-to-heads against the boss that set the bonus of places 2 and 3.
+                await record_boss_head_to_heads(tournament.tournament_id, second_place, third_place, psql_db)
 
             await update_tournament_placements(
                 tournament.tournament_id,

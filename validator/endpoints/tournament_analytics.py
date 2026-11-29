@@ -25,7 +25,9 @@ from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournaments as tournament_sql
 from validator.scoring.emission_balance import get_dynamic_base_weights
 from validator.scoring.tournaments import calculate_tournament_type_scores_from_data
+from validator.scoring.tournaments import paid_place_shares
 from validator.scoring.weights import get_tournament_burn_details
+from validator.scoring.weights import stored_boss_head_to_heads
 from validator.scoring.weights import stored_boss_rank_comparisons
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_TTL
@@ -430,6 +432,8 @@ async def get_tournament_details(
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
             # The same stored comparisons the weight setter reads, so a redirected share shows as it is set.
             boss_rank_comparisons=await stored_boss_rank_comparisons(tournament.tournament_id, config.psql_db),
+            # The same stored head-to-heads the weight setter reads, so the place shares show as they are set.
+            boss_head_to_heads=await stored_boss_head_to_heads(tournament.tournament_id, config.psql_db),
         )
         # Environment tournaments are retired from weight setting, so the dynamic split no longer
         # carries an environment base. Historical environment tournaments are still scored for
@@ -474,6 +478,8 @@ async def get_tournament_details(
             quant_tournament_weight=base_weights.get(TournamentType.QUANT, 0.0),
             boss_round_performance=boss_round_performance,
             sync_performance=sync_performance,
+            boss_head_to_heads=tournament_results_with_winners.boss_head_to_heads,
+            place_shares=paid_place_shares(tournament_type, tournament_results_with_winners),
         )
 
         logger.info(f"Retrieved tournament details for {tournament_id}")

@@ -443,6 +443,56 @@ class BossRankComparison(BaseModel):
         )
 
 
+class HeadToHeadOutcome(str, Enum):
+    """How one task went for the challenger against the boss (the crown rule, crown.py)."""
+
+    WIN = "win"
+    WITHIN_SMALLER = "within_smaller"  # a non-win strictly better than the boss
+    WITHIN_LARGER = "within_larger"  # a non-win level with the boss or worse by at most CROWN_LARGER_ALLOWANCE
+    BEYOND = "beyond"  # a non-win worse by more than CROWN_LARGER_ALLOWANCE: it rules the crown out
+
+
+class BossHeadToHeadRecord(BaseModel):
+    """One stored head-to-head against the boss of a miner in a paid place (2nd or 3rd): the outcome of one task.
+
+    Written once, when the tournament completes (boss_head_to_heads.py). 2nd has a record per task of rounds 1-3 and per
+    boss-round task it played; 3rd has one per task of rounds 1-3. Each ``win`` adds a bonus to that place's share of the
+    pool (scoring.tournaments.place_share); every other outcome adds nothing.
+    """
+
+    hotkey: str
+    final_position: int
+    task_id: str
+    round_number: int
+    outcome: HeadToHeadOutcome
+
+    @field_validator("task_id", mode="before")
+    @classmethod
+    def _task_id_as_text(cls, value: Any) -> Any:
+        return str(value) if isinstance(value, UUID) else value
+
+    @property
+    def is_win(self) -> bool:
+        return self.outcome == HeadToHeadOutcome.WIN
+
+
+class PlaceBonusWins(BaseModel):
+    """How many head-to-heads against the boss the miners in 2nd and 3rd place won; each win is one bonus on that place."""
+
+    second: int = Field(default=0, ge=0)
+    third: int = Field(default=0, ge=0)
+
+
+class PaidPlaceShare(BaseModel):
+    """A paid place of a tournament: the miner holding it, its share of the tournament's pool and the wins against the boss
+    that share includes a bonus for."""
+
+    position: int
+    hotkey: str
+    share: float
+    bonus_wins: int = 0
+
+
 class TournamentResultsWithWinners(BaseModel):
     tournament_id: str
     rounds: list[TournamentRoundResult]
@@ -451,6 +501,9 @@ class TournamentResultsWithWinners(BaseModel):
     final_positions: dict[str, int] = Field(default_factory=dict)
     # Stored when the tournament completed with the boss kept (a tournament that plays the round plan); empty otherwise.
     boss_rank_comparisons: list[BossRankComparison] = Field(default_factory=list)
+    # Stored when a tournament that plays the round plan completed; empty otherwise, and the places are paid their base
+    # shares.
+    boss_head_to_heads: list[BossHeadToHeadRecord] = Field(default_factory=list)
 
 
 class PairedLossComparison(BaseModel):
@@ -680,6 +733,10 @@ class TournamentDetailsResponse(BaseModel):
     quant_tournament_weight: float = 0.0
     boss_round_performance: list[TaskPerformanceDifference] | None = None
     sync_performance: list[TournamentPerformanceData] | None = None
+    # The stored head-to-heads against the boss of the miners in 2nd and 3rd place, and the share of the pool each paid
+    # place gets from them (the weight setter reads the same rows).
+    boss_head_to_heads: list[BossHeadToHeadRecord] = Field(default_factory=list)
+    place_shares: list[PaidPlaceShare] = Field(default_factory=list)
 
 
 class TournamentAuditData(BaseModel):
