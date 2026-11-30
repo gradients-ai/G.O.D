@@ -77,6 +77,9 @@ def main() -> None:
             "timeout": 60,
             "allow_pr": False,
             "allow_deploy": False,
+            # A pushed snapshot branch must never run a pipeline of its own: every event but the API's manual one waits
+            # for an approval nobody gives.
+            "require_approval": "all_events",
             "trusted": {"volumes": True, "network": False, "security": False},
             "cancel_previous_pipeline_events": [],
         },

@@ -61,6 +61,7 @@ BUILD_DEADLINE_SECONDS = 4 * 3600
 UNTRACKED_SCOPE = "untracked"
 SNAPSHOT_BRANCH_PREFIX = "t/"
 REGISTRY_REPOSITORY = "god/trainers"
+WOODPECKER_CONFIG_PATHS = (".woodpecker.yml", ".woodpecker.yaml", ".woodpecker")
 
 DOCKERFILE_PATHS: dict[TrainerImageVariant, tuple[str, ...]] = {
     TrainerImageVariant.TEXT: TEXT_DOCKERFILE_PATHS,
@@ -174,8 +175,11 @@ def snapshot_submission(
         secrets = (github_token, settings.snapshot_token)
         _git(["init", "-q"], work)
         _git(["fetch", "-q", "--depth", "1", build_authenticated_git_url(repo, github_token), commit or "HEAD"], work, *secrets)
-        tree = _git(["rev-parse", "FETCH_HEAD^{tree}"], work).strip()
-        files = set(_git(["ls-tree", "-r", "--name-only", "FETCH_HEAD"], work).splitlines())
+        # Drop any Woodpecker config: the snapshot repo runs only our recipe, never one from a submission.
+        _git(["read-tree", "FETCH_HEAD"], work)
+        _git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *WOODPECKER_CONFIG_PATHS], work)
+        tree = _git(["write-tree"], work).strip()
+        files = set(_git(["ls-tree", "-r", "--name-only", tree], work).splitlines())
         identity = ["-c", "user.name=god-validator", "-c", "user.email=validator@localhost"]
         snapshot = _git([*identity, "commit-tree", tree, "-m", f"snapshot of {repo} at {commit or 'HEAD'}"], work).strip()
         target = build_authenticated_git_url(settings.snapshot_repo, settings.snapshot_token)
@@ -397,9 +401,7 @@ async def image_for_training(
         return ImageGate.FAILED, f"no trainer image for task type {task_type}"
     if load_image_build_settings() is None:
         return ImageGate.WAIT, None
-    wanted = wanted_image(
-        tournament_id or UNTRACKED_SCOPE, training_repo, training_commit_hash, github_token, hotkey, variant
-    )
+    wanted = wanted_image(tournament_id or UNTRACKED_SCOPE, training_repo, training_commit_hash, github_token, hotkey, variant)
     image = await images_sql.get_image(wanted.scope, wanted.source, variant, config.psql_db)
     if image is None:
         await images_sql.add_pending_images([wanted], config.psql_db)
