@@ -202,8 +202,8 @@ Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/
 
 Each model is scored on its own, with no other model or reference in the calculation.
 
-- For every held-out prompt the model generates four completions.
-- Each completion is graded by the task's reward functions. The completion's score is the sum, over the functions, of each function's reward times its weight.
+- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of about 1,000 questions from Affine's active question pool, chosen when the tournament's task is created; none of them appears in the training data.
+- Each completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].
 - A model's score is the mean of the completion scores over all prompts. A prompt's result for the [crown](#the-crown) is the mean of its four completion scores.
 
 Generation settings:
@@ -217,8 +217,8 @@ Generation settings:
 | `top_k` | 20 |
 | New tokens per completion | at most 8,192, reasoning included |
 
-- The reward functions see the text after the model's reasoning block. A completion that is cut off before its reasoning ends is graded as an empty string.
-- A model that writes no reasoning block is graded on its whole completion.
+- The reward functions see the text after the completion's last `</think>`, or the whole completion when it has none. A completion cut off before its reasoning ends is therefore graded on everything it wrote.
+- On the math task the graded answer is the last `\boxed{}` in that text.
 - The same prompts are used for every model on a task.
 
 ## The crown
