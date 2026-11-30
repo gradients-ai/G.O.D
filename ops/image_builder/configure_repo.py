@@ -58,9 +58,11 @@ def main() -> None:
             body["branch"] = "main"
         call(f"{github}/contents/.woodpecker.yml", gh_token, "PUT", body)
         print("recipe committed to main")
-    call(github, gh_token, "PATCH", {"default_branch": "main"})
+    repo_info = call(github, gh_token)
+    if repo_info["default_branch"] != "main":
+        call(github, gh_token, "PATCH", {"default_branch": "main"})  # needs Administration write on the token
 
-    forge_id = call(github, gh_token)["id"]
+    forge_id = repo_info["id"]
     try:
         repo = call(f"{woodpecker}/repos/lookup/{owner}/{name}", wp_token)
     except SystemExit:
