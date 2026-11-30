@@ -29,6 +29,10 @@ services:
       WOODPECKER_AGENT_SECRET: ${WOODPECKER_AGENT_SECRET}
       WOODPECKER_ADMIN: ${WOODPECKER_ADMIN}
       WOODPECKER_OPEN: "false"
+      # Wait for the SQLite lock instead of failing (a failed token lookup comes back as a 401), and let reads run beside
+      # the agent's log writes.
+      WOODPECKER_DATABASE_DRIVER: sqlite3
+      WOODPECKER_DATABASE_DATASOURCE: /var/lib/woodpecker/woodpecker.sqlite?_busy_timeout=30000&_journal_mode=WAL
     volumes:
       - ./state/certs:/certs:ro
       - woodpecker-data:/var/lib/woodpecker
