@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up or update the tournament image build box. Run as root from this directory, with .env filled in (env.example).
 #
-#   ./setup.sh                  certificate, registry users and config, BuildKit builder, Zot and Woodpecker (idempotent)
+#   ./setup.sh                  certificate, registry users and config, bucket lifecycle, BuildKit builder, Zot and Woodpecker (idempotent)
 #   ./setup.sh renew            renew the certificate and restart the services that serve it (daily cron)
 #   ./setup.sh configure-repo   after the first Woodpecker login: enable the snapshot repo, add its secret, push the recipe
 #
@@ -55,6 +55,30 @@ PY
   )
 }
 
+bucket_lifecycle() {
+  # Backblaze B2 keeps a deleted file as a hidden version, still billed. Keep only the latest version of each file, so the
+  # images the registry deletes stop being billed a day later. Other providers delete outright.
+  [[ $S3_ENDPOINT == *backblazeb2.com* ]] || return 0
+  python3 - <<'PY'
+import base64, json, os, urllib.request
+def post(url, body=None, auth=None):
+    request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None)
+    request.add_header("Authorization", auth)
+    return json.load(urllib.request.urlopen(request, timeout=30))
+basic = base64.b64encode(f"{os.environ['S3_ACCESS_KEY']}:{os.environ['S3_SECRET_KEY']}".encode()).decode()
+account = post("https://api.backblazeb2.com/b2api/v3/b2_authorize_account", auth=f"Basic {basic}")
+api, token = account["apiInfo"]["storageApi"]["apiUrl"] + "/b2api/v3", account["authorizationToken"]
+bucket = post(f"{api}/b2_list_buckets", {"accountId": account["accountId"], "bucketName": os.environ["S3_BUCKET"]}, token)["buckets"][0]
+# Also drop uploads left unfinished (a push that died) after a day: their parts are billed too.
+rule = {"fileNamePrefix": "", "daysFromHidingToDeleting": 1, "daysFromUploadingToHiding": None,
+        "daysFromStartingToCancelingUnfinishedLargeFiles": 1}
+if not any(all(r.get(k) == v for k, v in rule.items()) for r in bucket["lifecycleRules"]):
+    rules = [r for r in bucket["lifecycleRules"] if r["fileNamePrefix"] != ""] + [rule]
+    post(f"{api}/b2_update_bucket", {"accountId": account["accountId"], "bucketId": bucket["bucketId"], "lifecycleRules": rules}, token)
+    print("bucket: keeping only the latest version of each file")
+PY
+}
+
 loopback() {
   # On a NATed box the public IP is not on any interface, so pushes to it would leave the box and come back. Answer it
   # locally instead (persisted with a systemd unit).
@@ -93,7 +117,7 @@ start() {
 
 case "${1:-setup}" in
   setup)
-    certificate; secrets; zot_config; loopback; start; builder; cron
+    certificate; secrets; zot_config; bucket_lifecycle; loopback; start; builder; cron
     echo "Ready. Registry: https://$BUILD_BOX_HOST:5000 (users builder, trainer: $STATE/*.pass)"
     echo "Next: log in at https://$BUILD_BOX_HOST, create an API token, set WOODPECKER_TOKEN in .env, run ./setup.sh configure-repo"
     ;;
