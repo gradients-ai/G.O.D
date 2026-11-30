@@ -120,3 +120,25 @@ def process_evaluation_results(results: dict, is_image: bool = False) -> DockerE
         results=processed_results,
         base_model_params_count=model_params_count,
     )
+
+
+def grpo_absolute_output_gap(result: EvaluationResultText) -> str | None:
+    """What a GRPO absolute-scoring result lacks to be scored, or None when it is complete."""
+    if result.grpo is None:
+        return "no grpo report"
+    if not result.eval_set_fingerprint:
+        return "no eval-set fingerprint"
+    if not result.per_example_losses:
+        return f"no per-prompt vector ({result.grpo.vector_withheld_reason or 'not emitted'})"
+    return None
+
+
+def require_grpo_absolute_outputs(processed: DockerEvaluationResults) -> DockerEvaluationResults:
+    """A GRPO absolute-scoring result without its vector, fingerprint or report is the repo's failed evaluation, never a
+    score."""
+    for repo, result in processed.results.items():
+        if isinstance(result, EvaluationResultText):
+            gap = grpo_absolute_output_gap(result)
+            if gap is not None:
+                processed.results[repo] = RepoEvaluationFailed(f"GRPO absolute evaluation of {repo} is incomplete: {gap}")
+    return processed

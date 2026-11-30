@@ -22,6 +22,7 @@ from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import ImageTextPair
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.dataset_models import TextDatasetType
+from core.models.grpo_eval_models import GrpoEvalReport
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.image_models import supports_image_training_mode
@@ -346,6 +347,9 @@ class EvaluationResultText(BaseModel):
     quant_reference: QuantReferenceScore | None = None
     # The same model's score on the task's calibration rows, set when a reference-only deployment was given them too.
     quant_calibration_reference: QuantReferenceScore | None = None
+    # GRPO absolute scoring only: samples, capped and empty-answer rates and the generation settings. eval_loss is then
+    # the mean sample score (higher is better) and per_example_losses is 1 - each prompt's mean sample score.
+    grpo: GrpoEvalReport | None = None
 
     @model_validator(mode="after")
     def validate_missing_loss_is_quant_failure(self) -> "EvaluationResultText":

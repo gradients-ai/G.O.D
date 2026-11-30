@@ -36,6 +36,49 @@ PER_EXAMPLE_LOSS_CE_CHUNK_SIZE = 512
 GRPO_DEFAULT_NUM_GENERATIONS = 2
 GRPO_KL_SEQUENCE_LENGTH = 512
 
+# GRPO absolute scoring (evaluators/grpo_absolute.py): each model is scored on its own through vLLM, four samples per
+# prompt, with no cross-repo normalisation and no KL step. The sampling settings are Affine's grading settings except
+# the token cap, which covers thinking and answer together.
+GRPO_EVAL_SAMPLES_PER_PROMPT = 4
+GRPO_EVAL_TEMPERATURE = 1.0
+GRPO_EVAL_TOP_P = 0.95
+GRPO_EVAL_TOP_K = 20
+GRPO_EVAL_MAX_NEW_TOKENS = 8192
+GRPO_EVAL_ENABLE_THINKING = True
+# Kept in the completion text so the reasoning split sees </think> even when a tokenizer marks it special.
+GRPO_EVAL_SKIP_SPECIAL_TOKENS = False
+# Per-request seed: int(sha256(f"{seed_key}:{row_index}:{sample_index}").hexdigest()[:12], 16). The rule's text is part
+# of the eval-set fingerprint, so changing the rule changes the fingerprint.
+GRPO_EVAL_SEED_RULE = "int(sha256(f'{seed_key}:{row_index}:{sample_index}').hexdigest()[:12], 16)"
+GRPO_EVAL_SEED_HEX_CHARS = 12
+# Tag that closes a reasoning block; the reward functions grade the text after it.
+GRPO_REASONING_OPEN_TAG = "<think>"
+GRPO_REASONING_CLOSE_TAG = "</think>"
+# Sample scores and the per-prompt vector assume rewards in [0, 1] and weights summing to 1, within these tolerances.
+GRPO_EVAL_WEIGHT_SUM_TOLERANCE = 1e-6
+GRPO_EVAL_SCORE_RANGE_TOLERANCE = 1e-9
+# Rows graded per worker task; reward functions run in the main thread of worker processes (math-verify's timeouts use
+# signals, which only work there), never in threads.
+GRPO_EVAL_GRADING_CHUNK_ROWS = 8
+# Rows handed to each reward function when the self-test validates it, before any model is loaded.
+GRPO_EVAL_SELF_TEST_ROWS = 10
+# Results-file key the base model's result is written under when GRPO_SCORE_BASE_MODEL=1, next to the repos' results.
+GRPO_BASE_REFERENCE_RESULT_KEY = "grpo_base_reference"
+# Task-type string the absolute GRPO evaluation reports to the remote backends. It differs from "grpo" so Runpod's
+# SEQUENTIAL_EVAL_TASK_TYPES (the within-batch evaluator's one-pod-at-a-time rule) does not apply.
+GRPO_ABSOLUTE_EVAL_TASK_TYPE = "grpo_absolute"
+# Set in-process before vLLM is imported. FlashInfer's top-k/top-p sampler JIT-compiles with nvcc, which the image lacks.
+GRPO_VLLM_ENV = {
+    "VLLM_USE_FLASHINFER_SAMPLER": "0",
+}
+GRPO_VLLM_TOKENIZER_MODE = "hf"
+GRPO_VLLM_CONFIG_FORMAT = "hf"
+GRPO_VLLM_LOAD_FORMAT = "safetensors"
+# No sampling defaults or stop tokens from a submission's generation_config.json; stop tokens come from the original
+# model (grpo_vllm.original_stop_token_ids).
+GRPO_VLLM_GENERATION_CONFIG = "vllm"
+GRPO_VLLM_SEED = 0
+
 BASILICA_GPU_MODELS = ["A100"]
 BASILICA_SGLANG_MIN_GPU_MEMORY_GB = 80
 

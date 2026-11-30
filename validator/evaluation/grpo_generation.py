@@ -1,0 +1,225 @@
+"""What GRPO absolute scoring generates from, and what generation returns. No torch or vLLM.
+
+Covers the test rows, the prompt as the model sees it, the per-request seed, the split of a completion into reasoning
+and answer, and the contract between the evaluator and its generation subprocess (evaluators/single_grpo_absolute.py).
+The tokenizer is duck-typed: anything with chat_template, apply_chat_template and encode, as a transformers tokenizer has.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+from typing import Protocol
+
+from pydantic import BaseModel
+from pydantic import Field
+
+import validator.evaluation.constants as vcst
+from core.models.dataset_models import GrpoDatasetType
+from core.models.grpo_eval_models import GrpoGenerationSettings
+from core.models.reward_models import RewardFunction
+from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
+from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
+
+
+class ChatTokenizer(Protocol):
+    chat_template: Any
+
+    def apply_chat_template(self, conversation: list[dict], **kwargs) -> str: ...
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]: ...
+
+
+class GrpoEvalRow(BaseModel):
+    """One test row. extra is the extra column's cell as read; extra_raw its string form, which the fingerprint hashes."""
+
+    prompt: str
+    extra: Any = None
+    extra_raw: str | None = None
+
+
+class RenderedPrompt(BaseModel):
+    text: str
+    token_ids: list[int]
+    # The rendered prompt ends inside an open reasoning block (a template that appends <think> to the generation prompt).
+    opens_reasoning: bool
+
+
+class GrpoGenerationRequest(BaseModel):
+    row_index: int
+    sample_index: int
+    prompt_token_ids: list[int]
+    seed: int
+
+
+class GrpoSample(BaseModel):
+    """One generated completion, raw (reasoning included), and whether it stopped at the token cap."""
+
+    text: str
+    capped: bool
+
+
+class GrpoGenerationJob(BaseModel):
+    """What the generation subprocess is asked to do for one repo."""
+
+    repo: str
+    original_model: str
+    prompts: list[str]
+    system_prompt: str | None = None
+    seed_key: str
+    settings: GrpoGenerationSettings
+
+
+class GrpoGenerationOutput(BaseModel):
+    """samples[i][j] is sample j of row i, in row order."""
+
+    is_finetune: bool
+    chat_template_sha256: str
+    prompt_opens_reasoning: list[bool]
+    samples: list[list[GrpoSample]]
+
+
+class GrpoGenerationFailure(BaseModel):
+    """Generation did not run for the repo. evaluation_error: not the miner's fault (re-queued), else the repo's fail."""
+
+    error: str
+    evaluation_error: bool = Field(..., description="True for an outage or our own fault, False for the submission's")
+
+
+def generation_settings() -> GrpoGenerationSettings:
+    return GrpoGenerationSettings(
+        samples_per_prompt=vcst.GRPO_EVAL_SAMPLES_PER_PROMPT,
+        temperature=vcst.GRPO_EVAL_TEMPERATURE,
+        top_p=vcst.GRPO_EVAL_TOP_P,
+        top_k=vcst.GRPO_EVAL_TOP_K,
+        max_new_tokens=vcst.GRPO_EVAL_MAX_NEW_TOKENS,
+        enable_thinking=vcst.GRPO_EVAL_ENABLE_THINKING,
+        skip_special_tokens=vcst.GRPO_EVAL_SKIP_SPECIAL_TOKENS,
+        seed_rule=vcst.GRPO_EVAL_SEED_RULE,
+    )
+
+
+def _extra_raw(cell: Any) -> str | None:
+    if cell is None:
+        return None
+    if isinstance(cell, str):
+        return cell
+    return json.dumps(cell, sort_keys=True, ensure_ascii=False)
+
+
+def rows_from_records(records: list[dict], dataset_type: GrpoDatasetType) -> list[GrpoEvalRow]:
+    """Test rows from the test file's records, with the task's columns mapped as the within-batch evaluator maps them:
+    field_prompt to prompt, extra_column to extra_data. The extra column is read only when the task names one."""
+    rows = []
+    for index, record in enumerate(records):
+        prompt_column = dataset_type.field_prompt if dataset_type.field_prompt in record else STANDARD_GRPO_PROMPT_COLUMN
+        if prompt_column not in record or not isinstance(record[prompt_column], str):
+            raise ValueError(f"test row {index} has no text prompt in column {dataset_type.field_prompt!r}")
+        extra = None
+        if dataset_type.extra_column:
+            extra_column = dataset_type.extra_column if dataset_type.extra_column in record else STANDARD_GRPO_EXTRA_COLUMN
+            extra = record.get(extra_column)
+        rows.append(GrpoEvalRow(prompt=record[prompt_column], extra=extra, extra_raw=_extra_raw(extra)))
+    return rows
+
+
+def load_rows(path: Path, dataset_type: GrpoDatasetType) -> list[GrpoEvalRow]:
+    """Test rows from a JSON array or a JSONL file, in file order."""
+    text = path.read_text()
+    stripped = text.lstrip()
+    if stripped.startswith("["):
+        records = json.loads(stripped)
+    else:
+        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    return rows_from_records(records, dataset_type)
+
+
+def self_test_rows(rows: list[GrpoEvalRow]) -> list[dict]:
+    """The first rows as validate_reward_function reads them: the prompt and, when present, the raw extra data."""
+    sample = []
+    for row in rows[: vcst.GRPO_EVAL_SELF_TEST_ROWS]:
+        record = {STANDARD_GRPO_PROMPT_COLUMN: row.prompt}
+        if row.extra is not None:
+            record[STANDARD_GRPO_EXTRA_COLUMN] = row.extra
+        sample.append(record)
+    return sample
+
+
+def chat_template_sha256(tokenizer: ChatTokenizer) -> str:
+    """sha256 of the tokenizer's chat template, or "none" when it has none."""
+    template = getattr(tokenizer, "chat_template", None)
+    if not template:
+        return "none"
+    if not isinstance(template, str):
+        template = json.dumps(template, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(template.encode("utf-8")).hexdigest()
+
+
+def render_prompt(tokenizer: ChatTokenizer, prompt: str, system_prompt: str | None) -> RenderedPrompt:
+    """The prompt as generated from: the chat template on [system, user] (system omitted when the task has none), with a
+    generation prompt and thinking on. Without a chat template: the system prompt, a blank line and the prompt.
+
+    A templated prompt is tokenised without special tokens (the template carries them), as apply_chat_template does.
+    """
+    if getattr(tokenizer, "chat_template", None):
+        messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
+        messages.append({"role": "user", "content": prompt})
+        text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, enable_thinking=vcst.GRPO_EVAL_ENABLE_THINKING
+        )
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+    else:
+        text = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+        token_ids = tokenizer.encode(text, add_special_tokens=True)
+    return RenderedPrompt(
+        text=text,
+        token_ids=list(token_ids),
+        opens_reasoning=text.rstrip().endswith(vcst.GRPO_REASONING_OPEN_TAG),
+    )
+
+
+def sample_seed(seed_key: str, row_index: int, sample_index: int) -> int:
+    """The sampling seed of sample sample_index of row row_index (GRPO_EVAL_SEED_RULE)."""
+    digest = hashlib.sha256(f"{seed_key}:{row_index}:{sample_index}".encode("utf-8")).hexdigest()
+    return int(digest[: vcst.GRPO_EVAL_SEED_HEX_CHARS], 16)
+
+
+def generation_requests(prompts: list[RenderedPrompt], seed_key: str, samples_per_prompt: int) -> list[GrpoGenerationRequest]:
+    """One request per sample, row-major: row 0's samples, then row 1's."""
+    return [
+        GrpoGenerationRequest(
+            row_index=row_index,
+            sample_index=sample_index,
+            prompt_token_ids=prompt.token_ids,
+            seed=sample_seed(seed_key, row_index, sample_index),
+        )
+        for row_index, prompt in enumerate(prompts)
+        for sample_index in range(samples_per_prompt)
+    ]
+
+
+def group_samples(samples: list[GrpoSample], n_rows: int, samples_per_prompt: int) -> list[list[GrpoSample]]:
+    """Row-major samples, as generation_requests orders them, grouped per row."""
+    if len(samples) != n_rows * samples_per_prompt:
+        raise ValueError(f"expected {n_rows * samples_per_prompt} samples, got {len(samples)}")
+    return [samples[i * samples_per_prompt : (i + 1) * samples_per_prompt] for i in range(n_rows)]
+
+
+def answer_text(completion: str, prompt_opens_reasoning: bool = False) -> str:
+    """What a reward function grades: the text after the reasoning block.
+
+    After the first </think> when there is one. A completion still inside its reasoning block (an opening <think>, or
+    a prompt that opened one, and no close: it was cut off while thinking) has no answer, so "". A completion with no
+    reasoning tags is the answer as a whole.
+    """
+    _, close, after = completion.partition(vcst.GRPO_REASONING_CLOSE_TAG)
+    if close:
+        return after
+    if prompt_opens_reasoning or vcst.GRPO_REASONING_OPEN_TAG in completion:
+        return ""
+    return completion
+
+
+def reward_function_hash(reward_function: RewardFunction) -> str:
+    """sha256 of the function's source: its identity, as GrpoRawTask computes func_hash."""
+    return hashlib.sha256(reward_function.reward_func.encode()).hexdigest()
