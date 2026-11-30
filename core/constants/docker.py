@@ -45,9 +45,8 @@ DECODED_MODEL_URLS_ENV = "DECODED_MODEL_URLS"
 # Written last by the decode job, so its presence marks a complete upload.
 DECODED_MODEL_INDEX_NAME = "index.json"
 
-# An entrant's training Dockerfiles, first match wins. The trainer builds them when a job carries no prebuilt image,
-# the validator's tournament image builds (validator/tournament/image_builds.py) pick from the same tuples, and the
-# registration lint (validator/tournament/registration_lint.py) checks the text one.
+# An entrant's training Dockerfiles, first match wins. The validator's image builds (validator/tournament/image_builds.py)
+# pick from these tuples and the registration lint (validator/tournament/registration_lint.py) checks the text one.
 DEFAULT_TEXT_DOCKERFILE_PATH = "ops/docker/standalone-text-trainer.dockerfile"
 LEGACY_TEXT_DOCKERFILE_PATH = "dockerfiles/standalone-text-trainer.dockerfile"
 TEXT_DOCKERFILE_PATHS = (DEFAULT_TEXT_DOCKERFILE_PATH, LEGACY_TEXT_DOCKERFILE_PATH)

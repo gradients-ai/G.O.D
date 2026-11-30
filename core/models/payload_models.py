@@ -204,7 +204,7 @@ class TrainerProxyRequest(BaseModel):
             "pulls and runs it; it never builds the repository's Dockerfile, so its training endpoint refuses a request "
             "without one. None only on requests the trainer rebuilds from its job history (the decode re-run)."
         ),
-        examples=["185.141.218.72:5000/god/trainers@sha256:4eabcff204e555b1db0f13b07bf37ead6098a9d8df806cdb8141647c64abc7bf"],
+        examples=["203.0.113.10:5000/god/trainers@sha256:4eabcff204e555b1db0f13b07bf37ead6098a9d8df806cdb8141647c64abc7bf"],
     )
 
     @field_validator("github_repo")

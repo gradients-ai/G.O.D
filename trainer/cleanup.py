@@ -24,7 +24,7 @@ from trainer.job_state import task_history
 
 logger = get_logger(__name__)
 
-# Extra stale-deadline slack for a freeform job that decodes after its upload: build + run caps plus transfers.
+# Extra stale-deadline slack for a freeform job that decodes after its upload: decoder build + run caps plus transfers.
 # Lives here, next to the decode timeout it is derived from.
 QUANT_DECODE_GRACE_MINUTES = 2 * DECODE_TIMEOUT_SECONDS // 60 + 30
 
@@ -89,7 +89,7 @@ async def periodically_cleanup_tasks_and_cache(poll_interval_seconds: int = 600)
 
                 # Training jobs refresh started_at when the train container starts (see
                 # update_training_started_at), so this deadline tracks container.wait rather than
-                # download/image-build time. Status-only: does not kill the container.
+                # download/image-pull time. Status-only: does not kill the container.
                 if isinstance(job, TrainerTaskLog):
                     timeout = timedelta(hours=job.training_data.hours_to_complete) + timedelta(
                         minutes=cst.STALE_TASK_GRACE_MINUTES

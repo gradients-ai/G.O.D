@@ -35,7 +35,7 @@ The service that takes jobs from the validator, clones miner repositories, pulls
 
 - The trainer never builds an image. Every job carries `prebuilt_image`, built before training on the image build box ([ops/image_builder/README.md](../ops/image_builder/README.md)), as `registry/repo@sha256:digest`.
 - The trainer pulls it by digest while the job's data downloads, with the `IMAGE_REGISTRY_USERNAME` and `IMAGE_REGISTRY_PASSWORD` login. Layers come straight from the registry's bucket. A failed pull fails the job at the image stage with `Image pull failed: ...`.
-- The image is removed after the job. Its layers stay only while another job's image uses them.
+- The image stays after the job, so the next job with the same image skips the pull.
 - Before every compression job, files over `QUANT_LARGE_FILE_REVIEW_BYTES` in the clone are logged as `[REVIEW] ...`. This never fails the job.
 
 ## CPU and memory shares

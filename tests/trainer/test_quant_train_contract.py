@@ -246,7 +246,6 @@ def recorder(monkeypatch, tmp_path: Path) -> Recorder:
         return "tag", None
 
     monkeypatch.setattr(runtime, "pull_prebuilt_image", pull_image)
-    monkeypatch.setattr(runtime, "delete_image_and_cleanup", lambda tag: None)
     monkeypatch.setattr(runtime, "run_trainer_container_text", run_text)
     monkeypatch.setattr(runtime, "update_container_name", _noop)
     monkeypatch.setattr(runtime, "update_training_started_at", _noop)

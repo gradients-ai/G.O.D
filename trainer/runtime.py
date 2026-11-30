@@ -139,18 +139,6 @@ def flag_large_build_context_files(context_path: str, log_labels: dict[str, str]
     return message
 
 
-def delete_image_and_cleanup(tag: str):
-    """Remove the job's pulled image. Its layers stay only while another job's image uses them."""
-    client = docker.from_env()
-    try:
-        client.images.remove(image=tag, force=True)
-        logger.info(f"Deleted Docker image {tag}")
-    except docker.errors.ImageNotFound:
-        logger.error(f"No Docker image found: {tag}")
-    except Exception as e:
-        logger.error(f"Failed to delete image '{tag}': {e}")
-
-
 async def run_trainer_container_image(
     task_id: str,
     tag: str,
@@ -839,7 +827,6 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
         container = None
         env_server_containers = []
         tag = None
-        prebuilt_pull = None
         timeout_seconds = max(1, int(training_data.hours_to_complete * 3600))
         task_type = get_task_type(task)
         await create_volumes_if_dont_exist()
@@ -903,7 +890,6 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
                 await log_task(training_data.task_id, task.hotkey, review_message)
 
         tag, exc = await prebuilt_pull
-        prebuilt_pull = None
         if not tag:
             message = f"[ERROR] Image pull failed | LastError: {exc}"
             logger.error(f"Image pull failed: {exc}", extra=log_labels)
@@ -1028,7 +1014,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
     finally:
 
         async def _final_cleanup():
-            nonlocal success, tag
+            nonlocal success
 
             if is_gpu_throttle_failure(training_data.task_id, task.hotkey):
                 success = False
@@ -1055,18 +1041,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
                 except Exception as cleanup_err:
                     await log_task(training_data.task_id, task.hotkey, f"Error during container cleanup: {cleanup_err}")
 
-            logger.info("Cleaning up", extra=log_labels)
-            if prebuilt_pull is not None and not tag:
-                # The job failed while the prebuilt image was still pulling: wait for the pull so its image is removed too.
-                try:
-                    tag, _ = await prebuilt_pull
-                except Exception as pull_err:
-                    logger.warning(f"Prebuilt image pull failed during cleanup: {pull_err}", extra=log_labels)
-            if tag:
-                await asyncio.to_thread(delete_image_and_cleanup, tag)
-                logger.info("Cleaned up Docker resources.", extra=log_labels)
-            else:
-                logger.info("No Docker image to clean up.", extra=log_labels)
+            # The pulled image stays: the next job with the same image reuses it.
 
             if success and task_type in QUANT_TASK_TYPES:
                 try:
