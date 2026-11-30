@@ -31,7 +31,7 @@
       "forcepathstyle": true,
       "secure": true,
       "skipverify": false,
-      "chunksize": "33554432"
+      "chunksize": "134217728"
     }
   },
   "http": {

@@ -7,7 +7,7 @@ Builds the image of every training job before training and serves it to the trai
 | Path | Purpose |
 | --- | --- |
 | `docker-compose.yml` | Zot (the registry) and Woodpecker (server and agent). |
-| `zot-config.template.json` | Zot settings: bucket storage, pull redirects, users, retention. `setup.sh` fills it in from `.env`. |
+| `zot-config.template.json` | Zot settings: bucket storage (128 MB upload parts: Zot uploads a layer over one connection, and bigger parts make it faster), pull redirects, users, retention. `setup.sh` fills it in from `.env`. |
 | `buildkitd.toml` | BuildKit settings for the `god` builder: build cache limits. |
 | `woodpecker.yml` | The build recipe. `setup.sh configure-repo` commits it to the snapshot repo as `.woodpecker.yml`. |
 | `setup.sh` | Sets up or updates the box, renews its certificate, configures the snapshot repo. |
