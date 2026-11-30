@@ -323,7 +323,7 @@ Source: [`CROWN_TASKS`, `CROWN_MAX_NON_WINS`, `CROWN_LARGER_ALLOWANCE`](../valid
 | Tournament | Task | Compared on | Win |
 | --- | --- | --- | --- |
 | Text | Instruct, continuous, DPO | task score | at least 1% better, and a pass on the paired per-example test |
-| Text | GRPO | task score | at least 1% better |
+| Text | GRPO | task score | at least one point (0.01) higher, and a 99% paired-bootstrap lower bound above zero on the per-prompt results |
 | Image | every task | loss on held-out images | at least 1% lower |
 | Compression | Fixed | normalised loss `r` | at least 1% lower, and a pass on the paired per-example test |
 | Compression | Freeform | effective size `S`: bytes, penalised above the loss bar | at least 3% lower |

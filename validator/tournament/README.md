@@ -50,12 +50,12 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 
 ## Text tournament flow
 
-1. **Seeds.** When the first round is created, the four text seeds are created and the boss trains them with its pinned code ([Seeds](#seeds)).
+1. **Seeds.** When the first round is created, the five text seeds are created and the boss trains them with its pinned code ([Seeds](#seeds)).
 2. **Round 1.** The round attaches `text_r1`, so miners train it in parallel with the boss.
 3. **Entry gates.** Before round 2 is built, the advancing miners pass the duplicate-submission gate and a code review. A disqualified miner is replaced by the next miner in the round-1 standings, who is checked too. A duplicate flag, or a review that needs an operator, holds the tournament until it is resolved.
-4. **Rounds 2 and 3.** Each attaches its seed task and is played by one group.
+4. **Rounds 2 and 3.** Each attaches its seed task and is played by one group. Round 3's task is the GRPO task.
 5. **Early stop.** The check after round 3 can end the tournament ([Early stop](#early-stop)).
-6. **Boss round, stage one.** The continuous seed is attached and one GRPO and one DPO task are drawn. Who trains each task is in the [text guide](../../docs/miner_text.md#the-boss-round).
+6. **Boss round, stage one.** The continuous and instruct seeds are attached and one DPO task is drawn. Who trains each task is in the [text guide](../../docs/miner_text.md#the-boss-round).
 7. **Boss round, stage two.** The big instruct task is created last, under the same early-stop check.
 8. **Crown and placements.** See [Crown, early stop and placements](#crown-early-stop-and-placements).
 
@@ -125,15 +125,17 @@ Any other set of head-to-heads leaves the boss in place.
 
 The tournament details endpoint also reports, for every miner scored on the task of a finished round 1-3, its head-to-head outcome against the boss (`boss_comparisons`, a `crown.HeadToHeadOutcome` value), read the same way as the challenger's.
 
-What a win is depends on the task. A non-win is banded the same way on every task, on the compared value alone (score, scalar loss or effective bytes): the paired test and the reason the task was not won do not move it. The constants that hold each tournament's numbers, all in `constants.py`:
+What a win is depends on the task. A non-win is banded on the compared value alone (score, scalar loss or effective bytes): the reason the task was not won does not move it. The GRPO task adds one test, described below the table. The constants that hold each tournament's numbers, all in `constants.py`:
 
 | Tournament | Task | Win | Non-win bands |
 | --- | --- | --- | --- |
 | Text | instruct, continuous (chat), DPO | paired test and `TEXT_CROWN_WIN_MARGIN` on the score | `CROWN_LARGER_ALLOWANCE` on the score deficit |
-| Text | GRPO | `TEXT_CROWN_WIN_MARGIN` on the score | as above |
+| Text | GRPO | `GRPO_CROWN_MIN_MEAN_GAP` on the score, with a `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` lower bound above zero on the per-prompt results | as in the GRPO paragraph below |
 | Image | image | `IMAGE_CROWN_WIN_MARGIN` on the weighted loss | `CROWN_LARGER_ALLOWANCE` on the loss |
 | Compression | freeform | `QUANT_FREEFORM_BOSS_BYTE_MARGIN` fewer effective bytes | `CROWN_LARGER_ALLOWANCE` on extra effective bytes |
 | Compression | fixed | paired test and `QUANT_FIXED_BOSS_MIN_IMPROVEMENT` on the loss | `CROWN_LARGER_ALLOWANCE` on the scalar loss |
+
+On the GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. It is a win when the mean gap is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
 
 An image crown task on which both entries trained and neither has a valid result is not decided: the evaluation data is missing (`round_results.CrownEvaluationFault`). The round is held and an alert is sent once, at the round-3 early-stop check and in the boss round, and it resolves on its own once the results exist.
 
@@ -158,7 +160,7 @@ For a fixed compression task scored on two GPU SKUs, the challenger's per-exampl
 
 Every one of rounds 1-3 runs in full. The rounds decide second and third place, and each round's task is one of the crown's head-to-heads, so a round is played even with one miner left. The crown is checked once the round-3 cut leaves the challenger. The rule is applied to its three head-to-heads, with the four boss-round tasks counted as wins. If the crown is out of reach, no boss round is created and the tournament ends with the boss retained.
 
-In the text boss round the big task runs last. It is created only if the crown is in reach after the continuous, GRPO and DPO tasks.
+In the text boss round the big task runs last. It is created only if the crown is in reach after the continuous, instruct and DPO tasks.
 
 ### Placements
 
@@ -220,7 +222,9 @@ A seed is a task the boss trains with its pinned repo and commit, created when t
 
 | Role | Tournament | Task | Attached by |
 | --- | --- | --- | --- |
-| `text_r1`, `text_r2`, `text_r3` | text | instruct | rounds 1, 2 and 3 |
+| `text_r1`, `text_r2` | text | instruct | rounds 1 and 2 |
+| `text_r3_grpo` | text | GRPO | round 3 |
+| `text_r3` | text | instruct | boss round |
 | `text_continuous` | text | continuous task | boss round |
 | `quant_r1` | compression | compression of the `text_r1` model | round 1 |
 | `quant_r2` | compression | compression of the `text_r2` model | round 2 |
