@@ -54,13 +54,13 @@ def _response(*, age_hours: float = 1.0, n_test: int = 1_040, n_mixed: int = 6_2
         "train_sha256": "a" * 64,
         "test_sha256": "b" * 64,
         "report": {
-            "n_test_prompts": n_test,
-            "n_mixed_reward_prompts": n_mixed,
+            "test_rows": n_test,
+            "prompts_mixed_rewards": n_mixed,
             "batches_by_format": {"affine-batch-v2": 43, "affine-batch-v3": 47, "affine-batch-v4": 5},
-            "n_unique_prompts": 8_275,
-            "n_rollouts": 33_240,
-            "n_sft_rows": 4_856,
-            "groups_dropped": [{"affine_round": "r000042", "reason": "no_answer", "count": 1_142}],
+            "train_rows": 8_275,
+            "train_rollouts": 33_240,
+            "train_sft": 4_856,
+            "groups_dropped": 1_142,
         },
     }
     response.update(overrides)
@@ -163,7 +163,7 @@ async def test_a_naive_built_at_is_read_as_utc(monkeypatch):
         ["not", "a", "dict"],
         {k: v for k, v in _response().items() if k != "test_s3_url"},
         _response(train_s3_url=""),
-        _response(report={"n_test_prompts": 1_040}),
+        _response(report={"test_rows": 1_040}),
         _response(ds=TRAIN_URL),
     ],
 )

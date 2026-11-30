@@ -233,33 +233,21 @@ class ContinuousChunk(BaseModel):
     label: str
 
 
-class AffineGrpoDroppedGroups(BaseModel):
-    """Rollout groups of one Affine round the build dropped, and why (e.g. no gold answer for the prompt)."""
-
-    affine_round: str
-    reason: str
-    count: int = Field(ge=0)
-
-
 class AffineGrpoBuildReport(BaseModel):
-    """The content service's report on one Affine GRPO build. Task creation checks the two prompt counts against floors."""
+    """The content service's report on one Affine GRPO build, by the names the service gives its counts. Task creation checks
+    the two required counts against floors; the rest are logged."""
 
-    n_test_prompts: int = Field(ge=0, description="Test prompts after excluding anchors, withdrawn and in-train ids")
-    n_mixed_reward_prompts: int = Field(ge=0, description="Train prompts whose rollouts have both passing and failing rewards")
+    test_rows: int = Field(ge=0, description="Test prompts after excluding anchors, withdrawn and in-train ids")
+    prompts_mixed_rewards: int = Field(ge=0, description="Train prompts whose rollouts have both passing and failing rewards")
     batches_by_format: dict[str, int] = Field(default_factory=dict, description="Crowned Affine batches read, by format")
-    n_groups: int | None = None
-    n_rollouts: int | None = None
-    n_sft_rows: int | None = None
-    groups_dropped: list[AffineGrpoDroppedGroups] = Field(default_factory=list)
-    n_unique_prompts: int | None = None
-    n_prompts_rollouts_only: int | None = None
-    n_prompts_sft_only: int | None = None
-    n_prompts_rollouts_and_sft: int | None = None
-    n_test_candidates: int | None = None
-    n_test_excluded_withdrawn: int | None = None
-    n_test_excluded_in_train: int | None = None
-    train_bytes: int | None = None
-    test_bytes: int | None = None
+    groups: int | None = None
+    groups_dropped: int | None = None
+    train_rows: int | None = None
+    train_rollouts: int | None = None
+    train_sft: int | None = None
+    test_candidates: int | None = None
+    test_excluded_withdrawn: int | None = None
+    test_excluded_in_train: int | None = None
     builder_version: str | None = None
 
 

@@ -783,14 +783,14 @@ def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> None:
             f"over the {synth_cst.AFFINE_GRPO_MAX_BUILD_AGE_HOURS} h limit"
         )
     report = build.report
-    if report.n_test_prompts < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
+    if report.test_rows < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
         raise ValueError(
-            f"Affine GRPO build {build.build_id} has {report.n_test_prompts} test prompts, "
+            f"Affine GRPO build {build.build_id} has {report.test_rows} test prompts, "
             f"under the floor of {synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS}"
         )
-    if report.n_mixed_reward_prompts < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
+    if report.prompts_mixed_rewards < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
         raise ValueError(
-            f"Affine GRPO build {build.build_id} has {report.n_mixed_reward_prompts} mixed-reward prompts, "
+            f"Affine GRPO build {build.build_id} has {report.prompts_mixed_rewards} mixed-reward prompts, "
             f"under the floor of {synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS}"
         )
 
@@ -811,8 +811,8 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     report = build.report
     logger.info(
         f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, {build.n_batches} batches): "
-        f"{report.n_test_prompts} test prompts, {report.n_mixed_reward_prompts} mixed-reward prompts, "
-        f"{report.n_unique_prompts} unique prompts, {report.n_rollouts} rollouts, {report.n_sft_rows} SFT rows"
+        f"{report.test_rows} test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
+        f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
     )
 
     number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
