@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up or update the tournament image build box. Run as root from this directory, with .env filled in (env.example).
 #
-#   ./setup.sh                  certificate, registry users and config, bucket lifecycle, BuildKit builder, Zot and Woodpecker (idempotent)
+#   ./setup.sh                  certificate, registry users and config, bucket lifecycle, metadata block, BuildKit builder, Zot and Woodpecker (idempotent)
 #   ./setup.sh renew            renew the certificate and restart the services that serve it (daily cron)
 #   ./setup.sh configure-repo   after the first Woodpecker login: enable the snapshot repo, add its secret, push the recipe
 #
@@ -99,6 +99,27 @@ EOF
   systemctl daemon-reload && systemctl enable --now god-image-builder-loopback.service >/dev/null
 }
 
+block_metadata() {
+  # Builds run miners' code. Cloud providers serve instance metadata at 169.254.169.254, often with the provisioning
+  # script and its root password: nothing on this box may reach it, from the host (builds share its network) or from
+  # a container. Re-applied at boot by a systemd unit.
+  cat > /etc/systemd/system/god-image-builder-block-metadata.service <<'EOF'
+[Unit]
+Description=Block the cloud metadata address (god-image-builder)
+After=docker.service
+Wants=docker.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'iptables -C OUTPUT -d 169.254.169.254 -j DROP 2>/dev/null || iptables -I OUTPUT -d 169.254.169.254 -j DROP'
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -d 169.254.169.254 -j DROP 2>/dev/null || iptables -I DOCKER-USER -d 169.254.169.254 -j DROP'
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload && systemctl enable god-image-builder-block-metadata.service >/dev/null
+  systemctl restart god-image-builder-block-metadata.service
+}
+
 builder() {
   if ! docker buildx inspect god >/dev/null 2>&1; then
     docker buildx create --name god --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" \
@@ -117,7 +138,7 @@ start() {
 
 case "${1:-setup}" in
   setup)
-    certificate; secrets; zot_config; bucket_lifecycle; loopback; start; builder; cron
+    certificate; secrets; zot_config; bucket_lifecycle; loopback; start; block_metadata; builder; cron
     echo "Ready. Registry: https://$BUILD_BOX_HOST:5000 (users builder, trainer: $STATE/*.pass)"
     echo "Next: log in at https://$BUILD_BOX_HOST, create an API token, set WOODPECKER_TOKEN in .env, run ./setup.sh configure-repo"
     ;;
