@@ -105,6 +105,9 @@ class GrpoAuditTask(AuditTask):
     field_prompt: str | None = None
     reward_functions: list[dict[str, Any]] = Field(default_factory=list)
     extra_column: str | None = None
+    field_rollouts: str | None = None
+    field_sft: str | None = None
+    system_prompt: str | None = None
     file_format: str | None = None
 
 

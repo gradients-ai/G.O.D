@@ -475,6 +475,9 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
             field_prompt=task.field_prompt,
             reward_functions=task.reward_functions,
             extra_column=task.extra_column,
+            field_rollouts=task.field_rollouts,
+            field_sft=task.field_sft,
+            system_prompt=task.system_prompt,
         )
     elif task.task_type == TaskType.ENVIRONMENTTASK:
         env_names = getattr(task, "environment_names", [])

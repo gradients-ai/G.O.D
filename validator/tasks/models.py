@@ -128,6 +128,9 @@ class GrpoRawTask(RawTask):
     file_format: FileFormat = FileFormat.HF
     task_type: TaskType = TaskType.GRPOTASK
     extra_column: str | None = None
+    field_rollouts: str | None = None
+    field_sft: str | None = None
+    system_prompt: str | None = None
     synthetic_data: str | None = None
 
     @model_validator(mode="after")

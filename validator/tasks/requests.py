@@ -378,6 +378,9 @@ def prepare_text_task_request(task: AnyTextTypeRawTask) -> TrainRequestText:
             field_prompt=task.field_prompt,
             reward_functions=task.reward_functions,
             extra_column=task.extra_column,
+            field_rollouts=task.field_rollouts,
+            field_sft=task.field_sft,
+            system_prompt=task.system_prompt,
         )
     elif isinstance(task, ChatRawTask):
         dataset_type = ChatTemplateDatasetType(

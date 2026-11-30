@@ -166,6 +166,11 @@ CHOSEN_FORMAT = "chosen_format"
 REJECTED_FORMAT = "rejected_format"
 FIELD_EXTRA_COLUMN = "extra_column"
 
+# GRPO Tasks Table Columns (field_prompt, file_format and extra_column are above)
+FIELD_ROLLOUTS = "field_rollouts"
+FIELD_SFT = "field_sft"
+SYSTEM_PROMPT = "system_prompt"
+
 # Chat Tasks Table Columns
 CHAT_TEMPLATE = "chat_template"
 CHAT_COLUMN = "chat_column"
