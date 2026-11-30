@@ -16,7 +16,6 @@ import validator.tasks.prep.constants as prep_cst
 from core.logging import LogContext
 from core.logging import add_context_tag
 from core.logging import get_logger
-from core.models.dataset_models import GrpoDatasetType
 from core.models.pvp_models import PvPIncompleteError
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
@@ -42,10 +41,9 @@ from validator.tasks.config import get_task_config
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.fetch import DataFetchError
 from validator.tasks.models import AnyTypeRawTask
-from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import RawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
-from validator.tasks.models import grpo_requires_absolute_scoring
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.requests import get_model_num_params
 
 
@@ -513,13 +511,10 @@ async def _evaluate_pending_pairs_for_task(
     assert task.task_id is not None
 
     # A GRPO task scored within its batch must evaluate all repos in one pass so normalize_rewards_and_compute_loss can
-    # cross-normalize raw rewards before writing eval_loss. A GRPO task scored per model (grpo_requires_absolute_scoring),
+    # cross-normalize raw rewards before writing eval_loss. A GRPO task scored per model (is_absolutely_scored_grpo),
     # instruct, DPO and image stay per-hotkey: each row is evaluated as soon as it trains, so the boss's entry on a text seed
     # is scored at seed time and each miner's when its own training ends.
-    scored_per_model = isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
-        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
-    )
-    batch_together = task.task_type == TaskType.GRPOTASK and not scored_per_model
+    batch_together = task.task_type == TaskType.GRPOTASK and not is_absolutely_scored_grpo(task)
     if batch_together:
         training_statuses = await tournament_sql.get_training_status_for_task(str(task.task_id), config.psql_db)
         if training_statuses and any(status not in ("success", "failure") for status in training_statuses.values()):
