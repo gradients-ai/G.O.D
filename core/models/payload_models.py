@@ -246,7 +246,6 @@ class TrainerTaskLog(TrainerJob):
     github_commit_hash: str | None = None
     github_token: str | None = None
     requested_datasets: list[str] | None = None
-    prebuilt_image: str | None = None
     wandb_url: str | None = None
     quant_decode: QuantDecodeResult | None = None
 
