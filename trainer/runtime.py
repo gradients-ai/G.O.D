@@ -889,8 +889,8 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
             await complete_task(training_data.task_id, task.hotkey, success=False)
             raise RuntimeError(f"Downloader container failed: {exc}")
 
-        # The compression job's calibration file is written on the host before the image build, with its own time budget
-        # (the container-start timeout must not cut its retries short): no file, no build, no container.
+        # The compression job's calibration file is written on the host before the container starts, with its own time
+        # budget (the container-start timeout must not cut its retries short): no file, no container.
         extra_environment = (
             await _write_quant_calibration(training_data.task_id, task.hotkey, training_data.calibration)
             if isinstance(training_data, TrainRequestQuant)
