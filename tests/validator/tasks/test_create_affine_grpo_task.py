@@ -149,7 +149,7 @@ async def test_hours_come_from_the_grpo_size_band(monkeypatch):
     [
         (_response(built_hours_ago=7), "last checked 7.0 h ago"),
         (_response(built_hours_ago=72, checked_hours_ago=6.5), "last checked 6.5 h ago"),
-        (_response(n_test=999), "eligible test prompts"),
+        (_response(n_test=499), "eligible test prompts"),
         (_response(n_mixed=999), "mixed-reward prompts"),
     ],
 )

@@ -65,13 +65,12 @@ GRPO_EVAL_GRADING_CHUNK_ROWS = 8
 # core on a large host. Basilica eval containers get EVAL_BASILICA_CPU (4) CPUs by quota, which CPU affinity does not
 # show, so the cap also keeps oversubscription there at 2x.
 GRPO_EVAL_MAX_GRADING_PROCESSES = 8
-# Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 1,000 prompts x 4 samples
+# Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 500 prompts x 4 samples
 # of up to GRPO_EVAL_MAX_NEW_TOKENS tokens). On timeout the process tree is killed and the repo gets an evaluation error, so a hung vLLM
-# engine cannot hold the pod until the backend kills it and lose the result. 90 min leaves 30 min of Runpod's 2 h
-# EVAL_RUNPOD_MAX_DURATION_SECONDS (the tighter backend; Basilica's EVAL_BASILICA_TIMEOUT is 4 h) for pod start, the
-# dataset download and self-test before, and grading and writing the result after. Whether generation fits in it is
-# measured by the replay; if it does not, this and the backend limits rise together.
-GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 5400
+# engine cannot hold the pod until the backend kills it and lose the result. 3.5 h leaves 30 min of the 4 h backend
+# limits (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT) for pod start, the dataset download and
+# self-test before, and grading and writing the result after.
+GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
 # Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS (checked by a test).
 GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1800
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
@@ -246,4 +245,4 @@ EVAL_ORPHAN_GRACE_SECONDS = 7200
 EVAL_GHOST_GRACE_SECONDS = 240
 
 EVAL_RUNPOD_ORPHAN_GRACE_SECONDS = 2100
-EVAL_RUNPOD_MAX_DURATION_SECONDS = 7200
+EVAL_RUNPOD_MAX_DURATION_SECONDS = 14400
