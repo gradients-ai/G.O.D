@@ -30,6 +30,8 @@ from validator.evaluation.result_processing import process_evaluation_results
 from validator.evaluation.result_processing import require_grpo_absolute_outputs
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.datasets.preparation import unzip_to_temp_path
+from validator.tasks.models import grpo_requires_absolute_scoring
+from validator.tasks.models import refuse_within_batch_grpo
 
 
 logger = get_logger(__name__)
@@ -88,13 +90,14 @@ async def run_evaluation_docker_text(
     absolute_scoring: bool = False,
     seed_key: str | None = None,
 ) -> DockerEvaluationResults:
-    """absolute_scoring and seed_key: GRPO only, see run_evaluation_docker_grpo."""
+    """absolute_scoring and seed_key: GRPO only, see run_evaluation_docker_grpo. A GRPO task that requires absolute
+    scoring (grpo_requires_absolute_scoring) is scored that way whatever the flag says."""
     if isinstance(dataset_type, (InstructTextDatasetType, ChatTemplateDatasetType)):
         command = ["python", "-m", "validator.evaluation.evaluators.instruct_text"]
     elif isinstance(dataset_type, DpoDatasetType):
         command = ["python", "-m", "validator.evaluation.evaluators.dpo"]
     elif isinstance(dataset_type, GrpoDatasetType):
-        if absolute_scoring:
+        if absolute_scoring or grpo_requires_absolute_scoring(dataset_type):
             return await run_evaluation_docker_grpo(
                 dataset, models, original_model, dataset_type, file_format, gpu_ids, absolute_scoring=True, seed_key=seed_key
             )
@@ -186,11 +189,26 @@ async def run_evaluation_docker_grpo(
 ) -> DockerEvaluationResults:
     """absolute_scoring scores each repo on its own with evaluators/grpo_absolute.py on the GRPO evaluator image, with
     no normalisation across repos; seed_key (the task id) keys its sampling seeds and score_base_model also scores
-    original_model. Without it, the within-batch evaluator runs and the scores are normalised across repos."""
-    if absolute_scoring:
+    original_model. Without it, the within-batch evaluator runs and the scores are normalised across repos. A task that
+    requires absolute scoring (grpo_requires_absolute_scoring) is scored absolutely whatever the flag says."""
+    if absolute_scoring or grpo_requires_absolute_scoring(dataset_type):
         return await _run_evaluation_docker_grpo_absolute(
             dataset, models, original_model, dataset_type, file_format, gpu_ids, seed_key, score_base_model
         )
+    return await _run_evaluation_docker_grpo_within_batch(dataset, models, original_model, dataset_type, file_format, gpu_ids)
+
+
+async def _run_evaluation_docker_grpo_within_batch(
+    dataset: str,
+    models: list[str],
+    original_model: str,
+    dataset_type: GrpoDatasetType,
+    file_format: FileFormat,
+    gpu_ids: list[int],
+) -> DockerEvaluationResults:
+    """The within-batch evaluator (evaluators/grpo.py on the text image), one container per repo, scores normalised
+    across repos. Refuses a task that requires absolute scoring."""
+    refuse_within_batch_grpo(dataset_type)
     logger.info(f"Downloading original GRPO model: {original_model}")
     cache_dir = os.path.expanduser(CACHE_DIR_HUB)
     await asyncio.to_thread(snapshot_download, repo_id=original_model, cache_dir=cache_dir, ignore_patterns=None)

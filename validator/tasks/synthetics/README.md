@@ -21,10 +21,11 @@ At creation a compression task gets a flat budget from `quant_flat_hours` in `sc
 `create_affine_grpo_task` makes a GRPO task from the content service's latest Affine build (`GET_AFFINE_GRPO_DATA_ENDPOINT`). Nothing schedules it yet.
 
 - Model: always `AFFINE_GRPO_MODEL_ID` (`validator/tournament/constants.py`), trained on a fixed 2x H100 (`validator/tournament/gpu_requirements.py`). No YaRN, no augmentation.
-- Data: the build's train and test files as a given split. Train rows carry `prompt`, `extra` (a JSON string with the gold `answer`), `rollouts` and `sft`; test rows carry `prompt` and `extra` only.
+- Data: the build's train and test files as a given split. Train rows carry `prompt`, `extra` (a JSON string with the gold `answer`), `rollouts` and `sft`; test rows carry `prompt` and `extra` only. Prep writes `extra` as `extra_data` in both files, and the task (and so the miner's dataset type) names `extra_data` from then on.
+- `ds`: the build's label as the content service gives it, `affine-grpo:<round>:b<n_batches>:build<build_id>`. It is the task's record of which build it came from; nothing parses it.
 - Grading: the math answer reward function (`validator/tasks/rewards/math_answer.py`), weight 1.0, with Affine's instruction as the system prompt.
 - Hours: `get_grpo_training_hours` for the model's size.
-- Refused: a build older than `AFFINE_GRPO_MAX_BUILD_AGE_HOURS`, or with fewer than `AFFINE_GRPO_MIN_TEST_PROMPTS` test prompts or `AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS` mixed-reward prompts (`constants.py`). The build's urls are presigned and are never logged.
+- Refused: a build whose `checked_at` (the last time the content service confirmed it is still the newest build possible) is older than `AFFINE_GRPO_MAX_CHECK_AGE_HOURS`, or with fewer than `AFFINE_GRPO_MIN_TEST_PROMPTS` test prompts or `AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS` mixed-reward prompts (`constants.py`). The build's urls are presigned and are never logged.
 
 ## See also
 

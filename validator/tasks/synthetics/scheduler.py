@@ -773,14 +773,22 @@ def _parse_affine_grpo_build(response: Any) -> AffineGrpoBuild:
         raise ValueError(f"Affine GRPO data response is malformed ({problems})") from None
 
 
+def _as_utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> None:
-    """Refuse a build that is stale or too small to make a task from."""
-    built_at = build.built_at if build.built_at.tzinfo else build.built_at.replace(tzinfo=timezone.utc)
-    age = now - built_at
-    if age > timedelta(hours=synth_cst.AFFINE_GRPO_MAX_BUILD_AGE_HOURS):
+    """Refuse a build that is stale or too small to make a task from.
+
+    Stale means the content service has not confirmed it as the newest build possible (checked_at) recently. Its
+    built_at is not checked: the service rebuilds only when Affine publishes something newer, so a current build can be
+    days old.
+    """
+    check_age = now - _as_utc(build.checked_at)
+    if check_age > timedelta(hours=synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS):
         raise ValueError(
-            f"Affine GRPO build {build.build_id} is {age.total_seconds() / 3600:.1f} h old, "
-            f"over the {synth_cst.AFFINE_GRPO_MAX_BUILD_AGE_HOURS} h limit"
+            f"Affine GRPO build {build.build_id} was last checked {check_age.total_seconds() / 3600:.1f} h ago, "
+            f"over the {synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS} h limit"
         )
     report = build.report
     if report.test_rows < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
@@ -810,7 +818,8 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
     report = build.report
     logger.info(
-        f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, {build.n_batches} batches): "
+        f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, {build.n_batches} batches, "
+        f"built {_as_utc(build.built_at).isoformat()}, checked {_as_utc(build.checked_at).isoformat()}): "
         f"{report.test_rows} test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
         f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
     )

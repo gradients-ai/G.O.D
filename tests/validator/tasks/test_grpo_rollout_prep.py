@@ -18,6 +18,8 @@ import validator.tasks.datasets.constants as cst
 from core.models.dataset_models import FileFormat
 from core.models.reward_models import RewardFunction
 from core.models.task_models import TaskStatus
+from validator.scoring.tasks import _get_dataset_type
+from validator.tasks import requests
 from validator.tasks.datasets import preparation
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
@@ -50,7 +52,7 @@ def _task(**overrides) -> GrpoRawTask:
     fields = dict(
         task_id=uuid.uuid4(),
         model_id="org/model",
-        ds="affine-grpo:r000200:b95",
+        ds="affine-grpo:r000200:b95:build17",
         field_prompt="prompt",
         extra_column="extra",
         field_rollouts="rollouts",
@@ -172,3 +174,31 @@ def test_columns_for_split_drops_only_missing_trace_columns():
     )
     instruct_columns = [cst.STANDARD_INSTRUCT_COLUMN, cst.STANDARD_OUTPUT_COLUMN]
     assert preparation.columns_for_split(instruct, instruct_columns, test_split) == instruct_columns
+
+
+async def test_after_prep_the_task_names_the_files_columns(seams):
+    """Prep writes the extra column as extra_data and keeps the rollout and SFT names: the task and the miner's dataset
+    type must name exactly the columns the train file holds."""
+    task = await requests.run_text_task_prep(_task(), keypair=None, psql_db="db")
+
+    assert task.field_prompt == cst.STANDARD_GRPO_PROMPT_COLUMN
+    assert task.extra_column == cst.STANDARD_GRPO_EXTRA_COLUMN
+    assert (task.field_rollouts, task.field_sft) == ("rollouts", "sft")
+    train_columns = set(seams.uploads["train_data.json"][0])
+    for dataset_type in (requests.prepare_text_task_request(task).dataset_type, _get_dataset_type(task)):
+        named = {dataset_type.field_prompt, dataset_type.extra_column, dataset_type.field_rollouts, dataset_type.field_sft}
+        assert named == train_columns
+
+
+async def test_after_prep_a_task_without_an_extra_column_names_none(seams):
+    seams.train = [{"prompt": r["prompt"], "rollouts": r["rollouts"], "sft": r["sft"]} for r in seams.train]
+    seams.test = [{"prompt": r["prompt"]} for r in seams.test]
+    task = await requests.run_text_task_prep(_task(extra_column=None), keypair=None, psql_db="db")
+    assert task.extra_column is None
+    assert requests.prepare_text_task_request(task).dataset_type.extra_column is None
+
+
+async def test_a_named_extra_column_missing_from_the_data_fails_prep(seams):
+    seams.train = [{k: v for k, v in r.items() if k != "extra"} for r in seams.train]
+    with pytest.raises(ValueError, match="not found in train dataset"):
+        await preparation.prepare_text_task(_task(), keypair=None, psql_db="db")

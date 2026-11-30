@@ -88,7 +88,7 @@ A healthy deployment is polled until it returns a result. A missing or unhealthy
 
 ### A row is `infra_held`
 
-A compression task row that hit `MAX_EVAL_INFRA_ATTEMPTS` infrastructure errors is held. It is never dispatched or scored, and the task does not finalise while a row is held. The alert carries the SQL for both fixes and repeats every 4 hours.
+A compression task row, or a row of a GRPO task that requires absolute scoring, that hit `MAX_EVAL_INFRA_ATTEMPTS` infrastructure errors is held. It is never dispatched or scored, and the task does not finalise while a row is held. The alert carries the SQL for both fixes and repeats every 4 hours.
 
 | Cause | Fix |
 | --- | --- |

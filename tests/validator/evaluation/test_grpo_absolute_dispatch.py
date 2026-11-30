@@ -1,3 +1,6 @@
+import ast
+from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -16,8 +19,11 @@ from validator.evaluation.errors import EvaluationInfraError
 from validator.evaluation.errors import RepoEvaluationFailed
 from validator.evaluation.evaluators.grpo_absolute import generation_settings
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
+from validator.tasks.models import grpo_requires_absolute_scoring
+from validator.tasks.models import refuse_within_batch_grpo
 
 
+GRPO_EVALUATOR = Path(__file__).parents[3] / "validator/evaluation/evaluators/grpo.py"
 DATASET = "https://bucket.example/test_data.json"
 BASE = "org/base"
 REPO = "org/repo-a"
@@ -65,7 +71,7 @@ def _complete_result(eval_loss: float) -> dict:
     }
 
 
-async def _dispatch(monkeypatch, repo_results: dict, **kwargs):
+async def _dispatch(monkeypatch, repo_results: dict, dataset_type: GrpoDatasetType = DATASET_TYPE, **kwargs):
     captured = {}
     normalised = []
 
@@ -88,7 +94,7 @@ async def _dispatch(monkeypatch, repo_results: dict, **kwargs):
         dataset=DATASET,
         models=[REPO, OTHER],
         original_model=BASE,
-        dataset_type=DATASET_TYPE,
+        dataset_type=dataset_type,
         file_format=FileFormat.S3,
         num_gpus=2,
         task_id=task_id,
@@ -248,3 +254,120 @@ async def test_local_absolute_scoring_takes_the_absolute_path(monkeypatch):
 
     assert result == "sentinel"
     assert calls == [("/data/test.json", [REPO], BASE, DATASET_TYPE, FileFormat.JSON, [0], "task-1", False)]
+
+
+# A task with rollout or SFT columns (the Affine GRPO task) is only ever scored absolutely, whatever the caller asks.
+ROLLOUT_DATASET_TYPE = DATASET_TYPE.model_copy(update={"field_rollouts": "rollouts", "field_sft": "sft"})
+SFT_ONLY_DATASET_TYPE = DATASET_TYPE.model_copy(update={"field_sft": "sft"})
+
+
+def test_requires_absolute_scoring_only_with_rollout_or_sft_columns():
+    assert grpo_requires_absolute_scoring(ROLLOUT_DATASET_TYPE)
+    assert grpo_requires_absolute_scoring(SFT_ONLY_DATASET_TYPE)
+    assert grpo_requires_absolute_scoring(DATASET_TYPE.model_copy(update={"field_rollouts": "rollouts"}))
+    assert not grpo_requires_absolute_scoring(DATASET_TYPE)
+    assert not grpo_requires_absolute_scoring(DATASET_TYPE.model_copy(update={"system_prompt": "Be brief."}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dataset_type", [ROLLOUT_DATASET_TYPE, SFT_ONLY_DATASET_TYPE], ids=["rollouts", "sft-only"])
+async def test_basilica_scores_a_rollout_task_absolutely_without_the_flag(monkeypatch, dataset_type):
+    raw = {REPO: {REPO: _complete_result(0.75)}, OTHER: {OTHER: _complete_result(0.25)}}
+
+    results, captured, normalised, _ = await _dispatch(monkeypatch, raw, dataset_type)
+
+    assert normalised == []
+    assert captured["image"] == docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE
+    assert captured["task_type"] == vcst.GRPO_ABSOLUTE_EVAL_TASK_TYPE
+    assert captured["source"] == create_basilica_eval_runner_source(
+        ["python", "-m", "validator.evaluation.evaluators.grpo_absolute"], CONTAINER_EVAL_RESULTS_PATH
+    )
+    assert captured["build_env_for_repo"](REPO)["DATASET_TYPE"] == dataset_type.model_dump_json()
+    assert {repo: result.eval_loss for repo, result in results.results.items()} == {REPO: 0.75, OTHER: 0.25}
+
+
+@pytest.mark.asyncio
+async def test_the_basilica_within_batch_function_refuses_a_rollout_task(monkeypatch):
+    remote = AsyncMock()
+    monkeypatch.setattr(docker_evaluation, "run_remote_eval_repos", remote)
+    monkeypatch.setattr(docker_evaluation, "load_eval_pair_state_for_models", AsyncMock(return_value=({}, {})))
+
+    with pytest.raises(ValueError, match="requires absolute scoring"):
+        await docker_evaluation.run_evaluation_basilica_grpo(DATASET, [REPO], BASE, ROLLOUT_DATASET_TYPE, FileFormat.S3, 1)
+
+    remote.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_local_router_sends_a_rollout_task_to_the_absolute_path_without_the_flag(monkeypatch):
+    calls = []
+
+    async def fake_grpo(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "sentinel"
+
+    monkeypatch.setattr(local_evaluation, "run_evaluation_docker_grpo", fake_grpo)
+    args = ("/data/test.json", [REPO], BASE, ROLLOUT_DATASET_TYPE, FileFormat.JSON, [0])
+
+    assert await local_evaluation.run_evaluation_docker_text(*args, seed_key="task-1") == "sentinel"
+
+    assert calls == [(args, {"absolute_scoring": True, "seed_key": "task-1"})]
+
+
+@pytest.mark.asyncio
+async def test_local_grpo_scores_a_rollout_task_absolutely_without_the_flag(monkeypatch):
+    absolute = AsyncMock(return_value="sentinel")
+    within_batch = AsyncMock(side_effect=AssertionError("the within-batch path ran"))
+    monkeypatch.setattr(local_evaluation, "_run_evaluation_docker_grpo_absolute", absolute)
+    monkeypatch.setattr(local_evaluation, "_run_evaluation_docker_grpo_within_batch", within_batch)
+
+    result = await local_evaluation.run_evaluation_docker_grpo(
+        "/data/test.json", [REPO], BASE, ROLLOUT_DATASET_TYPE, FileFormat.JSON, [0], seed_key="task-1"
+    )
+
+    assert result == "sentinel"
+    expected = ("/data/test.json", [REPO], BASE, ROLLOUT_DATASET_TYPE, FileFormat.JSON, [0], "task-1", False)
+    assert absolute.await_args.args == expected
+
+
+@pytest.mark.asyncio
+async def test_local_grpo_without_the_flag_still_runs_within_batch_for_a_plain_task(monkeypatch):
+    absolute = AsyncMock(side_effect=AssertionError("the absolute path ran"))
+    within_batch = AsyncMock(return_value="sentinel")
+    monkeypatch.setattr(local_evaluation, "_run_evaluation_docker_grpo_absolute", absolute)
+    monkeypatch.setattr(local_evaluation, "_run_evaluation_docker_grpo_within_batch", within_batch)
+
+    args = ("/data/test.json", [REPO], BASE, DATASET_TYPE, FileFormat.JSON, [0])
+    assert await local_evaluation.run_evaluation_docker_grpo(*args) == "sentinel"
+    assert within_batch.await_args.args == args
+
+
+@pytest.mark.asyncio
+async def test_the_local_within_batch_function_refuses_a_rollout_task(monkeypatch):
+    def no_download(*_args, **_kwargs):
+        raise AssertionError("the within-batch path started")
+
+    monkeypatch.setattr(local_evaluation, "snapshot_download", no_download)
+
+    with pytest.raises(ValueError, match="requires absolute scoring"):
+        await local_evaluation._run_evaluation_docker_grpo_within_batch(
+            "/data/test.json", [REPO], BASE, ROLLOUT_DATASET_TYPE, FileFormat.JSON, [0]
+        )
+
+
+def test_the_within_batch_evaluator_refuses_a_rollout_task_before_any_work():
+    """evaluators/grpo.py needs axolotl and trl, which the test environment lacks, so its main() is checked by source:
+    it refuses the dataset type before downloading the data or starting any subprocess."""
+    tree = ast.parse(GRPO_EVALUATOR.read_text())
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    called = [
+        node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+        for node in ast.walk(main)
+        if isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name))
+    ]
+    refuse_at = called.index("refuse_within_batch_grpo")
+    assert refuse_at < called.index("urlretrieve")
+    assert refuse_at < called.index("run")
+    with pytest.raises(ValueError, match="requires absolute scoring"):
+        refuse_within_batch_grpo(GrpoDatasetType.model_validate_json(ROLLOUT_DATASET_TYPE.model_dump_json()))
+    refuse_within_batch_grpo(DATASET_TYPE)

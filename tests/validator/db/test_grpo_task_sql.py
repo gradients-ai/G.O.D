@@ -19,7 +19,9 @@ from core.models.reward_models import RewardFunction
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.db.sql import tasks as task_sql
+from validator.evaluation.grpo_generation import rows_from_records
 from validator.scoring.tasks import _get_dataset_type
+from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import GrpoTask
 
@@ -32,7 +34,7 @@ GRPO_COLUMNS = (cst.FIELD_EXTRA_COLUMN, *NEW_COLUMNS)
 def _task(**overrides) -> GrpoRawTask:
     fields = dict(
         model_id="org/model",
-        ds="affine-grpo:r000200:b95",
+        ds="affine-grpo:r000200:b95:build17",
         field_prompt="prompt",
         reward_functions=[RewardFunction(reward_func="def f(completions, **kwargs):\n    return [0.0]", reward_weight=1.0)],
         status=TaskStatus.PENDING,
@@ -116,7 +118,7 @@ def test_dataset_type_passes_the_new_fields_through():
     task = GrpoTask(**_task().model_dump())
     dataset_type = _get_dataset_type(task)
     assert isinstance(dataset_type, GrpoDatasetType)
-    assert dataset_type.extra_column == "extra"
+    assert dataset_type.extra_column == STANDARD_GRPO_EXTRA_COLUMN
     assert dataset_type.field_rollouts == "rollouts"
     assert dataset_type.field_sft == "sft"
     assert dataset_type.system_prompt == "Solve the math problem."
@@ -132,3 +134,35 @@ def test_dataset_type_of_a_task_without_rollouts_is_unchanged():
         "field_sft": None,
         "system_prompt": None,
     }
+
+
+def test_an_old_row_with_the_original_extra_name_gets_the_standard_name():
+    """A task prepped before run_text_task_prep recorded the standard name still stores the original one ("extra"),
+    while its prepped files hold extra_data. Miners and evaluators are handed extra_data."""
+    old_row = GrpoTask(**_task(extra_column="extra", field_rollouts=None, field_sft=None, system_prompt=None).model_dump())
+    assert _get_dataset_type(old_row).extra_column == STANDARD_GRPO_EXTRA_COLUMN
+
+
+def test_the_absolute_evaluator_finds_the_extra_data_of_an_old_row():
+    records = [{"prompt": "What is 1 + 1?", STANDARD_GRPO_EXTRA_COLUMN: '{"answer": "2"}'}]
+    old_row = GrpoTask(**_task(extra_column="extra").model_dump())
+    # Through the validator's builder, and with the stored name passed through unchanged (the evaluator falls back).
+    for dataset_type in (_get_dataset_type(old_row), GrpoDatasetType(field_prompt="prompt", extra_column="extra")):
+        [row] = rows_from_records(records, dataset_type)
+        assert row.extra == '{"answer": "2"}'
+
+
+async def test_reward_functions_are_ordered_by_hash_then_id():
+    """The order is the task's reward-function order everywhere (dataset type, eval-set fingerprint, the ops tool)."""
+    conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=[])
+    await task_sql.get_reward_functions(uuid.uuid4(), psql_db=None, connection=conn)
+    query = " ".join(conn.fetch.await_args.args[0].split())
+    assert f"ORDER BY rf.{cst.FUNC_HASH}, rf.{cst.REWARD_ID}" in query
+
+
+def test_a_task_cannot_hold_one_reward_function_twice():
+    """Why a secondary sort key can never decide anything: the hash is unique and (task_id, reward_id) is the key."""
+    migration = (MIGRATION.parent / "20250507133000_integrate_grpo.sql").read_text()
+    assert "PRIMARY KEY (task_id, reward_id)" in migration
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_reward_functions_hash ON reward_functions(func_hash)" in migration

@@ -40,6 +40,7 @@ from validator.evaluation.model_checks import model_is_a_finetune
 from validator.evaluation.models import EvaluationArgs
 from validator.infrastructure.service_constants import VALI_CONFIG_PATH
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
+from validator.tasks.models import refuse_within_batch_grpo
 
 
 logger = get_logger(__name__)
@@ -233,6 +234,9 @@ def main():
     dataset_type_str = os.environ.get("DATASET_TYPE", "")
     file_format_str = os.environ.get("FILE_FORMAT")
     models_str = os.environ.get("MODELS", "")
+    if dataset_type_str:
+        # Last line of defence: a task with rollout or SFT columns is never scored here, even if a dispatcher sends it.
+        refuse_within_batch_grpo(GrpoDatasetType.model_validate_json(dataset_type_str))
     if not dataset and dataset_url:
         parsed_name = os.path.basename(dataset_url.split("?")[0]) or "dataset.json"
         dataset = os.path.join(tempfile.gettempdir(), parsed_name)

@@ -2,8 +2,9 @@
 
 Mocks the content-service call, the model-size lookup and add_task, and asserts on the GrpoRawTask handed to add_task:
 the fixed model, the math reward function, the rollout and SFT columns, Affine's system prompt, no YaRN or
-augmentation. Stale or undersized builds and malformed responses are refused before anything is stored, and no
-presigned url ever reaches a log line or an error.
+augmentation, the build's ds label untouched. A build not checked recently (checked_at; built_at may be old), an
+undersized build and a malformed response are refused before anything is stored, and no presigned url ever reaches a
+log line or an error.
 """
 
 import logging
@@ -41,12 +42,26 @@ async def _assign_task_id(task, psql_db):
     return task
 
 
-def _response(*, age_hours: float = 1.0, n_test: int = 1_040, n_mixed: int = 6_223, **overrides) -> dict:
-    built_at = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+DS = "affine-grpo:r000200:b95:build17"
+
+
+def _hours_ago(hours: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+
+def _response(
+    *,
+    built_hours_ago: float = 1.0,
+    checked_hours_ago: float | None = None,
+    n_test: int = 1_040,
+    n_mixed: int = 6_223,
+    **overrides,
+) -> dict:
     response = {
         "build_id": 17,
-        "built_at": built_at.isoformat(),
-        "ds": "affine-grpo:r000200:b95",
+        "built_at": _hours_ago(built_hours_ago),
+        "checked_at": _hours_ago(built_hours_ago if checked_hours_ago is None else checked_hours_ago),
+        "ds": DS,
         "affine_round": "r000200",
         "n_batches": 95,
         "train_s3_url": TRAIN_URL,
@@ -94,7 +109,7 @@ async def test_builds_the_expected_grpo_task(monkeypatch):
     task = add_task.call_args[0][0]
     assert task.task_type == TaskType.GRPOTASK
     assert task.model_id == t_cst.AFFINE_GRPO_MODEL_ID == "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
-    assert task.ds == "affine-grpo:r000200:b95"
+    assert task.ds == DS  # the build id lives in the label; stored untouched
     assert task.file_format == FileFormat.S3
     assert task.training_data == TRAIN_URL
     assert task.test_data == TEST_URL
@@ -131,7 +146,8 @@ async def test_hours_come_from_the_grpo_size_band(monkeypatch):
 @pytest.mark.parametrize(
     ("response", "reason"),
     [
-        (_response(age_hours=7), "h old"),
+        (_response(built_hours_ago=7), "last checked 7.0 h ago"),
+        (_response(built_hours_ago=72, checked_hours_ago=6.5), "last checked 6.5 h ago"),
         (_response(n_test=499), "test prompts"),
         (_response(n_mixed=999), "mixed-reward prompts"),
     ],
@@ -144,15 +160,22 @@ async def test_refuses_a_stale_or_undersized_build(monkeypatch, response, reason
 
 
 async def test_accepts_a_build_at_the_floors(monkeypatch):
-    _, add_task = _patch(monkeypatch, _response(age_hours=5.9, n_test=500, n_mixed=1_000))
+    _, add_task = _patch(monkeypatch, _response(built_hours_ago=5.9, n_test=500, n_mixed=1_000))
     await scheduler.create_affine_grpo_task(MagicMock())
     add_task.assert_awaited_once()
 
 
-async def test_a_naive_built_at_is_read_as_utc(monkeypatch):
+async def test_an_old_build_checked_recently_is_accepted(monkeypatch):
+    # The service rebuilds only when Affine publishes something newer, so a current build can be days old.
+    _, add_task = _patch(monkeypatch, _response(built_hours_ago=96, checked_hours_ago=0.5))
+    await scheduler.create_affine_grpo_task(MagicMock())
+    add_task.assert_awaited_once()
+
+
+async def test_a_naive_checked_at_is_read_as_utc(monkeypatch):
     stale = (datetime.now(timezone.utc) - timedelta(hours=7)).replace(tzinfo=None).isoformat()
-    _, add_task = _patch(monkeypatch, _response(built_at=stale))
-    with pytest.raises(ValueError, match="h old"):
+    _, add_task = _patch(monkeypatch, _response(checked_at=stale))
+    with pytest.raises(ValueError, match="last checked"):
         await _single_attempt()(MagicMock())
     add_task.assert_not_called()
 
@@ -162,6 +185,7 @@ async def test_a_naive_built_at_is_read_as_utc(monkeypatch):
     [
         ["not", "a", "dict"],
         {k: v for k, v in _response().items() if k != "test_s3_url"},
+        {k: v for k, v in _response().items() if k != "checked_at"},
         _response(train_s3_url=""),
         _response(report={"test_rows": 1_040}),
         _response(ds=TRAIN_URL),
@@ -190,3 +214,12 @@ def test_build_repr_hides_the_urls():
     build = scheduler._parse_affine_grpo_build(_response())
     assert "secret" not in repr(build)
     assert "secret" not in str(build)
+
+
+async def test_unknown_report_fields_are_ignored(monkeypatch):
+    response = _response()
+    response["report"]["conflicting_reward_rollouts_dropped"] = 3
+    response["report"]["a_field_added_later"] = {"nested": True}
+    _, add_task = _patch(monkeypatch, response)
+    await scheduler.create_affine_grpo_task(MagicMock())
+    add_task.assert_awaited_once()

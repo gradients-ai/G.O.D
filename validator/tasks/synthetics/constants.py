@@ -116,8 +116,10 @@ NEAR_DUP_HISTORY_LOOKBACK_DAYS = 180
 MIN_NUM_REWARD_FUNCTIONS = 2
 MAX_NUM_REWARD_FUNCTIONS = 4
 
-# Affine GRPO task (create_affine_grpo_task). A build older than this, or under either floor, is refused.
-AFFINE_GRPO_MAX_BUILD_AGE_HOURS = 6
+# Affine GRPO task (create_affine_grpo_task). A build the content service has not confirmed as the newest possible
+# (its checked_at) within this many hours, or one under either floor, is refused. built_at may be older: the service
+# rebuilds only when Affine publishes a new batch or draws a newer round.
+AFFINE_GRPO_MAX_CHECK_AGE_HOURS = 6
 AFFINE_GRPO_MIN_TEST_PROMPTS = 500
 AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS = 1_000
 # Affine's system instruction for every math prompt, verbatim (MANDATE in Affine's v2/sn120_v2/gpu/batch.py).

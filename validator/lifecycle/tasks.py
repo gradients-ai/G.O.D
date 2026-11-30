@@ -42,6 +42,7 @@ from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.fetch import DataFetchError
 from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import RawTask
+from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.requests import get_model_num_params
 
 
@@ -420,10 +421,13 @@ async def _finalize_task_status_from_evaluations(task: AnyTypeRawTask, config: C
     return True
 
 
-async def _record_quant_evaluation_error(task: AnyTypeRawTask, hotkeys: list[str], error: BaseException, config: Config) -> None:
-    """A quant evaluation error that is not the miner's: an unattached boss-round seed retries at seed time and is then parked
-    for the boss round (boss_seed_eval); any other row is re-queued, counted and eventually held (eval_infra_errors)."""
-    if await boss_seed_eval.retry_seed_time_exception(task, hotkeys, error, config):
+async def _record_evaluation_error_not_the_miners(
+    task: AnyTypeRawTask, hotkeys: list[str], error: BaseException, config: Config
+) -> None:
+    """An evaluation error that is not the miner's (evaluation_errors_are_never_the_miners): on a quant task an unattached
+    boss-round seed retries at seed time and is then parked for the boss round (boss_seed_eval); any other row is
+    re-queued, counted and eventually held (eval_infra_errors)."""
+    if task.task_type in QUANT_TASK_TYPES and await boss_seed_eval.retry_seed_time_exception(task, hotkeys, error, config):
         return
     await record_infra_error(task, hotkeys, error, config)
 
@@ -468,11 +472,11 @@ async def _evaluate_and_update_hotkeys(task: AnyTypeRawTask, hotkeys: list[str],
         logger.info(f"PvP eval incomplete for task {task.task_id}: {e} — resetting to pending for retry")
         await tasks_sql.update_task_evaluations_status(task.task_id, hotkeys, "pending", config.psql_db)
     except EvaluationRetryableError as e:
-        if task.task_type in QUANT_TASK_TYPES and not isinstance(e, EvaluationCapacityUnavailable):
+        if evaluation_errors_are_never_the_miners(task) and not isinstance(e, EvaluationCapacityUnavailable):
             # EvaluationInfraError, a pod that never became ready (otherwise a crash-looping evaluator would start a paid pod
             # every cycle forever), or a backend's own retryable failure (a deployment whose deletion it cannot verify).
             # The counted path also clears the rows' GPU count, so the next attempt launches a fresh deployment.
-            await _record_quant_evaluation_error(task, hotkeys, e, config)
+            await _record_evaluation_error_not_the_miners(task, hotkeys, e, config)
             return
         # Waiting for a GPU is the queue, not an error: re-queued, never counted.
         logger.info(f"Evaluation retryable for task {task.task_id}: {e} — resetting to pending for retry")
@@ -480,9 +484,9 @@ async def _evaluate_and_update_hotkeys(task: AnyTypeRawTask, hotkeys: list[str],
         await tasks_sql.clear_task_evaluation_deployments(task.task_id, hotkeys, config.psql_db)
     except Exception as e:
         logger.error(f"Error evaluating pending pairs for task {task.task_id}: {e}", exc_info=True)
-        if task.task_type in QUANT_TASK_TYPES:
+        if evaluation_errors_are_never_the_miners(task):
             # Miner faults come back as results, never as exceptions: whatever escaped is infrastructure or our code.
-            await _record_quant_evaluation_error(task, hotkeys, e, config)
+            await _record_evaluation_error_not_the_miners(task, hotkeys, e, config)
             return
         await notify_evaluation_exception(
             config,

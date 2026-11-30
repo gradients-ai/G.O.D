@@ -146,6 +146,8 @@ async def run_text_task_prep(
         task.field_system = cst.STANDARD_SYSTEM_COLUMN if task.field_system else None
     elif isinstance(task, GrpoRawTask):
         task.field_prompt = cst.STANDARD_GRPO_PROMPT_COLUMN
+        # Prep renames the extra column (prep fails when it is named but missing). The rollout and SFT columns keep their names.
+        task.extra_column = cst.STANDARD_GRPO_EXTRA_COLUMN if task.extra_column else None
 
     logger.info("Data creation is complete - now time to find some miners")
     return task

@@ -15,6 +15,7 @@ from core.constants.environments import TrainingStartPoint
 from core.constants.training import YARN_VALID_FACTORS
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import FileFormat
+from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import ImageTextPair
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.image_models import ImageModelType
@@ -142,6 +143,41 @@ class GrpoRawTask(RawTask):
         return self
 
 
+def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
+    """Whether a GRPO task can only be scored per model (evaluators/grpo_absolute.py), never by the within-batch evaluator.
+
+    True for a task whose train file carries rollouts or reference traces (the Affine GRPO task): it is built for the
+    per-model evaluator's image and settings, and cross-repo normalisation on the text image would score it wrongly.
+    Every GRPO dispatch entry point routes such a task to the absolute path whatever its caller asked for, and the
+    within-batch functions refuse it.
+    """
+    return bool(dataset_type.field_rollouts or dataset_type.field_sft)
+
+
+def evaluation_errors_are_never_the_miners(task: RawTask) -> bool:
+    """Whether an evaluation error on this task (anything but the evaluator's own RepoEvaluationFailed about a repo) is
+    always ours: re-queued, counted and finally held (validator/lifecycle/eval_infra_errors.py), never scored as the
+    miner's failure.
+
+    True for quant tasks and for GRPO tasks that require absolute scoring, whose evaluators report every task-level and
+    infrastructure problem as an evaluation error. Other evaluators can still report a miner's fault as an exception.
+    """
+    if task.task_type in QUANT_TASK_TYPES:
+        return True
+    return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
+        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
+    )
+
+
+def refuse_within_batch_grpo(dataset_type: GrpoDatasetType) -> None:
+    """Raise when the within-batch GRPO evaluator is handed a task that requires absolute scoring."""
+    if grpo_requires_absolute_scoring(dataset_type):
+        raise ValueError(
+            "This GRPO task has rollout or SFT columns and requires absolute scoring "
+            "(evaluators/grpo_absolute.py on the GRPO evaluator image); the within-batch evaluator refuses it"
+        )
+
+
 class EnvRawTask(RawTask):
     """
     Environment task data as stored in the database. It expand the RawTask with fields from the EnvTask table.
@@ -235,7 +271,9 @@ class ContinuousChunk(BaseModel):
 
 class AffineGrpoBuildReport(BaseModel):
     """The content service's report on one Affine GRPO build, by the names the service gives its counts. Task creation checks
-    the two required counts against floors; the rest are logged."""
+    the two required counts against floors; the rest are logged. Fields the service adds later are ignored, not refused."""
+
+    model_config = ConfigDict(extra="ignore")
 
     test_rows: int = Field(ge=0, description="Test prompts after excluding anchors, withdrawn and in-train ids")
     prompts_mixed_rewards: int = Field(ge=0, description="Train prompts whose rollouts have both passing and failing rewards")
@@ -258,8 +296,11 @@ class AffineGrpoBuild(BaseModel):
     """
 
     build_id: int
-    built_at: datetime
-    ds: str = Field(description="Label for the task's ds field, e.g. affine-grpo:r000200:b95; never a url")
+    built_at: datetime = Field(description="When the service built this data; informational, a current build can be old")
+    checked_at: datetime = Field(
+        description="When the service's worker last confirmed this is still the newest build possible; built_at when fresh"
+    )
+    ds: str = Field(description="Label for the task's ds field, e.g. affine-grpo:r000200:b95:build17; never a url")
     affine_round: str
     n_batches: int = Field(ge=0)
     train_s3_url: str = Field(min_length=1, repr=False)

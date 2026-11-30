@@ -33,6 +33,8 @@ from validator.evaluation.result_processing import process_evaluation_results
 from validator.evaluation.result_processing import require_grpo_absolute_outputs
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
+from validator.tasks.models import grpo_requires_absolute_scoring
+from validator.tasks.models import refuse_within_batch_grpo
 
 
 logger = get_logger(__name__)
@@ -159,7 +161,8 @@ async def run_evaluation_basilica_text(
     absolute_scoring: bool = False,
 ) -> DockerEvaluationResults:
     """absolute_scoring (GRPO only) scores each repo on its own with evaluators/grpo_absolute.py instead of the
-    within-batch evaluator; see run_evaluation_basilica_grpo_absolute. Ignored for the other dataset types."""
+    within-batch evaluator; see run_evaluation_basilica_grpo_absolute. Ignored for the other dataset types. A GRPO task
+    that requires absolute scoring (grpo_requires_absolute_scoring) is scored that way whatever the flag says."""
     deployment_ids_by_repo = {}
     db_deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
         lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
@@ -174,6 +177,9 @@ async def run_evaluation_basilica_text(
     elif isinstance(dataset_type, DpoDatasetType):
         command = ["python", "-m", "validator.evaluation.evaluators.dpo"]
     elif isinstance(dataset_type, GrpoDatasetType):
+        if not absolute_scoring and grpo_requires_absolute_scoring(dataset_type):
+            logger.warning(f"Task {task_id}: GRPO task with rollout or SFT columns; scoring it absolutely though not requested")
+            absolute_scoring = True
         if absolute_scoring:
             return await run_evaluation_basilica_grpo_absolute(
                 dataset,
@@ -459,6 +465,7 @@ async def run_evaluation_basilica_grpo(
     psql_db: PSQLDB | None = None,
     deployment_ids_by_repo: dict[str, str | dict[str, str]] | None = None,
 ) -> DockerEvaluationResults:
+    refuse_within_batch_grpo(dataset_type)
     deployment_ids_by_repo = deployment_ids_by_repo or {}
     db_deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
         lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
