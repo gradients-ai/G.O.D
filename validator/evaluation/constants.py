@@ -43,7 +43,7 @@ GRPO_EVAL_SAMPLES_PER_PROMPT = 4
 GRPO_EVAL_TEMPERATURE = 1.0
 GRPO_EVAL_TOP_P = 0.95
 GRPO_EVAL_TOP_K = 20
-GRPO_EVAL_MAX_NEW_TOKENS = 8192
+GRPO_EVAL_MAX_NEW_TOKENS = 32768
 GRPO_EVAL_ENABLE_THINKING = True
 # Kept in the completion text so the reasoning split sees </think> even when a tokenizer marks it special.
 GRPO_EVAL_SKIP_SPECIAL_TOKENS = False
@@ -66,7 +66,7 @@ GRPO_EVAL_GRADING_CHUNK_ROWS = 8
 # show, so the cap also keeps oversubscription there at 2x.
 GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 1,000 prompts x 4 samples
-# of up to 8,192 tokens). On timeout the process tree is killed and the repo gets an evaluation error, so a hung vLLM
+# of up to GRPO_EVAL_MAX_NEW_TOKENS tokens). On timeout the process tree is killed and the repo gets an evaluation error, so a hung vLLM
 # engine cannot hold the pod until the backend kills it and lose the result. 90 min leaves 30 min of Runpod's 2 h
 # EVAL_RUNPOD_MAX_DURATION_SECONDS (the tighter backend; Basilica's EVAL_BASILICA_TIMEOUT is 4 h) for pod start, the
 # dataset download and self-test before, and grading and writing the result after. Whether generation fits in it is

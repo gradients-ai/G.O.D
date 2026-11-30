@@ -108,7 +108,7 @@ def test_settings_are_the_plan_constants():
         1.0,
         0.95,
         20,
-        8192,
+        32768,
     )
     assert settings.enable_thinking is True
     assert settings.seed_rule == vcst.GRPO_EVAL_SEED_RULE

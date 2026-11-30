@@ -113,7 +113,7 @@ def test_four_samples_per_prompt_are_asked_for_with_the_task_system_prompt():
 
     (job,) = generate.jobs
     assert job.settings.samples_per_prompt == vcst.GRPO_EVAL_SAMPLES_PER_PROMPT == 4
-    assert job.settings.max_new_tokens == 8192
+    assert job.settings.max_new_tokens == 32768
     assert (job.repo, job.original_model, job.prompts, job.system_prompt, job.seed_key) == (
         REPO,
         BASE,

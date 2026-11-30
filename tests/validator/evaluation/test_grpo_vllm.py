@@ -78,7 +78,7 @@ def test_one_request_per_sample_with_its_seed_and_the_task_settings(grpo_vllm):
     assert [p.prompt_token_ids for p in prompts] == [[1, 2], [1, 2]]
     assert [p.seed for p in params] == [100, 101]
     assert {(p.n, p.temperature, p.top_p, p.top_k, p.max_tokens, p.skip_special_tokens) for p in params} == {
-        (1, 1.0, 0.95, 20, 8192, False)
+        (1, 1.0, 0.95, 20, 32768, False)
     }
     assert params[0].stop_token_ids == [7]
     assert [(s.text, s.capped) for s in samples] == [("out-100", False), ("out-101", True)]
