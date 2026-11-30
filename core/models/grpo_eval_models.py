@@ -24,10 +24,17 @@ class GrpoEvalReport(BaseModel):
     samples_per_prompt: int = Field(..., ge=1)
     capped_rate: float = Field(..., ge=0, le=1, description="Share of samples that stopped at the token cap")
     empty_answer_rate: float = Field(
-        ..., ge=0, le=1, description="Share of samples whose text after the reasoning block is empty"
+        ...,
+        ge=0,
+        le=1,
+        description=(
+            "Share of samples whose graded text (after the last </think>, or the whole completion) is empty or whitespace"
+        ),
+    )
+    clipped_reward_rate: float = Field(
+        default=0.0,
+        ge=0,
+        le=1,
+        description="Share of raw rewards (one per sample and reward function) outside [0, 1], clipped before weighting",
     )
     generation: GrpoGenerationSettings
-    vector_withheld_reason: str | None = Field(
-        default=None,
-        description="Why per_example_losses is absent: weights not summing to 1, or a sample score outside [0, 1]",
-    )

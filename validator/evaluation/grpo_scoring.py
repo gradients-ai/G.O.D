@@ -1,17 +1,34 @@
 """GRPO absolute scoring: from graded samples to the result, and the eval-set fingerprint. No torch or vLLM.
 
-A sample's score is the sum over the task's reward functions of weight x raw reward. The scalar (eval_loss) is the mean
-sample score, higher is better, as every GRPO score is. The per-prompt vector is 1 - each prompt's mean sample score,
-lower is better, as the paired comparison reads every vector. It is emitted only when the weights sum to 1 and every
-sample score is in [0, 1], the range the paired comparison's thresholds assume.
+A sample's score is the weighted mean of the task's reward functions' rewards, each reward first clipped to [0, 1]:
+sum over functions of (weight / sum of weights) x clip(raw reward). The scalar (eval_loss) is the mean sample score,
+higher is better, as every GRPO score is. The per-prompt vector is 1 - each prompt's mean sample score, lower is better,
+as the paired comparison reads every vector. Sample scores are therefore always in [0, 1], the scale the crown rule's
+absolute-point thresholds assume, and the vector is always emitted.
+
+Why rescale rather than refuse. The weights and the reward functions belong to the task, not to the submission, so
+nothing about them may become a miner's failed evaluation, and an evaluation error would never resolve: the function
+returns the same values on every retry.
+
+- Weights are divided by their sum. That is an order-preserving rescale by one constant per task, identical for every
+  repo on the task, so no comparison changes; it only puts the score on the [0, 1] scale. Weights that cannot be
+  normalised (non-finite, any negative, or a sum <= 0) are refused by the self-test before any model is loaded.
+- Raw rewards are clipped to [0, 1] before weighting, and the clipped share is reported (grpo.clipped_reward_rate).
+  Clipping is deterministic and model-independent, so every repo on the task is treated identically. It is a lossy
+  map: a function whose rewards mostly fall outside [0, 1] (the synthetic templates' -abs(target - metric) and
+  sign x metric rewards) loses its signal, and its tasks need bounded rewards before they are scored this way.
+
+final_raw_rewards are the means of the unclipped raw rewards (a diagnostic); final_weighted_rewards are the means of
+normalised weight x clipped reward, so they sum to eval_loss. The results keys format each function's weight as the
+task gives it, as the within-batch evaluator writes them.
 """
 
 import json
+import math
 from collections.abc import Iterator
 
 from pydantic import BaseModel
 
-import validator.evaluation.constants as vcst
 from core.models.grpo_eval_models import GrpoEvalReport
 from core.models.grpo_eval_models import GrpoGenerationSettings
 from core.models.reward_models import RewardFunction
@@ -22,10 +39,12 @@ from validator.evaluation.grpo_generation import reward_function_hash
 
 class GrpoScore(BaseModel):
     eval_loss: float
-    per_example_losses: list[float] | None
-    vector_withheld_reason: str | None
+    per_example_losses: list[float]
     final_raw_rewards: dict[str, float]
     final_weighted_rewards: dict[str, float]
+    # Raw rewards outside [0, 1], clipped before weighting, out of every (sample, function) reward.
+    clipped_rewards: int
+    clipped_reward_rate: float
 
 
 class GrpoEvalSuccess(BaseModel):
@@ -33,7 +52,7 @@ class GrpoEvalSuccess(BaseModel):
 
     is_finetune: bool
     eval_loss: float
-    per_example_losses: list[float] | None
+    per_example_losses: list[float]
     eval_set_fingerprint: str
     final_raw_rewards: dict[str, float]
     final_weighted_rewards: dict[str, float]
@@ -45,43 +64,56 @@ def _mean(values: list[float]) -> float:
     return sum(values) / len(values)
 
 
-def vector_withheld_reason(weights: list[float], sample_scores: list[list[float]]) -> str | None:
-    """Why the per-prompt vector cannot be emitted, or None when it can."""
-    weight_sum = sum(weights)
-    if abs(weight_sum - 1.0) > vcst.GRPO_EVAL_WEIGHT_SUM_TOLERANCE:
-        return f"reward weights sum to {weight_sum:.6g}, not 1"
-    tolerance = vcst.GRPO_EVAL_SCORE_RANGE_TOLERANCE
-    outside = [score for row in sample_scores for score in row if score < -tolerance or score > 1.0 + tolerance]
-    if outside:
-        return f"{len(outside)} sample scores outside [0, 1] (first {outside[0]:.6g})"
-    return None
+def normalised_weights(weights: list[float]) -> list[float]:
+    """The task's weights divided by their sum. ValueError when they cannot be: none, non-finite, negative, or a sum <= 0."""
+    if not weights:
+        raise ValueError("the task has no reward weights")
+    if any(not math.isfinite(weight) for weight in weights):
+        raise ValueError(f"reward weights must be finite, got {weights}")
+    if any(weight < 0 for weight in weights):
+        raise ValueError(f"reward weights must not be negative, got {weights}")
+    total = sum(weights)
+    if total <= 0:
+        raise ValueError(f"reward weights must sum to more than 0, got {weights}")
+    return [weight / total for weight in weights]
+
+
+def clip_reward(reward: float) -> float:
+    return min(1.0, max(0.0, reward))
 
 
 def aggregate(raw_rewards: list[list[list[float]]], names: list[str], weights: list[float]) -> GrpoScore:
-    """raw_rewards[row][sample][function] to the score. Every row must have at least one sample."""
+    """raw_rewards[row][sample][function] to the score. Every row must have at least one sample.
+
+    weights are the task's weights as given; they are normalised here (ValueError when they cannot be).
+    """
     if not raw_rewards or any(not samples for samples in raw_rewards):
         raise ValueError("every prompt needs at least one graded sample")
     if any(len(rewards) != len(weights) for samples in raw_rewards for rewards in samples):
         raise ValueError("every sample needs one reward per reward function")
+    applied = normalised_weights(weights)
 
-    sample_scores = [[sum(w * r for w, r in zip(weights, rewards)) for rewards in samples] for samples in raw_rewards]
+    sample_scores = [
+        [sum(w * clip_reward(r) for w, r in zip(applied, rewards)) for rewards in samples] for samples in raw_rewards
+    ]
     all_scores = [score for row in sample_scores for score in row]
-    reason = vector_withheld_reason(weights, sample_scores)
-    per_example_losses = None if reason is not None else [1.0 - _mean(row) for row in sample_scores]
+    all_rewards = [reward for samples in raw_rewards for rewards in samples for reward in rewards]
+    clipped = sum(1 for reward in all_rewards if reward != clip_reward(reward))
 
     final_raw_rewards = {}
     final_weighted_rewards = {}
-    for index, (name, weight) in enumerate(zip(names, weights)):
+    for index, (name, weight) in enumerate(zip(names, applied)):
         function_rewards = [rewards[index] for samples in raw_rewards for rewards in samples]
         final_raw_rewards[name] = _mean(function_rewards)
-        final_weighted_rewards[name] = _mean([weight * reward for reward in function_rewards])
+        final_weighted_rewards[name] = _mean([weight * clip_reward(reward) for reward in function_rewards])
 
     return GrpoScore(
         eval_loss=_mean(all_scores),
-        per_example_losses=per_example_losses,
-        vector_withheld_reason=reason,
+        per_example_losses=[1.0 - _mean(row) for row in sample_scores],
         final_raw_rewards=final_raw_rewards,
         final_weighted_rewards=final_weighted_rewards,
+        clipped_rewards=clipped,
+        clipped_reward_rate=clipped / len(all_rewards),
     )
 
 
@@ -118,7 +150,7 @@ def grpo_eval_set_fingerprint(
 
 
 def build_report(
-    n_prompts: int, settings: GrpoGenerationSettings, capped: list[bool], answers: list[str], withheld: str | None
+    n_prompts: int, settings: GrpoGenerationSettings, capped: list[bool], answers: list[str], clipped_reward_rate: float
 ) -> GrpoEvalReport:
     """capped and answers are flat over every sample."""
     n_samples = len(capped)
@@ -127,6 +159,6 @@ def build_report(
         samples_per_prompt=settings.samples_per_prompt,
         capped_rate=sum(capped) / n_samples if n_samples else 0.0,
         empty_answer_rate=sum(1 for answer in answers if not answer.strip()) / n_samples if n_samples else 0.0,
+        clipped_reward_rate=clipped_reward_rate,
         generation=settings,
-        vector_withheld_reason=withheld,
     )

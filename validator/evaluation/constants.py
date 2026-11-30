@@ -51,15 +51,29 @@ GRPO_EVAL_SKIP_SPECIAL_TOKENS = False
 # of the eval-set fingerprint, so changing the rule changes the fingerprint.
 GRPO_EVAL_SEED_RULE = "int(sha256(f'{seed_key}:{row_index}:{sample_index}').hexdigest()[:12], 16)"
 GRPO_EVAL_SEED_HEX_CHARS = 12
-# Tag that closes a reasoning block; the reward functions grade the text after it.
+# Reasoning tags. Reward functions grade the text after the LAST close tag, or the whole completion when it has none
+# (grpo_generation.answer_text), the content service's rule for the training rollouts.
 GRPO_REASONING_OPEN_TAG = "<think>"
 GRPO_REASONING_CLOSE_TAG = "</think>"
-# Sample scores and the per-prompt vector assume rewards in [0, 1] and weights summing to 1, within these tolerances.
-GRPO_EVAL_WEIGHT_SUM_TOLERANCE = 1e-6
-GRPO_EVAL_SCORE_RANGE_TOLERANCE = 1e-9
 # Rows graded per worker task; reward functions run in the main thread of worker processes (math-verify's timeouts use
 # signals, which only work there), never in threads.
 GRPO_EVAL_GRADING_CHUNK_ROWS = 8
+# Most grading worker processes, further bounded by the CPUs this process may run on and by the number of chunks. Each
+# worker imports the reward functions' libraries (sympy and math-verify, a few hundred MB each). The math reward takes
+# about 0.5 ms per sample on simple answers (measured on one core), so 4,000 samples are seconds of work and only slow
+# expressions, each bounded by math-verify's own timeout, need parallelism; 8 workers cover that without a process per
+# core on a large host. Basilica eval containers get EVAL_BASILICA_CPU (4) CPUs by quota, which CPU affinity does not
+# show, so the cap also keeps oversubscription there at 2x.
+GRPO_EVAL_MAX_GRADING_PROCESSES = 8
+# Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 1,000 prompts x 4 samples
+# of up to 8,192 tokens). On timeout the process tree is killed and the repo gets an evaluation error, so a hung vLLM
+# engine cannot hold the pod until the backend kills it and lose the result. 90 min leaves 30 min of Runpod's 2 h
+# EVAL_RUNPOD_MAX_DURATION_SECONDS (the tighter backend; Basilica's EVAL_BASILICA_TIMEOUT is 4 h) for pod start, the
+# dataset download and self-test before, and grading and writing the result after. Whether generation fits in it is
+# measured by the replay; if it does not, this and the backend limits rise together.
+GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 5400
+# Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS (checked by a test).
+GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1800
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
 # Results-file key the base model's result is written under when GRPO_SCORE_BASE_MODEL=1, next to the repos' results.

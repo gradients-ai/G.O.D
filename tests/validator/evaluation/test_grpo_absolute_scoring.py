@@ -1,5 +1,8 @@
 import json
-import subprocess
+import os
+import sys
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -11,6 +14,7 @@ from core.models.payload_models import DockerEvaluationResults
 from core.models.payload_models import EvaluationResultText
 from core.models.reward_models import RewardFunction
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
+from validator.evaluation.errors import EvaluationInfraError
 from validator.evaluation.errors import RepoEvaluationFailed
 from validator.evaluation.evaluators import grpo_absolute
 from validator.evaluation.evaluators import quant
@@ -24,6 +28,7 @@ from validator.evaluation.grpo_rewards import grade_in_workers
 from validator.evaluation.grpo_rewards import load_reward_functions
 from validator.evaluation.result_processing import process_evaluation_results
 from validator.evaluation.result_processing import require_grpo_absolute_outputs
+from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
 BASE = "org/base"
@@ -74,10 +79,10 @@ def _output(samples: list[list[GrpoSample]], opens=None) -> GrpoGenerationOutput
     )
 
 
-# Row 0: 3 of 4 samples right; row 1: 1 of 4 right, and its last sample hit the cap while still thinking.
+# Row 0: 3 of 4 samples right; row 1: 1 of 4 right, and its last sample hit the cap while still thinking about "7".
 SAMPLES = [
     [_sample("10"), _sample("10"), _sample("10"), _sample("9")],
-    [_sample("11"), _sample("0"), _sample("0"), GrpoSample(text="<think>11 is the answer", capped=True)],
+    [_sample("11"), _sample("0"), _sample("0"), GrpoSample(text="<think>7 is the answer", capped=True)],
 ]
 
 
@@ -130,11 +135,11 @@ def test_scalar_is_the_mean_sample_score_and_the_vector_one_minus_the_prompt_mea
     assert len(result["eval_set_fingerprint"]) == 32
     report = result["grpo"]
     assert (report["n_prompts"], report["samples_per_prompt"]) == (2, 4)
-    # The capped sample was cut off inside its reasoning block: its answer is empty and it scores 0 although "11"
-    # appears in its thinking.
+    # The capped sample was cut off inside its reasoning block: it is graded on its whole text, which is not empty.
     assert report["capped_rate"] == pytest.approx(1 / 8)
-    assert report["empty_answer_rate"] == pytest.approx(1 / 8)
-    assert report["vector_withheld_reason"] is None
+    assert report["empty_answer_rate"] == 0.0
+    assert report["clipped_reward_rate"] == 0.0
+    assert "vector_withheld_reason" not in report
     assert report["generation"]["enable_thinking"] is True
 
 
@@ -152,44 +157,95 @@ def test_result_parses_and_passes_the_dispatchers_completeness_check():
     assert processed.base_model_params_count == 7
 
 
-def test_vector_is_withheld_when_a_sample_score_leaves_zero_one():
+def test_rewards_outside_zero_one_are_clipped_and_the_vector_is_still_emitted():
     result, _ = _evaluate(_dataset_type((ANSWER_FN, 0.5), (DOUBLE_FN, 0.5)), _output(SAMPLES))
 
-    # Sample scores are 0.5 * answer + 0.5 * 2: 1.5 for a right sample.
-    assert result["eval_loss"] == pytest.approx(0.5 * 0.5 + 1.0)
-    assert result["per_example_losses"] is None
-    assert "outside [0, 1]" in result["grpo"]["vector_withheld_reason"]
+    # DOUBLE_FN's 2.0 is clipped to 1.0: sample scores are 0.5 * answer + 0.5.
+    assert result["eval_loss"] == pytest.approx(0.5 * 0.5 + 0.5)
+    assert result["per_example_losses"] == pytest.approx([1 - (0.5 * 3 / 4 + 0.5), 1 - (0.5 * 1 / 4 + 0.5)])
+    assert result["grpo"]["clipped_reward_rate"] == pytest.approx(0.5)
+    assert result["final_raw_rewards"]["reward_func_1_weight_0.50"] == pytest.approx(2.0)
+    assert sum(result["final_weighted_rewards"].values()) == pytest.approx(result["eval_loss"])
     processed = require_grpo_absolute_outputs(process_evaluation_results({REPO: result}))
-    assert isinstance(processed.results[REPO], RepoEvaluationFailed)
-    assert "outside [0, 1]" in str(processed.results[REPO])
+    assert isinstance(processed.results[REPO], EvaluationResultText)
 
 
-def test_vector_is_withheld_when_weights_do_not_sum_to_one():
-    result, _ = _evaluate(_dataset_type((ANSWER_FN, 0.5)), _output(SAMPLES))
+@pytest.mark.parametrize("weight", [2.0, 0.3, 0.5])
+def test_a_weight_that_does_not_sum_to_one_is_normalised_not_charged_to_the_miner(weight):
+    reference, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(SAMPLES))
+    result, _ = _evaluate(_dataset_type((ANSWER_FN, weight)), _output(SAMPLES))
 
-    assert result["eval_loss"] == pytest.approx(0.25)
-    assert result["per_example_losses"] is None
-    assert "sum to 0.5" in result["grpo"]["vector_withheld_reason"]
+    assert result["eval_loss"] == pytest.approx(reference["eval_loss"])
+    assert result["per_example_losses"] == pytest.approx(reference["per_example_losses"])
+    # The results keys and the weights entry keep the task's weight as given.
+    assert result["weights"] == {f"reward_func_0_weight_{weight:.2f}": weight}
+    processed = require_grpo_absolute_outputs(process_evaluation_results({REPO: result}))
+    assert isinstance(processed.results[REPO], EvaluationResultText)
 
 
-def test_a_reward_function_raising_fails_the_repo_instead_of_scoring_zero():
+def test_two_functions_weighted_two_and_two_score_as_half_and_half():
+    reference, _ = _evaluate(_dataset_type((ANSWER_FN, 0.5), (ANSWER_FN, 0.5)), _output(SAMPLES))
+    result, _ = _evaluate(_dataset_type((ANSWER_FN, 2.0), (ANSWER_FN, 2.0)), _output(SAMPLES))
+
+    assert result["eval_loss"] == pytest.approx(reference["eval_loss"])
+    assert result["per_example_losses"] == pytest.approx(reference["per_example_losses"])
+
+
+RETURNS_SHORT_ON_BAD = """def short_reward(completions, **kwargs):
+    if any("bad" in c for c in completions):
+        return [1.0]
+    return [1.0 for _ in completions]
+"""
+RETURNS_NAN_ON_BAD = """def nan_reward(completions, **kwargs):
+    return [float("nan") if "bad" in c else 1.0 for c in completions]
+"""
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        (RAISES_ON_BAD, "raised ValueError: cannot grade this"),
+        (RETURNS_SHORT_ON_BAD, "returned 1 values"),
+        (RETURNS_NAN_ON_BAD, "non-finite"),
+    ],
+)
+def test_a_reward_function_failing_on_a_repos_answers_is_an_evaluation_error_not_the_miners(source, message):
     samples = [[_sample("10")] * 4, [_sample("bad")] * 4]
 
-    result, _ = _evaluate(_dataset_type((RAISES_ON_BAD, 1.0)), _output(samples))
+    result, _ = _evaluate(_dataset_type((source, 1.0)), _output(samples))
 
-    assert isinstance(result, str)
-    assert result == "reward function reward_func_0_weight_1.00 raised ValueError: cannot grade this"
-    assert isinstance(process_evaluation_results({REPO: result}).results[REPO], RepoEvaluationFailed)
+    assert isinstance(result, dict) and set(result) == {EVALUATION_ERROR_RESULT_KEY}
+    assert message in result[EVALUATION_ERROR_RESULT_KEY]
+    processed = process_evaluation_results({REPO: result}).results[REPO]
+    assert isinstance(processed, EvaluationInfraError)
+    assert not isinstance(processed, RepoEvaluationFailed)
 
 
-def test_a_prompt_that_opens_the_reasoning_block_is_split_with_it():
+def test_whether_the_prompt_opened_the_reasoning_block_does_not_change_what_is_graded():
     samples = [[GrpoSample(text="10", capped=True)] * 4, [GrpoSample(text="x</think>11", capped=False)] * 4]
 
-    result, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(samples, opens=[True, True]))
+    opened, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(samples, opens=[True, True]))
+    not_opened, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(samples, opens=[False, False]))
 
-    # Row 0 never closed the block the template opened, so it has no answer.
-    assert result["per_example_losses"] == [1.0, 0.0]
-    assert result["grpo"]["empty_answer_rate"] == 0.5
+    # Row 0 never closed a block: graded on its whole text.
+    assert opened["per_example_losses"] == not_opened["per_example_losses"] == [0.0, 0.0]
+    assert opened["grpo"]["empty_answer_rate"] == 0.0
+
+
+def test_a_box_written_in_unfinished_reasoning_counts_with_the_math_reward(monkeypatch):
+    stand_in = types.ModuleType("math_verify")
+    stand_in.parse = lambda text: [text[len("\\boxed{") : -1]]
+    stand_in.verify = lambda gold, predicted: gold == predicted
+    monkeypatch.setitem(sys.modules, "math_verify", stand_in)
+    dataset_type = _dataset_type((math_answer_reward_function().reward_func, 1.0))
+    samples = [
+        [GrpoSample(text="<think>so it is \\boxed{10}", capped=True)] * 4,
+        [GrpoSample(text="<think>maybe \\boxed{11}</think>no, \\boxed{12}", capped=False)] * 4,
+    ]
+
+    result, _ = _evaluate(dataset_type, _output(samples))
+
+    assert result["per_example_losses"] == [0.0, 1.0]
 
 
 @pytest.mark.parametrize(
@@ -215,7 +271,7 @@ def test_a_wrong_sample_count_is_an_evaluation_error():
 
 
 def test_a_generation_process_that_wrote_nothing_is_an_evaluation_error(monkeypatch):
-    monkeypatch.setattr(grpo_absolute.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, returncode=-9))
+    monkeypatch.setattr(grpo_absolute, "run_process_tree", lambda command, timeout_seconds: -9)
     job = GrpoGenerationJob(
         repo=REPO, original_model=BASE, prompts=["Q"], seed_key="t", settings=grpo_absolute.generation_settings()
     )
@@ -228,12 +284,13 @@ def test_a_generation_process_that_wrote_nothing_is_an_evaluation_error(monkeypa
 
 
 def test_generation_output_written_by_the_process_is_read_back(monkeypatch):
-    def fake_run(command, check):
+    def fake_run(command, timeout_seconds):
         Path(command[-1]).write_text(_output(SAMPLES).model_dump_json())
         assert json.loads(Path(command[-2]).read_text())["repo"] == REPO
-        return subprocess.CompletedProcess(command, returncode=0)
+        assert timeout_seconds == vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS
+        return 0
 
-    monkeypatch.setattr(grpo_absolute.subprocess, "run", fake_run)
+    monkeypatch.setattr(grpo_absolute, "run_process_tree", fake_run)
     job = GrpoGenerationJob(
         repo=REPO, original_model=BASE, prompts=["Q0", "Q1"], seed_key="t", settings=grpo_absolute.generation_settings()
     )
@@ -249,7 +306,124 @@ def test_self_test_fails_before_any_model_when_a_function_cannot_run():
         grpo_absolute.self_test(dataset_type.reward_functions, rows, dataset_type, processes=0)
 
 
-def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, generate=None):
+@pytest.mark.parametrize("weights", [(0.0, 0.0), (float("inf"), 1.0)])
+def test_self_test_fails_before_any_model_when_the_weights_cannot_be_normalised(weights):
+    dataset_type = _dataset_type((ANSWER_FN, 1.0), (ANSWER_FN, 1.0))
+    for function, weight in zip(dataset_type.reward_functions, weights):
+        function.reward_weight = weight
+    rows = rows_from_records(RECORDS, dataset_type)
+
+    with pytest.raises(grpo_absolute.GrpoSelfTestFailed, match="reward weights"):
+        grpo_absolute.self_test(dataset_type.reward_functions, rows, dataset_type, processes=0)
+
+
+def test_self_test_grades_an_empty_answer_in_a_worker_before_any_model():
+    # Validates on the rows' prompts, then fails on "" (an empty completion, or one that ends on </think>).
+    source = """def empty_hating_reward(completions, **kwargs):
+    if any(not c for c in completions):
+        raise ValueError("empty answer")
+    return [1.0 for _ in completions]
+"""
+    dataset_type = _dataset_type((source, 1.0))
+    rows = rows_from_records(RECORDS, dataset_type)
+
+    with pytest.raises(grpo_absolute.GrpoSelfTestFailed, match="empty answer"):
+        grpo_absolute.self_test(dataset_type.reward_functions, rows, dataset_type, processes=1)
+
+
+@pytest.mark.parametrize(
+    "n_chunks,cpus,expected",
+    [
+        (125, 192, vcst.GRPO_EVAL_MAX_GRADING_PROCESSES),
+        (125, 3, 3),
+        (2, 192, 2),
+        (0, 192, 1),
+        (125, 0, 1),
+    ],
+)
+def test_grading_processes_are_bounded_by_the_cap_the_cpus_and_the_chunks(n_chunks, cpus, expected):
+    assert grpo_absolute.grading_processes(n_chunks, cpus) == expected
+
+
+def test_available_cpus_follow_the_affinity_mask(monkeypatch):
+    monkeypatch.setattr(grpo_absolute.os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
+    monkeypatch.setattr(grpo_absolute.os, "cpu_count", lambda: 192)
+
+    assert grpo_absolute.available_cpus() == 3
+
+
+def test_main_grades_with_the_bounded_process_count(monkeypatch, tmp_path):
+    seen = []
+
+    def grade(functions, rows, chunks, processes):
+        seen.append(processes)
+        return grade_in_workers(functions, rows, chunks, processes=0)
+
+    monkeypatch.setattr(grpo_absolute, "available_cpus", lambda: 192)
+    _run_main(monkeypatch, tmp_path, _dataset_type((ANSWER_FN, 1.0)), [REPO], grade=grade)
+
+    # The self-test grades with one worker; the repo's 2 rows are one chunk, so one worker, not one per CPU.
+    assert seen == [1, 1]
+
+
+def test_the_generation_timeout_fires_before_either_backend_kills_the_pod():
+    backend_limit = min(vcst.EVAL_RUNPOD_MAX_DURATION_SECONDS, vcst.EVAL_BASILICA_TIMEOUT)
+    assert vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS + vcst.GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS <= backend_limit
+
+
+def test_a_process_past_its_timeout_is_killed_with_its_children(tmp_path):
+    child_pid_file = tmp_path / "child.pid"
+    # The parent starts a child that would outlive it, then both hang.
+    script = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+
+    returncode = grpo_absolute.run_process_tree([sys.executable, "-c", script], timeout_seconds=2)
+
+    assert returncode is None
+    assert time.monotonic() - started < 30
+    child_pid = int(child_pid_file.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and _alive(child_pid):
+        time.sleep(0.05)
+    assert not _alive(child_pid)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A killed child whose parent is gone is reaped by init; a zombie still answers kill(0) until then.
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().split(")")[-1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def test_a_process_that_finishes_in_time_returns_its_status():
+    assert grpo_absolute.run_process_tree([sys.executable, "-c", "raise SystemExit(3)"], timeout_seconds=30) == 3
+
+
+def test_a_generation_that_times_out_is_an_evaluation_error(monkeypatch):
+    monkeypatch.setattr(grpo_absolute, "run_process_tree", lambda command, timeout_seconds: None)
+    job = GrpoGenerationJob(
+        repo=REPO, original_model=BASE, prompts=["Q"], seed_key="t", settings=grpo_absolute.generation_settings()
+    )
+
+    outcome = grpo_absolute.generate_in_subprocess(job)
+
+    assert isinstance(outcome, GrpoGenerationFailure)
+    assert outcome.evaluation_error is True
+    assert "killed" in outcome.error
+
+
+def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, generate=None, grade=None):
     dataset = tmp_path / "test.json"
     dataset.write_text(json.dumps(RECORDS))
     results_path = tmp_path / "results.json"
@@ -258,7 +432,7 @@ def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, gen
     monkeypatch.setattr(
         grpo_absolute,
         "grade_in_workers",
-        lambda functions, rows, chunks, processes: grade_in_workers(functions, rows, chunks, processes=0),
+        grade or (lambda functions, rows, chunks, processes: grade_in_workers(functions, rows, chunks, processes=0)),
     )
     generate = generate or Recorder(_output(SAMPLES))
     monkeypatch.setattr(grpo_absolute, "generate_in_subprocess", generate)

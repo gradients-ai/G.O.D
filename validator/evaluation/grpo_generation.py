@@ -42,6 +42,7 @@ class RenderedPrompt(BaseModel):
     text: str
     token_ids: list[int]
     # The rendered prompt ends inside an open reasoning block (a template that appends <think> to the generation prompt).
+    # Reported only: it does not change what is graded (answer_text).
     opens_reasoning: bool
 
 
@@ -71,7 +72,8 @@ class GrpoGenerationJob(BaseModel):
 
 
 class GrpoGenerationOutput(BaseModel):
-    """samples[i][j] is sample j of row i, in row order."""
+    """samples[i][j] is sample j of row i, in row order. prompt_opens_reasoning is per row and informational only: what is
+    graded does not depend on it (answer_text)."""
 
     is_finetune: bool
     chat_template_sha256: str
@@ -205,19 +207,16 @@ def group_samples(samples: list[GrpoSample], n_rows: int, samples_per_prompt: in
     return [samples[i * samples_per_prompt : (i + 1) * samples_per_prompt] for i in range(n_rows)]
 
 
-def answer_text(completion: str, prompt_opens_reasoning: bool = False) -> str:
-    """What a reward function grades: the text after the reasoning block.
+def answer_text(completion: str) -> str:
+    """What a reward function grades: the text after the LAST </think>, or the whole completion when it has none.
 
-    After the first </think> when there is one. A completion still inside its reasoning block (an opening <think>, or
-    a prompt that opened one, and no close: it was cut off while thinking) has no answer, so "". A completion with no
-    reasoning tags is the answer as a whole.
+    The same rule as the content service's final_answer_text, which labels and checks the training rollouts, and as the
+    math reward function applies to its own input, so applying it twice changes nothing. A completion cut off while
+    still reasoning (no close tag) is graded on its whole text, reasoning included: a \\boxed{} written inside unfinished
+    reasoning counts. Whether the prompt opened the reasoning block makes no difference.
     """
-    _, close, after = completion.partition(vcst.GRPO_REASONING_CLOSE_TAG)
-    if close:
-        return after
-    if prompt_opens_reasoning or vcst.GRPO_REASONING_OPEN_TAG in completion:
-        return ""
-    return completion
+    _, close, after = completion.rpartition(vcst.GRPO_REASONING_CLOSE_TAG)
+    return after if close else completion
 
 
 def reward_function_hash(reward_function: RewardFunction) -> str:

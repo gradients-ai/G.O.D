@@ -4,19 +4,25 @@ Env: as evaluators/grpo.py (DATASET or DATASET_URL, ORIGINAL_MODEL, DATASET_TYPE
 GRPO_EVAL_SEED_KEY (the first part of every sampling seed; the task id) and GRPO_SCORE_BASE_MODEL ("1" also scores
 ORIGINAL_MODEL, written under GRPO_BASE_REFERENCE_RESULT_KEY).
 
-Per repo: GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt (single_grpo_absolute.py, one process per repo), the
-text after each sample's reasoning block graded by every reward function in worker processes, then the result:
-eval_loss is the mean sample score (higher is better), per_example_losses is 1 - each prompt's mean sample score, with
-the eval-set fingerprint and the `grpo` report. No cross-repo normalisation, no KL step.
+Per repo: GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt (single_grpo_absolute.py, one process per repo, killed
+after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS), the text after each sample's last </think> (or the whole sample) graded by
+every reward function in worker processes, then the result: eval_loss is the mean sample score (higher is better),
+per_example_losses is 1 - each prompt's mean sample score, with the eval-set fingerprint and the `grpo` report. No
+cross-repo normalisation, no KL step. How weights and out-of-range rewards are handled: grpo_scoring.
 
-Before any model is loaded the reward functions are validated on the first test rows and graded once in a worker
-process. If that self-test fails the container exits non-zero, so a broken image never looks like a broken model.
-A reward function that raises while grading fails that repo's evaluation; it is never scored as zero.
+The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
+nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
+are validated on the first test rows and graded in a worker process on the first prompt and on "" (what is graded for
+an empty completion or one that ends on </think>). If that self-test fails the container exits non-zero, so a broken
+task or image never looks like a broken model. A function that still raises, returns the wrong number of rewards or a
+non-finite one while grading a repo gives that repo an evaluation error (re-queued, then held for a human); it is never
+scored as zero and never charged to the miner.
 
 This module imports no torch or vLLM: the generation subprocess does. It is testable on CPU with generation mocked.
 """
 
 import os
+import signal
 import subprocess
 import tempfile
 import urllib.request
@@ -54,6 +60,7 @@ from validator.evaluation.grpo_scoring import GrpoEvalSuccess
 from validator.evaluation.grpo_scoring import aggregate
 from validator.evaluation.grpo_scoring import build_report
 from validator.evaluation.grpo_scoring import grpo_eval_set_fingerprint
+from validator.evaluation.grpo_scoring import normalised_weights
 
 
 logger = get_logger(__name__)
@@ -68,21 +75,57 @@ class GrpoSelfTestFailed(RuntimeError):
     """The reward functions could not be validated or graded before any model was loaded."""
 
 
+def run_process_tree(command: list[str], timeout_seconds: float) -> int | None:
+    """Run command in its own process group; its exit status, or None when it ran past timeout_seconds.
+
+    On timeout the whole group is killed (SIGKILL), not just the direct child: vLLM runs its engine in child processes,
+    and a hung engine left behind would keep the GPU.
+    """
+    process = subprocess.Popen(command, start_new_session=True)
+    try:
+        return process.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        return None
+
+
 def generate_in_subprocess(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFailure:
-    """Run single_grpo_absolute for one repo. A process that dies without writing its output is an evaluation error."""
+    """Run single_grpo_absolute for one repo. A process that dies without writing its output, or runs past
+    GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, is an evaluation error."""
+    timeout_seconds = vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS
     with tempfile.TemporaryDirectory(prefix="grpo-generation-") as work_dir:
         job_path, output_path = Path(work_dir) / "job.json", Path(work_dir) / "output.json"
         job_path.write_text(job.model_dump_json())
-        completed = subprocess.run(
+        returncode = run_process_tree(
             ["python", "-m", "validator.evaluation.evaluators.single_grpo_absolute", str(job_path), str(output_path)],
-            check=False,
+            timeout_seconds,
         )
+        if returncode is None:
+            return GrpoGenerationFailure(
+                error=f"generation process ran past {timeout_seconds} s and was killed", evaluation_error=True
+            )
         if not output_path.exists():
             return GrpoGenerationFailure(
-                error=f"generation process exited with status {completed.returncode} without writing its output",
+                error=f"generation process exited with status {returncode} without writing its output",
                 evaluation_error=True,
             )
         return _GENERATION_RESULT.validate_json(output_path.read_text())
+
+
+def available_cpus() -> int:
+    """CPUs this process may run on: its affinity mask where the platform has one, else the machine's count."""
+    if hasattr(os, "sched_getaffinity"):
+        return max(1, len(os.sched_getaffinity(0)))
+    return max(1, os.cpu_count() or 1)
+
+
+def grading_processes(n_chunks: int, cpus: int) -> int:
+    """Worker processes to grade n_chunks with: at most GRPO_EVAL_MAX_GRADING_PROCESSES, cpus and n_chunks, at least 1."""
+    return max(1, min(vcst.GRPO_EVAL_MAX_GRADING_PROCESSES, cpus, n_chunks))
 
 
 def _chunks(answers: list[list[str]], extra_data: list | None) -> list[GradingChunk]:
@@ -113,8 +156,9 @@ def evaluate_repo(
     generate: Generate,
     grade: Grade,
 ) -> dict | str:
-    """The repo's results-file entry: a GrpoEvalSuccess dump, an error string (the repo's failed evaluation) or an
-    evaluation-error entry (not the miner's fault)."""
+    """The repo's results-file entry: a GrpoEvalSuccess dump, an error string (the repo's failed evaluation: only a
+    generation failure the submission caused) or an evaluation-error entry (not the miner's fault: an outage, our own
+    fault, or the task's reward functions failing on this repo's answers)."""
     settings = generation_settings()
     job = GrpoGenerationJob(
         repo=repo,
@@ -134,18 +178,14 @@ def evaluate_repo(
     expected = settings.samples_per_prompt
     if len(outcome.samples) != len(rows) or any(len(samples) != expected for samples in outcome.samples):
         return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of samples for {repo}"}
-    if len(outcome.prompt_opens_reasoning) != len(rows):
-        return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of prompts for {repo}"}
 
-    answers = [
-        [answer_text(sample.text, opens) for sample in samples]
-        for samples, opens in zip(outcome.samples, outcome.prompt_opens_reasoning)
-    ]
+    answers = [[answer_text(sample.text) for sample in samples] for samples in outcome.samples]
     try:
         raw_rewards = grade(_chunks(answers, _parsed_extra_data(rows, dataset_type)))
     except RewardFunctionFailed as e:
-        logger.error(f"Grading {repo} failed: {e}")
-        return str(e)
+        # The task's function failed on this repo's answers: the task's fault, not the submission's.
+        logger.error(f"Grading {repo} failed in the task's reward function (evaluation error, not the miner's): {e}")
+        return {EVALUATION_ERROR_RESULT_KEY: f"task reward function failed while grading {repo}: {e}"}
 
     names = [function.name for function in loaded]
     score = aggregate(raw_rewards, names, [function.weight for function in loaded])
@@ -154,7 +194,7 @@ def evaluate_repo(
         settings=settings,
         capped=[sample.capped for samples in outcome.samples for sample in samples],
         answers=[answer for row_answers in answers for answer in row_answers],
-        withheld=score.vector_withheld_reason,
+        clipped_reward_rate=score.clipped_reward_rate,
     )
     fingerprint = grpo_eval_set_fingerprint(
         dataset_type.reward_functions, settings, dataset_type.system_prompt, outcome.chat_template_sha256, rows
@@ -163,8 +203,11 @@ def evaluate_repo(
         f"{repo}: mean sample score {score.eval_loss:.4f} over {len(rows)} prompts x {expected}, "
         f"capped {report.capped_rate:.1%}, empty answers {report.empty_answer_rate:.1%}"
     )
-    if score.vector_withheld_reason:
-        logger.warning(f"{repo}: per-prompt vector withheld: {score.vector_withheld_reason}")
+    if score.clipped_rewards:
+        logger.warning(
+            f"{repo}: {score.clipped_rewards} raw rewards ({score.clipped_reward_rate:.1%}) were outside [0, 1] and clipped; "
+            f"the task's reward functions are not bounded to [0, 1]"
+        )
     return GrpoEvalSuccess(
         is_finetune=outcome.is_finetune,
         eval_loss=score.eval_loss,
@@ -180,14 +223,16 @@ def evaluate_repo(
 def self_test(
     reward_functions: list[RewardFunction], rows: list[GrpoEvalRow], dataset_type: GrpoDatasetType, processes: int
 ) -> list[LoadedRewardFunction]:
-    """Validate every reward function on the first rows, then grade one row in a worker process as grading will."""
+    """Check the weights can be normalised, validate every reward function on the first rows, then grade the first row
+    in a worker process as grading will, with two answers: its prompt and "" (nothing to grade, e.g. a completion that
+    is empty or ends on </think>)."""
     sample_rows = self_test_rows(rows)
     try:
+        normalised_weights([float(function.reward_weight) for function in reward_functions])
         loaded = load_reward_functions(reward_functions, sample_rows)
         probe_extra = _parsed_extra_data(rows[:1], dataset_type)
-        grade_in_workers(
-            reward_functions, sample_rows, [GradingChunk(completions=[[rows[0].prompt]], extra_data=probe_extra)], processes
-        )
+        probe = GradingChunk(completions=[[rows[0].prompt, ""]], extra_data=probe_extra)
+        grade_in_workers(reward_functions, sample_rows, [probe], processes)
     except (ValueError, RewardFunctionFailed) as e:
         raise GrpoSelfTestFailed(f"reward function self-test failed: {e}") from e
     return loaded
@@ -235,13 +280,13 @@ def main() -> None:
     if not rows:
         raise GrpoSelfTestFailed(f"test set {dataset} has no rows")
 
-    processes = max(1, os.cpu_count() or 1)
     # Uncaught on failure: the container exits non-zero before any model is loaded.
     loaded = self_test(dataset_type.reward_functions, rows, dataset_type, processes=1)
     sample_rows = self_test_rows(rows)
+    cpus = available_cpus()
 
     def grade(chunks: list[GradingChunk]) -> list[list[list[float]]]:
-        return grade_in_workers(dataset_type.reward_functions, sample_rows, chunks, processes)
+        return grade_in_workers(dataset_type.reward_functions, sample_rows, chunks, grading_processes(len(chunks), cpus))
 
     results = load_results()
     for key, model in _targets(repos, original_model, score_base):

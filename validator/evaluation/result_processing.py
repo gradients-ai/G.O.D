@@ -129,13 +129,14 @@ def grpo_absolute_output_gap(result: EvaluationResultText) -> str | None:
     if not result.eval_set_fingerprint:
         return "no eval-set fingerprint"
     if not result.per_example_losses:
-        return f"no per-prompt vector ({result.grpo.vector_withheld_reason or 'not emitted'})"
+        return "no per-prompt vector"
     return None
 
 
 def require_grpo_absolute_outputs(processed: DockerEvaluationResults) -> DockerEvaluationResults:
     """A GRPO absolute-scoring result without its vector, fingerprint or report is the repo's failed evaluation, never a
-    score."""
+    score. A backstop for a result that is genuinely incomplete: the evaluator always emits all three for a repo it
+    scored, and reports everything that is the task's fault (its reward functions or weights) as an evaluation error."""
     for repo, result in processed.results.items():
         if isinstance(result, EvaluationResultText):
             gap = grpo_absolute_output_gap(result)

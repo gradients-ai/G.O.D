@@ -31,7 +31,8 @@ logger = get_logger(__name__)
 class RewardFunctionFailed(RuntimeError):
     """A reward function raised or returned something other than one finite number per completion.
 
-    The evaluation of the repo being graded fails; it is never scored as zero.
+    It is never scored as zero. On the absolute path it is the task's fault, not the submission's: the repo's entry is
+    an evaluation error (re-queued, then held for a human), never the miner's failed evaluation.
     """
 
 
@@ -189,7 +190,8 @@ def build_trl_reward_wrappers(loaded: list[LoadedRewardFunction], has_extra_colu
 def call_reward_function(function: LoadedRewardFunction, completions: list[str], extra_data: list[Any] | None) -> list[float]:
     """Raw rewards of one function on completions; extra_data (parsed, one per completion) only when it takes it.
 
-    RewardFunctionFailed when the function raises, or returns anything but one finite number per completion.
+    RewardFunctionFailed when the function raises, or returns anything but one finite number per completion. A bool is
+    a number, as validate_reward_function accepts it: True is 1.0, False is 0.0.
     """
     try:
         if function.supports_extra and extra_data is not None:
@@ -202,7 +204,7 @@ def call_reward_function(function: LoadedRewardFunction, completions: list[str],
         got = f"{len(rewards)} values" if isinstance(rewards, list) else type(rewards).__name__
         raise RewardFunctionFailed(f"reward function {function.name} returned {got} for {len(completions)} completions")
     for reward in rewards:
-        if isinstance(reward, bool) or not isinstance(reward, numbers.Real) or not math.isfinite(reward):
+        if not isinstance(reward, numbers.Real) or not math.isfinite(reward):
             raise RewardFunctionFailed(f"reward function {function.name} returned a non-finite or non-numeric reward: {reward!r}")
     return [float(reward) for reward in rewards]
 

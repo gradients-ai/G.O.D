@@ -12,7 +12,12 @@ from core.models.reward_models import RewardFunction
 
 def math_boxed_answer_reward(completions, extra_data=None, **kwargs):
     """
-    1.0 when the last \\boxed{} of a completion is mathematically equal to the row's gold answer, else 0.0.
+    1.0 when the last \\boxed{} of a completion's answer is mathematically equal to the row's gold answer, else 0.0.
+
+    The answer is the text after the completion's last </think>, or the whole completion when it has none: the rule the
+    evaluator and the content service apply too, so applying it again here changes nothing. A completion cut off while
+    still reasoning is therefore graded on its whole text, and a \\boxed{} inside unfinished reasoning counts.
+    The box is the last \\boxed{...} whose braces balance, backslash-escaped braces (\\{ and \\}) not counting.
 
     Expects extra_data with an 'answer' field per row: the bare content of the gold \\boxed{}.
     A completion without a closed \\boxed{}, an answer that cannot be parsed and a row without a gold answer score 0.0.
@@ -22,24 +27,37 @@ def math_boxed_answer_reward(completions, extra_data=None, **kwargs):
     from math_verify import parse
     from math_verify import verify
 
-    version = "1/math-verify-0.9.0"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    version = "2/math-verify-0.9.0"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+
+    def final_answer(text):
+        _, close, after = text.rpartition("</think>")
+        return after if close else text
+
+    def balanced_content(text, start):
+        depth = 1
+        index = start
+        while index < len(text):
+            if text[index] == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if text[index] == "{":
+                depth += 1
+            elif text[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:index]
+            index += 1
+        return None
 
     def last_boxed(text):
         opening = "\\boxed{"
-        found = None
-        start = text.find(opening)
+        start = text.rfind(opening)
         while start != -1:
-            depth = 0
-            for index in range(start + len(opening) - 1, len(text)):
-                if text[index] == "{":
-                    depth += 1
-                elif text[index] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        found = text[start : index + 1]
-                        break
-            start = text.find(opening, start + len(opening))
-        return found
+            content = balanced_content(text, start + len(opening))
+            if content is not None:
+                return opening + content + "}"
+            start = text.rfind(opening, 0, start)
+        return None
 
     def as_text(completion):
         # A completion is text, or chat messages whose last one holds the text.
@@ -74,7 +92,7 @@ def math_boxed_answer_reward(completions, extra_data=None, **kwargs):
             continue
 
         try:
-            predicted = last_boxed(as_text(completion))
+            predicted = last_boxed(final_answer(as_text(completion)))
             if predicted is None:
                 scores.append(0.0)
                 continue

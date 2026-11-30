@@ -9,7 +9,7 @@ Evaluator entrypoints, one per task type. They run inside the evaluator images.
 | `diffusion.py` | Image evaluation: prediction error on shared test cases, with captioned and empty-caption losses. |
 | `dpo.py` | DPO evaluation. |
 | `grpo.py` | GRPO within-batch evaluation: TRL generation, scores normalised across the repos of a batch. |
-| `grpo_absolute.py` | GRPO absolute scoring: the self-test, grading in worker processes and each repo's result. No torch or vLLM. |
+| `grpo_absolute.py` | GRPO absolute scoring: the self-test, generation in a subprocess under a timeout, grading in worker processes and each repo's result. No torch or vLLM. |
 | `instruct_text.py` | Instruct and chat text evaluation. Each result carries the eval-set fingerprint and, with CUDA, the GPU it ran on. |
 | `quant.py` | Compression task evaluation: checks the GPU, scores each repo and records scored fails. |
 | `single_dpo.py` | Single-repo DPO evaluation CLI. |

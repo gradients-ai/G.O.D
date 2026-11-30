@@ -13,6 +13,7 @@ import types
 
 import pytest
 
+from validator.evaluation.grpo_generation import answer_text
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
 from validator.tasks.models import GrpoRawTask
@@ -81,6 +82,64 @@ class TestScoring:
         assert math_boxed_answer_reward(completions, extra_data=[_extra("3")] * 3) == [1.0, 1.0, 1.0]
 
 
+class TestGradedText:
+    """The text after the last </think>, or the whole completion: the evaluator's and the content service's rule."""
+
+    def test_a_completion_cut_off_while_reasoning_is_graded_on_its_whole_text(self, stand_in):
+        assert math_boxed_answer_reward(["<think>so the answer is \\boxed{4}"], extra_data=[_extra("4")]) == [1.0]
+
+    def test_a_box_after_the_reasoning_wins_over_one_inside_it(self, stand_in):
+        completion = "<think>first guess \\boxed{3}</think>The answer is \\boxed{4}"
+        assert math_boxed_answer_reward([completion, completion], extra_data=[_extra("4"), _extra("3")]) == [1.0, 0.0]
+
+    def test_a_box_only_inside_finished_reasoning_does_not_count(self, stand_in):
+        assert math_boxed_answer_reward(["<think>\\boxed{4}</think>it is four"], extra_data=[_extra("4")]) == [0.0]
+
+    def test_the_text_after_the_last_of_two_close_tags_is_graded(self, stand_in):
+        completion = "<think>a</think>\\boxed{3}</think>\\boxed{4}"
+        assert math_boxed_answer_reward([completion], extra_data=[_extra("4")]) == [1.0]
+
+    def test_without_tags_the_whole_completion_is_graded(self, stand_in):
+        assert math_boxed_answer_reward(["plain \\boxed{4}"], extra_data=[_extra("4")]) == [1.0]
+
+    @pytest.mark.parametrize(
+        "completion",
+        ["<think>so \\boxed{4}", "<think>x \\boxed{3}</think>\\boxed{4}", "a</think>b</think>\\boxed{4}", "\\boxed{4}"],
+    )
+    def test_applying_the_evaluators_split_first_changes_nothing(self, stand_in, completion):
+        extra = [_extra("4")]
+        assert math_boxed_answer_reward([answer_text(completion)], extra_data=extra) == math_boxed_answer_reward(
+            [completion], extra_data=extra
+        )
+
+    def test_answer_text_then_the_reward_scores_a_box_in_unfinished_reasoning(self, stand_in):
+        assert math_boxed_answer_reward([answer_text("<think>... \\boxed{4}")], extra_data=[_extra("4")]) == [1.0]
+
+
+class TestBoxRule:
+    """The content service's last_balanced_boxed: the last \\boxed{} whose braces balance, escaped braces skipped."""
+
+    @pytest.mark.parametrize(
+        "completion, gold",
+        [
+            # An unmatched escaped brace (a piecewise or set-builder answer closed with \\right.) stays inside the box.
+            ("\\boxed{\\left\\{ x \\mid x>0 \\right.}", "\\left\\{x\\midx>0\\right."),
+            ("\\boxed{3} then \\boxed{\\{1,2}", "\\{1,2"),
+            ("\\boxed{\\}}", "\\}"),
+            # Balanced escaped braces: both rules agree.
+            ("\\boxed{\\{1,2\\}}", "\\{1,2\\}"),
+            ("\\boxed{\\frac{1}{2}}", "\\frac{1}{2}"),
+            ("\\boxed{\\boxed{5}}", "5"),
+        ],
+    )
+    def test_the_box_is_the_last_balanced_one_with_escaped_braces_skipped(self, stand_in, completion, gold):
+        assert math_boxed_answer_reward([completion], extra_data=[_extra(gold)]) == [1.0]
+
+    @pytest.mark.parametrize("completion", ["\\boxed{3} then \\boxed{4", "\\boxed{2}\\boxed{\\{1,2\\}"])
+    def test_an_unbalanced_last_box_falls_back_to_the_balanced_one_before_it(self, stand_in, completion):
+        assert math_boxed_answer_reward([completion], extra_data=[_extra(completion[7])]) == [1.0]
+
+
 class TestExtraData:
     def test_extra_data_as_json_strings(self, stand_in):
         assert math_boxed_answer_reward(["\\boxed{5}"], extra_data=[json.dumps(_extra("5"))]) == [1.0]
@@ -127,8 +186,8 @@ class TestAsATaskRewardFunction:
         task.validate_reward_functions()
         source = reward_function.reward_func
         assert task.reward_functions[0].func_hash == hashlib.sha256(source.encode()).hexdigest()
-        assert '"1/math-verify-0.9.0"' in source
-        bumped = source.replace("1/math-verify-0.9.0", "2/math-verify-0.9.0")
+        assert '"2/math-verify-0.9.0"' in source
+        bumped = source.replace("2/math-verify-0.9.0", "3/math-verify-0.9.0")
         assert hashlib.sha256(bumped.encode()).hexdigest() != task.reward_functions[0].func_hash
 
 

@@ -14,6 +14,7 @@ from validator.evaluation.grpo_rewards import grade_in_workers
 from validator.evaluation.grpo_rewards import load_reward_functions
 from validator.evaluation.grpo_rewards import parse_extra_data
 from validator.evaluation.grpo_scoring import aggregate
+from validator.evaluation.grpo_scoring import normalised_weights
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.rewards.functions import supports_extra_data
 from validator.tasks.rewards.functions import validate_reward_function
@@ -111,6 +112,21 @@ def test_a_failing_function_fails_the_grading_instead_of_scoring_zero(source, me
 
     with pytest.raises(RewardFunctionFailed, match=message):
         grade_chunk(loaded, GradingChunk(completions=[["a", "b"]], extra_data=None))
+
+
+BOOL_FN = """def bool_reward(completions, **kwargs):
+    return ["4" in c for c in completions]
+"""
+
+
+def test_bool_rewards_are_numbers_as_validation_accepts_them():
+    # validate_reward_function accepts any numbers.Number, bools included, so grading must too.
+    loaded = load_reward_functions([_rf(BOOL_FN, 1.0)], SAMPLE_ROWS)
+
+    raw = grade_chunk(loaded, GradingChunk(completions=[["it is 4", "five"]], extra_data=None))
+
+    assert raw == [[[1.0], [0.0]]]
+    assert all(type(reward) is float for reward in raw[0][0] + raw[0][1])
 
 
 def test_an_invalid_function_is_refused_at_load():
@@ -226,3 +242,53 @@ def test_grpo_evaluator_uses_the_lifted_plumbing():
 
     assert {"build_trl_reward_wrappers", "load_reward_functions", "parse_extra_data"} <= imported
     assert "create_wrapper" not in defined
+
+
+# ---- Weights and out-of-range rewards (grpo_scoring.aggregate) ----
+
+
+RAW = [[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], [[0.0, 0.0], [1.0, 0.5], [0.2, 0.8]]]
+NAMES = ["a", "b"]
+
+
+@pytest.mark.parametrize("weights", [[2.0, 2.0], [0.3, 0.3], [5.0, 5.0]])
+def test_weights_are_normalised_so_any_scale_gives_the_same_score(weights):
+    reference = aggregate(RAW, NAMES, [0.5, 0.5])
+    scaled = aggregate(RAW, NAMES, weights)
+
+    assert scaled.eval_loss == pytest.approx(reference.eval_loss)
+    assert scaled.per_example_losses == pytest.approx(reference.per_example_losses)
+    assert scaled.final_weighted_rewards == pytest.approx(reference.final_weighted_rewards)
+    assert scaled.final_raw_rewards == reference.final_raw_rewards
+    assert sum(scaled.final_weighted_rewards.values()) == pytest.approx(scaled.eval_loss)
+
+
+def test_unequal_weights_are_a_weighted_mean():
+    score = aggregate([[[1.0, 0.0]]], NAMES, [3.0, 1.0])
+
+    assert score.eval_loss == pytest.approx(0.75)
+    assert score.per_example_losses == pytest.approx([0.25])
+
+
+@pytest.mark.parametrize("weights", [[0.0, 0.0], [1.0, -0.5], [float("inf"), 1.0], [float("nan"), 1.0], []])
+def test_weights_that_cannot_be_normalised_are_refused(weights):
+    with pytest.raises(ValueError, match="reward weights"):
+        normalised_weights(weights)
+
+
+def test_rewards_outside_zero_one_are_clipped_counted_and_the_vector_is_kept():
+    raw = [[[1.7, 1.0], [-0.2, 0.0]], [[0.5, 0.5], [1.0, 1.0]]]
+
+    score = aggregate(raw, NAMES, [0.5, 0.5])
+
+    # 1.7 counts as 1.0 and -0.2 as 0.0: sample scores 1.0, 0.0, 0.5, 1.0.
+    assert score.per_example_losses == pytest.approx([0.5, 0.25])
+    assert score.eval_loss == pytest.approx(2.5 / 4)
+    assert (score.clipped_rewards, score.clipped_reward_rate) == (2, pytest.approx(2 / 8))
+    # Raw means stay the unclipped values (a diagnostic); weighted means are of the clipped ones and sum to eval_loss.
+    assert score.final_raw_rewards["a"] == pytest.approx((1.7 - 0.2 + 0.5 + 1.0) / 4)
+    assert sum(score.final_weighted_rewards.values()) == pytest.approx(score.eval_loss)
+
+
+def test_rewards_inside_zero_one_are_not_clipped():
+    assert aggregate(RAW, NAMES, [0.5, 0.5]).clipped_rewards == 0
