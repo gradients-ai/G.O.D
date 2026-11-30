@@ -1,0 +1,628 @@
+"""single_grpo_absolute end to end on stand-ins: whose fault each failure is, what is served and what is written.
+
+torch, peft, transformers and validator.evaluation.grpo_vllm (which imports vLLM) are replaced in sys.modules before the
+module is imported: none of them is installed in the dev venv, and the sampler's own inputs are tested in
+test_grpo_vllm.py. huggingface_hub is the real package with the module's hub calls (HfApi, hf_hub_download,
+snapshot_download) replaced by an in-memory hub that serves real config.json and safetensors bytes. The real
+model_checks.model_is_a_finetune runs against the stand-in AutoConfig.
+"""
+
+import fnmatch
+import importlib
+import json
+import math
+import sys
+from pathlib import Path
+from types import ModuleType
+from types import SimpleNamespace
+
+import pytest
+import requests
+from huggingface_hub.errors import EntryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError
+from huggingface_hub.errors import NotASafetensorsRepoError
+from huggingface_hub.errors import RepositoryNotFoundError
+from huggingface_hub.utils import validate_repo_id
+
+from validator.evaluation.grpo_generation import GrpoGenerationFailure
+from validator.evaluation.grpo_generation import GrpoGenerationJob
+from validator.evaluation.grpo_generation import GrpoGenerationOutput
+from validator.evaluation.grpo_generation import GrpoSample
+from validator.evaluation.grpo_generation import chat_template_sha256
+from validator.evaluation.grpo_generation import generation_settings
+
+
+ORIGINAL = "org/base"
+SUBMISSION = "miner/model"
+SHA = "a" * 40
+DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "I8": 1, "I32": 4}
+BASE_CONFIG = {
+    "architectures": ["Qwen3ForCausalLM"],
+    "model_type": "qwen3",
+    "hidden_size": 4,
+    "hidden_act": "silu",
+    "num_hidden_layers": 1,
+    "vocab_size": 8,
+    "max_position_embeddings": 64,
+}
+BASE_TENSORS = {
+    "model.embed_tokens.weight": ("BF16", [8, 4]),
+    "model.layers.0.mlp.up_proj.weight": ("BF16", [6, 4]),
+    "lm_head.weight": ("BF16", [8, 4]),
+    "mtp.layers.0.proj.weight": ("BF16", [4, 4]),
+}
+PROMPTS = ["what is two plus two", "reason about it"]
+
+
+def safetensors_bytes(tensors: dict[str, tuple[str, list[int]]]) -> bytes:
+    header, offset = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        length = DTYPE_BYTES[dtype] * math.prod(shape)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + length]}
+        offset += length
+    raw = json.dumps(header).encode()
+    return len(raw).to_bytes(8, "little") + raw + b"\0" * offset
+
+
+def _response(status: int) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status
+    return response
+
+
+def full_model_files(config: dict | None = None, tensors: dict | None = None) -> dict[str, bytes]:
+    weights = {name: spec for name, spec in (tensors or BASE_TENSORS).items() if not name.startswith("mtp.")}
+    return {
+        "config.json": json.dumps(config or BASE_CONFIG).encode(),
+        "model.safetensors": safetensors_bytes(weights),
+        "pytorch_model.bin": b"junk",
+        "README.md": b"hi",
+    }
+
+
+class FakeHub:
+    """Repos as {file name: bytes}; failures as {(repo, operation): exception}."""
+
+    def __init__(self, cache: Path):
+        self.cache = cache
+        self.repos: dict[str, dict[str, bytes]] = {ORIGINAL: full_model_files(tensors=BASE_TENSORS)}
+        self.repos[ORIGINAL]["model.safetensors"] = safetensors_bytes(BASE_TENSORS)
+        self.failures: dict[tuple[str, str], BaseException] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.snapshots: list[dict] = []
+
+    def _call(self, repo: str, operation: str) -> dict[str, bytes]:
+        self.calls.append((repo, operation))
+        if (repo, operation) in self.failures:
+            raise self.failures[(repo, operation)]
+        if repo not in self.repos:
+            raise RepositoryNotFoundError(f"404 {repo}", response=_response(404))
+        return self.repos[repo]
+
+    def model_info(self, repo, token=None):
+        validate_repo_id(repo)
+        files = self._call(repo, "model_info")
+        return SimpleNamespace(sha=SHA, siblings=[SimpleNamespace(rfilename=name) for name in files])
+
+    def get_safetensors_metadata(self, repo, revision=None, token=None):
+        files = self._call(repo, "metadata")
+
+        def parse(name):
+            data = files[name]
+            header = json.loads(data[8 : 8 + int.from_bytes(data[:8], "little")])
+            return SimpleNamespace(tensors={k: SimpleNamespace(dtype=v["dtype"], shape=v["shape"]) for k, v in header.items()})
+
+        if "model.safetensors" in files:
+            return SimpleNamespace(sharded=False, files_metadata={"model.safetensors": parse("model.safetensors")})
+        if "model.safetensors.index.json" in files:
+            shards = set(json.loads(files["model.safetensors.index.json"])["weight_map"].values())
+            return SimpleNamespace(sharded=True, files_metadata={name: parse(name) for name in shards})
+        raise NotASafetensorsRepoError(f"{repo} is not a safetensors repo")
+
+    def hf_hub_download(self, repo, filename, revision=None, local_dir=None, token=None):
+        files = self._call(repo, f"download:{filename}")
+        if filename not in files:
+            raise EntryNotFoundError(f"404 {filename}", response=_response(404))
+        target = Path(local_dir or self.cache / repo) / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(files[filename])
+        return str(target)
+
+    def snapshot_download(self, repo, revision=None, allow_patterns=None, local_dir=None, token=None):
+        files = self._call(repo, "snapshot")
+        self.snapshots.append({"repo": repo, "revision": revision, "allow_patterns": list(allow_patterns)})
+        for name, data in files.items():
+            if any(fnmatch.fnmatch(name, pattern) for pattern in allow_patterns):
+                (Path(local_dir) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(local_dir) / name).write_bytes(data)
+        return str(local_dir)
+
+
+class FakeAutoConfig:
+    hub: FakeHub
+    fail_for: set[str] = set()
+
+    @classmethod
+    def from_pretrained(cls, name_or_path, **kwargs):
+        if name_or_path in cls.fail_for:
+            raise ValueError(f"config of {name_or_path} is unreadable")
+        path = Path(name_or_path)
+        raw = (path / "config.json").read_bytes() if path.is_dir() else cls.hub.repos[name_or_path]["config.json"]
+        config = json.loads(raw)
+        if config.get("model_type") == "unknown":
+            raise ValueError("Unrecognized model type unknown")
+        return SimpleNamespace(**config)
+
+
+class FakeTokenizer:
+    chat_template = "{{ messages }}"
+
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking):
+        text = "<s> " + " ".join(message["content"] for message in messages)
+        return text + " <think>" if "reason" in text else text
+
+    def encode(self, text, add_special_tokens=True):
+        return list(range(len(text.split())))
+
+
+class FakeAutoTokenizer:
+    error: BaseException | None = None
+
+    @classmethod
+    def from_pretrained(cls, name, **kwargs):
+        if cls.error:
+            raise cls.error
+        return FakeTokenizer()
+
+
+class FakeMerged:
+    def __init__(self, base, adapter):
+        self.base, self.adapter = base, adapter
+
+    def merge_and_unload(self):
+        return self
+
+    def save_pretrained(self, path, safe_serialization):
+        Path(path).mkdir(parents=True)
+        (Path(path) / "merged.json").write_text(json.dumps({"base": self.base.name, "adapter": self.adapter}))
+
+
+class FakePeftModel:
+    error: BaseException | None = None
+
+    @classmethod
+    def from_pretrained(cls, base, repo, token=None):
+        if cls.error:
+            raise cls.error
+        return FakeMerged(base, repo)
+
+
+class FakeAutoModel:
+    @classmethod
+    def from_pretrained(cls, name, **kwargs):
+        return SimpleNamespace(name=name)
+
+
+class FakeSampler:
+    instances: list["FakeSampler"] = []
+    start_error: BaseException | None = None
+    generate_error: BaseException | None = None
+
+    def __init__(self, model_path, tokenizer, max_model_len, tensor_parallel_size):
+        if FakeSampler.start_error:
+            raise FakeSampler.start_error
+        path = Path(model_path)
+        self.files = sorted(p.name for p in path.iterdir() if p.is_file()) if path.is_dir() else None
+        self.merged = json.loads((path / "merged.json").read_text()) if (path / "merged.json").exists() else None
+        self.args = (model_path, tokenizer, max_model_len, tensor_parallel_size)
+        FakeSampler.instances.append(self)
+
+    def generate(self, requests, settings, stop_token_ids):
+        if FakeSampler.generate_error:
+            raise FakeSampler.generate_error
+        self.stop_token_ids = stop_token_ids
+        return [GrpoSample(text=f"r{r.row_index}s{r.sample_index}", capped=r.sample_index == 0) for r in requests]
+
+
+@pytest.fixture
+def hub(tmp_path):
+    return FakeHub(tmp_path / "cache")
+
+
+@pytest.fixture
+def sga(monkeypatch, hub):
+    torch = ModuleType("torch")
+    torch.bfloat16 = "bfloat16"
+    torch.cuda = SimpleNamespace(device_count=lambda: 2)
+    peft = ModuleType("peft")
+    peft.PeftModel = FakePeftModel
+    transformers = ModuleType("transformers")
+    transformers.AutoConfig = FakeAutoConfig
+    transformers.AutoModelForCausalLM = FakeAutoModel
+    transformers.AutoTokenizer = FakeAutoTokenizer
+    grpo_vllm = ModuleType("validator.evaluation.grpo_vllm")
+    grpo_vllm.VllmSampler = FakeSampler
+    grpo_vllm.original_stop_token_ids = lambda model, token: [7]
+    stubs = {"torch": torch, "peft": peft, "transformers": transformers, "validator.evaluation.grpo_vllm": grpo_vllm}
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delitem(sys.modules, "validator.evaluation.evaluators.single_grpo_absolute", raising=False)
+    module = importlib.import_module("validator.evaluation.evaluators.single_grpo_absolute")
+
+    monkeypatch.setattr(FakeAutoConfig, "hub", hub, raising=False)
+    monkeypatch.setattr(FakeAutoConfig, "fail_for", set())
+    monkeypatch.setattr(FakeAutoTokenizer, "error", None)
+    monkeypatch.setattr(FakePeftModel, "error", None)
+    monkeypatch.setattr(FakeSampler, "instances", [])
+    monkeypatch.setattr(FakeSampler, "start_error", None)
+    monkeypatch.setattr(FakeSampler, "generate_error", None)
+    monkeypatch.setattr(module, "HfApi", lambda token=None: hub)
+    monkeypatch.setattr(module, "hf_hub_download", hub.hf_hub_download)
+    monkeypatch.setattr(module, "snapshot_download", hub.snapshot_download)
+    yield module
+    sys.modules.pop("validator.evaluation.evaluators.single_grpo_absolute", None)
+
+
+def job(repo: str = SUBMISSION, prompts: list[str] = PROMPTS, max_new_tokens: int = 16) -> GrpoGenerationJob:
+    settings = generation_settings().model_copy(update={"samples_per_prompt": 2, "max_new_tokens": max_new_tokens})
+    return GrpoGenerationJob(repo=repo, original_model=ORIGINAL, prompts=prompts, seed_key="task", settings=settings)
+
+
+def failure(result) -> tuple[bool, str]:
+    assert isinstance(result, GrpoGenerationFailure), result
+    return result.evaluation_error, result.error
+
+
+def test_original_model_is_served_by_repo_id_and_the_output_is_grouped_per_prompt(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    result = sga.generate(job(repo=ORIGINAL))
+
+    assert isinstance(result, GrpoGenerationOutput)
+    (sampler,) = FakeSampler.instances
+    # "<s> what is two plus two" is 6 tokens, the longest prompt; 6 + 16 new tokens; tensor parallel over 2 GPUs.
+    assert sampler.args == (ORIGINAL, ORIGINAL, 22, 2)
+    assert sampler.stop_token_ids == [7]
+    assert result.is_finetune is False
+    assert result.chat_template_sha256 == chat_template_sha256(FakeTokenizer())
+    assert result.prompt_opens_reasoning == [False, True]
+    assert [[sample.text for sample in row] for row in result.samples] == [["r0s0", "r0s1"], ["r1s0", "r1s1"]]
+    assert [[sample.capped for sample in row] for row in result.samples] == [[True, False], [True, False]]
+    assert not [call for call in hub.calls if call[0] == SUBMISSION]
+
+
+def test_full_submission_is_downloaded_checked_and_served_from_disk(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+
+    result = sga.generate(job())
+
+    assert isinstance(result, GrpoGenerationOutput)
+    assert result.is_finetune is True
+    (sampler,) = FakeSampler.instances
+    assert sampler.args[1:] == (ORIGINAL, 22, 2)
+    # Only the config and the weights the metadata names; never the .bin or anything else in the repo.
+    assert sampler.files == ["config.json", "model.safetensors"]
+    assert hub.snapshots == [{"repo": SUBMISSION, "revision": SHA, "allow_patterns": ["model.safetensors"]}]
+    # The original checkpoint's extra multi-token-prediction tensor, which a fine-tune drops, is not required.
+
+
+def test_sharded_submission_downloads_the_index_and_its_shards_only(sga, hub):
+    names = list(BASE_TENSORS)[:3]
+    files = full_model_files()
+    del files["model.safetensors"]
+    files["model-00001-of-00002.safetensors"] = safetensors_bytes({names[0]: BASE_TENSORS[names[0]]})
+    files["model-00002-of-00002.safetensors"] = safetensors_bytes({n: BASE_TENSORS[n] for n in names[1:]})
+    files["stray.safetensors"] = safetensors_bytes({"x": ("BF16", [1])})
+    weight_map = {names[0]: "model-00001-of-00002.safetensors", **{n: "model-00002-of-00002.safetensors" for n in names[1:]}}
+    files["model.safetensors.index.json"] = json.dumps({"weight_map": weight_map}).encode()
+    hub.repos[SUBMISSION] = files
+
+    result = sga.generate(job())
+
+    assert isinstance(result, GrpoGenerationOutput)
+    assert FakeSampler.instances[0].files == [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+    ]
+
+
+def test_resized_vocabulary_matching_its_own_config_is_accepted(sga, hub):
+    tensors = {**BASE_TENSORS, "model.embed_tokens.weight": ("BF16", [10, 4]), "lm_head.weight": ("F32", [10, 4])}
+    hub.repos[SUBMISSION] = full_model_files(config={**BASE_CONFIG, "vocab_size": 10}, tensors=tensors)
+
+    assert isinstance(sga.generate(job()), GrpoGenerationOutput)
+
+
+def test_lora_is_merged_into_the_original_model_and_the_merged_dir_served(sga, hub):
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}", "adapter_model.safetensors": b""}
+
+    result = sga.generate(job())
+
+    assert isinstance(result, GrpoGenerationOutput)
+    assert result.is_finetune is True
+    (sampler,) = FakeSampler.instances
+    assert sampler.merged == {"base": ORIGINAL, "adapter": SUBMISSION}
+    assert sampler.args[0].endswith("merged")
+    assert hub.snapshots == []
+
+
+def test_lora_that_cannot_be_merged_is_the_miners(sga, hub, monkeypatch):
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}"}
+    monkeypatch.setattr(FakePeftModel, "error", RuntimeError("size mismatch for lora_A"))
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "LoRA adapter could not be merged" in error
+
+
+def test_prompt_preparation_failure_is_an_evaluation_error(sga, hub, monkeypatch):
+    monkeypatch.setattr(FakeAutoTokenizer, "error", OSError("tokenizer.json is corrupt"))
+
+    evaluation_error, _ = failure(sga.generate(job()))
+    assert evaluation_error is True
+
+
+def test_original_model_config_unreadable_is_an_evaluation_error(sga, hub):
+    hub.failures[(ORIGINAL, "download:config.json")] = HfHubHTTPError("503", response=_response(503))
+
+    evaluation_error, _ = failure(sga.generate(job()))
+    assert evaluation_error is True
+
+
+def test_prompt_longer_than_the_original_model_allows_is_a_task_error_before_the_submission_is_touched(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    long_prompt = " ".join(["word"] * 60)
+
+    evaluation_error, error = failure(sga.generate(job(prompts=[long_prompt, "short"])))
+
+    assert evaluation_error is True
+    assert "61 tokens" in error and "77" in error and "64" in error
+    assert not [call for call in hub.calls if call[0] == SUBMISSION]
+    assert FakeSampler.instances == []
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        HfHubHTTPError("503 Service Unavailable", response=_response(503)),
+        requests.ConnectionError("connection reset"),
+    ],
+)
+def test_repo_listing_outage_is_an_evaluation_error(sga, hub, exception):
+    hub.repos[SUBMISSION] = full_model_files()
+    hub.failures[(SUBMISSION, "model_info")] = exception
+
+    evaluation_error, _ = failure(sga.generate(job()))
+    assert evaluation_error is True
+
+
+def test_missing_repo_is_the_miners(sga, hub):
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "repo could not be listed" in error
+
+
+def test_invalid_repo_id_is_the_miners(sga, hub):
+    evaluation_error, _ = failure(sga.generate(job(repo="not//a valid id")))
+    assert evaluation_error is False
+
+
+def test_submission_config_outage_is_an_evaluation_error(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    hub.failures[(SUBMISSION, "download:config.json")] = requests.ConnectionError("hub unreachable")
+
+    evaluation_error, _ = failure(sga.generate(job()))
+    assert evaluation_error is True
+    assert FakeSampler.instances == []
+
+
+def test_original_model_config_failing_inside_the_finetune_check_is_an_evaluation_error(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    FakeAutoConfig.fail_for.add(ORIGINAL)
+
+    evaluation_error, _ = failure(sga.generate(job()))
+    assert evaluation_error is True
+
+
+def _unusable(files: dict[str, bytes]) -> dict[str, bytes]:
+    return {**full_model_files(), **files}
+
+
+def _truncated() -> bytes:
+    data = full_model_files()["model.safetensors"]
+    return data[:-3]
+
+
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        pytest.param({"config.json": b"{not json"}, "could not be parsed", id="config-not-json"),
+        pytest.param(
+            {"config.json": json.dumps({**BASE_CONFIG, "model_type": "unknown"}).encode()},
+            "could not be parsed",
+            id="config-unknown-model-type",
+        ),
+        pytest.param(
+            {"config.json": json.dumps({**BASE_CONFIG, "max_position_embeddings": 16}).encode()},
+            "declares a context of 16 tokens; the evaluation needs 22",
+            id="config-shorter-context",
+        ),
+        pytest.param(
+            {"config.json": json.dumps({**BASE_CONFIG, "model_max_length": 20}).encode()},
+            "declares a context of 20 tokens",
+            id="config-other-length-key",
+        ),
+        pytest.param(
+            {"config.json": json.dumps({**BASE_CONFIG, "quantization_config": {"quant_method": "fp8"}}).encode()},
+            "quantization_config",
+            id="quantization-added",
+        ),
+        pytest.param(
+            {"model.safetensors": safetensors_bytes({**BASE_TENSORS, "model.layers.0.mlp.up_proj.weight": ("BF16", [7, 4])})},
+            "tensor shapes differ",
+            id="shape-mismatch",
+        ),
+        pytest.param(
+            {"model.safetensors": safetensors_bytes({**BASE_TENSORS, "lm_head.weight": ("BF16", [9, 4])})},
+            "tensor shapes differ",
+            id="vocab-rows-not-its-config",
+        ),
+        pytest.param(
+            {"model.safetensors": safetensors_bytes({**BASE_TENSORS, "model.layers.0.mlp.up_proj.weight": ("I8", [6, 4])})},
+            "dtype",
+            id="integer-weights",
+        ),
+        pytest.param({"model.safetensors": _truncated()}, "not complete", id="truncated-weights"),
+    ],
+)
+def test_unusable_submission_is_the_miners(sga, hub, files, expected):
+    hub.repos[SUBMISSION] = _unusable(files)
+
+    evaluation_error, error = failure(sga.generate(job()))
+
+    assert evaluation_error is False
+    assert expected in error
+    assert FakeSampler.instances == []
+
+
+def test_no_safetensors_is_the_miners(sga, hub):
+    files = full_model_files()
+    del files["model.safetensors"]
+    hub.repos[SUBMISSION] = files
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "no safetensors weights" in error
+    assert hub.snapshots == []
+
+
+def test_shard_names_must_be_plain_file_names(sga, hub):
+    files = full_model_files()
+    del files["model.safetensors"]
+    files["sub/[x].safetensors"] = safetensors_bytes({"model.embed_tokens.weight": BASE_TENSORS["model.embed_tokens.weight"]})
+    files["model.safetensors.index.json"] = json.dumps(
+        {"weight_map": {"model.embed_tokens.weight": "sub/[x].safetensors"}}
+    ).encode()
+    hub.repos[SUBMISSION] = files
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "plain file names" in error
+
+
+@pytest.mark.parametrize(
+    "exception, evaluation_error",
+    [
+        (HfHubHTTPError("502 Bad Gateway", response=_response(502)), True),
+        (OSError(28, "No space left on device"), True),
+        (RepositoryNotFoundError("404 repo deleted", response=_response(404)), False),
+    ],
+)
+def test_weight_download_failure_is_classified(sga, hub, exception, evaluation_error):
+    hub.repos[SUBMISSION] = full_model_files()
+    hub.failures[(SUBMISSION, "snapshot")] = exception
+
+    assert failure(sga.generate(job()))[0] is evaluation_error
+
+
+@pytest.mark.parametrize(
+    "repo, config, evaluation_error",
+    [
+        pytest.param(ORIGINAL, None, True, id="original-model"),
+        pytest.param(SUBMISSION, BASE_CONFIG, True, id="fine-tune-that-passed-the-checks"),
+        pytest.param(SUBMISSION, {**BASE_CONFIG, "hidden_act": "gelu"}, False, id="not-a-fine-tune"),
+    ],
+)
+def test_engine_start_failure(sga, hub, repo, config, evaluation_error):
+    hub.repos[SUBMISSION] = full_model_files(config=config)
+    FakeSampler.start_error = RuntimeError("Engine core initialization failed. See root cause above.")
+
+    result_error, error = failure(sga.generate(job(repo=repo)))
+    assert result_error is evaluation_error
+    assert error.startswith("model failed to load in vLLM")
+
+
+def test_engine_start_outage_is_an_evaluation_error_even_for_a_non_finetune(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files(config={**BASE_CONFIG, "hidden_act": "gelu"})
+    FakeSampler.start_error = requests.ConnectionError("hub unreachable")
+
+    assert failure(sga.generate(job()))[0] is True
+
+
+def test_non_finetune_that_loads_is_generated_and_reported(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files(config={**BASE_CONFIG, "hidden_act": "gelu"})
+
+    result = sga.generate(job())
+    assert isinstance(result, GrpoGenerationOutput)
+    assert result.is_finetune is False
+
+
+def test_generation_failure_is_an_evaluation_error(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    FakeSampler.generate_error = RuntimeError("CUDA out of memory")
+
+    assert failure(sga.generate(job()))[0] is True
+
+
+def test_main_writes_the_output_file(sga, hub, tmp_path, monkeypatch):
+    hub.repos[SUBMISSION] = full_model_files()
+    job_path, output_path = tmp_path / "job.json", tmp_path / "output.json"
+    job_path.write_text(job().model_dump_json())
+    monkeypatch.setattr(sys, "argv", ["single_grpo_absolute", str(job_path), str(output_path)])
+
+    sga.main()
+
+    output = GrpoGenerationOutput.model_validate_json(output_path.read_text())
+    assert output.is_finetune is True
+    assert len(output.samples) == len(PROMPTS)
+
+
+def test_safetensors_header_check_reads_a_complete_file(sga, tmp_path):
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(safetensors_bytes({"a": ("BF16", [2, 3]), "b": ("F32", [4])}))
+
+    tensors = sga.read_safetensors_header(path)
+    assert {name: (t.dtype, t.shape) for name, t in tensors.items()} == {"a": ("BF16", [2, 3]), "b": ("F32", [4])}
+
+
+def _with_header(header: dict, data_bytes: int) -> bytes:
+    raw = json.dumps(header).encode()
+    return len(raw).to_bytes(8, "little") + raw + b"\0" * data_bytes
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"\x01\x02", id="shorter-than-prefix"),
+        pytest.param((10**9).to_bytes(8, "little") + b"{}", id="header-length-past-the-end"),
+        pytest.param((4).to_bytes(8, "little") + b"nope", id="header-not-json"),
+        pytest.param(
+            _with_header({"a": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 3]}}, 3), id="length-not-dtype-x-shape"
+        ),
+        pytest.param(
+            _with_header(
+                {
+                    "a": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]},
+                    "b": {"dtype": "BF16", "shape": [2], "data_offsets": [2, 6]},
+                },
+                6,
+            ),
+            id="overlapping-offsets",
+        ),
+        pytest.param(_with_header({"a": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}, 8), id="trailing-bytes"),
+        pytest.param(_with_header({"a": {"dtype": "Q4", "shape": [2], "data_offsets": [0, 1]}}, 1), id="unknown-dtype"),
+    ],
+)
+def test_safetensors_header_check_rejects_defects(sga, tmp_path, content):
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(content)
+
+    with pytest.raises(ValueError):
+        sga.read_safetensors_header(path)
+
+
+def test_context_limit_is_the_smallest_declared_length_of_the_text_config(sga):
+    assert sga.context_limit({"max_position_embeddings": 4096, "seq_length": 2048}) == 2048
+    assert sga.context_limit({"text_config": {"max_position_embeddings": 1024}, "max_position_embeddings": 9}) == 1024
+    assert sga.context_limit({"hidden_size": 4}) is None

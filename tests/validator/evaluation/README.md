@@ -33,6 +33,7 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 | `test_quant_structure.py` | The expected fixed-track tensor set, and submissions that deviate from it. |
 | `test_quant_vllm.py` | Per-layer spec and kernel check, the deterministic kernel patch and the pinned engine inputs. |
 | `test_runpod_backend.py` | Runpod evaluation backend. |
+| `test_single_grpo_absolute.py` | GRPO generation for one repo on stand-ins: what is downloaded and served, the structural and context checks, and whose fault each failure is. |
 
 ## See also
 
