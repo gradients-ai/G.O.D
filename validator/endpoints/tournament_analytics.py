@@ -56,6 +56,7 @@ from validator.tournament.performance_calculator import calculate_boss_round_per
 from validator.tournament.performance_calculator import get_tournament_performance_data
 from validator.tournament.round_results import plays_round_plan
 from validator.tournament.round_results import round_task_boss_comparisons
+from validator.tournament.thresholds import PASS_RATE_RULE
 from validator.tournament.thresholds import summarise_paired_examples
 from validator.tournament.tournament_manager import _calculate_next_tournament_start_time
 from validator.tournament.tournament_manager import _get_tournament_schedule
@@ -87,12 +88,14 @@ async def _get_paired_example_wins(
     """Per-example split for a head-to-head task, or None where the winner came from the mean loss.
 
     Only asked for on knockout and boss rounds, and only for the task types that store per-example
-    vectors - everything else, including every task run before the vectors existed, reports None
-    and leaves its consumer on the losses.
+    vectors - everything else, including every task run before the vectors existed and every GRPO
+    task scored within its batch, reports None and leaves its consumer on the losses. A GRPO task
+    scored absolutely is split per prompt with no dead zone, in points of score.
     """
     if task_details is None or task_details.task_type not in (
         *tourn_cst.PAIRED_BOSS_ROUND_TASK_TYPES,
         *tourn_cst.QUANT_PAIRED_TASK_TYPES,
+        *tourn_cst.GRPO_PAIRED_TASK_TYPES,
     ):
         return None
 
@@ -111,6 +114,16 @@ async def _get_paired_example_wins(
 
     if task_details.task_type in QUANT_TASK_TYPES:
         return await summarise_paired_examples(task_id, eligible[0], eligible[1], psql_db, task_type=task_details.task_type)
+    if task_details.task_type in tourn_cst.GRPO_PAIRED_TASK_TYPES:
+        return await summarise_paired_examples(
+            task_id,
+            eligible[0],
+            eligible[1],
+            psql_db,
+            deadzone_nats=PASS_RATE_RULE.deadzone,
+            strict_fingerprint=True,
+            unit=PASS_RATE_RULE.unit,
+        )
     return await summarise_paired_examples(task_id, eligible[0], eligible[1], psql_db)
 
 

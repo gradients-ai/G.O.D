@@ -38,12 +38,14 @@ from validator.scoring.models import MinerResults
 from validator.scoring.models import MinerResultsText
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tournament import constants as t_cst
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
 from validator.tournament.crown import crown_verdict
 from validator.tournament.crown import fixed_head_to_head
 from validator.tournament.crown import freeform_head_to_head
+from validator.tournament.crown import grpo_head_to_head
 from validator.tournament.crown import image_head_to_head
 from validator.tournament.crown import is_unpairable
 from validator.tournament.crown import is_valid_score
@@ -74,10 +76,12 @@ from validator.tournament.task_creator import text_boss_round_layout
 from validator.tournament.task_reads import TaskReads
 from validator.tournament.task_reads import load_task_reads
 from validator.tournament.task_results import get_task_results_for_ranking
+from validator.tournament.thresholds import PASS_RATE_RULE
 from validator.tournament.thresholds import challenger_beats_boss
 from validator.tournament.thresholds import challenger_takes_paired_task
 from validator.tournament.thresholds import challenger_within_paired_allowed_loss
 from validator.tournament.thresholds import compare_paired_losses
+from validator.tournament.thresholds import compare_paired_losses_swapped
 from validator.tournament.thresholds import paired_head_to_head_winner
 from validator.tournament.thresholds import quant_challenger_beats_boss
 from validator.tournament.thresholds import quant_challenger_takes_fixed_boss_task
@@ -249,7 +253,7 @@ async def _resolve_boss_round_task_winner(
 
 def _log_paired_comparison(task_id, task_type: TaskType, comparison: PairedLossComparison) -> None:
     logger.info(
-        f"BOSS_ROUND_PAIRED task={task_id} type={task_type} "
+        f"BOSS_ROUND_PAIRED task={task_id} type={task_type} unit={comparison.unit} "
         f"challenger_won={comparison.challenger_won} draw={comparison.is_draw} "
         f"win_rate={comparison.win_rate:.4f} win_rate_lb={comparison.win_rate_lower_bound:.4f} "
         f"mean_gap_nats={comparison.mean_gap_nats:.6f} mean_gap_lb={comparison.mean_gap_lower_bound:.6f} "
@@ -824,10 +828,16 @@ async def _stored_losses(
 
 
 async def _pairable_losses(
-    task_id: str, boss_hotkey: str, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
+    task_id: str,
+    boss_hotkey: str,
+    challenger_hotkey: str,
+    psql_db: PSQLDB,
+    reads: TaskReads | None = None,
+    strict_fingerprint: bool = False,
 ) -> tuple[list[float], list[float]] | None:
     """The two stored per-example vectors of a task when they pair (both present, same length, same eval-set fingerprint
-    when both carry one), else None with the reason logged."""
+    when both carry one), else None with the reason logged. ``strict_fingerprint`` (a GRPO task) also needs both
+    fingerprints present."""
     boss_losses, boss_fingerprint = await _stored_losses(task_id, boss_hotkey, psql_db, reads)
     challenger_losses, challenger_fingerprint = await _stored_losses(task_id, challenger_hotkey, psql_db, reads)
     if boss_losses is None or challenger_losses is None:
@@ -837,7 +847,8 @@ async def _pairable_losses(
     fingerprints_disagree = (
         boss_fingerprint is not None and challenger_fingerprint is not None and boss_fingerprint != challenger_fingerprint
     )
-    if fingerprints_disagree or len(boss_losses) != len(challenger_losses):
+    fingerprint_missing = strict_fingerprint and (boss_fingerprint is None or challenger_fingerprint is None)
+    if fingerprints_disagree or fingerprint_missing or len(boss_losses) != len(challenger_losses):
         logger.error(
             f"Task {task_id}: per-example vectors present but not pairable (boss_fingerprint={boss_fingerprint} "
             f"challenger_fingerprint={challenger_fingerprint} boss_n={len(boss_losses)} "
@@ -989,12 +1000,35 @@ async def _task_scores(
     )
 
 
-async def text_task_head_to_head(
-    task_id: str, label: str, task_type: TaskType, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
+async def _grpo_task_head_to_head(
+    task_id: str, label: str, scores: TaskScores, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None
 ) -> HeadToHead:
-    """The challenger against the boss on one text task (text_head_to_head), from stored results. For a type with per-example
-    losses, the two stored vectors are compared with the paired test when both sides have a valid score and they pair."""
+    """An absolutely scored GRPO task (grpo_head_to_head): the per-prompt vectors, paired strictly (both present, same
+    length, both fingerprints present and equal), under PASS_RATE_RULE, and with the sides swapped when the challenger did
+    not win."""
+    paired = None
+    boss_takes = False
+    if is_valid_score(scores.boss) and is_valid_score(scores.challenger):
+        pair = await _pairable_losses(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads, strict_fingerprint=True)
+        if pair is not None:
+            paired = await asyncio.to_thread(compare_paired_losses, *pair, rule=PASS_RATE_RULE)
+            _log_paired_comparison(task_id, TaskType.GRPOTASK, paired)
+            if not paired.challenger_won and not paired.is_draw:
+                swapped = await asyncio.to_thread(compare_paired_losses_swapped, *pair, rule=PASS_RATE_RULE)
+                boss_takes = swapped.challenger_won
+    return grpo_head_to_head(task_id, label, scores.boss, scores.challenger, paired, boss_takes)
+
+
+async def text_task_head_to_head(
+    task_id: str, label: str, task_object, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
+) -> HeadToHead:
+    """The challenger against the boss on one text task, from stored results. An absolutely scored GRPO task is decided by
+    grpo_head_to_head; every other one by text_head_to_head, where for a type with per-example losses the two stored vectors
+    are compared with the paired test when both sides have a valid score and they pair."""
+    task_type = task_object.task_type
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
+    if is_absolutely_scored_grpo(task_object):
+        return await _grpo_task_head_to_head(task_id, label, scores, challenger_hotkey, psql_db, reads)
     paired = None
     if text_needs_paired_test(task_type) and is_valid_score(scores.boss) and is_valid_score(scores.challenger):
         pair = await _pairable_losses(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
@@ -1023,7 +1057,7 @@ async def _task_head_to_head(
     tournament_type: TournamentType,
     task_id: str,
     label: str,
-    task_type: TaskType,
+    task_object,
     challenger_hotkey: str,
     psql_db: PSQLDB,
     reads: TaskReads | None = None,
@@ -1031,7 +1065,7 @@ async def _task_head_to_head(
     """The challenger against the boss on one task of a text or an image tournament."""
     if tournament_type == TournamentType.IMAGE:
         return await image_task_head_to_head(task_id, label, challenger_hotkey, psql_db, reads)
-    return await text_task_head_to_head(task_id, label, task_type, challenger_hotkey, psql_db, reads)
+    return await text_task_head_to_head(task_id, label, task_object, challenger_hotkey, psql_db, reads)
 
 
 async def round_task_boss_comparisons(
@@ -1058,7 +1092,7 @@ async def round_task_boss_comparisons(
                 head_to_head = await quant_task_head_to_head(task_id, label, task_object, hotkey, psql_db, reads)
             else:
                 head_to_head = await _task_head_to_head(
-                    tournament.tournament_type, task_id, label, task_object.task_type, hotkey, psql_db, reads
+                    tournament.tournament_type, task_id, label, task_object, hotkey, psql_db, reads
                 )
         except CrownEvaluationFault:
             continue
@@ -1096,7 +1130,7 @@ async def round_head_to_heads(tournament: TournamentData, challenger_hotkey: str
                     tournament.tournament_type,
                     tasks[0].task_id,
                     f"round {spec.round_number}",
-                    task_object.task_type,
+                    task_object,
                     challenger_hotkey,
                     psql_db,
                 )
@@ -1162,7 +1196,7 @@ async def _boss_round_head_to_heads(
                 tournament.tournament_type,
                 task.task_id,
                 boss_round_label(task_object),
-                task_object.task_type,
+                task_object,
                 challenger,
                 psql_db,
             )

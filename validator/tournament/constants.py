@@ -131,7 +131,7 @@ LATEST_TOURNAMENTS_CACHE_KEY = "latest_tournaments_details"
 # Per-miner boss comparisons of a finished round, cached in Redis. Bump the version whenever the stored shape changes so
 # entries of the old shape are never served.
 BOSS_COMPARISONS_REDIS_PREFIX = "boss_comparisons"
-BOSS_COMPARISONS_SCHEMA_VERSION = 2
+BOSS_COMPARISONS_SCHEMA_VERSION = 3
 
 CLAUDE_REPO_DIFF_MODEL = "claude-sonnet-4-5"
 CLAUDE_REPO_DIFF_MAX_TURNS = 30
@@ -290,9 +290,9 @@ MODEL_PARAMS_TO_BILLIONS = 1e9
 # agree with crowning. See challenger_beats_boss in thresholds.py.
 BOSS_ROUND_WIN_MARGIN = 0.01
 
-# Paired per-example boss-round gate (instruct + DPO only; GRPO/env keep the relative margin
-# above). A relative margin is the wrong scale for a log-likelihood loss: a difference of D nats
-# is D nats of evidence whether the loss is 0.02 or 2.0, so `abs(boss) * 1%` collapses to nothing
+# Paired per-example boss-round gate for log-likelihood losses (instruct, chat, DPO). A relative
+# margin is the wrong scale for a log-likelihood loss: a difference of D nats is D nats of evidence
+# whether the loss is 0.02 or 2.0, so `abs(boss) * 1%` collapses to nothing
 # exactly where the task is most saturated. Worse, a scalar mean carries no information about its
 # own uncertainty, so no threshold on it can separate a real win from held-out sampling noise.
 #
@@ -339,12 +339,17 @@ BOSS_ROUND_BOOTSTRAP_CONFIDENCE = 0.99
 BOSS_ROUND_BOOTSTRAP_RESAMPLES = 10_000
 # Fixed so two validators scoring the same boss round always agree. Never vary this.
 BOSS_ROUND_BOOTSTRAP_SEED = 20260808
-# Task types whose loss is a log-likelihood, and so eligible for the paired gate. GRPO rewards and
-# env scores are on an arbitrary scale where a relative margin is not obviously wrong, and keep it.
+# Task types whose loss is a log-likelihood, and so eligible for the paired gate in nats. A GRPO task
+# scored on its own (GRPO_PAIRED_TASK_TYPES below) has its own paired rule in points of score; a GRPO
+# task scored within its batch, and env scores, are on an arbitrary scale and keep the relative margin.
 # CHATTASK is here because the continuous-SFT boss tasks are ChatRawTask and route to the instruct
 # evaluator - and they carry the "challenger must win EVERY continuous-SFT task" dethrone gate, so
 # leaving them on the relative margin would leave the strictest rule resting on the weakest test.
 PAIRED_BOSS_ROUND_TASK_TYPES = (TaskType.INSTRUCTTEXTTASK, TaskType.DPOTASK, TaskType.CHATTASK)
+# Task types with a paired per-prompt rule in points of score (thresholds.PASS_RATE_RULE): a GRPO task that is scored
+# absolutely (validator.tasks.models.is_absolutely_scored_grpo) stores, per model, 1 - each prompt's mean sample score,
+# with no dead zone between the two sides. A GRPO task scored within its batch stores no such vector.
+GRPO_PAIRED_TASK_TYPES = (TaskType.GRPOTASK,)
 
 def expected_boss_round_task_count(tournament_type: TournamentType) -> int:
     """How many tasks a boss round is built with, for the types that can draw. 0 for the rest.
@@ -690,8 +695,19 @@ CROWN_LARGER_ALLOWANCE = 0.01
 
 # A text task is a win when the challenger beats the boss by at least this fraction of the boss's score magnitude (see
 # challenger_beats_boss) and, on a task with per-example losses (PAIRED_BOSS_ROUND_TASK_TYPES), also passes the paired
-# per-example test. Any other task is a non-win banded by CROWN_LARGER_ALLOWANCE on the score.
+# per-example test. Any other task is a non-win banded by CROWN_LARGER_ALLOWANCE on the score. An absolutely scored GRPO
+# task is decided by the GRPO_CROWN_* rule below instead; a GRPO task scored within its batch takes this margin.
 TEXT_CROWN_WIN_MARGIN = 0.01
+
+# An absolutely scored GRPO task (crown.grpo_head_to_head; score = mean reward in [0, 1], higher is better, one point is
+# 0.01) is a win when, paired prompt by prompt, the challenger's mean gap over the boss is at least GRPO_CROWN_MIN_MEAN_GAP
+# and the one-sided GRPO_CROWN_BOOTSTRAP_CONFIDENCE bootstrap lower bound of that gap is above zero (thresholds.PASS_RATE_RULE;
+# no dead zone, no win-rate test, a floor that does not scale with the boss's score). A non-win is beyond the allowances only
+# when the boss passes the same test against the challenger. When the per-prompt results cannot be paired the task is never
+# a win, and a challenger trailing by more than GRPO_CROWN_UNPAIRABLE_ALLOWANCE points of score is beyond.
+GRPO_CROWN_MIN_MEAN_GAP = 0.01
+GRPO_CROWN_BOOTSTRAP_CONFIDENCE = 0.99
+GRPO_CROWN_UNPAIRABLE_ALLOWANCE = 0.02
 
 # An image task is a win when the challenger's weighted loss is lower than the boss's by at least this fraction of the boss's
 # loss (see challenger_beats_boss). The task is decided on the scalar alone, with no paired test; any other result is a non-win

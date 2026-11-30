@@ -28,6 +28,7 @@ from validator.tournament.models import TaskPerformanceDifference
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentTask
+from validator.tournament.thresholds import NATS_RULE
 from validator.tournament.thresholds import challenger_within_freeform_allowed_loss
 from validator.tournament.thresholds import challenger_within_paired_allowed_loss
 from validator.tournament.thresholds import compare_paired_losses
@@ -139,13 +140,15 @@ class TestPairedWithin:
 
         (args, kwargs), = calls
         assert args == ()
-        # Only the two vectors are passed, so every bar is the function's own default, as in the forward call.
-        assert set(kwargs) == {"boss_losses", "challenger_losses"}
+        # The two vectors and the rule are passed; the rule is the forward call's default, NATS_RULE.
+        assert set(kwargs) == {"boss_losses", "challenger_losses", "rule"}
         assert kwargs["boss_losses"] == [1.5, 2.5] and kwargs["challenger_losses"] == [1.0, 2.0]
+        assert kwargs["rule"] is NATS_RULE
         defaults = {name: p.default for name, p in inspect.signature(compare_paired_losses).parameters.items()}
-        assert defaults["deadzone_nats"] == t_cst.BOSS_ROUND_TIE_DEADZONE_NATS
-        assert defaults["min_win_rate"] == t_cst.BOSS_ROUND_MIN_WIN_RATE
-        assert defaults["min_mean_gap_nats"] == t_cst.BOSS_ROUND_MIN_MEAN_GAP_NATS
+        assert defaults["rule"] is NATS_RULE
+        assert NATS_RULE.deadzone == t_cst.BOSS_ROUND_TIE_DEADZONE_NATS
+        assert NATS_RULE.min_win_rate == t_cst.BOSS_ROUND_MIN_WIN_RATE
+        assert NATS_RULE.min_mean_gap == t_cst.BOSS_ROUND_MIN_MEAN_GAP_NATS
 
     def test_the_kl_scalar_gate_is_mirrored(self):
         # Boss wins the vectors clearly but carries a worse ranking scalar (a larger KL penalty): the boss does

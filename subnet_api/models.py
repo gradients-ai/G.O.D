@@ -235,6 +235,8 @@ class PairedExampleWinsPublic(PublicModel):
     ties: int
     n_examples: int
     deadzone_nats: float
+    # What deadzone_nats is measured in: "nats", or "pass_rate" (points of a GRPO score, 0.01 is one point).
+    unit: str = "nats"
 
 
 class PairedLossComparisonPublic(PublicModel):
@@ -249,9 +251,12 @@ class PairedLossComparisonPublic(PublicModel):
     challenger_won: bool
     is_draw: bool = False
     reason: str
+    # 0.0 when the rule has no win-rate test (a GRPO task).
     required_win_rate: float
     required_mean_gap_nats: float
     deadzone_nats: float | None = None
+    # What the *_nats fields are measured in: "nats", or "pass_rate" (points of a GRPO score, 0.01 is one point).
+    unit: str = "nats"
 
 
 class BossComparisonPublic(PublicModel):

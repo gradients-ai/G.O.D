@@ -336,7 +336,10 @@ PAIRED = {
     "required_win_rate": 0.6,
     "required_mean_gap_nats": 0.01,
     "deadzone_nats": 0.005,
+    "unit": "nats",
 }
+# A GRPO task's comparison: points of score, no dead zone, no win-rate test.
+PAIRED_PASS_RATE = PAIRED | {"unit": "pass_rate", "deadzone_nats": 0.0, "required_win_rate": 0.0}
 
 
 @pytest.mark.asyncio
@@ -351,6 +354,8 @@ async def test_tournament_details_pass_the_paired_detail_through() -> None:
         "boss_comparisons": [
             {"hotkey": "a", "outcome": "win", "paired": PAIRED},
             {"hotkey": "b", "outcome": "beyond", "paired": None},
+            {"hotkey": "c", "outcome": "win", "paired": PAIRED_PASS_RATE},
+            {"hotkey": "d", "outcome": "win", "paired": {k: v for k, v in PAIRED.items() if k != "unit"}},
         ],
     }
     round_ = {"round_id": "r1", "round_number": 1, "round_type": "knockout", "is_final_round": False, "status": "completed", "tasks": [task]}
@@ -370,6 +375,9 @@ async def test_tournament_details_pass_the_paired_detail_through() -> None:
 
     served = body["rounds"][0]["tasks"][0]
     assert served["paired_example_wins"]["deadzone_nats"] == 0.005 and "internal" not in served["paired_example_wins"]
+    assert served["paired_example_wins"]["unit"] == "nats"
     assert served["boss_comparisons"][0]["paired"] == PAIRED
     assert served["boss_comparisons"][1]["paired"] is None
+    assert served["boss_comparisons"][2]["paired"] == PAIRED_PASS_RATE
+    assert served["boss_comparisons"][3]["paired"] == PAIRED  # a comparison stored without a unit reads as nats
     assert body["boss_round_performance"][0]["paired_comparison"] == PAIRED

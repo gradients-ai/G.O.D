@@ -132,7 +132,42 @@ async def test_endpoint_reports_nothing_without_a_clean_pair(stub_vectors, score
 
 @pytest.mark.asyncio
 async def test_endpoint_reports_nothing_for_unpaired_task_types(stub_vectors):
-    """GRPO and environment scores are reward signals with nothing comparable to pair."""
+    """Environment scores are reward signals with nothing comparable to pair."""
     stub_vectors({A: ([0.5] * 200, "fp"), B: ([0.4] * 200, "fp")})
+    details = StubTaskDetails(TaskType.ENVIRONMENTTASK)
+    assert await _get_paired_example_wins(TASK_ID, details, [_score(A, 0.0), _score(B, 3.0)], psql_db=None) is None
+
+
+@pytest.mark.asyncio
+async def test_endpoint_splits_an_absolutely_scored_grpo_task_per_prompt_with_no_dead_zone(stub_vectors):
+    # 1 - per-prompt score: B is a quarter of a point better on every prompt, which no dead zone hides.
+    stub_vectors({A: ([0.5] * 200, "fp"), B: ([0.4975] * 200, "fp")})
+
+    summary = await _get_paired_example_wins(TASK_ID, StubTaskDetails(TaskType.GRPOTASK), [_score(A, 0.0), _score(B, 3.0)], None)
+
+    assert (summary.hotkey_a_wins, summary.hotkey_b_wins, summary.ties) == (0, 200, 0)
+    assert summary.deadzone_nats == 0.0 and summary.unit == "pass_rate"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vectors",
+    [
+        {},  # a GRPO task scored within its batch stores no vectors
+        {A: ([0.5] * 200, None), B: ([0.4] * 200, "fp")},  # a GRPO pair needs both fingerprints
+        {A: ([0.5] * 200, None), B: ([0.4] * 200, None)},
+    ],
+)
+async def test_endpoint_reports_nothing_for_a_grpo_task_without_a_strict_pair(stub_vectors, vectors):
+    stub_vectors(vectors)
     details = StubTaskDetails(TaskType.GRPOTASK)
     assert await _get_paired_example_wins(TASK_ID, details, [_score(A, 0.0), _score(B, 3.0)], psql_db=None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_text_split_reports_nats(stub_vectors):
+    stub_vectors({A: ([0.5] * 200, "fp"), B: ([0.4] * 200, "fp")})
+
+    summary = await _get_paired_example_wins(TASK_ID, StubTaskDetails(), [_score(A, 0.0), _score(B, 3.0)], psql_db=None)
+
+    assert summary.unit == "nats" and summary.deadzone_nats == 0.01

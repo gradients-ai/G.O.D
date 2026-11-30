@@ -1136,9 +1136,9 @@ class TestStageOneComplete:
         # 2% better on DPO but no pairable vectors: a non-win with no deficit (still within reach). GRPO needs no vectors.
         assert outcome.needs_text_big_task
         assert cup.persisted == []
-        head_to_head = await rr.text_task_head_to_head(dpo.task_id, "dpo", TaskType.DPOTASK, CHALLENGER, None)
+        head_to_head = await rr.text_task_head_to_head(dpo.task_id, "dpo", dpo, CHALLENGER, None)
         assert not head_to_head.is_win and head_to_head.deficit == 0.0
-        assert (await rr.text_task_head_to_head(grpo.task_id, "grpo", TaskType.GRPOTASK, CHALLENGER, None)).is_win
+        assert (await rr.text_task_head_to_head(grpo.task_id, "grpo", grpo, CHALLENGER, None)).is_win
 
     async def test_a_boss_without_a_valid_score_loses_even_without_vectors(self, at_stage_one):
         cup = at_stage_one
@@ -1146,7 +1146,7 @@ class TestStageOneComplete:
 
         dpo = cup.boss_round_task(TaskType.DPOTASK)
 
-        assert (await rr.text_task_head_to_head(dpo.task_id, "dpo", TaskType.DPOTASK, CHALLENGER, None)).is_win
+        assert (await rr.text_task_head_to_head(dpo.task_id, "dpo", dpo, CHALLENGER, None)).is_win
 
     async def test_rounds_one_to_three_use_the_paired_test_too(self, at_stage_one):
         cup = at_stage_one

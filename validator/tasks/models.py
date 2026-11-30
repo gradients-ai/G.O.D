@@ -154,6 +154,14 @@ def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
     return bool(dataset_type.field_rollouts or dataset_type.field_sft)
 
 
+def is_absolutely_scored_grpo(task: RawTask) -> bool:
+    """Whether a task is a GRPO task scored per model (grpo_requires_absolute_scoring): its score is the mean reward in
+    [0, 1] and it stores a per-prompt vector with an eval-set fingerprint for every model."""
+    return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
+        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
+    )
+
+
 def evaluation_errors_are_never_the_miners(task: RawTask) -> bool:
     """Whether an evaluation error on this task (anything but the evaluator's own RepoEvaluationFailed about a repo) is
     always ours: re-queued, counted and finally held (validator/lifecycle/eval_infra_errors.py), never scored as the
@@ -164,9 +172,7 @@ def evaluation_errors_are_never_the_miners(task: RawTask) -> bool:
     """
     if task.task_type in QUANT_TASK_TYPES:
         return True
-    return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
-        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
-    )
+    return is_absolutely_scored_grpo(task)
 
 
 def refuse_within_batch_grpo(dataset_type: GrpoDatasetType) -> None:

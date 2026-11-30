@@ -77,6 +77,8 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_quant_boss_crown_rule.py` | The compression crown over seven head-to-heads. |
 | `test_quant_early_stop.py` | The compression early stop, and retirement of unattached seeds. |
 | `test_paired_boss_round.py` | The paired per-example test. |
+| `test_paired_rule.py` | The rule of the paired test: the nats rule reproduces the recorded gate, and the pass-rate rule of the GRPO task. |
+| `test_grpo_head_to_head_reads.py` | An absolutely scored GRPO task against the boss from stored results: the strict pairing, the swapped test, and a GRPO task scored within its batch keeping the scalar rule. |
 | `test_paired_example_reporting.py` | The per-example split reported to analytics. |
 | `test_boss_round_task_resolution.py` | Paired test versus relative margin on a boss-round task. |
 | `test_quant_boss_round_task_resolution.py` | Fixed on the paired test, freeform on the cap and effective bytes. |

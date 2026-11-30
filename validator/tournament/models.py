@@ -387,12 +387,19 @@ class PvPIndividualEnvScore(BaseModel):
     score: float
 
 
+# What the gaps of a paired comparison are measured in: nats of log-likelihood loss, or points of a GRPO score in [0, 1]
+# (1 - each prompt's mean sample score per side, so a gap of 0.01 is one point).
+PairedTestUnit = Literal["nats", "pass_rate"]
+
+
 class PairedExampleWins(BaseModel):
     """How a two-way task split example by example, for the two competitors that were scored on it.
 
     Reporting only - the winner is decided in round_results.py. Null on tasks with no stored
-    per-example vectors, which is every task before the paired rollout and every task type outside
-    PAIRED_BOSS_ROUND_TASK_TYPES, so consumers must keep their mean-loss view for those.
+    per-example vectors, which is every task before the paired rollout, every GRPO task scored within
+    its batch and every task type outside PAIRED_BOSS_ROUND_TASK_TYPES, QUANT_PAIRED_TASK_TYPES and
+    GRPO_PAIRED_TASK_TYPES, so consumers must keep their mean-loss view for those. ``deadzone_nats``
+    is in ``unit``: points of score on a GRPO task, whose dead zone is 0.
     """
 
     hotkey_a: str
@@ -402,6 +409,7 @@ class PairedExampleWins(BaseModel):
     ties: int  # examples inside the dead zone, won by neither
     n_examples: int
     deadzone_nats: float
+    unit: PairedTestUnit = "nats"
 
 
 class TournamentRoundResult(BaseModel):
@@ -453,11 +461,37 @@ class TournamentResultsWithWinners(BaseModel):
     boss_rank_comparisons: list[BossRankComparison] = Field(default_factory=list)
 
 
+class PairedTestRule(BaseModel):
+    """The bars of a paired per-example comparison (thresholds.compare_paired_losses).
+
+    ``deadzone``: an example is decided only when the gap exceeds it either way. ``min_win_rate``: the challenger must win
+    this share of decided examples at the bootstrap lower bound; None for no win-rate test. ``min_mean_gap``: the floor on
+    the mean gap over every comparable example, scaled up to BOSS_ROUND_WIN_MARGIN of the boss's mean loss when
+    ``gap_floor_scales_with_boss_mean``. ``mean_gap_test``: ``lower_bound_at_least_floor`` asks the bootstrap lower bound of
+    the mean gap to reach the floor; ``point_at_least_floor_and_bound_positive`` asks the point estimate to reach it (exactly
+    on it counts, despite float rounding) and the lower bound to be above zero. ``confidence``: the one-sided bootstrap
+    confidence. ``unit``: what the gaps, the dead zone and the floor are measured in.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deadzone: float
+    min_win_rate: float | None
+    min_mean_gap: float
+    gap_floor_scales_with_boss_mean: bool
+    mean_gap_test: Literal["lower_bound_at_least_floor", "point_at_least_floor_and_bound_positive"]
+    confidence: float
+    unit: PairedTestUnit
+
+
 class PairedLossComparison(BaseModel):
     """Outcome of comparing boss and challenger example by example on the same held-out set.
 
     Recorded on every boss-round task whether the challenger won or lost — the observed win rate
     is the data needed to calibrate BOSS_ROUND_MIN_WIN_RATE against real matchups.
+
+    The ``*_nats`` fields are in ``unit``: nats of loss, or, for ``pass_rate`` (a GRPO task), points of score as a fraction
+    of 1 (0.01 is one point). A rule with no win-rate test reports ``required_win_rate`` 0.0, a bar every win rate meets.
     """
 
     n_examples: int
@@ -481,6 +515,7 @@ class PairedLossComparison(BaseModel):
     required_mean_gap_nats: float
     # The per-example tie dead zone the verdict was judged with.
     deadzone_nats: float
+    unit: PairedTestUnit = "nats"
 
 
 class BossComparison(BaseModel):
