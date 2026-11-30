@@ -202,7 +202,7 @@ Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/
 
 Each model is scored on its own, with no other model or reference in the calculation.
 
-- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of about 1,000 questions from Affine's active question pool, chosen when the tournament's task is created; none of them appears in the training data.
+- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, chosen when the tournament's task is created; none of them appears in the training data.
 - Each completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].
 - A model's score is the mean of the completion scores over all prompts. A prompt's result for the [crown](#the-crown) is the mean of its four completion scores.
 
