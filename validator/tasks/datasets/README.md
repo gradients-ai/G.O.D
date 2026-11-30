@@ -28,7 +28,7 @@ Dataset validation, column mapping, splitting and upload for validator tasks.
 
 ## GRPO rollout columns
 
-A GRPO task may name a rollout column and an SFT column (`field_rollouts`, `field_sft`). Prep keeps both in the train file as lists of objects, under their own names, and writes them to the test file only when the test split has them. A GRPO task with a given split and a rollout column is not held to `MINIMUM_DATASET_ROWS`: its row count is fixed by the build that made it.
+A GRPO task may name a rollout column and an SFT column (`field_rollouts`, `field_sft`). Prep keeps both in the train file as lists of objects, under their own names, and writes them to the test file only when the test split has them. A GRPO task with a given split and a rollout column is not held to `MINIMUM_DATASET_ROWS`: its row count is fixed by the build that made it. Its test file is a pool of eligible test prompts, and prep keeps a sample of `GRPO_ROLLOUT_TEST_SAMPLE_ROWS` (1,000) rows of it, or the whole pool when it is no larger, in the file's order (`sample_rollout_test_rows`). The sample is seeded by `GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL` and the task id, a random uuid the database assigns when the task is stored, so it is fixed for the task and cannot be known before the task exists. It is drawn before any check or upload; train rows are not touched.
 
 ## See also
 

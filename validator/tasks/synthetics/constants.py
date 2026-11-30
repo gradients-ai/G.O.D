@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+from validator.tasks.datasets.constants import GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+
 
 EXAMPLE_PROMPTS_PATH = Path(__file__).with_name("example_prompts.json")
 
@@ -120,7 +122,8 @@ MAX_NUM_REWARD_FUNCTIONS = 4
 # (its checked_at) within this many hours, or one under either floor, is refused. built_at may be older: the service
 # rebuilds only when Affine publishes a new batch or draws a newer round.
 AFFINE_GRPO_MAX_CHECK_AGE_HOURS = 6
-AFFINE_GRPO_MIN_TEST_PROMPTS = 500
+# The eligible test pool must hold at least a full test sample, so every task scores the same number of prompts.
+AFFINE_GRPO_MIN_TEST_PROMPTS = GRPO_ROLLOUT_TEST_SAMPLE_ROWS
 AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS = 1_000
 # Affine's system instruction for every math prompt, verbatim (MANDATE in Affine's v2/sn120_v2/gpu/batch.py).
 AFFINE_GRPO_SYSTEM_PROMPT = (

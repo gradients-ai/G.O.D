@@ -275,7 +275,9 @@ class AffineGrpoBuildReport(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    test_rows: int = Field(ge=0, description="Test prompts after excluding anchors, withdrawn and in-train ids")
+    test_rows: int = Field(
+        ge=0, description="Eligible test pool: Affine's active pool prompts with answers, minus every prompt in the train file"
+    )
     prompts_mixed_rewards: int = Field(ge=0, description="Train prompts whose rollouts have both passing and failing rewards")
     batches_by_format: dict[str, int] = Field(default_factory=dict, description="Crowned Affine batches read, by format")
     groups: int | None = None

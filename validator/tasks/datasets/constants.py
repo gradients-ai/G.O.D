@@ -4,6 +4,11 @@ from core.models.task_models import TaskType
 
 TRAIN_TEST_SPLIT_PERCENTAGE = 0.1
 MAX_TEST_DATA_POINTS = 1000
+# A GRPO task with its own test file and rollouts (the Affine GRPO task) is given a pool of eligible test prompts; prep
+# keeps a sample of this many rows (the whole pool when it is smaller), seeded by GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL
+# and the task id, so the sample is fixed per task and unknowable before the task exists.
+GRPO_ROLLOUT_TEST_SAMPLE_ROWS = 1000
+GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL = "grpo-test-sample"
 
 # Hub metadata lookups (model_info) must not hang a caller on a stalled connection.
 HF_MODEL_INFO_TIMEOUT_SECONDS = 10

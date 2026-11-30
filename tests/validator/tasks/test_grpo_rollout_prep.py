@@ -202,3 +202,84 @@ async def test_a_named_extra_column_missing_from_the_data_fails_prep(seams):
     seams.train = [{k: v for k, v in r.items() if k != "extra"} for r in seams.train]
     with pytest.raises(ValueError, match="not found in train dataset"):
         await preparation.prepare_text_task(_task(), keypair=None, psql_db="db")
+
+
+# The test file of a given rollout split is a pool of eligible test prompts; prep keeps a seeded sample of it.
+SAMPLE = 30
+
+
+@pytest.fixture
+def small_sample(monkeypatch):
+    monkeypatch.setattr(cst, "GRPO_ROLLOUT_TEST_SAMPLE_ROWS", SAMPLE)
+
+
+async def _prepped_test_rows(seams, task) -> list[dict]:
+    await preparation.prepare_text_task(task, keypair=None, psql_db="db")
+    return seams.uploads["test_data.json"]
+
+
+def _pool_index(seams, rows: list[dict]) -> list[int]:
+    prompts = [row["prompt"] for row in seams.test]
+    return [prompts.index(row[cst.STANDARD_GRPO_PROMPT_COLUMN]) for row in rows]
+
+
+async def test_the_test_set_is_a_sample_of_the_pool_in_file_order(seams, prep_mode, small_sample):
+    rows = await _prepped_test_rows(seams, _task())
+
+    assert len(rows) == SAMPLE
+    indices = _pool_index(seams, rows)  # every row comes from the given file, so its exclusions carry through
+    assert indices == sorted(indices) and len(set(indices)) == SAMPLE
+    for row, index in zip(rows, indices):
+        assert row[cst.STANDARD_GRPO_EXTRA_COLUMN] == seams.test[index]["extra"]
+    assert len(seams.uploads["train_data.json"]) == N_TRAIN  # train rows untouched
+
+
+async def test_the_sample_is_fixed_by_the_task_id(seams, small_sample):
+    task_id = uuid.uuid4()
+    first = await _prepped_test_rows(seams, _task(task_id=task_id))
+    again = await _prepped_test_rows(seams, _task(task_id=task_id))
+    other = await _prepped_test_rows(seams, _task(task_id=uuid.uuid4()))
+
+    assert again == first
+    assert other != first
+
+
+async def test_a_pool_no_larger_than_the_sample_is_kept_whole(seams, monkeypatch):
+    monkeypatch.setattr(cst, "GRPO_ROLLOUT_TEST_SAMPLE_ROWS", N_TEST)
+    rows = await _prepped_test_rows(seams, _task())
+    assert _pool_index(seams, rows) == list(range(N_TEST))
+
+
+async def test_a_task_without_an_id_cannot_draw_its_test_set(seams, small_sample):
+    with pytest.raises(ValueError, match="task id"):
+        await preparation.prepare_text_task(_task(task_id=None), keypair=None, psql_db="db")
+
+
+async def test_a_given_split_without_rollouts_keeps_its_whole_test_file(seams, small_sample, monkeypatch):
+    monkeypatch.setattr(cst, "MINIMUM_DATASET_ROWS", 1)
+    seams.train = [{"prompt": r["prompt"], "extra": r["extra"]} for r in seams.train]
+    rows = await _prepped_test_rows(seams, _task(field_rollouts=None, field_sft=None))
+    assert _pool_index(seams, rows) == list(range(N_TEST))
+
+
+async def test_an_instruct_given_split_keeps_its_whole_test_file(seams, small_sample, monkeypatch):
+    monkeypatch.setattr(cst, "MINIMUM_DATASET_ROWS", 1)
+    seams.train = [{"instruction": f"q{i}", "output": f"a{i}"} for i in range(N_TRAIN)]
+    seams.test = [{"instruction": f"tq{i}", "output": f"ta{i}"} for i in range(N_TEST)]
+    task = InstructTextRawTask(
+        task_id=uuid.uuid4(),
+        model_id="org/model",
+        ds="org/ds",
+        field_instruction="instruction",
+        field_output="output",
+        status=TaskStatus.PREPARING_DATA,
+        is_organic=False,
+        account_id=uuid.uuid4(),
+        hours_to_complete=1.0,
+        created_at=datetime(2026, 11, 30),
+        file_format=FileFormat.S3,
+        training_data=TRAIN_URL,
+        test_data=TEST_URL,
+    )
+    await preparation.prepare_text_task(task, keypair=None, psql_db="db")
+    assert [row[cst.STANDARD_INSTRUCT_COLUMN] for row in seams.uploads["test_data.json"]] == [f"tq{i}" for i in range(N_TEST)]

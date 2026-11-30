@@ -913,6 +913,8 @@ async def prepare_text_task(
             train_ds = await download_and_load_dataset(task.training_data, task.file_format)
             train_ds = select_continuous_rows(task, train_ds)
             test_ds = await download_and_load_dataset(task.test_data, task.file_format)
+            if _is_given_rollout_split(task):
+                test_ds = sample_rollout_test_rows(task, test_ds)
             if carve:  # hashed on the raw rows, before standardisation, like the self-split path
                 train_ds = with_row_hashes(train_ds)
                 test_ds = with_row_hashes(test_ds)
@@ -1062,6 +1064,21 @@ async def _check_file_size(file_size: int, file_type: str) -> None:
         raise ValueError(
             f"{file_type} data size ({file_size} bytes) exceeds maximum allowed size of {cst.MAX_FILE_SIZE_BYTES} bytes"
         )
+
+
+def sample_rollout_test_rows(task: GrpoRawTask, test_ds: Dataset) -> Dataset:
+    """The task's test set drawn from a given rollout split's pool of eligible test prompts: GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+    rows (all of them when the pool is no larger), in the file's order, seeded by the task id. The id is a random uuid
+    assigned when the task is stored, so the sample is fixed for the task (a re-run of prep keeps it) and cannot be
+    known before the task exists."""
+    if task.task_id is None:
+        raise ValueError("A GRPO task with a given rollout split needs its task id to draw its test set")
+    if len(test_ds) <= cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS:
+        return test_ds
+    seed = f"{cst.GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL}:{task.task_id}"
+    kept = sorted(random.Random(seed).sample(range(len(test_ds)), cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS))
+    logger.info(f"Task {task.task_id}: test set is {len(kept)} rows drawn from a pool of {len(test_ds)}")
+    return test_ds.select(kept)
 
 
 def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:

@@ -2,7 +2,8 @@
 
 TASK_ID="8832a4bc-5e99-4d70-a5c9-2605c3b4e1f2"
 MODEL="Qwen/Qwen3-0.6B"
-DATASET="https://gradients.s3.eu-north-1.amazonaws.com/ff48d393207a45b9_test_data.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAVVZOOA7SA4UOFLPI%2F20250730%2Feu-north-1%2Fs3%2Faws4_request&X-Amz-Date=20250730T195033Z&X-Amz-Expires=604800&X-Amz-SignedHeaders=host&X-Amz-Signature=5318790ec1960c516985bca92847bd5a2871f680034153a3d831fc7d0950a8d8"
+# Prepped train file location (a JSON list of rows, fetched over HTTPS)
+DATASET="https://your-bucket.s3.amazonaws.com/path/to/grpo_train_data.json"
 # The dataset type as the trainer hands it to a miner's container, after the validator's data prep: the prompt column is
 # "prompt" and the extra column "extra_data". extra_column, field_rollouts, field_sft and system_prompt are optional.
 # A task with rollouts has train rows {"prompt", "extra_data" (a JSON string, e.g. {"answer": ...}),

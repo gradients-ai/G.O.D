@@ -793,7 +793,7 @@ def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> None:
     report = build.report
     if report.test_rows < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
         raise ValueError(
-            f"Affine GRPO build {build.build_id} has {report.test_rows} test prompts, "
+            f"Affine GRPO build {build.build_id} has {report.test_rows} eligible test prompts, "
             f"under the floor of {synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS}"
         )
     if report.prompts_mixed_rewards < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
@@ -808,9 +808,10 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
 
     The train file holds one row per math prompt with its gold answer (extra), Affine's crowned rollouts and SFT traces;
-    the test file holds held-out prompts and answers only. The task is graded by the math answer reward function, with
-    Affine's instruction as the system prompt. No YaRN and no augmentation: miners train the model as published.
-    The response's urls are presigned, so neither the logs nor the errors raised here carry them.
+    the test file holds the pool of eligible test prompts with their answers (Affine's active pool minus every prompt in
+    the train file), from which prep draws the task's test set (sample_rollout_test_rows). The task is graded by the math
+    answer reward function, with Affine's instruction as the system prompt. No YaRN and no augmentation: miners train the
+    model as published. The response's urls are presigned, so neither the logs nor the errors raised here carry them.
     """
     response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
     build = _parse_affine_grpo_build(response)
@@ -820,7 +821,7 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     logger.info(
         f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, {build.n_batches} batches, "
         f"built {_as_utc(build.built_at).isoformat()}, checked {_as_utc(build.checked_at).isoformat()}): "
-        f"{report.test_rows} test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
+        f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
         f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
     )
 

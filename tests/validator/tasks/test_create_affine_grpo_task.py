@@ -19,6 +19,7 @@ import pytest
 from tenacity import stop_after_attempt
 
 import validator.infrastructure.service_constants as service_cst
+import validator.tasks.datasets.constants as data_cst
 import validator.tasks.synthetics.constants as synth_cst
 from core.models.dataset_models import FileFormat
 from core.models.task_models import TaskStatus
@@ -148,7 +149,7 @@ async def test_hours_come_from_the_grpo_size_band(monkeypatch):
     [
         (_response(built_hours_ago=7), "last checked 7.0 h ago"),
         (_response(built_hours_ago=72, checked_hours_ago=6.5), "last checked 6.5 h ago"),
-        (_response(n_test=499), "test prompts"),
+        (_response(n_test=999), "eligible test prompts"),
         (_response(n_mixed=999), "mixed-reward prompts"),
     ],
 )
@@ -160,7 +161,7 @@ async def test_refuses_a_stale_or_undersized_build(monkeypatch, response, reason
 
 
 async def test_accepts_a_build_at_the_floors(monkeypatch):
-    _, add_task = _patch(monkeypatch, _response(built_hours_ago=5.9, n_test=500, n_mixed=1_000))
+    _, add_task = _patch(monkeypatch, _response(built_hours_ago=5.9, n_test=1_000, n_mixed=1_000))
     await scheduler.create_affine_grpo_task(MagicMock())
     add_task.assert_awaited_once()
 
@@ -223,3 +224,7 @@ async def test_unknown_report_fields_are_ignored(monkeypatch):
     _, add_task = _patch(monkeypatch, response)
     await scheduler.create_affine_grpo_task(MagicMock())
     add_task.assert_awaited_once()
+
+
+def test_the_test_pool_floor_is_one_full_test_sample():
+    assert synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS == data_cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS
