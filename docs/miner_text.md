@@ -122,7 +122,7 @@ A GRPO train file has one row per prompt.
 
 - A row can have an empty list in either column. Every column is present on every row.
 - A rollout's `output` is the model's full text, including its reasoning block.
-- Rollouts and traces can be longer than the evaluation cap of 8,192 new tokens and longer than the model's context window.
+- Rollouts and traces can be longer than the evaluation cap of 32,768 new tokens and longer than the model's context window.
 - The math task's reward function grades with `math-verify`. To run it, or to grade your own rollouts, your image needs `math-verify==0.9.0`.
 
 ### Environment variables
@@ -215,7 +215,7 @@ Generation settings:
 | Temperature | 1.0 |
 | `top_p` | 0.95 |
 | `top_k` | 20 |
-| New tokens per completion | at most 8,192, reasoning included |
+| New tokens per completion | at most 32,768, reasoning included |
 
 - The reward functions see the text after the completion's last `</think>`, or the whole completion when it has none. A completion cut off before its reasoning ends is therefore graded on everything it wrote.
 - On the math task the graded answer is the last `\boxed{}` in that text.
