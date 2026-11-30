@@ -119,6 +119,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_quant_gpu_hours.py` | Compression GPU and hours sizing. |
 | `test_quant_prep_reuse.py` | One prep per model and dataset, shared between sibling tasks. |
 | `test_continuous_sft_gpu_hours.py` | Continuous task compute sizing. |
+| `test_gpu_requirements.py` | The Affine GRPO task's fixed 2x H100 and the size rule other tasks keep. |
 | `test_multigpu_interconnect.py` | Multi-GPU tasks are placed on high-interconnect trainers. |
 
 **Publication, analytics and weights**
