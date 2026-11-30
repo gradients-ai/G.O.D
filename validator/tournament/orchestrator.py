@@ -129,6 +129,7 @@ from validator.tournament.seed_tasks import live_seed_tasks
 from validator.tournament.seed_tasks import repoint_task_onto_seed
 from validator.tournament.seed_tasks import seed_awaits_replacement
 from validator.tournament.seed_tasks import training_ranks
+from validator.tournament.task_creator import is_text_big_task
 
 
 logger = get_logger(__name__)
@@ -2211,8 +2212,9 @@ async def _hours_after_prep(task, config: Config) -> float:
 
     Quant budgets are resized from the task's own prep stats (flat when they are unusable); the boss
     multiplier follows the round.
-    Instruct/chat/DPO tournament tasks outside the boss round are capped at NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS;
-    boss-round and organic tasks keep the MAX_TRAINING_HOURS cap of the throughput estimate.
+    Instruct/chat/DPO tournament tasks that are non-boss tasks (_is_non_boss_tournament_task) are capped at
+    NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS; other boss-round tasks and organic tasks keep the MAX_TRAINING_HOURS cap of the
+    throughput estimate.
     """
     if task.task_type in QUANT_TASK_TYPES:
         return quant_hours_after_prep(task, task.baseline_stats, boss=await _is_boss_round_task(task, config))
@@ -2242,16 +2244,21 @@ async def _is_non_boss_tournament_task(task, config: Config) -> bool:
     An input seed, a quant round seed (rounds 1-3) and a text instruct seed (text_r1 to text_r3) are non-boss tasks, even
     before a round attaches them: text_r3 keeps that in either of the rounds TEXT_ROUND_THREE_TASK may put it in. Any other
     seed (a boss-round compression, the GRPO and the continuous text seeds) is a boss task. The task a miner round of a
-    seeded text tournament drew for itself (its seed role failed) is a non-boss task like the seed it stands in for.
+    seeded text tournament drew for itself (its seed role failed) is a non-boss task like the seed it stands in for, and so
+    is the instruct task its boss round drew in place of a failed text_r3 role: an instruct task there that is not the big
+    task (task_creator.is_text_big_task).
     """
     role = await _seed_role(task, config)
     if role is not None:
         return role in INPUT_SEED_ROLES or role in TEXT_INSTRUCT_SEED_ROLES or role in QUANT_ROUND_SEED_ROLES
-    if not await _belongs_to_quant_tournament(task, config):
-        tournament_id = await get_tournament_id_by_task_id(task.task_id, config.psql_db)
-        if not tournament_id or not await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db):
-            return False
-    return not await is_final_round_task(task.task_id, config.psql_db)
+    if await _belongs_to_quant_tournament(task, config):
+        return not await is_final_round_task(task.task_id, config.psql_db)
+    tournament_id = await get_tournament_id_by_task_id(task.task_id, config.psql_db)
+    if not tournament_id or not await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db):
+        return False
+    if not await is_final_round_task(task.task_id, config.psql_db):
+        return True
+    return task.task_type == TaskType.INSTRUCTTEXTTASK and not is_text_big_task(task)
 
 
 async def _is_boss_round_task(task, config: Config) -> bool:
