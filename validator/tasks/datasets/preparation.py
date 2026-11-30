@@ -387,11 +387,19 @@ def _rows(dataset: Dataset, columns: list[str]):
             yield dict(zip(names, values))
 
 
+def _grpo_trace_columns(task: AnyTextTypeRawTask | QuantRawTask | None) -> set[str]:
+    """A GRPO task's rollout and SFT columns: lists of {output, ...} per row, written as they are, never stringified."""
+    if not isinstance(task, GrpoRawTask):
+        return set()
+    return {column for column in (task.field_rollouts, task.field_sft) if column}
+
+
 def _converted_rows(dataset: Dataset, columns: list[str], task: AnyTextTypeRawTask | QuantRawTask | None):
     """Yield (row_dict, is_row_empty) for each row kept."""
     is_chat_task = _is_chat_task(task)
     if is_chat_task:
         role_field, content_field = _chat_fields(task)
+    trace_columns = _grpo_trace_columns(task)
 
     for row in _rows(dataset, columns):
         row_dict = {}
@@ -403,6 +411,8 @@ def _converted_rows(dataset: Dataset, columns: list[str], task: AnyTextTypeRawTa
                 # Ensure consistent data types: strings for non-ChatTask, preserve type for ChatTask
                 if is_chat_task:
                     processed_value = process_chat_row(value, role_field, content_field)
+                elif col in trace_columns:
+                    processed_value = list(value) if value is not None else []
                 else:
                     processed_value = str(value) if value is not None else ""
 
@@ -514,8 +524,11 @@ async def _process_and_upload_datasets(
     ds_hf_name=None,
     psql_db=None,
     calibration_dataset=None,
+    test_columns_to_sample: list[str] | None = None,
 ) -> PreparedTextSplit:
+    """test_columns_to_sample, when given, replaces columns_to_sample for the test file (see columns_for_split)."""
     files_to_delete = []
+    test_columns = columns_to_sample if test_columns_to_sample is None else test_columns_to_sample
     logger.info("Processing and uploading datasets to MinIO storage")
     logger.info(f"Train dataset: {train_dataset}\nTest dataset: {test_dataset}")
     logger.info(f"Columns to sample: {columns_to_sample}")
@@ -533,7 +546,7 @@ async def _process_and_upload_datasets(
         else:
             train_json_url = train_dataset
         if should_reupload_test:
-            test_json_path, test_json_size = await _json_file(test_dataset, columns_to_sample, task, prefix="test_data_")
+            test_json_path, test_json_size = await _json_file(test_dataset, test_columns, task, prefix="test_data_")
             files_to_delete.append(test_json_path)
             await _check_file_size(test_json_size, "test_data")
             test_json_url = await upload_file_to_minio(test_json_path, BUCKET_NAME, f"{os.urandom(8).hex()}_test_data.json")
@@ -618,6 +631,7 @@ def pick_columns_to_sample(task: AnyTextTypeRawTask | QuantRawTask, dataset: Dat
         columns_to_sample = [cst.STANDARD_GRPO_PROMPT_COLUMN]
         if task.extra_column:
             columns_to_sample.append(cst.STANDARD_GRPO_EXTRA_COLUMN)
+        columns_to_sample += [column for column in (task.field_rollouts, task.field_sft) if column]
     elif isinstance(task, ChatRawTask):
         columns_to_sample = [task.chat_column if task.chat_column else cst.STANDARD_CHAT_MESSAGES_COLUMN]
     elif isinstance(task, EnvRawTask):
@@ -625,6 +639,15 @@ def pick_columns_to_sample(task: AnyTextTypeRawTask | QuantRawTask, dataset: Dat
     else:
         raise ValueError(f"Unsupported task type: {task.task_type}")
     return columns_to_sample
+
+
+def columns_for_split(task: AnyTextTypeRawTask | QuantRawTask, columns: list[str], dataset: Dataset) -> list[str]:
+    """The sampled columns one split writes: a GRPO task's rollout and SFT columns only where the split has them.
+
+    They are train-only data, so a given test file carries neither. Every other column is written by every split.
+    """
+    trace_columns = _grpo_trace_columns(task)
+    return [column for column in columns if column not in trace_columns or column in dataset.column_names]
 
 
 def standardize_column_names(dataset: Dataset, task: InstructTextRawTask) -> Dataset:
@@ -917,10 +940,11 @@ async def prepare_text_task(
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
 
     total_size = len(train_ds) + len(test_ds)
-    check_ds_num_rows(total_size)
+    check_ds_num_rows(total_size, minimum=1 if _is_given_rollout_split(task) else cst.MINIMUM_DATASET_ROWS)
     await reject_near_duplicate_dataset(task, train_ds)
 
     columns_to_sample = pick_columns_to_sample(task, train_ds)
+    test_columns_to_sample = columns_for_split(task, columns_to_sample, test_ds)
 
     if any(col not in train_ds.column_names for col in columns_to_sample):
         raise ValueError(f"Column {columns_to_sample} not found in train dataset")
@@ -951,6 +975,7 @@ async def prepare_text_task(
         train_dataset_name if task.file_format == FileFormat.HF else None,
         psql_db,
         calibration_dataset=calibration_ds,
+        test_columns_to_sample=test_columns_to_sample,
     )
     if calibration_ds is not None and task.test_data:
         # Not recorded per dataset: a given split is never re-split, and its urls are presigned (no stable dataset key).
@@ -1039,9 +1064,14 @@ async def _check_file_size(file_size: int, file_type: str) -> None:
         )
 
 
-def check_ds_num_rows(num_rows: int) -> int:
-    if num_rows < cst.MINIMUM_DATASET_ROWS:
-        error_msg = f"Dataset has only {num_rows} rows, minimum required is {cst.MINIMUM_DATASET_ROWS}"
+def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
+    """A GRPO task with its own test file and a rollout column: its row count is the build's, not a dataset to reject."""
+    return isinstance(task, GrpoRawTask) and bool(task.test_data) and bool(task.field_rollouts)
+
+
+def check_ds_num_rows(num_rows: int, minimum: int = cst.MINIMUM_DATASET_ROWS) -> int:
+    if num_rows < minimum:
+        error_msg = f"Dataset has only {num_rows} rows, minimum required is {minimum}"
         logger.error(error_msg)
         raise ValueError(error_msg)
     if num_rows > cst.MAXIMUM_DATASET_ROWS:

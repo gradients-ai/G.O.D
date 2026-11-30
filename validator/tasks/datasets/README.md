@@ -26,6 +26,10 @@ Dataset validation, column mapping, splitting and upload for validator tasks.
 | A compression task with a given split carves its calibration set from the given train file only on its own continuous chunk, whose train rows its input model did not train on; any other given split without calibration rows fails data prep. | `preparation.py` |
 | Every compression task publishes a calibration set: prep fails when none can be carved or published. | `preparation.py`, `validator/tasks/requests.py` |
 
+## GRPO rollout columns
+
+A GRPO task may name a rollout column and an SFT column (`field_rollouts`, `field_sft`). Prep keeps both in the train file as lists of objects, under their own names, and writes them to the test file only when the test split has them. A GRPO task with a given split and a rollout column is not held to `MINIMUM_DATASET_ROWS`: its row count is fixed by the build that made it.
+
 ## See also
 
 - [The calibration set](../../../docs/miner_compression.md#the-calibration-set): the miner-facing contract.

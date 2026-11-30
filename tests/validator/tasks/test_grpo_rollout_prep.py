@@ -1,0 +1,174 @@
+"""Data prep of a GRPO task with rollout and SFT columns and a given split (the Affine GRPO task).
+
+The train file keeps the rollout and SFT columns as nested lists, the test file (which has neither) gets the prompt and
+the extra column only, and the given split is not held to the dataset row minimum. GRPO tasks without these columns
+prep as before.
+"""
+
+import json
+import uuid
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from datasets import Dataset
+
+import validator.tasks.datasets.constants as cst
+from core.models.dataset_models import FileFormat
+from core.models.reward_models import RewardFunction
+from core.models.task_models import TaskStatus
+from validator.tasks.datasets import preparation
+from validator.tasks.models import GrpoRawTask
+from validator.tasks.models import InstructTextRawTask
+
+
+TRAIN_URL = "https://content-s3/affine-grpo/train.json"
+TEST_URL = "https://content-s3/affine-grpo/test.json"
+N_TRAIN = 300
+N_TEST = 100
+
+
+def _extra(i: int) -> str:
+    return json.dumps({"answer": str(i), "task_id": f"t{i}"})
+
+
+def _train_row(i: int) -> dict:
+    rollouts = [
+        {"output": f"<think>work {i}</think> \\boxed{{{i}}}", "reward": 1.0, "round": "r000197"},
+        {"output": f"wrong \\boxed{{{i + 1}}}", "reward": 0.0, "round": "r000198"},
+    ]
+    sft = [{"output": f"trace {i} \\boxed{{{i}}}", "round": "r000186"}] if i % 2 else []
+    return {"prompt": f"What is {i} + 0?", "extra": _extra(i), "rollouts": rollouts if i % 3 else [], "sft": sft}
+
+
+def _test_row(i: int) -> dict:
+    return {"prompt": f"What is {i} * 1?", "extra": _extra(i)}
+
+
+def _task(**overrides) -> GrpoRawTask:
+    fields = dict(
+        task_id=uuid.uuid4(),
+        model_id="org/model",
+        ds="affine-grpo:r000200:b95",
+        field_prompt="prompt",
+        extra_column="extra",
+        field_rollouts="rollouts",
+        field_sft="sft",
+        system_prompt="Solve the math problem.",
+        reward_functions=[
+            RewardFunction(reward_func="def f(completions, extra_data=None, **kwargs):\n    return [0.0]", reward_weight=1.0)
+        ],
+        status=TaskStatus.PREPARING_DATA,
+        is_organic=False,
+        account_id=uuid.uuid4(),
+        hours_to_complete=2.5,
+        created_at=datetime(2026, 11, 30),
+        file_format=FileFormat.S3,
+        training_data=TRAIN_URL,
+        test_data=TEST_URL,
+    )
+    fields.update(overrides)
+    return GrpoRawTask(**fields)
+
+
+@pytest.fixture
+def seams(monkeypatch):
+    state = SimpleNamespace(train=[_train_row(i) for i in range(N_TRAIN)], test=[_test_row(i) for i in range(N_TEST)], uploads={})
+
+    async def download(name, file_format, max_file_size_bytes=None):
+        return Dataset.from_list(state.train if name == TRAIN_URL else state.test)
+
+    async def upload(path, bucket, object_name):
+        with open(path) as f:
+            state.uploads[object_name.split("_", 1)[1]] = json.load(f)
+        return f"https://minio/{object_name}?sig=secret"
+
+    monkeypatch.setattr(preparation, "download_and_load_dataset", download)
+    monkeypatch.setattr(preparation, "upload_file_to_minio", upload)
+    monkeypatch.setattr(preparation, "reject_near_duplicate_dataset", AsyncMock())
+    return state
+
+
+@pytest.fixture(params=[False, True], ids=["in-memory", "memory-efficient"])
+def prep_mode(request, monkeypatch):
+    monkeypatch.setenv("GOD_MEMORY_EFFICIENT_PREP", "true" if request.param else "false")
+
+
+async def test_train_keeps_rollouts_and_sft_as_nested_lists(seams, prep_mode):
+    await preparation.prepare_text_task(_task(), keypair=None, psql_db="db")
+
+    train = seams.uploads["train_data.json"]
+    assert len(train) == N_TRAIN
+    for row, source in zip(train, seams.train):
+        assert set(row) == {cst.STANDARD_GRPO_PROMPT_COLUMN, cst.STANDARD_GRPO_EXTRA_COLUMN, "rollouts", "sft"}
+        assert row[cst.STANDARD_GRPO_PROMPT_COLUMN] == source["prompt"]
+        assert row[cst.STANDARD_GRPO_EXTRA_COLUMN] == source["extra"]
+        assert row["rollouts"] == source["rollouts"]
+        assert [{k: v for k, v in trace.items() if v is not None} for trace in row["sft"]] == source["sft"]
+
+
+async def test_test_file_has_the_prompt_and_extra_column_only(seams, prep_mode):
+    await preparation.prepare_text_task(_task(), keypair=None, psql_db="db")
+
+    test = seams.uploads["test_data.json"]
+    assert test == [
+        {cst.STANDARD_GRPO_PROMPT_COLUMN: r["prompt"], cst.STANDARD_GRPO_EXTRA_COLUMN: r["extra"]} for r in seams.test
+    ]
+
+
+async def test_a_given_rollout_split_is_not_held_to_the_row_minimum(seams):
+    assert N_TRAIN + N_TEST < cst.MINIMUM_DATASET_ROWS
+    split = await preparation.prepare_text_task(_task(), keypair=None, psql_db="db")
+    assert split.train_url and split.test_url
+
+
+async def test_a_grpo_task_without_rollouts_is_still_held_to_the_row_minimum(seams):
+    seams.train = [{"prompt": r["prompt"], "extra": r["extra"]} for r in seams.train]
+    with pytest.raises(ValueError, match="minimum required"):
+        await preparation.prepare_text_task(_task(field_rollouts=None, field_sft=None), keypair=None, psql_db="db")
+
+
+async def test_a_train_file_without_the_rollout_column_fails_prep(seams):
+    seams.train = [{"prompt": r["prompt"], "extra": r["extra"], "sft": r["sft"]} for r in seams.train]
+    with pytest.raises(ValueError, match="not found in train dataset"):
+        await preparation.prepare_text_task(_task(), keypair=None, psql_db="db")
+
+
+def test_columns_of_a_grpo_task_without_rollouts_are_unchanged():
+    task = _task(field_rollouts=None, field_sft=None)
+    assert preparation.pick_columns_to_sample(task) == [cst.STANDARD_GRPO_PROMPT_COLUMN, cst.STANDARD_GRPO_EXTRA_COLUMN]
+    assert preparation.pick_columns_to_sample(_task(extra_column=None, field_rollouts=None, field_sft=None)) == [
+        cst.STANDARD_GRPO_PROMPT_COLUMN
+    ]
+
+
+def test_columns_include_rollout_and_sft_columns_when_set():
+    assert preparation.pick_columns_to_sample(_task()) == [
+        cst.STANDARD_GRPO_PROMPT_COLUMN,
+        cst.STANDARD_GRPO_EXTRA_COLUMN,
+        "rollouts",
+        "sft",
+    ]
+
+
+def test_columns_for_split_drops_only_missing_trace_columns():
+    columns = preparation.pick_columns_to_sample(_task())
+    test_split = Dataset.from_list([_test_row(0)])
+    assert preparation.columns_for_split(_task(), columns, test_split) == [
+        cst.STANDARD_GRPO_PROMPT_COLUMN,
+        cst.STANDARD_GRPO_EXTRA_COLUMN,
+    ]
+    instruct = InstructTextRawTask(
+        model_id="org/model",
+        ds="org/ds",
+        field_instruction="instruction",
+        field_output="output",
+        status=TaskStatus.PREPARING_DATA,
+        is_organic=False,
+        account_id=uuid.uuid4(),
+        hours_to_complete=1.0,
+        created_at=datetime(2026, 11, 30),
+    )
+    instruct_columns = [cst.STANDARD_INSTRUCT_COLUMN, cst.STANDARD_OUTPUT_COLUMN]
+    assert preparation.columns_for_split(instruct, instruct_columns, test_split) == instruct_columns
