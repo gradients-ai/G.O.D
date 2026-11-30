@@ -59,7 +59,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | Self-test | Before any model is loaded, the weights are checked (finite, none negative, a sum above 0), every reward function is validated on the first test rows, and the first row is graded in a worker process on its prompt and on `""`. A failure exits the container non-zero. |
 | Model | A LoRA is merged into the original model on disk and the merged directory is served. Weights are safetensors only. The tokenizer, chat template and stop tokens are the original model's. |
 | Prompt | The chat template on the task's `system_prompt` (when set) and the prompt, with a generation prompt and thinking on. Without a template: system prompt, a blank line, prompt. |
-| Samples | `GRPO_EVAL_SAMPLES_PER_PROMPT` (4) per prompt, temperature 1.0, top-p 0.95, top-k 20, at most 32,768 new tokens, one seed per sample (`GRPO_EVAL_SEED_RULE`, keyed by the task id). The generation process is killed after `GRPO_EVAL_GENERATION_TIMEOUT_SECONDS`. |
+| Samples | `GRPO_EVAL_SAMPLES_PER_PROMPT` (4) per prompt, temperature 1.0, top-p 0.95, top-k 20, at most `GRPO_EVAL_MAX_NEW_TOKENS` (32,768) new tokens, one seed per sample (`GRPO_EVAL_SEED_RULE`, keyed by the task id). The generation process is killed after `GRPO_EVAL_GENERATION_TIMEOUT_SECONDS`. |
 | Graded text | The text after the last `</think>`, or the whole sample when it has none: the content service's rule for the training rollouts, which the math reward function also applies itself. A sample cut off while reasoning is graded on its whole text, so a `\boxed{}` written in unfinished reasoning counts. |
 | Sample score | The weighted mean of the task's rewards: sum of (weight / sum of weights) x reward, each raw reward clipped to [0, 1] first. Both are the same for every repo on a task, so no comparison changes; clipping loses the signal of a function whose rewards fall mostly outside [0, 1]. Functions run in the main thread of at most `GRPO_EVAL_MAX_GRADING_PROCESSES` worker processes. |
 | `eval_loss` | The mean sample score. Higher is better. |
@@ -79,6 +79,8 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | A failed deployment, a missing result, a hub outage, a generation error or timeout | Evaluation error (`EvaluationInfraError`) |
 
 The task-type string the backends see is `GRPO_ABSOLUTE_EVAL_TASK_TYPE`, so Runpod runs the repos in parallel.
+
+A change to the generation settings, the token cap, the seed rule or a task's reward functions changes the eval-set fingerprint, so results scored before and after it do not pair. Such changes are deployed only between tournaments.
 
 ## Compression evaluation path
 
