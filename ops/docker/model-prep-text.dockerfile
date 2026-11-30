@@ -9,7 +9,7 @@ WORKDIR /app
 # transformers/datasets/peft come from the base (v5 set) — do NOT pin them here.
 RUN uv pip install --python /workspace/axolotl-venv/bin/python --no-cache \
     "git+https://github.com/besimray/fiber.git@v2.6.0" \
-    docker datasketch aiohttp python-dotenv textstat
+    docker datasketch aiohttp python-dotenv textstat math-verify==0.9.0
 
 # causal-conv1d (quasar hybrid-arch load-time dep) must build against the base torch ABI, not an
 # isolated newer torch (see ops/docker/validator.dockerfile). flash-linear-attention is in the base.
