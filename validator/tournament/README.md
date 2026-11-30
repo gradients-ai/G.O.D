@@ -135,7 +135,7 @@ What a win is depends on the task. A non-win is banded on the compared value alo
 | Compression | freeform | `QUANT_FREEFORM_BOSS_BYTE_MARGIN` fewer effective bytes | `CROWN_LARGER_ALLOWANCE` on extra effective bytes |
 | Compression | fixed | paired test and `QUANT_FIXED_BOSS_MIN_IMPROVEMENT` on the loss | `CROWN_LARGER_ALLOWANCE` on the scalar loss |
 
-On the GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. It is a win when the mean gap is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
+On the GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. A pair needs both per-prompt results, of the same length, each with the same eval-set fingerprint. It is a win when the mean gap over the paired prompts is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
 
 An image crown task on which both entries trained and neither has a valid result is not decided: the evaluation data is missing (`round_results.CrownEvaluationFault`). The round is held and an alert is sent once, at the round-3 early-stop check and in the boss round, and it resolves on its own once the results exist.
 
@@ -233,6 +233,8 @@ A seed is a task the boss trains with its pinned repo and commit, created when t
 | `boss_r3_fixed` | compression | compression of the `text_r3` model | boss round |
 | `boss_continuous_freeform`, `boss_continuous_fixed` | compression | compression of the `text_continuous` model | boss round |
 
+Which of `text_r3_grpo` and `text_r3` round 3 attaches is `TEXT_ROUND_THREE_TASK` (`constants.py`); the boss round attaches the other. With `TEXT_ROUND_THREE_TASK = SeedRole.TEXT_R3` round 3 is the instruct task and the GRPO task is a boss-round task. Both seeds are created either way. The constant is read when round 3 is built and the boss round follows what round 3 played, so change it only between tournaments. A text tournament with no `text_r3_grpo` seed plays `text_r3` in round 3 and draws a GRPO task in its boss round. Code that does not know the `text_r3_grpo` role cannot read a tournament that holds one, so a deployed validator is moved back with the constant, not by running older code.
+
 **Lifecycle.** `training` (the boss's run is not finished, or a compression seed waits for its round), `trained` (the boss's run is over and the seed is held for its round's other players), `ready` (the task has completed). A superseded attempt is `replaced`. A role out of replacements is `failed`.
 
 **Limits.**
@@ -255,13 +257,16 @@ The 20th prep-stage rejection marks the role `failed`.
 
 - A seed whose task dies before its round attaches it is redrawn as the next attempt, and held tasks chained on it are re-pointed to the replacement.
 - A prep that cannot fetch or store the seed's data (an HTTP error or timeout on a data URL, an unreachable hub, a failed upload) is not a failure of the seed. The task stays `PENDING` and the same seed is prepped again with a backoff from 1 to 30 minutes, for as long as the outage lasts. The third consecutive failure sends one alert. No replacement is charged and the role is never `failed` for it. Tournament tasks that are not seeds are retried the same way ([Data prep failures](../lifecycle/README.md#data-prep-failures)).
-- A prep-stage dataset rejection of a text round seed (`text_r1` to `text_r3`) is not charged. The redraw skips every dataset already rejected in the tournament.
+- A prep-stage dataset rejection of a text instruct seed (`text_r1` to `text_r3`) is not charged. The redraw skips every dataset already rejected in the tournament.
+- A replacement of `text_r3_grpo` is the same model on the same data, so every failure of it is charged. A failed boss run on it raises an alert at the first failure.
 - A failed boss training run on a compression seed is not redrawn. It is the boss's failed entry and ranks behind every valid entry.
 - A failed boss run on a text seed is redrawn while the seed is unattached and replacements are left. Otherwise it is the boss's failed entry.
 - Once attached, a round seed is replaced only for a prep failure, and the replacement takes its place in the round.
 - Once attached, a boss-round compression seed is never replaced. See "Boss-side seed failure" above.
-- A boss upload that is a LoRA adapter is not a failure. The seed waits for its merge into a full model.
-- A `failed` role never halts the tournament. Its round draws a task for that slot with no boss entry. For `text_continuous`, the boss round draws a continuous task that the boss and the challenger both train.
+- A boss upload that is a LoRA adapter is not a failure. A seed whose model is compressed waits for its merge into a full model.
+- A `failed` role never halts the tournament. Its round draws a task for that slot with no boss entry. For `text_continuous` and `text_r3`, the boss round draws a task of the same kind that the boss and the challenger both train.
+- A `failed` `text_r3_grpo` role in round 3 creates the GRPO task again, with no boss entry. If it cannot be created, round 3 attaches `text_r3`, an alert is raised and the boss round has no GRPO task. A boss round that would attach a `failed` `text_r3_grpo` role has no GRPO task either. Such a tournament holds six crown tasks and keeps its boss.
+- The first round is not created until every text seed exists, so a tournament does not start while the GRPO task cannot be created; an alert is raised and creation is retried every cycle.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
@@ -275,7 +280,7 @@ The 20th prep-stage rejection marks the role `failed`.
 
 | Rule | Detail |
 | --- | --- |
-| Binding | The most recent text tournament that has its four seed roles and feeds no other compression tournament. |
+| Binding | The most recent text tournament that has the four seed roles compression uses (`QUANT_SOURCE_TEXT_ROLES`: `text_r1`, `text_r2`, `text_r3`, `text_continuous`) and feeds no other compression tournament. |
 | Order | An active text tournament first, else one completed within 7 days (`QUANT_SOURCE_COMPLETED_WINDOW_SECONDS`). |
 | Waiting | Nothing is created until a binding exists. One Discord alert after 2 hours (`QUANT_SOURCE_WAIT_ALERT_SECONDS`), measured from when the validator process first saw it waiting. |
 | Task link | Each compression task records its slot, text seed task and, once released, the exact model repo. |

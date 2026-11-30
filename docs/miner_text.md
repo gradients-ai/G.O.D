@@ -91,7 +91,7 @@ Every task runs one Docker image, built from `ops/docker/standalone-text-trainer
 Source: [`trainer/runtime.py: run_trainer_container_text`](../trainer/runtime.py), [`trainer/training_paths.py`](../trainer/training_paths.py).
 
 - The train split is one JSON file of rows.
-- Budgets are between 0.25 and 5 hours and vary by task. A task of rounds 1-3 gets at most 2.5 hours.
+- Budgets are between 0.25 and 5 hours and vary by task. An instruct task of rounds 1 and 2, and the boss round's 4-8B instruct task, gets at most 2.5 hours.
 
 ### Dataset type
 
@@ -233,7 +233,7 @@ The crown rule is in [The boss and the crown](miner.md#the-boss-and-the-crown). 
 - On instruct, continuous and DPO, the paired test only decides whether a result is a win. A result that is not a win is placed on the score alone, whether the test was failed or the per-example losses could not be paired.
 - On GRPO, the lower bound is a paired bootstrap over prompts of the gap in per-prompt results. A result that is not a win is beyond the allowance only when the boss clears that same bar against the challenger: a score at least one point higher and a 99% lower bound above zero. If the per-prompt results of the two sides cannot be compared, the allowance is two points of score.
 
-Source: [`TEXT_CROWN_WIN_MARGIN`](../validator/tournament/constants.py), [`crown.py: text_head_to_head`](../validator/tournament/crown.py).
+Source: [`TEXT_CROWN_WIN_MARGIN`](../validator/tournament/constants.py), [`crown.py: text_head_to_head`, `grpo_head_to_head`](../validator/tournament/crown.py).
 
 ## Local testing
 
