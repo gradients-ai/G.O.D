@@ -70,3 +70,29 @@ def test_text_request_returns_dataset_task_type(dataset_type, task_type):
 def test_image_request_returns_image_task_type():
     training_data = TrainRequestImage(**BASE, dataset_zip="s3://bucket/data.zip")
     assert get_task_type(_proxy(training_data)) == TaskType.IMAGETASK
+
+
+ROLLOUT_GRPO_DATASET_TYPE = {
+    "field_prompt": "prompt",
+    "reward_functions": [
+        {
+            "reward_func": "def math_boxed_answer_reward(completions, extra_data=None, **kwargs):\n    return []",
+            "reward_weight": 1.0,
+        }
+    ],
+    "extra_column": "extra",
+    "field_rollouts": "rollouts",
+    "field_sft": "sft",
+    "system_prompt": "Solve the math problem.",
+}
+
+
+def test_grpo_dataset_type_with_rollout_fields_round_trips_as_grpo():
+    payload = {**BASE, **DATASET, "dataset_type": ROLLOUT_GRPO_DATASET_TYPE}
+    training_data = TrainRequestText.model_validate_json(TrainRequestText.model_validate(payload).model_dump_json())
+
+    assert isinstance(training_data.dataset_type, GrpoDatasetType)
+    assert training_data.dataset_type.model_dump(exclude={"reward_functions"}) == {
+        k: v for k, v in ROLLOUT_GRPO_DATASET_TYPE.items() if k != "reward_functions"
+    }
+    assert get_task_type(_proxy(training_data)) == TaskType.GRPOTASK

@@ -3,13 +3,20 @@
 TASK_ID="8832a4bc-5e99-4d70-a5c9-2605c3b4e1f2"
 MODEL="Qwen/Qwen3-0.6B"
 DATASET="https://gradients.s3.eu-north-1.amazonaws.com/ff48d393207a45b9_test_data.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAVVZOOA7SA4UOFLPI%2F20250730%2Feu-north-1%2Fs3%2Faws4_request&X-Amz-Date=20250730T195033Z&X-Amz-Expires=604800&X-Amz-SignedHeaders=host&X-Amz-Signature=5318790ec1960c516985bca92847bd5a2871f680034153a3d831fc7d0950a8d8"
+# extra_column, field_rollouts, field_sft and system_prompt are optional. A task with rollouts has train rows
+# {"prompt", "extra" (a JSON string, e.g. {"answer": ...}), "rollouts": [{"output", "reward", ...}], "sft": [{"output", ...}]}.
+# Reward functions that accept extra_data get each row's parsed extra column.
 DATASET_TYPE='{
   "field_prompt":"prompt",
+  "extra_column":"extra",
+  "field_rollouts":"rollouts",
+  "field_sft":"sft",
+  "system_prompt":"Solve the math problem. Reason step by step in plain text, then end your response with the final answer in `\\boxed{}`. Emit exactly one `\\boxed{}` block and nothing after it.",
   "reward_functions":[
     {
-      "reward_func":"def reward_func(completions, **kwargs):\n    # Count frequency of letter \"e\" in response\n    return [text.count(\"e\") / (len(text) + 1) for text in completions]",
+      "reward_func":"def reward_func(completions, extra_data=None, **kwargs):\n    # 1.0 when the completion contains the row'"'"'s gold answer\n    extra_data = extra_data or [{}] * len(completions)\n    return [1.0 if str(extra.get(\"answer\", \"\")) in text else 0.0 for text, extra in zip(completions, extra_data)]",
       "reward_weight":0.7,
-      "name":"e_counter"
+      "name":"answer_match"
     },
     {
       "reward_func":"def reward_func(completions, **kwargs):\n    # Reward responses that are long but not too long\n    return [min(len(text)/100, 1.0) for text in completions]",
