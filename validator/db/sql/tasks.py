@@ -2638,6 +2638,7 @@ async def get_reward_functions(task_id: UUID, psql_db: PSQLDB, connection: Conne
             FROM {cst.REWARD_FUNCTIONS_TABLE} rf
             JOIN {cst.GRPO_TASK_FUNCTIONS_TABLE} gtf ON rf.{cst.REWARD_ID} = gtf.{cst.REWARD_ID}
             WHERE gtf.{cst.TASK_ID} = $1
+            ORDER BY rf.{cst.FUNC_HASH}
         """
         rows = await conn.fetch(query, task_id)
         return [
