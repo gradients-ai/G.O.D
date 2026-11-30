@@ -12,7 +12,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `basilica_deployments.py` | Deployment health checks, deletion and the runner source a deployment starts. |
 | `chat_labels.py` | The chat labelling rule: which tokens of a conversation are scored. Standard library and pydantic only. |
 | `chat_templates.py` | Chat template resolution by name, and the tokenizer adapter for `chat_labels`. |
-| `common.py` | Shared text evaluation helpers: model and tokenizer loading, parameter counts, eval-set fingerprint. |
+| `common.py` | Shared text evaluation helpers: model and tokenizer loading, parameter counts. Re-exports the eval-set fingerprint. |
 | `constants.py` | Evaluation constants: GPU SKUs, engine settings, deployment timings and container env. |
 | `dataset_configs.py` | Picks a dataset's default config name. |
 | `dataset_utils.py` | Builds the placeholder train dataset an evaluation run needs. |
@@ -21,6 +21,11 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `docker_evaluation.py` | Remote evaluation dispatch per task type, and presigned URLs for decoded models. |
 | `errors.py` | Failure classes, `is_infra_error` and `describe_error`. Standard library only. |
 | `evaluation_logging.py` | Evaluation step logging and cleaning of relayed deployment logs. |
+| `fingerprint.py` | The eval-set fingerprint. Standard library only. |
+| `grpo_generation.py` | GRPO absolute scoring inputs and outputs: test rows, prompt rendering, seeds, the reasoning split. No torch or vLLM. |
+| `grpo_rewards.py` | Reward function loading, calling and grading shared by both GRPO evaluators. No torch or vLLM. |
+| `grpo_scoring.py` | GRPO absolute scoring: the score, the per-prompt vector and the fingerprint. No torch or vLLM. |
+| `grpo_vllm.py` | vLLM sampler for GRPO absolute scoring. Imported only in the GRPO evaluator image. |
 | `image_artifacts.py` | Pinned model artifact loading and atomic result writing for image evaluation. |
 | `image_denoising.py` | Prediction evaluation on the shared test cases. |
 | `image_encoder.py` | Deterministic float32 VAE encoding. |
@@ -44,6 +49,33 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `runpod.py` | Runpod backend, implemented as dstack services. |
 | `runtime.py` | Process stop and deployment health wait helpers. |
 | `utils.py` | Re-exports of commonly used evaluation helpers. |
+
+## GRPO absolute scoring
+
+`run_evaluation_basilica_text(..., absolute_scoring=True)` and `local_evaluation.run_evaluation_docker_grpo(..., absolute_scoring=True)` score each GRPO repo on its own with `evaluators/grpo_absolute.py` on `GRPO_EVALUATOR_DOCKER_IMAGE`. Without the flag, GRPO tasks go to the within-batch evaluator (`evaluators/grpo.py`), whose scores are normalised across the repos of a batch.
+
+| Rule | Detail |
+| --- | --- |
+| Self-test | Before any model is loaded, every reward function is validated on the first test rows and graded once in a worker process. A failure exits the container non-zero. |
+| Model | A LoRA is merged into the original model on disk and the merged directory is served. Weights are safetensors only. The tokenizer, chat template and stop tokens are the original model's. |
+| Prompt | The chat template on the task's `system_prompt` (when set) and the prompt, with a generation prompt and thinking on. Without a template: system prompt, a blank line, prompt. |
+| Samples | `GRPO_EVAL_SAMPLES_PER_PROMPT` (4) per prompt, temperature 1.0, top-p 0.95, top-k 20, at most 8,192 new tokens, one seed per sample (`GRPO_EVAL_SEED_RULE`, keyed by the task id). |
+| Graded text | The text after `</think>`. A sample still inside its reasoning block has an empty answer. A sample without reasoning tags is graded whole. |
+| Sample score | The sum over the task's reward functions of weight x reward. Functions run in the main thread of worker processes. |
+| `eval_loss` | The mean sample score. Higher is better. |
+| `per_example_losses` | 1 - each prompt's mean sample score. Withheld, with the reason in `grpo.vector_withheld_reason`, when the weights do not sum to 1 or a sample score is outside [0, 1]. |
+| `eval_set_fingerprint` | Reward function source hashes and weights, the generation settings, the system prompt, the chat template hash and every row's prompt and raw extra data. |
+| `grpo` | `GrpoEvalReport`: prompts, samples per prompt, the capped and empty-answer rates and the generation settings. |
+| Base model | `GRPO_SCORE_BASE_MODEL=1` also scores the original model, under `GRPO_BASE_REFERENCE_RESULT_KEY`. The dispatcher does not set it. |
+
+| Outcome | Handling |
+| --- | --- |
+| A reward function raises or returns a non-finite value | The repo's failed evaluation, never a zero score |
+| A result without the vector, the fingerprint or the `grpo` report | The repo's failed evaluation (`RepoEvaluationFailed`) |
+| The submission does not load or merge | The repo's failed evaluation |
+| A failed deployment, a missing result, a hub outage, a generation error | Evaluation error (`EvaluationInfraError`) |
+
+The task-type string the backends see is `GRPO_ABSOLUTE_EVAL_TASK_TYPE`, so Runpod runs the repos in parallel.
 
 ## Compression evaluation path
 

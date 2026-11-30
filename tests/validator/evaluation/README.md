@@ -16,6 +16,14 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 | `test_chat_templates.py` | Chat template resolution by name, the bundled ChatML bytes and the tokenizer adapter. |
 | `test_eval_errors.py` | Whose fault a failure is: the infra predicate, error descriptions and the evaluator and backend channels. |
 | `test_eval_reconcile.py` | Deployment reconciler: orphan and ghost grace. |
+| `test_grpo_absolute_dispatch.py` | GRPO dispatch with and without absolute scoring, on Basilica, Runpod and local Docker. |
+| `test_grpo_absolute_scoring.py` | GRPO absolute scoring with generation mocked: samples, score, vector, report and failures. |
+| `test_grpo_fingerprint.py` | What the GRPO eval-set fingerprint changes with. |
+| `test_grpo_generation.py` | Prompt rendering, seeds, test rows and sample grouping. |
+| `test_grpo_image_imports.py` | The GRPO scorer imports without torch or vLLM. |
+| `test_grpo_reasoning_split.py` | The text after the reasoning block that reward functions grade. |
+| `test_grpo_rewards.py` | Reward function plumbing, grading in worker processes and the TRL wrappers. |
+| `test_grpo_vllm.py` | The GRPO vLLM sampler's pinned engine inputs, on stand-ins. |
 | `test_quant_artifacts.py` | Decoded model materialisation checks and artifact byte counting. |
 | `test_quant_config_check.py` | `quantization_config` against the fixed-track spec, and config drift from the input model. |
 | `test_quant_eval_dispatch.py` | Compression evaluator dispatch, per-repo scoring, scored fails and the same-deployment bf16 reference. |
