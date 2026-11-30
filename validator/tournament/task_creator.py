@@ -183,21 +183,17 @@ async def _round_three_task(tournament_id: str, psql_db: PSQLDB) -> RawTask:
 
 async def text_boss_round_layout(tournament_id: str, psql_db: PSQLDB) -> TextBossRoundLayout:
     """What the boss round of a seeded text tournament plays in its seed slot, from what round 3 played (its task type), so
-    that a change of TEXT_ROUND_THREE_TASK during the tournament, or round 3's fallback onto text_r3, cannot leave the
-    crown with two tasks of one kind and none of the other.
+    that a change of TEXT_ROUND_THREE_TASK during the tournament cannot leave the crown with two tasks of one kind and none
+    of the other.
 
       * round 3 played a GRPO task: the slot is text_r3;
-      * round 3 played an instruct task (text_r3, or the task drawn in its place) and the tournament has no text_r3_grpo
-        seed row: it started before that seed existed and the round draws its own GRPO task;
-      * round 3 played an instruct task and the text_r3_grpo role is `failed`: no task in the slot (six crown tasks, never
-        crowned);
+      * round 3 played an instruct task and the tournament has no text_r3_grpo seed row: it started before that seed existed
+        and the round draws its own GRPO task;
       * otherwise the slot is text_r3_grpo.
     """
     if (await _round_three_task(tournament_id, psql_db)).task_type == TaskType.GRPOTASK:
         return TextBossRoundLayout(seed_role=SeedRole.TEXT_R3)
     if not await _has_grpo_seed(tournament_id, psql_db):
-        return TextBossRoundLayout(seed_role=None, draws_grpo=True)
-    if await _role_is_failed(tournament_id, SeedRole.TEXT_R3_GRPO, psql_db):
         return TextBossRoundLayout(seed_role=None)
     return TextBossRoundLayout(seed_role=SeedRole.TEXT_R3_GRPO)
 
@@ -266,9 +262,8 @@ async def _attach_text_round_role(
     role: SeedRole, round_id: str, group_id: str, tournament_id: str, config: Config
 ) -> list[RawTask]:
     """Register the role's live seed as the round's task, or, for a `failed` role, a task of the round's own: an instruct role
-    draws one (draw_text_round_task); text_r3_grpo creates the GRPO task again (same model, latest build). When that
-    creation raises (the build cannot be fetched, is stale or is under its floors) the round plays the text_r3 seed instead
-    and an alert is sent: the boss round then has no GRPO task (text_boss_round_layout), so the tournament cannot crown.
+    draws one (draw_text_round_task); text_r3_grpo creates the GRPO task again (create_failed_role_grpo_task), and while
+    that raises the round stays PENDING and is retried.
     """
     seed = await _live_seed(tournament_id, role, config.psql_db)
     if seed is not None:
@@ -283,22 +278,30 @@ async def _attach_text_round_role(
     if not await _role_is_failed(tournament_id, role, config.psql_db):
         raise MissingBossRoundSeeds(tournament_id, [role.value])
     if role == SeedRole.TEXT_R3_GRPO:
-        try:
-            task = await create_affine_grpo_task(config)
-        except Exception as e:
-            message = redact_url_queries(
-                f"Tournament {tournament_id}: seed {role.value} failed and round {round_id} could not create the GRPO task "
-                f"({e}); the round plays the {SeedRole.TEXT_R3.value} seed instead. The boss round will have no GRPO task, "
-                f"so the tournament holds six crown tasks and cannot crown a challenger"
-            )
-            logger.warning(f"Round {round_id}: creating the GRPO task failed", exc_info=True)
-            await _alert_seed_issue(f"{tournament_id}:{round_id}:grpo-task-unavailable", message, config)
-            return await _attach_text_round_role(SeedRole.TEXT_R3, round_id, group_id, tournament_id, config)
+        task = await create_failed_role_grpo_task(tournament_id, round_id, config)
     else:
         task = await draw_text_round_task(role, config)
     await _create_and_register_tournament_task(task, tournament_id, round_id, config, group_id=group_id)
     logger.warning(f"Round {round_id}: seed {role.value} failed; the round plays its own task {task.task_id} (no boss result)")
     return [task]
+
+
+async def create_failed_role_grpo_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
+    """The GRPO task a round plays in place of a `failed` text_r3_grpo role: created again (same model, latest build), with no
+    seed row. When creation raises (the build cannot be fetched, is stale or is under its floors) a deduped alert is sent
+    and the error is raised, so the round stays PENDING and the next cycle tries again; the round never plays another task
+    in its place.
+    """
+    try:
+        return await create_affine_grpo_task(config)
+    except Exception as e:
+        message = redact_url_queries(
+            f"Tournament {tournament_id}: seed {SeedRole.TEXT_R3_GRPO.value} failed and round {round_id} could not create the "
+            f"GRPO task in its place ({e}); the round stays PENDING and retries every cycle until the task can be created"
+        )
+        logger.warning(f"Round {round_id}: creating the GRPO task failed", exc_info=True)
+        await _alert_seed_issue(f"{tournament_id}:{round_id}:grpo-task-unavailable", message, config)
+        raise RuntimeError(f"Round {round_id}: the GRPO task cannot be created yet ({e})") from e
 
 
 async def _held_slot_task(role: SeedRole, existing: list[RawTask], config: Config) -> RawTask | None:
@@ -323,8 +326,9 @@ async def _attach_boss_round_seed(
 ) -> RawTask:
     """The boss round's task for a seed role: the one it already holds, else the live seed registered under the pair (the
     boss trained it at tournament start; the challenger gets its row from the seed loop). A `failed` role draws a task in
-    its place with no seed row that both players train here: the continuous task on the single lineage, or a 4-8B instruct
-    task for text_r3. Raises MissingBossRoundSeeds while the role has no live row and is not failed."""
+    its place with no seed row that both players train here: the continuous task on the single lineage, a 4-8B instruct
+    task for text_r3, the GRPO task created again for text_r3_grpo (create_failed_role_grpo_task: raises while it cannot
+    be created). Raises MissingBossRoundSeeds while the role has no live row and is not failed."""
     task = await _held_slot_task(role, existing, config)
     if task is None:
         seed = await _live_seed(tournament_id, role, config.psql_db)
@@ -354,6 +358,13 @@ async def _attach_boss_round_seed(
                 f"Boss round {round_id}: seed {role.value} failed; drew its own instruct task {task.task_id} (both players "
                 f"train it in this round)"
             )
+        elif role == SeedRole.TEXT_R3_GRPO:
+            task = await create_failed_role_grpo_task(tournament_id, round_id, config)
+            await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
+            logger.warning(
+                f"Boss round {round_id}: seed {role.value} failed; created the GRPO task {task.task_id} again (both players "
+                f"train it in this round)"
+            )
         else:
             raise ValueError(f"Boss round {round_id}: seed {role.value} failed and has no task to draw in its place")
     # Durable "ever attached" marker (idempotent): from here on the seed is only replaced for a prep failure. A task the
@@ -369,13 +380,13 @@ async def _create_seeded_text_boss_round_tasks(tournament_id: str, round_id: str
 
     The boss already trained the attached seeds at tournament start; the challenger gets its training rows from the seed loop
     once they are attached. The drawn tasks are trained by both players. A tournament with no text_r3_grpo seed draws a GRPO
-    task in the seed slot instead; one whose text_r3_grpo role failed after round 3 played text_r3 has no task in that slot
-    (alerted once: the tournament holds six crown tasks and cannot crown). The big task is not created here: it is added
-    only if the challenger can still be crowned once stage one is scored (create_seeded_text_big_task).
+    task in the seed slot instead. A failed role's slot holds the task drawn in its place (_attach_boss_round_seed), so the
+    round always holds its TEXT_BOSS_ROUND_STAGE_ONE_TASKS tasks. The big task is not created here: it is added only if the
+    challenger can still be crowned once stage one is scored (create_seeded_text_big_task).
 
     Idempotent by what the round already holds: a second pass, after a restart or after the big task was added, never
     creates a second task of any slot. Raises MissingBossRoundSeeds while an attached role has no live row (a replacement is
-    pending), so the round stays PENDING and is retried.
+    pending), and RuntimeError while a task cannot be created, so the round stays PENDING and is retried.
     """
     pair_id = f"{round_id}_pair_001"
     existing_pair_tasks = await _get_existing_tasks_by_identifier(round_id, config, pair_id=pair_id)
@@ -385,13 +396,6 @@ async def _create_seeded_text_boss_round_tasks(tournament_id: str, round_id: str
     layout = await text_boss_round_layout(tournament_id, config.psql_db)
     if layout.seed_role is not None:
         tasks.append(await _attach_boss_round_seed(layout.seed_role, tournament_id, round_id, pair_id, existing, config))
-    elif not layout.draws_grpo:
-        await _alert_seed_issue(
-            f"{tournament_id}:{round_id}:boss-round-without-grpo",
-            f"Tournament {tournament_id}: boss round {round_id} has no GRPO task (round 3 played {SeedRole.TEXT_R3.value} and "
-            f"seed {SeedRole.TEXT_R3_GRPO.value} failed); the tournament holds six crown tasks and the boss is retained",
-            config,
-        )
 
     drawn_types = ((TaskType.GRPOTASK,) if layout.draws_grpo else ()) + t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES
     standard_models = _get_text_models(config.keypair, largest_size_b=t_cst.PREFERENCE_TASK_MAX_SIZE_B)

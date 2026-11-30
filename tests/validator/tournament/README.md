@@ -35,7 +35,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | --- | --- |
 | `test_seed_tasks.py` | Seed creation, the boss pin, task filters, hours routing, trainer priority, the hold and the replacement ladder. |
 | `test_text_seed_rounds.py` | Text seeds and rounds 1-3: the five seeds, attach, standings without the boss, the finalisation hold, seed replacement, the hours cap, adapter merge and seed hiding. |
-| `test_text_seed_failed_role.py` | A failed text seed role never halts or blocks the text tournament. |
+| `test_text_seed_failed_role.py` | A failed text seed role never halts the text tournament: its round plays a task drawn in its place, and is held while the GRPO task cannot be created. |
 | `test_text_round_three_switch.py` | `TEXT_ROUND_THREE_TASK`: both values give the seven crown tasks, a tournament without the GRPO seed keeps its layout, and the boss round follows what round 3 played. |
 | `test_boss_round_seeds.py` | The compression boss round attaches its four seeds and adds challenger rows only. |
 | `test_boss_seed_hold.py` | The seed hold on every finalising path. |
@@ -72,7 +72,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | Path | Covers |
 | --- | --- |
 | `test_crown.py` | The crown rule and each task kind's win and non-win bands, as pure functions. |
-| `test_text_boss_round_crown.py` | The text boss round: its tasks, the crown, the early stop and the flow around them. |
+| `test_text_boss_round_crown.py` | The text boss round: its tasks, the crown, the early stop, the GRPO evaluation-fault hold and the flow around them. |
 | `test_image_boss_round_crown.py` | The planned image boss round: the crown, the early stop after round 3, the evaluation-fault hold and third place. |
 | `test_quant_boss_crown_rule.py` | The compression crown over seven head-to-heads. |
 | `test_quant_early_stop.py` | The compression early stop, and retirement of unattached seeds. |
@@ -84,7 +84,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_quant_boss_round_task_resolution.py` | Fixed on the paired test, freeform on the cap and effective bytes. |
 | `test_quant_sku_paired_gates.py` | Paired comparisons across GPU SKUs. |
 | `test_chained_fixed_judging.py` | A fixed boss task on a shared input, on one SKU. |
-| `test_boss_allowed_loss.py` | What the boss-battle analytics count as a narrow loss. |
+| `test_boss_allowed_loss.py` | What the boss-battle analytics count as a narrow loss, and their GRPO verdict matching the crown's. |
 | `test_boss_round_draws.py` | A draw on a fixed task, freeform never drawing, the built size of the compression boss round, and a round deferred for a task with no nodes. |
 | `test_boss_round_draw_deciders.py` | Draws and decider tasks in a boss round with draws. |
 | `test_boss_round_large_instruct_model.py` | The large-model instruct task of a text boss round. |

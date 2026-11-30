@@ -72,7 +72,6 @@ from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainingStatus
 from validator.tournament.task_creator import is_text_big_task
-from validator.tournament.task_creator import text_boss_round_layout
 from validator.tournament.task_reads import TaskReads
 from validator.tournament.task_reads import load_task_reads
 from validator.tournament.task_results import get_task_results_for_ranking
@@ -977,6 +976,13 @@ class CrownEvaluationFault(Exception):
         self.task_ids = task_ids
 
 
+def _is_evaluation_fault(scores: TaskScores) -> bool:
+    """Neither training failed and neither side has a valid result: the evaluation data is missing."""
+    return not (
+        scores.boss_failed or scores.challenger_failed or is_valid_score(scores.boss) or is_valid_score(scores.challenger)
+    )
+
+
 async def _task_scores(
     task_id: str, boss_hotkey: str, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
 ) -> TaskScores:
@@ -1024,10 +1030,16 @@ async def text_task_head_to_head(
 ) -> HeadToHead:
     """The challenger against the boss on one text task, from stored results. An absolutely scored GRPO task is decided by
     grpo_head_to_head; every other one by text_head_to_head, where for a type with per-example losses the two stored vectors
-    are compared with the paired test when both sides have a valid score and they pair."""
+    are compared with the paired test when both sides have a valid score and they pair.
+
+    For an absolutely scored GRPO task, raises CrownEvaluationFault when neither training failed and neither side has a valid
+    result: that is missing evaluation data, not a loss (as image_task_head_to_head).
+    """
     task_type = task_object.task_type
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
     if is_absolutely_scored_grpo(task_object):
+        if _is_evaluation_fault(scores):
+            raise CrownEvaluationFault([str(task_id)])
         return await _grpo_task_head_to_head(task_id, label, scores, challenger_hotkey, psql_db, reads)
     paired = None
     if text_needs_paired_test(task_type) and is_valid_score(scores.boss) and is_valid_score(scores.challenger):
@@ -1048,7 +1060,7 @@ async def image_task_head_to_head(
     entry against a valid challenger is a win).
     """
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
-    if not (scores.boss_failed or scores.challenger_failed or is_valid_score(scores.boss) or is_valid_score(scores.challenger)):
+    if _is_evaluation_fault(scores):
         raise CrownEvaluationFault([str(task_id)])
     return image_head_to_head(task_id, label, scores.boss, scores.challenger)
 
@@ -1077,8 +1089,8 @@ async def round_task_boss_comparisons(
     so the database cost is a fixed handful of queries however many miners there are.
 
     The same functions the crown reads for the last contender (quant_task_head_to_head, text_task_head_to_head,
-    image_task_head_to_head), run for every given miner. A miner whose task cannot be decided (an image task with missing
-    evaluation data) is left out.
+    image_task_head_to_head), run for every given miner. A miner whose task cannot be decided (an image or an absolutely
+    scored GRPO task with missing evaluation data) is left out.
     """
 
     reads = await load_task_reads(task_id, task_object.task_type, psql_db)
@@ -1108,8 +1120,8 @@ async def round_task_boss_comparisons(
 async def round_head_to_heads(tournament: TournamentData, challenger_hotkey: str, psql_db: PSQLDB) -> list[HeadToHead]:
     """The challenger's head-to-heads against the boss on the tasks of rounds 1-3 of a seeded text or a planned image
     tournament (the one task each round played, on which both players have an entry). Raises ValueError when a round or its
-    task is missing: that is a data fault, never a loss. An image round with an evaluation fault raises
-    CrownEvaluationFault after every round has been read, naming all faulted tasks."""
+    task is missing: that is a data fault, never a loss. A round with an evaluation fault (an image or an absolutely scored
+    GRPO task) raises CrownEvaluationFault after every round has been read, naming all faulted tasks."""
     rounds = await get_tournament_rounds(tournament.tournament_id, psql_db)
     results: list[HeadToHead] = []
     faulted: list[str] = []
@@ -1248,8 +1260,9 @@ async def _get_seeded_text_boss_round_outcome(
     The head-to-heads are rounds 1-3 plus every boss-round task present. While the big task is not in the round the
     verdict is "can the challenger still be crowned": if so the outcome is deferred with needs_text_big_task so the caller
     adds the big task, otherwise the boss is retained and the big task is never created. Once the big task is in, all seven
-    are decided and the verdict is final. The persisted per-task winners cover the boss-round tasks only: rounds 1-3 keep
-    the scores their own rankings stored.
+    are decided and the verdict is final. An evaluation fault (an absolutely scored GRPO task where both sides trained and
+    neither has a result) defers the round with the faulted task ids and persists nothing. The persisted per-task winners
+    cover the boss-round tasks only: rounds 1-3 keep the scores their own rankings stored.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
     challenger = await _boss_round_challenger(completed_round, round_tasks, psql_db)
@@ -1257,9 +1270,14 @@ async def _get_seeded_text_boss_round_outcome(
         logger.error(f"Boss round {completed_round.round_id}: no challenger found; the boss retains")
         return RoundOutcome(winners=[boss_hotkey])
 
-    earlier_rounds, boss_round = await _boss_round_head_to_heads(
-        tournament, challenger, round_tasks, _text_boss_round_label, psql_db
-    )
+    try:
+        earlier_rounds, boss_round = await _boss_round_head_to_heads(
+            tournament, challenger, round_tasks, _text_boss_round_label, psql_db
+        )
+    except CrownEvaluationFault as fault:
+        reason = f"evaluation fault: both sides trained and neither has a result on task(s) {', '.join(fault.task_ids)}"
+        logger.error(f"Text crown, boss round {completed_round.round_id}: {reason}; the round is held")
+        return RoundOutcome(deferred_reason=reason, evaluation_fault_task_ids=fault.task_ids)
 
     decided = earlier_rounds + [head_to_head for _, head_to_head in boss_round]
     verdict = crown_verdict(decided)
@@ -1279,16 +1297,7 @@ async def _get_seeded_text_boss_round_outcome(
             reason = f"stage 1 scored, the challenger can still be crowned ({verdict.reason}); the big task is needed"
             logger.info(f"Text crown, boss round {completed_round.round_id}: {reason}")
             return RoundOutcome(deferred_reason=reason, needs_text_big_task=True)
-        missing_slot = stage_one_tasks != stage_one_expected and not (
-            await text_boss_round_layout(tournament.tournament_id, psql_db)
-        ).has_slot_task
-        if missing_slot:
-            logger.warning(
-                f"Text crown, boss round {completed_round.round_id}: holds {stage_one_tasks} stage-1 task(s); the tournament "
-                f"has no GRPO task (round 3 played text_r3 and the text_r3_grpo seed failed), so it cannot crown and the "
-                f"boss retains without the big task"
-            )
-        elif stage_one_tasks != stage_one_expected:
+        if stage_one_tasks != stage_one_expected:
             logger.error(
                 f"Text crown, boss round {completed_round.round_id}: holds {stage_one_tasks} stage-1 task(s), expected "
                 f"{stage_one_expected}; the boss retains"

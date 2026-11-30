@@ -793,10 +793,9 @@ async def _alert_role_out_of_replacements(tournament_id: str, role: SeedRole, de
             effect = "the boss round draws its own continuous task, which both players train there (no upfront boss result)"
         elif role == SeedRole.TEXT_R3_GRPO:
             effect = (
-                "when round 3 plays the GRPO task it creates it again with no boss result, which the challenger takes with a "
-                "valid score (if it cannot be created, round 3 plays text_r3 instead and another alert says so); when the "
-                "boss round plays it, the boss round has no GRPO task. Without a GRPO task the tournament cannot crown a "
-                "challenger"
+                "the round that plays the GRPO task creates it again with no seed row: in round 3 the boss has no result on "
+                "it, which the challenger takes with a valid score; in the boss round both players train it. While it cannot "
+                "be created that round stays PENDING and retries every cycle (another alert says so)"
             )
         elif role == SeedRole.TEXT_R3:
             effect = (

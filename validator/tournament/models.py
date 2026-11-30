@@ -658,8 +658,8 @@ class RoundOutcome(BaseModel):
     # Seeded text boss round only: stage 1 is scored and the challenger can still be crowned, so the round needs its big
     # task before it can be resolved. The caller creates it and returns the round to PENDING.
     needs_text_big_task: bool = False
-    # Planned image boss round only: crown tasks on which both sides trained and neither has a valid result. The round is held
-    # and an alert is sent; it resolves on its own once the evaluation results exist.
+    # Planned image or seeded text boss round: crown tasks on which both sides trained and neither has a valid result. The
+    # round is held and an alert is sent; it resolves on its own once the evaluation results exist.
     evaluation_fault_task_ids: list[str] = Field(default_factory=list)
 
     @property
@@ -1469,17 +1469,16 @@ class TextBossRoundLayout(BaseModel):
     """What the boss round of a seeded text tournament plays besides its continuous seed, its drawn DPO task and the big task
     (task_creator.text_boss_round_layout): the one of text_r3 and text_r3_grpo that round 3 did not play.
 
-    seed_role is the seed the round attaches (None: it attaches none); draws_grpo is True for a tournament with no
-    text_r3_grpo seed, whose boss round draws its own GRPO task instead.
+    seed_role is the seed the round attaches in the slot. It is None only for a tournament with no text_r3_grpo seed row,
+    whose boss round draws its own GRPO task there instead (draws_grpo).
     """
 
     seed_role: SeedRole | None
-    draws_grpo: bool = False
 
     @property
-    def has_slot_task(self) -> bool:
-        """Whether the round plays a task in this slot (without one it holds six crown tasks and never crowns)."""
-        return self.seed_role is not None or self.draws_grpo
+    def draws_grpo(self) -> bool:
+        """Whether the round draws its own GRPO task in the slot (a tournament with no text_r3_grpo seed row)."""
+        return self.seed_role is None
 
 
 ImageTaskSpec = tuple[ImageModelType, ImageTrainingMode]

@@ -70,9 +70,7 @@ async def test_boss_round_preference_tasks_draw_from_the_capped_pool(sizes, monk
     monkeypatch.setattr(task_creator.t_cst, "is_continuous_sft_task", lambda task: task.task_id == "cont")
     monkeypatch.setattr(task_creator.seeds_sql, "get_seed_task_by_task_id", AsyncMock(return_value=None))
     # a tournament with no text_r3_grpo seed: its boss round draws both preference tasks, GRPO and DPO
-    monkeypatch.setattr(
-        task_creator, "text_boss_round_layout", AsyncMock(return_value=TextBossRoundLayout(seed_role=None, draws_grpo=True))
-    )
+    monkeypatch.setattr(task_creator, "text_boss_round_layout", AsyncMock(return_value=TextBossRoundLayout(seed_role=None)))
     created = AsyncMock(side_effect=lambda task_type, *_args, **_kwargs: SimpleNamespace(task_id=task_type.value))
     monkeypatch.setattr(task_creator, "_create_single_new_text_task", created)
 

@@ -658,8 +658,8 @@ async def _round_crown_verdict(tournament: TournamentData, challenger_hotkey: st
     """The crown rule on the last contender's head-to-heads against the boss in rounds 1-3, the four boss-round tasks still
     to come counting as wins (crown_verdict).
 
-    Text and image raise ValueError on a missing round task (a data fault, never a loss); image also raises
-    CrownEvaluationFault when a round task has both sides trained and no result on either. Quant leaves out a round that
+    Text and image raise ValueError on a missing round task (a data fault, never a loss), and CrownEvaluationFault when an
+    image or an absolutely scored GRPO round task has both sides trained and no result on either. Quant leaves out a round that
     holds no single task; such a round can never be decided, and the boss round's verdict crowns only with all CROWN_TASKS
     decided, so the crown is out of reach: the verdict says so without playing the boss round.
     """
@@ -860,9 +860,12 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
                 # PENDING so node assignment picks them up, and advances on a later pass.
                 await _return_boss_round_for_node_assignment(tournament, completed_round, outcome, config, psql_db)
             elif is_seeded_text:
-                # A seeded text boss round never draws: it is deferred for its big task, or for tasks with no nodes.
+                # A seeded text boss round never draws: it is deferred for its big task, for tasks with no nodes, or held for
+                # an evaluation fault.
                 if outcome.needs_text_big_task:
                     await _add_seeded_text_big_task(tournament, completed_round, outcome, config, psql_db)
+                elif outcome.evaluation_fault_task_ids:
+                    await _alert_crown_evaluation_fault(tournament, completed_round, outcome.evaluation_fault_task_ids, config)
                 else:
                     await _return_boss_round_for_node_assignment(tournament, completed_round, outcome, config, psql_db)
             elif is_planned_image:

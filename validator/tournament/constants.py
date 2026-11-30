@@ -624,8 +624,10 @@ TEXT_ROUND_PLAN = (
 )
 # The seed round 3 plays: text_r3_grpo (the GRPO task) or text_r3 (the 4-8B instruct task). The boss round plays the other one
 # in its seed slot. Both seeds are created for every tournament whatever this says, so changing it needs no migration; it
-# is read when round 3 is built, so change it only between tournaments. A tournament with no text_r3_grpo seed row (it
-# started before that seed existed) plays text_r3 in round 3 and draws its boss-round GRPO task, whatever this says.
+# is read when round 3 is built, so change it only between tournaments. It is an operator's setting: the validator never
+# switches a tournament to the other layout on its own (a failed seed's round plays a task drawn in its place, and holds
+# while that task cannot be created). A tournament with no text_r3_grpo seed row (it started before that seed existed)
+# plays text_r3 in round 3 and draws its boss-round GRPO task, whatever this says.
 TEXT_ROUND_THREE_TASK: SeedRole = SeedRole.TEXT_R3_GRPO
 
 # Rounds 1-3 of an image tournament are one task each, in one group: the boss trains the task alongside the miners and is
