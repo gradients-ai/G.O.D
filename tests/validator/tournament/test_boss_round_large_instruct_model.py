@@ -127,6 +127,8 @@ def _patch_replace_seams(monkeypatch, original):
     monkeypatch.setattr(task_creator.task_sql, "get_task", AsyncMock(return_value=original))
     monkeypatch.setattr(task_creator.task_sql, "get_nodes_assigned_to_task", AsyncMock(return_value=[]))
     monkeypatch.setattr(task_creator.task_sql, "detach_task_from_tournament", AsyncMock())
+    # an unseeded text tournament (a seeded boss round redraws its other instruct task from the text_r3 band)
+    monkeypatch.setattr(task_creator.seeds_sql, "is_seeded_text_tournament", AsyncMock(return_value=False))
     monkeypatch.setattr(task_creator, "_create_and_register_tournament_task", AsyncMock())
     monkeypatch.setattr(task_creator, "_get_instruct_text_datasets", lambda *a, **k: MagicMock())
     same_type_mock = AsyncMock()

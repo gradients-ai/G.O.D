@@ -34,8 +34,9 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | Path | Covers |
 | --- | --- |
 | `test_seed_tasks.py` | Seed creation, the boss pin, task filters, hours routing, trainer priority, the hold and the replacement ladder. |
-| `test_text_seed_rounds.py` | Text seeds and rounds 1-3: attach, standings without the boss, the finalisation hold, seed replacement, adapter merge and seed hiding. |
+| `test_text_seed_rounds.py` | Text seeds and rounds 1-3: the five seeds, attach, standings without the boss, the finalisation hold, seed replacement, the hours cap, adapter merge and seed hiding. |
 | `test_text_seed_failed_role.py` | A failed text seed role never halts or blocks the text tournament. |
+| `test_text_round_three_switch.py` | `TEXT_ROUND_THREE_TASK`: both values give the seven crown tasks, a tournament without the GRPO seed keeps its layout, and the boss round follows what round 3 played. |
 | `test_boss_round_seeds.py` | The compression boss round attaches its four seeds and adds challenger rows only. |
 | `test_boss_seed_hold.py` | The seed hold on every finalising path. |
 | `test_boss_seed_time_eval.py` | The boss's entries are evaluated when trained. The round evaluates the challenger. |

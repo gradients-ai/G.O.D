@@ -104,12 +104,6 @@ def is_valid_score(score: float | None) -> bool:
     return score is not None and math.isfinite(score)
 
 
-def is_text_big_task(task_type: TaskType) -> bool:
-    """The big task of a seeded text boss round is its only instruct task: the continuous seed is a chat task and the
-    others are GRPO and DPO."""
-    return task_type == TaskType.INSTRUCTTEXTTASK
-
-
 def _percent(value: float) -> str:
     return "unbounded" if math.isinf(value) else f"{value * 100:.3f}%"
 

@@ -45,7 +45,6 @@ from validator.tournament.crown import crown_verdict
 from validator.tournament.crown import fixed_head_to_head
 from validator.tournament.crown import freeform_head_to_head
 from validator.tournament.crown import image_head_to_head
-from validator.tournament.crown import is_text_big_task
 from validator.tournament.crown import is_unpairable
 from validator.tournament.crown import is_valid_score
 from validator.tournament.crown import text_head_to_head
@@ -70,6 +69,8 @@ from validator.tournament.models import TournamentRoundRanks
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainingStatus
+from validator.tournament.task_creator import is_text_big_task
+from validator.tournament.task_creator import text_boss_round_layout
 from validator.tournament.task_reads import TaskReads
 from validator.tournament.task_reads import load_task_reads
 from validator.tournament.task_results import get_task_results_for_ranking
@@ -1191,10 +1192,14 @@ async def _persist_boss_round_winners(
 
 
 def _text_boss_round_label(task_object) -> str:
+    """continuous, big task, instruct (text_r3 or the task drawn in its place), else the task type (DPO; GRPO when the boss
+    round plays it)."""
     if t_cst.is_continuous_sft_task(task_object):
         return "boss round continuous"
-    if is_text_big_task(task_object.task_type):
+    if is_text_big_task(task_object):
         return "boss round big task"
+    if task_object.task_type == TaskType.INSTRUCTTEXTTASK:
+        return "boss round instruct"
     return f"boss round {task_object.task_type.value}"
 
 
@@ -1226,16 +1231,30 @@ async def _get_seeded_text_boss_round_outcome(
     verdict = crown_verdict(decided)
     _log_head_to_heads("Text crown", decided)
 
-    big_task_present = any(is_text_big_task(head_to_head.task_type) for _, head_to_head in boss_round)
-    stage_one_tasks = sum(1 for _, head_to_head in boss_round if not is_text_big_task(head_to_head.task_type))
-    stage_one_expected = 1 + len(t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES)
+    big_task_ids = set()
+    for task in round_tasks:
+        task_object = await get_task(task.task_id, psql_db)
+        if task_object is not None and is_text_big_task(task_object):
+            big_task_ids.add(str(task.task_id))
+    big_task_present = any(str(task_id) in big_task_ids for task_id, _ in boss_round)
+    stage_one_tasks = sum(1 for task_id, _ in boss_round if str(task_id) not in big_task_ids)
+    stage_one_expected = t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASKS
 
     if not big_task_present:
         if verdict.crowned_if_complete and stage_one_tasks == stage_one_expected:
             reason = f"stage 1 scored, the challenger can still be crowned ({verdict.reason}); the big task is needed"
             logger.info(f"Text crown, boss round {completed_round.round_id}: {reason}")
             return RoundOutcome(deferred_reason=reason, needs_text_big_task=True)
-        if stage_one_tasks != stage_one_expected:
+        missing_slot = stage_one_tasks != stage_one_expected and not (
+            await text_boss_round_layout(tournament.tournament_id, psql_db)
+        ).has_slot_task
+        if missing_slot:
+            logger.warning(
+                f"Text crown, boss round {completed_round.round_id}: holds {stage_one_tasks} stage-1 task(s); the tournament "
+                f"has no GRPO task (round 3 played text_r3 and the text_r3_grpo seed failed), so it cannot crown and the "
+                f"boss retains without the big task"
+            )
+        elif stage_one_tasks != stage_one_expected:
             logger.error(
                 f"Text crown, boss round {completed_round.round_id}: holds {stage_one_tasks} stage-1 task(s), expected "
                 f"{stage_one_expected}; the boss retains"

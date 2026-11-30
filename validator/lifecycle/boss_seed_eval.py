@@ -2,10 +2,11 @@
 (validator/tournament/README.md, "Design notes").
 
 A text seed is trained by the boss when the first round is created. Its boss row is evaluated as soon as it trains, through
-the ordinary per-hotkey path (an evaluation row is seeded the moment the training row is SUCCESS), and the raw result is
-stored in task_nodes. Only the task's finalisation is held until the round's players have been scored
-(seeds_sql.boss_round_seed_ready_to_finalise), so the round evaluates its miners alone and ranks the task from the stored
-rows. A compression seed is not trained before its round attaches it, so it has no seed-time evaluation.
+the ordinary per-hotkey path (an evaluation row is seeded the moment the training row is SUCCESS; the GRPO seed is scored per
+model, so it takes that path too), and the raw result is stored in task_nodes. Only the task's finalisation is held until the
+round's players have been scored (seeds_sql.boss_round_seed_ready_to_finalise), so the round evaluates its miners alone and
+ranks the task from the stored rows. A compression seed is not trained before its round attaches it, so it has no seed-time
+evaluation.
 
 This module holds the rules that keep those stored results complete and never wrongly scored:
 

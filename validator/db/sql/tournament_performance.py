@@ -24,8 +24,8 @@ async def is_final_round_task(task_id: UUID, psql_db: PSQLDB) -> bool:
 
 async def is_paired_comparison_task(task_id: UUID, psql_db: PSQLDB) -> bool:
     """True when the task is decided head to head against the boss or between two players: a boss-round or knockout task,
-    or a seed task the boss trains for a round (ATTACHED_SEED_ROLES: the text tournament's rounds 1-3 and continuous seeds,
-    the quant tournament's rounds 1-3 seeds and its boss-round compression seeds).
+    or a seed task the boss trains for a round (ATTACHED_SEED_ROLES: every text seed, the quant tournament's rounds 1-3 seeds
+    and its boss-round compression seeds).
 
     Gates the request for, and the persistence of, per-example loss vectors. A seed counts before its round attaches it:
     the text boss's upfront entry is evaluated at seed time, and its stored vector and eval-set fingerprint are what the

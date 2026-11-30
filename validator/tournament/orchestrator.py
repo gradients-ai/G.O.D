@@ -97,7 +97,8 @@ from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import ATTACHED_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
 from validator.tournament.models import QUANT_ROUND_SEED_ROLES
-from validator.tournament.models import TEXT_ROUND_SEED_ROLES
+from validator.tournament.models import QUANT_SOURCE_TEXT_ROLES
+from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import GpuRequirement
 from validator.tournament.models import SeedRole
@@ -2238,13 +2239,14 @@ async def _is_non_boss_tournament_task(task, config: Config) -> bool:
     """True for a task of a quant tournament round that is not the final (boss) round; organic tasks and the tasks of
     the text and image tournaments are neither.
 
-    An input seed and a text or quant round seed (rounds 1-3) are non-boss tasks, even before a round attaches them; a
-    boss-round seed is a boss task even before the boss round attaches it. The task a round of a seeded text tournament drew
-    for itself (its seed role failed) is a non-boss task like the seed it stands in for.
+    An input seed, a quant round seed (rounds 1-3) and a text instruct seed (text_r1 to text_r3) are non-boss tasks, even
+    before a round attaches them: text_r3 keeps that in either of the rounds TEXT_ROUND_THREE_TASK may put it in. Any other
+    seed (a boss-round compression, the GRPO and the continuous text seeds) is a boss task. The task a miner round of a
+    seeded text tournament drew for itself (its seed role failed) is a non-boss task like the seed it stands in for.
     """
     role = await _seed_role(task, config)
     if role is not None:
-        return role in INPUT_SEED_ROLES or role in TEXT_ROUND_SEED_ROLES or role in QUANT_ROUND_SEED_ROLES
+        return role in INPUT_SEED_ROLES or role in TEXT_INSTRUCT_SEED_ROLES or role in QUANT_ROUND_SEED_ROLES
     if not await _belongs_to_quant_tournament(task, config):
         tournament_id = await get_tournament_id_by_task_id(task.task_id, config.psql_db)
         if not tournament_id or not await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db):
@@ -3567,7 +3569,8 @@ async def _seed_adapter_merge_cycle(config: Config) -> None:
         if tournament.tournament_type == TournamentType.QUANT:
             merge_roles = INSTRUCT_INPUT_SEED_ROLES
         elif tournament.tournament_type == TournamentType.TEXT:
-            merge_roles = TEXT_SEED_ROLES
+            # Only the text seeds a compression tournament compresses: nothing reads a merge of the GRPO seed's output.
+            merge_roles = QUANT_SOURCE_TEXT_ROLES
         else:
             continue
         for role, seed in (await live_seed_tasks(tournament.tournament_id, config.psql_db)).items():

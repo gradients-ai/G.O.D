@@ -575,9 +575,16 @@ def continuous_share_seed(task) -> str | None:
 # Model-size bands in B params for the two instruct input seeds, both inside QUANT_MODEL_SIZE_B.
 SEED_INPUT_SMALL_SIZE_B = (1.0, 4.0)
 SEED_INPUT_LARGE_SIZE_B = (4.0, 8.0)
-# Model-size bands in B params of text rounds 1 and 2, inside QUANT_MODEL_SIZE_B; round 3 uses SEED_INPUT_LARGE_SIZE_B.
+# Model-size bands in B params of the text instruct seeds (TEXT_INSTRUCT_SEED_ROLES), inside QUANT_MODEL_SIZE_B. A task a
+# round draws in place of a failed instruct seed role uses its role's band. The GRPO seed has no band: it always trains
+# AFFINE_GRPO_MODEL_ID.
 TEXT_R1_SIZE_B = (1.0, 2.0)
 TEXT_R2_SIZE_B = (1.5, 4.0)
+TEXT_SEED_SIZE_B: dict[SeedRole, tuple[float, float]] = {
+    SeedRole.TEXT_R1: TEXT_R1_SIZE_B,
+    SeedRole.TEXT_R2: TEXT_R2_SIZE_B,
+    SeedRole.TEXT_R3: SEED_INPUT_LARGE_SIZE_B,
+}
 # Text seed roles that never share a model: a draw for one skips the model of every other live one. Models are compared by
 # name without the org, case-insensitively, so one checkpoint published under two orgs is the same model.
 TEXT_SEED_DISTINCT_MODEL_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2})
@@ -600,15 +607,21 @@ SEED_MAX_PREP_ATTEMPTS = 3
 # Past it the seed is reported and the miners are dispatched without it.
 MINER_HOLD_MARGIN_HOURS = 6
 
-# Rounds 1-3 of a seeded text tournament are one instruct task each, in one group: the task is trained by the boss at
-# tournament start and by the round's miners when the round is reached. Round 1 advances on its task; rounds 2 and 3 on
-# average rank over every round played so far, among the remaining miners. The boss's entry is ranked in a round's
-# standings but never takes an advancement slot.
+# Rounds 1-3 of a seeded text tournament are one seed task each, in one group: the task is trained by the boss at
+# tournament start and by the round's miners when the round is reached. Rounds 1 and 2 play the text_r1 and text_r2
+# instruct seeds; round 3's role is resolved per tournament (task_creator.text_round_seed_role, from TEXT_ROUND_THREE_TASK).
+# Round 1 advances on its task; rounds 2 and 3 on average rank over every round played so far, among the remaining miners.
+# The boss's entry is ranked in a round's standings but never takes an advancement slot.
 TEXT_ROUND_PLAN = (
-    TextRoundSpec(round_number=1, seed_role=SeedRole.TEXT_R1, model_size_b=TEXT_R1_SIZE_B, advance=8),
-    TextRoundSpec(round_number=2, seed_role=SeedRole.TEXT_R2, model_size_b=TEXT_R2_SIZE_B, advance=4),
-    TextRoundSpec(round_number=3, seed_role=SeedRole.TEXT_R3, model_size_b=SEED_INPUT_LARGE_SIZE_B, advance=1),
+    TextRoundSpec(round_number=1, seed_role=SeedRole.TEXT_R1, advance=8),
+    TextRoundSpec(round_number=2, seed_role=SeedRole.TEXT_R2, advance=4),
+    TextRoundSpec(round_number=3, seed_role=None, advance=1),
 )
+# The seed round 3 plays: text_r3_grpo (the GRPO task) or text_r3 (the 4-8B instruct task). The boss round plays the other one
+# in its seed slot. Both seeds are created for every tournament whatever this says, so changing it needs no migration; it
+# is read when round 3 is built, so change it only between tournaments. A tournament with no text_r3_grpo seed row (it
+# started before that seed existed) plays text_r3 in round 3 and draws its boss-round GRPO task, whatever this says.
+TEXT_ROUND_THREE_TASK: SeedRole = SeedRole.TEXT_R3_GRPO
 
 # Rounds 1-3 of an image tournament are one task each, in one group: the boss trains the task alongside the miners and is
 # ranked in the round but never takes an advancement slot. Round 1 advances on its task; rounds 2 and 3 on average rank
@@ -651,11 +664,15 @@ def round_plan(
 
 
 # --- Boss round of a seeded text tournament ---------------------------------------------------------------------------
-# Four tasks: the continuous-SFT seed (attached), one GRPO and one DPO task (created with the round), then the big task
-# (an instruct task on a 30-72B model, drawn from the BOSS_ROUND_LARGE_INSTRUCT_* pool) which is created only when the
-# challenger can still be crowned after those three. FINAL_ROUND_TEXT_TASK_DISTRIBUTION and FINAL_ROUND_TEXT_TASKS above
-# belong to the boss round of a text tournament that has no seeds and are left as they are.
-TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES = (TaskType.GRPOTASK, TaskType.DPOTASK)
+# Four tasks. Stage one: the continuous-SFT seed (attached), the seed round 3 did not play (attached: text_r3, or
+# text_r3_grpo when round 3 played text_r3) and the task types below (created with the round). Stage two: the big task (an
+# instruct task on a 30-72B model, drawn from the BOSS_ROUND_LARGE_INSTRUCT_* pool), created only when the challenger can
+# still be crowned after stage one. A tournament with no text_r3_grpo seed draws a GRPO task in the seed slot instead.
+# FINAL_ROUND_TEXT_TASK_DISTRIBUTION and FINAL_ROUND_TEXT_TASKS above belong to the boss round of a text tournament that has
+# no seeds and are left as they are.
+TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES = (TaskType.DPOTASK,)
+# Stage one's tasks: the continuous task, the seed slot's task and the drawn ones.
+TEXT_BOSS_ROUND_STAGE_ONE_TASKS = 2 + len(TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES)
 
 # Relative slack on the "at least" and "at most" crown boundaries, so that scores exactly on a decimal boundary count as
 # meeting it despite floating-point rounding (a pair exactly 1% apart can compute as 0.99999999999999%).
