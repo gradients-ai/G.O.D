@@ -32,13 +32,14 @@ from validator.evaluation.common import log_memory_stats
 from validator.evaluation.common import sanitize_tokenizer_for_models
 from validator.evaluation.common import save_results_dict
 from validator.evaluation.dataset_utils import build_dummy_train_dataset
+from validator.evaluation.grpo_rewards import build_trl_reward_wrappers
+from validator.evaluation.grpo_rewards import load_reward_functions
+from validator.evaluation.grpo_rewards import parse_extra_data
 from validator.evaluation.model_checks import check_for_lora
 from validator.evaluation.model_checks import model_is_a_finetune
 from validator.evaluation.models import EvaluationArgs
 from validator.infrastructure.service_constants import VALI_CONFIG_PATH
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
-from validator.tasks.rewards.functions import supports_extra_data
-from validator.tasks.rewards.functions import validate_reward_function
 
 
 logger = get_logger(__name__)
@@ -83,123 +84,20 @@ def evaluate_grpo_model(
 
     _log_dataset_and_model_info(eval_dataset, finetuned_model, tokenizer)
 
-    reward_funcs_callable = []
-    reward_func_names = []
-    reward_weights = []
-
-    logger.info(f"Processing {len(evaluation_args.dataset_type.reward_functions)} reward functions")
-
-    reward_weights_list = [rf.reward_weight for rf in evaluation_args.dataset_type.reward_functions]
-    logger.info(f"Using weights directly: {reward_weights_list}")
-
-    for i, reward_function in enumerate(evaluation_args.dataset_type.reward_functions):
-        reward_func_str = reward_function.reward_func
-
-        sample_data = eval_dataset.to_list()[:10] if len(eval_dataset) > 0 else None
-        is_valid, error_msg, reward_func_callable = validate_reward_function(reward_func_str, sample_data)
-        if not is_valid:
-            logger.error(f"Invalid reward function:\n{reward_func_str}")
-            logger.error(f"Validation error message: {error_msg}")
-            raise ValueError(f"Invalid reward function: {error_msg}")
-
-        reward_weight = reward_weights_list[i]
-        reward_funcs_callable.append(reward_func_callable)
-
-        func_name = getattr(reward_function, "name", f"reward_func_{i}")
-        weighted_name = f"{func_name}_weight_{reward_weight:.2f}"
-        reward_func_names.append(weighted_name)
-        reward_weights.append(reward_weight)
-
-        logger.info(f"Using reward function {i}: {func_name} with weight {reward_weight:.4f}")
-
-    captured_rewards = {name: [] for name in reward_func_names}
-    raw_rewards = {name: [] for name in reward_func_names}
-    wrapped_reward_funcs = []
+    sample_data = eval_dataset.to_list()[:10] if len(eval_dataset) > 0 else None
+    loaded_functions = load_reward_functions(evaluation_args.dataset_type.reward_functions, sample_data)
+    reward_func_names = [function.name for function in loaded_functions]
+    reward_weights = [function.weight for function in loaded_functions]
 
     has_extra_column = evaluation_args.dataset_type.extra_column and STANDARD_GRPO_EXTRA_COLUMN in eval_dataset.column_names
     extra_column_data = eval_dataset[STANDARD_GRPO_EXTRA_COLUMN] if has_extra_column else None
-
     if extra_column_data is not None:
-        import json
+        extra_column_data = parse_extra_data(extra_column_data)
 
-        parsed_extra_data = []
-        for item in extra_column_data:
-            if isinstance(item, str):
-                try:
-                    parsed_item = json.loads(item)
-                    parsed_extra_data.append(parsed_item)
-                except json.JSONDecodeError:
-                    logger.warning(f"Failed to parse extra_data as JSON: {item[:100]}...")
-                    parsed_extra_data.append(item)
-            else:
-                parsed_extra_data.append(item)
-        extra_column_data = parsed_extra_data
-
-    for i, (original_func, func_name, weight) in enumerate(zip(reward_funcs_callable, reward_func_names, reward_weights)):
-
-        def create_wrapper(original_func, func_name, weight):
-            supports_extra = supports_extra_data(original_func)
-
-            def call_reward_func(completions, kwargs):
-                # Some reward functions accept **kwargs (and derive extra data from it),
-                # while others only accept completions. Try kwargs first, then fallback.
-                try:
-                    return original_func(completions, **kwargs)
-                except TypeError:
-                    return original_func(completions)
-
-            if supports_extra and has_extra_column:
-
-                def wrapper(completions, **kwargs):
-                    logger.debug(f"🔧 Calling {func_name} with {len(completions)} completions")
-
-                    logger.info(f"🔍 {func_name}: TRL kwargs keys = {list(kwargs.keys())}")
-
-                    # TRL already passes extra_data in kwargs - don't double-pass it
-                    extra_data_from_trl = kwargs.get(STANDARD_GRPO_EXTRA_COLUMN)
-                    if extra_data_from_trl:
-                        logger.info(f"🔍 {func_name}: extra_data from TRL = {str(extra_data_from_trl[0])[:100]}...")
-
-                    raw_results = call_reward_func(completions, kwargs)
-
-                    logger.info(f"🔍 {func_name}: returned scores = {raw_results[:3]}... (showing first 3)")
-                    raw_rewards[func_name].extend(raw_results)
-                    weighted_results = [r * weight for r in raw_results]
-                    captured_rewards[func_name].extend(weighted_results)
-
-                    if len(captured_rewards[func_name]) % 20 == 0:
-                        avg_raw = sum(raw_results) / len(raw_results) if raw_results else 0
-                        avg_weighted = sum(weighted_results) / len(weighted_results) if weighted_results else 0
-                        total_count = len(captured_rewards[func_name])
-                        logger.info(
-                            f"🏆 {func_name}: batch_avg_raw={avg_raw:.4f}, batch_avg_weighted={avg_weighted:.4f}, "
-                            f"total_samples={total_count}"
-                        )
-
-                    return weighted_results
-            else:
-
-                def wrapper(completions, **kwargs):
-                    logger.debug(f"🔧 Calling {func_name} with {len(completions)} completions (no extra_data)")
-                    raw_results = call_reward_func(completions, kwargs)
-                    raw_rewards[func_name].extend(raw_results)
-                    weighted_results = [r * weight for r in raw_results]
-                    captured_rewards[func_name].extend(weighted_results)
-
-                    if len(captured_rewards[func_name]) % 20 == 0:
-                        avg_raw = sum(raw_results) / len(raw_results) if raw_results else 0
-                        avg_weighted = sum(weighted_results) / len(weighted_results) if weighted_results else 0
-                        total_count = len(captured_rewards[func_name])
-                        logger.info(
-                            f"🏆 {func_name}: batch_avg_raw={avg_raw:.4f}, batch_avg_weighted={avg_weighted:.4f}, "
-                            f"total_samples={total_count}"
-                        )
-
-                    return weighted_results
-
-            return wrapper
-
-        wrapped_reward_funcs.append(create_wrapper(original_func, func_name, weight))
+    trl_rewards = build_trl_reward_wrappers(loaded_functions, has_extra_column=bool(has_extra_column))
+    captured_rewards = trl_rewards.captured_rewards
+    raw_rewards = trl_rewards.raw_rewards
+    wrapped_reward_funcs = trl_rewards.wrappers
 
     @find_executable_batch_size(starting_batch_size=cst.GRPO_INITIAL_BATCH_SIZE)
     def evaluate_grpo_with_batch_size(batch_size):
