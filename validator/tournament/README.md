@@ -21,7 +21,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `dedup_gate.py` | Duplicate-submission gates before round 1 training and before round 2. |
 | `freeform_release.py` | Public release of the champion's decoder and the boss-round decoded models. |
 | `github_validation.py` | Repository, licence, commit and obfuscation checks at enrolment. |
-| `gpu_requirements.py` | GPU requirement calculation for tournament tasks. |
+| `gpu_requirements.py` | GPU requirement calculation for tournament tasks. Continuous tasks and GRPO tasks on `AFFINE_GRPO_MODEL_ID` take a fixed 2x H100. |
 | `models.py` | Tournament schemas: rounds, seeds, source links, rank comparisons, responses. |
 | `notifications.py` | Discord notifications. |
 | `obfuscation_detection/` | Bundled detector binary used by repository validation. |

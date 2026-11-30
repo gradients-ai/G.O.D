@@ -206,6 +206,10 @@ BOSS_ROUND_LARGE_INSTRUCT_MAX_SIZE_B = 72.0
 # DPO and GRPO tasks draw models no larger than this, replacements included.
 PREFERENCE_TASK_MAX_SIZE_B = 8.0
 
+# The Affine GRPO task (create_affine_grpo_task) always trains Affine's launch model; it is never drawn, so the size cap
+# above does not apply. It trains on a fixed 2xH100 (gpu_requirements), not the 4xH100 its doubled GRPO size would give.
+AFFINE_GRPO_MODEL_ID = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
+
 # --- Continuous-SFT boss task ---------------------------------------------------------------
 # Chat-SFT lineages carried across tournaments; each round trains the next stage-1 chunk from the
 # lineage's previous winner (or seed on first run).

@@ -7,6 +7,7 @@ from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import EnvRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.requests import get_model_num_params
+from validator.tournament.constants import AFFINE_GRPO_MODEL_ID
 from validator.tournament.models import GpuRequirement
 
 
@@ -36,9 +37,13 @@ def get_tournament_gpu_requirement(
     alongside the trainable model.
 
     Continuous-SFT gets a FIXED 2xH100, checked first so we never hit the (gated/custom-arch)
-    HuggingFace param fetch below.
+    HuggingFace param fetch below. So does a GRPO task on AFFINE_GRPO_MODEL_ID (the Affine GRPO task), which the
+    doubled GRPO size would otherwise put on 4xH100.
     """
     if training_start_point == TrainingStartPoint.CONTINUOUS_SFT:
+        return GpuRequirement.H100_2X
+
+    if task_type == TaskType.GRPOTASK and model_id == AFFINE_GRPO_MODEL_ID:
         return GpuRequirement.H100_2X
 
     if task_type == TaskType.IMAGETASK:

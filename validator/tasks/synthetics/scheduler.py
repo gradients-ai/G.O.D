@@ -3,11 +3,13 @@ import math
 import random
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from typing import Any
 from typing import AsyncGenerator
 from uuid import UUID
 
 from bittensor_wallet.keypair import Keypair
+from pydantic import ValidationError
 
 import validator.infrastructure.service_constants as service_cst
 import validator.tasks.datasets.constants as data_cst
@@ -36,7 +38,6 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
-from validator.db.sql import grpo as grpo_sql
 from validator.db.sql.continuous_sft import get_continuous_sft_state
 from validator.db.sql.continuous_sft import record_continuous_sft_task_chunk
 from validator.db.sql.tasks import add_task
@@ -49,6 +50,7 @@ from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
 from validator.tasks.datasets.models import Dataset
 from validator.tasks.details import retry_with_backoff
+from validator.tasks.models import AffineGrpoBuild
 from validator.tasks.models import ChatRawTask
 from validator.tasks.models import ContinuousChunk
 from validator.tasks.models import DpoRawTask
@@ -61,6 +63,7 @@ from validator.tasks.models import RawTask
 from validator.tasks.prep.augmentation import maybe_get_augmentation_config
 from validator.tasks.prep.augmentation import skip_augmentation_for_params
 from validator.tasks.requests import get_model_num_params
+from validator.tasks.rewards.math_answer import math_answer_reward_function
 from validator.tasks.rewards.templates import sample_template_groups
 from validator.tournament import constants as t_cst
 from validator.tournament.gpu_requirements import get_tournament_gpu_requirement
@@ -759,86 +762,84 @@ async def create_synthetic_grpo_task(
     return task
 
 
-@retry_with_backoff
-async def create_synthetic_affine_grpo_task(
-    config: Config,
-    models: AsyncGenerator[str, None],
-) -> RawTask:
-    """Create a synthetic GRPO task using affine data from the content service."""
-    model_id = await anext(models)
-
+def _parse_affine_grpo_build(response: Any) -> AffineGrpoBuild:
+    """The content service's build, or ValueError. Errors name the failing fields only: the response carries presigned urls."""
+    if not isinstance(response, dict):
+        raise ValueError("Expected dict response from Affine GRPO data endpoint")
     try:
-        response = await call_content_service(synth_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
-        logger.info(f"Retrieved affine GRPO data: {response}")
+        return AffineGrpoBuild.model_validate(response)
+    except ValidationError as e:
+        problems = "; ".join(f"{'.'.join(str(part) for part in err['loc'])}: {err['type']}" for err in e.errors())
+        raise ValueError(f"Affine GRPO data response is malformed ({problems})") from None
 
-        if not isinstance(response, dict):
-            raise ValueError("Expected dict response from affine GRPO data endpoint")
 
-        s3_url = response.get("s3_url")
-        if not s3_url:
-            raise ValueError("No s3_url in affine GRPO data response")
-
-        logger.info(f"Looking for affine reward functions with IDs: {synth_cst.AFFINE_REWARD_FN_IDS}")
-
-        affine_reward_functions = []
-        for reward_id in synth_cst.AFFINE_REWARD_FN_IDS:
-            logger.debug(f"Attempting to fetch reward function with ID: {reward_id}")
-            reward_function = await grpo_sql.get_reward_function_by_id(config.psql_db, UUID(reward_id))
-            if reward_function:
-                affine_reward_functions.append(reward_function)
-            else:
-                logger.warning(f"Reward function {reward_id} not found in database")
-
-        logger.info(f"Successfully loaded {len(affine_reward_functions)} affine reward functions")
-
-        # Normalize weights to sum to 1
-        if affine_reward_functions:
-            num_functions = len(affine_reward_functions)
-            normalized_weight = 1.0 / num_functions
-            for reward_function in affine_reward_functions:
-                logger.info(f"Setting weight for {reward_function.reward_id} to {normalized_weight:.4f}")
-                reward_function.reward_weight = normalized_weight
-
-        if not affine_reward_functions:
-            logger.error("No affine reward functions found in database, falling back to generic functions")
-            reward_functions = _get_generic_reward_functions()
-        else:
-            logger.info(f"Using {len(affine_reward_functions)} affine-specific reward functions")
-            reward_functions = affine_reward_functions
-
-        num_entries = response.get("num_entries", 10_000)
-        number_of_hours = _get_training_hours_from_num_rows(num_entries, model_id, task_type=TaskType.GRPOTASK)
-
-        current_time = datetime.utcnow()
-        end_timestamp = current_time + timedelta(hours=number_of_hours)
-
-        yarn_factor = maybe_get_yarn_factor()
-        augmentation_config = _augmentation_config_for_model(TaskType.GRPOTASK, model_id)
-        task = GrpoRawTask(
-            model_id=model_id,
-            ds=s3_url,
-            field_prompt="prompt",
-            reward_functions=reward_functions,
-            status=TaskStatus.PENDING,
-            is_organic=False,
-            created_at=current_time,
-            termination_at=end_timestamp,
-            hours_to_complete=number_of_hours,
-            account_id=service_cst.NULL_ACCOUNT_ID,
-            file_format=FileFormat.S3,
-            extra_column="extra",
-            yarn_factor=yarn_factor,
-            augmentation_config=augmentation_config,
+def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> None:
+    """Refuse a build that is stale or too small to make a task from."""
+    built_at = build.built_at if build.built_at.tzinfo else build.built_at.replace(tzinfo=timezone.utc)
+    age = now - built_at
+    if age > timedelta(hours=synth_cst.AFFINE_GRPO_MAX_BUILD_AGE_HOURS):
+        raise ValueError(
+            f"Affine GRPO build {build.build_id} is {age.total_seconds() / 3600:.1f} h old, "
+            f"over the {synth_cst.AFFINE_GRPO_MAX_BUILD_AGE_HOURS} h limit"
+        )
+    report = build.report
+    if report.n_test_prompts < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
+        raise ValueError(
+            f"Affine GRPO build {build.build_id} has {report.n_test_prompts} test prompts, "
+            f"under the floor of {synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS}"
+        )
+    if report.n_mixed_reward_prompts < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
+        raise ValueError(
+            f"Affine GRPO build {build.build_id} has {report.n_mixed_reward_prompts} mixed-reward prompts, "
+            f"under the floor of {synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS}"
         )
 
-        logger.info(f"New affine GRPO task created with S3 dataset: {s3_url}, augmented={augmentation_config is not None}")
 
-        task = await add_task(task, config.psql_db)
+@retry_with_backoff
+async def create_affine_grpo_task(config: Config) -> RawTask:
+    """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
 
-        return task
+    The train file holds one row per math prompt with its gold answer (extra), Affine's crowned rollouts and SFT traces;
+    the test file holds held-out prompts and answers only. The task is graded by the math answer reward function, with
+    Affine's instruction as the system prompt. No YaRN and no augmentation: miners train the model as published.
+    The response's urls are presigned, so neither the logs nor the errors raised here carry them.
+    """
+    response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
+    build = _parse_affine_grpo_build(response)
+    current_time = datetime.utcnow()
+    _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
+    report = build.report
+    logger.info(
+        f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, {build.n_batches} batches): "
+        f"{report.n_test_prompts} test prompts, {report.n_mixed_reward_prompts} mixed-reward prompts, "
+        f"{report.n_unique_prompts} unique prompts, {report.n_rollouts} rollouts, {report.n_sft_rows} SFT rows"
+    )
 
-    except Exception as e:
-        logger.error(f"Failed to create affine GRPO task: {e}")
+    number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
+    task = GrpoRawTask(
+        model_id=t_cst.AFFINE_GRPO_MODEL_ID,
+        ds=build.ds,
+        file_format=FileFormat.S3,
+        training_data=build.train_s3_url,
+        test_data=build.test_s3_url,
+        field_prompt="prompt",
+        extra_column="extra",
+        field_rollouts="rollouts",
+        field_sft="sft",
+        system_prompt=synth_cst.AFFINE_GRPO_SYSTEM_PROMPT,
+        reward_functions=[math_answer_reward_function(reward_weight=1.0)],
+        status=TaskStatus.PENDING,
+        is_organic=False,
+        created_at=current_time,
+        termination_at=current_time + timedelta(hours=number_of_hours),
+        hours_to_complete=number_of_hours,
+        account_id=service_cst.NULL_ACCOUNT_ID,
+        yarn_factor=None,
+        augmentation_config=None,
+    )
+    task = await add_task(task, config.psql_db)
+    logger.info(f"AFFINE_GRPO_TASK: saved task {task.task_id} on {task.model_id}, ds={task.ds}, hours={number_of_hours}")
+    return task
 
 
 @retry_with_backoff

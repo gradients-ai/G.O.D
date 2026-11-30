@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import Field
 from pydantic import field_validator
 from pydantic import model_validator
 
@@ -230,6 +231,61 @@ class ContinuousChunk(BaseModel):
     train_url: str
     test_url: str
     label: str
+
+
+class AffineGrpoDroppedGroups(BaseModel):
+    """Rollout groups of one Affine round the build dropped, and why (e.g. no gold answer for the prompt)."""
+
+    affine_round: str
+    reason: str
+    count: int = Field(ge=0)
+
+
+class AffineGrpoBuildReport(BaseModel):
+    """The content service's report on one Affine GRPO build. Task creation checks the two prompt counts against floors."""
+
+    n_test_prompts: int = Field(ge=0, description="Test prompts after excluding anchors, withdrawn and in-train ids")
+    n_mixed_reward_prompts: int = Field(ge=0, description="Train prompts whose rollouts have both passing and failing rewards")
+    batches_by_format: dict[str, int] = Field(default_factory=dict, description="Crowned Affine batches read, by format")
+    n_groups: int | None = None
+    n_rollouts: int | None = None
+    n_sft_rows: int | None = None
+    groups_dropped: list[AffineGrpoDroppedGroups] = Field(default_factory=list)
+    n_unique_prompts: int | None = None
+    n_prompts_rollouts_only: int | None = None
+    n_prompts_sft_only: int | None = None
+    n_prompts_rollouts_and_sft: int | None = None
+    n_test_candidates: int | None = None
+    n_test_excluded_withdrawn: int | None = None
+    n_test_excluded_in_train: int | None = None
+    train_bytes: int | None = None
+    test_bytes: int | None = None
+    builder_version: str | None = None
+
+
+class AffineGrpoBuild(BaseModel):
+    """One Affine GRPO build as GET_AFFINE_GRPO_DATA_ENDPOINT returns it.
+
+    The two urls are presigned and are kept out of the model's repr, so they never reach a log line by accident.
+    """
+
+    build_id: int
+    built_at: datetime
+    ds: str = Field(description="Label for the task's ds field, e.g. affine-grpo:r000200:b95; never a url")
+    affine_round: str
+    n_batches: int = Field(ge=0)
+    train_s3_url: str = Field(min_length=1, repr=False)
+    test_s3_url: str = Field(min_length=1, repr=False)
+    train_sha256: str
+    test_sha256: str
+    report: AffineGrpoBuildReport
+
+    @field_validator("ds")
+    @classmethod
+    def ds_is_a_label(cls, v: str) -> str:
+        if not v or "://" in v:
+            raise ValueError("ds must be a non-empty label, not a url")
+        return v
 
 
 class QuantPreppedSplit(BaseModel):

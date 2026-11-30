@@ -1,8 +1,6 @@
 import os
 from pathlib import Path
 
-from validator.infrastructure.service_constants import PROD_CONTENT_BASE_URL
-
 
 EXAMPLE_PROMPTS_PATH = Path(__file__).with_name("example_prompts.json")
 
@@ -118,9 +116,12 @@ NEAR_DUP_HISTORY_LOOKBACK_DAYS = 180
 MIN_NUM_REWARD_FUNCTIONS = 2
 MAX_NUM_REWARD_FUNCTIONS = 4
 
-GET_AFFINE_GRPO_DATA_ENDPOINT = f"{PROD_CONTENT_BASE_URL}/affine-grpo-data/latest"
-AFFINE_REWARD_FN_IDS = [
-    "2226678e-df0d-42d0-8adb-551aec0ed88e",
-    "dadf301b-14cc-4bb2-9bb8-7d658d29661c",
-    "b5008828-8628-4ef5-b3f2-f77580028b67",
-]
+# Affine GRPO task (create_affine_grpo_task). A build older than this, or under either floor, is refused.
+AFFINE_GRPO_MAX_BUILD_AGE_HOURS = 6
+AFFINE_GRPO_MIN_TEST_PROMPTS = 500
+AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS = 1_000
+# Affine's system instruction for every math prompt, verbatim (MANDATE in Affine's v2/sn120_v2/gpu/batch.py).
+AFFINE_GRPO_SYSTEM_PROMPT = (
+    "Solve the math problem. Reason step by step in plain text, then end your response with the final answer "
+    "in `\\boxed{}`. Emit exactly one `\\boxed{}` block and nothing after it."
+)
