@@ -2,9 +2,10 @@
 
 Mocks the content-service call, the model-size lookup and add_task, and asserts on the GrpoRawTask handed to add_task:
 the fixed model, the math reward function, the rollout and SFT columns, Affine's system prompt, no YaRN or
-augmentation, the build's ds label untouched. A build not checked recently (checked_at; built_at may be old), an
-undersized build and a malformed response are refused before anything is stored, and no presigned url ever reaches a
-log line or an error.
+augmentation, the build's ds label untouched. A build checked over 6 h ago (checked_at; built_at may be old) is used as
+stale, with one Discord alert per build and its staleness recorded; one checked over 14 days ago, an undersized build and
+a malformed response are refused before anything is stored, with a rate-limited hold alert. A failed alert send never
+stops creation, and no presigned url ever reaches a log line, an alert or an error.
 """
 
 import logging
@@ -83,12 +84,30 @@ def _response(
     return response
 
 
+@pytest.fixture(autouse=True)
+def _alerts(monkeypatch):
+    """Fresh alert state per test, and a recorded Discord send in place of the real one."""
+    monkeypatch.setattr(scheduler, "_AFFINE_GRPO_STALE_BUILDS_ALERTED", set())
+    monkeypatch.setattr(scheduler, "_AFFINE_GRPO_HOLD_LAST_ALERTED", {})
+    send = AsyncMock()
+    monkeypatch.setattr(scheduler, "send_to_discord", send)
+    return send
+
+
+def _config() -> MagicMock:
+    config = MagicMock()
+    config.discord_url = "https://discord.example/webhook"
+    return config
+
+
 def _patch(monkeypatch, response):
     ccs = AsyncMock(return_value=response)
     monkeypatch.setattr(scheduler, "call_content_service", ccs)
     add_task = AsyncMock(side_effect=_assign_task_id)
     monkeypatch.setattr(scheduler, "add_task", add_task)
     monkeypatch.setattr(scheduler, "get_model_num_params", MagicMock(return_value=NINE_B))
+    monkeypatch.setattr(scheduler, "record_affine_grpo_task_build", AsyncMock())
+    monkeypatch.setattr(scheduler, "delete_task", AsyncMock())
     return ccs, add_task
 
 
@@ -147,17 +166,115 @@ async def test_hours_come_from_the_grpo_size_band(monkeypatch):
 @pytest.mark.parametrize(
     ("response", "reason"),
     [
-        (_response(built_hours_ago=7), "last checked 7.0 h ago"),
-        (_response(built_hours_ago=72, checked_hours_ago=6.5), "last checked 6.5 h ago"),
+        (_response(built_hours_ago=15 * 24), "last checked 15.0 days ago"),
+        (_response(built_hours_ago=30 * 24, checked_hours_ago=14 * 24 + 1), "last checked 14.0 days ago"),
         (_response(n_test=499), "eligible test prompts"),
         (_response(n_mixed=999), "mixed-reward prompts"),
     ],
 )
-async def test_refuses_a_stale_or_undersized_build(monkeypatch, response, reason):
+async def test_refuses_a_too_stale_or_undersized_build(monkeypatch, _alerts, response, reason):
     _, add_task = _patch(monkeypatch, response)
     with pytest.raises(ValueError, match=reason):
-        await _single_attempt()(MagicMock())
+        await _single_attempt()(_config())
     add_task.assert_not_called()
+    _alerts.assert_awaited_once()
+    message = _alerts.await_args.kwargs["message"]
+    assert "HOLDING" in message and reason in message and "build 17" in message
+
+
+async def test_a_fresh_build_sends_no_alert_and_is_recorded_fresh(monkeypatch, _alerts):
+    _, add_task = _patch(monkeypatch, _response(built_hours_ago=96, checked_hours_ago=5.9))
+    task = await scheduler.create_affine_grpo_task(_config())
+    add_task.assert_awaited_once()
+    _alerts.assert_not_called()
+    record = scheduler.record_affine_grpo_task_build.await_args.args[0]
+    assert record.task_id == task.task_id
+    assert record.build_id == 17 and record.ds == DS
+    assert record.stale is False
+    assert record.check_age_hours == pytest.approx(5.9, abs=0.01)
+
+
+async def test_a_stale_build_within_the_limit_is_used_alerted_once_and_recorded(monkeypatch, _alerts, caplog):
+    response = _response(built_hours_ago=10 * 24, checked_hours_ago=3 * 24)
+    _, add_task = _patch(monkeypatch, response)
+    config = _config()
+
+    with caplog.at_level(logging.WARNING):
+        first = await scheduler.create_affine_grpo_task(config)
+        second = await scheduler.create_affine_grpo_task(config)
+
+    assert add_task.await_count == 2
+    for task in (first, second):
+        assert task.training_data == TRAIN_URL and task.test_data == TEST_URL  # train and test from the one build
+        assert task.ds == DS
+    _alerts.assert_awaited_once()
+    message = _alerts.await_args.kwargs["message"]
+    assert "STALE" in message and "build 17" in message and DS in message and "3.0 days" in message
+    assert "secret" not in message
+    assert sum("STALE" in record.getMessage() for record in caplog.records if record.levelno == logging.WARNING) == 2
+    records = [call.args[0] for call in scheduler.record_affine_grpo_task_build.await_args_list]
+    assert [record.task_id for record in records] == [first.task_id, second.task_id]
+    assert all(record.stale for record in records)
+    assert records[0].check_age_hours == pytest.approx(72, abs=0.01)
+    assert records[0].checked_at == datetime.fromisoformat(response["checked_at"])
+    assert records[0].built_at == datetime.fromisoformat(response["built_at"])
+
+
+async def test_a_new_stale_build_alerts_again(monkeypatch, _alerts):
+    _patch(monkeypatch, _response(checked_hours_ago=7))
+    await scheduler.create_affine_grpo_task(_config())
+    _patch(monkeypatch, _response(checked_hours_ago=8, build_id=18))
+    await scheduler.create_affine_grpo_task(_config())
+    assert _alerts.await_count == 2
+
+
+async def test_an_alert_send_failure_does_not_stop_creation(monkeypatch, _alerts):
+    _alerts.side_effect = RuntimeError("discord down")
+    _, add_task = _patch(monkeypatch, _response(checked_hours_ago=7))
+    task = await scheduler.create_affine_grpo_task(_config())
+    add_task.assert_awaited_once()
+    assert task.task_id is not None
+    _alerts.assert_awaited_once()
+
+
+async def test_an_alert_send_failure_keeps_the_original_refusal(monkeypatch, _alerts):
+    _alerts.side_effect = RuntimeError("discord down")
+    _patch(monkeypatch, _response(n_test=499))
+    with pytest.raises(ValueError, match="eligible test prompts"):
+        await _single_attempt()(_config())
+
+
+async def test_the_hold_alert_is_rate_limited_per_build(monkeypatch, _alerts):
+    _patch(monkeypatch, _response(checked_hours_ago=15 * 24))
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            await _single_attempt()(_config())
+    _alerts.assert_awaited_once()
+
+    # Past the interval the same refusal alerts again.
+    past = datetime.now(timezone.utc) - timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS + 0.1)
+    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[17] = past
+    with pytest.raises(ValueError):
+        await _single_attempt()(_config())
+    assert _alerts.await_count == 2
+
+
+async def test_no_build_at_all_holds_with_an_alert(monkeypatch, _alerts):
+    _patch(monkeypatch, _response())
+    monkeypatch.setattr(scheduler, "call_content_service", AsyncMock(side_effect=RuntimeError("404 no Affine GRPO build")))
+    with pytest.raises(RuntimeError, match="no Affine GRPO build"):
+        await _single_attempt()(_config())
+    scheduler.add_task.assert_not_called()
+    _alerts.assert_awaited_once()
+    assert "HOLDING" in _alerts.await_args.kwargs["message"]
+
+
+async def test_a_failed_build_record_deletes_the_task(monkeypatch):
+    _patch(monkeypatch, _response())
+    monkeypatch.setattr(scheduler, "record_affine_grpo_task_build", AsyncMock(side_effect=RuntimeError("db down")))
+    with pytest.raises(RuntimeError, match="db down"):
+        await _single_attempt()(_config())
+    scheduler.delete_task.assert_awaited_once()
 
 
 async def test_accepts_a_build_at_the_floors(monkeypatch):
@@ -174,8 +291,8 @@ async def test_an_old_build_checked_recently_is_accepted(monkeypatch):
 
 
 async def test_a_naive_checked_at_is_read_as_utc(monkeypatch):
-    stale = (datetime.now(timezone.utc) - timedelta(hours=7)).replace(tzinfo=None).isoformat()
-    _, add_task = _patch(monkeypatch, _response(checked_at=stale))
+    too_stale = (datetime.now(timezone.utc) - timedelta(days=15)).replace(tzinfo=None).isoformat()
+    _, add_task = _patch(monkeypatch, _response(checked_at=too_stale))
     with pytest.raises(ValueError, match="last checked"):
         await _single_attempt()(MagicMock())
     add_task.assert_not_called()
@@ -199,6 +316,7 @@ async def test_refuses_a_malformed_response_without_echoing_it(monkeypatch, resp
     add_task.assert_not_called()
     assert "secret" not in str(excinfo.value)
     assert excinfo.value.__cause__ is None
+    assert "secret" not in scheduler.send_to_discord.await_args.kwargs["message"]
 
 
 async def test_logs_no_url(monkeypatch, caplog):

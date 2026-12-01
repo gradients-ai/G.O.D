@@ -25,7 +25,9 @@ At creation a compression task gets a flat budget from `quant_flat_hours` in `sc
 - `ds`: the build's label as the content service gives it, `affine-grpo:<round>:b<n_batches>:build<build_id>`. It is the task's record of which build it came from; nothing parses it.
 - Grading: the math answer reward function (`validator/tasks/rewards/math_answer.py`), weight 1.0, with Affine's instruction as the system prompt.
 - Hours: `get_grpo_training_hours` for the model's size.
-- Refused: a build whose `checked_at` (the last time the content service confirmed it is still the newest build possible) is older than `AFFINE_GRPO_MAX_CHECK_AGE_HOURS`, or with fewer than `AFFINE_GRPO_MIN_TEST_PROMPTS` eligible test prompts (one full test sample, `GRPO_ROLLOUT_TEST_SAMPLE_ROWS`) or `AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS` mixed-reward prompts (`constants.py`). The build's urls are presigned and are never logged.
+- Freshness: a build's `checked_at` is the last time the content service confirmed it is still the newest build possible. A build checked within `AFFINE_GRPO_MAX_CHECK_AGE_HOURS` is fresh. One checked longer ago but within `AFFINE_GRPO_MAX_STALE_DAYS` is stale and still used: a warning is logged on each use and a Discord alert is sent once per build.
+- Refused: a build checked over `AFFINE_GRPO_MAX_STALE_DAYS` ago, a build that cannot be fetched, or one with fewer than `AFFINE_GRPO_MIN_TEST_PROMPTS` eligible test prompts (one full test sample, `GRPO_ROLLOUT_TEST_SAMPLE_ROWS`) or `AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS` mixed-reward prompts (`constants.py`). Creation raises, so the round holds and retries every cycle, and a Discord alert is sent, at most every `AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS` per build. A failed alert never stops creation.
+- Record: each task's build, its `built_at` and `checked_at`, its check age and whether it was stale are stored in `affine_grpo_task_builds`. Train and test always come from the same build. The build's urls are presigned and are never logged.
 
 ## See also
 

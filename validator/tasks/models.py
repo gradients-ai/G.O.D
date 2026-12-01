@@ -325,6 +325,19 @@ class AffineGrpoBuild(BaseModel):
         return v
 
 
+class AffineGrpoTaskBuild(BaseModel):
+    """The Affine GRPO build one task was created from, and whether it was stale (checked over
+    AFFINE_GRPO_MAX_CHECK_AGE_HOURS before creation). Recorded once per task; the urls are not kept."""
+
+    task_id: UUID
+    build_id: int
+    ds: str
+    built_at: datetime
+    checked_at: datetime
+    check_age_hours: float = Field(ge=0, description="Hours from checked_at to the task's creation")
+    stale: bool
+
+
 class QuantPreppedSplit(BaseModel):
     """An already-prepped instruct task's uploaded train and test JSON, in the standard column names.
 

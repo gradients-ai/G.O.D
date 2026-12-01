@@ -118,10 +118,16 @@ NEAR_DUP_HISTORY_LOOKBACK_DAYS = 180
 MIN_NUM_REWARD_FUNCTIONS = 2
 MAX_NUM_REWARD_FUNCTIONS = 4
 
-# Affine GRPO task (create_affine_grpo_task). A build the content service has not confirmed as the newest possible
-# (its checked_at) within this many hours, or one under either floor, is refused. built_at may be older: the service
-# rebuilds only when Affine publishes a new batch or draws a newer round.
+# Affine GRPO task (create_affine_grpo_task). A build the content service has confirmed as the newest possible (its
+# checked_at) within this many hours is fresh. built_at may be older: the service rebuilds only when Affine publishes a
+# new batch or draws a newer round.
 AFFINE_GRPO_MAX_CHECK_AGE_HOURS = 6
+# A build checked longer ago is stale but still used, with an alert, up to this age: an Affine outage keeps the last
+# good build served, and its train file and test pool still exclude each other, so a stale build is a valid task. Past
+# it the data no longer reflects Affine's current pool, and the task is refused (the round holds).
+AFFINE_GRPO_MAX_STALE_DAYS = 14
+# A refused build is retried every cycle; its hold alert is repeated at most this often, per build.
+AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS = 6
 # The eligible test pool must hold at least a full test sample, so every task scores the same number of prompts.
 AFFINE_GRPO_MIN_TEST_PROMPTS = GRPO_ROLLOUT_TEST_SAMPLE_ROWS
 AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS = 1_000
