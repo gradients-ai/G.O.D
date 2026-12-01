@@ -7,7 +7,6 @@ import pytest
 import validator.tournament.constants as t_cst
 from core.models.task_models import TaskType
 from validator.tournament import task_creator
-from validator.tournament.models import TextBossRoundLayout
 
 
 class SizeRecorder:
@@ -69,8 +68,8 @@ async def test_boss_round_preference_tasks_draw_from_the_capped_pool(sizes, monk
     monkeypatch.setattr(task_creator, "_get_existing_tasks", AsyncMock(return_value=[continuous]))
     monkeypatch.setattr(task_creator.t_cst, "is_continuous_sft_task", lambda task: task.task_id == "cont")
     monkeypatch.setattr(task_creator.seeds_sql, "get_seed_task_by_task_id", AsyncMock(return_value=None))
-    # a tournament with no text_r3_grpo seed: its boss round draws both preference tasks, GRPO and DPO
-    monkeypatch.setattr(task_creator, "text_boss_round_layout", AsyncMock(return_value=TextBossRoundLayout(seed_role=None)))
+    # round 3 played the text_r3 seed: the boss round draws both preference tasks, GRPO and DPO
+    monkeypatch.setattr(task_creator, "round_three_played_grpo", AsyncMock(return_value=False))
     created = AsyncMock(side_effect=lambda task_type, *_args, **_kwargs: SimpleNamespace(task_id=task_type.value))
     monkeypatch.setattr(task_creator, "_create_single_new_text_task", created)
 

@@ -142,7 +142,6 @@ task dbup
 | `20261113170000_tournament_boss_rank_comparisons.sql` | Create `tournament_boss_rank_comparisons`. |
 | `20261114120000_quant_calibration_required.sql` | `tasks_quant_calibration_required` CHECK (NOT VALID): a compression task past prep has its calibration set. |
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
-| `20261201120000_text_r3_grpo_seed_role.sql` | GRPO seed role `text_r3_grpo` on `tournament_seed_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
 
 ## See also

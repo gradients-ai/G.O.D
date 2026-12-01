@@ -646,7 +646,8 @@ class TestVectorsAreKeptForUnattachedSeeds:
         assert set(params[2]) == {role.value for role in ATTACHED_SEED_ROLES}
         assert {role.value for role in ANY_BOSS_ROUND_SEED_ROLES} <= set(params[2])
         assert not set(params[2]) & {role.value for role in INPUT_SEED_ROLES}
-        assert SeedRole.TEXT_R3_GRPO.value in params[2]  # the GRPO seed's boss vector is stored at seed time too
+        # A round's GRPO task counts with no seed row: the boss trains it with the round and its vector is stored then.
+        assert db_cst.TASKS_TABLE in query and params[3] == TaskType.GRPOTASK.value
 
 
 def _grpo_task(**fields) -> GrpoRawTask:
@@ -666,8 +667,8 @@ def _grpo_task(**fields) -> GrpoRawTask:
     return GrpoRawTask(**defaults)
 
 
-class TestGrpoSeedEvaluation:
-    """The GRPO seed is scored per model: each row is evaluated as soon as it trains, the boss's at seed time, and is never
+class TestGrpoRoundTaskEvaluation:
+    """Round 3's GRPO task is scored per model: each row, the boss's included, is evaluated as soon as it trains and is never
     held until the task's other rows are done. A GRPO task scored within its batch still waits for every row."""
 
     @pytest.fixture
@@ -692,16 +693,16 @@ class TestGrpoSeedEvaluation:
         monkeypatch.setattr(lifecycle_tasks, "_finalize_task_status_from_evaluations", AsyncMock(return_value=False))
         return state
 
-    async def test_the_bosss_seed_time_row_is_evaluated_at_once_and_alone(self, rows):
-        rows.training = {EMISSION_BURN_HOTKEY: TrainingStatus.SUCCESS.value}
+    async def test_the_bosss_row_is_evaluated_as_soon_as_it_trains_while_the_miners_still_train(self, rows):
+        rows.training = {EMISSION_BURN_HOTKEY: TrainingStatus.SUCCESS.value, "m1": TrainingStatus.TRAINING.value}
         rows.pending = [EMISSION_BURN_HOTKEY]
 
         await lifecycle_tasks._evaluate_pending_pairs_for_task(_grpo_task(field_rollouts="rollouts", field_sft="sft"), 1, CONFIG)
 
         assert rows.launched == [[EMISSION_BURN_HOTKEY]]
 
-    async def test_after_attach_each_miner_is_evaluated_when_it_trains_and_the_boss_is_not_evaluated_again(self, rows):
-        # the boss's row was evaluated at seed time (not pending); one miner has trained, another is still training
+    async def test_each_miner_is_evaluated_when_it_trains_and_the_boss_is_not_evaluated_again(self, rows):
+        # the boss's row is already evaluated (not pending); one miner has trained, another is still training
         rows.training = {
             EMISSION_BURN_HOTKEY: TrainingStatus.SUCCESS.value,
             "m1": TrainingStatus.SUCCESS.value,

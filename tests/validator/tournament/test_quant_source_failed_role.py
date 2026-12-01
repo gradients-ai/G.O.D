@@ -76,23 +76,6 @@ class TestBindingWithAFailedRole:
 
         assert await quant_sources.bind_quant_source_tournament(QUANT_TID, qw.config) is None
 
-    @pytest.mark.parametrize("status", [SeedStatus.FAILED, SeedStatus.REPLACED])
-    async def test_the_grpo_seed_never_keeps_an_active_text_tournament_from_binding(self, qw, status):
-        qw.sources.bindings.clear()
-        qw.text_rows[SeedRole.TEXT_R3_GRPO].status = status
-
-        binding = await quant_sources.bind_quant_source_tournament(QUANT_TID, qw.config)
-
-        assert binding is not None and binding.source_tournament_id == TEXT_TID
-
-    async def test_a_text_tournament_with_no_grpo_seed_row_still_binds(self, qw):
-        qw.sources.bindings.clear()
-        qw.env.store.rows[:] = [row for row in qw.env.store.rows if row.role != SeedRole.TEXT_R3_GRPO]
-
-        binding = await quant_sources.bind_quant_source_tournament(QUANT_TID, qw.config)
-
-        assert binding is not None and binding.source_tournament_id == TEXT_TID
-
     async def test_a_text_tournament_without_a_role_row_is_never_bound(self, qw):
         qw.sources.bindings.clear()
         qw.env.store.rows[:] = [row for row in qw.env.store.rows if row.role != SeedRole.TEXT_R3]

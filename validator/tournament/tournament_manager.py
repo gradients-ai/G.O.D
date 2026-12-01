@@ -457,11 +457,14 @@ async def assign_nodes_to_tournament_tasks(
                     and task_obj.task_type in QUANT_TASK_TYPES
                     and task_obj.training_start_point == TrainingStartPoint.OWN_R1_MODEL
                 )
-                # The boss trains each round's task of a planned image tournament alongside the group, without being a member.
-                boss_enters = (
-                    bool(task_obj)
-                    and task_obj.task_type == TaskType.IMAGETASK
-                    and await is_planned_image_tournament(tournament_id, psql_db)
+                # The boss trains each round's task of a planned image tournament, and the GRPO task of a seeded text
+                # tournament's round, alongside the group, without being a member.
+                boss_enters = bool(task_obj) and (
+                    (task_obj.task_type == TaskType.IMAGETASK and await is_planned_image_tournament(tournament_id, psql_db))
+                    or (
+                        task_obj.task_type == TaskType.GRPOTASK
+                        and await seeds_sql.is_seeded_text_tournament(tournament_id, psql_db)
+                    )
                 )
                 task_participants = [*participants_to_assign, EMISSION_BURN_HOTKEY] if boss_enters else participants_to_assign
 

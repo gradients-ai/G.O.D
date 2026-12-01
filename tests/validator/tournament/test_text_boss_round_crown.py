@@ -344,12 +344,12 @@ class TestTheCrownRule:
 class Cup:
     """An in-memory seeded text tournament, wired into the real round_results / task_creator / tournament_manager code.
 
-    grpo_seed=False (the default) is a tournament with no text_r3_grpo seed row, the layout a tournament started before that
-    seed existed keeps: round 3 plays an instruct task and the boss round draws its GRPO and DPO tasks. grpo_seed=True has
-    the text_r3 and text_r3_grpo seeds as well: round 3 plays the GRPO seed and the boss round attaches text_r3.
+    grpo_round_three=True is the planned layout: round 3 plays a GRPO task it created and the boss round attaches the text_r3
+    seed. grpo_round_three=False (the default) is a tournament whose round 3 played an instruct task: its boss round draws
+    its GRPO and DPO tasks.
     """
 
-    def __init__(self, monkeypatch, seeded: bool = True, grpo_seed: bool = False) -> None:
+    def __init__(self, monkeypatch, seeded: bool = True, grpo_round_three: bool = False) -> None:
         self.mp = monkeypatch
         self.seeded = seeded
         self.config = SimpleNamespace(keypair=None, psql_db=None, discord_url=None)
@@ -366,13 +366,14 @@ class Cup:
             tournament_id=TID, role=SeedRole.TEXT_CONTINUOUS, task_id=uuid4(), status=SeedStatus.TRAINED
         )
         self.seeds: list[TournamentSeedTask] = [self.seed]
-        if grpo_seed:
+        self.grpo_round_three = grpo_round_three
+        if grpo_round_three:
             self.r3_task = self.add_task(TaskType.INSTRUCTTEXTTASK, params=6_000_000_000)
-            self.grpo_task = self.add_task(TaskType.GRPOTASK, params=9_000_000_000)
-            for role, task in ((SeedRole.TEXT_R3, self.r3_task), (SeedRole.TEXT_R3_GRPO, self.grpo_task)):
-                self.seeds.append(
-                    TournamentSeedTask(tournament_id=TID, role=role, task_id=task.task_id, status=SeedStatus.TRAINED)
+            self.seeds.append(
+                TournamentSeedTask(
+                    tournament_id=TID, role=SeedRole.TEXT_R3, task_id=self.r3_task.task_id, status=SeedStatus.TRAINED
                 )
+            )
         self.created: list[tuple[TaskType, tuple]] = []  # (type, models) of every task the factory was asked for
         self.persisted: list[dict] = []
         self.status_updates: list[tuple[str, RoundStatus]] = []
@@ -422,7 +423,7 @@ class Cup:
                     status=RoundStatus.COMPLETED,
                 )
             )
-            task = self.add_task(TaskType.GRPOTASK) if number == 3 and self.has_grpo_seed else self.add_task()
+            task = self.add_task(TaskType.GRPOTASK) if number == 3 and self.grpo_round_three else self.add_task()
             self.score(task, boss, challenger)
             self.registry.append(
                 TournamentTask(tournament_id=TID, round_id=round_id, task_id=task.task_id, group_id=f"{round_id}_group_001")
@@ -441,9 +442,6 @@ class Cup:
             status=RoundStatus.COMPLETED,
         )
 
-    @property
-    def has_grpo_seed(self) -> bool:
-        return any(seed.role == SeedRole.TEXT_R3_GRPO for seed in self.seeds)
 
     def seed_of_role(self, role: SeedRole) -> TournamentSeedTask:
         return next(seed for seed in self.seeds if seed.role == role)
@@ -464,9 +462,9 @@ class Cup:
 
     async def start_boss_round(self) -> list[str]:
         """Stage 1 through the real creation entry point; the continuous seed is a task the boss already trained. Round 3
-        is played first if the test has not played it (GRPO with the GRPO seed, instruct without)."""
+        is played first if the test has not played it (a GRPO task with grpo_round_three, an instruct task without)."""
         if not any(round_data.round_number == 3 for round_data in self.rounds):
-            self.play_round_three(TaskType.GRPOTASK if self.has_grpo_seed else TaskType.INSTRUCTTEXTTASK)
+            self.play_round_three(TaskType.GRPOTASK if self.grpo_round_three else TaskType.INSTRUCTTEXTTASK)
         seed_task = self.add_task(continuous=True, task_id=self.seed.task_id)
         self.score(seed_task, None, None)
         knockout = KnockoutRound(pairs=[(CHALLENGER, BOSS)], round_id=self.final_round.round_id, round_number=4)
@@ -593,7 +591,6 @@ class Cup:
         mp.setattr(seeds_sql, "is_seeded_text_tournament", seeded_flag)
         mp.setattr(seeds_sql, "get_active_seed_tasks", active_seeds)
         mp.setattr(seeds_sql, "get_latest_seed_tasks", latest_seeds)
-        mp.setattr(seeds_sql, "get_seed_task_history", latest_seeds)
         mp.setattr(seeds_sql, "get_seed_task_by_task_id", seed_of_task)
         mp.setattr(seeds_sql, "mark_seed_attached", self.mark_attached)
         mp.setattr(task_sql, "get_task", get_task)
@@ -772,13 +769,13 @@ class TestStageOneCreation:
         assert len(cup.round_tasks(cup.final_round.round_id)) == 4
 
 
-class TestStageOneWithTheGrpoSeed:
-    """A tournament with the text_r3 and text_r3_grpo seeds: round 3 played the GRPO seed, so the boss round attaches the
-    continuous and text_r3 seeds, draws the DPO task, and adds the big task on top of an instruct task already there."""
+class TestStageOneAfterAGrpoRoundThree:
+    """Round 3 played its GRPO task, so the boss round attaches the continuous and text_r3 seeds, draws the DPO task, and
+    adds the big task on top of an instruct task already there."""
 
     @pytest.fixture
     def grpo_cup(self, monkeypatch) -> Cup:
-        return Cup(monkeypatch, grpo_seed=True)
+        return Cup(monkeypatch, grpo_round_three=True)
 
     async def test_stage_one_is_the_continuous_and_text_r3_seeds_and_one_drawn_dpo_task(self, grpo_cup):
         cup = grpo_cup
@@ -837,29 +834,6 @@ class TestStageOneWithTheGrpoSeed:
 
         assert outcome.winners == [CHALLENGER]
         assert len(cup.persisted) == 4  # the four boss-round tasks, text_r3 among them
-
-    async def test_a_failed_grpo_role_in_the_rollback_layout_still_plays_three_stage_one_tasks(self, grpo_cup, monkeypatch):
-        cup = grpo_cup
-        # round 3 played text_r3 (TEXT_ROUND_THREE_TASK set to it) and the GRPO role ran out of replacements
-        cup.seed_of_role(SeedRole.TEXT_R3_GRPO).status = SeedStatus.FAILED
-        cup.play_round_three(TaskType.INSTRUCTTEXTTASK)
-        made = AsyncMock(side_effect=lambda config: cup.add_task(TaskType.GRPOTASK, params=9_000_000_000))
-        monkeypatch.setattr(task_creator, "create_affine_grpo_task", made)
-        wins = [text_head_to_head(f"r{n}", f"round {n}", TaskType.INSTRUCTTEXTTASK, BOSS_SCORE, WIN) for n in (1, 2, 3)]
-        monkeypatch.setattr(rr, "round_head_to_heads", AsyncMock(return_value=wins))
-
-        task_ids = await cup.start_boss_round()
-
-        assert len(task_ids) == t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASKS and _types(cup.created) == [TaskType.DPOTASK]
-        made.assert_awaited_once()
-        grpo = cup.boss_round_task(TaskType.GRPOTASK)
-        assert grpo.task_id != cup.grpo_task.task_id  # created again, not the failed seed
-        cup.assign_everything()
-        cup.score_stage_one(continuous=(BOSS_SCORE, WIN), grpo=(BOSS_SCORE, WIN), dpo=(BOSS_SCORE, WIN))
-
-        outcome = await rr.get_round_winners(cup.final_round, None, cup.config)
-
-        assert outcome.needs_text_big_task and outcome.winners == []
 
     async def test_a_prep_failed_text_r3_stand_in_is_redrawn_from_the_text_r3_band(self, grpo_cup, monkeypatch):
         cup = grpo_cup
@@ -1574,7 +1548,7 @@ class TestGrpoEvaluationFault:
 
     @pytest.fixture
     def faulted(self, monkeypatch) -> Cup:
-        cup = Cup(monkeypatch, grpo_seed=True)
+        cup = Cup(monkeypatch, grpo_round_three=True)
         monkeypatch.setattr(rr, "is_absolutely_scored_grpo", lambda task: task.task_type == TaskType.GRPOTASK)
         monkeypatch.setattr(tm, "_CROWN_EVALUATION_FAULT_ROUNDS_ALERTED", set())
         return cup

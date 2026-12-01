@@ -1,11 +1,11 @@
 """Seed tasks: the tasks created for the boss when a tournament's first round is created.
 
-See validator/tournament/README.md. A text tournament has five seeds (TEXT_SEED_CREATION_ORDER): the instruct tasks text_r1,
-text_r2 and text_r3, the GRPO task text_r3_grpo and the continuous-SFT task of the boss round. Rounds 1 and 2 play text_r1 and
-text_r2; round 3 plays one of text_r3_grpo and text_r3 and the boss round the other (TEXT_ROUND_THREE_TASK, resolved per
-tournament in task_creator). The text boss trains them all upfront: the models of the instruct and continuous seeds are what
-the compression tournament compresses. A quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds
-1-3 (R1 freeform, R2 fixed, R3 freeform on the text boss's text_r1, text_r2 and text_r3 models) and the four boss-round
+See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_CREATION_ORDER): the instruct tasks text_r1,
+text_r2 and text_r3 and the continuous-SFT task. Rounds 1 and 2 play text_r1 and text_r2; the boss round plays text_r3 and
+the continuous task. The text boss trains them upfront: their models are what the compression tournament compresses.
+Round 3's GRPO task is not a seed (the round creates it and the boss trains it there with the miners: task_creator). A
+quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (R1 freeform, R2 fixed, R3 freeform
+on the text boss's text_r1, text_r2 and text_r3 models) and the four boss-round
 compressions (the R2 model freeform, the R3 model fixed, the continuous model freeform and fixed). A quant seed is a new
 chained quant task on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has
 landed, then prepped. It is not trained until its round attaches it (the orchestrator holds it while
@@ -55,7 +55,6 @@ from validator.tasks.quant_input_repo import is_adapter_repo
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import _get_instruct_text_datasets
 from validator.tasks.synthetics.scheduler import _get_text_models
-from validator.tasks.synthetics.scheduler import create_affine_grpo_task
 from validator.tasks.synthetics.scheduler import create_chained_continuous_quant_task
 from validator.tasks.synthetics.scheduler import create_chained_quant_task
 from validator.tasks.synthetics.scheduler import create_continuous_sft_task
@@ -73,7 +72,6 @@ from validator.tournament.models import INPUT_SEED_ROLES
 from validator.tournament.models import QUANT_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QUANT_SLOT_SPECS
-from validator.tournament.models import QUANT_SOURCE_TEXT_ROLES
 from validator.tournament.models import SWAPPED_SEED_ROLES
 from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import TEXT_SEED_ROLES
@@ -102,12 +100,11 @@ SEED_CREATION_ORDER = (
     SeedRole.BOSS_CONTINUOUS_FREEFORM,
     SeedRole.BOSS_CONTINUOUS_FIXED,
 )
-# A text tournament's seeds: the three instruct tasks, the GRPO task, then the continuous-SFT task of the boss round.
+# A text tournament's seeds: the three instruct tasks, then the continuous-SFT task of the boss round.
 TEXT_SEED_CREATION_ORDER = (
     SeedRole.TEXT_R1,
     SeedRole.TEXT_R2,
     SeedRole.TEXT_R3,
-    SeedRole.TEXT_R3_GRPO,
     SeedRole.TEXT_CONTINUOUS,
 )
 # The instruct seeds the boss alone trains and whose output is the input of a later task: R1-R3 chained on the two input
@@ -126,8 +123,7 @@ COMPRESSION_UPSTREAM_ROLE = {
 }
 # The roles whose task draws its own dataset (an ordinary synthetic instruct task). Only these can be redrawn onto a different
 # dataset after a prep-stage rejection, so only their prep rejections are uncharged (replace_seed). The compressions reuse
-# the instruct seed's data and the GRPO seed always takes the same model and the latest build of the same data: a
-# replacement there is a retry that cannot fix a prep rejection, so it counts against SEED_MAX_REPLACEMENTS.
+# the instruct seed's data: a same-data redraw cannot fix a prep rejection there, so it counts against SEED_MAX_REPLACEMENTS.
 DATASET_DRAWN_ROLES = INSTRUCT_INPUT_SEED_ROLES | TEXT_INSTRUCT_SEED_ROLES
 # Consecutive failed merges of one seed's adapter output before the human alert (the merge keeps retrying after it).
 SEED_ADAPTER_MERGE_FAILURES_BEFORE_ALERT = 3
@@ -366,9 +362,6 @@ async def _draw_seed_task(
     """A fresh task for the role, or None when it cannot be drawn yet (a compression role without its instruct)."""
     if role in INSTRUCT_INPUT_SEED_ROLES or role in TEXT_INSTRUCT_SEED_ROLES:
         return await _draw_instruct(role, tournament_id, config, rejected, await _avoided_models(role, live, config))
-    if role == SeedRole.TEXT_R3_GRPO:
-        # No draw: the fixed model on the content service's latest build, so a replacement is the same task again.
-        return await create_affine_grpo_task(config)
     if role == SeedRole.TEXT_CONTINUOUS:
         return await _draw_text_continuous(config)
     upstream_role = COMPRESSION_UPSTREAM_ROLE[role]
@@ -665,15 +658,14 @@ async def _charged_replacements_remain(seed: TournamentSeedTask, config: Config)
 
 
 async def _evaluate_text_seed(seed: TournamentSeedTask, task: RawTask, config: Config) -> tuple[SeedStatus | None, str | None]:
-    """_evaluate_seed for a text seed (an instruct task, the GRPO task or the continuous-SFT task).
+    """_evaluate_seed for a text seed (an instruct task or the continuous-SFT task).
 
     The boss trains it at tournament start and the round's miners train it when the round attaches it, so the task is not
     SUCCESS until that round is over. A seed that no round has attached is replaced on any failure. Once attached it is
     only replaced for a prep failure (nobody has trained); a failed task is left to the round's own completion check. A
     failed boss run on an attached seed (or an unattached one out of replacements) is the boss's failed entry: the task
     stays the round's task and the boss scores nothing on it. A text seed that runs out of replacements is marked `failed` by
-    replace_seed; that never halts the tournament (the round or the boss round goes on without the seed). A failed boss run
-    on the GRPO seed is alerted at once (_alert_grpo_boss_failure): a retry trains the same task with the same code.
+    replace_seed; that never halts the tournament (the round or the boss round goes on without the seed).
     """
     attached = await _was_attached(seed, config.psql_db)
     if task.status == TaskStatus.PREP_TASK_FAILURE:
@@ -682,8 +674,6 @@ async def _evaluate_text_seed(seed: TournamentSeedTask, task: RawTask, config: C
         return (None, None) if attached else (None, f"task ended {task.status}")
     boss_status = await _boss_row_status(seed, config)
     if boss_status == TrainingStatus.FAILURE.value:
-        if seed.role == SeedRole.TEXT_R3_GRPO and seed.status == SeedStatus.TRAINING:
-            await _alert_grpo_boss_failure(seed, attached, config)
         if not attached and await _charged_replacements_remain(seed, config):
             return None, f"the boss's run failed after {t_cst.MAX_TRAINING_ATTEMPTS} attempts"
         if seed.status == SeedStatus.TRAINING:
@@ -697,24 +687,6 @@ async def _evaluate_text_seed(seed: TournamentSeedTask, task: RawTask, config: C
     if task.status == TaskStatus.SUCCESS:
         return SeedStatus.READY, None
     return None, None
-
-
-async def _alert_grpo_boss_failure(seed: TournamentSeedTask, attached: bool, config: Config) -> None:
-    """One alert per attempt when the boss's run on the GRPO seed fails: the boss's code may not handle the GRPO task, and
-    without a valid boss result a challenger with one takes the task."""
-    retried = not attached and await _charged_replacements_remain(seed, config)
-    effect = (
-        "the seed is retried (same model, same data, same boss code)"
-        if retried
-        else "it is recorded as the boss's failed entry: a challenger with a valid result takes the GRPO task"
-    )
-    await alert_seed_issue(
-        f"{seed.tournament_id}:{seed.task_id}:grpo-boss-failure",
-        f"Tournament {seed.tournament_id}: the boss's run on the GRPO seed {seed.role.value} attempt {seed.attempt} (task "
-        f"{seed.task_id}) failed training; boss code {seed.boss_repo}@{seed.boss_commit}. Check the trainer log for that task: "
-        f"{effect}.",
-        config,
-    )
 
 
 async def repoint_task_onto_seed(task, old_task: RawTask, new_task: RawTask, config: Config) -> bool:
@@ -791,27 +763,14 @@ async def _alert_role_out_of_replacements(tournament_id: str, role: SeedRole, de
     if role in TEXT_SEED_ROLES:
         if role == SeedRole.TEXT_CONTINUOUS:
             effect = "the boss round draws its own continuous task, which both players train there (no upfront boss result)"
-        elif role == SeedRole.TEXT_R3_GRPO:
-            effect = (
-                "the round that plays the GRPO task creates it again with no seed row: in round 3 the boss has no result on "
-                "it, which the challenger takes with a valid score; in the boss round both players train it. While it cannot "
-                "be created that round stays PENDING and retries every cycle (another alert says so)"
-            )
         elif role == SeedRole.TEXT_R3:
-            effect = (
-                "the round that plays it draws its own 4-8B instruct task: in round 3 the boss has no result on it, which the "
-                "challenger takes with a valid score; in the boss round both players train it"
-            )
+            effect = "the boss round draws its own 4-8B instruct task, which both players train there (no upfront boss result)"
         else:
             effect = "the round plays a task the boss has no result on, which the challenger takes with a valid score"
-        quant = (
-            " Quant tasks on this role fall back to the base model unless the boss's model on the role's last task had landed."
-            if role in QUANT_SOURCE_TEXT_ROLES
-            else ""
-        )
         await alert_seed_issue(
             f"{tournament_id}:{role.value}:out-of-replacements",
-            f"Tournament {tournament_id}: seed {role.value} {detail}. The tournament is not halted; {effect}.{quant}",
+            f"Tournament {tournament_id}: seed {role.value} {detail}. The tournament is not halted; {effect}. Quant tasks on "
+            f"this role fall back to the base model unless the boss's model on the role's last task had landed.",
             config,
         )
         return

@@ -1232,7 +1232,6 @@ class SeedRole(str, Enum):
     TEXT_R1 = "text_r1"
     TEXT_R2 = "text_r2"
     TEXT_R3 = "text_r3"
-    TEXT_R3_GRPO = "text_r3_grpo"
     TEXT_CONTINUOUS = "text_continuous"
     BOSS_R2_FREEFORM = "boss_r2_freeform"
     BOSS_R2_FIXED = "boss_r2_fixed"
@@ -1256,8 +1255,7 @@ class SeedRole(str, Enum):
             SeedRole.BOSS_CONTINUOUS_FIXED: "Continuous model fixed",
             SeedRole.TEXT_R1: "Text R1",
             SeedRole.TEXT_R2: "Text R2",
-            SeedRole.TEXT_R3: "Text R3",
-            SeedRole.TEXT_R3_GRPO: "Text R3 GRPO",
+            SeedRole.TEXT_R3: "Text medium instruct",
             SeedRole.TEXT_CONTINUOUS: "Text continuous",
             SeedRole.BOSS_R2_FREEFORM: "R2 model freeform",
             SeedRole.BOSS_R2_FIXED: "R2 model fixed",
@@ -1415,17 +1413,13 @@ BOSS_INSTRUCT_SEED_ROLES = frozenset({SeedRole.BOSS_INSTRUCT, SeedRole.BOSS_CONT
 BOSS_COMPRESSION_SEED_ROLES = BOSS_ROUND_SEED_ROLES
 ANY_BOSS_COMPRESSION_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES - BOSS_INSTRUCT_SEED_ROLES
 # The text tournament's instruct seeds: each draws its own model from its size band (TEXT_SEED_SIZE_B) and its own dataset.
-# text_r1 and text_r2 are the tasks of rounds 1 and 2; text_r3 is played in round 3 or in the boss round
-# (TEXT_ROUND_THREE_TASK, resolved per tournament by task_creator.text_round_seed_role). Each counts as a non-boss task for
-# the hours cap wherever it is played.
+# text_r1 and text_r2 are the tasks of rounds 1 and 2; text_r3 is the medium (4-8B) instruct task of the boss round. Each
+# counts as a non-boss task for the hours cap wherever it is played.
 TEXT_INSTRUCT_SEED_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2, SeedRole.TEXT_R3})
-# Every text seed: the three instruct seeds, the GRPO task (text_r3_grpo, on a fixed model and data, played in round 3 or in
-# the boss round, the other of the two from text_r3) and the continuous-SFT task of the boss round. All are trained by the
-# boss at tournament start and attached to their round later.
-TEXT_SEED_ROLES = TEXT_INSTRUCT_SEED_ROLES | {SeedRole.TEXT_R3_GRPO, SeedRole.TEXT_CONTINUOUS}
-# The text seeds whose boss model a compression tournament compresses (QUANT_SLOT_SPECS): binding a compression tournament
-# to a text tournament waits for these roles only, so the GRPO seed never blocks it.
-QUANT_SOURCE_TEXT_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2, SeedRole.TEXT_R3, SeedRole.TEXT_CONTINUOUS})
+# Every text seed: the three instruct seeds and the continuous-SFT task of the boss round. They are the tasks whose boss
+# model a compression tournament compresses (QUANT_SLOT_SPECS), which is why the boss trains them at tournament start; each
+# is attached to its round later. Round 3's GRPO task is not a seed: the round creates it and the boss trains it there.
+TEXT_SEED_ROLES = TEXT_INSTRUCT_SEED_ROLES | {SeedRole.TEXT_CONTINUOUS}
 # Seeds a round attaches by registering the seed task itself in the round's group or pair: a prep failure after attach is
 # replaced and the replacement takes the attached task's place (replace_seed).
 SWAPPED_SEED_ROLES = TEXT_SEED_ROLES | QUANT_ROUND_SEED_ROLES
@@ -1455,30 +1449,17 @@ class TournamentRoundRanks(BaseModel):
 
 
 class TextRoundSpec(BaseModel):
-    """One miner round of a seeded text tournament: the seed role whose task every entrant plays and the cut after it.
+    """One miner round of a seeded text tournament: the task every entrant plays and the cut after it.
 
-    seed_role is None for a round whose role is resolved per tournament from its seed rows (round 3:
-    task_creator.text_round_seed_role)."""
+    seed_role is the seed the round attaches as its task. None for a round that has no seed: it creates the GRPO task when
+    it starts and the boss trains it alongside the round's miners (round 3: task_creator.create_text_round_grpo_task)."""
 
     round_number: int
     seed_role: SeedRole | None
     advance: int
 
 
-class TextBossRoundLayout(BaseModel):
-    """What the boss round of a seeded text tournament plays besides its continuous seed, its drawn DPO task and the big task
-    (task_creator.text_boss_round_layout): the one of text_r3 and text_r3_grpo that round 3 did not play.
 
-    seed_role is the seed the round attaches in the slot. It is None only for a tournament with no text_r3_grpo seed row,
-    whose boss round draws its own GRPO task there instead (draws_grpo).
-    """
-
-    seed_role: SeedRole | None
-
-    @property
-    def draws_grpo(self) -> bool:
-        """Whether the round draws its own GRPO task in the slot (a tournament with no text_r3_grpo seed row)."""
-        return self.seed_role is None
 
 
 ImageTaskSpec = tuple[ImageModelType, ImageTrainingMode]

@@ -23,7 +23,7 @@ from validator.db.sql import tournament_seeds as seeds_sql
 from validator.db.sql import tournaments as tournament_sql
 from validator.tournament import constants as t_cst
 from validator.tournament.models import QUANT_SLOT_SPECS
-from validator.tournament.models import QUANT_SOURCE_TEXT_ROLES
+from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import QuantTaskSource
 from validator.tournament.models import QuantTournamentSource
@@ -48,14 +48,13 @@ _RUNNING_TEXT_STATUSES = (TournamentStatus.ACTIVE, TournamentStatus.PENDING)
 
 
 async def _has_boss_seeds(tournament: TournamentData, completed: bool, config: Config) -> bool:
-    """Whether a text tournament has the four seed roles a quant tournament compresses (QUANT_SOURCE_TEXT_ROLES; the GRPO
-    seed is not one of them, so it never blocks binding). An active one needs each role live or `failed` (a role whose
+    """Whether a text tournament has its four boss seed roles. An active one needs each role live or `failed` (a role whose
     replacement is pending will be live again, so the quant tournament waits for it); a completed one has final seed state, so
     a row of any status per role is enough. A tournament without seed rows started before seeding and is never bound."""
     latest = {seed.role: seed for seed in await seeds_sql.get_latest_seed_tasks(tournament.tournament_id, config.psql_db)}
-    if not QUANT_SOURCE_TEXT_ROLES <= latest.keys():
+    if not TEXT_SEED_ROLES <= latest.keys():
         return False
-    return completed or all(latest[role].status != SeedStatus.REPLACED for role in QUANT_SOURCE_TEXT_ROLES)
+    return completed or all(latest[role].status != SeedStatus.REPLACED for role in TEXT_SEED_ROLES)
 
 
 async def _alert_if_waiting_too_long(quant_tournament_id: str, config: Config) -> None:
@@ -66,7 +65,7 @@ async def _alert_if_waiting_too_long(quant_tournament_id: str, config: Config) -
         _WAITING_SINCE[quant_tournament_id] = now
         logger.info(
             f"Quant tournament {quant_tournament_id} is waiting for a text tournament with its boss tasks "
-            f"(all of {sorted(role.value for role in QUANT_SOURCE_TEXT_ROLES)}) that feeds no quant tournament"
+            f"(all of {sorted(role.value for role in TEXT_SEED_ROLES)}) that feeds no quant tournament"
         )
     waited = now - _WAITING_SINCE[quant_tournament_id]
     if quant_tournament_id in _WAIT_ALERTED or waited < timedelta(seconds=t_cst.QUANT_SOURCE_WAIT_ALERT_SECONDS):

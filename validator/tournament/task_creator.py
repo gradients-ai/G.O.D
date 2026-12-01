@@ -66,7 +66,6 @@ from validator.tournament.models import QuantRoundSpec
 from validator.tournament.models import Round
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
-from validator.tournament.models import TextBossRoundLayout
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
@@ -111,8 +110,8 @@ async def create_text_tournament_tasks(
     round_id = round_data.round_id
     seeded = await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db)
     if seeded and isinstance(round_data, GroupRound):
-        logger.info(f"Attaching text round {round_data.round_number}'s seed task")
-        tasks = await _attach_text_round_seed(round_data, tournament_id, config)
+        logger.info(f"Creating the task of text round {round_data.round_number}")
+        tasks = await _create_text_round_task(round_data, tournament_id, config)
     elif seeded and is_final_round:
         tasks = await _create_seeded_text_boss_round_tasks(tournament_id, round_id, config)
     elif isinstance(round_data, GroupRound):
@@ -142,29 +141,8 @@ def text_round_spec(round_number: int) -> TextRoundSpec:
     raise ValueError(f"Text round {round_number} is not a miner round (TEXT_ROUND_PLAN has {len(t_cst.TEXT_ROUND_PLAN)})")
 
 
-async def _has_grpo_seed(tournament_id: str, psql_db: PSQLDB) -> bool:
-    """Whether the tournament ever had a text_r3_grpo seed row. Seeds are only created with the first round, so a tournament
-    without one started before that seed existed and keeps the layout it started with."""
-    return any(row.role == SeedRole.TEXT_R3_GRPO for row in await seeds_sql.get_seed_task_history(tournament_id, psql_db))
-
-
-async def text_round_seed_role(tournament_id: str, round_number: int, psql_db: PSQLDB) -> SeedRole:
-    """The seed role a miner round of a seeded text tournament plays when the round is built.
-
-    Rounds 1 and 2 play their plan's role. Round 3 plays TEXT_ROUND_THREE_TASK, except in a tournament with no text_r3_grpo
-    seed row, which plays text_r3. Read only to build the round: once round 3 holds its task, what it plays is that task
-    (text_boss_round_layout reads it), whatever the constant says later.
-    """
-    spec = text_round_spec(round_number)
-    if spec.seed_role is not None:
-        return spec.seed_role
-    if not await _has_grpo_seed(tournament_id, psql_db):
-        return SeedRole.TEXT_R3
-    return t_cst.TEXT_ROUND_THREE_TASK
-
-
 def _round_instruct_role(round_number: int) -> SeedRole:
-    """The instruct seed role of a miner round whose task is an instruct task: its plan's role, text_r3 for round 3."""
+    """The instruct seed role of a miner round whose task is an instruct task: its plan's role, text_r3 for a round with none."""
     return text_round_spec(round_number).seed_role or SeedRole.TEXT_R3
 
 
@@ -181,21 +159,11 @@ async def _round_three_task(tournament_id: str, psql_db: PSQLDB) -> RawTask:
     return task
 
 
-async def text_boss_round_layout(tournament_id: str, psql_db: PSQLDB) -> TextBossRoundLayout:
-    """What the boss round of a seeded text tournament plays in its seed slot, from what round 3 played (its task type), so
-    that a change of TEXT_ROUND_THREE_TASK during the tournament cannot leave the crown with two tasks of one kind and none
-    of the other.
-
-      * round 3 played a GRPO task: the slot is text_r3;
-      * round 3 played an instruct task and the tournament has no text_r3_grpo seed row: it started before that seed existed
-        and the round draws its own GRPO task;
-      * otherwise the slot is text_r3_grpo.
-    """
-    if (await _round_three_task(tournament_id, psql_db)).task_type == TaskType.GRPOTASK:
-        return TextBossRoundLayout(seed_role=SeedRole.TEXT_R3)
-    if not await _has_grpo_seed(tournament_id, psql_db):
-        return TextBossRoundLayout(seed_role=None)
-    return TextBossRoundLayout(seed_role=SeedRole.TEXT_R3_GRPO)
+async def round_three_played_grpo(tournament_id: str, psql_db: PSQLDB) -> bool:
+    """Whether round 3 of a seeded text tournament played a GRPO task, read from the task the round holds. The boss round
+    then attaches the text_r3 seed; after a round 3 that played the text_r3 seed it draws its own GRPO task in that slot, so
+    the crown always holds one GRPO task and the text_r3 task once."""
+    return (await _round_three_task(tournament_id, psql_db)).task_type == TaskType.GRPOTASK
 
 
 async def draw_text_round_task(role: SeedRole, config: Config, datasets: AsyncGenerator | None = None) -> RawTask:
@@ -233,15 +201,12 @@ async def _alert_seed_issue(dedupe_key: str, message: str, config: Config) -> No
     await alert_seed_issue(dedupe_key, message, config)
 
 
-async def _attach_text_round_seed(round_data: GroupRound, tournament_id: str, config: Config) -> list[RawTask]:
-    """Rounds 1-3 of a seeded text tournament: the round's one task is the seed task the boss trained at tournament start
-    (the round's role: text_round_seed_role).
+async def _create_text_round_task(round_data: GroupRound, tournament_id: str, config: Config) -> list[RawTask]:
+    """Rounds 1-3 of a seeded text tournament: the round's one task, registered under the round's group.
 
-    The seed is registered under the round's group (no task is drawn) and marked attached, which also releases its
-    finalisation. Idempotent: a round that already has its task returns it. Raises while the role has no live seed (a
-    replacement is pending), so the round stays PENDING and is retried. A role that is `failed` (out of replacements) does
-    not block the round; it plays a task with no seed row and no boss assignment, so the boss has no result on it and the
-    challenger takes it with a valid score (_attach_text_round_role).
+    A round with a seed role (TEXT_ROUND_PLAN) attaches the seed task the boss trained at tournament start
+    (_attach_text_round_seed). A round with none creates the GRPO task (create_text_round_grpo_task): the boss is assigned
+    to it with the round's miners and trains it alongside them. Idempotent: a round that already has its task returns it.
     """
     round_id = round_data.round_id
     group_id = f"{round_id}_group_001"
@@ -254,16 +219,23 @@ async def _attach_text_round_seed(round_data: GroupRound, tournament_id: str, co
             if await seeds_sql.get_seed_task_by_task_id(task.task_id, config.psql_db) is not None:
                 await seeds_sql.mark_seed_attached(task.task_id, round_id, config.psql_db)
         return held
-    role = await text_round_seed_role(tournament_id, round_data.round_number, config.psql_db)
-    return await _attach_text_round_role(role, round_id, group_id, tournament_id, config)
+    role = text_round_spec(round_data.round_number).seed_role
+    if role is not None:
+        return await _attach_text_round_seed(role, round_id, group_id, tournament_id, config)
+    task = await create_text_round_grpo_task(tournament_id, round_id, config)
+    await _create_and_register_tournament_task(task, tournament_id, round_id, config, group_id=group_id)
+    logger.info(f"Round {round_id}: created the GRPO task {task.task_id} (the boss trains it with the round)")
+    return [task]
 
 
-async def _attach_text_round_role(
+async def _attach_text_round_seed(
     role: SeedRole, round_id: str, group_id: str, tournament_id: str, config: Config
 ) -> list[RawTask]:
-    """Register the role's live seed as the round's task, or, for a `failed` role, a task of the round's own: an instruct role
-    draws one (draw_text_round_task); text_r3_grpo creates the GRPO task again (create_failed_role_grpo_task), and while
-    that raises the round stays PENDING and is retried.
+    """Register the role's live seed (the task the boss trained at tournament start) as the round's task and mark it attached,
+    which also releases its finalisation. Raises while the role has no live seed (a replacement is pending), so the round
+    stays PENDING and is retried. A role that is `failed` (out of replacements) does not block the round: it draws one
+    ordinary instruct task (draw_text_round_task) with no seed row and no boss assignment, so the boss has no result on it
+    and the challenger takes it with a valid score.
     """
     seed = await _live_seed(tournament_id, role, config.psql_db)
     if seed is not None:
@@ -277,27 +249,24 @@ async def _attach_text_round_role(
         return [task]
     if not await _role_is_failed(tournament_id, role, config.psql_db):
         raise MissingBossRoundSeeds(tournament_id, [role.value])
-    if role == SeedRole.TEXT_R3_GRPO:
-        task = await create_failed_role_grpo_task(tournament_id, round_id, config)
-    else:
-        task = await draw_text_round_task(role, config)
+    task = await draw_text_round_task(role, config)
     await _create_and_register_tournament_task(task, tournament_id, round_id, config, group_id=group_id)
     logger.warning(f"Round {round_id}: seed {role.value} failed; the round plays its own task {task.task_id} (no boss result)")
     return [task]
 
 
-async def create_failed_role_grpo_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
-    """The GRPO task a round plays in place of a `failed` text_r3_grpo role: created again (same model, latest build), with no
-    seed row. When creation raises (the build cannot be fetched, is stale or is under its floors) a deduped alert is sent
-    and the error is raised, so the round stays PENDING and the next cycle tries again; the round never plays another task
-    in its place.
+async def create_text_round_grpo_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
+    """The GRPO task of a seeded text tournament's round: the fixed model on the content service's latest build
+    (create_affine_grpo_task), created when the round is. When creation raises (the build cannot be fetched, is too stale
+    or is under its floors) a deduped alert is sent and the error is raised, so the round stays PENDING and the next cycle
+    tries again; the round never plays another task in its place.
     """
     try:
         return await create_affine_grpo_task(config)
     except Exception as e:
         message = redact_url_queries(
-            f"Tournament {tournament_id}: seed {SeedRole.TEXT_R3_GRPO.value} failed and round {round_id} could not create the "
-            f"GRPO task in its place ({e}); the round stays PENDING and retries every cycle until the task can be created"
+            f"Tournament {tournament_id}: round {round_id} could not create its GRPO task ({e}); the round stays PENDING and "
+            f"retries every cycle until the task can be created"
         )
         logger.warning(f"Round {round_id}: creating the GRPO task failed", exc_info=True)
         await _alert_seed_issue(f"{tournament_id}:{round_id}:grpo-task-unavailable", message, config)
@@ -306,7 +275,7 @@ async def create_failed_role_grpo_task(tournament_id: str, round_id: str, config
 
 async def _held_slot_task(role: SeedRole, existing: list[RawTask], config: Config) -> RawTask | None:
     """The task a boss round already holds for a seed role: its seed task (any attempt), else a task the round drew in the
-    role's place (no seed row): a continuous task, an instruct task that is not the big task, or a GRPO task."""
+    role's place (no seed row): a continuous task, or an instruct task that is not the big task."""
     if role == SeedRole.TEXT_CONTINUOUS:
         return next((task for task in existing if t_cst.is_continuous_sft_task(task)), None)
     unseeded = []
@@ -316,19 +285,17 @@ async def _held_slot_task(role: SeedRole, existing: list[RawTask], config: Confi
             return task
         if seed is None:
             unseeded.append(task)
-    if role == SeedRole.TEXT_R3:
-        return next((t for t in unseeded if t.task_type == TaskType.INSTRUCTTEXTTASK and not is_text_big_task(t)), None)
-    return next((task for task in unseeded if task.task_type == TaskType.GRPOTASK), None)
+    return next((t for t in unseeded if t.task_type == TaskType.INSTRUCTTEXTTASK and not is_text_big_task(t)), None)
 
 
 async def _attach_boss_round_seed(
     role: SeedRole, tournament_id: str, round_id: str, pair_id: str, existing: list[RawTask], config: Config
 ) -> RawTask:
-    """The boss round's task for a seed role: the one it already holds, else the live seed registered under the pair (the
-    boss trained it at tournament start; the challenger gets its row from the seed loop). A `failed` role draws a task in
-    its place with no seed row that both players train here: the continuous task on the single lineage, a 4-8B instruct
-    task for text_r3, the GRPO task created again for text_r3_grpo (create_failed_role_grpo_task: raises while it cannot
-    be created). Raises MissingBossRoundSeeds while the role has no live row and is not failed."""
+    """The boss round's task for a seed role (text_continuous or text_r3): the one it already holds, else the live seed
+    registered under the pair (the boss trained it at tournament start; the challenger gets its row from the seed loop). A
+    `failed` role draws a task in its place with no seed row that both players train here: the continuous task on the single
+    lineage, a 4-8B instruct task for text_r3. Raises MissingBossRoundSeeds while the role has no live row and is not
+    failed."""
     task = await _held_slot_task(role, existing, config)
     if task is None:
         seed = await _live_seed(tournament_id, role, config.psql_db)
@@ -358,13 +325,6 @@ async def _attach_boss_round_seed(
                 f"Boss round {round_id}: seed {role.value} failed; drew its own instruct task {task.task_id} (both players "
                 f"train it in this round)"
             )
-        elif role == SeedRole.TEXT_R3_GRPO:
-            task = await create_failed_role_grpo_task(tournament_id, round_id, config)
-            await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
-            logger.warning(
-                f"Boss round {round_id}: seed {role.value} failed; created the GRPO task {task.task_id} again (both players "
-                f"train it in this round)"
-            )
         else:
             raise ValueError(f"Boss round {round_id}: seed {role.value} failed and has no task to draw in its place")
     # Durable "ever attached" marker (idempotent): from here on the seed is only replaced for a prep failure. A task the
@@ -375,14 +335,15 @@ async def _attach_boss_round_seed(
 
 
 async def _create_seeded_text_boss_round_tasks(tournament_id: str, round_id: str, config: Config) -> list[RawTask]:
-    """Stage 1 of a seeded text tournament's boss round: the continuous seed and the seed round 3 did not play attached, and
-    the TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES drawn (text_boss_round_layout).
+    """Stage 1 of a seeded text tournament's boss round: the continuous and text_r3 seeds attached, and the
+    TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES drawn.
 
     The boss already trained the attached seeds at tournament start; the challenger gets its training rows from the seed loop
-    once they are attached. The drawn tasks are trained by both players. A tournament with no text_r3_grpo seed draws a GRPO
-    task in the seed slot instead. A failed role's slot holds the task drawn in its place (_attach_boss_round_seed), so the
-    round always holds its TEXT_BOSS_ROUND_STAGE_ONE_TASKS tasks. The big task is not created here: it is added only if the
-    challenger can still be crowned once stage one is scored (create_seeded_text_big_task).
+    once they are attached. The drawn tasks are trained by both players. After a round 3 that played the text_r3 seed
+    (round_three_played_grpo is False) the round draws a GRPO task in that seed's slot instead of attaching it. A failed
+    role's slot holds the task drawn in its place (_attach_boss_round_seed), so the round always holds its
+    TEXT_BOSS_ROUND_STAGE_ONE_TASKS tasks. The big task is not created here: it is added only if the challenger can still be
+    crowned once stage one is scored (create_seeded_text_big_task).
 
     Idempotent by what the round already holds: a second pass, after a restart or after the big task was added, never
     creates a second task of any slot. Raises MissingBossRoundSeeds while an attached role has no live row (a replacement is
@@ -393,11 +354,11 @@ async def _create_seeded_text_boss_round_tasks(tournament_id: str, round_id: str
     existing = await _get_existing_tasks(existing_pair_tasks, config)
 
     tasks = [await _attach_boss_round_seed(SeedRole.TEXT_CONTINUOUS, tournament_id, round_id, pair_id, existing, config)]
-    layout = await text_boss_round_layout(tournament_id, config.psql_db)
-    if layout.seed_role is not None:
-        tasks.append(await _attach_boss_round_seed(layout.seed_role, tournament_id, round_id, pair_id, existing, config))
+    attaches_text_r3 = await round_three_played_grpo(tournament_id, config.psql_db)
+    if attaches_text_r3:
+        tasks.append(await _attach_boss_round_seed(SeedRole.TEXT_R3, tournament_id, round_id, pair_id, existing, config))
 
-    drawn_types = ((TaskType.GRPOTASK,) if layout.draws_grpo else ()) + t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES
+    drawn_types = (() if attaches_text_r3 else (TaskType.GRPOTASK,)) + t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES
     standard_models = _get_text_models(config.keypair, largest_size_b=t_cst.PREFERENCE_TASK_MAX_SIZE_B)
     instruct_datasets = _get_instruct_text_datasets(config.keypair)
     dpo_datasets = _get_dpo_datasets(config.keypair)
@@ -1438,12 +1399,14 @@ async def replace_tournament_task(
     logger.info(f"Original task model params: {original_task_obj.model_params_count}")
 
     is_quant_task = original_task_obj.task_type in QUANT_TASK_TYPES
-    # A miner-round task of a seeded text tournament: replaced by a task of the round's own of the same kind (an instruct
-    # task drawn like the round's seed, or the GRPO task again), which the boss never trained, so the boss's node is not
-    # copied onto it (a seed whose role failed no longer has the boss's run behind it).
+    # A miner-round task of a seeded text tournament: replaced by a task of the round's own of the same kind. An instruct
+    # task is drawn like the round's seed; the boss never trained it, so the boss's node is not copied onto it (a seed whose
+    # role failed no longer has the boss's run behind it). The GRPO task is created again, and the boss, which trains it
+    # with the round, moves to the replacement with the miners.
     is_seeded_text_round_task = (
         not is_quant_task and group_id is not None and await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db)
     )
+    boss_trains_with_round = is_seeded_text_round_task and original_task_obj.task_type == TaskType.GRPOTASK
 
     # A quant task whose slot was already moved to another task (an earlier pass stopped before finishing) is completed with
     # that task; nothing new is created.
@@ -1456,7 +1419,7 @@ async def replace_tournament_task(
             new_task = adopted
         elif is_quant_task:
             new_task = await create_new_task_of_same_type(original_task_obj, config)
-        elif is_seeded_text_round_task and original_task_obj.task_type == TaskType.GRPOTASK:
+        elif boss_trains_with_round:
             logger.info("Replacing the GRPO task of a seeded text round with the GRPO task again (fixed model, latest build)")
             new_task = await create_affine_grpo_task(config)
         elif is_seeded_text_round_task:
@@ -1560,7 +1523,8 @@ async def replace_tournament_task(
     # A miner-round task of a quant tournament (its round seed's role failed) has no boss run behind its replacement either.
     is_quant_round_task = is_quant_task and group_id is not None
     for node in original_assigned_nodes:
-        if (is_seeded_text_round_task or is_quant_round_task) and node.hotkey == EMISSION_BURN_HOTKEY:
+        boss_has_no_run = (is_seeded_text_round_task and not boss_trains_with_round) or is_quant_round_task
+        if boss_has_no_run and node.hotkey == EMISSION_BURN_HOTKEY:
             continue
         if node.hotkey not in already_assigned:
             await task_sql.assign_node_to_task(new_task.task_id, node, config.psql_db)
