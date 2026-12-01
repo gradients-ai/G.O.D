@@ -74,6 +74,7 @@ from validator.tournament.models import TrainingStatus
 from validator.tournament.task_creator import is_text_big_task
 from validator.tournament.task_reads import TaskReads
 from validator.tournament.task_reads import load_task_reads
+from validator.tournament.task_results import get_hotkeys_with_stored_verdict
 from validator.tournament.task_results import get_task_results_for_ranking
 from validator.tournament.thresholds import PASS_RATE_RULE
 from validator.tournament.thresholds import challenger_beats_boss
@@ -959,28 +960,33 @@ async def quant_round_head_to_heads(tournament_id: str, challenger_hotkey: str, 
 
 class TaskScores(BaseModel):
     """The two sides of a head-to-head against the boss on one task: each side's adjusted loss (None for no valid result or a
-    failed training) and whether its training failed."""
+    failed training), whether its training failed, and whether its evaluation stored a verdict (a valid result or a scored
+    failed evaluation)."""
 
     boss: float | None
     challenger: float | None
     boss_failed: bool
     challenger_failed: bool
+    boss_has_verdict: bool = False
+    challenger_has_verdict: bool = False
 
 
 class CrownEvaluationFault(Exception):
-    """Crown tasks on which both sides trained and neither has a valid result: the evaluation data is missing, so the tasks
-    cannot be decided. ``task_ids`` names every such task."""
+    """Crown tasks on which both sides trained, neither has a valid result and a side's evaluation stored no verdict: the
+    evaluation data is missing, so the tasks cannot be decided. ``task_ids`` names every such task."""
 
     def __init__(self, task_ids: list[str]):
-        super().__init__(f"both sides trained and neither has a valid result on task(s) {', '.join(task_ids)}")
+        super().__init__(f"both sides trained and an evaluation result is missing on task(s) {', '.join(task_ids)}")
         self.task_ids = task_ids
 
 
 def _is_evaluation_fault(scores: TaskScores) -> bool:
-    """Neither training failed and neither side has a valid result: the evaluation data is missing."""
-    return not (
-        scores.boss_failed or scores.challenger_failed or is_valid_score(scores.boss) or is_valid_score(scores.challenger)
-    )
+    """Neither training failed, neither side has a valid result, and a side has no stored verdict: its evaluation is
+    missing (not yet run, or held). Both sides scored as failed evaluations is a decision, not a fault: neither has a valid
+    result, and the head-to-head is a non-win for the challenger."""
+    if scores.boss_failed or scores.challenger_failed or is_valid_score(scores.boss) or is_valid_score(scores.challenger):
+        return False
+    return not (scores.boss_has_verdict and scores.challenger_has_verdict)
 
 
 async def _task_scores(
@@ -998,11 +1004,20 @@ async def _task_scores(
     )
     boss_failed = statuses.get(boss_hotkey) == TrainingStatus.FAILURE
     challenger_failed = statuses.get(challenger_hotkey) == TrainingStatus.FAILURE
+    boss = None if boss_failed else scores.get(boss_hotkey)
+    challenger = None if challenger_failed else scores.get(challenger_hotkey)
+    # The stored verdicts only matter when neither side failed training nor has a valid result (_is_evaluation_fault).
+    undecided = not (boss_failed or challenger_failed or is_valid_score(boss) or is_valid_score(challenger))
+    verdicts = set(scores)
+    if undecided:
+        verdicts |= reads.verdicts if reads is not None else await get_hotkeys_with_stored_verdict(task_id, psql_db)
     return TaskScores(
-        boss=None if boss_failed else scores.get(boss_hotkey),
-        challenger=None if challenger_failed else scores.get(challenger_hotkey),
+        boss=boss,
+        challenger=challenger,
         boss_failed=boss_failed,
         challenger_failed=challenger_failed,
+        boss_has_verdict=boss_hotkey in verdicts,
+        challenger_has_verdict=challenger_hotkey in verdicts,
     )
 
 
@@ -1032,8 +1047,9 @@ async def text_task_head_to_head(
     grpo_head_to_head; every other one by text_head_to_head, where for a type with per-example losses the two stored vectors
     are compared with the paired test when both sides have a valid score and they pair.
 
-    For an absolutely scored GRPO task, raises CrownEvaluationFault when neither training failed and neither side has a valid
-    result: that is missing evaluation data, not a loss (as image_task_head_to_head).
+    For an absolutely scored GRPO task, raises CrownEvaluationFault when neither training failed, neither side has a valid
+    result and a side has no stored verdict: that is missing evaluation data, not a loss (as image_task_head_to_head). Both
+    sides scored as failed evaluations is decided: no valid challenger result, a non-win.
     """
     task_type = task_object.task_type
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
@@ -1055,8 +1071,9 @@ async def image_task_head_to_head(
 ) -> HeadToHead:
     """The challenger against the boss on one image task (image_head_to_head), from stored results.
 
-    Raises CrownEvaluationFault when both sides trained and neither has a valid result: that is missing evaluation data, not
-    a loss. When either training failed the head-to-head is decided as usual (no challenger result is beyond; a failed boss
+    Raises CrownEvaluationFault when both sides trained, neither has a valid result and a side has no stored verdict: that is
+    missing evaluation data, not a loss. Both sides scored as failed evaluations is a non-win. When either training failed
+    the head-to-head is decided as usual (no challenger result is beyond; a failed boss
     entry against a valid challenger is a win).
     """
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
@@ -1260,8 +1277,9 @@ async def _get_seeded_text_boss_round_outcome(
     The head-to-heads are rounds 1-3 plus every boss-round task present. While the big task is not in the round the
     verdict is "can the challenger still be crowned": if so the outcome is deferred with needs_text_big_task so the caller
     adds the big task, otherwise the boss is retained and the big task is never created. Once the big task is in, all seven
-    are decided and the verdict is final. An evaluation fault (an absolutely scored GRPO task where both sides trained and
-    neither has a result) defers the round with the faulted task ids and persists nothing. The persisted per-task winners
+    are decided and the verdict is final. An evaluation fault (an absolutely scored GRPO task where both sides trained,
+    neither has a valid result and an evaluation stored no verdict) defers the round with the faulted task ids and persists
+    nothing. The persisted per-task winners
     cover the boss-round tasks only: rounds 1-3 keep the scores their own rankings stored.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
@@ -1275,7 +1293,8 @@ async def _get_seeded_text_boss_round_outcome(
             tournament, challenger, round_tasks, _text_boss_round_label, psql_db
         )
     except CrownEvaluationFault as fault:
-        reason = f"evaluation fault: both sides trained and neither has a result on task(s) {', '.join(fault.task_ids)}"
+        missing = ", ".join(fault.task_ids)
+        reason = f"evaluation fault: both sides trained and an evaluation result is missing on task(s) {missing}"
         logger.error(f"Text crown, boss round {completed_round.round_id}: {reason}; the round is held")
         return RoundOutcome(deferred_reason=reason, evaluation_fault_task_ids=fault.task_ids)
 
@@ -1332,7 +1351,8 @@ async def _get_image_boss_round_outcome(
 
     The head-to-heads are rounds 1-3 plus the boss-round tasks, all created together. A round that does not hold exactly the
     IMAGE_BOSS_ROUND_TASKS tasks leaves the verdict incomplete, so the boss retains. An evaluation fault (a task
-    where both sides trained and neither has a result) defers the round with the faulted task ids and persists nothing. The
+    where both sides trained, neither has a valid result and an evaluation stored no verdict) defers the round with the
+    faulted task ids and persists nothing. The
     persisted per-task winners cover the boss-round tasks only.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
@@ -1346,7 +1366,8 @@ async def _get_image_boss_round_outcome(
             tournament, challenger, round_tasks, _image_boss_round_label, psql_db
         )
     except CrownEvaluationFault as fault:
-        reason = f"evaluation fault: both sides trained and neither has a result on task(s) {', '.join(fault.task_ids)}"
+        missing = ", ".join(fault.task_ids)
+        reason = f"evaluation fault: both sides trained and an evaluation result is missing on task(s) {missing}"
         logger.error(f"Image crown, boss round {completed_round.round_id}: {reason}; the round is held")
         return RoundOutcome(deferred_reason=reason, evaluation_fault_task_ids=fault.task_ids)
 

@@ -42,7 +42,7 @@ def hotkeys(miners: int) -> list[str]:
 
 
 class Reads:
-    """The four readers of a task, counting how often each is asked."""
+    """The readers of a task, counting how often each is asked."""
 
     def __init__(self, miners: int):
         everyone = [EMISSION_BURN_HOTKEY, *hotkeys(miners)]
@@ -55,6 +55,7 @@ class Reads:
         self.losses = {hk: StoredLosses(losses=[1.0 - 0.001 * i] * EXAMPLES, fingerprint="f") for i, hk in enumerate(everyone)}
         self.mocks = {
             "get_task_results_for_ranking": AsyncMock(return_value=self.results),
+            "get_hotkeys_with_stored_verdict": AsyncMock(return_value=set(everyone)),
             "get_training_status_for_task": AsyncMock(return_value={}),
             "get_per_example_losses_for_task": AsyncMock(return_value=self.losses),
             "get_task_node_eval_gpus": AsyncMock(return_value={}),
@@ -94,8 +95,8 @@ async def test_database_reads_do_not_grow_with_the_number_of_miners():
         assert all(mock.await_count <= 1 for mock in reads.mocks.values())
         assert db.connection.await_count == 0
     assert counts[2] == counts[12]
-    # The ranked results, the statuses and the loss vectors: one read each.
-    assert counts[12] == 3
+    # The ranked results, the stored verdicts, the statuses and the loss vectors: one read each.
+    assert counts[12] == 4
 
 
 @pytest.mark.asyncio

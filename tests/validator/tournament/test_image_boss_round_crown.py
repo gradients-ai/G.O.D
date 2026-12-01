@@ -79,6 +79,7 @@ class Cup:
         self.tasks: dict[str, SimpleNamespace] = {}
         self.losses: dict[str, dict[str, float | None]] = {}
         self.failed: set[tuple[str, str]] = set()  # (task id, hotkey) whose training failed
+        self.failed_evaluations: set[tuple[str, str]] = set()  # (task id, hotkey) scored as a failed evaluation
         self.ordering = [CONTENDER, RUNNER_UP, OTHER]  # the standings after round 3
         self.persisted: list[dict] = []
         self.status_updates: list[tuple[str, RoundStatus]] = []
@@ -175,6 +176,10 @@ class Cup:
         async def results(task_id, _db):
             return [_result(hotkey, loss) for hotkey, loss in self.losses[str(task_id)].items() if loss is not None]
 
+        async def verdicts(task_id, _db):
+            scored = {hotkey for hotkey, loss in self.losses.get(str(task_id), {}).items() if loss is not None}
+            return scored | {hotkey for tid, hotkey in self.failed_evaluations if tid == str(task_id)}
+
         async def training_status(task_id, hotkeys, _db):
             return {
                 hotkey: TrainingStatus.FAILURE if (str(task_id), hotkey) in self.failed else TrainingStatus.SUCCESS
@@ -216,6 +221,7 @@ class Cup:
 
         for name, fake in [
             ("get_task_results_for_ranking", results),
+            ("get_hotkeys_with_stored_verdict", verdicts),
             ("get_training_status_for_task_and_hotkeys", training_status),
             ("get_task", get_task),
             ("get_tournament_rounds", rounds),
@@ -401,6 +407,15 @@ class TestEvaluationFault:
 
         assert outcome.evaluation_fault_task_ids == [round_ids[1], boss_ids[3]]
         assert outcome.winners == [] and cup.persisted == []
+
+    async def test_both_sides_scored_as_failed_evaluations_is_a_decided_non_win_not_a_fault(self, cup):
+        _, boss_ids = cup.play([CLEAR_WIN] * 7)
+        cup.losses[boss_ids[0]] = {BOSS: None, CONTENDER: None}
+        cup.failed_evaluations |= {(boss_ids[0], BOSS), (boss_ids[0], CONTENDER)}
+
+        outcome = await cup.knockout()
+
+        assert not outcome.is_deferred and outcome.evaluation_fault_task_ids == []
 
     async def test_a_failed_training_is_a_decided_task_not_a_fault(self, cup):
         _, boss_ids = cup.play([CLEAR_WIN] * 7)
