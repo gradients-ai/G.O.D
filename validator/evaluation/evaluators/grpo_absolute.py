@@ -22,6 +22,7 @@ scored as zero and never charged to the miner.
 This module imports no torch or vLLM: the generation subprocess does. It is testable on CPU with generation mocked.
 """
 
+import logging
 import os
 import signal
 import subprocess
@@ -325,4 +326,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # The evaluator image has no fiber, so get_logger returns a bare logger; without this nothing below WARNING prints.
+    logging.basicConfig(level=logging.INFO)
     main()

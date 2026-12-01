@@ -144,3 +144,8 @@ def test_rows_read_jsonl_and_ignore_extra_without_an_extra_column(tmp_path):
 def test_a_row_without_a_prompt_fails():
     with pytest.raises(ValueError, match="row 0"):
         rows_from_records([{"question": 3}], GrpoDatasetType(field_prompt="question"))
+
+
+def test_rows_from_records_refuses_a_missing_extra_column():
+    with pytest.raises(ValueError, match="no extra column"):
+        rows_from_records([{"prompt": "2+2?", "extra": '{"answer": "4"}'}], GrpoDatasetType(extra_column="answer_data"))

@@ -28,6 +28,7 @@ Runs inside the GRPO evaluator image only (torch, peft, transformers and vLLM).
 
 import gc
 import json
+import logging
 import os
 import re
 import subprocess
@@ -570,4 +571,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # The evaluator image has no fiber, so get_logger returns a bare logger; without this nothing below WARNING prints.
+    logging.basicConfig(level=logging.INFO)
     main()

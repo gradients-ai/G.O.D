@@ -159,7 +159,10 @@ def rows_from_records(records: list[dict], dataset_type: GrpoDatasetType) -> lis
         extra = None
         if dataset_type.extra_column:
             extra_column = dataset_type.extra_column if dataset_type.extra_column in record else STANDARD_GRPO_EXTRA_COLUMN
-            extra = record.get(extra_column)
+            if extra_column not in record:
+                # A reward function reading a missing column would grade every sample 0 without any error.
+                raise ValueError(f"test row {index} has no extra column {dataset_type.extra_column!r}")
+            extra = record[extra_column]
         rows.append(GrpoEvalRow(prompt=record[prompt_column], extra=extra, extra_raw=_extra_raw(extra)))
     return rows
 

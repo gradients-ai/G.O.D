@@ -7,6 +7,7 @@ is on local disk. Reads a GrpoShardJob and writes a GrpoShardOutput, or a GrpoSh
 whose fault that is, single_grpo_absolute decides. Runs inside the GRPO evaluator image only (vLLM).
 """
 
+import logging
 import sys
 from pathlib import Path
 
@@ -51,4 +52,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # The evaluator image has no fiber, so get_logger returns a bare logger; without this nothing below WARNING prints.
+    logging.basicConfig(level=logging.INFO)
     main()
