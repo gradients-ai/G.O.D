@@ -605,10 +605,21 @@ def test_self_test_passes_when_every_gold_answer_grades_as_correct():
 )
 def test_self_test_fails_loudly_on_a_broken_gold_column(extra):
     dataset_type = _math_dataset_type()
-    records = [{"prompt": "Q0", "extra_data": '{"answer": "42"}'}, {"prompt": "Q1", "extra_data": extra}]
+    records = [{"prompt": "Q0", "extra_data": extra}, {"prompt": "Q1", "extra_data": extra}]
 
-    with pytest.raises(grpo_absolute.GrpoSelfTestFailed, match=r"gold answer of test rows \[1\]"):
+    with pytest.raises(grpo_absolute.GrpoSelfTestFailed, match=r"gold answer of test rows \[0, 1\]"):
         grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
+
+
+def test_self_test_tolerates_a_minority_of_unreadable_gold_answers():
+    dataset_type = _math_dataset_type()
+    records = [
+        {"prompt": "Q0", "extra_data": '{"answer": "42"}'},
+        {"prompt": "Q1", "extra_data": '{"answer": "7"}'},
+        {"prompt": "Q2", "extra_data": '{"answer": null}'},
+    ]
+
+    grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
 
 
 def test_gold_answer_check_applies_only_to_the_math_answer_reward():

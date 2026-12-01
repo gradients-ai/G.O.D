@@ -275,8 +275,9 @@ def _check_gold_answers_grade(
     sample_rows: list[dict],
     processes: int,
 ) -> None:
-    """For the math answer reward: every self-test row's own gold answer as \\boxed{gold} must grade 1.0. ValueError
-    naming the rows that do not (no gold answer, or one the checker cannot read back)."""
+    """For the math answer reward: the self-test rows' own gold answers as \\boxed{gold} must grade 1.0. ValueError when
+    more than GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE of them do not (no gold answer, or one the checker cannot read
+    back): a broken gold column fails every row, while one odd gold answer must not stop the whole evaluation."""
     math_rewards = [function for function in reward_functions if MATH_ANSWER_REWARD_DEF.search(function.reward_func)]
     if not math_rewards:
         return
@@ -289,7 +290,7 @@ def _check_gold_answers_grade(
     )
     graded = grade_in_workers(math_rewards, sample_rows, [chunk], processes)
     failing = [index for index, row in enumerate(graded) if any(reward != 1.0 for reward in row[0])]
-    if failing:
+    if len(failing) > vcst.GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE * len(checked):
         raise ValueError(
             f"the math answer reward does not grade the gold answer of test rows {failing} (of the first {len(checked)}) "
             f"as correct: the extra column's '{GOLD_ANSWER_KEY}' is missing or unreadable"

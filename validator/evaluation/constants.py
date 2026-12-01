@@ -97,6 +97,10 @@ GRPO_EVAL_STOP_GRACE_SECONDS = 30
 GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1800
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
+# Share of the self-test rows whose own gold answer, boxed, may fail to grade 1.0 before the evaluation stops. A broken
+# gold column fails every row; Affine's question bank has a few answers math-verify cannot read back (about 0.7% of
+# rollouts disagree with Affine's own reward), and one of those among the first rows must not hold every evaluation.
+GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE = 0.5
 # GPUs per GRPO absolute-scoring evaluation, used data parallel: one full engine per GPU (a 9B model fits one H100 with
 # room for the KV cache), the prompts split between them. Generation is decode-bound and the requests are independent,
 # so two engines halve the wall time where tensor parallel would buy far less. Two are what keeps the base model's
