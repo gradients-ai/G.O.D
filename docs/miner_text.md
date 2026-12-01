@@ -63,7 +63,7 @@ The continuous task belongs to a lineage that carries across tournaments. There 
 
 Source: [`TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES`, `BOSS_ROUND_LARGE_INSTRUCT_MIN_SIZE_B`, `BOSS_ROUND_LARGE_INSTRUCT_MAX_SIZE_B`](../validator/tournament/constants.py), [`task_creator.py`](../validator/tournament/task_creator.py).
 
-- The boss trains its round 1-3 tasks, the continuous task and the instruct task when the tournament starts.
+- The boss trains its round 1 and round 2 tasks, the continuous task and the instruct task when the tournament starts. It trains the round 3 task in round 3, at the same time as the miners.
 - The DPO task is created with the boss round.
 - The big instruct task runs last. It is created once the other three are scored, and only if the challenger can then take the [crown](miner.md#the-boss-and-the-crown) by winning it.
 
@@ -202,7 +202,7 @@ Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/
 
 Each model is scored on its own, with no other model or reference in the calculation.
 
-- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, chosen when the tournament's task is created; none of them appears in the training data.
+- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, chosen when round 3 starts and its task is created; none of them appears in the training data.
 - Each completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].
 - A model's score is the mean of the completion scores over all prompts. A prompt's result for the [crown](#the-crown) is the mean of its four completion scores.
 
