@@ -23,10 +23,12 @@ from validator.db import constants as db_cst
 from validator.db.sql import gpu_costs
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.emission_balance import get_dynamic_base_weights
 from validator.scoring.tournaments import calculate_tournament_type_scores_from_data
 from validator.scoring.weights import get_tournament_burn_details
 from validator.scoring.weights import stored_boss_rank_comparisons
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_TTL
 from validator.tournament.cost_calculator import calculate_weekly_costs
@@ -43,12 +45,12 @@ from validator.tournament.models import NextTournamentInfo
 from validator.tournament.models import PairedExampleWins
 from validator.tournament.models import PvPIndividualEnvScore
 from validator.tournament.models import PvPPairEnvResult
+from validator.tournament.models import RoundStatus
 from validator.tournament.models import TournamentDetailsResponse
 from validator.tournament.models import TournamentHistoryEntry
 from validator.tournament.models import TournamentHistoryResponse
 from validator.tournament.models import TournamentParticipant
 from validator.tournament.models import TournamentResultsWithWinners
-from validator.tournament.models import RoundStatus
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentType
 from validator.tournament.models import WeeklyTournamentGpuCostsResponse
@@ -125,6 +127,24 @@ async def _get_paired_example_wins(
             unit=PASS_RATE_RULE.unit,
         )
     return await summarise_paired_examples(task_id, eligible[0], eligible[1], psql_db)
+
+
+def _group_round_split_scores(task_details, participant_scores: list[dict]) -> list[dict] | None:
+    """The boss's and the best-scoring miner's score rows on a group round's absolutely scored GRPO task, the two a per-prompt
+    split is reported for; None for any other task, or when either side has no result."""
+    if task_details is None or not is_absolutely_scored_grpo(task_details):
+        return None
+    scored = [score for score in participant_scores if score.get(db_cst.TEST_LOSS) is not None]
+    boss = next((score for score in scored if score[db_cst.HOTKEY] == EMISSION_BURN_HOTKEY), None)
+    miners = [score for score in scored if score[db_cst.HOTKEY] != EMISSION_BURN_HOTKEY]
+    if boss is None or not miners:
+        return None
+    best = max(miners, key=lambda score: score.get(db_cst.TASK_NODE_QUALITY_SCORE) or 0)
+    return [boss, best]
+
+
+async def _no_split() -> None:
+    return None
 
 
 # A finished round's results do not change, so its comparisons are computed once and kept for a while.
@@ -353,8 +373,9 @@ async def get_tournament_details(
                 pvp_pairs_results = await asyncio.gather(*pvp_pairs_tasks) if pvp_pairs_tasks else []
                 pvp_individual_results = await asyncio.gather(*pvp_individual_tasks) if pvp_individual_tasks else []
 
-                # Group rounds rank N miners on the mean loss and store no vectors, so the reads
-                # are only worth doing on the rounds that are decided head to head.
+                # A two-way split needs two competitors: a knockout or boss-round task has them. A group round ranks N
+                # miners, so only its absolutely scored GRPO task (round 3, which the boss plays) is split, as the boss
+                # against the best-scoring miner (_group_round_split_scores).
                 paired_wins_results: list[PairedExampleWins | None] = [None] * len(tasks)
                 if round_data.round_type != "group":
                     paired_wins_results = await asyncio.gather(
@@ -363,6 +384,19 @@ async def get_tournament_details(
                                 str(task.task_id), task_details_results[i], scores_results[i], config.psql_db
                             )
                             for i, task in enumerate(tasks)
+                        ]
+                    )
+                else:
+                    group_splits = [
+                        _group_round_split_scores(details, scores)
+                        for details, scores in zip(task_details_results, scores_results, strict=True)
+                    ]
+                    paired_wins_results = await asyncio.gather(
+                        *[
+                            _get_paired_example_wins(str(task.task_id), task_details_results[i], split, config.psql_db)
+                            if split is not None
+                            else _no_split()
+                            for i, (task, split) in enumerate(zip(tasks, group_splits, strict=True))
                         ]
                     )
 

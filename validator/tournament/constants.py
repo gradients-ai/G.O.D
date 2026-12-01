@@ -701,8 +701,14 @@ TEXT_CROWN_WIN_MARGIN = 0.01
 # no dead zone, no win-rate test, a floor that does not scale with the boss's score). A non-win is beyond the allowances only
 # when the boss passes the same test against the challenger. When the per-prompt results cannot be paired the task is never
 # a win, and a challenger trailing by more than GRPO_CROWN_UNPAIRABLE_ALLOWANCE points of score is beyond.
+# One point: the same 1% floor the other text tasks use, as an absolute gap because a pass rate has a natural scale.
 GRPO_CROWN_MIN_MEAN_GAP = 0.01
+# Two equal models pass at 1% by construction, so a lucky draw crowns (or, swapped, eliminates) about once in a hundred.
+# With 500 prompts x 4 samples the bound clears zero only at an observed gap of about three points (estimated from a
+# per-prompt gap standard deviation near 0.3, not measured), so it, not the floor, is the test that usually binds.
 GRPO_CROWN_BOOTSTRAP_CONFIDENCE = 0.99
+# Without pairable vectors there is no test to lean on: twice the floor keeps one noisy unpaired evaluation from ending a
+# challenger's run.
 GRPO_CROWN_UNPAIRABLE_ALLOWANCE = 0.02
 
 # An image task is a win when the challenger's weighted loss is lower than the boss's by at least this fraction of the boss's

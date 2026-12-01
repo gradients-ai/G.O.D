@@ -3,6 +3,7 @@ from uuid import UUID
 from asyncpg.connection import Connection
 
 import validator.db.constants as cst
+from core.models.task_models import TaskStatus
 from validator.db.database import PSQLDB
 from validator.tasks.models import AffineGrpoTaskBuild
 
@@ -30,7 +31,7 @@ async def record_affine_grpo_task_build(record: AffineGrpoTaskBuild, psql_db: PS
 
 
 async def get_affine_grpo_task_build(task_id: UUID, psql_db: PSQLDB) -> AffineGrpoTaskBuild | None:
-    """The build record of an Affine GRPO task; None for a task created before build records existed."""
+    """The build record of an Affine GRPO task; None for a task that has none (a GRPO task not created from a build)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         row = await connection.fetchrow(
@@ -43,3 +44,19 @@ async def get_affine_grpo_task_build(task_id: UUID, psql_db: PSQLDB) -> AffineGr
             task_id,
         )
     return AffineGrpoTaskBuild.model_validate(dict(row)) if row is not None else None
+
+
+async def count_affine_grpo_build_prep_failures(build_id: int, psql_db: PSQLDB) -> int:
+    """How many tasks created from this build failed prep (PREP_TASK_FAILURE)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        return await connection.fetchval(
+            f"""
+            SELECT COUNT(*)
+            FROM {cst.AFFINE_GRPO_TASK_BUILDS_TABLE} b
+            JOIN {cst.TASKS_TABLE} t ON t.{cst.TASK_ID} = b.{cst.TASK_ID}
+            WHERE b.{cst.AFFINE_GRPO_BUILD_ID} = $1 AND t.{cst.STATUS} = $2
+            """,
+            build_id,
+            TaskStatus.PREP_TASK_FAILURE.value,
+        )

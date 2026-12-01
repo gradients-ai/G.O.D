@@ -1459,9 +1459,6 @@ class TextRoundSpec(BaseModel):
     advance: int
 
 
-
-
-
 ImageTaskSpec = tuple[ImageModelType, ImageTrainingMode]
 
 

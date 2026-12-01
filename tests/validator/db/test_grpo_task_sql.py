@@ -101,7 +101,7 @@ def test_every_grpo_select_carries_extra_and_rollout_columns():
 def test_migration_adds_the_columns_named_in_constants():
     up, down = MIGRATION.read_text().split("-- migrate:down")
     for column in NEW_COLUMNS:
-        assert f"ADD COLUMN {column} TEXT" in up
+        assert f"ADD COLUMN IF NOT EXISTS {column} TEXT" in up
         assert f"DROP COLUMN {column}" in down
 
 

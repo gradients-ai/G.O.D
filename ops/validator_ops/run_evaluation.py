@@ -19,11 +19,11 @@ from core.logging import get_logger
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import DpoDatasetType
 from core.models.dataset_models import FileFormat
-from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.task_models import TaskType
 from validator.evaluation.local_evaluation import run_evaluation_docker_image
 from validator.evaluation.local_evaluation import run_evaluation_docker_text
+from validator.scoring.tasks import _get_dataset_type
 from validator.tasks.models import ChatTaskWithHotkeyDetails
 from validator.tasks.models import DpoTaskWithHotkeyDetails
 from validator.tasks.models import EnvTaskWithHotkeyDetails
@@ -173,10 +173,8 @@ async def run_evaluation_from_task_id(
             rejected_format=task_details.rejected_format,
         )
     elif task_type == TaskType.GRPOTASK:
-        dataset_type = GrpoDatasetType(
-            field_prompt=task_details.field_prompt,
-            reward_functions=task_details.reward_functions,
-        )
+        # The validator's own dataset type, so the rollout, SFT and system prompt fields of the task carry through.
+        dataset_type = _get_dataset_type(task_details)
     elif task_type == TaskType.ENVIRONMENTTASK:
         raise ValueError("Environment tasks are no longer supported by this evaluation tool")
     else:

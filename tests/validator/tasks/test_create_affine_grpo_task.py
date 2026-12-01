@@ -16,8 +16,10 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from tenacity import stop_after_attempt
+from tenacity import wait_none
 
 import validator.infrastructure.service_constants as service_cst
 import validator.tasks.datasets.constants as data_cst
@@ -28,6 +30,7 @@ from core.models.task_models import TaskType
 from validator.tasks.rewards.math_answer import math_answer_reward_function
 from validator.tasks.synthetics import scheduler
 from validator.tournament import constants as t_cst
+from validator.tournament import task_creator
 
 
 TRAIN_URL = "https://content-s3.example/affine-grpo/blobs/aaaa.json?X-Amz-Signature=train-secret"
@@ -108,6 +111,7 @@ def _patch(monkeypatch, response):
     monkeypatch.setattr(scheduler, "get_model_num_params", MagicMock(return_value=NINE_B))
     monkeypatch.setattr(scheduler, "record_affine_grpo_task_build", AsyncMock())
     monkeypatch.setattr(scheduler, "delete_task", AsyncMock())
+    monkeypatch.setattr(scheduler, "count_affine_grpo_build_prep_failures", AsyncMock(return_value=0))
     return ccs, add_task
 
 
@@ -330,7 +334,7 @@ async def test_logs_no_url(monkeypatch, caplog):
 
 
 def test_build_repr_hides_the_urls():
-    build = scheduler._parse_affine_grpo_build(_response())
+    build = scheduler.parse_affine_grpo_build(_response())
     assert "secret" not in repr(build)
     assert "secret" not in str(build)
 
@@ -346,3 +350,88 @@ async def test_unknown_report_fields_are_ignored(monkeypatch):
 
 def test_the_test_pool_floor_is_one_full_test_sample():
     assert synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS == data_cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+
+
+async def test_a_build_whose_tasks_keep_failing_prep_is_refused_with_a_hold_alert(monkeypatch, _alerts):
+    _, add_task = _patch(monkeypatch, _response())
+    failures = AsyncMock(return_value=synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD)
+    monkeypatch.setattr(scheduler, "count_affine_grpo_build_prep_failures", failures)
+
+    with pytest.raises(ValueError, match="failed prep"):
+        await _single_attempt()(_config())
+
+    assert failures.await_args.args[0] == 17
+    add_task.assert_not_called()
+    _alerts.assert_awaited_once()
+    assert "HOLDING" in _alerts.await_args.kwargs["message"]
+
+
+async def test_a_build_under_the_prep_failure_cap_is_used(monkeypatch):
+    _, add_task = _patch(monkeypatch, _response())
+    monkeypatch.setattr(
+        scheduler,
+        "count_affine_grpo_build_prep_failures",
+        AsyncMock(return_value=synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD - 1),
+    )
+    await scheduler.create_affine_grpo_task(_config())
+    add_task.assert_awaited_once()
+
+
+def _no_wait():
+    return scheduler.create_affine_grpo_task.retry_with(wait=wait_none())
+
+
+async def test_a_refusal_is_not_retried(monkeypatch):
+    ccs, _ = _patch(monkeypatch, _response(n_test=499))
+    with pytest.raises(ValueError):
+        await _no_wait()(_config())
+    assert ccs.await_count == 1
+
+
+async def test_a_network_error_is_retried(monkeypatch):
+    ccs, add_task = _patch(monkeypatch, _response())
+    ccs.side_effect = [httpx.ConnectError("down"), _response()]
+    await _no_wait()(_config())
+    assert ccs.await_count == 2
+    add_task.assert_awaited_once()
+
+
+async def test_the_stale_alert_is_sent_only_once_the_task_is_stored(monkeypatch, _alerts):
+    _, add_task = _patch(monkeypatch, _response(checked_hours_ago=7))
+    add_task.side_effect = RuntimeError("db down")
+    with pytest.raises(RuntimeError, match="db down"):
+        await _single_attempt()(_config())
+    _alerts.assert_not_called()
+
+    add_task.side_effect = _assign_task_id
+    await scheduler.create_affine_grpo_task(_config())
+    _alerts.assert_awaited_once()
+
+
+async def test_a_stale_alert_that_failed_to_send_is_sent_on_the_next_use(monkeypatch, _alerts):
+    _patch(monkeypatch, _response(checked_hours_ago=7))
+    _alerts.side_effect = [RuntimeError("discord down"), None]
+    await scheduler.create_affine_grpo_task(_config())
+    await scheduler.create_affine_grpo_task(_config())
+    await scheduler.create_affine_grpo_task(_config())
+    assert _alerts.await_count == 2
+
+
+async def test_a_hold_alert_that_failed_to_send_is_sent_on_the_next_retry(monkeypatch, _alerts):
+    _patch(monkeypatch, _response(n_test=499))
+    _alerts.side_effect = [RuntimeError("discord down"), None]
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            await _single_attempt()(_config())
+    assert _alerts.await_count == 2
+
+
+async def test_the_round_task_hold_is_alerted_once_by_the_creator_only(monkeypatch):
+    seed_alert = AsyncMock()
+    monkeypatch.setattr("validator.tournament.seed_tasks.alert_seed_issue", seed_alert)
+    monkeypatch.setattr(task_creator, "create_affine_grpo_task", AsyncMock(side_effect=ValueError("too stale")))
+
+    with pytest.raises(RuntimeError, match="cannot be created yet"):
+        await task_creator.create_text_round_grpo_task("tourn", "tourn_round_003", _config())
+
+    seed_alert.assert_not_awaited()

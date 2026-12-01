@@ -80,6 +80,7 @@ from validator.tasks.models import EnvRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import has_published_calibration
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.prep.model import dispatch_augmentation_and_stats
 from validator.tasks.quant_input_repo import delete_merged_repo
 from validator.tasks.quant_input_repo import full_model_rejection
@@ -2274,8 +2275,9 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
     """True if the prepped dataset's near-duplicate rate is at/above the cutoff.
 
     Only text tasks (instruct/dpo/grpo) carry dataset stats; env tasks and any
-    stats without a dataset are never rejected. Organic tasks are exempt: we log
-    but let them proceed. Instruct tasks are gated too: dropping exact duplicate
+    stats without a dataset are never rejected. Organic tasks, continuous-SFT
+    chunks and absolutely scored GRPO tasks are exempt: we log but let them
+    proceed. Instruct tasks are gated too: dropping exact duplicate
     rows before the split does not remove near-duplicates.
     """
     dataset = getattr(baseline_stats, "dataset", None)
@@ -2297,6 +2299,14 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
         logger.warning(
             f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
             f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is organic — allowing through"
+        )
+        return False
+
+    # A fixed build a replacement cannot redraw, scored on its own held-out pool (preparation.reject_near_duplicate_dataset).
+    if is_absolutely_scored_grpo(task):
+        logger.warning(
+            f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
+            f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is an absolutely scored GRPO task — allowing through"
         )
         return False
 

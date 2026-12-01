@@ -335,7 +335,7 @@ class TestAttachingASeedToItsRound:
 
         assert again == [task_id] and len(world.registry) == 1 and world.grpo_calls == ["round"]
 
-    async def test_round_three_is_held_with_one_alert_while_the_grpo_task_cannot_be_created(self, world):
+    async def test_round_three_is_held_while_the_grpo_task_cannot_be_created(self, world):
         await world.create_seeds()
         world.grpo_error = ValueError("Affine GRPO build b1 is too stale")
 
@@ -344,9 +344,8 @@ class TestAttachingASeedToItsRound:
                 await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
 
         assert world.registry == {}  # the round holds no task: it stays PENDING and never plays another task instead
-        world.env.alerts.assert_awaited_once()
-        message = world.env.alerts.await_args.kwargs["message"]
-        assert "stays PENDING" in message and f"{ROUND_ID}_3" in message
+        # The hold's one alert stream is create_affine_grpo_task's own (test_create_affine_grpo_task.py); the round adds none.
+        world.env.alerts.assert_not_awaited()
 
         world.grpo_error = None
         (task_id,) = await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
@@ -1150,7 +1149,6 @@ class TestRoleHousekeeping:
         assert TEXT_SEED_ROLES == TEXT_INSTRUCT_SEED_ROLES | {SeedRole.TEXT_CONTINUOUS}
         # A text seed exists because a compression tournament compresses the boss's model on it, and for no other reason.
         assert {spec.text_role for spec in QUANT_SLOT_SPECS.values()} == TEXT_SEED_ROLES
-        assert "text_r3_grpo" not in {role.value for role in SeedRole}
         assert math.isclose(sum(spec.advance for spec in t_cst.TEXT_ROUND_PLAN), 13)
         # round 3 has no seed: it creates the GRPO task (task_creator.create_text_round_grpo_task)
         assert [s.seed_role for s in t_cst.TEXT_ROUND_PLAN] == [SeedRole.TEXT_R1, SeedRole.TEXT_R2, None]

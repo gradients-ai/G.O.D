@@ -9,7 +9,6 @@ from typing import AsyncGenerator
 from uuid import UUID
 
 from bittensor_wallet.keypair import Keypair
-from pydantic import ValidationError
 
 import validator.infrastructure.service_constants as service_cst
 import validator.tasks.datasets.constants as data_cst
@@ -38,6 +37,7 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
+from validator.db.sql.affine_grpo import count_affine_grpo_build_prep_failures
 from validator.db.sql.affine_grpo import record_affine_grpo_task_build
 from validator.db.sql.continuous_sft import get_continuous_sft_state
 from validator.db.sql.continuous_sft import record_continuous_sft_task_chunk
@@ -49,7 +49,9 @@ from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
+from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
+from validator.tasks.details import retry_network_with_backoff
 from validator.tasks.details import retry_with_backoff
 from validator.tasks.models import AffineGrpoBuild
 from validator.tasks.models import AffineGrpoTaskBuild
@@ -765,17 +767,6 @@ async def create_synthetic_grpo_task(
     return task
 
 
-def _parse_affine_grpo_build(response: Any) -> AffineGrpoBuild:
-    """The content service's build, or ValueError. Errors name the failing fields only: the response carries presigned urls."""
-    if not isinstance(response, dict):
-        raise ValueError("Expected dict response from Affine GRPO data endpoint")
-    try:
-        return AffineGrpoBuild.model_validate(response)
-    except ValidationError as e:
-        problems = "; ".join(f"{'.'.join(str(part) for part in err['loc'])}: {err['type']}" for err in e.errors())
-        raise ValueError(f"Affine GRPO data response is malformed ({problems})") from None
-
-
 def _as_utc(moment: datetime) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
@@ -820,14 +811,17 @@ def _describe_check_age(hours: float) -> str:
     return f"{hours / 24:.1f} days" if hours >= 48 else f"{hours:.1f} h"
 
 
-async def _send_affine_grpo_alert(message: str, config: Config) -> None:
-    """Best-effort: a failed send is logged and never stops task creation."""
+async def _send_affine_grpo_alert(message: str, config: Config) -> bool:
+    """Best-effort: a failed send is logged and never stops task creation. True when the alert was sent, so a failed send
+    is tried again on the next occasion instead of being counted as sent."""
     if not config.discord_url:
-        return
+        return False
     try:
         await send_to_discord(webhook=config.discord_url, message=message)
     except Exception as e:
         logger.error(f"Failed to send Discord notification: {e}")
+        return False
+    return True
 
 
 async def _alert_affine_grpo_stale_build(build: AffineGrpoBuild, check_age_hours: float, config: Config) -> None:
@@ -841,26 +835,27 @@ async def _alert_affine_grpo_stale_build(build: AffineGrpoBuild, check_age_hours
     logger.warning(message)
     if build.build_id in _AFFINE_GRPO_STALE_BUILDS_ALERTED:
         return
-    _AFFINE_GRPO_STALE_BUILDS_ALERTED.add(build.build_id)
-    await _send_affine_grpo_alert(message, config)
+    if await _send_affine_grpo_alert(message, config):
+        _AFFINE_GRPO_STALE_BUILDS_ALERTED.add(build.build_id)
 
 
 async def _alert_affine_grpo_hold(build_id: int | None, reason: str, config: Config) -> None:
     """Log every refusal; alert Discord at most every AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS per build (None: no build)."""
     message = redact_url_queries(
         f"Affine GRPO task cannot be created, so its round is HOLDING: {reason}. It retries every cycle. "
-        f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days and over the size floors."
+        f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days, over the size floors "
+        f"and with fewer than {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} failed preps."
     )
     logger.error(message)
     now = datetime.now(timezone.utc)
     last = _AFFINE_GRPO_HOLD_LAST_ALERTED.get(build_id)
     if last is not None and now - last < timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS):
         return
-    _AFFINE_GRPO_HOLD_LAST_ALERTED[build_id] = now
-    await _send_affine_grpo_alert(message, config)
+    if await _send_affine_grpo_alert(message, config):
+        _AFFINE_GRPO_HOLD_LAST_ALERTED[build_id] = now
 
 
-@retry_with_backoff
+@retry_network_with_backoff
 async def create_affine_grpo_task(config: Config) -> RawTask:
     """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
 
@@ -872,15 +867,23 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     the errors raised here carry them.
 
     A stale build (checked over AFFINE_GRPO_MAX_CHECK_AGE_HOURS ago, within AFFINE_GRPO_MAX_STALE_DAYS) is used with an
-    alert. A build that cannot be fetched or is refused raises, with an alert: the caller's round holds and retries. The
-    build each task used is recorded in affine_grpo_task_builds.
+    alert, sent once the task is stored. A build that cannot be fetched or is refused raises, with an alert: the caller's
+    round holds and retries. A build whose tasks already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is
+    refused the same way: a new task from it would be the identical task. Only a network or HTTP error is retried within
+    the call. The build each task used is recorded in affine_grpo_task_builds.
     """
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
     try:
         response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
-        build = _parse_affine_grpo_build(response)
+        build = parse_affine_grpo_build(response)
         check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
+        prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
+        if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
+            raise ValueError(
+                f"{prep_failures} tasks created from Affine GRPO build {build.build_id} failed prep; a new task from it "
+                f"would be the same task, so it waits for a newer build"
+            )
     except Exception as e:
         await _alert_affine_grpo_hold(build.build_id if build is not None else None, str(e), config)
         raise
@@ -893,9 +896,6 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
         f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
         f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
     )
-    if stale:
-        await _alert_affine_grpo_stale_build(build, check_age_hours, config)
-
     number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
     task = GrpoRawTask(
         model_id=t_cst.AFFINE_GRPO_MODEL_ID,
@@ -941,6 +941,8 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
         f"AFFINE_GRPO_TASK: saved task {task.task_id} on {task.model_id}, ds={task.ds}, hours={number_of_hours}, "
         f"stale={stale}"
     )
+    if stale:
+        await _alert_affine_grpo_stale_build(build, check_age_hours, config)
     return task
 
 

@@ -476,8 +476,8 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         return GrpoDatasetType(
             field_prompt=task.field_prompt,
             reward_functions=task.reward_functions,
-            # Every caller builds this for a prepped task, and prep writes the extra column under the standard name. A row
-            # stored before run_text_task_prep recorded that name still holds the original one, which the files lack.
+            # Every caller builds this for a prepped task, whose files carry the extra column under the standard name
+            # whatever the raw dataset called it.
             extra_column=STANDARD_GRPO_EXTRA_COLUMN if task.extra_column else None,
             field_rollouts=task.field_rollouts,
             field_sft=task.field_sft,

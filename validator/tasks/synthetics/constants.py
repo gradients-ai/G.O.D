@@ -120,16 +120,26 @@ MAX_NUM_REWARD_FUNCTIONS = 4
 
 # Affine GRPO task (create_affine_grpo_task). A build the content service has confirmed as the newest possible (its
 # checked_at) within this many hours is fresh. built_at may be older: the service rebuilds only when Affine publishes a
-# new batch or draws a newer round.
+# new batch or draws a newer round. The service's worker checks every hour, so 6 h is several missed runs in a row: an
+# Affine or worker outage, not one slow run.
 AFFINE_GRPO_MAX_CHECK_AGE_HOURS = 6
 # A build checked longer ago is stale but still used, with an alert, up to this age: an Affine outage keeps the last
 # good build served, and its train file and test pool still exclude each other, so a stale build is a valid task. Past
 # it the data no longer reflects Affine's current pool, and the task is refused (the round holds).
 AFFINE_GRPO_MAX_STALE_DAYS = 14
-# A refused build is retried every cycle; its hold alert is repeated at most this often, per build.
+# A refused build is retried every cycle; its hold alert is repeated at most this often, per build: often enough that a
+# round held overnight is not forgotten, rarely enough that a long Affine outage does not flood the channel.
 AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS = 6
+# Tasks created from one build that may fail prep before the build is refused. A task cannot be redrawn: its replacement
+# is the same build again, so a failure that is a property of the build would otherwise re-create the identical task
+# forever. Two allows one replacement after a failure that was not the build's (a prep worker dying); past it the
+# round holds with an alert until the content service has a newer build.
+AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD = 2
 # The eligible test pool must hold at least a full test sample, so every task scores the same number of prompts.
 AFFINE_GRPO_MIN_TEST_PROMPTS = GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+# Prompts whose rollouts have both passing and failing rewards carry the GRPO learning signal (an all-pass or all-fail
+# group has zero advantage). The floor sits well under the ~6,200 a full build has, so it refuses a broken build (a failed
+# answer join or a missing batch archive collapses the count), not an ordinary dip.
 AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS = 1_000
 # Affine's system instruction for every math prompt, verbatim (MANDATE in Affine's v2/sn120_v2/gpu/batch.py).
 AFFINE_GRPO_SYSTEM_PROMPT = (

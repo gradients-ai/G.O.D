@@ -38,6 +38,7 @@ from validator.db.sql.calibration import record_calibration_rows
 from validator.db.sql.continuous_sft import get_continuous_sft_task_chunk
 from validator.evaluation.dataset_configs import get_default_dataset_config
 from validator.infrastructure.cache import delete_dataset_from_cache
+from validator.tasks.datasets.affine_grpo_data import fresh_affine_grpo_task_data
 from validator.tasks.datasets.calibration import ROW_HASH_COLUMN
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.calibration import carve_calibration
@@ -57,6 +58,7 @@ from validator.tasks.models import EnvRawTask
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import QuantRawTask
+from validator.tasks.models import is_absolutely_scored_grpo
 
 
 logger = get_logger(__name__)
@@ -143,11 +145,26 @@ def unzip_to_temp_path(zip_file_path: str) -> str:
     return str(root)
 
 
-async def load_dataset_from_s3(dataset_url: str, max_file_size_bytes: int = None) -> Dataset | DatasetDict:
-    """Load a dataset from S3 storage."""
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(cst.SHA256_READ_BLOCK_BYTES), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+async def load_dataset_from_s3(
+    dataset_url: str, max_file_size_bytes: int = None, expected_sha256: str | None = None
+) -> Dataset | DatasetDict:
+    """Load a dataset from S3 storage. With expected_sha256, a downloaded file of another hash is a DataFetchError (a
+    truncated or swapped download), so prep fetches it again instead of failing the task."""
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             local_file_path = await fetch_s3_file(dataset_url, save_path=temp_dir)
+            if expected_sha256 is not None:
+                actual = await asyncio.to_thread(_file_sha256, local_file_path)
+                if actual != expected_sha256:
+                    raise DataFetchError(f"downloaded file has sha256 {actual}, expected {expected_sha256}")
             if max_file_size_bytes:
                 file_size = os.path.getsize(local_file_path)
                 if file_size > max_file_size_bytes:
@@ -240,8 +257,15 @@ def _near_duplicate_texts(task: AnyTextTypeRawTask, train_dataset: Dataset) -> l
 
 
 async def reject_near_duplicate_dataset(task: AnyTextTypeRawTask, train_dataset: Dataset) -> None:
-    """Fail data prep on a near-duplicate dataset, before a GPU is spent on model prep. Organic tasks are exempt."""
+    """Fail data prep on a near-duplicate dataset, before a GPU is spent on model prep.
+
+    Organic tasks are exempt, and so is an absolutely scored GRPO task (the Affine GRPO task): its train file is a fixed
+    build of prompts with their rollouts, which a replacement cannot redraw, and it is scored on its own held-out test
+    pool, so a repeated prompt cannot leak into the score. Failing it would only re-create the identical task.
+    """
     if task.is_organic or not isinstance(task, (InstructTextRawTask, DpoRawTask, GrpoRawTask)):
+        return
+    if is_absolutely_scored_grpo(task):
         return
     texts = _near_duplicate_texts(task, train_dataset)
     rate = await asyncio.to_thread(compute_near_duplicate_rate, texts)
@@ -319,10 +343,14 @@ def train_test_split_image(dataset_path: str, require_controls: bool = False) ->
 
 
 async def download_and_load_dataset(
-    dataset_name: str, file_format: FileFormat, max_file_size_bytes: int = cst.MAX_FILE_SIZE_BYTES
+    dataset_name: str,
+    file_format: FileFormat,
+    max_file_size_bytes: int = cst.MAX_FILE_SIZE_BYTES,
+    expected_sha256: str | None = None,
 ) -> Dataset:
+    """expected_sha256 (S3 files only) is the hash the downloaded file must have (load_dataset_from_s3)."""
     if file_format == FileFormat.S3:
-        dataset = await load_dataset_from_s3(dataset_name, max_file_size_bytes)
+        dataset = await load_dataset_from_s3(dataset_name, max_file_size_bytes, expected_sha256=expected_sha256)
     else:
         try:
             revision = resolve_code_free_hub_dataset(dataset_name)
@@ -908,11 +936,27 @@ async def prepare_text_task(
             train_ds = train_ds.remove_columns([ROW_HASH_COLUMN])
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
     else:
+        # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
+        affine_data = (
+            await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
+            if _is_given_rollout_split(task) and keypair is not None and psql_db is not None
+            else None
+        )
+        if affine_data is not None:
+            task.training_data, task.test_data = affine_data.train_url, affine_data.test_url
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
-            train_ds = await download_and_load_dataset(task.training_data, task.file_format)
+            train_ds = await download_and_load_dataset(
+                task.training_data,
+                task.file_format,
+                expected_sha256=affine_data.train_sha256 if affine_data is not None else None,
+            )
             train_ds = select_continuous_rows(task, train_ds)
-            test_ds = await download_and_load_dataset(task.test_data, task.file_format)
+            test_ds = await download_and_load_dataset(
+                task.test_data,
+                task.file_format,
+                expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
+            )
             if _is_given_rollout_split(task):
                 test_ds = sample_rollout_test_rows(task, test_ds)
             if carve:  # hashed on the raw rows, before standardisation, like the self-split path

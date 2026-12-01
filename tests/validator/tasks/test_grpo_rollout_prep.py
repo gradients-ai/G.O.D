@@ -21,12 +21,16 @@ from core.models.task_models import TaskStatus
 from validator.scoring.tasks import _get_dataset_type
 from validator.tasks import requests
 from validator.tasks.datasets import preparation
+from validator.tasks.datasets.affine_grpo_data import AffineGrpoBuildGone
+from validator.tasks.datasets.affine_grpo_data import AffineGrpoTaskData
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 
 
 TRAIN_URL = "https://content-s3/affine-grpo/train.json"
 TEST_URL = "https://content-s3/affine-grpo/test.json"
+FRESH_TRAIN_URL = "https://content-s3/affine-grpo/train.json?sig=fresh"
+FRESH_TEST_URL = "https://content-s3/affine-grpo/test.json?sig=fresh"
 N_TRAIN = 300
 N_TEST = 100
 
@@ -78,8 +82,11 @@ def _task(**overrides) -> GrpoRawTask:
 def seams(monkeypatch):
     state = SimpleNamespace(train=[_train_row(i) for i in range(N_TRAIN)], test=[_test_row(i) for i in range(N_TEST)], uploads={})
 
-    async def download(name, file_format, max_file_size_bytes=None):
-        return Dataset.from_list(state.train if name == TRAIN_URL else state.test)
+    state.downloads = []
+
+    async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
+        state.downloads.append((name, expected_sha256))
+        return Dataset.from_list(state.train if name in (TRAIN_URL, FRESH_TRAIN_URL) else state.test)
 
     async def upload(path, bucket, object_name):
         with open(path) as f:
@@ -283,3 +290,36 @@ async def test_an_instruct_given_split_keeps_its_whole_test_file(seams, small_sa
     )
     await preparation.prepare_text_task(task, keypair=None, psql_db="db")
     assert [row[cst.STANDARD_INSTRUCT_COLUMN] for row in seams.uploads["test_data.json"]] == [f"tq{i}" for i in range(N_TEST)]
+
+
+async def test_prep_downloads_the_recorded_build_at_fresh_urls_and_checks_its_hashes(seams, monkeypatch):
+    fresh = AffineGrpoTaskData(
+        build_id=17, train_url=FRESH_TRAIN_URL, test_url=FRESH_TEST_URL, train_sha256="a" * 64, test_sha256="b" * 64
+    )
+    fetch = AsyncMock(return_value=fresh)
+    monkeypatch.setattr(preparation, "fresh_affine_grpo_task_data", fetch)
+    task = _task()
+
+    await preparation.prepare_text_task(task, keypair="keypair", psql_db="db")
+
+    assert fetch.await_args.args == (task.task_id, "keypair", "db")
+    assert seams.downloads == [(FRESH_TRAIN_URL, "a" * 64), (FRESH_TEST_URL, "b" * 64)]
+
+
+async def test_prep_of_a_task_whose_build_is_gone_fails_the_task(seams, monkeypatch):
+    monkeypatch.setattr(
+        preparation, "fresh_affine_grpo_task_data", AsyncMock(side_effect=AffineGrpoBuildGone("build 17 is gone"))
+    )
+
+    with pytest.raises(AffineGrpoBuildGone):
+        await preparation.prepare_text_task(_task(), keypair="keypair", psql_db="db")
+
+    assert seams.downloads == []
+
+
+async def test_a_grpo_task_with_no_build_record_downloads_its_stored_urls_unchecked(seams, monkeypatch):
+    monkeypatch.setattr(preparation, "fresh_affine_grpo_task_data", AsyncMock(return_value=None))
+
+    await preparation.prepare_text_task(_task(), keypair="keypair", psql_db="db")
+
+    assert seams.downloads == [(TRAIN_URL, None), (TEST_URL, None)]

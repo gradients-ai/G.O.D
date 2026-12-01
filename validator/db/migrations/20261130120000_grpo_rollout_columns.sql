@@ -1,8 +1,8 @@
 -- migrate:up
 
-ALTER TABLE grpo_tasks ADD COLUMN field_rollouts TEXT;
-ALTER TABLE grpo_tasks ADD COLUMN field_sft TEXT;
-ALTER TABLE grpo_tasks ADD COLUMN system_prompt TEXT;
+ALTER TABLE grpo_tasks ADD COLUMN IF NOT EXISTS field_rollouts TEXT;
+ALTER TABLE grpo_tasks ADD COLUMN IF NOT EXISTS field_sft TEXT;
+ALTER TABLE grpo_tasks ADD COLUMN IF NOT EXISTS system_prompt TEXT;
 
 -- migrate:down
 

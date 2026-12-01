@@ -69,7 +69,7 @@ def seams(monkeypatch):
     """The fixture dataset in, uploaded JSON files captured by name, and a recording stand-in for the DB."""
     state = SimpleNamespace(rows=_rows(), uploads={}, recorded={}, record_calls=[])
 
-    async def download(name, file_format, max_file_size_bytes=None):
+    async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
         return Dataset.from_list(state.rows)
 
     async def upload(path, bucket, object_name):

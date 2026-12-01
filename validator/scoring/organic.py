@@ -44,12 +44,15 @@ def organic_eval_gpu_count(task: AnyTypeRawTask) -> int:
 async def evaluate_organic_repo(task: AnyTypeRawTask, repo: str, num_gpus: int | None = None) -> dict:
     """Evaluate one trained repository against the task's held-out test split.
 
-    Raises when evaluation fails or the repository is not a finetune of the base model.
+    Raises when evaluation fails or the repository is not a finetune of the base model. num_gpus overrides the task's GPU
+    count, except for a GRPO task scored per model: its evaluation layout is GRPO_EVAL_GPU_COUNT engines, always.
     """
+    if is_absolutely_scored_grpo(task) or not num_gpus:
+        num_gpus = organic_eval_gpu_count(task)
     results = await _evaluate_submissions(
         task,
         [repo],
-        num_gpus or organic_eval_gpu_count(task),
+        num_gpus,
         _get_dataset_type(task),
         config=None,
     )

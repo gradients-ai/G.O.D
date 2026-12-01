@@ -142,7 +142,11 @@ def text_round_spec(round_number: int) -> TextRoundSpec:
 
 
 def _round_instruct_role(round_number: int) -> SeedRole:
-    """The instruct seed role of a miner round whose task is an instruct task: its plan's role, text_r3 for a round with none."""
+    """The instruct seed role of a miner round whose task is an instruct task: its plan's role, text_r3 for a round with none.
+
+    A round with no role is round 3, whose task is GRPO; text_r3 is the role of a tournament already in flight when round 3
+    became GRPO, whose round 3 plays the text_r3 seed. Kept for those tournaments (see round_three_played_grpo).
+    """
     return text_round_spec(round_number).seed_role or SeedRole.TEXT_R3
 
 
@@ -162,7 +166,11 @@ async def _round_three_task(tournament_id: str, psql_db: PSQLDB) -> RawTask:
 async def round_three_played_grpo(tournament_id: str, psql_db: PSQLDB) -> bool:
     """Whether round 3 of a seeded text tournament played a GRPO task, read from the task the round holds. The boss round
     then attaches the text_r3 seed; after a round 3 that played the text_r3 seed it draws its own GRPO task in that slot, so
-    the crown always holds one GRPO task and the text_r3 task once."""
+    the crown always holds one GRPO task and the text_r3 task once.
+
+    Deliberate: a tournament in flight when round 3 became GRPO already played text_r3 in round 3, and finishes on the
+    layout it started with (its boss round draws a generic GRPO task). Every tournament started since plays GRPO there.
+    """
     return (await _round_three_task(tournament_id, psql_db)).task_type == TaskType.GRPOTASK
 
 
@@ -192,13 +200,6 @@ async def _role_is_failed(tournament_id: str, role: SeedRole, psql_db: PSQLDB) -
 
 async def _live_seed(tournament_id: str, role: SeedRole, psql_db: PSQLDB) -> TournamentSeedTask | None:
     return next((row for row in await seeds_sql.get_active_seed_tasks(tournament_id, psql_db) if row.role == role), None)
-
-
-async def _alert_seed_issue(dedupe_key: str, message: str, config: Config) -> None:
-    # seed_tasks imports this module (swap_seed_task_registration), so its alert helper is imported where it is used.
-    from validator.tournament.seed_tasks import alert_seed_issue
-
-    await alert_seed_issue(dedupe_key, message, config)
 
 
 async def _create_text_round_task(round_data: GroupRound, tournament_id: str, config: Config) -> list[RawTask]:
@@ -257,20 +258,17 @@ async def _attach_text_round_seed(
 
 async def create_text_round_grpo_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
     """The GRPO task of a seeded text tournament's round: the fixed model on the content service's latest build
-    (create_affine_grpo_task), created when the round is. When creation raises (the build cannot be fetched, is too stale
-    or is under its floors) a deduped alert is sent and the error is raised, so the round stays PENDING and the next cycle
-    tries again; the round never plays another task in its place.
+    (create_affine_grpo_task), created when the round is. When creation raises (the build cannot be fetched, is too stale,
+    is under its floors or keeps failing prep) the error is raised, so the round stays PENDING and the next cycle tries
+    again; the round never plays another task in its place. create_affine_grpo_task sends the hold alert itself, so there
+    is one alert stream for the hold.
     """
     try:
         return await create_affine_grpo_task(config)
     except Exception as e:
-        message = redact_url_queries(
-            f"Tournament {tournament_id}: round {round_id} could not create its GRPO task ({e}); the round stays PENDING and "
-            f"retries every cycle until the task can be created"
-        )
-        logger.warning(f"Round {round_id}: creating the GRPO task failed", exc_info=True)
-        await _alert_seed_issue(f"{tournament_id}:{round_id}:grpo-task-unavailable", message, config)
-        raise RuntimeError(f"Round {round_id}: the GRPO task cannot be created yet ({e})") from e
+        message = f"Tournament {tournament_id}: round {round_id} could not create its GRPO task ({e}); it stays PENDING"
+        logger.warning(redact_url_queries(message))
+        raise RuntimeError(redact_url_queries(f"Round {round_id}: the GRPO task cannot be created yet ({e})")) from e
 
 
 async def _held_slot_task(role: SeedRole, existing: list[RawTask], config: Config) -> RawTask | None:
