@@ -18,7 +18,7 @@ At creation a compression task gets a flat budget from `quant_flat_hours` in `sc
 
 ## Affine GRPO task
 
-`create_affine_grpo_task` makes a GRPO task from the content service's latest Affine build (`GET_AFFINE_GRPO_DATA_ENDPOINT`). Nothing schedules it yet.
+`create_affine_grpo_task` makes a GRPO task from the content service's latest Affine build (`GET_AFFINE_GRPO_DATA_ENDPOINT`). Round 3 of a text tournament creates it when the round starts (`create_text_round_grpo_task` in `validator/tournament/task_creator.py`).
 
 - Model: always `AFFINE_GRPO_MODEL_ID` (`validator/tournament/constants.py`), trained on a fixed 2x H100 (`validator/tournament/gpu_requirements.py`). No YaRN, no augmentation.
 - Data: the build's train and test files as a given split. Train rows carry `prompt`, `extra` (a JSON string with the gold `answer`), `rollouts` and `sft`; test rows carry `prompt` and `extra` only. The test file is the pool of eligible test prompts (Affine's active pool minus every prompt in the train file); prep draws the task's test set from it ([`../datasets/README.md`](../datasets/README.md#grpo-rollout-columns)). Prep writes `extra` as `extra_data` in both files, and the task (and so the miner's dataset type) names `extra_data` from then on.
