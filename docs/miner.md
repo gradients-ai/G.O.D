@@ -365,11 +365,11 @@ Shares are fractions of the subnet's miner emission.
 
 | Tournament | Base minimum | Maximum |
 | --- | --- | --- |
-| Text | 0.25 | 0.70 |
-| Image | 0.15 | 0.60 |
-| Compression | 0.15 | 0.60 |
+| Text | 0.225 | 0.67 |
+| Image | 0.155 | 0.60 |
+| Compression | 0.175 | 0.62 |
 
-The minimums sum to 0.55. The other 0.45 floats between the tournaments by participation: a tournament with fewer contenders gets more of it. A maximum is the minimum plus the whole 0.45.
+The minimums sum to 0.555. The other 0.445 floats between the tournaments by participation: a tournament with fewer contenders gets more of it. A maximum is the minimum plus the whole 0.445.
 
 Participation counts contenders, not sign-ups. A contender is a miner that ranked above the boss in round 1. How the floating share is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
 

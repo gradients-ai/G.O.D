@@ -53,15 +53,15 @@ TOURNAMENT_THIRD_PLACE_MAX_SHARE = 0.125  # reached at 3 wins
 # Guaranteed minimum share per tournament type (text / quant / image). Each type always receives at
 # least this much of the emission pie; the remainder (EMISSION_FLEX_POOL) is split between the
 # types by participation. Also the fallback split's floor when a type has no completed history.
-TOURNAMENT_TEXT_WEIGHT = 0.25
-TOURNAMENT_QUANT_WEIGHT = 0.15
-TOURNAMENT_IMAGE_WEIGHT = 0.15
-EMISSION_FLEX_POOL = 1.0 - (TOURNAMENT_TEXT_WEIGHT + TOURNAMENT_QUANT_WEIGHT + TOURNAMENT_IMAGE_WEIGHT)  # 0.45
+TOURNAMENT_TEXT_WEIGHT = 0.225
+TOURNAMENT_QUANT_WEIGHT = 0.175
+TOURNAMENT_IMAGE_WEIGHT = 0.155
+EMISSION_FLEX_POOL = 1.0 - (TOURNAMENT_TEXT_WEIGHT + TOURNAMENT_QUANT_WEIGHT + TOURNAMENT_IMAGE_WEIGHT)  # 0.445
 
 # Upper bound of any single tournament type's pool: its minimum plus the whole flex pool, i.e. the
 # most participation alone can ever hand it. The dynamic base always lies within [minimum, this].
-MAX_TEXT_TOURNAMENT_WEIGHT = TOURNAMENT_TEXT_WEIGHT + EMISSION_FLEX_POOL  # 0.70
-MAX_QUANT_TOURNAMENT_WEIGHT = TOURNAMENT_QUANT_WEIGHT + EMISSION_FLEX_POOL  # 0.60
+MAX_TEXT_TOURNAMENT_WEIGHT = TOURNAMENT_TEXT_WEIGHT + EMISSION_FLEX_POOL  # 0.67
+MAX_QUANT_TOURNAMENT_WEIGHT = TOURNAMENT_QUANT_WEIGHT + EMISSION_FLEX_POOL  # 0.62
 MAX_IMAGE_TOURNAMENT_WEIGHT = TOURNAMENT_IMAGE_WEIGHT + EMISSION_FLEX_POOL  # 0.60
 
 # Participation-driven auto-balancer for the flex pool. Each cycle the flex pool is split from the

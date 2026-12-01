@@ -38,15 +38,15 @@ def test_equal_contender_counts_split_flex_equally():
     weights = compute_dynamic_base_weights({TEXT: 12, QUANT: 12, IMAGE: 12})
 
     third = cts.EMISSION_FLEX_POOL / 3
-    assert weights[TEXT] == pytest.approx(0.25 + third)
-    assert weights[QUANT] == pytest.approx(0.15 + third)
-    assert weights[IMAGE] == pytest.approx(0.15 + third)
+    assert weights[TEXT] == pytest.approx(0.225 + third)
+    assert weights[QUANT] == pytest.approx(0.175 + third)
+    assert weights[IMAGE] == pytest.approx(0.155 + third)
 
 
 def test_flex_follows_raw_counts_not_the_minimums():
     # Image has more contenders than text, so it gets less flex, whatever the minimums are.
     weights = compute_dynamic_base_weights({TEXT: 10, QUANT: 20, IMAGE: 12})
-    flex = {t: weights[t] - minimum for t, minimum in ((TEXT, 0.25), (QUANT, 0.15), (IMAGE, 0.15))}
+    flex = {t: weights[t] - minimum for t, minimum in ((TEXT, 0.225), (QUANT, 0.175), (IMAGE, 0.155))}
 
     assert flex[TEXT] > flex[IMAGE] > flex[QUANT]
     assert flex[TEXT] / flex[IMAGE] == pytest.approx((12 / 10) ** cts.EMISSION_BALANCE_ALPHA)
