@@ -10,6 +10,7 @@ Dataset validation, column mapping, splitting and upload for validator tasks.
 | `columns.py` | Column inspection of a dataset per task type. |
 | `constants.py` | Dataset preparation and training-hours constants. |
 | `hub_safety.py` | Admits only Hugging Face datasets without loading scripts, pinned to the checked commit. |
+| `affine_grpo_data.py` | The Affine GRPO build a task was created from, fetched again by its build id at fresh presigned urls with its file hashes, and `AffineGrpoBuildGone` for a build the content service no longer has. |
 | `fetch.py` | Data downloads of prep and `DataFetchError`, the error that marks a prep failure as a failure to reach the data (retried, never charged to the task). |
 | `mapping.py` | Maps source columns to the standard task columns and merges datasets. |
 | `models.py` | Dataset payload models. |
@@ -28,7 +29,9 @@ Dataset validation, column mapping, splitting and upload for validator tasks.
 
 ## GRPO rollout columns
 
-A GRPO task may name a rollout column and an SFT column (`field_rollouts`, `field_sft`). Prep keeps both in the train file as lists of objects, under their own names, and writes them to the test file only when the test split has them. A GRPO task with a given split and a rollout column is not held to `MINIMUM_DATASET_ROWS`: its row count is fixed by the build that made it. Its test file is a pool of eligible test prompts, and prep keeps a sample of `GRPO_ROLLOUT_TEST_SAMPLE_ROWS` (1,000) rows of it, or the whole pool when it is no larger, in the file's order (`sample_rollout_test_rows`). The sample is seeded by `GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL` and the task id, a random uuid the database assigns when the task is stored, so it is fixed for the task and cannot be known before the task exists. It is drawn before any check or upload; train rows are not touched.
+A GRPO task may name a rollout column and an SFT column (`field_rollouts`, `field_sft`). Prep keeps both in the train file as lists of objects, under their own names, and writes them to the test file only when the test split has them. A GRPO task with a given split and a rollout column is not held to `MINIMUM_DATASET_ROWS` or to the near-duplicate gate: its rows are fixed by the build that made it, so a redraw would give the same rows. Its test file is a pool of eligible test prompts, and prep keeps a sample of `GRPO_ROLLOUT_TEST_SAMPLE_ROWS` (500) rows of it, or the whole pool when it is no larger, in the file's order (`sample_rollout_test_rows`). The sample is seeded by `GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL` and the task id, a random uuid the database assigns when the task is stored, so it is fixed for the task and cannot be known before the task exists. It is drawn before any check or upload; train rows are not touched.
+
+An Affine GRPO task's stored urls are presigned and expire, so every prep of it (a retry after a failed fetch included) asks the content service for the task's recorded build (`affine_grpo_task_builds`) by its id and downloads from the fresh urls in the answer (`affine_grpo_data.py`). Each downloaded file must have the sha256 the answer gives; a file with another hash is a `DataFetchError`, fetched again on the next prep. A build the service no longer has (404 or 410) fails the task, and its round creates the task again from the current build. An unreachable service is a `DataFetchError` like any other fetch.
 
 ## See also
 

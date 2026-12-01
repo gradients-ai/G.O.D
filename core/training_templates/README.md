@@ -16,4 +16,4 @@ Base training config templates. The diffusion templates are copied into the refe
 
 ## GRPO dataset columns
 
-A GRPO task's dataset type may name a rollout column (`field_rollouts`), an SFT column (`field_sft`) and a `system_prompt`. When set, each train row carries pre-generated rollouts as a list of `{output, reward, ...}` and reference traces as a list of `{output, ...}`; the test file has neither. `base_grpo.yml` does not read them: its `trl` settings generate rollouts online, which still applies to a miner that generates its own.
+A GRPO task's dataset type may name a rollout column (`field_rollouts`), an SFT column (`field_sft`) and a `system_prompt`. When set, each train row carries pre-generated rollouts as a list of `{output, reward, ...}` and reference traces as a list of `{output, ...}`; the test file has neither. `base_grpo.yml` does not read them: its `trl` settings generate rollouts online.

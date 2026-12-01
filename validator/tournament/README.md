@@ -53,9 +53,9 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 1. **Seeds.** When the first round is created, the four text seeds are created and the boss trains them with its pinned code ([Seeds](#seeds)).
 2. **Round 1.** The round attaches `text_r1`, so miners train it in parallel with the boss.
 3. **Entry gates.** Before round 2 is built, the advancing miners pass the duplicate-submission gate and a code review. A disqualified miner is replaced by the next miner in the round-1 standings, who is checked too. A duplicate flag, or a review that needs an operator, holds the tournament until it is resolved.
-4. **Rounds 2 and 3.** Each attaches its seed task and is played by one group.
+4. **Rounds 2 and 3.** Each is one task played by one group. Round 2 attaches `text_r2`. Round 3 creates the GRPO task when it starts, and the boss is assigned to it and trains it with the round's miners.
 5. **Early stop.** The check after round 3 can end the tournament ([Early stop](#early-stop)).
-6. **Boss round, stage one.** The continuous seed is attached and one GRPO and one DPO task are drawn. Who trains each task is in the [text guide](../../docs/miner_text.md#the-boss-round).
+6. **Boss round, stage one.** The `text_continuous` and `text_r3` seeds are attached and one DPO task is drawn. Who trains each task is in the [text guide](../../docs/miner_text.md#the-boss-round).
 7. **Boss round, stage two.** The big instruct task is created last, under the same early-stop check.
 8. **Crown and placements.** See [Crown, early stop and placements](#crown-early-stop-and-placements).
 
@@ -78,10 +78,10 @@ The image tournament has no seed tasks: the boss trains each round's task in the
 
 1. **Binding.** The compression tournament binds to one text tournament ([Sources](#sources)). Until one qualifies it waits.
 2. **Seeds.** When the first round is created, the seven compression seeds are created. Each is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
-3. **Round 1.** A freeform task on the text boss's round-1 model. All enrolled miners and the boss train it.
+3. **Round 1.** A freeform task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
 4. **Entry gates.** As in the text flow, before round 2 is built.
-5. **Round 2.** A fixed task on the round-2 model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
-6. **Round 3.** A freeform task on the round-3 model.
+5. **Round 2.** A fixed task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
+6. **Round 3.** A freeform task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
 7. **Early stop.** The check after round 3 can end the tournament ([Early stop](#early-stop)).
 8. **Boss round.** The four boss-round seeds are attached, and the boss and the challenger train them ([Seeds](#seeds)). The tasks are in the [compression guide](../../docs/miner_compression.md#the-boss-round).
 9. **Crown and placements.** See [Crown, early stop and placements](#crown-early-stop-and-placements).
@@ -94,7 +94,7 @@ The crown rule below decides every tournament. Miners read the rule in plain wor
 
 ### The boss in rounds 1-3
 
-The boss is the tournament's defending champion. It has an entry on the task of each of rounds 1-3: the seed task it trained upfront in text, the round's seed task in compression and the round's own task in image, both of which it trains with the miners. That entry is ranked in the round's standings with the ordering used between miners. A boss entry with no valid result ranks behind every valid entry. The boss never takes an advancement slot. Its three entries are also its side of the first three head-to-heads.
+The boss is the tournament's defending champion. It has an entry on the task of each of rounds 1-3. In text rounds 1 and 2 it is the seed task the boss trained upfront. In text round 3, in compression and in image the boss trains the round's task with the miners: the GRPO task the round created, the round's seed task and the round's own task. That entry is ranked in the round's standings with the ordering used between miners. A boss entry with no valid result ranks behind every valid entry. The boss never takes an advancement slot. Its three entries are also its side of the first three head-to-heads.
 
 ### Seven head-to-heads
 
@@ -125,17 +125,19 @@ Any other set of head-to-heads leaves the boss in place.
 
 The tournament details endpoint also reports, for every miner scored on the task of a finished round 1-3, its head-to-head outcome against the boss (`boss_comparisons`, a `crown.HeadToHeadOutcome` value), read the same way as the challenger's.
 
-What a win is depends on the task. A non-win is banded the same way on every task, on the compared value alone (score, scalar loss or effective bytes): the paired test and the reason the task was not won do not move it. The constants that hold each tournament's numbers, all in `constants.py`:
+What a win is depends on the task. A non-win is banded on the compared value alone (score, scalar loss or effective bytes): the reason the task was not won does not move it. The GRPO task adds one test, described below the table. The constants that hold each tournament's numbers, all in `constants.py`:
 
 | Tournament | Task | Win | Non-win bands |
 | --- | --- | --- | --- |
 | Text | instruct, continuous (chat), DPO | paired test and `TEXT_CROWN_WIN_MARGIN` on the score | `CROWN_LARGER_ALLOWANCE` on the score deficit |
-| Text | GRPO | `TEXT_CROWN_WIN_MARGIN` on the score | as above |
+| Text | GRPO | `GRPO_CROWN_MIN_MEAN_GAP` on the score, with a `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` lower bound above zero on the per-prompt results | as in the GRPO paragraph below |
 | Image | image | `IMAGE_CROWN_WIN_MARGIN` on the weighted loss | `CROWN_LARGER_ALLOWANCE` on the loss |
 | Compression | freeform | `QUANT_FREEFORM_BOSS_BYTE_MARGIN` fewer effective bytes | `CROWN_LARGER_ALLOWANCE` on extra effective bytes |
 | Compression | fixed | paired test and `QUANT_FIXED_BOSS_MIN_IMPROVEMENT` on the loss | `CROWN_LARGER_ALLOWANCE` on the scalar loss |
 
-An image crown task on which both entries trained and neither has a valid result is not decided: the evaluation data is missing (`round_results.CrownEvaluationFault`). The round is held and an alert is sent once, at the round-3 early-stop check and in the boss round, and it resolves on its own once the results exist.
+On the GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. A change to the evaluation settings or to a task's reward functions changes the fingerprint, so such changes are deployed only between tournaments. A pair needs both per-prompt results, of the same length, each with the same eval-set fingerprint. It is a win when the mean gap over the paired prompts is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
+
+An image crown task, or the GRPO task of a text tournament, on which both entries trained and an entry has no stored evaluation verdict is not decided: the evaluation data is missing (`round_results.CrownEvaluationFault`). When both entries were evaluated and both evaluations failed, the task is decided as a non-win for the challenger. The round is held and an alert is sent once, at the round-3 early-stop check and in the boss round, and it resolves on its own once the results exist.
 
 ### The paired per-example test
 
@@ -158,7 +160,7 @@ For a fixed compression task scored on two GPU SKUs, the challenger's per-exampl
 
 Every one of rounds 1-3 runs in full. The rounds decide second and third place, and each round's task is one of the crown's head-to-heads, so a round is played even with one miner left. The crown is checked once the round-3 cut leaves the challenger. The rule is applied to its three head-to-heads, with the four boss-round tasks counted as wins. If the crown is out of reach, no boss round is created and the tournament ends with the boss retained.
 
-In the text boss round the big task runs last. It is created only if the crown is in reach after the continuous, GRPO and DPO tasks.
+In the text boss round the big task runs last. It is created only if the crown is in reach after the continuous, instruct and DPO tasks.
 
 ### Placements
 
@@ -200,7 +202,7 @@ The comparison is computed once at completion and stored in `tournament_boss_ran
 - **No valid challenger result.** The task is beyond both allowances, so it rules out the crown.
 - **No valid boss result.** With a valid challenger result the task is a win. On freeform, a boss entry over the cap, a scored fail or a missing byte count is not valid.
 - **Boss-side seed failure.** The boss side of a compression boss-round task has failed in two cases: the task failed prep after attach with no successful boss run, or the task failed with the boss's run failed. Such a task is a win for the challenger, without a comparison, when the challenger's run there succeeded with no scored fail. If neither side produced a result, the challenger has no valid result and the task is beyond both allowances.
-- **Failed seed role.** A round 1-3 slot or a compression boss-round slot plays a task drawn with no boss entry, so any valid challenger result wins it. For `text_continuous`, the boss and the challenger both train the drawn task and it is judged as usual. Either way the crown is decided over seven.
+- **Failed seed role.** A round slot filled from a seed (text rounds 1 and 2, compression rounds 1-3) or a compression boss-round slot plays a task drawn with no boss entry, so any valid challenger result wins it. For `text_continuous` and `text_r3`, the boss and the challenger both train the task the boss round draws and it is judged as usual. Either way the crown is decided over seven.
 - **Unpairable losses, text.** Missing vectors, different eval sets or no comparable example: the task is a non-win banded on the score.
 - **Unpairable losses, fixed.** The same cases, or no same-SKU reference to align on: the task is a non-win banded on the scalar loss, unless the boss has no valid result. A task the boss takes on the paired test is banded the same way.
 - **Boundaries.** A value exactly on a win margin or exactly `CROWN_LARGER_ALLOWANCE` worse than the boss meets it (`CROWN_BOUNDARY_RELATIVE_TOLERANCE`), as does the freeform byte bar. Level with the boss is within the larger allowance, never the smaller one: the smaller allowance needs a strictly better value, with no tolerance. The paired test's bounds have no tolerance.
@@ -216,11 +218,12 @@ The comparison is computed once at completion and stored in `tournament_boss_ran
 
 ## Seeds
 
-A seed is a task the boss trains with its pinned repo and commit, created when the tournament's first round is created (`seed_tasks.py`, table `tournament_seed_tasks`). A round attaches its seed as the round's task, which adds the miners. The text boss trains its seeds upfront, because the compression tournament compresses their models. Until the boss is training every one of them (its row on each live seed is training or finished, or failed with no replacement to come), no miner row of the tournament is dispatched, so they take the GPUs first; the miners then train on the GPUs that are left, alongside the boss. If a trainer gives a seed's run back for its next attempt, the miner rows not yet dispatched wait again until that run has restarted. Held miner rows do not count towards the pending-queue thresholds, benchmark rows are never held, and a seed holds for at most the training hours of the tournament's text seeds (with their attempts) plus `MINER_HOLD_MARGIN_HOURS` from its creation: past that it is reported and the miners are dispatched without it. A decided tournament holds nothing. A compression seed is prepped ahead but trained only once its round attaches it, by the boss and the round's players together, so the compression boss trains in round order. A boss-round seed is never trained if the early stop skips the boss round.
+A seed is a task the boss trains with its pinned repo and commit, created when the tournament's first round is created (`seed_tasks.py`, table `tournament_seed_tasks`). A round attaches its seed as the round's task, which adds the miners. The text seeds are the text tasks whose models the compression tournament compresses, and the text boss trains them upfront. The GRPO task of text round 3 is never compressed, so it is not a seed: round 3 creates it, and the boss trains it there with the miners. Until the boss is training every one of them (its row on each live seed is training or finished, or failed with no replacement to come), no miner row of the tournament is dispatched, so they take the GPUs first; the miners then train on the GPUs that are left, alongside the boss. If a trainer gives a seed's run back for its next attempt, the miner rows not yet dispatched wait again until that run has restarted. Held miner rows do not count towards the pending-queue thresholds, benchmark rows are never held, and a seed holds for at most the training hours of the tournament's text seeds (with their attempts) plus `MINER_HOLD_MARGIN_HOURS` from its creation: past that it is reported and the miners are dispatched without it. A decided tournament holds nothing. A compression seed is prepped ahead but trained only once its round attaches it, by the boss and the round's players together, so the compression boss trains in round order. A boss-round seed is never trained if the early stop skips the boss round.
 
 | Role | Tournament | Task | Attached by |
 | --- | --- | --- | --- |
-| `text_r1`, `text_r2`, `text_r3` | text | instruct | rounds 1, 2 and 3 |
+| `text_r1`, `text_r2` | text | instruct | rounds 1 and 2 |
+| `text_r3` | text | medium instruct (4-8B) | boss round |
 | `text_continuous` | text | continuous task | boss round |
 | `quant_r1` | compression | compression of the `text_r1` model | round 1 |
 | `quant_r2` | compression | compression of the `text_r2` model | round 2 |
@@ -229,6 +232,10 @@ A seed is a task the boss trains with its pinned repo and commit, created when t
 | `boss_r3_fixed` | compression | compression of the `text_r3` model | boss round |
 | `boss_continuous_freeform`, `boss_continuous_fixed` | compression | compression of the `text_continuous` model | boss round |
 
+**Text round 3.** Round 3 has no seed in `TEXT_ROUND_PLAN` (`constants.py`). When the round is created it creates the GRPO task on `AFFINE_GRPO_MODEL_ID` from the content service's latest build, and the boss and the round's miners are assigned to that one task: the same train data, the same held-out prompts and the same eval-set fingerprint. The boss's training row is created with the miners', with its pinned repo and commit, and every entry's per-prompt results are stored for the head-to-head. A boss run that fails there is the boss's failed entry. While the task cannot be created the round waits in `PENDING` and retries every cycle; it never plays another kind of task. One Discord alert stream reports the hold, repeated at most every `AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS` while the same build is refused. A GRPO task that fails prep is created again from the latest build and keeps the boss; a replacement that would only repeat a failed task on the same build is capped, and past the cap the round holds with an alert instead. The task needs the content service's Affine worker (`ENABLE_AFFINE_ROLLOUTS_WORKER` in its crawler config, off by default): without it no new build is made and the round holds once the last build is too stale ([Affine GRPO task](../tasks/synthetics/README.md#affine-grpo-task)).
+
+The boss round reads what round 3 played. After a GRPO round 3 it attaches `text_r3`. After a round 3 that played the `text_r3` seed (a tournament whose round 3 was created under a plan that gave it that seed), the boss round draws a GRPO task in that slot, which the boss and the challenger both train. Change `TEXT_ROUND_PLAN` only between tournaments.
+
 **Lifecycle.** `training` (the boss's run is not finished, or a compression seed waits for its round), `trained` (the boss's run is over and the seed is held for its round's other players), `ready` (the task has completed). A superseded attempt is `replaced`. A role out of replacements is `failed`.
 
 **Limits.**
@@ -236,7 +243,7 @@ A seed is a task the boss trains with its pinned repo and commit, created when t
 | Limit | Constant | Value |
 | --- | --- | --- |
 | Charged replacements per role | `SEED_MAX_REPLACEMENTS` | 2 |
-| Uncharged prep-stage dataset rejections of a text round seed | `SEED_MAX_PREP_REJECTIONS` | 20 |
+| Uncharged prep-stage dataset rejections of a text instruct seed | `SEED_MAX_PREP_REJECTIONS` | 20 |
 | Task-level model-prep failures before a seed is redrawn | `SEED_MAX_PREP_ATTEMPTS` | 3 |
 
 The 20th prep-stage rejection marks the role `failed`.
@@ -251,13 +258,14 @@ The 20th prep-stage rejection marks the role `failed`.
 
 - A seed whose task dies before its round attaches it is redrawn as the next attempt, and held tasks chained on it are re-pointed to the replacement.
 - A prep that cannot fetch or store the seed's data (an HTTP error or timeout on a data URL, an unreachable hub, a failed upload) is not a failure of the seed. The task stays `PENDING` and the same seed is prepped again with a backoff from 1 to 30 minutes, for as long as the outage lasts. The third consecutive failure sends one alert. No replacement is charged and the role is never `failed` for it. Tournament tasks that are not seeds are retried the same way ([Data prep failures](../lifecycle/README.md#data-prep-failures)).
-- A prep-stage dataset rejection of a text round seed (`text_r1` to `text_r3`) is not charged. The redraw skips every dataset already rejected in the tournament.
+- A prep-stage dataset rejection of a text instruct seed (`text_r1` to `text_r3`) is not charged. The redraw skips every dataset already rejected in the tournament.
 - A failed boss training run on a compression seed is not redrawn. It is the boss's failed entry and ranks behind every valid entry.
 - A failed boss run on a text seed is redrawn while the seed is unattached and replacements are left. Otherwise it is the boss's failed entry.
 - Once attached, a round seed is replaced only for a prep failure, and the replacement takes its place in the round.
 - Once attached, a boss-round compression seed is never replaced. See "Boss-side seed failure" above.
-- A boss upload that is a LoRA adapter is not a failure. The seed waits for its merge into a full model.
-- A `failed` role never halts the tournament. Its round draws a task for that slot with no boss entry. For `text_continuous`, the boss round draws a continuous task that the boss and the challenger both train.
+- A boss upload that is a LoRA adapter is not a failure. A seed whose model is compressed waits for its merge into a full model.
+- A `failed` role never halts the tournament. Its round draws a task for that slot with no boss entry. In the boss round, the task drawn for a `failed` `text_continuous` or `text_r3` role is trained by the boss and the challenger both. The instruct task drawn for `text_r3` has the same 2.5-hour cap as `text_r3`.
+- The first round is not created until every text seed exists; an alert is raised and creation is retried every cycle.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
@@ -271,7 +279,7 @@ The 20th prep-stage rejection marks the role `failed`.
 
 | Rule | Detail |
 | --- | --- |
-| Binding | The most recent text tournament that has its four seed roles and feeds no other compression tournament. |
+| Binding | The most recent text tournament that has its four seed roles (`TEXT_SEED_ROLES`: `text_r1`, `text_r2`, `text_r3`, `text_continuous`) and feeds no other compression tournament. |
 | Order | An active text tournament first, else one completed within 7 days (`QUANT_SOURCE_COMPLETED_WINDOW_SECONDS`). |
 | Waiting | Nothing is created until a binding exists. One Discord alert after 2 hours (`QUANT_SOURCE_WAIT_ALERT_SECONDS`), measured from when the validator process first saw it waiting. |
 | Task link | Each compression task records its slot, text seed task and, once released, the exact model repo. |
@@ -314,7 +322,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - **Calibration reference.** The prepass also measures the reference bf16 model on the calibration rows (per hotkey on an own-model task, once for the task otherwise, or copied from the previous round when the model and the calibration set are identical). When the test-set reference is missing too, one deployment loads the model once and scores both example sets; the calibration reference is stored after the test-set one, and never when the test-set measurement failed. When only one is missing, a deployment measures that one alone. A deployment that returns the test-set reference without the calibration one leaves it to a measurement of its own on the next cycle. It is never used to score. A tournament row waits for it. A stored reference measured on another calibration set than the task's current one counts as missing and is replaced by the re-measurement. A row is never dispatched without its target, its calibration set and the reference losses on it; one that cannot be given all three is held and alerted.
 - **Counters.** The failure counters are in memory. A validator restart resets them.
 - **Priority.** A running job is never preempted.
-- **Seed-time evaluation.** The text boss's entry is evaluated as soon as it has trained, so the round evaluates only the miners. Retry rules are in `validator/lifecycle/boss_seed_eval.py`.
+- **Seed-time evaluation.** The text boss's entry on a seed is evaluated as soon as it has trained, so the round evaluates only the miners. On round 3's GRPO task every entry, the boss's included, is evaluated as soon as it has trained. Retry rules are in `validator/lifecycle/boss_seed_eval.py`.
 - **Challenger rows.** A cycle adds training rows for the miners assigned to each attached seed. A text boss entry that has not finished is logged at WARNING. The round does not wait for it.
 - **Merge failures.** The seed waits and is never redrawn or charged. Retries back off from 10 to 60 minutes. Three consecutive failures raise an alert. After six the merge is parked until the orchestrator restarts.
 - **Decode results.** A freeform training's decode result is stored on `task_nodes`. Only a miner fault is scored: no decoder snapshot, or the trainer's `quant_failure`. An infra error, a missing result or a snapshot mismatch holds the task and alerts once.

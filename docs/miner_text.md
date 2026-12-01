@@ -23,23 +23,23 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 | You submit | a training repository. Its container writes one model per task |
 | Dockerfile | the trainer builds `ops/docker/standalone-text-trainer.dockerfile` from your repository |
 | Enrolment | the shared checks. `LICENSE` and `NOTICE` are read on your repository's default branch |
-| Rounds | three, one instruct task each |
-| Boss round | four tasks: continuous, GRPO, DPO, big instruct |
-| Task score | loss on held-out data, lower is better. On GRPO, reward, higher is better |
+| Rounds | three, one task each: two instruct tasks, then GRPO |
+| Boss round | four tasks: continuous, instruct, DPO, big instruct |
+| Task score | loss on held-out data, lower is better. On GRPO, the mean reward of the model's own completions, higher is better |
 
 ## Rounds
 
 Each round is one task. Every miner in the round, and the boss, trains the same model on the same data.
 
-| Round | Task | Model size | Advance |
+| Round | Task | Model | Advance |
 | --- | --- | --- | --- |
-| R1 | instruct | 1-2B | top 8 |
-| R2 | instruct | 1.5-4B | top 4 |
-| R3 | instruct | 4-8B | top 1 |
+| R1 | instruct | standard pool, 1-2B | top 8 |
+| R2 | instruct | standard pool, 1.5-4B | top 4 |
+| R3 | GRPO | `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` | top 1 |
 
 Source: [`TEXT_ROUND_PLAN`](../validator/tournament/constants.py).
 
-- Models are drawn from the standard pool, the validator's list of supported language models, within the round's size band, among models that can also be compressed.
+- Rounds 1 and 2 draw their models from the standard pool, the validator's list of supported language models, within the round's size band, among models that can also be compressed. Round 3 always uses the model named in the table.
 - Round 1 advances on its task, ordered by [task score](#scoring). Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners.
 - With fewer miners than slots, all advance.
 - A miner with no valid result on a task ranks behind every miner with one on it. A miner missing a result in any round sorts below every miner with a result in all rounds.
@@ -50,21 +50,21 @@ The miner that advances from round 3 is the challenger.
 
 ## The boss round
 
-The challenger and the boss meet on four tasks.
+The challenger and the boss meet on four tasks. The instruct task is a 4-8B model that the boss trained when the tournament started.
 
 The continuous task belongs to a lineage that carries across tournaments. There is one lineage, `qwen3-8b`, which starts from `Qwen/Qwen3-8B-Base`. Each tournament trains the lineage's current model on the lineage's next data. The lowest-loss model on the task becomes the lineage's model for the following tournament ([`CONTINUOUS_SFT_LINEAGES`](../validator/tournament/constants.py)).
 
 | Task | Task type | Model | Trained in the boss round by |
 | --- | --- | --- | --- |
 | Continuous | `ChatTask` | the lineage's current model | the challenger |
-| GRPO | `GrpoTask` | standard pool, up to 8B | both |
+| Instruct | `InstructTextTask` | standard pool, 4-8B | the challenger |
 | DPO | `DpoTask` | standard pool, up to 8B | both |
 | Big instruct | `InstructTextTask` | 30-72B | both |
 
 Source: [`TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES`, `BOSS_ROUND_LARGE_INSTRUCT_MIN_SIZE_B`, `BOSS_ROUND_LARGE_INSTRUCT_MAX_SIZE_B`](../validator/tournament/constants.py), [`task_creator.py`](../validator/tournament/task_creator.py).
 
-- The boss trains its round 1-3 tasks and the continuous task when the tournament starts.
-- The GRPO and DPO tasks are created with the boss round.
+- The boss trains its round 1 and round 2 tasks, the continuous task and the instruct task when the tournament starts. It trains the round 3 task in round 3, at the same time as the miners.
+- The DPO task is created with the boss round.
 - The big instruct task runs last. It is created once the other three are scored, and only if the challenger can then take the [crown](miner.md#the-boss-and-the-crown) by winning it.
 
 <details>
@@ -91,7 +91,7 @@ Every task runs one Docker image, built from `ops/docker/standalone-text-trainer
 Source: [`trainer/runtime.py: run_trainer_container_text`](../trainer/runtime.py), [`trainer/training_paths.py`](../trainer/training_paths.py).
 
 - The train split is one JSON file of rows.
-- Budgets are between 0.25 and 5 hours and vary by task. A task of rounds 1-3 gets at most 2.5 hours.
+- Budgets are between 0.25 and 5 hours and vary by task. An instruct task of rounds 1 and 2, and the boss round's 4-8B instruct task, gets at most 2.5 hours. The round-3 GRPO task gets 2.5 hours.
 
 ### Dataset type
 
@@ -100,13 +100,30 @@ Source: [`trainer/runtime.py: run_trainer_container_text`](../trainer/runtime.py
 | `InstructTextTask` | `field_instruction`, `field_input`, `field_output`, `field_system`, `system_prompt`, `system_format`, `format`, `no_input_format`, `field` |
 | `ChatTask` | `chat_template`, `chat_column`, `chat_role_field`, `chat_content_field`, `chat_user_reference`, `chat_assistant_reference` |
 | `DpoTask` | `field_prompt`, `field_system`, `field_chosen`, `field_rejected`, `prompt_format`, `chosen_format`, `rejected_format` |
-| `GrpoTask` | `field_prompt`, `reward_functions`, `extra_column` |
+| `GrpoTask` | `field_prompt`, `reward_functions`, `extra_column`, `field_rollouts`, `field_sft`, `system_prompt` |
 
 Source: [`core/models/dataset_models.py`](../core/models/dataset_models.py), [`core/models/reward_models.py`](../core/models/reward_models.py).
 
 - A field the dataset does not set keeps its default from `dataset_models.py`. That default is `null` for most fields.
 - Each entry of `reward_functions` carries `reward_func`, the Python source of one reward function, and its `reward_weight`, plus metadata fields (`reward_id`, `func_hash`, `is_generic`, `is_manual`).
 - The continuous task is a `ChatTask`. Its `--model` is the lineage's current model.
+- On a `GrpoTask`, `field_prompt` names the prompt column and `extra_column` names the column of per-row data for the reward functions. `field_rollouts` and `field_sft` name the columns that hold rollouts and reference traces, and are `null` when the train file has none. `system_prompt` is the system message the model is given when it is evaluated; it is `null` when the task has none.
+
+### GRPO train file
+
+A GRPO train file has one row per prompt.
+
+| Column | Content |
+| --- | --- |
+| the `field_prompt` column (`prompt`) | the prompt text |
+| the `extra_column` column | a JSON string of per-row data that is passed to reward functions which accept it. For the math task it holds `answer`, the gold answer, and `task_id` |
+| the `field_rollouts` column, when the task names it | a list of `{output, reward, round}` objects. `output` is a completion sampled from a model, `reward` is the reward it received, and `round` identifies the batch it came from |
+| the `field_sft` column, when the task names it | a list of `{output, round}` objects. Each `output` is a reference trace |
+
+- A row can have an empty list in either column. Every column is present on every row.
+- A rollout's `output` is the model's full text, including its reasoning block.
+- Rollouts and traces can be longer than the evaluation cap of 32,768 new tokens and longer than the model's context window.
+- The math task's reward function grades with `math-verify`. To run it, or to grade your own rollouts, your image needs `math-verify==0.9.0`.
 
 ### Environment variables
 
@@ -121,7 +138,7 @@ The tasks of rounds 1-3 carry no KL term. The big instruct task may carry one.
 
 ### GPUs
 
-The GPU count follows the task's effective size: the model's parameter count, times 3 on DPO, times 2 on GRPO, and times 2 again on a KL-regularised task.
+The GPU count follows the task's effective size: the model's parameter count, times 3 on DPO, times 2 on GRPO, and times 2 again on a KL-regularised task. The continuous task and the round-3 GRPO task have a fixed count instead.
 
 | Effective size | GPUs |
 | --- | --- |
@@ -130,6 +147,7 @@ The GPU count follows the task's effective size: the model's parameter count, ti
 | above 12B, up to 40B | 4 |
 | above 40B | 8 |
 | the continuous task, any size | 2 |
+| the round-3 GRPO task | 2 |
 
 Source: [`get_tournament_gpu_requirement`](../validator/tournament/gpu_requirements.py).
 
@@ -172,7 +190,7 @@ Each model is scored on the task's held-out split. Evaluation uses the task mode
 | `InstructTextTask` with `USE_KL` | that loss plus `KL_COEF` x the KL divergence of your model from the task model, averaged over the same tokens | lower |
 | `ChatTask` | cross-entropy loss on the assistant turns | lower |
 | `DpoTask` | DPO loss over the held-out pairs | lower |
-| `GrpoTask` | the weighted sum of the reward functions' mean rewards on generated completions, minus the evaluation loss | higher |
+| `GrpoTask` | the weighted mean reward of the task's reward functions over the model's own completions (see [How GRPO is scored](#how-grpo-is-scored)) | higher |
 
 Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/), [`calculate_miner_ranking_and_scores`](../validator/scoring/tasks.py).
 
@@ -181,6 +199,30 @@ Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/
 - On the continuous task the tokenizer and chat template are those of `Qwen/Qwen3-8B-Base`.
 - Which evaluation failures are scored and which are retried is in [Whose fault an evaluation failure is](../validator/evaluation/README.md#whose-fault-an-evaluation-failure-is).
 
+### How GRPO is scored
+
+Each model is scored on its own, with no other model or reference in the calculation. A submission may be a LoRA adapter or full weights; an adapter is merged into the task model before it is served. Weights the evaluation cannot load (a tensor of the task model missing or misshaped, or a value that is not finite) give no valid result.
+
+- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, drawn when the task's data is prepared, seeded by the task's id, so the sample is fixed for the task and cannot be known before the task exists; none of them appears in the training data.
+- A completion stops, and scores 0, once the same 48-token sequence has appeared 10 times in its output; occurrences may overlap.
+- Each other completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].
+- A model's score is the mean of the completion scores over all prompts. A prompt's result for the [crown](#the-crown) is the mean of its four completion scores.
+
+Generation settings:
+
+| Setting | Value |
+| --- | --- |
+| System message | the dataset type's `system_prompt`, when the task has one |
+| Thinking | on |
+| Temperature | 1.0 |
+| `top_p` | 0.95 |
+| `top_k` | 20 |
+| New tokens per completion | at most 32,768, reasoning included |
+
+- The reward functions see the text after the completion's last `</think>`, or the whole completion when it has none. A completion cut off before its reasoning ends is therefore graded on everything it wrote.
+- On the math task the graded answer is the last `\boxed{}` in that text.
+- The same prompts are used for every model on a task.
+
 ## The crown
 
 The crown rule is in [The boss and the crown](miner.md#the-boss-and-the-crown). This table says what a win is on a text task and which value the two sides are compared on.
@@ -188,11 +230,12 @@ The crown rule is in [The boss and the crown](miner.md#the-boss-and-the-crown). 
 | Task | Compared on | Win |
 | --- | --- | --- |
 | Instruct, continuous, DPO | the [task score](#scoring) | a score at least 1% better, and a pass on the [paired per-example test](../validator/tournament/README.md#the-paired-per-example-test) against the boss |
-| GRPO | the [task score](#scoring) | a score at least 1% better |
+| GRPO | the [task score](#scoring) | a score at least one point (0.01) higher, and a 99% lower bound above zero on the paired per-prompt results |
 
-- The paired test only decides whether a result is a win. A result that is not a win is placed on the score alone, whether the test was failed or the per-example losses could not be paired.
+- On instruct, continuous and DPO, the paired test only decides whether a result is a win. A result that is not a win is placed on the score alone, whether the test was failed or the per-example losses could not be paired.
+- On GRPO, the lower bound is a paired bootstrap over prompts of the gap in per-prompt results. A result that is not a win is beyond the allowance only when the boss clears that same bar against the challenger: a score at least one point higher and a 99% lower bound above zero. If the per-prompt results of the two sides cannot be compared, the allowance is two points of score.
 
-Source: [`TEXT_CROWN_WIN_MARGIN`](../validator/tournament/constants.py), [`crown.py: text_head_to_head`](../validator/tournament/crown.py).
+Source: [`TEXT_CROWN_WIN_MARGIN`](../validator/tournament/constants.py), [`crown.py: text_head_to_head`, `grpo_head_to_head`](../validator/tournament/crown.py).
 
 ## Local testing
 
@@ -211,6 +254,7 @@ Each script builds `ops/docker/standalone-text-trainer.dockerfile` from the curr
 - [ ] Your repository holds `ops/docker/standalone-text-trainer.dockerfile` at your pinned commit.
 - [ ] The entrypoint accepts the shared arguments and the four text arguments.
 - [ ] All four task types are handled: `InstructTextTask`, `ChatTask`, `DpoTask`, `GrpoTask`.
+- [ ] On `GrpoTask`, the extra column is read, and so are the rollouts and traces columns when the dataset type names them.
 - [ ] The train split is read from `/cache/datasets/{task_id}_train_data.json`, with no download.
 - [ ] The model is in your output directory before the deadline.
 - [ ] A full model keeps the task model's architecture and context window.
