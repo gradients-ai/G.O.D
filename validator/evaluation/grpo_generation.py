@@ -1,12 +1,14 @@
 """What GRPO absolute scoring generates from, and what generation returns. No torch or vLLM.
 
 Covers the test rows, the prompt as the model sees it, the per-request seed, the split of a completion into reasoning
-and answer, and the contract between the evaluator and its generation subprocess (evaluators/single_grpo_absolute.py).
+and answer, the contract between the evaluator and its generation subprocess (evaluators/single_grpo_absolute.py), and
+the split of the requests between data-parallel engines, one per GPU (evaluators/grpo_engine_shard.py).
 The tokenizer is duck-typed: anything with chat_template, apply_chat_template and encode, as a transformers tokenizer has.
 """
 
 import hashlib
 import json
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from typing import Protocol
@@ -17,6 +19,7 @@ from pydantic import Field
 import validator.evaluation.constants as vcst
 from core.models.dataset_models import GrpoDatasetType
 from core.models.grpo_eval_models import GrpoGenerationSettings
+from core.models.grpo_eval_models import GrpoLoopRule
 from core.models.reward_models import RewardFunction
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
@@ -54,10 +57,13 @@ class GrpoGenerationRequest(BaseModel):
 
 
 class GrpoSample(BaseModel):
-    """One generated completion, raw (reasoning included), and whether it stopped at the token cap."""
+    """One generated completion, raw (reasoning included), whether it stopped at the token cap, and whether the loop rule
+    stopped it (its text then ends where the rule fired, and it scores 0). n_tokens counts the generated tokens kept."""
 
     text: str
     capped: bool
+    looped: bool = False
+    n_tokens: int = 0
 
 
 class GrpoGenerationJob(BaseModel):
@@ -81,6 +87,38 @@ class GrpoGenerationOutput(BaseModel):
     samples: list[list[GrpoSample]]
 
 
+class GrpoShardJob(BaseModel):
+    """What one engine generates: its share of the requests, each with the seed it has in the whole evaluation."""
+
+    served_path: str
+    tokenizer: str
+    max_model_len: int
+    settings: GrpoGenerationSettings
+    stop_token_ids: list[int]
+    requests: list[GrpoGenerationRequest]
+
+
+class GrpoShardOutput(BaseModel):
+    """One sample per request of the shard's job, in its request order."""
+
+    samples: list[GrpoSample]
+
+
+class GrpoShardStage(str, Enum):
+    ENGINE_START = "engine_start"
+    GENERATION = "generation"
+    # Killed because another engine of the same evaluation failed first.
+    STOPPED = "stopped"
+
+
+class GrpoShardFailure(BaseModel):
+    """An engine did not start or did not finish. infra_error: the failure looks like an outage (errors.is_infra_error)."""
+
+    stage: GrpoShardStage
+    error: str
+    infra_error: bool
+
+
 class GrpoGenerationFailure(BaseModel):
     """Generation did not run for the repo. evaluation_error: not the miner's fault (re-queued), else the repo's fail."""
 
@@ -98,6 +136,7 @@ def generation_settings() -> GrpoGenerationSettings:
         enable_thinking=vcst.GRPO_EVAL_ENABLE_THINKING,
         skip_special_tokens=vcst.GRPO_EVAL_SKIP_SPECIAL_TOKENS,
         seed_rule=vcst.GRPO_EVAL_SEED_RULE,
+        loop_stop=GrpoLoopRule(ngram_tokens=vcst.GRPO_EVAL_LOOP_NGRAM_TOKENS, repeats=vcst.GRPO_EVAL_LOOP_REPEATS),
     )
 
 
@@ -198,6 +237,42 @@ def generation_requests(prompts: list[RenderedPrompt], seed_key: str, samples_pe
         for row_index, prompt in enumerate(prompts)
         for sample_index in range(samples_per_prompt)
     ]
+
+
+def shard_requests(requests: list[GrpoGenerationRequest], n_shards: int) -> list[list[GrpoGenerationRequest]]:
+    """The requests split between n_shards engines: rows dealt round-robin (shard s gets every row r with
+    r % n_shards == s), all of a row's samples on one engine, in request order. Each
+    request keeps its seed, so a sample is generated from the same seed however many engines there are."""
+    if n_shards < 1:
+        raise ValueError(f"need at least one shard, got {n_shards}")
+    shards: list[list[GrpoGenerationRequest]] = [[] for _ in range(n_shards)]
+    for request in requests:
+        shards[request.row_index % n_shards].append(request)
+    return [shard for shard in shards if shard]
+
+
+def merge_shards(
+    requests: list[GrpoGenerationRequest], shards: list[list[GrpoGenerationRequest]], outputs: list[list[GrpoSample]]
+) -> list[GrpoSample]:
+    """Each shard's samples put back in the order of requests (shard_requests' input). ValueError when a shard returned
+    the wrong number of samples or the shards do not cover every request exactly once."""
+    if len(shards) != len(outputs):
+        raise ValueError(f"{len(shards)} shards but {len(outputs)} outputs")
+    by_key: dict[tuple[int, int], GrpoSample] = {}
+    for shard, samples in zip(shards, outputs):
+        if len(shard) != len(samples):
+            raise ValueError(f"a shard of {len(shard)} requests returned {len(samples)} samples")
+        for request, sample in zip(shard, samples):
+            key = (request.row_index, request.sample_index)
+            if key in by_key:
+                raise ValueError(f"request {key} is in more than one shard")
+            by_key[key] = sample
+    if len(by_key) != len(requests):
+        raise ValueError(f"the shards cover {len(by_key)} of {len(requests)} requests")
+    try:
+        return [by_key[(request.row_index, request.sample_index)] for request in requests]
+    except KeyError as e:
+        raise ValueError(f"no sample for request {e.args[0]}") from e
 
 
 def group_samples(samples: list[GrpoSample], n_rows: int, samples_per_prompt: int) -> list[list[GrpoSample]]:

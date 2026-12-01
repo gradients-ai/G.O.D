@@ -32,7 +32,8 @@ ENV VLLM_USE_FLASHINFER_SAMPLER=0
 RUN python -c "import vllm; assert vllm.__version__ == '0.31.0', vllm.__version__; \
 import peft, math_verify, textstat, langcheck, detoxify; \
 import validator.evaluation.grpo_vllm, validator.evaluation.evaluators.single_grpo_absolute, \
-validator.evaluation.evaluators.grpo_absolute"
+validator.evaluation.evaluators.grpo_engine_shard, validator.evaluation.evaluators.grpo_absolute; \
+from vllm.sampling_params import RequestOutputKind; RequestOutputKind.DELTA"
 # The math reward function grades a known pair in this image, so a broken math-verify fails the build.
 RUN python -c "from validator.tasks.rewards.math_answer import math_boxed_answer_reward as f; \
 assert f(['so \\\\boxed{4}'], extra_data=[{'answer': '4'}]) == [1.0]"

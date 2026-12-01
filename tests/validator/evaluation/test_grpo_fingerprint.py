@@ -100,3 +100,14 @@ def test_unchanged_by_stored_metadata_of_a_function():
     ]
 
     assert _fingerprint(functions=stored) == _fingerprint()
+
+
+def test_changes_with_the_loop_rule():
+    settings = generation_settings()
+    rule = settings.loop_stop
+    longer = settings.model_copy(update={"loop_stop": rule.model_copy(update={"ngram_tokens": rule.ngram_tokens + 1})})
+    more = settings.model_copy(update={"loop_stop": rule.model_copy(update={"repeats": rule.repeats + 1})})
+    none = settings.model_copy(update={"loop_stop": None})
+
+    fingerprints = {_fingerprint(settings=s) for s in (settings, longer, more, none)}
+    assert len(fingerprints) == 4

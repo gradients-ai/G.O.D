@@ -3,9 +3,15 @@
 Prompts go in as token ids from the original model's tokenizer, so a submission's tokenizer files and chat template are
 never read. Weights are safetensors only, the config is parsed in HF format, and the submission's generation_config.json
 supplies neither sampling defaults nor stop tokens: the stop tokens are the original model's.
+
+Generation drives the engine step by step and receives each request's new tokens as they are produced, so the loop rule
+(grpo_loops) runs on every sample as it grows and a sample it fires on is aborted at once, the way vLLM's own output
+processor stops a request on a stop string. The rule reads only the sample's own tokens and aborting a request does not
+touch any other request's seeded sampling, so which samples are stopped, and where, depends on the tokens alone.
 """
 
 import os
+import time
 
 import validator.evaluation.constants as vcst
 
@@ -17,11 +23,16 @@ from transformers import GenerationConfig
 from vllm import LLM
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
+from vllm.sampling_params import RequestOutputKind
 
+from core.logging import get_logger
 from core.models.grpo_eval_models import GrpoGenerationSettings
 from validator.evaluation.grpo_generation import GrpoGenerationRequest
 from validator.evaluation.grpo_generation import GrpoSample
+from validator.evaluation.grpo_loops import LoopDetector
 
+
+logger = get_logger(__name__)
 
 FINISH_REASON_LENGTH = "length"
 
@@ -54,17 +65,24 @@ class VllmSampler:
             dtype="bfloat16",
             max_model_len=max_model_len,
             tensor_parallel_size=tensor_parallel_size,
-            enable_prefix_caching=True,
+            enable_prefix_caching=vcst.GRPO_VLLM_ENABLE_PREFIX_CACHING,
             seed=vcst.GRPO_VLLM_SEED,
             trust_remote_code=False,
         )
+        self.tokenizer = self.llm.get_tokenizer()
 
     def generate(
         self, requests: list[GrpoGenerationRequest], settings: GrpoGenerationSettings, stop_token_ids: list[int]
     ) -> list[GrpoSample]:
-        """One sample per request, in request order."""
-        params = [
-            SamplingParams(
+        """One sample per request, in request order. A sample the loop rule fires on is aborted there: its text is its
+        tokens up to and including the one that completed the repeat, decoded, and it is neither capped nor finished."""
+        engine = self.llm.llm_engine
+        detectors: dict[str, LoopDetector | None] = {}
+        token_ids: dict[str, list[int]] = {}
+        texts: dict[str, list[str]] = {}
+        for index, request in enumerate(requests):
+            request_id = str(index)
+            params = SamplingParams(
                 n=1,
                 temperature=settings.temperature,
                 top_p=settings.top_p,
@@ -73,12 +91,68 @@ class VllmSampler:
                 seed=request.seed,
                 stop_token_ids=stop_token_ids,
                 skip_special_tokens=settings.skip_special_tokens,
+                output_kind=RequestOutputKind.DELTA,
             )
-            for request in requests
-        ]
-        prompts = [TokensPrompt(prompt_token_ids=request.prompt_token_ids) for request in requests]
-        outputs = self.llm.generate(prompts, params, use_tqdm=False)
-        return [
-            GrpoSample(text=output.outputs[0].text, capped=output.outputs[0].finish_reason == FINISH_REASON_LENGTH)
-            for output in outputs
-        ]
+            engine.add_request(request_id, TokensPrompt(prompt_token_ids=request.prompt_token_ids), params)
+            detectors[request_id] = LoopDetector(settings.loop_stop) if settings.loop_stop else None
+            token_ids[request_id] = []
+            texts[request_id] = []
+
+        samples: dict[str, GrpoSample] = {}
+        progress = _Progress(len(requests))
+        while engine.has_unfinished_requests():
+            progress.maybe_log(samples)
+            for output in engine.step():
+                request_id = output.request_id
+                if request_id in samples:
+                    continue
+                completion = output.outputs[0]
+                token_ids[request_id].extend(completion.token_ids)
+                progress.tokens += len(completion.token_ids)
+                texts[request_id].append(completion.text)
+                detector = detectors[request_id]
+                stop = detector.feed(list(completion.token_ids)) if detector else None
+                if stop is not None:
+                    engine.abort_request([request_id])
+                    kept = token_ids[request_id][:stop]
+                    text = self.tokenizer.decode(kept, skip_special_tokens=settings.skip_special_tokens)
+                    samples[request_id] = GrpoSample(text=text, capped=False, looped=True, n_tokens=stop)
+                elif output.finished:
+                    samples[request_id] = GrpoSample(
+                        text="".join(texts[request_id]),
+                        capped=completion.finish_reason == FINISH_REASON_LENGTH,
+                        n_tokens=len(token_ids[request_id]),
+                    )
+                if request_id in samples:
+                    del detectors[request_id], token_ids[request_id], texts[request_id]
+        progress.log(samples)
+        missing = [request_id for request_id in map(str, range(len(requests))) if request_id not in samples]
+        if missing:
+            raise RuntimeError(f"the engine finished without an output for {len(missing)} requests")
+        return [samples[str(index)] for index in range(len(requests))]
+
+
+class _Progress:
+    """Periodic progress lines for one engine: requests finished, looped and capped so far, and generated tokens/s."""
+
+    def __init__(self, total: int):
+        self.total = total
+        self.tokens = 0
+        self.started = time.monotonic()
+        self.last_logged = self.started
+        self.device = os.environ.get("CUDA_VISIBLE_DEVICES", "default")
+
+    def maybe_log(self, samples: dict[str, GrpoSample]) -> None:
+        if time.monotonic() - self.last_logged >= vcst.GRPO_VLLM_PROGRESS_LOG_SECONDS:
+            self.log(samples)
+
+    def log(self, samples: dict[str, GrpoSample]) -> None:
+        now = time.monotonic()
+        self.last_logged = now
+        elapsed = max(now - self.started, 1e-9)
+        looped = sum(1 for sample in samples.values() if sample.looped)
+        capped = sum(1 for sample in samples.values() if sample.capped)
+        logger.info(
+            f"GPU {self.device}: {len(samples)}/{self.total} requests finished ({looped} looped, {capped} capped), "
+            f"{self.tokens} tokens in {elapsed:.0f} s, {self.tokens / elapsed:.0f} tokens/s"
+        )

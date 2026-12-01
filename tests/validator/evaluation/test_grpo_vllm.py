@@ -8,21 +8,68 @@ from types import SimpleNamespace
 import pytest
 
 import validator.evaluation.constants as vcst
+from core.models.grpo_eval_models import GrpoLoopRule
 from validator.evaluation.grpo_generation import GrpoGenerationRequest
 from validator.evaluation.grpo_generation import generation_settings
 
 
+class FakeEngine:
+    """LLMEngine's streaming surface: add_request, step, abort_request, has_unfinished_requests.
+
+    A request's tokens are scripted per seed (default: three steps of two tokens then a stop), streamed DELTA-wise one
+    step at a time; requests are stepped in a rotating order, as a continuous batch interleaves them.
+    """
+
+    def __init__(self, scripts):
+        self.scripts = scripts
+        self.requests = {}
+        self.aborted = []
+        self.steps = 0
+
+    def add_request(self, request_id, prompt, params):
+        assert params.output_kind == "DELTA"
+        script = self.scripts.get(params.seed, ([[1, 2], [3, 4], [5, 6]], "stop"))
+        self.requests[request_id] = {"params": params, "prompt": prompt, "chunks": list(script[0]), "finish": script[1]}
+
+    def has_unfinished_requests(self):
+        return bool(self.requests)
+
+    def step(self):
+        self.steps += 1
+        ids = list(self.requests)
+        ids = ids[self.steps % len(ids) :] + ids[: self.steps % len(ids)]
+        outputs = []
+        for request_id in ids:
+            request = self.requests[request_id]
+            chunk = request["chunks"].pop(0)
+            finished = not request["chunks"]
+            finish_reason = request["finish"] if finished else None
+            completion = SimpleNamespace(token_ids=chunk, text="".join(f"<{t}>" for t in chunk), finish_reason=finish_reason)
+            outputs.append(SimpleNamespace(request_id=request_id, outputs=[completion], finished=finished))
+            if finished:
+                del self.requests[request_id]
+        return outputs
+
+    def abort_request(self, request_ids):
+        self.aborted.extend(request_ids)
+        for request_id in request_ids:
+            self.requests.pop(request_id, None)
+
+
+class FakeTokenizer:
+    def decode(self, token_ids, skip_special_tokens):
+        return "".join(f"<{t}>" for t in token_ids)
+
+
 class FakeLLM:
+    scripts: dict = {}
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs
-        self.calls = []
+        self.llm_engine = FakeEngine(FakeLLM.scripts)
 
-    def generate(self, prompts, params, use_tqdm):
-        self.calls.append((prompts, params))
-        return [
-            SimpleNamespace(outputs=[SimpleNamespace(text=f"out-{p.seed}", finish_reason="length" if i == 1 else "stop")])
-            for i, p in enumerate(params)
-        ]
+    def get_tokenizer(self):
+        return FakeTokenizer()
 
 
 class FakeGenerationConfig:
@@ -43,9 +90,12 @@ def grpo_vllm(monkeypatch):
     vllm.SamplingParams = SimpleNamespace
     inputs = ModuleType("vllm.inputs")
     inputs.TokensPrompt = SimpleNamespace
+    sampling_params = ModuleType("vllm.sampling_params")
+    sampling_params.RequestOutputKind = SimpleNamespace(DELTA="DELTA")
     transformers = ModuleType("transformers")
     transformers.GenerationConfig = FakeGenerationConfig
-    for name, module in {"vllm": vllm, "vllm.inputs": inputs, "transformers": transformers}.items():
+    modules = {"vllm": vllm, "vllm.inputs": inputs, "vllm.sampling_params": sampling_params, "transformers": transformers}
+    for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.delitem(sys.modules, "validator.evaluation.grpo_vllm", raising=False)
     yield importlib.import_module("validator.evaluation.grpo_vllm")
@@ -65,23 +115,94 @@ def test_engine_inputs_are_pinned(grpo_vllm):
     assert kwargs["trust_remote_code"] is False
     assert kwargs["max_model_len"] == 9000
     assert kwargs["tensor_parallel_size"] == 2
+    assert kwargs["enable_prefix_caching"] is False
     assert all(grpo_vllm.os.environ[name] == value for name, value in vcst.GRPO_VLLM_ENV.items())
 
 
-def test_one_request_per_sample_with_its_seed_and_the_task_settings(grpo_vllm):
+def test_one_request_per_sample_with_its_seed_and_the_task_settings(grpo_vllm, monkeypatch):
+    monkeypatch.setattr(FakeLLM, "scripts", {101: ([[9], [8, 7]], "length")})
     sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
     requests = [GrpoGenerationRequest(row_index=0, sample_index=j, prompt_token_ids=[1, 2], seed=100 + j) for j in range(2)]
 
     samples = sampler.generate(requests, generation_settings(), stop_token_ids=[7])
 
-    ((prompts, params),) = sampler.llm.calls
-    assert [p.prompt_token_ids for p in prompts] == [[1, 2], [1, 2]]
-    assert [p.seed for p in params] == [100, 101]
-    assert {(p.n, p.temperature, p.top_p, p.top_k, p.max_tokens, p.skip_special_tokens) for p in params} == {
+    assert [(s.text, s.capped, s.looped, s.n_tokens) for s in samples] == [
+        ("<1><2><3><4><5><6>", False, False, 6),
+        ("<9><8><7>", True, False, 3),
+    ]
+
+
+def test_every_request_carries_the_task_settings_and_its_own_seed(grpo_vllm):
+    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
+    engine = sampler.llm.llm_engine
+    seen = []
+    original_add = engine.add_request
+
+    def add_request(request_id, prompt, params):
+        seen.append((request_id, prompt.prompt_token_ids, params))
+        original_add(request_id, prompt, params)
+
+    engine.add_request = add_request
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=j, prompt_token_ids=[1, 2], seed=100 + j) for j in range(2)]
+
+    sampler.generate(requests, generation_settings(), stop_token_ids=[7])
+
+    assert [(rid, ids, p.seed) for rid, ids, p in seen] == [("0", [1, 2], 100), ("1", [1, 2], 101)]
+    assert {(p.n, p.temperature, p.top_p, p.top_k, p.max_tokens, p.skip_special_tokens) for _, _, p in seen} == {
         (1, 1.0, 0.95, 20, 32768, False)
     }
-    assert params[0].stop_token_ids == [7]
-    assert [(s.text, s.capped) for s in samples] == [("out-100", False), ("out-101", True)]
+    assert seen[0][2].stop_token_ids == [7]
+
+
+def test_a_looping_sample_is_aborted_where_the_rule_fires_and_the_others_finish(grpo_vllm, monkeypatch):
+    rule = GrpoLoopRule(ngram_tokens=2, repeats=3)
+    # Seed 200 repeats [4, 5]: its third [4, 5] ends on its 6th token, in the middle of the second chunk.
+    monkeypatch.setattr(FakeLLM, "scripts", {200: ([[4, 5, 4, 5], [4, 5, 4, 5], [4, 5, 4, 5], [9]], "length")})
+    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
+    settings = generation_settings().model_copy(update={"loop_stop": rule})
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=j, prompt_token_ids=[1], seed=200 + j) for j in range(2)]
+
+    looped, normal = sampler.generate(requests, settings, stop_token_ids=[7])
+
+    assert sampler.llm.llm_engine.aborted == ["0"]
+    assert (looped.text, looped.capped, looped.looped, looped.n_tokens) == ("<4><5><4><5><4><5>", False, True, 6)
+    assert (normal.text, normal.capped, normal.looped) == ("<1><2><3><4><5><6>", False, False)
+
+
+def test_without_a_loop_rule_nothing_is_aborted(grpo_vllm, monkeypatch):
+    monkeypatch.setattr(FakeLLM, "scripts", {300: ([[4, 4, 4, 4], [4, 4, 4, 4]], "length")})
+    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
+    settings = generation_settings().model_copy(update={"loop_stop": None})
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=0, prompt_token_ids=[1], seed=300)]
+
+    (sample,) = sampler.generate(requests, settings, stop_token_ids=[7])
+
+    assert sampler.llm.llm_engine.aborted == []
+    assert (sample.capped, sample.looped, sample.n_tokens) == (True, False, 8)
+
+
+class Lines:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, message):
+        self.lines.append(message)
+
+
+def test_each_engine_logs_its_progress_while_generating(grpo_vllm, monkeypatch):
+    lines = Lines()
+    monkeypatch.setattr(grpo_vllm, "logger", lines)
+    monkeypatch.setattr(grpo_vllm.vcst, "GRPO_VLLM_PROGRESS_LOG_SECONDS", 0)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=j, prompt_token_ids=[1], seed=400 + j) for j in range(2)]
+
+    sampler.generate(requests, generation_settings(), stop_token_ids=[7])
+
+    assert len(lines.lines) >= 2
+    assert lines.lines[0].startswith("GPU 1: 0/2 requests finished")
+    assert lines.lines[-1].startswith("GPU 1: 2/2 requests finished (0 looped, 0 capped), 12 tokens in")
+    assert lines.lines[-1].endswith("tokens/s")
 
 
 def test_stop_tokens_come_from_the_original_models_generation_config(grpo_vllm, monkeypatch):

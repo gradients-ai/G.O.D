@@ -6,6 +6,7 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 
 | Path | Purpose |
 | --- | --- |
+| `fake_engine_shard.py` | Stand-in engine process for `run_engine_shards`: answers, fails, crashes or hangs on cue. |
 | `fake_vllm.py` | CPU stand-ins for the vLLM and kernel surface that `quant_vllm` touches. |
 | `fixtures/quant_configs/` | Model configs used by the config check tests. See its README. |
 | `fixtures/quant_headers/` | Safetensors headers (dtype and shape, no weights) used by the structure tests. See its README. |
@@ -21,9 +22,11 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 | `test_grpo_fingerprint.py` | What the GRPO eval-set fingerprint changes with. |
 | `test_grpo_generation.py` | Prompt rendering, seeds, test rows and sample grouping. |
 | `test_grpo_image_imports.py` | The GRPO scorer imports without torch or vLLM. |
+| `test_grpo_loops.py` | The loop rule on token ids, and the split and merge of requests between data-parallel engines. |
 | `test_grpo_reasoning_split.py` | The text after the reasoning block that reward functions grade. |
 | `test_grpo_rewards.py` | Reward function plumbing, grading in worker processes and the TRL wrappers. |
-| `test_grpo_vllm.py` | The GRPO vLLM sampler's pinned engine inputs, on stand-ins. |
+| `test_grpo_vllm.py` | The GRPO vLLM sampler on stand-ins: pinned engine inputs, streaming, loop aborts and progress lines. |
+| `test_model_checks_text_only.py` | A text-only save of a multimodal original's language model passes the fine-tune check. |
 | `test_quant_artifacts.py` | Decoded model materialisation checks and artifact byte counting. |
 | `test_quant_config_check.py` | `quantization_config` against the fixed-track spec, and config drift from the input model. |
 | `test_quant_eval_dispatch.py` | Compression evaluator dispatch, per-repo scoring, scored fails and the same-deployment bf16 reference. |

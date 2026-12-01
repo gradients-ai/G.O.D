@@ -12,6 +12,7 @@ import importlib
 import json
 import math
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace
@@ -27,7 +28,12 @@ from huggingface_hub.utils import validate_repo_id
 from validator.evaluation.grpo_generation import GrpoGenerationFailure
 from validator.evaluation.grpo_generation import GrpoGenerationJob
 from validator.evaluation.grpo_generation import GrpoGenerationOutput
+from validator.evaluation.grpo_generation import GrpoGenerationRequest
 from validator.evaluation.grpo_generation import GrpoSample
+from validator.evaluation.grpo_generation import GrpoShardFailure
+from validator.evaluation.grpo_generation import GrpoShardJob
+from validator.evaluation.grpo_generation import GrpoShardOutput
+from validator.evaluation.grpo_generation import GrpoShardStage
 from validator.evaluation.grpo_generation import chat_template_sha256
 from validator.evaluation.grpo_generation import generation_settings
 
@@ -221,7 +227,21 @@ class FakeSampler:
         if FakeSampler.generate_error:
             raise FakeSampler.generate_error
         self.stop_token_ids = stop_token_ids
+        self.requests = requests
         return [GrpoSample(text=f"r{r.row_index}s{r.sample_index}", capped=r.sample_index == 0) for r in requests]
+
+
+class ShardRunner:
+    """run_engine_shards in process: each job through grpo_engine_shard.run_shard (on FakeSampler), recording devices."""
+
+    def __init__(self, shard_module, real):
+        self.shard_module = shard_module
+        self.real = real
+        self.devices = []
+
+    def __call__(self, jobs, devices):
+        self.devices.append(devices)
+        return [self.shard_module.run_shard(job) for job in jobs]
 
 
 @pytest.fixture
@@ -247,7 +267,11 @@ def sga(monkeypatch, hub):
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.delitem(sys.modules, "validator.evaluation.evaluators.single_grpo_absolute", raising=False)
+    monkeypatch.delitem(sys.modules, "validator.evaluation.evaluators.grpo_engine_shard", raising=False)
     module = importlib.import_module("validator.evaluation.evaluators.single_grpo_absolute")
+    shard_module = importlib.import_module("validator.evaluation.evaluators.grpo_engine_shard")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(module, "run_engine_shards", ShardRunner(shard_module, module.run_engine_shards))
 
     monkeypatch.setattr(FakeAutoConfig, "hub", hub, raising=False)
     monkeypatch.setattr(FakeAutoConfig, "fail_for", set())
@@ -261,6 +285,7 @@ def sga(monkeypatch, hub):
     monkeypatch.setattr(module, "snapshot_download", hub.snapshot_download)
     yield module
     sys.modules.pop("validator.evaluation.evaluators.single_grpo_absolute", None)
+    sys.modules.pop("validator.evaluation.evaluators.grpo_engine_shard", None)
 
 
 def job(repo: str = SUBMISSION, prompts: list[str] = PROMPTS, max_new_tokens: int = 16) -> GrpoGenerationJob:
@@ -278,10 +303,14 @@ def test_original_model_is_served_by_repo_id_and_the_output_is_grouped_per_promp
     result = sga.generate(job(repo=ORIGINAL))
 
     assert isinstance(result, GrpoGenerationOutput)
-    (sampler,) = FakeSampler.instances
-    # "<s> what is two plus two" is 6 tokens, the longest prompt; 6 + 16 new tokens; tensor parallel over 2 GPUs.
-    assert sampler.args == (ORIGINAL, ORIGINAL, 22, 2)
-    assert sampler.stop_token_ids == [7]
+    # One full engine per GPU (2 GPUs), each on its own rows: "<s> what is two plus two" is 6 tokens, the longest
+    # prompt; 6 + 16 new tokens.
+    first, second = FakeSampler.instances
+    assert first.args == second.args == (ORIGINAL, ORIGINAL, 22, 1)
+    assert first.stop_token_ids == second.stop_token_ids == [7]
+    assert [(r.row_index, r.sample_index) for r in first.requests] == [(0, 0), (0, 1)]
+    assert [(r.row_index, r.sample_index) for r in second.requests] == [(1, 0), (1, 1)]
+    assert sga.run_engine_shards.devices == [["0", "1"]]
     assert result.is_finetune is False
     assert result.chat_template_sha256 == chat_template_sha256(FakeTokenizer())
     assert result.prompt_opens_reasoning == [False, True]
@@ -297,8 +326,8 @@ def test_full_submission_is_downloaded_checked_and_served_from_disk(sga, hub):
 
     assert isinstance(result, GrpoGenerationOutput)
     assert result.is_finetune is True
-    (sampler,) = FakeSampler.instances
-    assert sampler.args[1:] == (ORIGINAL, 22, 2)
+    sampler = FakeSampler.instances[0]
+    assert sampler.args[1:] == (ORIGINAL, 22, 1)
     # Only the config and the weights the metadata names; never the .bin or anything else in the repo.
     assert sampler.files == ["config.json", "model.safetensors"]
     assert hub.snapshots == [{"repo": SUBMISSION, "revision": SHA, "allow_patterns": ["model.safetensors"]}]
@@ -341,7 +370,7 @@ def test_lora_is_merged_into_the_original_model_and_the_merged_dir_served(sga, h
 
     assert isinstance(result, GrpoGenerationOutput)
     assert result.is_finetune is True
-    (sampler,) = FakeSampler.instances
+    sampler = FakeSampler.instances[0]
     assert sampler.merged == {"base": ORIGINAL, "adapter": SUBMISSION}
     assert sampler.args[0].endswith("merged")
     assert hub.snapshots == []
@@ -626,3 +655,82 @@ def test_context_limit_is_the_smallest_declared_length_of_the_text_config(sga):
     assert sga.context_limit({"max_position_embeddings": 4096, "seq_length": 2048}) == 2048
     assert sga.context_limit({"text_config": {"max_position_embeddings": 1024}, "max_position_embeddings": 9}) == 1024
     assert sga.context_limit({"hidden_size": 4}) is None
+
+
+def test_gpu_devices_follow_cuda_visible_devices_else_every_gpu(sga, monkeypatch):
+    assert sga.gpu_devices() == ["0", "1"]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2, 3")
+    assert sga.gpu_devices() == ["2", "3"]
+
+
+def test_an_engine_that_does_not_start_on_one_gpu_is_reported_as_a_load_failure(sga, hub, monkeypatch):
+    hub.repos[SUBMISSION] = full_model_files(config={**BASE_CONFIG, "hidden_act": "gelu"})
+    stopped = GrpoShardFailure(stage=GrpoShardStage.STOPPED, error="stopped because another engine failed", infra_error=False)
+    start = GrpoShardFailure(stage=GrpoShardStage.ENGINE_START, error="unsupported activation", infra_error=False)
+    monkeypatch.setattr(sga, "run_engine_shards", lambda jobs, devices: [stopped, start])
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert error == "model failed to load in vLLM: unsupported activation"
+
+
+def _shard_jobs(paths: list[str]) -> list[GrpoShardJob]:
+    requests = [GrpoGenerationRequest(row_index=i, sample_index=0, prompt_token_ids=[1], seed=10 + i) for i in range(2)]
+    return [
+        GrpoShardJob(
+            served_path=path,
+            tokenizer=ORIGINAL,
+            max_model_len=8,
+            settings=generation_settings(),
+            stop_token_ids=[7],
+            requests=requests,
+        )
+        for path in paths
+    ]
+
+
+@pytest.fixture
+def fake_shard_processes(sga, monkeypatch, tmp_path):
+    monkeypatch.setattr(sga, "run_engine_shards", sga.run_engine_shards.real)
+    monkeypatch.setattr(sga, "SHARD_MODULE", "tests.validator.evaluation.fake_engine_shard")
+    monkeypatch.setattr(sga.vcst, "GRPO_EVAL_SHARD_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(sga.tempfile, "TemporaryDirectory", lambda prefix: _KeptDir(tmp_path))
+    monkeypatch.chdir(Path(__file__).resolve().parents[3])
+    return tmp_path
+
+
+class _KeptDir:
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        return str(self.path)
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_engine_processes_run_one_per_device_and_return_in_job_order(sga, fake_shard_processes):
+    results = sga.run_engine_shards(_shard_jobs(["ok", "ok"]), ["4", "5"])
+
+    assert [type(result) for result in results] == [GrpoShardOutput, GrpoShardOutput]
+    assert [sample.text for sample in results[0].samples] == ["seed 10", "seed 11"]
+    devices = [(fake_shard_processes / f"shard-{i}.device").read_text() for i in range(2)]
+    assert devices == ["4", "5"]
+
+
+def test_the_first_engine_to_fail_stops_the_others(sga, fake_shard_processes):
+    started = time.monotonic()
+    hang, failed = sga.run_engine_shards(_shard_jobs(["hang", "fail"]), ["0", "1"])
+
+    assert time.monotonic() - started < 30
+    assert hang.stage == GrpoShardStage.STOPPED
+    assert (failed.stage, failed.error) == (GrpoShardStage.ENGINE_START, "no kernel for this")
+
+
+def test_an_engine_that_exits_without_output_is_a_generation_failure(sga, fake_shard_processes):
+    ok, crashed = sga.run_engine_shards(_shard_jobs(["ok", "crash"]), ["0", "1"])
+
+    assert isinstance(ok, GrpoShardOutput)
+    assert crashed.stage == GrpoShardStage.GENERATION
+    assert "without writing its output" in crashed.error

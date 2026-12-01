@@ -23,6 +23,7 @@ IMPORT_SCRIPT = f"""
 import sys
 import validator.evaluation.evaluators.grpo_absolute
 import validator.evaluation.grpo_generation
+import validator.evaluation.grpo_loops
 import validator.evaluation.grpo_rewards
 import validator.evaluation.grpo_scoring
 print(sorted(name for name in {FORBIDDEN_IMPORTS!r} if name in sys.modules))

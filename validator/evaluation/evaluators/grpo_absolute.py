@@ -7,8 +7,9 @@ ORIGINAL_MODEL, written under GRPO_BASE_REFERENCE_RESULT_KEY).
 Per repo: GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt (single_grpo_absolute.py, one process per repo, killed
 after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS), the text after each sample's last </think> (or the whole sample) graded by
 every reward function in worker processes, then the result: eval_loss is the mean sample score (higher is better),
-per_example_losses is 1 - each prompt's mean sample score, with the eval-set fingerprint and the `grpo` report. No
-cross-repo normalisation, no KL step. How weights and out-of-range rewards are handled: grpo_scoring.
+per_example_losses is 1 - each prompt's mean sample score, with the eval-set fingerprint and the `grpo` report. A sample
+the loop rule stopped during generation is not graded and scores 0 (grpo_scoring). No cross-repo normalisation, no KL
+step. How weights and out-of-range rewards are handled: grpo_scoring.
 
 The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
 nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
@@ -61,6 +62,7 @@ from validator.evaluation.grpo_scoring import aggregate
 from validator.evaluation.grpo_scoring import build_report
 from validator.evaluation.grpo_scoring import grpo_eval_set_fingerprint
 from validator.evaluation.grpo_scoring import normalised_weights
+from validator.evaluation.grpo_scoring import zero_looped_rewards
 
 
 logger = get_logger(__name__)
@@ -180,20 +182,27 @@ def evaluate_repo(
         return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of samples for {repo}"}
 
     answers = [[answer_text(sample.text) for sample in samples] for samples in outcome.samples]
+    looped = [[sample.looped for sample in samples] for samples in outcome.samples]
+    # A looped sample scores 0 whatever its text holds; it is handed to the functions as "" (as the self-test grades)
+    # only so every chunk keeps its shape, and its rewards are then replaced.
+    graded = [
+        [("" if is_looped else answer) for answer, is_looped in zip(row, row_looped)] for row, row_looped in zip(answers, looped)
+    ]
     try:
-        raw_rewards = grade(_chunks(answers, _parsed_extra_data(rows, dataset_type)))
+        raw_rewards = grade(_chunks(graded, _parsed_extra_data(rows, dataset_type)))
     except RewardFunctionFailed as e:
         # The task's function failed on this repo's answers: the task's fault, not the submission's.
         logger.error(f"Grading {repo} failed in the task's reward function (evaluation error, not the miner's): {e}")
         return {EVALUATION_ERROR_RESULT_KEY: f"task reward function failed while grading {repo}: {e}"}
 
     names = [function.name for function in loaded]
-    score = aggregate(raw_rewards, names, [function.weight for function in loaded])
+    score = aggregate(zero_looped_rewards(raw_rewards, looped), names, [function.weight for function in loaded])
     report = build_report(
         n_prompts=len(rows),
         settings=settings,
         capped=[sample.capped for samples in outcome.samples for sample in samples],
-        answers=[answer for row_answers in answers for answer in row_answers],
+        looped=[is_looped for row_looped in looped for is_looped in row_looped],
+        texts=[sample.text for samples in outcome.samples for sample in samples],
         clipped_reward_rate=score.clipped_reward_rate,
     )
     fingerprint = grpo_eval_set_fingerprint(
@@ -201,7 +210,8 @@ def evaluate_repo(
     )
     logger.info(
         f"{repo}: mean sample score {score.eval_loss:.4f} over {len(rows)} prompts x {expected}, "
-        f"capped {report.capped_rate:.1%}, empty answers {report.empty_answer_rate:.1%}"
+        f"capped {report.capped_rate:.1%}, looped {report.loop_rate:.1%}, "
+        f"capped while still reasoning {report.capped_while_thinking_rate:.1%}"
     )
     if score.clipped_rewards:
         logger.warning(

@@ -51,6 +51,16 @@ GRPO_EVAL_SKIP_SPECIAL_TOKENS = False
 # of the eval-set fingerprint, so changing the rule changes the fingerprint.
 GRPO_EVAL_SEED_RULE = "int(sha256(f'{seed_key}:{row_index}:{sample_index}').hexdigest()[:12], 16)"
 GRPO_EVAL_SEED_HEX_CHARS = 12
+# The loop rule, part of the scoring rules and of the eval-set fingerprint (GrpoGenerationSettings.loop_stop): a sample
+# is stopped, and scores 0, as soon as the same GRPO_EVAL_LOOP_NGRAM_TOKENS-token sequence has appeared
+# GRPO_EVAL_LOOP_REPEATS times in its output (grpo_loops). The same rule for every model: a sample that repeats itself
+# verbatim is penalised even if it might have recovered. Calibrated on 9,000 samples of MiMo-V2.6-Distill-Qwen-9B on the
+# math task (1,000 at a 32k cap, 8,000 at 8k): it fires on 8 of the 10 32k samples whose capped tail repeats itself,
+# on 2.2% of all 32k samples and 0.2% of the 8k ones, and on 6 of 1,473 correct samples (formula-heavy answers that
+# restate the same expression). Shorter sequences or fewer repeats stop much ordinary long reasoning (16 tokens x 4
+# repeats would stop 44% of correct 32k samples). Most capped samples are not verbatim loops, so it saves little time.
+GRPO_EVAL_LOOP_NGRAM_TOKENS = 48
+GRPO_EVAL_LOOP_REPEATS = 10
 # Reasoning tags. Reward functions grade the text after the LAST close tag, or the whole completion when it has none
 # (grpo_generation.answer_text), the content service's rule for the training rollouts.
 GRPO_REASONING_OPEN_TAG = "<think>"
@@ -75,6 +85,13 @@ GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
 GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1800
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
+# GPUs per GRPO absolute-scoring evaluation, used data parallel: one full engine per GPU (a 9B model fits one H100 with
+# room for the KV cache), the prompts split between them. Generation is decode-bound and the requests are independent,
+# so two engines halve the wall time where tensor parallel would buy far less; 500 prompts x 4 samples at a 32k cap take
+# about 7 h on one H100.
+GRPO_EVAL_GPU_COUNT = 2
+# How often the generation subprocess checks its engine processes; the first to fail stops the others.
+GRPO_EVAL_SHARD_POLL_SECONDS = 5
 # Results-file key the base model's result is written under when GRPO_SCORE_BASE_MODEL=1, next to the repos' results.
 GRPO_BASE_REFERENCE_RESULT_KEY = "grpo_base_reference"
 # Task-type string the absolute GRPO evaluation reports to the remote backends. It differs from "grpo" so Runpod's
@@ -90,6 +107,13 @@ GRPO_VLLM_LOAD_FORMAT = "safetensors"
 # No sampling defaults or stop tokens from a submission's generation_config.json; stop tokens come from the original
 # model (grpo_vllm.original_stop_token_ids).
 GRPO_VLLM_GENERATION_CONFIG = "vllm"
+# Off: the prompts are short and samples share only their prompt, so there is little to reuse, and on the hybrid
+# (linear-attention) Qwen3.5 architecture vLLM's prefix caching runs in "align" mode, which cost throughput and KV
+# space. Measured on MiMo-V2.6-Distill-Qwen-9B, 1x H100, 600 requests at a 4k cap: 5,685 vs 4,933 tokens/s and 1.17 M
+# vs 0.94 M tokens of KV cache. Caching changes no sampling rule, so it is not part of the eval-set fingerprint.
+GRPO_VLLM_ENABLE_PREFIX_CACHING = False
+# How often each engine logs its progress (requests finished, tokens/s): vLLM's own progress bar and stats are off.
+GRPO_VLLM_PROGRESS_LOG_SECONDS = 300
 GRPO_VLLM_SEED = 0
 
 BASILICA_GPU_MODELS = ["A100"]
@@ -124,6 +148,10 @@ QUANT_REFERENCE_EXTRA_SKUS = (
 QUANT_REFERENCE_ALLOWED_SKUS = QUANT_EVAL_ALLOWED_SKUS + QUANT_REFERENCE_EXTRA_SKUS
 QUANT_REFERENCE_GPU_MODELS = ["H100", "A100"]
 QUANT_REFERENCE_RUNPOD_INSTANCE_TYPES = [sku.runpod_gpu_type for sku in QUANT_REFERENCE_ALLOWED_SKUS]
+# GRPO absolute-scoring evals run on the quant evals' H100 family (SXM or PCIe, neither preferred): the wall-time
+# budget (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS) is sized on H100 throughput, and a slower GPU would run past it.
+GRPO_EVAL_GPU_MODELS = QUANT_EVAL_GPU_MODELS
+GRPO_EVAL_RUNPOD_INSTANCE_TYPES = QUANT_EVAL_RUNPOD_INSTANCE_TYPES
 QUANT_VLLM_MAX_NUM_SEQS = 1
 QUANT_VLLM_LOGPROBS_MODE = "raw_logprobs"
 QUANT_VLLM_SEED = 0

@@ -544,6 +544,9 @@ async def run_evaluation_basilica_grpo_absolute(
 ) -> DockerEvaluationResults:
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
+    Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
+    (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
+
     A deployment that fails, or a results file without the repo's entry, is an evaluation error (re-queued), never a
     score. A result without the per-prompt vector, the fingerprint or the `grpo` report is the repo's failed evaluation.
     """
@@ -582,7 +585,8 @@ async def run_evaluation_basilica_grpo_absolute(
         source=create_basilica_eval_runner_source(command, CONTAINER_EVAL_RESULTS_PATH),
         build_env_for_repo=build_env_for_repo,
         gpu_count=max(1, num_gpus),
-        gpu_models=vcst.BASILICA_GPU_MODELS,
+        gpu_models=vcst.GRPO_EVAL_GPU_MODELS,
+        runpod_instance_types=vcst.GRPO_EVAL_RUNPOD_INSTANCE_TYPES,
         min_gpu_memory_gb=vcst.BASILICA_SGLANG_MIN_GPU_MEMORY_GB,
         storage=False,
         task_id=task_id,

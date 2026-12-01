@@ -6,6 +6,10 @@ Reads a GrpoGenerationJob and writes a GrpoGenerationOutput, or a GrpoGeneration
 submission is merged into the original model on disk first and the merged directory is served. Grading is not done
 here: evaluators/grpo_absolute.py grades the samples once this process has exited.
 
+The GPUs are used data parallel: one full engine per GPU (evaluators/grpo_engine_shard.py, one process each), the rows
+dealt between them (grpo_generation.shard_requests) and the samples merged back in request order. Every request keeps
+the seed it has in the whole evaluation, so the samples do not depend on how many GPUs there are.
+
 Whose fault a failure is. The miner is charged only for properties of the submission:
 
 - the repo cannot be listed or downloaded because the hub refused it (missing, gated, a missing file), its config.json
@@ -26,8 +30,10 @@ import gc
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -47,17 +53,25 @@ from transformers import AutoConfig
 from transformers import AutoModelForCausalLM
 from transformers import AutoTokenizer
 
+import validator.evaluation.constants as vcst
 from core.logging import get_logger
 from validator.evaluation.errors import describe_error
 from validator.evaluation.errors import is_infra_error
 from validator.evaluation.grpo_generation import GrpoGenerationFailure
 from validator.evaluation.grpo_generation import GrpoGenerationJob
 from validator.evaluation.grpo_generation import GrpoGenerationOutput
+from validator.evaluation.grpo_generation import GrpoGenerationRequest
+from validator.evaluation.grpo_generation import GrpoSample
+from validator.evaluation.grpo_generation import GrpoShardFailure
+from validator.evaluation.grpo_generation import GrpoShardJob
+from validator.evaluation.grpo_generation import GrpoShardOutput
+from validator.evaluation.grpo_generation import GrpoShardStage
 from validator.evaluation.grpo_generation import chat_template_sha256
 from validator.evaluation.grpo_generation import generation_requests
 from validator.evaluation.grpo_generation import group_samples
+from validator.evaluation.grpo_generation import merge_shards
 from validator.evaluation.grpo_generation import render_prompt
-from validator.evaluation.grpo_vllm import VllmSampler
+from validator.evaluation.grpo_generation import shard_requests
 from validator.evaluation.grpo_vllm import original_stop_token_ids
 from validator.evaluation.model_checks import model_is_a_finetune
 
@@ -106,6 +120,8 @@ SAFETENSORS_LENGTH_PREFIX_BYTES = 8
 SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
 SAFETENSORS_METADATA_KEY = "__metadata__"
 MAX_REPORTED_NAMES = 5
+SHARD_MODULE = "validator.evaluation.evaluators.grpo_engine_shard"
+CUDA_VISIBLE_DEVICES_ENV = "CUDA_VISIBLE_DEVICES"
 
 T = TypeVar("T")
 
@@ -384,6 +400,103 @@ def _model_to_serve(job: GrpoGenerationJob, original_config: dict, max_model_len
         raise SubmissionUnusable(f"LoRA adapter could not be merged: {describe_error(e)}") from e
 
 
+def gpu_devices() -> list[str | None]:
+    """The GPUs to run one engine on each: CUDA_VISIBLE_DEVICES as given, else every GPU torch sees, else one engine
+    with the environment as it is."""
+    visible = os.environ.get(CUDA_VISIBLE_DEVICES_ENV, "").strip()
+    if visible:
+        return [device.strip() for device in visible.split(",") if device.strip()]
+    count = torch.cuda.device_count()
+    return [str(index) for index in range(count)] if count else [None]
+
+
+def run_engine_shards(jobs: list[GrpoShardJob], devices: list[str | None]) -> list[GrpoShardOutput | GrpoShardFailure]:
+    """Run each job in its own engine process on its device, all at once. Results in job order.
+
+    The first engine to fail (an exit without a GrpoShardOutput) stops the others: their GPUs would only finish work
+    that can no longer be used. A process that exits without writing its output, or is stopped that way, is a
+    generation failure of ours; the failure that stopped the run is reported, the stopped ones are not.
+    """
+    with tempfile.TemporaryDirectory(prefix="grpo-shards-") as work_dir:
+        outputs = [Path(work_dir) / f"shard-{index}.json" for index in range(len(jobs))]
+        processes = []
+        for index, (job, device) in enumerate(zip(jobs, devices, strict=True)):
+            job_path = Path(work_dir) / f"job-{index}.json"
+            job_path.write_text(job.model_dump_json())
+            env = dict(os.environ)
+            if device is not None:
+                env[CUDA_VISIBLE_DEVICES_ENV] = device
+            command = [sys.executable, "-m", SHARD_MODULE, str(job_path), str(outputs[index])]
+            processes.append(subprocess.Popen(command, env=env))
+
+        results: list[GrpoShardOutput | GrpoShardFailure | None] = [None] * len(jobs)
+        failed = False
+        try:
+            while not failed and any(result is None for result in results):
+                for index, process in enumerate(processes):
+                    if results[index] is not None or process.poll() is None:
+                        continue
+                    results[index] = _shard_result(outputs[index], process.returncode)
+                    failed = failed or isinstance(results[index], GrpoShardFailure)
+                if not failed and any(result is None for result in results):
+                    time.sleep(vcst.GRPO_EVAL_SHARD_POLL_SECONDS)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        stopped = GrpoShardFailure(stage=GrpoShardStage.STOPPED, error="stopped because another engine failed", infra_error=False)
+        return [stopped if result is None else result for result in results]
+
+
+def _shard_result(output: Path, returncode: int) -> GrpoShardOutput | GrpoShardFailure:
+    if not output.exists():
+        return GrpoShardFailure(
+            stage=GrpoShardStage.GENERATION,
+            error=f"engine process exited with status {returncode} without writing its output",
+            infra_error=False,
+        )
+    text = output.read_text()
+    try:
+        return GrpoShardOutput.model_validate_json(text)
+    except ValueError:
+        return GrpoShardFailure.model_validate_json(text)
+
+
+def generate_on_gpus(
+    model_path: str,
+    original_model: str,
+    max_model_len: int,
+    requests: list[GrpoGenerationRequest],
+    job: GrpoGenerationJob,
+    stop_token_ids: list[int],
+) -> list[GrpoSample] | GrpoShardFailure:
+    """Every request's sample, in request order, generated by one engine per GPU; or the failure that stopped them."""
+    devices = gpu_devices()
+    shards = shard_requests(requests, len(devices))
+    jobs = [
+        GrpoShardJob(
+            served_path=model_path,
+            tokenizer=original_model,
+            max_model_len=max_model_len,
+            settings=job.settings,
+            stop_token_ids=stop_token_ids,
+            requests=shard,
+        )
+        for shard in shards
+    ]
+    logger.info(f"Generating {len(requests)} samples of {job.repo} on {len(jobs)} engine(s), devices {devices[: len(jobs)]}")
+    results = run_engine_shards(jobs, devices[: len(jobs)])
+    failures = [result for result in results if isinstance(result, GrpoShardFailure) and result.stage != GrpoShardStage.STOPPED]
+    if failures:
+        # An engine that did not start says whether the submission loads; it is reported before a generation failure.
+        return min(failures, key=lambda failure: failure.stage != GrpoShardStage.ENGINE_START)
+    try:
+        return merge_shards(requests, shards, [result.samples for result in results])
+    except ValueError as e:
+        return GrpoShardFailure(stage=GrpoShardStage.GENERATION, error=str(e), infra_error=False)
+
+
 def generate(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFailure:
     # The original model's tokenizer, generation config and config are ours: any failure reading them is an evaluation
     # error.
@@ -421,25 +534,22 @@ def generate(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFai
             logger.error(f"Could not fetch {job.repo}: {e}", exc_info=True)
             return GrpoGenerationFailure(error=describe_error(e), evaluation_error=True)
 
-        try:
-            sampler = VllmSampler(model.path, job.original_model, max_model_len, max(1, torch.cuda.device_count()))
-        except Exception as e:
-            logger.error(f"vLLM failed to load {job.repo} from {model.path}: {e}", exc_info=True)
-            # The weights are already on disk and checked. A fine-tune has the original's architecture, so its
-            # memory needs are the original's: an engine that will not start on it (OOM, an engine-core crash) is ours.
-            # One that is not a fine-tune can fail for its own differences, and that is the submission's.
-            evaluation_error = is_infra_error(e) or job.repo == job.original_model or model.is_finetune
-            return GrpoGenerationFailure(
-                error=f"model failed to load in vLLM: {describe_error(e)}", evaluation_error=evaluation_error
-            )
-
-        # Generating from a model that loaded fails for reasons of ours (memory, the engine), not the submission's.
         requests = generation_requests(prompts, job.seed_key, settings.samples_per_prompt)
-        try:
-            samples = sampler.generate(requests, settings, stop_token_ids)
-        except Exception as e:
-            logger.error(f"Generation failed for {job.repo}: {e}", exc_info=True)
-            return GrpoGenerationFailure(error=describe_error(e), evaluation_error=True)
+        outcome = generate_on_gpus(model.path, job.original_model, max_model_len, requests, job, stop_token_ids)
+        if isinstance(outcome, GrpoShardFailure):
+            if outcome.stage == GrpoShardStage.ENGINE_START:
+                logger.error(f"vLLM failed to load {job.repo} from {model.path}: {outcome.error}")
+                # The weights are already on disk and checked. A fine-tune has the original's architecture, so its
+                # memory needs are the original's: an engine that will not start on it (OOM, an engine-core crash) is
+                # ours. One that is not a fine-tune can fail for its own differences, and that is the submission's.
+                evaluation_error = outcome.infra_error or job.repo == job.original_model or model.is_finetune
+                return GrpoGenerationFailure(
+                    error=f"model failed to load in vLLM: {outcome.error}", evaluation_error=evaluation_error
+                )
+            # Generating from a model that loaded fails for reasons of ours (memory, the engine), not the submission's.
+            logger.error(f"Generation failed for {job.repo}: {outcome.error}")
+            return GrpoGenerationFailure(error=outcome.error, evaluation_error=True)
+        samples = outcome
 
     return GrpoGenerationOutput(
         is_finetune=model.is_finetune,

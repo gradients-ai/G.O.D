@@ -4,6 +4,14 @@ from pydantic import BaseModel
 from pydantic import Field
 
 
+class GrpoLoopRule(BaseModel):
+    """A sample is stopped, and scores 0, as soon as the same ngram_tokens-token sequence has appeared `repeats` times in
+    its output (occurrences may overlap). Applied to the generated token ids as they are produced."""
+
+    ngram_tokens: int = Field(..., ge=1)
+    repeats: int = Field(..., ge=2)
+
+
 class GrpoGenerationSettings(BaseModel):
     """How every sample was generated. Its canonical JSON is part of the eval-set fingerprint."""
 
@@ -15,6 +23,8 @@ class GrpoGenerationSettings(BaseModel):
     enable_thinking: bool
     skip_special_tokens: bool
     seed_rule: str
+    # None: no sample is stopped for looping (results scored before the rule existed).
+    loop_stop: GrpoLoopRule | None = None
 
 
 class GrpoEvalReport(BaseModel):
@@ -23,13 +33,17 @@ class GrpoEvalReport(BaseModel):
     n_prompts: int = Field(..., ge=0)
     samples_per_prompt: int = Field(..., ge=1)
     capped_rate: float = Field(..., ge=0, le=1, description="Share of samples that stopped at the token cap")
-    empty_answer_rate: float = Field(
-        ...,
+    loop_rate: float = Field(
+        default=0.0,
         ge=0,
         le=1,
-        description=(
-            "Share of samples whose graded text (after the last </think>, or the whole completion) is empty or whitespace"
-        ),
+        description="Share of samples stopped by the loop rule (generation.loop_stop), each scored 0",
+    )
+    capped_while_thinking_rate: float = Field(
+        default=0.0,
+        ge=0,
+        le=1,
+        description="Share of samples that hit the token cap still reasoning: no reasoning close tag in the completion",
     )
     clipped_reward_rate: float = Field(
         default=0.0,

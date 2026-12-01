@@ -65,7 +65,7 @@ def _complete_result(eval_loss: float) -> dict:
             "n_prompts": 1,
             "samples_per_prompt": 4,
             "capped_rate": 0.0,
-            "empty_answer_rate": 0.0,
+            "capped_while_thinking_rate": 0.0,
             "generation": generation_settings().model_dump(),
         },
     }
@@ -157,6 +157,34 @@ async def test_absolute_scoring_runs_the_new_evaluator_per_repo_without_normalis
     # Absolute scores: what each repo scored, not a share of the best one.
     assert {repo: result.eval_loss for repo, result in results.results.items()} == {REPO: 0.75, OTHER: 0.25}
     assert results.results[REPO].grpo.samples_per_prompt == 4
+
+
+@pytest.mark.asyncio
+async def test_absolute_scoring_is_pinned_to_the_h100_family_with_the_gpus_it_was_given(monkeypatch):
+    raw = {REPO: {REPO: _complete_result(0.75)}, OTHER: {OTHER: _complete_result(0.25)}}
+
+    _, captured, _, _ = await _dispatch(monkeypatch, raw, absolute_scoring=True)
+
+    assert captured["gpu_count"] == 2
+    assert captured["gpu_models"] == vcst.GRPO_EVAL_GPU_MODELS == ["H100"]
+    assert captured["runpod_instance_types"] == vcst.GRPO_EVAL_RUNPOD_INSTANCE_TYPES
+    assert set(captured["runpod_instance_types"]) == {"NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"}
+
+
+def test_runpod_plan_for_an_absolute_grpo_eval_asks_for_two_h100s_of_the_allowed_skus():
+    plan = runpod._build_service_plan(
+        run_name="grpo-eval",
+        image=docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE,
+        source="pass",
+        env={},
+        gpu_count=vcst.GRPO_EVAL_GPU_COUNT,
+        gpu_models=vcst.GRPO_EVAL_GPU_MODELS,
+        instance_types=vcst.GRPO_EVAL_RUNPOD_INSTANCE_TYPES,
+    )
+
+    configuration = plan["plan"]["run_spec"]["configuration"]
+    assert configuration["resources"]["gpu"] == {"name": ["H100"], "count": {"min": 2, "max": 2}}
+    assert configuration["instance_types"] == vcst.GRPO_EVAL_RUNPOD_INSTANCE_TYPES
 
 
 @pytest.mark.asyncio

@@ -137,10 +137,37 @@ def test_scalar_is_the_mean_sample_score_and_the_vector_one_minus_the_prompt_mea
     assert (report["n_prompts"], report["samples_per_prompt"]) == (2, 4)
     # The capped sample was cut off inside its reasoning block: it is graded on its whole text, which is not empty.
     assert report["capped_rate"] == pytest.approx(1 / 8)
-    assert report["empty_answer_rate"] == 0.0
+    # The capped sample never closed its reasoning block.
+    assert report["capped_while_thinking_rate"] == pytest.approx(1 / 8)
     assert report["clipped_reward_rate"] == 0.0
+    assert report["loop_rate"] == 0.0
     assert "vector_withheld_reason" not in report
     assert report["generation"]["enable_thinking"] is True
+
+
+def test_a_looped_sample_scores_zero_even_with_the_right_answer_and_is_reported():
+    looped = GrpoSample(text="<think>working</think>The answer is 10", capped=False, looped=True)
+    samples = [[_sample("10"), _sample("10"), looped, looped], [_sample("11"), _sample("0"), _sample("0"), _sample("0")]]
+
+    result, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(samples))
+
+    assert result["eval_loss"] == pytest.approx(3 / 8)
+    assert result["per_example_losses"] == pytest.approx([1 - 2 / 4, 1 - 1 / 4])
+    assert result["final_raw_rewards"] == {"reward_func_0_weight_1.00": pytest.approx(3 / 8)}
+    assert result["final_weighted_rewards"] == {"reward_func_0_weight_1.00": pytest.approx(3 / 8)}
+    assert result["grpo"]["loop_rate"] == pytest.approx(2 / 8)
+    assert result["grpo"]["capped_rate"] == 0.0
+    assert result["grpo"]["generation"]["loop_stop"] == {
+        "ngram_tokens": vcst.GRPO_EVAL_LOOP_NGRAM_TOKENS,
+        "repeats": vcst.GRPO_EVAL_LOOP_REPEATS,
+    }
+
+
+def test_a_looped_sample_scores_zero_under_a_reward_that_pays_for_any_text():
+    result, _ = _evaluate(_dataset_type((DOUBLE_FN, 1.0)), _output([[GrpoSample(text="x", capped=False, looped=True)] * 4] * 2))
+
+    assert result["eval_loss"] == 0.0
+    assert result["grpo"]["loop_rate"] == 1.0
 
 
 def test_result_parses_and_passes_the_dispatchers_completeness_check():
@@ -229,7 +256,7 @@ def test_whether_the_prompt_opened_the_reasoning_block_does_not_change_what_is_g
 
     # Row 0 never closed a block: graded on its whole text.
     assert opened["per_example_losses"] == not_opened["per_example_losses"] == [0.0, 0.0]
-    assert opened["grpo"]["empty_answer_rate"] == 0.0
+    assert opened["grpo"]["capped_while_thinking_rate"] == 0.5
 
 
 def test_a_box_written_in_unfinished_reasoning_counts_with_the_math_reward(monkeypatch):
@@ -496,7 +523,7 @@ def test_incomplete_results_are_failed_evaluations():
         "n_prompts": 1,
         "samples_per_prompt": 4,
         "capped_rate": 0.0,
-        "empty_answer_rate": 0.0,
+        "capped_while_thinking_rate": 0.0,
         "generation": grpo_absolute.generation_settings().model_dump(),
     }
     raw = {

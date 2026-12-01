@@ -9,6 +9,7 @@ import validator.db.sql.nodes as nodes_sql
 import validator.db.sql.tasks as tasks_sql
 import validator.db.sql.tournament_seeds as seeds_sql
 import validator.db.sql.tournaments as tournament_sql
+import validator.evaluation.constants as vcst
 import validator.infrastructure.cache_policy as cache_cst
 import validator.lifecycle.boss_seed_eval as boss_seed_eval
 import validator.lifecycle.constants as lifecycle_cst
@@ -758,6 +759,10 @@ async def _run_and_cleanup(
 
 
 def compute_required_gpus(task: RawTask) -> int:
+    """GPUs one evaluation deployment of the task gets, and reserves against EVAL_MAX_GPUS. A GRPO task scored per
+    model always gets GRPO_EVAL_GPU_COUNT: its evaluator runs one engine per GPU, data parallel."""
+    if is_absolutely_scored_grpo(task):
+        return vcst.GRPO_EVAL_GPU_COUNT
     model = task.model_id
     num_params = task.model_params_count
     if not num_params:
