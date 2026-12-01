@@ -23,7 +23,7 @@ class GrpoGenerationSettings(BaseModel):
     enable_thinking: bool
     skip_special_tokens: bool
     seed_rule: str
-    # None: no sample is stopped for looping (results scored before the rule existed).
+    # None: no sample is stopped for looping; generation_settings sets the rule (GRPO_EVAL_LOOP_*).
     loop_stop: GrpoLoopRule | None = None
 
 

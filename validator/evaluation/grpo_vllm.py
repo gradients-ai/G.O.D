@@ -35,6 +35,10 @@ from validator.evaluation.grpo_loops import LoopDetector
 logger = get_logger(__name__)
 
 FINISH_REASON_LENGTH = "length"
+FINISH_REASON_STOP = "stop"
+# The only ways a sample legitimately ends: a stop token, or the token cap. Anything else (an abort, an engine error)
+# is the engine failing, never an answer: the sample is not scored, the generation fails as ours.
+SAMPLE_FINISH_REASONS = frozenset({FINISH_REASON_STOP, FINISH_REASON_LENGTH})
 
 
 def original_stop_token_ids(original_model: str, token: str | None) -> list[int]:
@@ -118,6 +122,10 @@ class VllmSampler:
                     text = self.tokenizer.decode(kept, skip_special_tokens=settings.skip_special_tokens)
                     samples[request_id] = GrpoSample(text=text, capped=False, looped=True, n_tokens=stop)
                 elif output.finished:
+                    if completion.finish_reason not in SAMPLE_FINISH_REASONS:
+                        raise RuntimeError(
+                            f"the engine ended request {request_id} with finish reason {completion.finish_reason!r}"
+                        )
                     samples[request_id] = GrpoSample(
                         text="".join(texts[request_id]),
                         capped=completion.finish_reason == FINISH_REASON_LENGTH,

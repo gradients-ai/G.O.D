@@ -60,14 +60,25 @@ BASE_TENSORS = {
 PROMPTS = ["what is two plus two", "reason about it"]
 
 
-def safetensors_bytes(tensors: dict[str, tuple[str, list[int]]]) -> bytes:
-    header, offset = {}, 0
+def safetensors_bytes(tensors: dict[str, tuple[str, list[int]]], data: dict[str, bytes] | None = None) -> bytes:
+    """Zero-filled tensors, except those given their raw bytes in data."""
+    header, offset, body = {}, 0, b""
     for name, (dtype, shape) in tensors.items():
         length = DTYPE_BYTES[dtype] * math.prod(shape)
         header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + length]}
+        chunk = (data or {}).get(name, b"\0" * length)
+        assert len(chunk) == length
+        body += chunk
         offset += length
     raw = json.dumps(header).encode()
-    return len(raw).to_bytes(8, "little") + raw + b"\0" * offset
+    return len(raw).to_bytes(8, "little") + raw + body
+
+
+def with_one_value(dtype: str, shape: list[int], value: bytes) -> bytes:
+    """A tensor's raw bytes: zeros with value (one element, little-endian) in the middle."""
+    width = DTYPE_BYTES[dtype]
+    count = math.prod(shape)
+    return b"\0" * (width * (count // 2)) + value + b"\0" * (width * (count - count // 2 - 1))
 
 
 def _response(status: int) -> requests.Response:
@@ -182,30 +193,48 @@ class FakeAutoTokenizer:
 
 
 class FakeMerged:
-    def __init__(self, base, adapter):
-        self.base, self.adapter = base, adapter
+    """Saves the original's model tensors (no MTP layers) as a merge would, or what the test sets in ``tensors``/``data``."""
+
+    tensors: dict | None = None
+    data: dict[str, bytes] | None = None
+    save_error: BaseException | None = None
+
+    def __init__(self, base, adapter, revision):
+        self.base, self.adapter, self.revision = base, adapter, revision
 
     def merge_and_unload(self):
         return self
 
     def save_pretrained(self, path, safe_serialization):
+        if FakeMerged.save_error:
+            raise FakeMerged.save_error
         Path(path).mkdir(parents=True)
-        (Path(path) / "merged.json").write_text(json.dumps({"base": self.base.name, "adapter": self.adapter}))
+        (Path(path) / "merged.json").write_text(
+            json.dumps({"base": self.base.name, "adapter": self.adapter, "revision": self.revision})
+        )
+        files = full_model_files(tensors=FakeMerged.tensors)
+        (Path(path) / "config.json").write_bytes(files["config.json"])
+        weights = {n: spec for n, spec in (FakeMerged.tensors or BASE_TENSORS).items() if not n.startswith("mtp.")}
+        (Path(path) / "model.safetensors").write_bytes(safetensors_bytes(weights, FakeMerged.data))
 
 
 class FakePeftModel:
     error: BaseException | None = None
 
     @classmethod
-    def from_pretrained(cls, base, repo, token=None):
+    def from_pretrained(cls, base, repo, revision=None, token=None):
         if cls.error:
             raise cls.error
-        return FakeMerged(base, repo)
+        return FakeMerged(base, repo, revision)
 
 
 class FakeAutoModel:
+    error: BaseException | None = None
+
     @classmethod
     def from_pretrained(cls, name, **kwargs):
+        if cls.error:
+            raise cls.error
         return SimpleNamespace(name=name)
 
 
@@ -277,6 +306,10 @@ def sga(monkeypatch, hub):
     monkeypatch.setattr(FakeAutoConfig, "fail_for", set())
     monkeypatch.setattr(FakeAutoTokenizer, "error", None)
     monkeypatch.setattr(FakePeftModel, "error", None)
+    monkeypatch.setattr(FakeAutoModel, "error", None)
+    monkeypatch.setattr(FakeMerged, "tensors", None)
+    monkeypatch.setattr(FakeMerged, "data", None)
+    monkeypatch.setattr(FakeMerged, "save_error", None)
     monkeypatch.setattr(FakeSampler, "instances", [])
     monkeypatch.setattr(FakeSampler, "start_error", None)
     monkeypatch.setattr(FakeSampler, "generate_error", None)
@@ -371,7 +404,8 @@ def test_lora_is_merged_into_the_original_model_and_the_merged_dir_served(sga, h
     assert isinstance(result, GrpoGenerationOutput)
     assert result.is_finetune is True
     sampler = FakeSampler.instances[0]
-    assert sampler.merged == {"base": ORIGINAL, "adapter": SUBMISSION}
+    # The adapter is fetched at the listed revision, so the merge serves the commit that was checked.
+    assert sampler.merged == {"base": ORIGINAL, "adapter": SUBMISSION, "revision": SHA}
     assert sampler.args[0].endswith("merged")
     assert hub.snapshots == []
 
@@ -383,6 +417,124 @@ def test_lora_that_cannot_be_merged_is_the_miners(sga, hub, monkeypatch):
     evaluation_error, error = failure(sga.generate(job()))
     assert evaluation_error is False
     assert "LoRA adapter could not be merged" in error
+
+
+@pytest.mark.parametrize(
+    "stage, exception",
+    [
+        pytest.param("base", OSError("original model shard is corrupt"), id="original-model-load"),
+        pytest.param("save", OSError(28, "No space left on device"), id="save-merged-enospc"),
+    ],
+)
+def test_lora_merge_failures_of_ours_are_evaluation_errors(sga, hub, monkeypatch, stage, exception):
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}"}
+    if stage == "base":
+        monkeypatch.setattr(FakeAutoModel, "error", exception)
+    else:
+        monkeypatch.setattr(FakeMerged, "save_error", exception)
+
+    evaluation_error, _ = failure(sga.generate(job()))
+    assert evaluation_error is True
+    assert FakeSampler.instances == []
+
+
+def test_lora_adapter_outage_is_an_evaluation_error(sga, hub, monkeypatch):
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}"}
+    monkeypatch.setattr(FakePeftModel, "error", HfHubHTTPError("503", response=_response(503)))
+
+    assert failure(sga.generate(job()))[0] is True
+
+
+BF16_NAN = (0x7FC0).to_bytes(2, "little")
+BF16_INF = (0x7F80).to_bytes(2, "little")
+F32_NAN = (0x7FC00000).to_bytes(4, "little")
+BF16_LARGEST_FINITE = (0x7F7F).to_bytes(2, "little")
+UP_PROJ = "model.layers.0.mlp.up_proj.weight"
+
+
+def test_lora_merging_into_non_finite_weights_is_the_miners(sga, hub, monkeypatch):
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}"}
+    monkeypatch.setattr(FakeMerged, "data", {UP_PROJ: with_one_value("BF16", [6, 4], BF16_NAN)})
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "NaN or infinite" in error and UP_PROJ in error
+    assert FakeSampler.instances == []
+
+
+def test_merged_model_missing_a_tensor_is_ours(sga, hub, monkeypatch):
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}"}
+    monkeypatch.setattr(FakeMerged, "tensors", {n: s for n, s in BASE_TENSORS.items() if n != UP_PROJ})
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is True
+    assert UP_PROJ in error
+
+
+@pytest.mark.parametrize(
+    "tensors, data",
+    [
+        pytest.param(BASE_TENSORS, {UP_PROJ: with_one_value("BF16", [6, 4], BF16_NAN)}, id="bf16-nan"),
+        pytest.param(BASE_TENSORS, {UP_PROJ: with_one_value("BF16", [6, 4], BF16_INF)}, id="bf16-inf"),
+        pytest.param({**BASE_TENSORS, UP_PROJ: ("F32", [6, 4])}, {UP_PROJ: with_one_value("F32", [6, 4], F32_NAN)}, id="f32-nan"),
+    ],
+)
+def test_full_submission_with_non_finite_weights_is_the_miners(sga, hub, tensors, data):
+    weights = {n: s for n, s in tensors.items() if not n.startswith("mtp.")}
+    hub.repos[SUBMISSION] = _unusable({"model.safetensors": safetensors_bytes(weights, data)})
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "NaN or infinite" in error and UP_PROJ in error
+    assert FakeSampler.instances == []
+
+
+def test_largest_finite_weight_is_accepted(sga, hub):
+    weights = {n: s for n, s in BASE_TENSORS.items() if not n.startswith("mtp.")}
+    data = {UP_PROJ: with_one_value("BF16", [6, 4], BF16_LARGEST_FINITE)}
+    hub.repos[SUBMISSION] = _unusable({"model.safetensors": safetensors_bytes(weights, data)})
+
+    assert isinstance(sga.generate(job()), GrpoGenerationOutput)
+
+
+def test_full_finetune_missing_a_loaded_tensor_is_the_miners(sga, hub):
+    weights = {n: s for n, s in BASE_TENSORS.items() if n != UP_PROJ and not n.startswith("mtp.")}
+    hub.repos[SUBMISSION] = _unusable({"model.safetensors": safetensors_bytes(weights)})
+
+    evaluation_error, error = failure(sga.generate(job()))
+    assert evaluation_error is False
+    assert "missing" in error and UP_PROJ in error
+    assert FakeSampler.instances == []
+
+
+def test_tied_head_and_unloaded_tensors_may_be_left_out(sga, hub):
+    hub.repos[ORIGINAL]["model.safetensors"] = safetensors_bytes(
+        {**BASE_TENSORS, "model.layers.0.self_attn.rotary_emb.inv_freq": ("F32", [2]), "model.mtp_layers.0.w": ("BF16", [4])}
+    )
+    weights = {n: s for n, s in BASE_TENSORS.items() if n != "lm_head.weight" and not n.startswith("mtp.")}
+    hub.repos[SUBMISSION] = full_model_files(config={**BASE_CONFIG, "tie_word_embeddings": True}, tensors=weights)
+
+    assert isinstance(sga.generate(job()), GrpoGenerationOutput)
+
+
+def test_non_finetune_is_not_held_to_the_original_tensors_but_must_be_finite(sga, hub):
+    other = {**BASE_CONFIG, "hidden_act": "gelu"}
+    weights = {n: s for n, s in BASE_TENSORS.items() if n != UP_PROJ and not n.startswith("mtp.")}
+    hub.repos[SUBMISSION] = full_model_files(config=other, tensors=weights)
+    assert isinstance(sga.generate(job()), GrpoGenerationOutput)
+
+    data = {"model.embed_tokens.weight": with_one_value("BF16", [8, 4], BF16_NAN)}
+    hub.repos[SUBMISSION]["model.safetensors"] = safetensors_bytes(weights, data)
+    assert failure(sga.generate(job()))[0] is False
+
+
+def test_non_finite_check_reads_in_chunks(sga, tmp_path, monkeypatch):
+    monkeypatch.setattr(sga, "NON_FINITE_CHECK_CHUNK_ELEMENTS", 5)
+    path = tmp_path / "model.safetensors"
+    tensors = {"a": ("BF16", [6, 4]), "b": ("BF16", [6, 4]), "c": ("I32", [2])}
+    path.write_bytes(safetensors_bytes(tensors, {"b": b"\0" * 46 + BF16_NAN, "c": b"\xff" * 8}))
+
+    assert sga.non_finite_tensors(path) == ["b"]
 
 
 def test_prompt_preparation_failure_is_an_evaluation_error(sga, hub, monkeypatch):
@@ -728,9 +880,35 @@ def test_the_first_engine_to_fail_stops_the_others(sga, fake_shard_processes):
     assert (failed.stage, failed.error) == (GrpoShardStage.ENGINE_START, "no kernel for this")
 
 
+def _process_gone(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return state == "Z"
+
+
+def test_an_engine_core_child_is_killed_with_its_engine_process(sga, fake_shard_processes):
+    ok, orphan = sga.run_engine_shards(_shard_jobs(["ok", "orphan"]), ["0", "1"])
+
+    assert isinstance(ok, GrpoShardOutput) and isinstance(orphan, GrpoShardOutput)
+    child = int((fake_shard_processes / "shard-1.child").read_text())
+    deadline = time.monotonic() + 10
+    while not _process_gone(child) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _process_gone(child)
+
+
 def test_an_engine_that_exits_without_output_is_a_generation_failure(sga, fake_shard_processes):
     ok, crashed = sga.run_engine_shards(_shard_jobs(["ok", "crash"]), ["0", "1"])
 
     assert isinstance(ok, GrpoShardOutput)
     assert crashed.stage == GrpoShardStage.GENERATION
     assert "without writing its output" in crashed.error
+
+
+def test_sigterm_exits_through_the_finally_that_stops_the_engines(sga):
+    # run_process_tree's SIGTERM on a generation timeout: a SystemExit unwinds run_engine_shards' finally.
+    with pytest.raises(SystemExit) as exited:
+        sga._exit_on_sigterm(15, None)
+    assert exited.value.code == 143

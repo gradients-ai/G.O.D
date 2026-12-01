@@ -212,3 +212,14 @@ def test_stop_tokens_come_from_the_original_models_generation_config(grpo_vllm, 
     assert grpo_vllm.original_stop_token_ids("org/base", None) == [2]
     monkeypatch.setattr(FakeGenerationConfig, "missing", True)
     assert grpo_vllm.original_stop_token_ids("org/base", None) == []
+
+
+@pytest.mark.parametrize("finish_reason", ["abort", "error", None])
+def test_a_request_the_engine_ends_without_a_stop_or_the_cap_fails_the_generation(grpo_vllm, monkeypatch, finish_reason):
+    # An aborted or failed request is the engine failing: never scored as the (possibly empty) text it produced.
+    monkeypatch.setattr(FakeLLM, "scripts", {501: ([[9]], finish_reason)})
+    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=j, prompt_token_ids=[1], seed=500 + j) for j in range(2)]
+
+    with pytest.raises(RuntimeError, match="finish reason"):
+        sampler.generate(requests, generation_settings(), stop_token_ids=[7])

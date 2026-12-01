@@ -24,6 +24,7 @@ from validator.evaluation.grpo_generation import GrpoGenerationOutput
 from validator.evaluation.grpo_generation import GrpoSample
 from validator.evaluation.grpo_generation import rows_from_records
 from validator.evaluation.grpo_generation import self_test_rows
+from validator.evaluation.grpo_rewards import GradingFailed
 from validator.evaluation.grpo_rewards import grade_in_workers
 from validator.evaluation.grpo_rewards import load_reward_functions
 from validator.evaluation.result_processing import process_evaluation_results
@@ -420,6 +421,38 @@ def test_a_process_past_its_timeout_is_killed_with_its_children(tmp_path):
     assert not _alive(child_pid)
 
 
+def test_a_process_past_its_timeout_may_stop_children_in_their_own_group_before_it_is_killed(tmp_path):
+    child_pid_file = tmp_path / "child.pid"
+    # As single_grpo_absolute does with its engines: a child in its own session, stopped by the parent's SIGTERM handler.
+    script = (
+        "import os, signal, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+        "def stop(signum, frame):\n"
+        "    os.killpg(child.pid, signal.SIGKILL)\n"
+        "    raise SystemExit(143)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "time.sleep(60)\n"
+    )
+
+    assert grpo_absolute.run_process_tree([sys.executable, "-c", script], timeout_seconds=2) is None
+
+    child_pid = int(child_pid_file.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and _alive(child_pid):
+        time.sleep(0.05)
+    assert not _alive(child_pid)
+
+
+def test_a_process_that_ignores_sigterm_is_killed_after_the_grace(monkeypatch):
+    monkeypatch.setattr(grpo_absolute.vcst, "GRPO_EVAL_STOP_GRACE_SECONDS", 1)
+    script = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n"
+    started = time.monotonic()
+
+    assert grpo_absolute.run_process_tree([sys.executable, "-c", script], timeout_seconds=1) is None
+    assert time.monotonic() - started < 20
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -517,7 +550,7 @@ def test_an_exception_escaping_evaluation_is_an_evaluation_error(monkeypatch, tm
     assert results[REPO] == {EVALUATION_ERROR_RESULT_KEY: "RuntimeError: our bug"}
 
 
-def test_incomplete_results_are_failed_evaluations():
+def test_incomplete_results_are_evaluation_errors_not_the_miners():
     base = {"is_finetune": True, "eval_loss": 0.5, "per_example_losses": [0.5], "eval_set_fingerprint": "f" * 32}
     report = {
         "n_prompts": 1,
@@ -536,9 +569,67 @@ def test_incomplete_results_are_failed_evaluations():
     processed = require_grpo_absolute_outputs(process_evaluation_results(raw))
 
     assert isinstance(processed, DockerEvaluationResults)
-    assert {repo for repo, result in processed.results.items() if isinstance(result, RepoEvaluationFailed)} == {
+    assert not any(isinstance(result, RepoEvaluationFailed) for result in processed.results.values())
+    assert {repo for repo, result in processed.results.items() if isinstance(result, EvaluationInfraError)} == {
         "no-report",
         "no-fingerprint",
         "no-vector",
     }
     assert isinstance(processed.results["complete"], EvaluationResultText)
+
+
+def _math_dataset_type() -> GrpoDatasetType:
+    return GrpoDatasetType(
+        field_prompt="prompt", extra_column="extra_data", reward_functions=[math_answer_reward_function(reward_weight=1.0)]
+    )
+
+
+def test_self_test_passes_when_every_gold_answer_grades_as_correct():
+    dataset_type = _math_dataset_type()
+    records = [
+        {"prompt": "Q0", "extra_data": '{"answer": "\\\\frac{1}{2}"}'},
+        {"prompt": "Q1", "extra_data": '{"answer": "42"}'},
+    ]
+
+    loaded = grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
+    assert len(loaded) == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param('{"gold": "42"}', id="answer-under-another-key"),
+        pytest.param('{"answer": null}', id="no-answer"),
+        pytest.param('"42"', id="not-a-dict"),
+    ],
+)
+def test_self_test_fails_loudly_on_a_broken_gold_column(extra):
+    dataset_type = _math_dataset_type()
+    records = [{"prompt": "Q0", "extra_data": '{"answer": "42"}'}, {"prompt": "Q1", "extra_data": extra}]
+
+    with pytest.raises(grpo_absolute.GrpoSelfTestFailed, match=r"gold answer of test rows \[1\]"):
+        grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
+
+
+def test_gold_answer_check_applies_only_to_the_math_answer_reward():
+    # ANSWER_FN pays for the answer anywhere in the text; with no gold answers it never grades 1.0, but it is not checked.
+    dataset_type = _dataset_type((ANSWER_FN, 1.0))
+    records = [{"prompt": "Q0", "extra_data": '{"gold": "1"}'}]
+
+    grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
+
+
+def test_grading_fits_in_the_margin_the_generation_timeout_leaves():
+    assert vcst.GRPO_EVAL_GRADING_TIMEOUT_SECONDS < vcst.GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS
+
+
+def test_a_grading_failure_escaping_the_repo_is_an_evaluation_error(monkeypatch, tmp_path):
+    def grade(functions, rows, chunks, processes):
+        if len(chunks) == 1 and chunks[0].completions == [["Q0", ""]]:
+            return grade_in_workers(functions, rows, chunks, processes=0)  # the self-test probe
+        raise GradingFailed("a grading worker died or could not start")
+
+    results, _ = _run_main(monkeypatch, tmp_path, _dataset_type((ANSWER_FN, 1.0)), [REPO], grade=grade)
+
+    assert EVALUATION_ERROR_RESULT_KEY in results[REPO]
+    assert "GradingFailed" in results[REPO][EVALUATION_ERROR_RESULT_KEY]

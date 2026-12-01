@@ -1,4 +1,5 @@
 import ast
+import time
 from pathlib import Path
 
 import pytest
@@ -161,6 +162,42 @@ def test_a_function_raising_in_a_worker_fails_the_grading():
 
     with pytest.raises(RewardFunctionFailed, match="ZeroDivisionError"):
         grade_in_workers(functions, None, [GradingChunk(completions=[["a"]])], processes=1)
+
+
+DYING_FN = """def dying_reward(completions, **kwargs):
+    import os
+    if any(c == "die" for c in completions):
+        os._exit(1)
+    return [1.0 for _ in completions]
+"""
+SLEEPING_FN = """def sleeping_reward(completions, **kwargs):
+    import time
+    if any(c == "sleep" for c in completions):
+        time.sleep(120)
+    return [1.0 for _ in completions]
+"""
+
+
+def test_a_worker_that_dies_fails_the_grading_instead_of_hanging():
+    with pytest.raises(grpo_rewards.GradingFailed, match="died or could not start"):
+        grade_in_workers([_rf(DYING_FN, 1.0)], None, [GradingChunk(completions=[["die"]])], processes=1, timeout_seconds=60)
+
+
+def test_a_worker_whose_initializer_raises_fails_the_grading_instead_of_hanging():
+    # Each worker validates the functions in its initializer; this one cannot import its library there.
+    invalid = [_rf("def broken(completions, **kwargs):\n    import not_a_module\n    return []\n", 1.0)]
+    with pytest.raises(grpo_rewards.GradingFailed, match="died or could not start"):
+        grade_in_workers(invalid, None, [GradingChunk(completions=[["a"]])], processes=1, timeout_seconds=60)
+
+
+def test_grading_past_its_wall_clock_bound_kills_the_workers_and_fails():
+    started = time.monotonic()
+    chunks = [GradingChunk(completions=[["sleep"]]), GradingChunk(completions=[["a"]])]
+
+    with pytest.raises(grpo_rewards.GradingFailed, match="ran past 3 s"):
+        grade_in_workers([_rf(SLEEPING_FN, 1.0)], None, chunks, processes=2, timeout_seconds=3)
+
+    assert time.monotonic() - started < 30
 
 
 # ---- The TRL wrappers evaluators/grpo.py builds through the lifted plumbing ----

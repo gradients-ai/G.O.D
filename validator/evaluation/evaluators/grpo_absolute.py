@@ -14,16 +14,18 @@ step. How weights and out-of-range rewards are handled: grpo_scoring.
 The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
 nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
 are validated on the first test rows and graded in a worker process on the first prompt and on "" (what is graded for
-an empty completion or one that ends on </think>). If that self-test fails the container exits non-zero, so a broken
-task or image never looks like a broken model. A function that still raises, returns the wrong number of rewards or a
-non-finite one while grading a repo gives that repo an evaluation error (re-queued, then held for a human); it is never
-scored as zero and never charged to the miner.
+an empty completion or one that ends on </think>). For the math answer reward, each of those rows' own gold answer,
+boxed, must grade 1.0, so a broken gold column fails here rather than scoring every model 0. If that self-test fails the
+container exits non-zero, so a broken task or image never looks like a broken model. A function that still raises,
+returns the wrong number of rewards or a non-finite one while grading a repo gives that repo an evaluation error
+(re-queued, then held for a human); it is never scored as zero and never charged to the miner.
 
 This module imports no torch or vLLM: the generation subprocess does. It is testable on CPU with generation mocked.
 """
 
 import logging
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -64,9 +66,15 @@ from validator.evaluation.grpo_scoring import build_report
 from validator.evaluation.grpo_scoring import grpo_eval_set_fingerprint
 from validator.evaluation.grpo_scoring import normalised_weights
 from validator.evaluation.grpo_scoring import zero_looped_rewards
+from validator.tasks.rewards.math_answer import math_boxed_answer_reward
 
 
 logger = get_logger(__name__)
+
+# The math answer reward is recognised by the name of the function its source defines (validator/tasks/rewards/
+# math_answer.py), which stays the same across versions of its body.
+MATH_ANSWER_REWARD_DEF = re.compile(rf"^def {math_boxed_answer_reward.__name__}\(", re.MULTILINE)
+GOLD_ANSWER_KEY = "answer"
 
 _GENERATION_RESULT = TypeAdapter(GrpoGenerationOutput | GrpoGenerationFailure)
 
@@ -78,20 +86,30 @@ class GrpoSelfTestFailed(RuntimeError):
     """The reward functions could not be validated or graded before any model was loaded."""
 
 
+def _signal_group(pid: int, signum: int) -> None:
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+
+
 def run_process_tree(command: list[str], timeout_seconds: float) -> int | None:
     """Run command in its own process group; its exit status, or None when it ran past timeout_seconds.
 
-    On timeout the whole group is killed (SIGKILL), not just the direct child: vLLM runs its engine in child processes,
-    and a hung engine left behind would keep the GPU.
+    On timeout the group gets SIGTERM, then SIGKILL after GRPO_EVAL_STOP_GRACE_SECONDS. The grace lets
+    single_grpo_absolute stop its engine processes, which run in process groups of their own and would otherwise keep
+    the GPUs; the SIGKILL then takes whatever is left of the group, not just the direct child.
     """
     process = subprocess.Popen(command, start_new_session=True)
     try:
         return process.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
+        _signal_group(process.pid, signal.SIGTERM)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            process.wait(timeout=vcst.GRPO_EVAL_STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
             pass
+        _signal_group(process.pid, signal.SIGKILL)
         process.wait()
         return None
 
@@ -244,9 +262,38 @@ def self_test(
         probe_extra = _parsed_extra_data(rows[:1], dataset_type)
         probe = GradingChunk(completions=[[rows[0].prompt, ""]], extra_data=probe_extra)
         grade_in_workers(reward_functions, sample_rows, [probe], processes)
+        _check_gold_answers_grade(reward_functions, rows, dataset_type, sample_rows, processes)
     except (ValueError, RewardFunctionFailed) as e:
         raise GrpoSelfTestFailed(f"reward function self-test failed: {e}") from e
     return loaded
+
+
+def _check_gold_answers_grade(
+    reward_functions: list[RewardFunction],
+    rows: list[GrpoEvalRow],
+    dataset_type: GrpoDatasetType,
+    sample_rows: list[dict],
+    processes: int,
+) -> None:
+    """For the math answer reward: every self-test row's own gold answer as \\boxed{gold} must grade 1.0. ValueError
+    naming the rows that do not (no gold answer, or one the checker cannot read back)."""
+    math_rewards = [function for function in reward_functions if MATH_ANSWER_REWARD_DEF.search(function.reward_func)]
+    if not math_rewards:
+        return
+    checked = rows[: len(sample_rows)]
+    extra = _parsed_extra_data(checked, dataset_type) or [None] * len(checked)
+    golds = [item.get(GOLD_ANSWER_KEY) if isinstance(item, dict) else None for item in extra]
+    chunk = GradingChunk(
+        completions=[["\\boxed{" + str(gold) + "}"] for gold in golds],
+        extra_data=None if dataset_type.extra_column is None else extra,
+    )
+    graded = grade_in_workers(math_rewards, sample_rows, [chunk], processes)
+    failing = [index for index, row in enumerate(graded) if any(reward != 1.0 for reward in row[0])]
+    if failing:
+        raise ValueError(
+            f"the math answer reward does not grade the gold answer of test rows {failing} (of the first {len(checked)}) "
+            f"as correct: the extra column's '{GOLD_ANSWER_KEY}' is missing or unreadable"
+        )
 
 
 def _download_dataset(dataset_url: str) -> str:

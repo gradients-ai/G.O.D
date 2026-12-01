@@ -1,10 +1,12 @@
 """Stand-in for evaluators/grpo_engine_shard.py, run as a module by run_engine_shards in test_single_grpo_absolute.py.
 
 Its job's served_path says what it does: "ok" answers every request, "fail" reports an engine-start failure, "crash"
-exits without writing, "hang" never finishes. It writes the CUDA_VISIBLE_DEVICES it saw next to its output.
+exits without writing, "hang" never finishes, "orphan" answers and exits leaving a child running (as vLLM's engine core
+can), its pid written next to its output. It writes the CUDA_VISIBLE_DEVICES it saw next to its output.
 """
 
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,6 +25,9 @@ def main() -> None:
     if job.served_path == "hang":
         while True:
             time.sleep(1)
+    if job.served_path == "orphan":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        output.with_suffix(".child").write_text(str(child.pid))
     if job.served_path == "crash":
         sys.exit(1)
     if job.served_path == "fail":

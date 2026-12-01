@@ -15,11 +15,15 @@ Whose fault a failure is. The miner is charged only for properties of the submis
 - the repo cannot be listed or downloaded because the hub refused it (missing, gated, a missing file), its config.json
   does not parse, it declares a shorter context than the evaluation needs, its safetensors are missing, malformed or
   truncated, or a tensor it shares with the original model has another shape or a non-float dtype (SubmissionUnusable);
+- a fine-tune's weights on local disk, checked before any engine starts, lack a tensor of the original model that vLLM
+  loads, or any weight of the submission is NaN or infinite (for a LoRA, any weight of the merged model);
+- a LoRA adapter that cannot be loaded onto the original model or merged into it;
 - a submission that is not a fine-tune of the original model (model_checks.model_is_a_finetune) fails to start in the
   engine.
 
-Everything else is ours (evaluation_error=True): hub outages, the original model, the test set (a prompt longer than
-the original model's context), and an engine that fails to start on a fine-tune that passed the checks above. The
+Everything else is ours (evaluation_error=True): hub outages, the original model (loading it for a merge included), saving
+the merged model, the test set (a prompt longer than the original model's context), and an engine that fails to start on
+a fine-tune that passed the checks above. The
 weights are on local disk before the engine starts, so a download failure never reaches the engine; an engine that
 still fails on a model of the original's architecture fails for reasons of ours (memory, the engine core).
 
@@ -31,6 +35,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,6 +45,7 @@ from types import SimpleNamespace
 from typing import Callable
 from typing import TypeVar
 
+import numpy as np
 import torch
 from huggingface_hub import HfApi
 from huggingface_hub import hf_hub_download
@@ -120,6 +126,22 @@ SAFETENSORS_DTYPE_BYTES = {
 SAFETENSORS_LENGTH_PREFIX_BYTES = 8
 SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
 SAFETENSORS_METADATA_KEY = "__metadata__"
+# Tensors of an original checkpoint that vLLM never loads, so a fine-tune may leave them out: rotary caches it recomputes
+# and multi-token-prediction layers it does not serve. Every other tensor of the original must be in a fine-tune.
+UNLOADED_TENSOR_NAME = re.compile(r"rotary_emb\.(inv_freq|cos_cached|sin_cached)$|(^|\.)mtp[._]")
+# With tied word embeddings vLLM serves the input embedding as the head, so a save may leave the head out.
+TIE_WORD_EMBEDDINGS_KEY = "tie_word_embeddings"
+TIED_HEAD_TENSOR = "lm_head.weight"
+# A float is NaN or infinite exactly when its exponent bits are all ones: the non-finite check reads the raw little-endian
+# bits, so it needs no torch and no float conversion (numpy has no bfloat16).
+NON_FINITE_EXPONENT_MASKS: dict[str, tuple[str, int]] = {
+    "BF16": ("<u2", 0x7F80),
+    "F16": ("<u2", 0x7C00),
+    "F32": ("<u4", 0x7F800000),
+}
+# Elements checked at a time: the weights are memory-mapped, so at most this many (128-256 MB with the mask temporaries)
+# are resident at once however large the model is.
+NON_FINITE_CHECK_CHUNK_ELEMENTS = 1 << 26
 MAX_REPORTED_NAMES = 5
 SHARD_MODULE = "validator.evaluation.evaluators.grpo_engine_shard"
 CUDA_VISIBLE_DEVICES_ENV = "CUDA_VISIBLE_DEVICES"
@@ -184,17 +206,26 @@ def _list_repo(repo: str) -> RepoListing:
     return RepoListing(sha=info.sha, files=[sibling.rfilename for sibling in info.siblings or []])
 
 
-def _merge_lora(repo: str, original_model: str, work_dir: Path) -> str:
-    """The adapter merged into the original model (never the base its config names), saved as safetensors."""
+def _merge_lora(repo: str, revision: str, original_model: str, work_dir: Path) -> Path:
+    """The adapter at revision merged into the original model (never the base its config names), saved as safetensors.
+
+    Only loading the adapter onto the original model and merging it are the submission's (SubmissionUnusable, unless an
+    outage); loading the original model and saving the merged one (a full disk) are ours and raise as they are.
+    """
     base = AutoModelForCausalLM.from_pretrained(
         original_model, torch_dtype=torch.bfloat16, device_map="cpu", trust_remote_code=False, token=_hf_token()
     )
-    merged = PeftModel.from_pretrained(base, repo, token=_hf_token()).merge_and_unload()
+    try:
+        merged = PeftModel.from_pretrained(base, repo, revision=revision, token=_hf_token()).merge_and_unload()
+    except Exception as e:
+        if is_infra_error(e):
+            raise
+        raise SubmissionUnusable(f"LoRA adapter could not be merged: {describe_error(e)}") from e
     merged_dir = work_dir / "merged"
     merged.save_pretrained(str(merged_dir), safe_serialization=True)
     del merged, base
     gc.collect()
-    return str(merged_dir)
+    return merged_dir
 
 
 def _read_json(path: str | Path) -> dict:
@@ -315,6 +346,81 @@ def read_safetensors_header(path: Path) -> dict[str, TensorSpec]:
     return tensors
 
 
+def non_finite_tensors(path: Path) -> list[str]:
+    """The float tensors of a safetensors file (already checked by read_safetensors_header) holding a NaN or an infinity."""
+    with path.open("rb") as f:
+        header_bytes = int.from_bytes(f.read(SAFETENSORS_LENGTH_PREFIX_BYTES), "little")
+        header = json.loads(f.read(header_bytes))
+    data_start = SAFETENSORS_LENGTH_PREFIX_BYTES + header_bytes
+    if path.stat().st_size == data_start:
+        return []
+    raw = np.memmap(path, dtype=np.uint8, mode="r")
+    bad: list[str] = []
+    try:
+        for name, entry in header.items():
+            if name == SAFETENSORS_METADATA_KEY or entry["dtype"] not in NON_FINITE_EXPONENT_MASKS:
+                continue
+            bits_dtype, mask = NON_FINITE_EXPONENT_MASKS[entry["dtype"]]
+            begin, end = entry["data_offsets"]
+            values = raw[data_start + begin : data_start + end].view(bits_dtype)
+            for start in range(0, len(values), NON_FINITE_CHECK_CHUNK_ELEMENTS):
+                chunk = values[start : start + NON_FINITE_CHECK_CHUNK_ELEMENTS]
+                if np.any((chunk & mask) == mask):
+                    bad.append(name)
+                    break
+    finally:
+        del raw
+    return bad
+
+
+def missing_tensors(local: dict[str, TensorSpec], config: dict, original: dict[str, TensorSpec]) -> list[str]:
+    """The original model's tensors that vLLM loads and the local weights lack (UNLOADED_TENSOR_NAME, a tied head)."""
+    tied = bool(_text_config(config).get(TIE_WORD_EMBEDDINGS_KEY) or config.get(TIE_WORD_EMBEDDINGS_KEY))
+    return [
+        name
+        for name in original
+        if name not in local and not UNLOADED_TENSOR_NAME.search(name) and not (tied and name == TIED_HEAD_TENSOR)
+    ]
+
+
+def local_weights_problem(
+    local: dict[str, TensorSpec], config: dict, original: dict[str, TensorSpec], original_config: dict
+) -> str | None:
+    """Why weights on local disk would not load in vLLM as a fine-tune of the original model, or None: a tensor of the
+    original vLLM loads is missing, or the structural checks (structural_problem) fail on the downloaded headers."""
+    missing = missing_tensors(local, config, original)
+    if missing:
+        return f"tensors of the original model are missing: {_names(missing)}"
+    return structural_problem(local, config, original, original_config)
+
+
+def _non_finite_problem(model_dir: Path, files: list[str]) -> str | None:
+    bad = [name for file_name in files for name in non_finite_tensors(model_dir / file_name)]
+    return f"weights with NaN or infinite values: {_names(bad)}" if bad else None
+
+
+def _local_tensors(model_dir: Path, files: list[str]) -> dict[str, TensorSpec]:
+    """Every tensor the local safetensors files declare; ValueError or OSError for a file that is not complete."""
+    tensors: dict[str, TensorSpec] = {}
+    for name in files:
+        tensors.update(read_safetensors_header(model_dir / name))
+    return tensors
+
+
+def _check_merged_weights(merged_dir: Path, original: dict[str, TensorSpec], original_config: dict) -> None:
+    """The merged model must hold the original's tensors (our merge: a plain error if not) and be finite (the adapter's
+    weights: SubmissionUnusable)."""
+    files = sorted(path.name for path in merged_dir.glob("*.safetensors"))
+    config_path = merged_dir / CONFIG_FILE
+    config = _read_json(config_path) if config_path.exists() else original_config
+    problem = local_weights_problem(_local_tensors(merged_dir, files), config, original, original_config)
+    if problem:
+        raise RuntimeError(f"the merged model does not match the original model: {problem}")
+    non_finite = _non_finite_problem(merged_dir, files)
+    if non_finite:
+        raise SubmissionUnusable(f"the LoRA adapter merges into {non_finite}")
+
+
 def _remote_tensors(repo: str, revision: str | None) -> tuple[dict[str, TensorSpec], list[str]]:
     """Every tensor the repo's safetensors headers declare (hub metadata, headers only) and the files to download:
     model.safetensors, or the index and the shards it names."""
@@ -377,12 +483,16 @@ def _full_model(
         "weights could not be downloaded",
         lambda: snapshot_download(repo, revision=revision, allow_patterns=files, local_dir=model_dir, token=_hf_token()),
     )
+    weight_files = [name for name in files if name != SAFETENSORS_INDEX_FILE]
     try:
-        for name in files:
-            if name != SAFETENSORS_INDEX_FILE:
-                read_safetensors_header(model_dir / name)
+        local = _local_tensors(model_dir, weight_files)
     except (OSError, ValueError) as e:
         raise SubmissionUnusable(f"downloaded safetensors are not complete: {describe_error(e)}") from e
+    # A fine-tune must load as the original model does; a model of another architecture is not held to its tensors.
+    problem = local_weights_problem(local, submission_config, original_tensors, original_config) if is_finetune else None
+    problem = problem or _non_finite_problem(model_dir, weight_files)
+    if problem:
+        raise SubmissionUnusable(problem)
     return ModelToServe(path=str(model_dir), is_finetune=is_finetune)
 
 
@@ -393,12 +503,10 @@ def _model_to_serve(job: GrpoGenerationJob, original_config: dict, max_model_len
     listing = _fetch_from_submission("repo could not be listed", lambda: _list_repo(job.repo))
     if LORA_CONFIG_FILE not in listing.files:
         return _full_model(job, listing, original_config, max_model_len, work_dir)
-    try:
-        return ModelToServe(path=_merge_lora(job.repo, job.original_model, work_dir), is_finetune=True)
-    except Exception as e:
-        if is_infra_error(e):
-            raise
-        raise SubmissionUnusable(f"LoRA adapter could not be merged: {describe_error(e)}") from e
+    merged_dir = _merge_lora(job.repo, listing.sha, job.original_model, work_dir)
+    original_tensors, _ = _remote_tensors(job.original_model, None)
+    _check_merged_weights(merged_dir, original_tensors, original_config)
+    return ModelToServe(path=str(merged_dir), is_finetune=True)
 
 
 def gpu_devices() -> list[str | None]:
@@ -428,7 +536,8 @@ def run_engine_shards(jobs: list[GrpoShardJob], devices: list[str | None]) -> li
             if device is not None:
                 env[CUDA_VISIBLE_DEVICES_ENV] = device
             command = [sys.executable, "-m", SHARD_MODULE, str(job_path), str(outputs[index])]
-            processes.append(subprocess.Popen(command, env=env))
+            # Its own process group: vLLM starts an engine-core child that must go down with it.
+            processes.append(subprocess.Popen(command, env=env, start_new_session=True))
 
         results: list[GrpoShardOutput | GrpoShardFailure | None] = [None] * len(jobs)
         failed = False
@@ -443,11 +552,18 @@ def run_engine_shards(jobs: list[GrpoShardJob], devices: list[str | None]) -> li
                     time.sleep(vcst.GRPO_EVAL_SHARD_POLL_SECONDS)
         finally:
             for process in processes:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
+                # The whole group, also for an engine process that has exited: its engine-core child can outlive it.
+                _kill_process_group(process)
         stopped = GrpoShardFailure(stage=GrpoShardStage.STOPPED, error="stopped because another engine failed", infra_error=False)
         return [stopped if result is None else result for result in results]
+
+
+def _kill_process_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
 
 
 def _shard_result(output: Path, returncode: int) -> GrpoShardOutput | GrpoShardFailure:
@@ -560,7 +676,13 @@ def generate(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFai
     )
 
 
+def _exit_on_sigterm(signum, frame) -> None:
+    # SystemExit unwinds through run_engine_shards' finally, which kills the engine process groups before this exits.
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     if len(sys.argv) != 3:
         print("Usage: python -m validator.evaluation.evaluators.single_grpo_absolute <job_json_path> <output_json_path>")
         sys.exit(1)

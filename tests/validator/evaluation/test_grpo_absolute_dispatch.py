@@ -16,7 +16,6 @@ from validator.evaluation import local_evaluation
 from validator.evaluation import runpod
 from validator.evaluation.basilica_deployments import create_basilica_eval_runner_source
 from validator.evaluation.errors import EvaluationInfraError
-from validator.evaluation.errors import RepoEvaluationFailed
 from validator.evaluation.evaluators.grpo_absolute import generation_settings
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.models import grpo_requires_absolute_scoring
@@ -199,7 +198,8 @@ async def test_absolute_scoring_never_scores_a_failed_deployment_or_an_incomplet
     results, _, _, _ = await _dispatch(monkeypatch, raw, absolute_scoring=True)
 
     assert isinstance(results.results[REPO], EvaluationInfraError)
-    assert isinstance(results.results[OTHER], RepoEvaluationFailed)
+    # An incomplete result is ours too (re-queued, then held), never the miner's failed evaluation.
+    assert isinstance(results.results[OTHER], EvaluationInfraError)
     assert "no grpo report" in str(results.results[OTHER])
 
 

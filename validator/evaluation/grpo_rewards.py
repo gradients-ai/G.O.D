@@ -2,7 +2,8 @@
 column, calling a function with or without extra data, and the weights.
 
 evaluators/grpo.py (the within-batch TRL evaluator) uses the TRL wrappers built here; evaluators/grpo_absolute.py
-scores samples with call_reward_function and grades in worker processes with grade_in_workers. Reward functions run in
+scores samples with call_reward_function and grades in worker processes with grade_in_workers, which is bounded in wall
+time and raises GradingFailed when its workers die or run past the bound. Reward functions run in
 the main thread of whichever process calls them, never in a thread: math-verify's timeouts use signals.
 
 No torch, vLLM or TRL here, so the module imports in the GRPO evaluator image and in the tests.
@@ -12,12 +13,17 @@ import json
 import math
 import multiprocessing
 import numbers
+import time
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+import validator.evaluation.constants as vcst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
@@ -34,6 +40,11 @@ class RewardFunctionFailed(RuntimeError):
     It is never scored as zero. On the absolute path it is the task's fault, not the submission's: the repo's entry is
     an evaluation error (re-queued, then held for a human), never the miner's failed evaluation.
     """
+
+
+class GradingFailed(RuntimeError):
+    """Grading did not finish: a worker process died (or its initializer raised) or grading ran past
+    GRPO_EVAL_GRADING_TIMEOUT_SECONDS. Never the submission's fault: the repo's entry is an evaluation error."""
 
 
 class LoadedRewardFunction(BaseModel):
@@ -251,21 +262,49 @@ def _grade_chunk_in_worker(chunk: GradingChunk) -> list[list[list[float]]]:
         raise RewardFunctionFailed(str(e)) from None
 
 
+def _stop_workers(executor: ProcessPoolExecutor) -> None:
+    """Kill every worker at once (a hung reward function never returns) and drop the queued chunks."""
+    for process in list((getattr(executor, "_processes", None) or {}).values()):
+        if process.is_alive():
+            process.kill()
+    executor.shutdown(wait=False, cancel_futures=True)
+
+
 def grade_in_workers(
     reward_functions: list[RewardFunction],
     sample_rows: list[dict] | None,
     chunks: list[GradingChunk],
     processes: int,
+    timeout_seconds: float = vcst.GRPO_EVAL_GRADING_TIMEOUT_SECONDS,
 ) -> list[list[list[float]]]:
-    """grade_chunk over every chunk, rows in order. processes=0 grades in this process's main thread.
+    """grade_chunk over every chunk, rows in order. processes=0 grades in this process's main thread, unbounded.
 
     Each worker compiles and validates the functions itself (exec'd functions do not pickle). Worker processes are
-    spawned, and run each chunk in their main thread.
+    spawned, and run each chunk in their main thread. RewardFunctionFailed when a function fails on a chunk; GradingFailed
+    when a worker dies or its initializer raises (a broken pool), or when all chunks are not graded within timeout_seconds.
+    On any failure the workers are killed.
     """
     if processes <= 0:
         loaded = load_reward_functions(reward_functions, sample_rows)
         return [row for chunk in chunks for row in grade_chunk(loaded, chunk)]
-    context = multiprocessing.get_context("spawn")
-    with context.Pool(processes=processes, initializer=_init_grading_worker, initargs=(reward_functions, sample_rows)) as pool:
-        graded_chunks = pool.map(_grade_chunk_in_worker, chunks, chunksize=1)
+    executor = ProcessPoolExecutor(
+        max_workers=processes,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_grading_worker,
+        initargs=(reward_functions, sample_rows),
+    )
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        futures = [executor.submit(_grade_chunk_in_worker, chunk) for chunk in chunks]
+        graded_chunks = [future.result(timeout=max(0.0, deadline - time.monotonic())) for future in futures]
+    except FutureTimeoutError:
+        _stop_workers(executor)
+        raise GradingFailed(f"grading {len(chunks)} chunks ran past {timeout_seconds:.0f} s; the workers were killed") from None
+    except BrokenProcessPool as e:
+        _stop_workers(executor)
+        raise GradingFailed(f"a grading worker died or could not start: {e}") from None
+    except BaseException:
+        _stop_workers(executor)
+        raise
+    executor.shutdown(wait=True)
     return [row for chunk in graded_chunks for row in chunk]

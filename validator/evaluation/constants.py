@@ -65,8 +65,9 @@ GRPO_EVAL_LOOP_REPEATS = 10
 # (grpo_generation.answer_text), the content service's rule for the training rollouts.
 GRPO_REASONING_OPEN_TAG = "<think>"
 GRPO_REASONING_CLOSE_TAG = "</think>"
-# Rows graded per worker task; reward functions run in the main thread of worker processes (math-verify's timeouts use
-# signals, which only work there), never in threads.
+# Rows graded per worker task. Small, so the 500 test rows spread evenly over the workers and one slow expression holds
+# up only its own few rows; large enough that a task is not dominated by sending it to a worker. Reward functions run in
+# the main thread of worker processes (math-verify's timeouts use signals, which only work there), never in threads.
 GRPO_EVAL_GRADING_CHUNK_ROWS = 8
 # Most grading worker processes, further bounded by the CPUs this process may run on and by the number of chunks. Each
 # worker imports the reward functions' libraries (sympy and math-verify, a few hundred MB each). The math reward takes
@@ -75,20 +76,32 @@ GRPO_EVAL_GRADING_CHUNK_ROWS = 8
 # core on a large host. Basilica eval containers get EVAL_BASILICA_CPU (4) CPUs by quota, which CPU affinity does not
 # show, so the cap also keeps oversubscription there at 2x.
 GRPO_EVAL_MAX_GRADING_PROCESSES = 8
-# Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 500 prompts x 4 samples
-# of up to GRPO_EVAL_MAX_NEW_TOKENS tokens). On timeout the process tree is killed and the repo gets an evaluation error, so a hung vLLM
-# engine cannot hold the pod until the backend kills it and lose the result. 3.5 h leaves 30 min of the 4 h backend
-# limits (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT) for pod start, the dataset download and
-# self-test before, and grading and writing the result after.
+# Wall-clock bound on grading one repo's samples (grpo_rewards.grade_in_workers): a worker stuck in a reward function
+# would otherwise hold the pod until the backend kills it. Grading 2,000 samples takes seconds (see above); the bound
+# allows for many slow expressions, each capped by math-verify's own timeouts, and fits inside
+# GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
+GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
+# Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 500 prompts x 4
+# samples of up to GRPO_EVAL_MAX_NEW_TOKENS tokens). On timeout the process tree is killed and the repo gets an
+# evaluation error, so a hung vLLM engine cannot hold the pod until the backend kills it and lose the result. Measured
+# on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
+# 9,610 s (48% of its samples capped), a trained one 3,620 s; the base model is the slow case, since capped samples run
+# the full 32k tokens. 3.5 h leaves 30 min of the 4 h backend limits (EVAL_RUNPOD_MAX_DURATION_SECONDS and
+# EVAL_BASILICA_TIMEOUT) for pod start, the dataset download and self-test before, and grading and writing the
+# result after.
 GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
+# On a generation timeout the generation process gets SIGTERM and this long to stop its engine processes (each in its own
+# process group, which a SIGKILL of the generation process's group does not reach) before it is killed.
+GRPO_EVAL_STOP_GRACE_SECONDS = 30
 # Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS (checked by a test).
 GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1800
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
 # GPUs per GRPO absolute-scoring evaluation, used data parallel: one full engine per GPU (a 9B model fits one H100 with
 # room for the KV cache), the prompts split between them. Generation is decode-bound and the requests are independent,
-# so two engines halve the wall time where tensor parallel would buy far less; 500 prompts x 4 samples at a 32k cap take
-# about 7 h on one H100.
+# so two engines halve the wall time where tensor parallel would buy far less. Two are what keeps the base model's
+# 9,610 s (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS) inside the limit. The engines' max_num_seqs is left at vLLM's
+# default: 256 and 512 measured no faster, because the KV cache, not the sequence limit, bounds the batch.
 GRPO_EVAL_GPU_COUNT = 2
 # How often the generation subprocess checks its engine processes; the first to fail stops the others.
 GRPO_EVAL_SHARD_POLL_SECONDS = 5
@@ -114,6 +127,8 @@ GRPO_VLLM_GENERATION_CONFIG = "vllm"
 GRPO_VLLM_ENABLE_PREFIX_CACHING = False
 # How often each engine logs its progress (requests finished, tokens/s): vLLM's own progress bar and stats are off.
 GRPO_VLLM_PROGRESS_LOG_SECONDS = 300
+# The engine's global seed. Every request carries its own seed (grpo_generation), so this only fixes whatever vLLM
+# samples without one; pinned so a re-run of an evaluation draws the same samples.
 GRPO_VLLM_SEED = 0
 
 BASILICA_GPU_MODELS = ["A100"]
@@ -273,4 +288,7 @@ EVAL_ORPHAN_GRACE_SECONDS = 7200
 EVAL_GHOST_GRACE_SECONDS = 240
 
 EVAL_RUNPOD_ORPHAN_GRACE_SECONDS = 2100
+# Runpod's hard limit on one eval pod's life (its max_duration): a pod whose evaluator hangs is stopped and billed no
+# further. 4 h covers the longest evaluation, a GRPO absolute one (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS plus its
+# margin, checked by a test).
 EVAL_RUNPOD_MAX_DURATION_SECONDS = 14400
