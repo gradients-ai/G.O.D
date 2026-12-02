@@ -232,7 +232,6 @@ def docs_page() -> str:
         "mcp": {"disabled": True},
         "telemetry": False,
         "defaultHttpClient": {"targetKey": "shell", "clientKey": "curl"},
-        "favicon": "https://gradients.io/favicon.png",
         "customCss": _CSS,
     }
     return f"""<!doctype html>
@@ -241,7 +240,6 @@ def docs_page() -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gradients SN56 API</title>
-  <link rel="icon" href="https://gradients.io/favicon.png">
 </head>
 <body>
   <div id="app"></div>
