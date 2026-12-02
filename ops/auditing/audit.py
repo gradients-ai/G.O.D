@@ -89,12 +89,12 @@ async def audit_weights(config: Config, set_weights_on_chain: bool = True) -> bo
 
     This is one tool, used in conjunction with others.
     Miners (well, everyone) can see every task that runs through the subnet,
-    and see their scores using the public API at api.sn56.io. Details about the models trained by
+    and see their scores using the dashboards on sn56.io. Details about the models trained by
     miners are available on there too, so anyone can check the evaluation was fair.
 
     To make this more robust: we can add a function which sends tasks through to the api, to ensure all organic
     jobs are indeed included in the scoring. For the short term, miners can of course always check this, by comparing the work
-    they have done to the tasks in the API - it's only a minor improvement.
+    they have done to the tasks on the dashboards - it's only a minor improvement.
 
     """
     tournament_audit_data = await get_task_results_from_s3(config)
