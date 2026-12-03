@@ -132,7 +132,7 @@ async def test_builds_the_expected_grpo_task(monkeypatch):
     assert ccs.await_args.args[0] == service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT
     task = add_task.call_args[0][0]
     assert task.task_type == TaskType.GRPOTASK
-    assert task.model_id == t_cst.AFFINE_GRPO_MODEL_ID == "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
+    assert task.model_id == t_cst.AFFINE_GRPO_MODEL_ID == "gradients-io-tournaments/affine-challenge-starting-point"
     assert task.ds == DS  # the build id lives in the label; stored untouched
     assert task.file_format == FileFormat.S3
     assert task.training_data == TRAIN_URL
