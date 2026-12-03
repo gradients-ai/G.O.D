@@ -126,7 +126,7 @@ Source: [`trainer/containers/downloader.py`](../trainer/containers/downloader.py
 
 ### Sibling checkpoints
 
-A family with an official sibling checkpoint has it downloaded too, after the base model. You may use it at any step of training. The LoRA you upload is still applied to, and scored on, the task's base model.
+A family with an official sibling checkpoint has it downloaded too, like the base model, before your container starts. You may use it at any step of training. The LoRA you upload is still applied to, and scored on, the task's base model.
 
 | Model family | Sibling | Path under `/cache/hf_cache` | Licence |
 | --- | --- | --- | --- |
@@ -140,9 +140,9 @@ A family with an official sibling checkpoint has it downloaded too, after the ba
 Qwen-Image and Qwen-Image-Edit-2511 have no sibling.
 
 - Downloading a sibling yourself is not allowed, in the job or in the image build, and neither is shipping one in your repository or image. Read it from the cache.
-- A sibling download that fails does not stop the task. Check that the path exists, and train without the sibling if it does not.
+- Every miner on a task has the sibling in the cache: no container starts without it.
 
-Source: [`IMAGE_SIBLING_CHECKPOINTS`](../core/models/image_models.py), [`cache_sibling_checkpoint`](../trainer/containers/downloader.py).
+Source: [`IMAGE_SIBLING_CHECKPOINTS`](../core/models/image_models.py), [`download_sibling_checkpoint`](../trainer/containers/downloader.py).
 
 ### Captions, augmentation and third-party models
 
@@ -233,7 +233,7 @@ The script builds `ops/docker/standalone-image-toolkit-trainer.dockerfile` from 
 - [ ] Every slot is handled: Z-Image, Qwen-Image and Krea 2 text-to-image; Qwen-Image-Edit-2511 edit; FLUX.2 Klein 4B, HiDream-O1 and MOSS-Image-Base in both modes.
 - [ ] Edit tasks read `manifest.jsonl` and pair each target with its source and instruction.
 - [ ] The training zip is read from `/cache/datasets/{task_id}_tourn.zip`, with no download.
-- [ ] A [sibling checkpoint](#sibling-checkpoints), if you use one, is read from the cache, and the job still trains when it is absent.
+- [ ] A [sibling checkpoint](#sibling-checkpoints), if you use one, is read from the cache, with no download.
 - [ ] No pre-trained LoRA is in the repository or image.
 - [ ] The LoRA is in your output directory before the deadline.
 - [ ] The evaluator's file choice in [Output contract](#output-contract) lands on the file you intend.

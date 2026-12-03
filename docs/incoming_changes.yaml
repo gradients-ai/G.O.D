@@ -199,8 +199,8 @@ changes:
     status: shipped
     date: 2026-12-07
     miner_action: >-
-      Optional: read the sibling from the path in the image guide, and fall back to training without it if the path
-      is absent. Remove any sibling download and any pre-trained LoRA from your repository and image.
+      Optional: read the sibling from the path in the image guide; it is in the cache before your container starts.
+      Remove any sibling download and any pre-trained LoRA from your repository and image.
     prs: [1487]
     docs: [docs/miner_image.md, docs/miner.md]
     shipped_on: 2026-12-03

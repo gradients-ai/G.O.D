@@ -4,8 +4,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -630,29 +628,19 @@ async def download_flux_evaluation_artifacts(cache_dir: str) -> tuple[str, ...]:
     return tuple(paths)
 
 
-async def download_sibling_checkpoint(repo_id: str, filename: str | None, cache_dir: str) -> str:
-    if filename:
-        return await download_adapter(repo_id, filename, cache_dir)
-    return await download_huggingface_snapshot(repo_id, cache_dir)
-
-
-def cache_sibling_checkpoint(model_type: str, training_mode: str, cache_dir: str) -> None:
-    """Cache the family's sibling checkpoint, if it has one. Never raises.
-
-    The sibling is optional, so it runs after the task's own files in a process of its own: an error, a crash or a stalled
-    transfer there is logged, and the job goes on without the sibling.
-    """
+async def download_sibling_checkpoint(model_type: str, training_mode: str, cache_dir: str) -> str | None:
+    """Cache the family's sibling checkpoint, if it has one. Raises on failure, like the base model download: a job starts
+    only with its sibling in place, so every miner on a task has the same files."""
     sibling = IMAGE_SIBLING_CHECKPOINTS.get((model_type, training_mode))
     if sibling is None:
-        return
-    command = [sys.executable, __file__, "download-sibling", "--repo-id", sibling.repo_id, "--cache-dir", cache_dir]
-    if sibling.filename:
-        command += ["--filename", sibling.filename]
+        return None
     print(f"Downloading sibling checkpoint {sibling.repo_id}...", flush=True)
-    try:
-        subprocess.run(command, check=True, timeout=cst.SIBLING_DOWNLOAD_TIMEOUT_SECONDS)
-    except Exception as e:
-        print(f"Sibling checkpoint {sibling.repo_id} is unavailable, continuing without it: {e}", flush=True)
+    if sibling.filename:
+        path = await download_adapter(sibling.repo_id, sibling.filename, cache_dir)
+    else:
+        path = await download_huggingface_snapshot(sibling.repo_id, cache_dir)
+    print(f"Sibling checkpoint downloaded to: {path}", flush=True)
+    return path
 
 
 async def main():
@@ -662,11 +650,6 @@ async def main():
     miner_ds_parser = subparsers.add_parser("download-miner-dataset")
     miner_ds_parser.add_argument("--repo-id", required=True)
     miner_ds_parser.add_argument("--cache-dir", required=True)
-
-    sibling_parser = subparsers.add_parser("download-sibling")
-    sibling_parser.add_argument("--repo-id", required=True)
-    sibling_parser.add_argument("--filename")
-    sibling_parser.add_argument("--cache-dir", required=True)
 
     parser.add_argument("--task-id")
     parser.add_argument("--model")
@@ -700,9 +683,6 @@ async def main():
 
     if args.command == "download-miner-dataset":
         download_miner_dataset(args.repo_id, args.cache_dir)
-        return
-    if args.command == "download-sibling":
-        await download_sibling_checkpoint(args.repo_id, args.filename, args.cache_dir)
         return
 
     if not args.task_id or not args.model or not args.task_type or not args.dataset:
@@ -762,6 +742,8 @@ async def main():
                     local_dir=cst.AI_TOOLKIT_MODELS_PATH,
                     token=_huggingface_token(),
                 )
+
+        await download_sibling_checkpoint(args.model_type, args.training_mode, adapters_dir)
 
         if args.model_type == ImageModelType.Z_IMAGE.value:
             print("Downloading Z-Image adapter...", flush=True)
@@ -833,8 +815,6 @@ async def main():
                 allow_patterns=["tokenizer_config.json", "spiece.model", "special_tokens_map.json", "config.json"],
                 token=hf_token,
             )
-
-        cache_sibling_checkpoint(args.model_type, args.training_mode, adapters_dir)
     elif args.task_type == TaskType.ENVIRONMENTTASK.value:
         model_path = await download_axolotl_base_model(args.model, model_dir, anonymize=args.anonymize)
         input_data_path = train_paths.get_text_dataset_path(args.task_id)
