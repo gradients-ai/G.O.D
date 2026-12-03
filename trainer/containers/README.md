@@ -34,7 +34,6 @@ The downloader keeps two layouts for image models.
 For an image task whose family is in `IMAGE_SIBLING_CHECKPOINTS` ([`core/models/image_models.py`](../../core/models/image_models.py)), the downloader also caches the official sibling under `/cache/hf_cache`, where it is kept between jobs.
 
 - It runs last, in a separate process with a time limit (`SIBLING_DOWNLOAD_TIMEOUT_SECONDS`). A failure is logged and the download container still succeeds.
-- It is skipped when it would leave less than `SIBLING_DOWNLOAD_MIN_FREE_DISK_BYTES` free. All siblings together take about 190 GB.
 - `krea/Krea-2-Turbo` is gated: the account behind `HUGGINGFACE_TOKEN` must have accepted its terms.
 
 ## Deploying

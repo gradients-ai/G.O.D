@@ -632,16 +632,6 @@ async def download_flux_evaluation_artifacts(cache_dir: str) -> tuple[str, ...]:
 
 async def download_sibling_checkpoint(repo_id: str, filename: str | None, cache_dir: str) -> str:
     if filename:
-        path = os.path.join(cache_dir, filename)
-        expected = [f for f in _repo_file_metadata(repo_id) if f.path == filename] if not os.path.exists(path) else []
-    else:
-        path = os.path.join(cache_dir, repo_id.replace("/", "--"))
-        expected = _repo_file_metadata(repo_id) if not _directory_cache_is_complete(Path(path), None) else []
-    needed = sum(f.size or 0 for f in expected)
-    free = shutil.disk_usage(cache_dir).free
-    if needed and free - needed < cst.SIBLING_DOWNLOAD_MIN_FREE_DISK_BYTES:
-        raise RuntimeError(f"Not enough disk for sibling {repo_id}: needs {needed} bytes, {free} free")
-    if filename:
         return await download_adapter(repo_id, filename, cache_dir)
     return await download_huggingface_snapshot(repo_id, cache_dir)
 
