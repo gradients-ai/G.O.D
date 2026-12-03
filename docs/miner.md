@@ -440,8 +440,8 @@ A miner eliminated at the round-2 duplicate review or by the code review is repl
 
 These lines are tournament policy. The automated checks are a floor, not the full definition of what is allowed.
 
-- Given data only. Use the task's model and data. No outside copies of a task's dataset or its test rows.
-- Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image.
+- Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows.
+- Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
 - Readable code. Nothing meant to hide how the method works.
 
 ## Troubleshooting

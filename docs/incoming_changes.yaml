@@ -181,3 +181,26 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: image-sibling-checkpoints
+    title: Sibling checkpoints in image tasks, and rules for captioning models and pre-trained LoRAs
+    summary: >-
+      Image tasks will also place the model family's official sibling checkpoint in the cache, for use at any step
+      of training: Z-Image for Z-Image-Turbo, Krea-2-Turbo for Krea-2-Raw, FLUX.2-klein-4B for
+      FLUX.2-klein-base-4B, HiDream-O1-Image-Dev for HiDream-O1-Image, and MOSS-Image-SFT for MOSS-Image-Base.
+      Qwen-Image and Qwen-Image-Edit-2511 have no sibling. Downloading or shipping a sibling yourself is not
+      allowed. You are free to caption and augment the task's dataset with third-party models, but pre-trained
+      LoRAs are not allowed. The LoRA is still scored on the task's base model.
+    why: >-
+      Base, distilled and fine-tuned versions of a model can help train a better LoRA. Serving them from the cache
+      gives every miner the same checkpoints under the same licence terms as the base models, and clear rules on
+      third-party models keep the LoRA itself trained in the job.
+    areas: [image]
+    status: in_progress
+    date: 2026-12-07
+    miner_action: >-
+      Optional: read the sibling from the path in the image guide, and fall back to training without it if the path
+      is absent. Remove any sibling download and any pre-trained LoRA from your repository and image.
+    prs: []
+    docs: [docs/miner_image.md, docs/miner.md]
+    shipped_on: null

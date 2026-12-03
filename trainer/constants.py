@@ -106,6 +106,9 @@ MINER_DATASETS_CACHE_DIR = "/cache/miner_datasets"
 CACHE_DOWNLOAD_TAG = ".download-"
 CACHE_COMPLETE_MARKER = ".cache_complete"
 CACHE_PARTIAL_DOWNLOAD_STALE_HOURS = 12
+# The optional sibling checkpoint of an image task: the time its download may take, and the space it must leave free.
+SIBLING_DOWNLOAD_TIMEOUT_SECONDS = 30 * 60
+SIBLING_DOWNLOAD_MIN_FREE_DISK_BYTES = 100 * 1000**3
 WANDB_LOGS_DIR = "/app/checkpoints/wandb_logs"
 
 # Container training paths

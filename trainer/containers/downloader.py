@@ -4,6 +4,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,6 +23,7 @@ from core.models.image_models import AI_TOOLKIT_COMFY_FILES
 from core.models.image_models import AI_TOOLKIT_RUNTIME_REPOS
 from core.models.image_models import FLUX_TEXT_ENCODER_ARTIFACTS
 from core.models.image_models import FLUX_VAE_ARTIFACT
+from core.models.image_models import IMAGE_SIBLING_CHECKPOINTS
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.image_models import select_standalone_flux_checkpoint
@@ -627,6 +630,41 @@ async def download_flux_evaluation_artifacts(cache_dir: str) -> tuple[str, ...]:
     return tuple(paths)
 
 
+async def download_sibling_checkpoint(repo_id: str, filename: str | None, cache_dir: str) -> str:
+    if filename:
+        path = os.path.join(cache_dir, filename)
+        expected = [f for f in _repo_file_metadata(repo_id) if f.path == filename] if not os.path.exists(path) else []
+    else:
+        path = os.path.join(cache_dir, repo_id.replace("/", "--"))
+        expected = _repo_file_metadata(repo_id) if not _directory_cache_is_complete(Path(path), None) else []
+    needed = sum(f.size or 0 for f in expected)
+    free = shutil.disk_usage(cache_dir).free
+    if needed and free - needed < cst.SIBLING_DOWNLOAD_MIN_FREE_DISK_BYTES:
+        raise RuntimeError(f"Not enough disk for sibling {repo_id}: needs {needed} bytes, {free} free")
+    if filename:
+        return await download_adapter(repo_id, filename, cache_dir)
+    return await download_huggingface_snapshot(repo_id, cache_dir)
+
+
+def cache_sibling_checkpoint(model_type: str, training_mode: str, cache_dir: str) -> None:
+    """Cache the family's sibling checkpoint, if it has one. Never raises.
+
+    The sibling is optional, so it runs after the task's own files in a process of its own: an error, a crash or a stalled
+    transfer there is logged, and the job goes on without the sibling.
+    """
+    sibling = IMAGE_SIBLING_CHECKPOINTS.get((model_type, training_mode))
+    if sibling is None:
+        return
+    command = [sys.executable, __file__, "download-sibling", "--repo-id", sibling.repo_id, "--cache-dir", cache_dir]
+    if sibling.filename:
+        command += ["--filename", sibling.filename]
+    print(f"Downloading sibling checkpoint {sibling.repo_id}...", flush=True)
+    try:
+        subprocess.run(command, check=True, timeout=cst.SIBLING_DOWNLOAD_TIMEOUT_SECONDS)
+    except Exception as e:
+        print(f"Sibling checkpoint {sibling.repo_id} is unavailable, continuing without it: {e}", flush=True)
+
+
 async def main():
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command")
@@ -634,6 +672,11 @@ async def main():
     miner_ds_parser = subparsers.add_parser("download-miner-dataset")
     miner_ds_parser.add_argument("--repo-id", required=True)
     miner_ds_parser.add_argument("--cache-dir", required=True)
+
+    sibling_parser = subparsers.add_parser("download-sibling")
+    sibling_parser.add_argument("--repo-id", required=True)
+    sibling_parser.add_argument("--filename")
+    sibling_parser.add_argument("--cache-dir", required=True)
 
     parser.add_argument("--task-id")
     parser.add_argument("--model")
@@ -667,6 +710,9 @@ async def main():
 
     if args.command == "download-miner-dataset":
         download_miner_dataset(args.repo_id, args.cache_dir)
+        return
+    if args.command == "download-sibling":
+        await download_sibling_checkpoint(args.repo_id, args.filename, args.cache_dir)
         return
 
     if not args.task_id or not args.model or not args.task_type or not args.dataset:
@@ -797,6 +843,8 @@ async def main():
                 allow_patterns=["tokenizer_config.json", "spiece.model", "special_tokens_map.json", "config.json"],
                 token=hf_token,
             )
+
+        cache_sibling_checkpoint(args.model_type, args.training_mode, adapters_dir)
     elif args.task_type == TaskType.ENVIRONMENTTASK.value:
         model_path = await download_axolotl_base_model(args.model, model_dir, anonymize=args.anonymize)
         input_data_path = train_paths.get_text_dataset_path(args.task_id)
