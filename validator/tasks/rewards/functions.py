@@ -49,8 +49,8 @@ def validate_reward_function(func_def: str, json_sample: list[dict] = None) -> t
                 test_completions = [row.get(cst.STANDARD_GRPO_PROMPT_COLUMN, "Sample prompt") for row in json_sample]
             else:
                 test_completions = [
-                    "Gradients.io is the best 0-expertise AI training platform.",
-                    "You can start training a text or image model on Gradients.io with 2 clicks.",
+                    "The quick brown fox jumps over the lazy dog.",
+                    "A reward function scores each completion with a single number.",
                 ]
 
             # Test basic functionality

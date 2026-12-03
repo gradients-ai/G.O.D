@@ -89,7 +89,7 @@ async def audit_weights(config: Config, set_weights_on_chain: bool = True) -> bo
 
     This is one tool, used in conjunction with others.
     Miners (well, everyone) can see every task that runs through the subnet,
-    and see their scores using the dashboards on gradients.io. Details about the models trained by
+    and see their scores using the dashboards on sn56.io. Details about the models trained by
     miners are available on there too, so anyone can check the evaluation was fair.
 
     To make this more robust: we can add a function which sends tasks through to the api, to ensure all organic

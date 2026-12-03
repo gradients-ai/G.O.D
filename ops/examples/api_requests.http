@@ -4,8 +4,6 @@
 @dev_vali_api_key = <api_key>
 @prod_vali_url = http://<ip>:9001
 @prod_vali_api_key = <api_key>
-@gradients_api_url = https://api.gradients.io
-@gradients_api_key = <api_key>
 @nineteen_api_key = <api_key>
 @tiny_model = Maykeye/TinyLLama-v0
 
@@ -58,13 +56,3 @@ Authorization: Bearer {{nineteen_api_key}}
         }
     ]
 }
-
-# Get task details
-GET {{gradients_api_url}}/v1/tasks/59809145-7fe5-454e-8b75-1daddc154b6e
-Content-Type: application/json
-Authorization: Bearer {{gradients_api_key}}
-
-# Get task miners' results
-GET {{gradients_api_url}}/v1/tasks/breakdown/59809145-7fe5-454e-8b75-1daddc154b6e
-Content-Type: application/json
-Authorization: Bearer {{gradients_api_key}}

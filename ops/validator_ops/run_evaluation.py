@@ -274,7 +274,7 @@ Notes:
   For continuation tasks, --base_chain HOTKEY=PREVIOUS_REPO is required for production-matching scores.
         """,
     )
-    parser.add_argument("--task_id", type=str, required=True, help="Task ID to fetch details from the Gradients API")
+    parser.add_argument("--task_id", type=str, required=True, help="Task ID to fetch details from the public subnet API")
     parser.add_argument(
         "--gpu_ids", nargs="+", type=int, default=[0], help="List of GPU IDs to use for evaluation (default: [0])"
     )

@@ -6,8 +6,6 @@ This file applies to the entire repository. Use it as the operating manual for a
 
 G.O.D is the Gradients on Demand subnet runtime: a Python system for Bittensor subnet training jobs and tournaments. It is not a frontend app. Its runtime boundaries are `core/`, `miner/`, `trainer/`, `validator/`, `subnet_api/`, `ops/`, `tests/` and `docs/`. What each holds is in `docs/developer.md`, section "Repository layout".
 
-The product-facing mental model is in `SKILL.md`; update it when public Gradients API behaviour, pricing, account flow, task types, or tournament user expectations change.
-
 ## Start by reading
 
 Before editing, read the smallest set that explains the domain you are changing:
@@ -38,7 +36,7 @@ Before editing, read the smallest set that explains the domain you are changing:
 
 Use this checklist whenever the change touches more than a private helper:
 
-- Public API or task request changes: update `core/models/payload_models.py`, endpoint code under `validator/endpoints/`, client/service constants if relevant, `SKILL.md`, `docs/developer.md`, and tests.
+- Public API or task request changes: update `core/models/payload_models.py`, endpoint code under `validator/endpoints/`, client/service constants if relevant, `docs/developer.md`, and tests.
 - Miner tournament contract changes: update `core/models/payload_models.py`, `core/models/tournament_models.py`, `miner/endpoints/training_repo.py`, `docs/miner.md` or the affected tournament guide, and any tournament validation tests.
 - Trainer container contract changes: update `trainer/runtime.py`, `trainer/training_paths.py`, trainer entrypoints, Docker/ops docs, `docs/miner.md` or the affected tournament guide, and trainer tests.
 - DB schema changes: add a new timestamped migration in `validator/db/migrations/`; do not edit applied migrations. Update `validator/db/constants.py`, SQL access modules, task/model schemas, tests, and docs if operator-visible.

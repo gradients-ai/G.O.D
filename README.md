@@ -10,7 +10,6 @@
 
 <p align="center">
   <a href="https://arxiv.org/abs/2506.07940"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/cta-paper-dark.svg"><img src="docs/assets/readme/cta-paper-light.svg" alt="Read the paper" height="40"></picture></a>
-  <a href="https://gradients.io"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/cta-train-dark.svg"><img src="docs/assets/readme/cta-train-light.svg" alt="Train on gradients.io" height="40"></picture></a>
   <a href="docs/miner.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/cta-compete-dark.svg"><img src="docs/assets/readme/cta-compete-light.svg" alt="Compete as a miner" height="40"></picture></a>
 </p>
 
@@ -57,7 +56,6 @@ Miners start at the [miner hub](docs/miner.md).
 | Know how emissions are paid | [Payouts](docs/miner.md#payouts) |
 | See results and balances | [Results](docs/miner.md#results) |
 | Run a validator or a trainer, or change this codebase | [Developer guide](docs/developer.md) |
-| Use the Gradients API | [SKILL.md](SKILL.md) |
 
 ## Licence
 
