@@ -66,6 +66,7 @@ class VllmSampler:
             config_format=vcst.GRPO_VLLM_CONFIG_FORMAT,
             load_format=vcst.GRPO_VLLM_LOAD_FORMAT,
             generation_config=vcst.GRPO_VLLM_GENERATION_CONFIG,
+            language_model_only=vcst.GRPO_VLLM_LANGUAGE_MODEL_ONLY,
             dtype="bfloat16",
             max_model_len=max_model_len,
             tensor_parallel_size=tensor_parallel_size,

@@ -116,6 +116,7 @@ def test_engine_inputs_are_pinned(grpo_vllm):
     assert kwargs["max_model_len"] == 9000
     assert kwargs["tensor_parallel_size"] == 2
     assert kwargs["enable_prefix_caching"] is False
+    assert kwargs["language_model_only"] is True
     assert all(grpo_vllm.os.environ[name] == value for name, value in vcst.GRPO_VLLM_ENV.items())
 
 

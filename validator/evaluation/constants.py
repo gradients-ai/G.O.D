@@ -124,6 +124,9 @@ GRPO_VLLM_LOAD_FORMAT = "safetensors"
 # No sampling defaults or stop tokens from a submission's generation_config.json; stop tokens come from the original
 # model (grpo_vllm.original_stop_token_ids).
 GRPO_VLLM_GENERATION_CONFIG = "vllm"
+# The evaluation is text only: a multimodal checkpoint is served without its vision tower, so it needs no processor
+# files. vLLM ignores the flag for a text-only model.
+GRPO_VLLM_LANGUAGE_MODEL_ONLY = True
 # Off: the prompts are short and samples share only their prompt, so there is little to reuse, and on the hybrid
 # (linear-attention) Qwen3.5 architecture vLLM's prefix caching runs in "align" mode, which cost throughput and KV
 # space. Measured on MiMo-V2.6-Distill-Qwen-9B, 1x H100, 600 requests at a 4k cap: 5,685 vs 4,933 tokens/s and 1.17 M
