@@ -68,7 +68,7 @@ Each task runs one Docker image, built from your repository at your pinned commi
 
 ### Dockerfile
 
-Every tournament task builds `ops/docker/standalone-image-toolkit-trainer.dockerfile` from your repository ([`get_dockerfile_path`](../trainer/runtime.py), [`trainer/constants.py`](../trainer/constants.py)). This repository's copy trains every family with AI Toolkit, and HiDream-O1 edit tasks with Musubi Tuner.
+Every tournament task runs the image built from `ops/docker/standalone-image-toolkit-trainer.dockerfile` in your repository, once when the tournament starts ([image builds](../ops/image_builder/README.md), paths in [`core/constants/docker.py`](../core/constants/docker.py)). This repository's copy trains every family with AI Toolkit, and HiDream-O1 edit tasks with Musubi Tuner.
 
 ### Arguments
 

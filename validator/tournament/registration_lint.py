@@ -15,7 +15,7 @@ after registration and carry work done offline. The rule requires:
 - base images (`FROM`, `COPY --from=<image>`) are digest-pinned or under `QUANT_TRUSTED_BASE_IMAGE_PREFIXES`,
   because a miner-owned image tag is a mutable dependency like any other.
 
-Scope: the text Dockerfile the trainer builds (`TEXT_DOCKERFILE_PATHS`, first match) and the shell scripts its RUN
+Scope: the text Dockerfile the image build box builds (`TEXT_DOCKERFILE_PATHS`, first match) and the shell scripts its RUN
 instructions execute (`bash x.sh`, `./x.sh`), resolved into the repo through the Dockerfile's COPY/ADD and WORKDIR.
 A requirements file that cannot be resolved into the build context cannot be checked and fails. apt packages come
 from distro mirrors, not miner-controlled, and are not checked. Python scripts run at build time and anything the
