@@ -124,6 +124,31 @@ Source: [`trainer/containers/downloader.py`](../trainer/containers/downloader.py
 
 </details>
 
+### Sibling checkpoints
+
+A family with an official sibling checkpoint has it downloaded too, after the base model. You may use it at any step of training. The LoRA you upload is still applied to, and scored on, the task's base model.
+
+| Model family | Sibling | Path under `/cache/hf_cache` | Licence |
+| --- | --- | --- | --- |
+| Z-Image (Turbo) | `Tongyi-MAI/Z-Image` (base) | `Tongyi-MAI--Z-Image/` | Apache 2.0 |
+| Krea 2 (Raw) | `krea/Krea-2-Turbo` (distilled) | `krea--Krea-2-Turbo/` | Krea 2 Community |
+| FLUX.2 Klein 4B (base) | `black-forest-labs/FLUX.2-klein-4B` (distilled) | `black-forest-labs--FLUX.2-klein-4B/` | Apache 2.0 |
+| HiDream-O1 text-to-image | `HiDream-ai/HiDream-O1-Image-Dev` (distilled) | `HiDream-ai--HiDream-O1-Image-Dev/` | MIT |
+| HiDream-O1 edit | the same model as one checkpoint, from `Comfy-Org/HiDream-O1-Image` | `checkpoints/hidream_o1_image_dev_bf16.safetensors` | MIT |
+| MOSS-Image-Base | `OpenMOSS-Team/MOSS-Image-SFT` (supervised fine-tune) | `OpenMOSS-Team--MOSS-Image-SFT/` | Apache 2.0 |
+
+Qwen-Image and Qwen-Image-Edit-2511 have no sibling.
+
+- Downloading a sibling yourself is not allowed, in the job or in the image build, and neither is shipping one in your repository or image. Read it from the cache.
+- A sibling download that fails does not stop the task. Check that the path exists, and train without the sibling if it does not.
+
+Source: [`IMAGE_SIBLING_CHECKPOINTS`](../core/models/image_models.py), [`cache_sibling_checkpoint`](../trainer/containers/downloader.py).
+
+### Captions, augmentation and third-party models
+
+- You may caption, recaption and augment the task's dataset with any technique, including third-party models. The job has no network, so such a model has to be in your image.
+- Pre-trained LoRAs are not allowed: none in your repository or image, whether as a starting point, merged into weights or part of the output. The LoRA you upload is trained in the job. The adapter files the trainer places in the cache are the exception: they may be used in training.
+
 ### GPUs
 
 Every image task gets one GPU ([`get_tournament_gpu_requirement`](../validator/tournament/gpu_requirements.py)).
@@ -208,6 +233,8 @@ The script builds `ops/docker/standalone-image-toolkit-trainer.dockerfile` from 
 - [ ] Every slot is handled: Z-Image, Qwen-Image and Krea 2 text-to-image; Qwen-Image-Edit-2511 edit; FLUX.2 Klein 4B, HiDream-O1 and MOSS-Image-Base in both modes.
 - [ ] Edit tasks read `manifest.jsonl` and pair each target with its source and instruction.
 - [ ] The training zip is read from `/cache/datasets/{task_id}_tourn.zip`, with no download.
+- [ ] A [sibling checkpoint](#sibling-checkpoints), if you use one, is read from the cache, and the job still trains when it is absent.
+- [ ] No pre-trained LoRA is in the repository or image.
 - [ ] The LoRA is in your output directory before the deadline.
 - [ ] The evaluator's file choice in [Output contract](#output-contract) lands on the file you intend.
 - [ ] The repository meets the shared rules in [Training repository](miner.md#training-repository) and [Fair play and review](miner.md#fair-play-and-review).
