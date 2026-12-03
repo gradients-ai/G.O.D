@@ -35,7 +35,7 @@ Each round is one task. Every miner in the round, and the boss, trains the same 
 | --- | --- | --- | --- |
 | R1 | instruct | standard pool, 1-2B | top 8 |
 | R2 | instruct | standard pool, 1.5-4B | top 4 |
-| R3 | GRPO | `XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B` | top 1 |
+| R3 | GRPO | `gradients-io-tournaments/affine-challenge-starting-point` | top 1 |
 
 Source: [`TEXT_ROUND_PLAN`](../validator/tournament/constants.py).
 

@@ -114,7 +114,7 @@ changes:
       columns next to the prompts. Reward functions will be chosen to suit each task's dataset and can read
       per-row data such as a gold answer. Each submitted model will be scored on its own, from four sampled
       completions per held-out prompt. GRPO will become round 3's task, on the model
-      XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B and with its own win rule, and the instruct task that round 3 holds
+      gradients-io-tournaments/affine-challenge-starting-point and with its own win rule, and the instruct task that round 3 holds
       today will move into the boss round.
     why: >-
       GRPO research has moved on since the task was last updated, and we want to expand what we offer
@@ -125,7 +125,7 @@ changes:
     date: 2026-12-14
     miner_action: >-
       Keep reading each task's reward functions from the task. Read the rollout and trace columns when a task
-      names them. Make sure your pipeline handles XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B. If you grade your own
+      names them. Make sure your pipeline handles gradients-io-tournaments/affine-challenge-starting-point. If you grade your own
       rollouts, have math-verify==0.9.0 importable in your training image.
     prs: []
     docs: [docs/miner_text.md, docs/miner.md]
