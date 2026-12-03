@@ -142,6 +142,7 @@ task dbup
 | `20261113170000_tournament_boss_rank_comparisons.sql` | Create `tournament_boss_rank_comparisons`. |
 | `20261114120000_quant_calibration_required.sql` | `tasks_quant_calibration_required` CHECK (NOT VALID): a compression task past prep has its calibration set. |
 | `20261126090000_add_eval_seed_to_image_tasks.sql` | Add `image_tasks.eval_seed`: the image evaluation noise seed, drawn on a task's first evaluation. |
+| `20261125170000_tournament_images.sql` | Add `tournament_images`: the trainer image built once per tournament participant and Dockerfile variant. |
 
 ## See also
 
