@@ -42,14 +42,14 @@ changes:
       high is to reward close competition directly, by paying second and third place more and by lowering
       the bar to beating the text boss.
     areas: [text, image, compression]
-    status: in_progress
+    status: shipped
     date: 2026-12-07
     miner_action: >-
       Nothing. Expect larger rewards for second and third place, shifted emissions between tracks, and text boss
       rounds decided by 5 of the 7 tasks with the continuous training task no longer required.
-    prs: []
+    prs: [1483]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-04
 
   - id: image-eval-hardening
     title: Image evaluation update and harder synthetic image tasks
