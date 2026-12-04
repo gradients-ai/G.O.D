@@ -315,10 +315,10 @@ def test_optional_settings_are_namespaced(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("VALIDATOR_API_KEY", API_KEY)
     monkeypatch.setenv("CACHE_SECONDS", "999")
     monkeypatch.setenv("SUBNET_API_CACHE_SECONDS", "5")
-    monkeypatch.setenv("SUBNET_API_CORS_ORIGINS", "https://sn56.io, https://gradients.io")
+    monkeypatch.setenv("SUBNET_API_CORS_ORIGINS", "https://sn56.io, https://example.com")
     settings = Settings.from_env()
     assert settings.cache_seconds == 5
-    assert settings.cors_origins == ("https://sn56.io", "https://gradients.io")
+    assert settings.cors_origins == ("https://sn56.io", "https://example.com")
 
 
 PAIRED = {

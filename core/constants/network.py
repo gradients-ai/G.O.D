@@ -11,5 +11,5 @@ except (TypeError, ValueError):
 
 IS_PROD_ENV = NETUID == DEFAULT_NETUID
 
-# Public subnet data (auditing, tournaments, emissions). api.gradients.io serves the training platform.
+# Public subnet data (auditing, tournaments, emissions).
 SUBNET_API_URL = os.getenv("SUBNET_API_URL", "https://api.sn56.io").rstrip("/")

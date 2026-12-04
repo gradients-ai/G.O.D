@@ -29,4 +29,13 @@ The downloader keeps two layouts for image models.
 - Before reusing a cache, the downloader compares it with the repository metadata and checks sharded-index references.
 - An incomplete cache is replaced from a validated temporary sibling directory. A download is promoted only after validation.
 
+## Sibling checkpoints
+
+For an image task whose family is in `IMAGE_SIBLING_CHECKPOINTS` ([`core/models/image_models.py`](../../core/models/image_models.py)), the downloader also caches the official sibling under `/cache/hf_cache`, where it is kept between jobs.
+
+- It is downloaded with the base model, before the job starts. A failure fails the download container, so no job starts without its sibling.
+- `krea/Krea-2-Turbo` is gated: the account behind `HUGGINGFACE_TOKEN` must have accepted its terms.
+
+## Deploying
+
 This behaviour lives in the downloader image. A change takes effect once `ops/docker/trainer-downloader.dockerfile` is rebuilt and the trainer hosts pull the image.

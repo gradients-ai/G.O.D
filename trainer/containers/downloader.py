@@ -21,6 +21,7 @@ from core.models.image_models import AI_TOOLKIT_COMFY_FILES
 from core.models.image_models import AI_TOOLKIT_RUNTIME_REPOS
 from core.models.image_models import FLUX_TEXT_ENCODER_ARTIFACTS
 from core.models.image_models import FLUX_VAE_ARTIFACT
+from core.models.image_models import IMAGE_SIBLING_CHECKPOINTS
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.image_models import select_standalone_flux_checkpoint
@@ -627,6 +628,21 @@ async def download_flux_evaluation_artifacts(cache_dir: str) -> tuple[str, ...]:
     return tuple(paths)
 
 
+async def download_sibling_checkpoint(model_type: str, training_mode: str, cache_dir: str) -> str | None:
+    """Cache the family's sibling checkpoint, if it has one. Raises on failure, like the base model download: a job starts
+    only with its sibling in place, so every miner on a task has the same files."""
+    sibling = IMAGE_SIBLING_CHECKPOINTS.get((model_type, training_mode))
+    if sibling is None:
+        return None
+    print(f"Downloading sibling checkpoint {sibling.repo_id}...", flush=True)
+    if sibling.filename:
+        path = await download_adapter(sibling.repo_id, sibling.filename, cache_dir)
+    else:
+        path = await download_huggingface_snapshot(sibling.repo_id, cache_dir)
+    print(f"Sibling checkpoint downloaded to: {path}", flush=True)
+    return path
+
+
 async def main():
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command")
@@ -726,6 +742,8 @@ async def main():
                     local_dir=cst.AI_TOOLKIT_MODELS_PATH,
                     token=_huggingface_token(),
                 )
+
+        await download_sibling_checkpoint(args.model_type, args.training_mode, adapters_dir)
 
         if args.model_type == ImageModelType.Z_IMAGE.value:
             print("Downloading Z-Image adapter...", flush=True)

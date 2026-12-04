@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import PurePosixPath
 
@@ -56,6 +57,31 @@ AI_TOOLKIT_RUNTIME_REPOS = {
 # Comfy-layout files AI Toolkit resolves under its MODELS_PATH, as (repo_id, filename).
 AI_TOOLKIT_COMFY_FILES = {
     ImageModelType.MOSS_IMAGE_BASE: (("Comfy-Org/MOSS-Image", "text_encoders/qwen3.5_9b_int8_convrot.safetensors"),),
+}
+
+
+@dataclass(frozen=True)
+class SiblingCheckpoint:
+    """An official companion of a tournament base model: the whole repo, or one file of it when filename is set."""
+
+    repo_id: str
+    filename: str | None = None
+
+
+# Official siblings the downloader also caches, so image training code may use them offline. Each is published under the
+# same commercial-use licence as the family's base model; check the licence on the model card before adding one.
+IMAGE_SIBLING_CHECKPOINTS = {
+    (ImageModelType.Z_IMAGE, ImageTrainingMode.TEXT_TO_IMAGE): SiblingCheckpoint("Tongyi-MAI/Z-Image"),
+    (ImageModelType.KREA2, ImageTrainingMode.TEXT_TO_IMAGE): SiblingCheckpoint("krea/Krea-2-Turbo"),
+    (ImageModelType.FLUX2_KLEIN_4B, ImageTrainingMode.TEXT_TO_IMAGE): SiblingCheckpoint("black-forest-labs/FLUX.2-klein-4B"),
+    (ImageModelType.FLUX2_KLEIN_4B, ImageTrainingMode.EDIT): SiblingCheckpoint("black-forest-labs/FLUX.2-klein-4B"),
+    (ImageModelType.HIDREAM_O1, ImageTrainingMode.TEXT_TO_IMAGE): SiblingCheckpoint("HiDream-ai/HiDream-O1-Image-Dev"),
+    # Edit tasks get the base model as one consolidated file, so the sibling comes in the same form.
+    (ImageModelType.HIDREAM_O1, ImageTrainingMode.EDIT): SiblingCheckpoint(
+        "Comfy-Org/HiDream-O1-Image", "checkpoints/hidream_o1_image_dev_bf16.safetensors"
+    ),
+    (ImageModelType.MOSS_IMAGE_BASE, ImageTrainingMode.TEXT_TO_IMAGE): SiblingCheckpoint("OpenMOSS-Team/MOSS-Image-SFT"),
+    (ImageModelType.MOSS_IMAGE_BASE, ImageTrainingMode.EDIT): SiblingCheckpoint("OpenMOSS-Team/MOSS-Image-SFT"),
 }
 
 

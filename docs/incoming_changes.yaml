@@ -74,27 +74,36 @@ changes:
     shipped_on: null
 
   - id: reward-split-and-fees
-    title: New emission split, reign-based place shares and lower entry fees
+    title: New emission split, place shares that reward beating the boss and lower entry fees
     summary: >-
-      This sets the numbers for the reward split announced in "Threshold recalibration and reward split".
-      Guaranteed minimums become text 0.25, compression 0.15 and image 0.15, and the share that floats by
-      participation grows from 0.25 to 0.45. Compression's floating share is no longer phased in: it competes for
-      it like text and image from day one. Participation now counts contenders, miners ranked above the boss in round 1,
-      rather than sign-ups. 1st place gets 85% of a tournament's share when a new boss takes the crown
-      and in its first defence, then 1.5625 points less per defence down to 60% at the 17th defence. The rest goes
-      75/25 to 2nd and 3rd, so 2nd rises to 30% and 3rd to 10%. Entry fees drop to 0.6 TAO for text (from 0.7) and 0.5 TAO for compression (from
-      0.6). Image stays at 0.4 TAO.
+      Change of direction on the previous reward split: we have dropped the reign-based place shares, where 1st
+      place declined from 85% to 60% over a boss's defences. Instead, we pay 2nd and 3rd for beating the boss on
+      tasks. Within a tournament, 1st place starts at 85% of the tournament's share, 2nd at 10% and 3rd at 5%. 2nd
+      place gains 5 points for every task on which it beats the boss by that task's winning margin, the same
+      margin we use to decide the crown, counted over rounds 1 to 3 and the boss-round tasks. 3rd place gains 2.5
+      points for every round 1 to 3 task on which it beats the boss by that margin. These points come out of 1st
+      place's share. If the challenger can no longer reach the crown after round 3, we stop the tournament early
+      and play no boss round, so there are no boss-round tasks to earn points on; the same applies to any
+      boss-round task we skip once the crown is out of reach. When the challenger takes the crown, the old boss
+      finishes 2nd and gets the flat 10%. The rest of the split stays as announced: guaranteed minimums become
+      text 0.25, compression 0.15 and image 0.15, and the share that floats by participation grows from 0.25 to
+      0.45, so the largest share of emissions floats based on dynamic entries rather than fixed values.
+      Compression's floating share is no longer phased in: it competes for it like text and image from day one.
+      Participation counts contenders, miners ranked above the boss in round 1, rather than sign-ups. Entry fees
+      drop to 0.6 TAO for text (from 0.7) and 0.5 TAO for compression (from 0.6). Image stays at 0.4 TAO. Full
+      details are in PR #1483 (https://github.com/gradients-ai/G.O.D/pull/1483).
     why: >-
-      A long-held crown should leave more on the table for the miners closing in on it, while a new boss still gets
-      a strong reward for taking it. A larger floating share lets emissions follow where competition is thin, and
-      counting only miners who beat the boss in round 1 keeps that share tied to real competition. Lower fees make
-      it cheaper to compete.
+      We want miners who beat the boss on tasks to be paid for it even when they do not take the crown, while a
+      new boss still gets a strong share for taking it. A larger floating share lets emissions follow where
+      competition is thin, and counting only miners who beat the boss in round 1 keeps that share tied to real
+      competition. Lower fees make it cheaper to compete.
     areas: [text, image, compression]
     status: in_progress
     date: 2026-12-07
     miner_action: >-
-      Nothing. Only miners that rank above the boss in round 1 count toward a tournament's share of emissions.
-    prs: [1481]
+      Nothing. Only miners that rank above the boss in round 1 count toward a tournament's share of emissions,
+      and 2nd and 3rd place earn more for every task on which they beat the boss by the winning margin.
+    prs: [1483]
     docs: [docs/miner.md]
     shipped_on: null
 
@@ -172,3 +181,26 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: image-sibling-checkpoints
+    title: Sibling checkpoints in image tasks, and rules for captioning models and pre-trained LoRAs
+    summary: >-
+      Image tasks now also place the model family's official sibling checkpoint in the cache, for use at any step
+      of training: Z-Image for Z-Image-Turbo, Krea-2-Turbo for Krea-2-Raw, FLUX.2-klein-4B for
+      FLUX.2-klein-base-4B, HiDream-O1-Image-Dev for HiDream-O1-Image, and MOSS-Image-SFT for MOSS-Image-Base.
+      Qwen-Image and Qwen-Image-Edit-2511 have no sibling. Downloading or shipping a sibling yourself is not
+      allowed. You are free to caption and augment the task's dataset with third-party models, but pre-trained
+      LoRAs are not allowed. The LoRA is still scored on the task's base model.
+    why: >-
+      Base, distilled and fine-tuned versions of a model can help train a better LoRA. Serving them from the cache
+      gives every miner the same checkpoints under the same licence terms as the base models, and clear rules on
+      third-party models keep the LoRA itself trained in the job.
+    areas: [image]
+    status: shipped
+    date: 2026-12-07
+    miner_action: >-
+      Optional: read the sibling from the path in the image guide; it is in the cache before your container starts.
+      Remove any sibling download and any pre-trained LoRA from your repository and image.
+    prs: [1487]
+    docs: [docs/miner_image.md, docs/miner.md]
+    shipped_on: 2026-12-03

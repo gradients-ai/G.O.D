@@ -12,6 +12,8 @@ from typing import Any
 
 import validator.tournament.constants as t_cst
 from core.logging import get_logger
+from core.models.image_models import IMAGE_SIBLING_CHECKPOINTS
+from core.models.tournament_models import TournamentType
 from validator.infrastructure.challenger_dependency_review import materialize_dependencies
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
@@ -77,6 +79,17 @@ def _import_claude_sdk():
     return ClaudeAgentOptions, ResultMessage, query
 
 
+def _system_prompt(config: dict[str, Any], tournament_type: str) -> str:
+    if tournament_type != TournamentType.IMAGE.value:
+        return config["system_prompt"]
+    siblings = dict.fromkeys(
+        f"{sibling.repo_id} ({sibling.filename})" if sibling.filename else sibling.repo_id
+        for sibling in IMAGE_SIBLING_CHECKPOINTS.values()
+    )
+    image_rules = config["image_rules"].format(sibling_checkpoints=", ".join(siblings))
+    return f"{config['system_prompt']}\n\n{image_rules}"
+
+
 async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[str]) -> IntegrityVerdict:
     ClaudeAgentOptions, ResultMessage, query = _import_claude_sdk()
     config = _load_config()
@@ -95,7 +108,7 @@ async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[
         setting_sources=[],
         env=agent_env(),
         hooks=confine_to_cwd_hooks(cwd),
-        system_prompt=config["system_prompt"],
+        system_prompt=_system_prompt(config, tournament_type),
     )
     result_text = ""
     async for message in query(prompt=prompt, options=options):
