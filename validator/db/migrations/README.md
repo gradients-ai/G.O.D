@@ -142,6 +142,7 @@ task dbup
 | `20261113170000_tournament_boss_rank_comparisons.sql` | Create `tournament_boss_rank_comparisons`. |
 | `20261114120000_quant_calibration_required.sql` | `tasks_quant_calibration_required` CHECK (NOT VALID): a compression task past prep has its calibration set. |
 | `20261125170000_tournament_images.sql` | Add `tournament_images`: the trainer image built once per tournament participant and Dockerfile variant. |
+| `20261129120000_tournament_boss_head_to_heads.sql` | Create `tournament_boss_head_to_heads`. |
 
 ## See also
 

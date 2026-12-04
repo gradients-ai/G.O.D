@@ -24,6 +24,7 @@ from validator.db.sql.submissions_and_scoring import get_all_scores_and_losses_f
 from validator.db.sql.submissions_and_scoring import get_task_winners
 from validator.tasks.details import normalise_float
 from validator.tournament import constants as t_cst
+from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import BossRankComparison
 from validator.tournament.models import GroupRound
 from validator.tournament.models import HotkeyTaskParticipation
@@ -879,6 +880,52 @@ async def get_boss_rank_comparisons(tournament_id: str, psql_db: PSQLDB) -> list
     ]
 
 
+async def store_boss_head_to_heads(tournament_id: str, records: list[BossHeadToHeadRecord], psql_db: PSQLDB) -> None:
+    """Add the tournament's boss head-to-heads (one row per miner and task). A row already stored is left as it is."""
+    async with await psql_db.connection() as connection:
+        async with connection.transaction():
+            for record in records:
+                await connection.execute(
+                    f"""
+                    INSERT INTO {cst.TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE}
+                        ({cst.TOURNAMENT_ID}, {cst.HOTKEY}, {cst.FINAL_POSITION}, {cst.TASK_ID}, {cst.ROUND_NUMBER},
+                         {cst.HEAD_TO_HEAD_OUTCOME})
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT ({cst.TOURNAMENT_ID}, {cst.HOTKEY}, {cst.TASK_ID}) DO NOTHING
+                    """,
+                    tournament_id,
+                    record.hotkey,
+                    record.final_position,
+                    record.task_id,
+                    record.round_number,
+                    record.outcome.value,
+                )
+    logger.info(f"Stored {len(records)} boss head-to-head(s) for tournament {tournament_id}")
+
+
+async def get_boss_head_to_heads(tournament_id: str, psql_db: PSQLDB) -> list[BossHeadToHeadRecord]:
+    async with await psql_db.connection() as connection:
+        rows = await connection.fetch(
+            f"""
+            SELECT {cst.HOTKEY}, {cst.FINAL_POSITION}, {cst.TASK_ID}, {cst.ROUND_NUMBER}, {cst.HEAD_TO_HEAD_OUTCOME}
+            FROM {cst.TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE}
+            WHERE {cst.TOURNAMENT_ID} = $1
+            ORDER BY {cst.FINAL_POSITION}, {cst.ROUND_NUMBER}, {cst.TASK_ID}
+            """,
+            tournament_id,
+        )
+    return [
+        BossHeadToHeadRecord(
+            hotkey=row[cst.HOTKEY],
+            final_position=row[cst.FINAL_POSITION],
+            task_id=row[cst.TASK_ID],
+            round_number=row[cst.ROUND_NUMBER],
+            outcome=row[cst.HEAD_TO_HEAD_OUTCOME],
+        )
+        for row in rows
+    ]
+
+
 async def update_tournament_winner_model(
     tournament_id: str, winner_model_repo: str, winner_model_base: str, psql_db: PSQLDB,
 ) -> None:
@@ -1154,30 +1201,39 @@ async def get_tournament_participants(tournament_id: str, psql_db: PSQLDB) -> li
         ]
 
 
-async def get_recent_completed_entrant_counts(
-    psql_db: PSQLDB,
-    tournament_type: TournamentType,
-    limit: int = 4,
-    min_entrants: int = 3,
-) -> list[int]:
-    """Entrant counts of the last ``limit`` completed tournaments of this type, newest first (emission auto-balancer).
+async def get_recent_completed_tournament_ids(psql_db: PSQLDB, tournament_type: TournamentType, limit: int) -> list[str]:
+    """Ids of the last ``limit`` completed tournaments of this type, newest first (emission auto-balancer).
 
-    Only completed tournaments count; pending, active and cancelled ones are left out by status. Tournaments below
-    ``min_entrants`` are skipped so a reseeded or single-entry tournament can't distort the split.
-    """
+    Pending, active and cancelled tournaments are left out by status."""
     async with await psql_db.connection() as connection:
         query = f"""
-            SELECT COUNT(p.{cst.HOTKEY}) AS n
-            FROM {cst.TOURNAMENTS_TABLE} t
-            LEFT JOIN {cst.TOURNAMENT_PARTICIPANTS_TABLE} p USING ({cst.TOURNAMENT_ID})
-            WHERE t.{cst.TOURNAMENT_TYPE} = $1 AND t.{cst.TOURNAMENT_STATUS} = 'completed'
-            GROUP BY t.{cst.TOURNAMENT_ID}, t.{cst.CREATED_AT}
-            HAVING COUNT(p.{cst.HOTKEY}) >= $2
-            ORDER BY t.{cst.CREATED_AT} DESC
-            LIMIT $3
+            SELECT {cst.TOURNAMENT_ID}
+            FROM {cst.TOURNAMENTS_TABLE}
+            WHERE {cst.TOURNAMENT_TYPE} = $1 AND {cst.TOURNAMENT_STATUS} = 'completed'
+            ORDER BY {cst.CREATED_AT} DESC
+            LIMIT $2
         """
-        results = await connection.fetch(query, tournament_type.value, min_entrants, limit)
-        return [row["n"] for row in results]
+        results = await connection.fetch(query, tournament_type.value, limit)
+        return [row[cst.TOURNAMENT_ID] for row in results]
+
+
+async def count_round_one_completers(psql_db: PSQLDB, tournament_id: str) -> int:
+    """Hotkeys that completed at least one round-1 task of the tournament: training succeeded and the evaluation stored a
+    finite test loss. The emission balancer's fallback when the round-1 ranking against the boss cannot be computed."""
+    async with await psql_db.connection() as connection:
+        query = f"""
+            SELECT COUNT(DISTINCT n.{cst.HOTKEY})
+            FROM {cst.TOURNAMENT_ROUNDS_TABLE} r
+            JOIN {cst.TOURNAMENT_TASKS_TABLE} tt ON tt.{cst.ROUND_ID} = r.{cst.ROUND_ID}
+            JOIN {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE} h
+              ON h.{cst.TASK_ID} = tt.{cst.TASK_ID} AND h.{cst.TRAINING_STATUS} = '{TrainingStatus.SUCCESS.value}'
+            JOIN {cst.TASK_NODES_TABLE} n
+              ON n.{cst.TASK_ID} = h.{cst.TASK_ID} AND n.{cst.HOTKEY} = h.{cst.HOTKEY}
+            WHERE r.{cst.TOURNAMENT_ID} = $1 AND r.{cst.ROUND_NUMBER} = 1
+              AND n.{cst.TEST_LOSS} IS NOT NULL
+              AND n.{cst.TEST_LOSS} NOT IN ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)
+        """
+        return await connection.fetchval(query, tournament_id)
 
 
 async def add_trainer_gpus(trainer_ip: str, gpu_infos: list[GPUInfo], psql_db: PSQLDB):

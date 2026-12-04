@@ -7,6 +7,7 @@ Manual tournament control and inspection. Each tool states its usage in its modu
 | Path | Purpose |
 | --- | --- |
 | `approve_task_failure_review.py` | Lists and approves tasks held for review because more than half their trainings failed. |
+| `backfill_boss_head_to_heads.py` | Stores the boss head-to-heads of completed tournaments that have none. Dry run by default; `--apply` writes. |
 | `backfill_third_place.py` | Sets third place on completed tournaments that record only first and second. |
 | `code_review.py` | Shows or resolves a round 2 challenger code review (`show`, `agree`, `skip`). |
 | `complete_tournament.py` | Marks a finished tournament `completed`. |

@@ -12,6 +12,8 @@ from validator.scoring.models import GroupStagePoints
 from validator.scoring.models import PairwiseOutcome
 from validator.scoring.models import TournamentScore
 from validator.scoring.models import TournamentTypeResult
+from validator.tournament.models import PaidPlaceShare
+from validator.tournament.models import PlaceBonusWins
 from validator.tournament.models import TournamentResultsWithWinners
 from validator.tournament.models import TournamentType
 
@@ -293,20 +295,60 @@ def calculate_tournament_type_scores_from_data(
     )
 
 
-def exponential_decline_mapping(total_participants: int, rank: float) -> float:
-    """Exponential weight decay based on rank, paying only configured top ranks."""
-    if total_participants <= 1:
-        return 1.0
+def place_share(paid_ranks: int, position: int, bonus_wins: PlaceBonusWins | None = None) -> float:
+    """Share of a type's pool paid to ``position`` when ``paid_ranks`` places are paid.
 
-    paid_ranks = min(total_participants, cts.TOURNAMENT_PAID_RANKS)
-    if rank > paid_ranks:
+    2nd is paid TOURNAMENT_SECOND_PLACE_BASE_SHARE plus TOURNAMENT_SECOND_PLACE_WIN_BONUS for each of its wins against the
+    boss, at most TOURNAMENT_SECOND_PLACE_MAX_SHARE; 3rd the same on its own constants. 1st is paid the rest of the pool,
+    so the bonuses come out of 1st and the paid places always sum to 1.0. ``bonus_wins`` None pays the base shares.
+
+    With fewer paid places the pool is still paid in full: one place takes all of it, and with two 2nd is paid as above
+    and 1st takes the rest, the share a 3rd place would have had included. Positions outside the paid places get 0.
+    """
+    if position < 1 or position > paid_ranks:
         return 0.0
+    if paid_ranks == 1:
+        return 1.0
+    wins = bonus_wins or PlaceBonusWins()
+    second = min(
+        cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE + wins.second * cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS,
+        cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
+    )
+    third = 0.0
+    if paid_ranks > 2:
+        third = min(
+            cts.TOURNAMENT_THIRD_PLACE_BASE_SHARE + wins.third * cts.TOURNAMENT_THIRD_PLACE_WIN_BONUS,
+            cts.TOURNAMENT_THIRD_PLACE_MAX_SHARE,
+        )
+    if position == 2:
+        return second
+    if position == 3:
+        return third
+    return 1.0 - second - third
 
-    all_weights = [cts.TOURNAMENT_SIMPLE_DECAY_BASE ** (r - 1) for r in range(1, paid_ranks + 1)]
-    total_sum = sum(all_weights)
 
-    raw_weight = cts.TOURNAMENT_SIMPLE_DECAY_BASE ** (rank - 1)
-    return raw_weight / total_sum
+def place_bonus_wins(tournament_data: TournamentResultsWithWinners) -> PlaceBonusWins:
+    """The wins against the boss that earn 2nd and 3rd place their bonus, from the tournament's stored head-to-heads.
+
+    A stored head-to-head counts only for the miner that still holds the place it was stored for, and the boss's own
+    placeholder never earns a bonus: when the crown was taken the old boss in 2nd is paid the base share. A tournament with
+    no stored head-to-heads pays the base shares. Never raises: on any error the base shares are paid.
+    """
+    try:
+        wins = {2: 0, 3: 0}
+        for record in tournament_data.boss_head_to_heads:
+            held = tournament_data.final_positions.get(record.hotkey) == record.final_position
+            if not held or record.final_position not in wins or record.hotkey == cts.EMISSION_BURN_HOTKEY:
+                continue
+            if record.is_win:
+                wins[record.final_position] += 1
+        return PlaceBonusWins(second=wins[2], third=wins[3])
+    except Exception as e:
+        logger.warning(
+            f"Tournament {tournament_data.tournament_id}: boss head-to-heads could not be applied "
+            f"({type(e).__name__}: {e}); the places are paid their base shares"
+        )
+        return PlaceBonusWins()
 
 
 def tournament_scores_to_weights(
@@ -355,20 +397,16 @@ def tournament_scores_to_weights(
     sorted_scores = sorted(score_groups.keys(), reverse=True)
 
     # Calculate weights
-    total_participants = len(non_zero_scores)
+    paid_ranks = min(len(non_zero_scores), cts.TOURNAMENT_PAID_RANKS)
     weights = {}
 
     current_rank = 1
     for score in sorted_scores:
         hotkeys_with_score = score_groups[score]
 
-        # Calculate average rank for tied participants
-        if len(hotkeys_with_score) == 1:
-            avg_rank = current_rank
-        else:
-            avg_rank = current_rank + (len(hotkeys_with_score) - 1) / 2
-
-        weight = exponential_decline_mapping(total_participants, avg_rank)
+        # Tied participants share the base shares of the places they jointly occupy equally
+        tied_positions = range(current_rank, current_rank + len(hotkeys_with_score))
+        weight = sum(place_share(paid_ranks, position) for position in tied_positions) / len(tied_positions)
 
         # Assign same weight to all tied participants
         for hotkey in hotkeys_with_score:
@@ -377,6 +415,32 @@ def tournament_scores_to_weights(
         current_rank += len(hotkeys_with_score)
 
     return weights
+
+
+def paid_place_shares(
+    tournament_type: TournamentType, tournament_data: TournamentResultsWithWinners | None
+) -> list[PaidPlaceShare]:
+    """Each paid place of a tournament with final positions: the hotkey stored in it, its share of the pool and the wins
+    its bonus is paid for, exactly as get_boss_round_pair_weights splits the pool (a quant placement override applied).
+    Who a share is paid to (the boss's placeholder, a place redirected to the boss) is not resolved here."""
+    if tournament_type == TournamentType.QUANT:
+        tournament_data = _apply_quant_placement_override(tournament_data)
+    if not tournament_data or not tournament_data.final_positions:
+        return []
+    paid_ranks = min(len(tournament_data.final_positions), cts.TOURNAMENT_PAID_RANKS)
+    bonus_wins = place_bonus_wins(tournament_data)
+    wins_by_position = {2: bonus_wins.second, 3: bonus_wins.third}
+    places = [
+        PaidPlaceShare(
+            position=position,
+            hotkey=hotkey,
+            share=place_share(paid_ranks, position, bonus_wins),
+            bonus_wins=wins_by_position.get(position, 0),
+        )
+        for hotkey, position in tournament_data.final_positions.items()
+        if 1 <= position <= paid_ranks
+    ]
+    return sorted(places, key=lambda place: place.position)
 
 
 # The final_positions-empty fallback below has no positional data at all - it derives
@@ -429,9 +493,11 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
     in an earlier round earns nothing. This avoids cross-round accumulated-point ties
     that can collapse the real runner-up out of the second paid rank.
 
-    With final_positions, a paid place whose stored boss rank comparison sends its share to the
-    boss (_positions_paid_to_boss) adds that place's weight to the champion, exactly as the
-    boss's own rank-1 weight is paid; the per-type fractions still sum to 1.
+    With final_positions, each paid place gets its place_share: the base share plus the bonus for
+    the wins against the boss stored for the miner holding it (place_bonus_wins). A paid place
+    whose stored boss rank comparison sends its share to the boss (_positions_paid_to_boss) adds
+    that place's whole share, bonus included, to the champion, exactly as the boss's own rank-1
+    weight is paid; the per-type fractions still sum to 1.
     """
     if not tournament_data:
         return {}
@@ -446,8 +512,9 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
         # later rank's weight up, overpaying the next real entrant at the collapsed hotkey's
         # expense - invisible with 2 paid ranks (a lone rank-1-of-1 happens to equal rank1+rank2),
         # but a real distortion once a 3rd rank is added.
-        total_participants = min(len(tournament_data.final_positions), cts.TOURNAMENT_PAID_RANKS)
+        paid_ranks = min(len(tournament_data.final_positions), cts.TOURNAMENT_PAID_RANKS)
         shares_to_boss = _positions_paid_to_boss(tournament_data)
+        bonus_wins = place_bonus_wins(tournament_data)
         weights: dict[str, float] = {}
         for hotkey, position in tournament_data.final_positions.items():
             if position > cts.TOURNAMENT_PAID_RANKS:
@@ -455,12 +522,12 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
             resolved = champion if position in shares_to_boss else _resolve_burn_placeholder(hotkey, base_winner)
             if not resolved:
                 continue
-            weights[resolved] = weights.get(resolved, 0.0) + exponential_decline_mapping(total_participants, position)
+            weights[resolved] = weights.get(resolved, 0.0) + place_share(paid_ranks, position, bonus_wins)
         return weights
 
     final_round = next((round_result for round_result in tournament_data.rounds if round_result.is_final_round), None)
     if final_round is None:
-        return {champion: exponential_decline_mapping(1, 1)} if champion else {}
+        return {champion: place_share(1, 1)} if champion else {}
 
     finalists: list[str] = []
     for task in final_round.tasks:
@@ -481,7 +548,7 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
         )
 
     total = min(len(paid), _NO_POSITIONS_FALLBACK_MAX_PAID_RANKS)
-    return {hotkey: exponential_decline_mapping(total, rank) for rank, hotkey in enumerate(paid, start=1)}
+    return {hotkey: place_share(total, rank) for rank, hotkey in enumerate(paid, start=1)}
 
 
 def _compute_weights(tournament_type: TournamentType, data: TournamentResultsWithWinners | None) -> dict[str, float]:
@@ -505,10 +572,12 @@ _QUANT_PLACEMENT_OVERRIDES: dict[str, tuple[str, str, str]] = {
 def _apply_quant_placement_override(data: TournamentResultsWithWinners | None) -> TournamentResultsWithWinners | None:
     """Replace the paid places of a tournament in _QUANT_PLACEMENT_OVERRIDES once its stored winner is the override's 1st.
 
-    Before completion, or with any other winner, the stored placements are used unchanged.
+    Before completion, or with any other winner, the stored placements are used unchanged. A tournament with an entry is
+    paid the base place shares either way: its stored boss head-to-heads earn no bonus.
     """
     if data is None or data.tournament_id not in _QUANT_PLACEMENT_OVERRIDES:
         return data
+    data = data.model_copy(update={"boss_head_to_heads": []})
     placed = _QUANT_PLACEMENT_OVERRIDES[data.tournament_id]
     if data.winner_hotkey != placed[0]:
         logger.warning(

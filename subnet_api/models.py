@@ -286,6 +286,21 @@ class TournamentFinalScorePublic(PublicModel):
     score: float | None = None
 
 
+class BossHeadToHeadPublic(PublicModel):
+    hotkey: str
+    final_position: int
+    task_id: str
+    round_number: int
+    outcome: str
+
+
+class PaidPlaceSharePublic(PublicModel):
+    position: int
+    hotkey: str
+    share: float
+    bonus_wins: int = 0
+
+
 class TournamentDetailsPublicResponse(PublicModel):
     tournament_id: str
     tournament_type: str
@@ -301,6 +316,8 @@ class TournamentDetailsPublicResponse(PublicModel):
     quant_tournament_weight: float | None = None
     boss_round_performance: list["TaskPerformanceDifference"] | None = None
     sync_performance: list[dict[str, Any]] | None = None
+    boss_head_to_heads: list[BossHeadToHeadPublic] = Field(default_factory=list)
+    place_shares: list[PaidPlaceSharePublic] = Field(default_factory=list)
 
 
 class LatestTournamentsDetailsPublicResponse(PublicModel):

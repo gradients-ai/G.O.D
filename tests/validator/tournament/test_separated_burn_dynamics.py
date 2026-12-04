@@ -225,18 +225,18 @@ class TestSeparatedBurnDynamics:
             assert len(result.node_weights) == 2
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("quant_ramp_complete")
     async def test_no_champions_falls_back_to_the_anchor_split(self, mock_psql_db):
-        """With no tournament history anywhere, the pools still sum to exactly 1.0 and hold the anchor ratios."""
-        with patch("validator.scoring.emission_balance.get_recent_completed_entrant_counts", AsyncMock(return_value=[])):
+        """With no tournament history anywhere, the pools sum to 1.0: each type gets its minimum plus a third of the flex."""
+        with patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])):
             result = await get_tournament_burn_details(mock_psql_db)
 
         total = result.text_tournament_weight + result.quant_tournament_weight + result.image_tournament_weight
         assert total == pytest.approx(1.0)
         assert result.burn_weight == 0.0
-        # Ratios match the anchor split (text 0.15 : quant 0.35 : image 0.25).
-        expected_ratio = cts.TOURNAMENT_QUANT_WEIGHT / cts.TOURNAMENT_IMAGE_WEIGHT
-        assert result.quant_tournament_weight == pytest.approx(expected_ratio * result.image_tournament_weight, rel=1e-6)
+        third = cts.EMISSION_FLEX_POOL / 3
+        assert result.text_tournament_weight == pytest.approx(cts.TOURNAMENT_TEXT_WEIGHT + third)
+        assert result.quant_tournament_weight == pytest.approx(cts.TOURNAMENT_QUANT_WEIGHT + third)
+        assert result.image_tournament_weight == pytest.approx(cts.TOURNAMENT_IMAGE_WEIGHT + third)
 
 
 if __name__ == "__main__":

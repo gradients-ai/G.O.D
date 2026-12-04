@@ -14,6 +14,7 @@ from validator.tournament import round_results
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
 from validator.tournament.models import BossComparison
+from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import BossRankComparison
 from validator.tournament.models import RoundStatus
 from validator.tournament.models import RoundType
@@ -482,6 +483,33 @@ async def test_the_displayed_scores_use_the_stored_boss_rank_comparisons(
     stored.assert_awaited_once_with(MOCK_TOURNAMENT_ID, mock_config.psql_db)
     results_with_winners = mock_tournament_scoring.call_args.args[1]
     assert results_with_winners.boss_rank_comparisons == [comparison]
+
+
+@pytest.mark.asyncio
+async def test_the_details_show_the_stored_boss_head_to_heads_and_the_place_shares_they_pay(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    """The same head-to-heads the weight setter reads, with the share of the pool each paid place gets from them."""
+    third = MOCK_PARTICIPANTS[2].hotkey
+    records = [
+        BossHeadToHeadRecord(hotkey=third, final_position=3, task_id=f"task-{number}", round_number=number, outcome=outcome)
+        for number, outcome in enumerate(
+            (HeadToHeadOutcome.WIN, HeadToHeadOutcome.WITHIN_SMALLER, HeadToHeadOutcome.WIN), start=1
+        )
+    ]
+    with patch(
+        "validator.endpoints.tournament_analytics.stored_boss_head_to_heads", AsyncMock(return_value=records)
+    ) as stored:
+        details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+
+    stored.assert_awaited_once_with(MOCK_TOURNAMENT_ID, mock_config.psql_db)
+    assert details.boss_head_to_heads == records
+    assert [(place.position, place.hotkey, place.bonus_wins) for place in details.place_shares] == [
+        (1, MOCK_TOURNAMENT.winner_hotkey, 0),
+        (2, MOCK_TOURNAMENT.base_winner_hotkey, 0),
+        (3, third, 2),
+    ]
+    assert [place.share for place in details.place_shares] == pytest.approx([0.80, 0.10, 0.10])
 
 
 @pytest.mark.asyncio

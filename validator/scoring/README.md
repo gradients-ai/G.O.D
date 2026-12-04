@@ -15,7 +15,7 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 | `quant_ranking.py` | Compression rank keys, the normalised loss and the freeform effective-size penalty. |
 | `scorecard.py` | The public scorecard of a freeform result. |
 | `tasks.py` | Miner result scoring and task result processing. |
-| `tournaments.py` | Rank weights for the paid places and pairwise point helpers. |
+| `tournaments.py` | The share of each paid place and pairwise point helpers. |
 | `weights.py` | Weight setting: per-tournament pools, paid nodes, burn, audit data. |
 | `__init__.py` | Package marker. |
 
@@ -25,25 +25,44 @@ Each tournament's pool is its base share: a minimum plus a part of the share tha
 
 **How the floating share is computed** (`emission_balance.py`):
 
-1. For each of text, image and compression, take the participant counts of its last four completed tournaments, the latest included. Pending, active and cancelled tournaments are not counted. The boss's participant row is counted.
-2. Average the counts. A tournament with no usable history counts as average-subscribed.
-3. Give each tournament a part of the floating share proportional to `minimum_share x (minimum_share / participants) ^ alpha`.
+1. For each of text, image and compression, take the contender counts of its last four completed tournaments with at least three contenders, the latest included. A contender is a challenger ranked above the boss in round 1 (`count_round_one_above_boss` in `tournament/round_results.py`). If that ranking cannot be computed, the miners that completed a round-1 task count instead. Counts are cached per tournament. Pending, active and cancelled tournaments are not counted.
+2. Average the counts. A tournament with no usable history gets the average of the others.
+3. Give each tournament a part of the floating share proportional to `(1 / contenders) ^ alpha`. The split is on raw counts: equal counts split it equally, and the minimums play no part.
 
-A tournament with more participants than its minimum share implies cedes floating share to one with fewer. Each base lies between its minimum and its minimum plus the whole floating share, and the three bases sum to 1.0.
-
-**Compression phase-in.** Compression always gets its whole minimum. Its part of the floating share is scaled by a ramp that rises linearly from 0 at `QUANT_EMISSION_RAMP_START` to 1 after `QUANT_EMISSION_RAMP_DAYS`. The part not yet earned goes to text and image in proportion to their own parts of the floating share. Each base stays between its minimum and maximum, and the bases still sum to 1.0. With no start set, compression gets its minimum only. At a full ramp the split is the one above.
+A tournament with more contenders cedes floating share to one with fewer. Each base lies between its minimum and its minimum plus the whole floating share, and the three bases sum to 1.0.
 
 The pool of a tournament is exactly its base share. The three pools sum to 1.0, so the pools fill the whole emission pie and nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool.
 
-Until the first compression tournament completes, its share follows the latest text tournament's placements (`get_latest_paying_tournament` in `weights.py`): the same hotkeys, the boss's places paid to text's defending champion, at compression's pool and place split, phase-in included.
+Until the first compression tournament completes, its share follows the latest text tournament's placements (`get_latest_paying_tournament` in `weights.py`): the same hotkeys, the boss's places paid to text's defending champion, at compression's pool and place split.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
 | `EMISSION_BALANCE_ROLLING_WINDOW` | 4 | Completed tournaments averaged, the latest included. |
-| `EMISSION_MIN_ENTRANTS_FOR_BALANCE` | 3 | Tournaments with fewer participants are ignored. |
-| `EMISSION_BALANCE_ALPHA` | 1.25 | Reaction strength. At 0 the floating share splits at the minimums' ratio. |
-| `QUANT_EMISSION_RAMP_START` | `None` | Timezone-aware UTC start of the compression phase-in. `None`: not started, compression gets its minimum only. |
-| `QUANT_EMISSION_RAMP_DAYS` | 28 | Days from the start until compression has its full part of the floating share. |
+| `EMISSION_MIN_ENTRANTS_FOR_BALANCE` | 3 | Tournaments with fewer contenders are ignored. |
+| `EMISSION_CONTENDER_SCAN_LIMIT` | 12 | Completed tournaments looked at to fill the window. |
+| `EMISSION_BALANCE_ALPHA` | 1.25 | Reaction strength. At 0 the floating share splits equally. |
+
+**How a pool is split over its places** (`place_share` in `tournaments.py`):
+
+1. 2nd place is paid its base share plus a bonus for each task it won head-to-head against the boss, up to its maximum. 3rd place the same, on its own numbers.
+2. 1st place is paid the rest of the pool, so the three shares sum to 1.0.
+3. A place whose share goes to the boss under the [per-contender rule](../tournament/README.md#per-contender-rule) takes its whole share, bonus included, to the defending champion.
+
+The wins are read from the tournament's stored head-to-heads (`TournamentResultsWithWinners.boss_head_to_heads`, filled from `tournament_boss_head_to_heads`), so the split is computed from the audit data alone, with no database access. A stored head-to-head counts only for the miner that holds the place it was stored for. A tournament with no stored head-to-heads, or with an entry in `_QUANT_PLACEMENT_OVERRIDES`, pays the base shares. Which head-to-heads are stored is in [Place bonuses](../tournament/README.md#place-bonuses).
+
+With two paid places 2nd is paid the same way and 1st takes the rest. With one, it takes the whole pool. Miners tied on score in `tournament_scores_to_weights` share the base shares of the places they jointly occupy equally.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `TOURNAMENT_PAID_RANKS` | 3 | Paid places per tournament. |
+| `TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.10 | 2nd place's share with no wins. |
+| `TOURNAMENT_SECOND_PLACE_WIN_BONUS` | 0.05 | Added to 2nd place's share per win against the boss. |
+| `TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.40 | Most 2nd place is paid, reached at six wins. |
+| `TOURNAMENT_THIRD_PLACE_BASE_SHARE` | 0.05 | 3rd place's share with no wins. |
+| `TOURNAMENT_THIRD_PLACE_WIN_BONUS` | 0.025 | Added to 3rd place's share per win against the boss. |
+| `TOURNAMENT_THIRD_PLACE_MAX_SHARE` | 0.125 | Most 3rd place is paid, reached at three wins. |
+
+1st place is paid 0.85 with no bonuses and never less than 0.475.
 
 **Undistributed weight goes to the burn node.** That covers:
 

@@ -373,3 +373,21 @@ async def test_tournament_details_pass_the_paired_detail_through() -> None:
     assert served["boss_comparisons"][0]["paired"] == PAIRED
     assert served["boss_comparisons"][1]["paired"] is None
     assert body["boss_round_performance"][0]["paired_comparison"] == PAIRED
+
+
+@pytest.mark.asyncio
+async def test_tournament_details_pass_the_place_shares_and_boss_head_to_heads_through() -> None:
+    details = DETAILS | {
+        "place_shares": [
+            {"position": 1, "hotkey": HOTKEY, "share": 0.675, "bonus_wins": 0},
+            {"position": 2, "hotkey": "b", "share": 0.25, "bonus_wins": 3, "internal": "dropped"},
+        ],
+        "boss_head_to_heads": [{"hotkey": "b", "final_position": 2, "task_id": TASK_ID, "round_number": 1, "outcome": "win"}],
+    }
+    validator = FakeValidator()
+    validator.respond("/v1/tournaments/tourn_abc/details", json=details)
+    async with client(validator) as api:
+        body = (await api.get("/tournament/tourn_abc/details")).json()
+
+    assert body["place_shares"][1] == {"position": 2, "hotkey": "b", "share": 0.25, "bonus_wins": 3}
+    assert body["boss_head_to_heads"] == details["boss_head_to_heads"]

@@ -1,9 +1,7 @@
 import validator.scoring.constants as cts
 from validator.db.sql.tournaments import get_active_tournament_participants
-from validator.db.sql.tournaments import get_latest_completed_tournament
-from validator.db.sql.tournaments import get_tournament_participants
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.scoring.tournaments import exponential_decline_mapping
+from validator.scoring.tournaments import place_share
 from validator.tournament import constants as t_cst
 from validator.tournament.models import MinerEmissionWeight
 from validator.tournament.models import TournamentAuditData
@@ -94,11 +92,10 @@ async def calculate_tournament_projection(
     A challenger only becomes champion if they exceed the dethrone threshold;
     below it the boss defends and the challenger projects as the 2nd-place
     runner-up (a base-pool share, earning only until the next tournament's results
-    replace the standings). No time decay: a champion's weight is constant over
-    time, not a curve.
+    replace the standings). Both are projected on three paid places with no bonus:
+    the champion on 1st place's base share, the runner-up on 2nd place's base share
+    (place_share). A champion's weight is constant over time.
     """
-    latest_tournament = await get_latest_completed_tournament(psql_db, tournament_type)
-
     # Determine the challenger's performance diff and whether it dethrones the boss.
     performance_diff = percentage_improvement / 100.0
     # Match the boss-round crowning margin so the projection agrees with reality.
@@ -106,11 +103,7 @@ async def calculate_tournament_projection(
     dethrones = performance_diff > dethrone_threshold
 
     # Tournament-internal share by rank and the participation scale factor.
-    num_participants = 0
-    if latest_tournament:
-        participants = await get_tournament_participants(latest_tournament.tournament_id, psql_db)
-        num_participants = len(participants)
-    winner_share = exponential_decline_mapping(max(num_participants, 1), 1)
+    winner_share = place_share(cts.TOURNAMENT_PAID_RANKS, 1)
 
     active_participants = await get_active_tournament_participants(psql_db)
     participation_total = len(active_participants) * cts.TOURNAMENT_PARTICIPATION_WEIGHT
@@ -120,7 +113,7 @@ async def calculate_tournament_projection(
 
     if dethrones:
         # Winner's actual emission weight = winner_share * base pool * scale_factor.
-        # No decay: this weight is constant, so alpha accrues linearly over time.
+        # This weight is constant, so alpha accrues linearly over time.
         initial_weight = winner_share * base_weight * scale_factor
 
         projections = [
@@ -137,7 +130,7 @@ async def calculate_tournament_projection(
         # Below the dethrone threshold the boss defends; the challenger places 2nd
         # and earns the runner-up share of the base pool only
         # until the next tournament's results replace the standings.
-        runner_up_share = exponential_decline_mapping(max(num_participants, 1), 2)
+        runner_up_share = place_share(cts.TOURNAMENT_PAID_RANKS, 2)
         runner_up_weight = runner_up_share * base_weight * scale_factor
         initial_weight = runner_up_weight
 

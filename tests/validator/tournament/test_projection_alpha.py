@@ -14,7 +14,6 @@ async def project(percentage_improvement: float = 10.0):
     from unittest.mock import patch
 
     with (
-        patch("validator.tournament.performance_utils.get_latest_completed_tournament", return_value=None),
         patch("validator.tournament.performance_utils.get_active_tournament_participants", return_value=[]),
     ):
         return await calculate_tournament_projection(
@@ -69,3 +68,19 @@ async def test_runner_up_earns_only_until_next_tournament():
     for days in (30, 90, 180):
         assert by_days[days].weight == 0.0
         assert by_days[days].total_alpha == pytest.approx(cutoff_alpha)
+
+
+@pytest.mark.asyncio
+async def test_a_champion_projects_on_the_base_first_place_share():
+    projection = await project()
+
+    assert projection.placement == "champion"
+    assert projection.initial_weight == pytest.approx(0.85 * cts.TOURNAMENT_TEXT_WEIGHT)
+
+
+@pytest.mark.asyncio
+async def test_a_runner_up_projects_on_the_base_second_place_share():
+    projection = await project(percentage_improvement=0.5)
+
+    assert projection.placement == "runner_up"
+    assert projection.initial_weight == pytest.approx(0.10 * cts.TOURNAMENT_TEXT_WEIGHT)
