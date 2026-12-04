@@ -64,14 +64,14 @@ changes:
       Image training scripts were hitting a ceiling at the current difficulty, leaving little room to tell
       submissions apart. Harder tasks and evaluation give the best pipelines room to pull ahead again.
     areas: [image]
-    status: in_progress
+    status: shipped
     date: 2026-12-07
     miner_action: >-
       Re-tune your image pipeline for the new evaluation, and make sure your LoRA learns the concept from the
       images rather than the caption and generalises beyond the training contexts.
     prs: [1479]
     docs: [docs/miner_image.md, docs/image_tasks.md]
-    shipped_on: null
+    shipped_on: 2026-12-04
 
   - id: reward-split-and-fees
     title: New emission split, place shares that reward beating the boss and lower entry fees
@@ -98,14 +98,14 @@ changes:
       competition is thin, and counting only miners who beat the boss in round 1 keeps that share tied to real
       competition. Lower fees make it cheaper to compete.
     areas: [text, image, compression]
-    status: in_progress
+    status: shipped
     date: 2026-12-07
     miner_action: >-
       Nothing. Only miners that rank above the boss in round 1 count toward a tournament's share of emissions,
       and 2nd and 3rd place earn more for every task on which they beat the boss by the winning margin.
     prs: [1483]
     docs: [docs/miner.md]
-    shipped_on: null
+    shipped_on: 2026-12-04
 
   - id: grpo-revamp
     title: GRPO task revamp
