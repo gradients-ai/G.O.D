@@ -80,9 +80,9 @@ FAL_KEY = os.getenv("FAL_KEY")
 FAL_TIMEOUT_SECONDS = 300
 FAL_IMAGE_GENERATION_CONCURRENCY = 20
 FAL_PERSON_PROMPT_MODEL = "openrouter/router/vision"
-FAL_PERSON_PROMPT_VLM = "google/gemini-2.5-flash"
+FAL_PERSON_PROMPT_VLM = "google/gemini-3-flash-preview"
 FAL_TEXT_PROMPT_MODEL = "openrouter/router"
-FAL_TEXT_PROMPT_LLM = "google/gemini-2.5-flash"
+FAL_TEXT_PROMPT_LLM = "google/gemini-3-flash-preview"
 FAL_TEXT_PROMPT_TEMPERATURE = float(os.getenv("FAL_TEXT_PROMPT_TEMPERATURE", "0.9"))
 # Vision check that every image rendered from a concept's reference still shows that concept; failures are
 # re-rendered up to this many times before the concept is rejected.
