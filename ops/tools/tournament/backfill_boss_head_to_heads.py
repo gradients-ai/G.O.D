@@ -25,6 +25,7 @@ import argparse
 import asyncio
 
 from dotenv import load_dotenv
+from redis.asyncio import Redis
 
 from core.logging import get_logger
 from validator.db.database import PSQLDB
@@ -34,6 +35,7 @@ from validator.db.sql.tournaments import get_tournament
 from validator.db.sql.tournaments import get_tournament_participants
 from validator.tournament.boss_head_to_heads import boss_head_to_head_records
 from validator.tournament.boss_head_to_heads import record_boss_head_to_heads
+from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import TournamentType
 
@@ -52,11 +54,25 @@ def _print_records(records: list[BossHeadToHeadRecord]) -> None:
         print(f"  place {position}: {sum(1 for record in placed if record.is_win)} win(s) of {len(placed)} head-to-head(s)")
 
 
-async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) -> None:
+# The validator's Redis, as validator/app/config.py connects to it.
+REDIS_HOST = "localhost"
+
+
+async def clear_latest_details_cache() -> None:
+    """The latest-details endpoint caches its payload for an hour; drop it so stored head-to-heads show at once."""
+    redis_db = Redis(host=REDIS_HOST)
+    try:
+        await redis_db.delete(LATEST_TOURNAMENTS_CACHE_KEY)
+    finally:
+        await redis_db.aclose()
+    print(f"Cleared the cached latest tournament details ({LATEST_TOURNAMENTS_CACHE_KEY})")
+
+
+async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) -> bool:
     tournament = await get_tournament(tournament_id, psql_db)
     if not tournament:
         logger.error(f"[{tournament_id}] not found; skipping")
-        return
+        return False
 
     print(f"\n=== {tournament.tournament_type.value.upper()}  {tournament_id} ===")
 
@@ -78,24 +94,25 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
         _print_records(stored)
     if second_place is None and third_place is None:
         print("  nothing to backfill")
-        return
+        return False
 
     if not apply:
         records = await boss_head_to_head_records(tournament, second_place, third_place, psql_db)
         if not records:
             print("  -> no head-to-heads to store; the places are paid their base shares")
-            return
+            return False
         _print_records(records)
         print("  (dry run: pass --apply to store these rows)")
-        return
+        return False
 
     await record_boss_head_to_heads(tournament_id, second_place, third_place, psql_db)
     stored = await get_boss_head_to_heads(tournament_id, psql_db)
     if not stored:
         print("  -> nothing stored; the places are paid their base shares")
-        return
+        return False
     _print_records(stored)
     print(f"  APPLIED: {len(stored)} head-to-head(s) stored")
+    return True
 
 
 async def main() -> None:
@@ -130,8 +147,9 @@ async def main() -> None:
         if not args.apply:
             print("DRY RUN - no database writes. Re-run with --apply to persist.")
 
-        for tournament_id in tournament_ids:
-            await backfill_tournament(tournament_id, args.apply, psql_db)
+        stored = [await backfill_tournament(tournament_id, args.apply, psql_db) for tournament_id in tournament_ids]
+        if any(stored):
+            await clear_latest_details_cache()
     finally:
         await psql_db.close()
 
