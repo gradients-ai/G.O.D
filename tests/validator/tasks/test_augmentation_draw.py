@@ -118,6 +118,10 @@ def test_flag_on_keeps_image_and_env_gating(monkeypatch: pytest.MonkeyPatch, coi
         assert config is not None and config.version == AUGMENTATION_VERSION_SINGLE
 
 
+def test_mixed_augmentation_is_enabled_by_default() -> None:
+    assert vcst.AUGMENTATION_MIXED_ENABLED is True
+
+
 def test_coin_flip_can_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(aug.random, "random", lambda: 0.99)
     assert aug.maybe_get_augmentation_config(TaskType.INSTRUCTTEXTTASK) is None

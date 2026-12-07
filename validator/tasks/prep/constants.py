@@ -53,8 +53,9 @@ AUGMENTATION_INTENSITY_RANGES: dict[AugmentationType, tuple[float, float]] = {
     AugmentationType.LAYER_REINIT: (0.01, 0.10),
 }
 
-# Text tasks draw a version 2 mixed config when True; trainers must run a build that understands version 2 first.
-AUGMENTATION_MIXED_ENABLED = False
+# Text tasks draw a version 2 mixed config when True (the default). Deploy order: trainers run a build that understands
+# version 2 before the validator emits version 2 configs.
+AUGMENTATION_MIXED_ENABLED = True
 # Damaging ops per version 2 config, inclusive: one noise op plus ops drawn by the weights below; a wash op is added on top.
 AUGMENTATION_OPS_PER_TASK_RANGE = (2, 3)
 AUGMENTATION_OP_WEIGHTS: dict[AugmentationOpType, float] = {
