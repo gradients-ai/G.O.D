@@ -248,23 +248,43 @@ changes:
     docs: []
     shipped_on: null
 
-  - id: fixed-fp4-formats
-    title: 4-bit floating-point formats in the fixed track
+  - id: mac-mlx-formats
+    title: Mac quantisation formats (MLX)
     summary: >-
-      The fixed compression track may add two 4-bit floating-point weight-only formats: MXFP4 with group size 32
-      and NVFP4 with group size 16. vLLM serves both on H100 (Hopper) GPUs through its Marlin kernels, with bf16
-      activations. They are added to the fixed-track list only if testing confirms that they score reproducibly and
-      the validator can verify them.
+      Compression tasks will add quantisation formats for Apple Silicon Macs, in the format used by MLX, Apple's
+      machine learning framework: integer weights at 2, 3 and 4 bits with a scale and offset for each group of
+      weights, including mixed bit widths across layers. Submissions must be valid MLX checkpoints that load in
+      mlx-lm. The validator checks each checkpoint's layout exactly and scores the model on the task's test data.
+      The formats, group sizes and the rounds these tasks appear in are confirmed here once testing completes.
     why: >-
-      These are the formats compressed models are deployed in on current GPUs: MXFP4 is used for released
-      open-weight models, and NVFP4 runs natively on NVIDIA Blackwell. Supporting them makes the fixed track
-      reward compression in formats that are served in practice.
+      Many people run models locally on Apple Silicon Macs, where MLX is the native runtime. Supporting its formats
+      makes the compression track produce models optimised to run on Macs.
     areas: [compression]
     status: planned
     date: 2027-01-04
     miner_action: >-
-      Nothing yet. If the formats are added, pipelines will need to produce MXFP4 and NVFP4 weights in the layout
-      vLLM expects and check that each output loads and serves in vLLM.
+      Nothing yet. Pipelines that compete on these tasks will need to produce MLX checkpoints in the requested
+      format and check that they load and run in mlx-lm.
+    prs: []
+    docs: []
+    shipped_on: null
+
+  - id: gguf-formats
+    title: GGUF quantisation format
+    summary: >-
+      Compression tournaments will add a task in GGUF, the format used by llama.cpp, LM Studio and Ollama. It
+      replaces one of the freeform compression tasks in round 1 or round 3. Submissions must be valid GGUF files in
+      the requested quantisation type, and they are scored through a new GGUF scoring path rather than vLLM. The
+      quantisation types and the scoring path are confirmed here once testing completes.
+    why: >-
+      GGUF is the most widely used format for running models locally on laptops, desktops and Macs. A GGUF task
+      makes the compression track reward models that people can run directly on their own machines.
+    areas: [compression]
+    status: planned
+    date: 2027-01-11
+    miner_action: >-
+      Nothing yet. Pipelines that compete on this task will need to produce GGUF files in the requested
+      quantisation type and check that they load and run in llama.cpp.
     prs: []
     docs: []
     shipped_on: null
