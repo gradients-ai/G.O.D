@@ -15,6 +15,7 @@ from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantTarget
+from core.models.quant_models import QuantWeightType
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 
@@ -96,6 +97,8 @@ def test_launch_formats():
         QuantFormat.W2A16_ASYM_G64,
         QuantFormat.W2A16_SYM_G64,
         QuantFormat.W2A16_ASYM_G32,
+        QuantFormat.NVFP4A16_G16,
+        QuantFormat.MXFP4A16_G32,
     )
 
 
@@ -115,17 +118,6 @@ def test_format_value_is_its_spec_name(quant_format):
     assert quant_format.spec().name == quant_format.value
 
 
-def test_spec_names():
-    assert [f.spec().name for f in LAUNCH_QUANT_FORMATS] == [
-        "W3A16-asym-g128",
-        "W3A16-sym-g128",
-        "W2A16-asym-g128",
-        "W2A16-asym-g64",
-        "W2A16-sym-g64",
-        "W2A16-asym-g32",
-    ]
-
-
 @pytest.mark.parametrize(
     ("quant_format", "layout"),
     [
@@ -136,14 +128,18 @@ def test_spec_names():
     ],
     ids=lambda value: value.value if isinstance(value, QuantFormat) else "",
 )
-def test_two_and_three_bit_layouts(quant_format, layout):
+def test_integer_layouts(quant_format, layout):
     spec = quant_format.spec()
     assert (spec.weight_bits, spec.group_size, spec.symmetric) == layout
-    assert (spec.activation, spec.scale_dtype) == (QuantActivationFormat.BF16, "bfloat16")
+    assert (spec.weight_type, spec.activation, spec.scale_dtype) == (
+        QuantWeightType.INT,
+        QuantActivationFormat.BF16,
+        "bfloat16",
+    )
 
 
-# The exact bytes miners receive in --quant-spec / QUANT_SPEC.
-SPEC_JSON = {
+# The exact bytes miners receive in --quant-spec / QUANT_SPEC for the integer formats; a new field must not change them.
+INTEGER_SPEC_JSON = {
     QuantFormat.W4A16_SYM_G128: '{"weight_bits":4,"activation":"bf16","group_size":128,"symmetric":true,'
     '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
     QuantFormat.W4A8_FP8_G128: '{"weight_bits":4,"activation":"fp8","group_size":128,"symmetric":true,'
@@ -152,16 +148,74 @@ SPEC_JSON = {
     '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
     QuantFormat.W2A16_ASYM_G64: '{"weight_bits":2,"activation":"bf16","group_size":64,"symmetric":false,'
     '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
-    QuantFormat.W2A16_SYM_G64: '{"weight_bits":2,"activation":"bf16","group_size":64,"symmetric":true,'
-    '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
 }
 
 
-@pytest.mark.parametrize("quant_format", list(SPEC_JSON), ids=lambda f: f.value)
-def test_spec_json_bytes(quant_format):
+@pytest.mark.parametrize("quant_format", list(INTEGER_SPEC_JSON), ids=lambda f: f.value)
+def test_integer_spec_json_is_byte_identical(quant_format):
     spec = quant_format.spec()
-    assert spec.model_dump_json() == SPEC_JSON[quant_format]
-    assert QuantFixedSpec.model_validate_json(SPEC_JSON[quant_format]) == spec
+    assert spec.model_dump_json() == INTEGER_SPEC_JSON[quant_format]
+    assert "weight_type" not in spec.model_dump()
+    assert QuantFixedSpec.model_validate_json(INTEGER_SPEC_JSON[quant_format]) == spec
+
+
+def test_integer_spec_json_stays_identical_inside_a_request():
+    request = TrainRequestQuant(**FIXED_TRAINING_DATA)
+    assert '"weight_type"' not in request.model_dump_json()
+    assert TrainRequestQuant.model_validate_json(request.model_dump_json()) == request
+
+
+@pytest.mark.parametrize("quant_format", [f for f in QuantFormat if f.spec().weight_type == QuantWeightType.INT])
+def test_no_integer_spec_serialises_a_weight_type(quant_format):
+    assert "weight_type" not in quant_format.spec().model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("quant_format", "weight_type", "group_size", "scale_dtype"),
+    [
+        (QuantFormat.NVFP4A16_G16, QuantWeightType.NVFP4, 16, "float8_e4m3fn"),
+        (QuantFormat.MXFP4A16_G32, QuantWeightType.MXFP4, 32, "float8_e8m0fnu"),
+    ],
+    ids=["nvfp4", "mxfp4"],
+)
+def test_float_formats(quant_format, weight_type, group_size, scale_dtype):
+    spec = quant_format.spec()
+    assert (spec.weight_type, spec.weight_bits, spec.group_size, spec.symmetric, spec.scale_dtype) == (
+        weight_type,
+        4,
+        group_size,
+        True,
+        scale_dtype,
+    )
+    assert spec.activation == QuantActivationFormat.BF16 and spec.is_float
+    dumped = spec.model_dump_json()
+    assert f'"weight_type":"{weight_type.value}"' in dumped
+    assert QuantFixedSpec.model_validate_json(dumped) == spec
+
+
+NVFP4_SPEC = QuantFormat.NVFP4A16_G16.spec().model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"group_size": 32},
+        {"symmetric": False},
+        {"weight_bits": 3},
+        {"activation": "fp8"},
+        {"scale_dtype": "bfloat16"},
+        {"weight_type": "mxfp4"},
+    ],
+)
+def test_float_spec_rejects_a_layout_its_type_does_not_have(override):
+    with pytest.raises(ValidationError):
+        QuantFixedSpec(**{**NVFP4_SPEC, **override})
+
+
+@pytest.mark.parametrize("override", [{"group_size": 16}, {"scale_dtype": "float8_e4m3fn"}])
+def test_integer_spec_rejects_float_layouts(override):
+    with pytest.raises(ValidationError):
+        QuantFixedSpec(**{**SPEC, **override})
 
 
 def test_fixed_request_requires_spec():

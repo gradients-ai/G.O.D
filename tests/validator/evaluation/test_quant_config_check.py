@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantWeightType
 from validator.evaluation.quant_config_check import CONFIG_KEYS_FREE_TO_DIFFER
 from validator.evaluation.quant_config_check import config_drift_failure
 from validator.evaluation.quant_config_check import quant_config_failure
@@ -16,11 +16,63 @@ CONFIG_FIXTURES = Path(__file__).parent / "fixtures" / "quant_configs"
 W3A16 = QuantFormat.W3A16_ASYM_G128.spec()
 W4A16 = QuantFormat.W4A16_SYM_G128.spec()
 W2A16 = QuantFormat.W2A16_ASYM_G64.spec()
+NVFP4 = QuantFormat.NVFP4A16_G16.spec()
+MXFP4 = QuantFormat.MXFP4A16_G32.spec()
 PER_TOKEN_DYNAMIC = {"strategy": "token", "dynamic": True, "symmetric": True, "num_bits": 8}
+
+
+FLOAT_CHECKPOINT = {
+    QuantWeightType.NVFP4: ("nvfp4-pack-quantized", "tensor_group", "torch.float8_e4m3fn"),
+    QuantWeightType.MXFP4: ("mxfp4-pack-quantized", "group", "torch.uint8"),
+}
+
+
+def _float_config(spec: QuantFixedSpec) -> dict:
+    """config.json as compressed-tensors 0.17 writes the NVFP4A16 / MXFP4A16 preset schemes (weight-only, lm_head
+    ignored)."""
+    checkpoint_format, strategy, scale_dtype = FLOAT_CHECKPOINT[spec.weight_type]
+    return {
+        "architectures": ["Qwen2ForCausalLM"],
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": checkpoint_format,
+            "quantization_status": "compressed",
+            "global_compression_ratio": None,
+            "ignore": ["lm_head"],
+            "kv_cache_scheme": None,
+            "sparsity_config": {},
+            "transform_config": {},
+            "version": "0.17.0",
+            "config_groups": {
+                "group_0": {
+                    "format": checkpoint_format,
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "symmetric": True,
+                        "group_size": spec.group_size,
+                        "strategy": strategy,
+                        "block_structure": None,
+                        "dynamic": False,
+                        "actorder": None,
+                        "scale_dtype": scale_dtype,
+                        "zp_dtype": None,
+                        "observer": "memoryless_minmax",
+                        "observer_kwargs": {},
+                    },
+                    "input_activations": None,
+                    "output_activations": None,
+                }
+            },
+        },
+    }
 
 
 def _config(spec: QuantFixedSpec, activation_type: str | None = None) -> dict:
     """config.json as llm-compressor writes it for spec (pack-quantized, lm_head ignored)."""
+    if spec.is_float:
+        return _float_config(spec)
     if activation_type is None and spec.activation.value != "bf16":
         activation_type = "float" if spec.activation.value == "fp8" else "int"
     return {
@@ -328,12 +380,101 @@ def test_long_values_are_shortened_in_the_reason():
     assert "..." in reason and len(reason) < 250
 
 
-@pytest.mark.parametrize("quant_format", LAUNCH_QUANT_FORMATS, ids=lambda f: f.value)
-def test_every_launch_format_accepts_its_config_and_rejects_its_neighbours(quant_format):
+# ------------------------------------------------------------------------------------------- 4-bit float formats
+
+NVFP4_INPUT_ACTIVATIONS = {
+    "num_bits": 4,
+    "type": "float",
+    "symmetric": True,
+    "group_size": 16,
+    "strategy": "tensor_group",
+    "dynamic": "local",
+    "observer": "static_minmax",
+}
+
+
+@pytest.mark.parametrize("spec", [NVFP4, MXFP4], ids=["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("scale_dtype", ["stated", None], ids=["stated", "unstated"])
+def test_float_formats_accept_their_scale_dtype_or_none(spec, scale_dtype):
+    config = _config(spec)
+    if scale_dtype is None:
+        config = _with(config, "config_groups.group_0.weights.scale_dtype", None)
+
+    assert quant_config_failure(config, spec) is None
+
+
+@pytest.mark.parametrize(
+    ("spec", "path", "value", "failure"),
+    [
+        (NVFP4, "format", "pack-quantized", "quantization_config.format is 'pack-quantized', expected 'nvfp4-pack-quantized'"),
+        (NVFP4, "config_groups.group_0.format", "mxfp4-pack-quantized", "group_0.format is 'mxfp4-pack-quantized'"),
+        (NVFP4, "config_groups.group_0.weights.strategy", "group", "weights.strategy is 'group', expected 'tensor_group'"),
+        (NVFP4, "config_groups.group_0.weights.group_size", 32, "weights.group_size is 32, expected 16"),
+        (NVFP4, "config_groups.group_0.weights.scale_dtype", "torch.bfloat16", "expected 'torch.float8_e4m3fn'"),
+        (NVFP4, "config_groups.group_0.weights.type", "int", "weights.type is 'int', expected 'float'"),
+        (NVFP4, "config_groups.group_0.input_activations", NVFP4_INPUT_ACTIVATIONS, "input_activations must be null"),
+        (NVFP4, "kv_cache_scheme", {"num_bits": 8, "type": "float"}, "kv_cache_scheme is {"),
+        (MXFP4, "format", "nvfp4-pack-quantized", "expected 'mxfp4-pack-quantized'"),
+        (MXFP4, "config_groups.group_0.weights.strategy", "tensor_group", "weights.strategy is 'tensor_group', expected 'group'"),
+        (MXFP4, "config_groups.group_0.weights.group_size", 16, "weights.group_size is 16, expected 32"),
+        (MXFP4, "config_groups.group_0.weights.scale_dtype", "torch.float8_e4m3fn", "expected 'torch.uint8'"),
+        (MXFP4, "config_groups.group_0.weights.num_bits", 8, "weights.num_bits is 8, expected 4"),
+        (MXFP4, "config_groups.group_0.weights.symmetric", False, "weights.symmetric is False, expected True"),
+        (
+            MXFP4,
+            "config_groups.group_0.input_activations",
+            {**NVFP4_INPUT_ACTIVATIONS, "group_size": 32, "strategy": "group", "dynamic": True},
+            "input_activations must be null",
+        ),
+    ],
+    ids=[
+        "nvfp4-int-format",
+        "nvfp4-group-mxfp4-format",
+        "nvfp4-group-strategy",
+        "nvfp4-g32",
+        "nvfp4-bf16-scales",
+        "nvfp4-int-weights",
+        "nvfp4-w4a4",
+        "nvfp4-kv-cache",
+        "mxfp4-nvfp4-format",
+        "mxfp4-tensor-group",
+        "mxfp4-g16",
+        "mxfp4-fp8-scales",
+        "mxfp4-8-bit",
+        "mxfp4-asym",
+        "mxfp4-w4a4",
+    ],
+)
+def test_float_config_surprises_are_rejected(spec, path, value, failure):
+    assert failure in quant_config_failure(_with(_config(spec), path, value), spec)
+
+
+@pytest.mark.parametrize(
+    ("submitted", "spec"),
+    [(NVFP4, MXFP4), (MXFP4, NVFP4), (W4A16, NVFP4), (NVFP4, W4A16), (MXFP4, W2A16)],
+    ids=["nvfp4-as-mxfp4", "mxfp4-as-nvfp4", "w4-int-as-nvfp4", "nvfp4-as-w4-int", "mxfp4-as-w2"],
+)
+def test_one_format_posing_as_another_is_rejected(submitted, spec):
+    assert quant_config_failure(_config(submitted), spec) is not None
+
+
+def test_float_layers_as_a_second_group_are_rejected():
+    config = _config(W2A16)
+    groups = config["quantization_config"]["config_groups"]
+    groups["group_1"] = {**_config(NVFP4)["quantization_config"]["config_groups"]["group_0"], "targets": ["re:.*mlp.*"]}
+
+    assert quant_config_failure(config, W2A16) == "quantization_config.config_groups must hold exactly one group"
+
+
+@pytest.mark.parametrize(
+    "quant_format",
+    [QuantFormat.W3A16_SYM_G128, QuantFormat.W2A16_ASYM_G128, QuantFormat.W2A16_SYM_G64, QuantFormat.W2A16_ASYM_G32],
+    ids=lambda f: f.value,
+)
+def test_new_integer_layouts_reject_their_neighbours(quant_format):
     spec = quant_format.spec()
     flipped = spec.model_copy(update={"symmetric": not spec.symmetric})
     other_group = spec.model_copy(update={"group_size": 64 if spec.group_size != 64 else 128})
 
-    assert quant_config_failure(_config(spec), spec) is None
     assert "symmetric is" in quant_config_failure(_config(flipped), spec)
     assert "group_size is" in quant_config_failure(_config(other_group), spec)

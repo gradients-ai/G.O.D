@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from core.constants.credentials import HUGGINGFACE_TOKEN
 from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import QuantWeightType
 
 
 QUANT_EMBEDDING_MARKERS = ("embed_tokens",)
@@ -30,6 +31,10 @@ CONFIG_FILENAME = "config.json"
 # Everything not quantised is stored bf16 whatever the base dtype; other dtypes fail the structural check.
 UNQUANTISED_DTYPE = "BF16"
 PACK_WORD_BITS = 32
+FP4_PACKED_DTYPE = "U8"
+FP4_VALUES_PER_BYTE = 2
+# Safetensors dtype of the per-group scales of each 4-bit float weight type.
+FLOAT_SCALE_DTYPES = {QuantWeightType.NVFP4: "F8_E4M3", QuantWeightType.MXFP4: "U8"}
 STRUCTURAL_FAILURE_MAX_CHARS = 350
 MAX_REPORTED_NAMES = 5
 
@@ -85,6 +90,8 @@ def fetch_model_config(repo: str, token: str | None = HUGGINGFACE_TOKEN) -> dict
 def packed_layout(out_features: int, in_features: int, spec: QuantFixedSpec) -> dict[str, TensorSpec]:
     """Tensors replacing one quantised Linear weight [out, in], keyed by suffix after the module prefix.
 
+    4-bit float weight types take float_packed_layout; the rest describes integer weights.
+
     The dense pack-quantized layout (cross-element int32 packing, no padding bits): what the evaluator's
     vLLM 0.31.0 allocates for a compressed-tensors checkpoint (CompressedTensorsWNA16 / W4A8Fp8
     create_weights) and what compressed-tensors >= 0.18 writes. Checkpoints must be pack-quantized; 3-bit is a
@@ -101,6 +108,8 @@ def packed_layout(out_features: int, in_features: int, spec: QuantFixedSpec) -> 
     Never present: weight (unpacked), weight_g_idx (act_order is False), input_scale / input_zero_point
     (activations are dynamic per token) and any k/v scale (bf16 KV cache).
     """
+    if spec.is_float:
+        return float_packed_layout(out_features, in_features, spec)
     bits = spec.weight_bits
     groups = in_features // spec.group_size
     layout = {
@@ -110,6 +119,29 @@ def packed_layout(out_features: int, in_features: int, spec: QuantFixedSpec) -> 
     }
     if not spec.symmetric:
         layout["weight_zero_point"] = TensorSpec(dtype="I32", shape=[math.ceil(out_features * bits / PACK_WORD_BITS), groups])
+    return layout
+
+
+def float_packed_layout(out_features: int, in_features: int, spec: QuantFixedSpec) -> dict[str, TensorSpec]:
+    """The 4-bit float layouts (nvfp4-pack-quantized, mxfp4-pack-quantized) replacing one Linear weight [out, in].
+
+    What vLLM 0.31.0 allocates (CompressedTensorsW4A4Fp4 with use_a16, CompressedTensorsW4A4Mxfp4 create_weights) and
+    compressed-tensors 0.17.0 writes:
+
+    - weight_packed: U8 [out, in / 2], two E2M1 values per byte along the input dimension.
+    - weight_scale: one scale per group of group_size inputs, [out, in / group_size]. NVFP4: F8_E4M3. MXFP4: U8, the
+      E8M0 exponent.
+    - NVFP4 only, weight_global_scale: F32 [1], the per-layer scale.
+
+    Never present: weight_shape, weight_zero_point (symmetric), input_global_scale (weight-only) or any other scale.
+    """
+    groups = in_features // spec.group_size
+    layout = {
+        "weight_packed": TensorSpec(dtype=FP4_PACKED_DTYPE, shape=[out_features, in_features // FP4_VALUES_PER_BYTE]),
+        "weight_scale": TensorSpec(dtype=FLOAT_SCALE_DTYPES[spec.weight_type], shape=[out_features, groups]),
+    }
+    if spec.weight_type == QuantWeightType.NVFP4:
+        layout["weight_global_scale"] = TensorSpec(dtype="F32", shape=[1])
     return layout
 
 

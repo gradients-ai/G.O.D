@@ -2,6 +2,7 @@ from core.constants.datasets import GRPO_DEFAULT_FIELD_PROMPT
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantEvalSku
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantWeightType
 
 
 DIFFUSION_TEXT_GUIDED_EVAL_WEIGHT = 0.5
@@ -103,6 +104,9 @@ QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W2A16_ASYM_G64: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
+    # Weight-only on H100: the FP4-activation kernels need Blackwell, so both 4-bit float types run on Marlin.
+    QuantFormat.NVFP4A16_G16: frozenset({"MarlinNvFp4LinearKernel"}),
+    QuantFormat.MXFP4A16_G32: frozenset({"MarlinMxFp4LinearKernel"}),
 }
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
@@ -110,6 +114,13 @@ QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {
     "CompressedTensorsWNA16": QuantActivationFormat.BF16,
     "CompressedTensorsW4A8Fp8": QuantActivationFormat.FP8,
     "CompressedTensorsWNA8Int": QuantActivationFormat.INT8,
+}
+# vLLM 0.31.0 compressed-tensors scheme classes for 4-bit float weights. They carry no quant_type or symmetric (both
+# formats are 4-bit and symmetric by definition). NVFP4 runs bf16 activations only when the scheme was built weight-only
+# (use_a16); MXFP4 always runs them on H100 (Marlin ignores the requested activation quantisation).
+QUANT_FLOAT_SCHEME_WEIGHT_TYPES: dict[str, QuantWeightType] = {
+    "CompressedTensorsW4A4Fp4": QuantWeightType.NVFP4,
+    "CompressedTensorsW4A4Mxfp4": QuantWeightType.MXFP4,
 }
 
 EVAL_BASILICA_CPU = "4"

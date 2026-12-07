@@ -435,7 +435,7 @@ BOSS_SEED_TOURNAMENT_TYPE: dict[TournamentType, TournamentType] = {TournamentTyp
 # The fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the tournament's draw
 # sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats within a
 # tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same format.
-# Between them these slots hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit).
+# Between them these slots hold at least one format of every weight bit-width on the list (one 2-bit, one 3-bit and one 4-bit).
 QUANT_FIXED_FORMAT_SLOTS = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
 # The fixed slot nothing creates. It draws after the slots above, so that a row of it can still be replaced.
 QUANT_UNCREATED_FIXED_FORMAT_SLOTS = (QuantSourceSlot.BOSS_R2_FIXED,)

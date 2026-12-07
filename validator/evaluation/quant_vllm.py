@@ -30,8 +30,10 @@ from vllm.inputs import TokensPrompt
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.transformers_utils.config import get_config
 
+from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantWeightType
 from validator.evaluation.quant_loss import QuantKernelMismatch
 from validator.evaluation.quant_loss import assert_expected_kernels
 
@@ -113,14 +115,29 @@ def disable_humming_stream_k() -> None:
 
 
 class QuantLinearLayer(BaseModel):
-    """What vLLM loaded one linear layer as. scheme is None when the layer was left unquantised."""
+    """What vLLM loaded one linear layer as. scheme is None when the layer was left unquantised; weight_type and
+    activation are None when the scheme is not one a fixed format maps to."""
 
     quant_method: str
     scheme: str | None = None
     kernel: str | None = None
+    weight_type: QuantWeightType | None = None
     weight_bits: int | None = None
     group_size: int | None = None
     symmetric: bool | None = None
+    activation: QuantActivationFormat | None = None
+
+
+def _describe_float_scheme(scheme: object, weight_type: QuantWeightType) -> dict:
+    """The 4-bit float schemes have no quant_type or symmetric: both are fixed by the weight type. NVFP4 serves bf16
+    activations only when built weight-only (use_a16)."""
+    weight_only = weight_type == QuantWeightType.MXFP4 or getattr(scheme, "use_a16", False) is True
+    return {
+        "weight_type": weight_type,
+        "weight_bits": 4,
+        "symmetric": True,
+        "activation": QuantActivationFormat.BF16 if weight_only else None,
+    }
 
 
 def _describe_linear(module: LinearBase) -> QuantLinearLayer:
@@ -129,15 +146,25 @@ def _describe_linear(module: LinearBase) -> QuantLinearLayer:
     if scheme is None:
         return QuantLinearLayer(quant_method=quant_method)
     # getattr: the scheme class is the checkpoint's choice, so a missing attribute is a mismatch.
+    scheme_name = type(scheme).__name__
     kernel = getattr(scheme, "kernel", None)
-    quant_type = getattr(scheme, "quant_type", None)
+    float_type = vcst.QUANT_FLOAT_SCHEME_WEIGHT_TYPES.get(scheme_name)
+    if float_type is not None:
+        described = _describe_float_scheme(scheme, float_type)
+    else:
+        activation = vcst.QUANT_SCHEME_ACTIVATIONS.get(scheme_name)
+        described = {
+            "weight_type": None if activation is None else QuantWeightType.INT,
+            "weight_bits": getattr(getattr(scheme, "quant_type", None), "size_bits", None),
+            "symmetric": getattr(scheme, "symmetric", None),
+            "activation": activation,
+        }
     return QuantLinearLayer(
         quant_method=quant_method,
-        scheme=type(scheme).__name__,
+        scheme=scheme_name,
         kernel=None if kernel is None else type(kernel).__name__,
-        weight_bits=getattr(quant_type, "size_bits", None),
         group_size=getattr(scheme, "group_size", None),
-        symmetric=getattr(scheme, "symmetric", None),
+        **described,
     )
 
 
@@ -161,13 +188,13 @@ def kernel_classes(layers: dict[str, QuantLinearLayer]) -> dict[str, str]:
 def _layer_mismatch(layer: QuantLinearLayer, spec: QuantFixedSpec) -> str | None:
     if layer.scheme is None:
         return f"unquantised ({layer.quant_method})"
-    activation = vcst.QUANT_SCHEME_ACTIVATIONS.get(layer.scheme)
-    loaded = (layer.weight_bits, layer.group_size, layer.symmetric, activation)
-    if loaded == (spec.weight_bits, spec.group_size, spec.symmetric, spec.activation):
+    loaded = (layer.weight_type, layer.weight_bits, layer.group_size, layer.symmetric, layer.activation)
+    if loaded == (spec.weight_type, spec.weight_bits, spec.group_size, spec.symmetric, spec.activation):
         return None
+    weight_type = f" {layer.weight_type.value}" if layer.weight_type not in (None, QuantWeightType.INT) else ""
     return (
-        f"{layer.scheme} W{layer.weight_bits} g{layer.group_size} symmetric={layer.symmetric} "
-        f"activation={activation.value if activation else 'unknown'}"
+        f"{layer.scheme}{weight_type} W{layer.weight_bits} g{layer.group_size} symmetric={layer.symmetric} "
+        f"activation={layer.activation.value if layer.activation else 'unknown'}"
     )
 
 

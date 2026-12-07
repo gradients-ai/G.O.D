@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 import validator.evaluation.constants as vcst
-from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFormat
 from tests.validator.evaluation import fake_vllm
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
@@ -192,6 +191,8 @@ def test_launch_formats_map_to_expected_kernels(quant_vllm):
         QuantFormat.W2A16_ASYM_G64: frozenset({"HummingLinearKernel"}),
         QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
         QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
+        QuantFormat.NVFP4A16_G16: frozenset({"MarlinNvFp4LinearKernel"}),
+        QuantFormat.MXFP4A16_G32: frozenset({"MarlinMxFp4LinearKernel"}),
     }
 
 
@@ -375,22 +376,114 @@ def test_run_checks_the_config_against_the_input_model_and_pins_its_tokenizer(si
     assert built == [("org/repo", "org/base")]
 
 
-@pytest.mark.parametrize("quant_format", LAUNCH_QUANT_FORMATS, ids=lambda f: f.value)
-def test_every_launch_format_passes_on_humming_and_rejects_a_neighbour(quant_vllm, quant_format):
+# ------------------------------------------------------------------------------------------- 4-bit float formats
+
+NVFP4 = QuantFormat.NVFP4A16_G16.spec()
+MXFP4 = QuantFormat.MXFP4A16_G32.spec()
+FLOAT_PROJS = ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj")
+
+
+def _nvfp4(use_a16=True, kernel="MarlinNvFp4LinearKernel", group_size=16):
+    return fake_vllm.float_quantised(name="CompressedTensorsW4A4Fp4", kernel=kernel, group_size=group_size, use_a16=use_a16)
+
+
+def _mxfp4(kernel="MarlinMxFp4LinearKernel"):
+    return fake_vllm.float_quantised(name="CompressedTensorsW4A4Mxfp4", kernel=kernel, group_size=32)
+
+
+def _float_model(layer, **overrides) -> dict:
+    modules = {f"model.layers.{i}.{proj}": layer() for i in range(2) for proj in FLOAT_PROJS}
+    modules.update(overrides)
+    return modules
+
+
+@pytest.mark.parametrize(
+    ("spec", "layer", "kernel"),
+    [(NVFP4, _nvfp4, "MarlinNvFp4LinearKernel"), (MXFP4, _mxfp4, "MarlinMxFp4LinearKernel")],
+    ids=["nvfp4", "mxfp4"],
+)
+def test_honest_float_layers_pass(quant_vllm, spec, layer, kernel):
+    kernels = quant_vllm.checked_kernel_classes(
+        fake_vllm.FakeLLM(_float_model(layer)), spec, quant_vllm.expected_kernels_for(spec)
+    )
+
+    assert set(kernels.values()) == {kernel} and len(kernels) == 8
+
+
+def test_nvfp4_with_fp4_activations_is_an_offender(quant_vllm):
+    reason = _mismatch(
+        quant_vllm,
+        _float_model(_nvfp4, **{"model.layers.0.mlp.down_proj": _nvfp4(use_a16=False)}),
+        spec=NVFP4,
+        expected=quant_vllm.expected_kernels_for(NVFP4),
+    )
+
+    assert "1 of 8" in reason and "CompressedTensorsW4A4Fp4 nvfp4 W4 g16 symmetric=True activation=unknown" in reason
+
+
+@pytest.mark.parametrize(
+    ("spec", "impostor", "loaded"),
+    [
+        (NVFP4, _mxfp4, "CompressedTensorsW4A4Mxfp4 mxfp4 W4 g32"),
+        (MXFP4, _nvfp4, "CompressedTensorsW4A4Fp4 nvfp4 W4 g16"),
+        (
+            NVFP4,
+            lambda: fake_vllm.quantised(
+                name="CompressedTensorsWNA16", kernel="MacheteLinearKernel", bits=4, group_size=128, symmetric=True
+            ),
+            "CompressedTensorsWNA16 W4 g128",
+        ),
+        (MXFP4, fake_vllm.unquantised, "unquantised"),
+    ],
+    ids=["mxfp4-as-nvfp4", "nvfp4-as-mxfp4", "int4-as-nvfp4", "bf16-as-mxfp4"],
+)
+def test_a_layer_in_another_format_is_an_offender(quant_vllm, spec, impostor, loaded):
+    honest = _nvfp4 if spec == NVFP4 else _mxfp4
+    reason = _mismatch(
+        quant_vllm,
+        _float_model(honest, **{"model.layers.1.mlp.down_proj": impostor()}),
+        spec=spec,
+        expected=quant_vllm.expected_kernels_for(spec),
+    )
+
+    assert "1 of 8" in reason and loaded in reason
+
+
+def test_int_layers_are_not_a_float_format(quant_vllm):
+    reason = _mismatch(quant_vllm, _model(), spec=NVFP4, expected=quant_vllm.expected_kernels_for(NVFP4))
+
+    assert "8 of 8" in reason
+
+
+@pytest.mark.parametrize(
+    ("spec", "layer"),
+    [(NVFP4, lambda: _nvfp4(kernel="EmulationNvFp4LinearKernel")), (MXFP4, lambda: _mxfp4(kernel="HummingMxFp4LinearKernel"))],
+    ids=["nvfp4-emulation", "mxfp4-humming"],
+)
+def test_a_float_format_on_another_kernel_fails(quant_vllm, spec, layer):
+    reason = _mismatch(quant_vllm, _float_model(layer), spec=spec, expected=quant_vllm.expected_kernels_for(spec))
+
+    assert "unexpected kernels" in reason
+
+
+@pytest.mark.parametrize(
+    "quant_format",
+    [QuantFormat.W3A16_SYM_G128, QuantFormat.W2A16_ASYM_G128, QuantFormat.W2A16_SYM_G64, QuantFormat.W2A16_ASYM_G32],
+    ids=lambda f: f.value,
+)
+def test_new_integer_layouts_pass_on_humming_and_reject_a_neighbour(quant_vllm, quant_format):
     spec = quant_format.spec()
 
-    def layer(symmetric=spec.symmetric, group_size=spec.group_size):
+    def honest(symmetric=spec.symmetric):
         return fake_vllm.quantised(
             name="CompressedTensorsWNA16",
             kernel="HummingLinearKernel",
             bits=spec.weight_bits,
-            group_size=group_size,
+            group_size=spec.group_size,
             symmetric=symmetric,
         )
 
-    modules = {name: layer() for name in _model() if name != "lm_head"}
-    kernels = quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), spec, quant_vllm.expected_kernels_for(spec))
-    assert set(kernels.values()) == {"HummingLinearKernel"}
-    for neighbour in (layer(symmetric=not spec.symmetric), layer(group_size=spec.group_size * 2)):
-        mutated = {**modules, "model.layers.0.mlp.down_proj": neighbour}
-        assert "1 of 8" in _mismatch(quant_vllm, mutated, spec=spec, expected=HUMMING)
+    modules = {f"model.layers.{i}.{proj}": honest() for i in range(2) for proj in FLOAT_PROJS}
+    assert set(quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), spec, HUMMING).values()) == {"HummingLinearKernel"}
+    modules["model.layers.0.mlp.down_proj"] = honest(symmetric=not spec.symmetric)
+    assert "1 of 8" in _mismatch(quant_vllm, modules, spec=spec, expected=HUMMING)

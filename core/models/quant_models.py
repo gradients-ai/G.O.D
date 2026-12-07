@@ -1,10 +1,12 @@
 from enum import Enum
+from typing import Any
 from typing import Literal
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
-from pydantic import field_validator
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
 from pydantic import model_validator
 
 
@@ -17,29 +19,83 @@ class QuantActivationFormat(str, Enum):
     FP8 = "fp8"
 
 
+class QuantWeightType(str, Enum):
+    """How quantised weights are encoded: integers, or 4-bit floats (E2M1) with NVFP4 or MXFP4 block scales."""
+
+    INT = "int"
+    NVFP4 = "nvfp4"
+    MXFP4 = "mxfp4"
+
+
+class QuantFloatWeightLayout(BaseModel):
+    """The fixed group size and scale dtype of a 4-bit float weight type."""
+
+    model_config = ConfigDict(frozen=True)
+
+    group_size: int
+    scale_dtype: str
+    label: str
+
+
+QUANT_FLOAT_WEIGHT_LAYOUTS: dict[QuantWeightType, QuantFloatWeightLayout] = {
+    QuantWeightType.NVFP4: QuantFloatWeightLayout(group_size=16, scale_dtype="float8_e4m3fn", label="NVFP4"),
+    QuantWeightType.MXFP4: QuantFloatWeightLayout(group_size=32, scale_dtype="float8_e8m0fnu", label="MXFP4"),
+}
+QUANT_INT_SCALE_DTYPE = "bfloat16"
+
+
 class QuantFixedSpec(BaseModel):
-    """The weight/activation format a fixed-track quant task requires every entrant to produce."""
+    """The weight/activation format a fixed-track quant task requires every entrant to produce.
+
+    weight_type is left out of the serialised spec when it is int, so an integer format's JSON has the same bytes
+    with or without the field.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     weight_bits: int = Field(ge=2, le=8)
+    weight_type: QuantWeightType = QuantWeightType.INT
     activation: QuantActivationFormat
     group_size: int
     symmetric: bool
-    scale_dtype: Literal["bfloat16"] = "bfloat16"
+    scale_dtype: Literal["bfloat16", "float8_e4m3fn", "float8_e8m0fnu"] = "bfloat16"
     kv_cache_dtype: Literal["bfloat16"] = "bfloat16"
     act_order: Literal[False] = False  # no g_idx / act-order reordering
 
-    @field_validator("group_size")
-    @classmethod
-    def validate_group_size(cls, v: int) -> int:
-        if v not in QUANT_GROUP_SIZES:
-            raise ValueError(f"group_size must be one of {sorted(QUANT_GROUP_SIZES)}")
-        return v
+    @model_validator(mode="after")
+    def validate_layout(self) -> "QuantFixedSpec":
+        float_layout = QUANT_FLOAT_WEIGHT_LAYOUTS.get(self.weight_type)
+        if float_layout is None:
+            if self.group_size not in QUANT_GROUP_SIZES:
+                raise ValueError(f"group_size must be one of {sorted(QUANT_GROUP_SIZES)}")
+            if self.scale_dtype != QUANT_INT_SCALE_DTYPE:
+                raise ValueError(f"integer weights take {QUANT_INT_SCALE_DTYPE} scales")
+            return self
+        expected = (4, QuantActivationFormat.BF16, float_layout.group_size, True, float_layout.scale_dtype)
+        actual = (self.weight_bits, self.activation, self.group_size, self.symmetric, self.scale_dtype)
+        if actual != expected:
+            raise ValueError(
+                f"{self.weight_type.value} weights are 4-bit, bf16 activations, group {float_layout.group_size}, "
+                f"symmetric, {float_layout.scale_dtype} scales"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_without_default_weight_type(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.weight_type == QuantWeightType.INT:
+            data.pop("weight_type", None)
+        return data
+
+    @property
+    def is_float(self) -> bool:
+        return self.weight_type in QUANT_FLOAT_WEIGHT_LAYOUTS
 
     @property
     def name(self) -> str:
-        """Short label, e.g. W4A16-sym-g128 or W4A8fp8-sym-g128."""
+        """Short label, e.g. W4A16-sym-g128, W4A8fp8-sym-g128 or NVFP4A16-g16."""
+        if self.is_float:
+            return f"{QUANT_FLOAT_WEIGHT_LAYOUTS[self.weight_type].label}A16-g{self.group_size}"
         if self.activation == QuantActivationFormat.BF16:
             activation = "A16"
         else:
@@ -220,39 +276,44 @@ class QuantFormat(str, Enum):
     W2A16_ASYM_G64 = "W2A16-asym-g64"
     W2A16_SYM_G64 = "W2A16-sym-g64"
     W2A16_ASYM_G32 = "W2A16-asym-g32"
+    NVFP4A16_G16 = "NVFP4A16-g16"
+    MXFP4A16_G32 = "MXFP4A16-g32"
 
     def spec(self) -> QuantFixedSpec:
         return _QUANT_FORMAT_SPECS[self]
 
 
+def _int_spec(bits: int, group_size: int, symmetric: bool, activation=QuantActivationFormat.BF16) -> QuantFixedSpec:
+    return QuantFixedSpec(weight_bits=bits, activation=activation, group_size=group_size, symmetric=symmetric)
+
+
+def _float_spec(weight_type: QuantWeightType) -> QuantFixedSpec:
+    layout = QUANT_FLOAT_WEIGHT_LAYOUTS[weight_type]
+    return QuantFixedSpec(
+        weight_bits=4,
+        weight_type=weight_type,
+        activation=QuantActivationFormat.BF16,
+        group_size=layout.group_size,
+        symmetric=True,
+        scale_dtype=layout.scale_dtype,
+    )
+
+
 _QUANT_FORMAT_SPECS: dict[QuantFormat, QuantFixedSpec] = {
-    QuantFormat.W4A16_SYM_G128: QuantFixedSpec(
-        weight_bits=4, activation=QuantActivationFormat.BF16, group_size=128, symmetric=True
-    ),
-    QuantFormat.W4A8_FP8_G128: QuantFixedSpec(
-        weight_bits=4, activation=QuantActivationFormat.FP8, group_size=128, symmetric=True
-    ),
-    QuantFormat.W3A16_ASYM_G128: QuantFixedSpec(
-        weight_bits=3, activation=QuantActivationFormat.BF16, group_size=128, symmetric=False
-    ),
-    QuantFormat.W3A16_SYM_G128: QuantFixedSpec(
-        weight_bits=3, activation=QuantActivationFormat.BF16, group_size=128, symmetric=True
-    ),
-    QuantFormat.W2A16_ASYM_G128: QuantFixedSpec(
-        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=128, symmetric=False
-    ),
-    QuantFormat.W2A16_ASYM_G64: QuantFixedSpec(
-        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=64, symmetric=False
-    ),
-    QuantFormat.W2A16_SYM_G64: QuantFixedSpec(
-        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=64, symmetric=True
-    ),
-    QuantFormat.W2A16_ASYM_G32: QuantFixedSpec(
-        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=32, symmetric=False
-    ),
+    QuantFormat.W4A16_SYM_G128: _int_spec(4, 128, symmetric=True),
+    QuantFormat.W4A8_FP8_G128: _int_spec(4, 128, symmetric=True, activation=QuantActivationFormat.FP8),
+    QuantFormat.W3A16_ASYM_G128: _int_spec(3, 128, symmetric=False),
+    QuantFormat.W3A16_SYM_G128: _int_spec(3, 128, symmetric=True),
+    QuantFormat.W2A16_ASYM_G128: _int_spec(2, 128, symmetric=False),
+    QuantFormat.W2A16_ASYM_G64: _int_spec(2, 64, symmetric=False),
+    QuantFormat.W2A16_SYM_G64: _int_spec(2, 64, symmetric=True),
+    QuantFormat.W2A16_ASYM_G32: _int_spec(2, 32, symmetric=False),
+    QuantFormat.NVFP4A16_G16: _float_spec(QuantWeightType.NVFP4),
+    QuantFormat.MXFP4A16_G32: _float_spec(QuantWeightType.MXFP4),
 }
 
-# Fixed-track formats drawn for new tasks. The other QuantFormats remain valid specs.
+# The formats fixed tasks draw from: every fixed task, in every round, takes one of these. Edit this tuple to add or drop a
+# format. The other QuantFormats remain valid specs (old tasks keep scoring).
 LAUNCH_QUANT_FORMATS: tuple[QuantFormat, ...] = (
     QuantFormat.W3A16_ASYM_G128,
     QuantFormat.W3A16_SYM_G128,
@@ -260,6 +321,8 @@ LAUNCH_QUANT_FORMATS: tuple[QuantFormat, ...] = (
     QuantFormat.W2A16_ASYM_G64,
     QuantFormat.W2A16_SYM_G64,
     QuantFormat.W2A16_ASYM_G32,
+    QuantFormat.NVFP4A16_G16,
+    QuantFormat.MXFP4A16_G32,
 )
 
 

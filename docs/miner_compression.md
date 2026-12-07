@@ -42,7 +42,7 @@ Each round is one task. Every miner in the round, and the boss, compresses the s
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
-A fixed task draws its format from the [fixed formats](#fixed-formats).
+Every fixed task draws its format from the [fixed formats](#fixed-formats). See [How formats are drawn](#how-formats-are-drawn).
 
 - The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
@@ -102,6 +102,15 @@ This is `--quant-spec` for `W2A16-asym-g64`:
 {"weight_bits": 2, "activation": "bf16", "group_size": 64, "symmetric": false,
  "scale_dtype": "bfloat16", "kv_cache_dtype": "bfloat16", "act_order": false}
 ```
+
+The 4-bit float formats add `weight_type` (`"nvfp4"` or `"mxfp4"`). Integer formats leave it out, and it means `"int"` when absent. This is `--quant-spec` for `NVFP4A16-g16`:
+
+```json
+{"weight_bits": 4, "weight_type": "nvfp4", "activation": "bf16", "group_size": 16, "symmetric": true,
+ "scale_dtype": "float8_e4m3fn", "kv_cache_dtype": "bfloat16", "act_order": false}
+```
+
+`MXFP4A16-g32` has `"weight_type": "mxfp4"`, `"group_size": 32` and `"scale_dtype": "float8_e8m0fnu"`. Every field is listed per format in [Fixed formats](#fixed-formats).
 
 ### Environment variables
 
@@ -210,29 +219,47 @@ You are scored on the model the evaluator serves from your upload. Only `config.
 
 A fixed task's format is one of these ([`LAUNCH_QUANT_FORMATS`](../core/models/quant_models.py)):
 
-| Format | Weight bits | Group size | Symmetric |
-| --- | --- | --- | --- |
-| `W3A16-asym-g128` | 3 | 128 | no |
-| `W3A16-sym-g128` | 3 | 128 | yes |
-| `W2A16-asym-g128` | 2 | 128 | no |
-| `W2A16-asym-g64` | 2 | 64 | no |
-| `W2A16-sym-g64` | 2 | 64 | yes |
-| `W2A16-asym-g32` | 2 | 32 | no |
+| Format | Weights | Group | Symmetric | Activations | Scales | Kernel on H100 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `W3A16-asym-g128` | 3-bit int | 128 | no | bf16 | bf16 | `HummingLinearKernel` |
+| `W3A16-sym-g128` | 3-bit int | 128 | yes | bf16 | bf16 | `HummingLinearKernel` |
+| `W2A16-asym-g128` | 2-bit int | 128 | no | bf16 | bf16 | `HummingLinearKernel` |
+| `W2A16-asym-g64` | 2-bit int | 64 | no | bf16 | bf16 | `HummingLinearKernel` |
+| `W2A16-sym-g64` | 2-bit int | 64 | yes | bf16 | bf16 | `HummingLinearKernel` |
+| `W2A16-asym-g32` | 2-bit int | 32 | no | bf16 | bf16 | `HummingLinearKernel` |
+| `NVFP4A16-g16` | 4-bit float (E2M1) | 16 | yes | bf16 | FP8 E4M3, plus one F32 scale per layer | `MarlinNvFp4LinearKernel` |
+| `MXFP4A16-g32` | 4-bit float (E2M1) | 32 | yes | bf16 | E8M0, stored as `U8` | `MarlinMxFp4LinearKernel` |
 
 Source: [`core/models/quant_models.py`](../core/models/quant_models.py), [`QUANT_EXPECTED_KERNEL_CLASSES`](../validator/evaluation/constants.py).
 
-- The name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
-- All six have integer weights, bf16 scales and bf16 activations, and run on vLLM's `HummingLinearKernel`.
+- Integer names read `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
+- Float names read `<NVFP4|MXFP4>A16-g<group size>`. Their activations stay bf16: on H100 both run weight-only.
 
 #### How formats are drawn
 
 - Every fixed task, in every round and in the boss round, draws its format at random from the list above.
-- A tournament has three fixed tasks: round 2 and the two fixed boss-round tasks. They get three different formats, at least one 2-bit and at least one 3-bit. Which task gets which is random.
+- A tournament has three fixed tasks: round 2 and the two fixed boss-round tasks. They get three different formats: one 2-bit, one 3-bit and one 4-bit float. Which task gets which is random.
 - The draw is seeded by the tournament, so a replaced task keeps the format of the task it replaces.
 
 Source: [`QUANT_FIXED_FORMAT_SLOTS`](../validator/tournament/constants.py), [`quant_slot_format`](../validator/tournament/task_creator.py).
 
-**Config.** `config.json` is the input model's, with a `quantization_config` added that matches the spec. Configs are compared as the evaluator resolves them. Five keys may differ from the input model's: `quantization_config`, `transformers_version`, `_name_or_path`, `dtype` and `torch_dtype`. Any other changed, missing or added field is a scored fail ([`quant_config_check.py`](../validator/evaluation/quant_config_check.py)).
+#### Config
+
+`config.json` is the input model's, with a `quantization_config` added that matches the spec. Configs are compared as the evaluator resolves them. Five keys may differ from the input model's: `quantization_config`, `transformers_version`, `_name_or_path`, `dtype` and `torch_dtype`. Any other changed, missing or added field is a scored fail ([`quant_config_check.py`](../validator/evaluation/quant_config_check.py)).
+
+`quantization_config` must have:
+
+- `quant_method` `"compressed-tensors"`, `ignore` `["lm_head"]`, `kv_cache_scheme` `null`, and no `sparsity_config` or `transform_config`.
+- `format` (top level, and on the group when the group states one): `"pack-quantized"` for integer formats, `"nvfp4-pack-quantized"` for NVFP4, `"mxfp4-pack-quantized"` for MXFP4.
+- Exactly one config group, with `targets` `["Linear"]` and `output_activations` `null`.
+- `weights` as in the table below, with `actorder` `null`.
+- `input_activations` `null`.
+
+| Format | `type` | `strategy` | `num_bits` | `group_size` | `symmetric` | `scale_dtype` (or omitted) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Integer formats | `"int"` | `"group"` | the format's bits | the format's group | the format's symmetry | `"torch.bfloat16"` |
+| `NVFP4A16-g16` | `"float"` | `"tensor_group"` | 4 | 16 | `true` | `"torch.float8_e4m3fn"` |
+| `MXFP4A16-g32` | `"float"` | `"group"` | 4 | 32 | `true` | `"torch.uint8"` |
 
 <details>
 <summary>The <code>quantization_config</code> block for <code>W2A16-asym-g64</code></summary>
@@ -256,18 +283,70 @@ Source: [`QUANT_FIXED_FORMAT_SLOTS`](../validator/tournament/constants.py), [`qu
 }
 ```
 
-`scale_dtype` may be `"torch.bfloat16"` or omitted. The other formats differ only in `num_bits`, `group_size` and `symmetric`.
+A symmetric format such as `W2A16-sym-g64` differs only in `"symmetric": true`.
+
+</details>
+
+<details>
+<summary>The <code>quantization_config</code> block for <code>NVFP4A16-g16</code></summary>
+
+```json
+"quantization_config": {
+  "quant_method": "compressed-tensors",
+  "format": "nvfp4-pack-quantized",
+  "ignore": ["lm_head"],
+  "kv_cache_scheme": null,
+  "config_groups": {
+    "group_0": {
+      "targets": ["Linear"],
+      "format": "nvfp4-pack-quantized",
+      "weights": {"type": "float", "strategy": "tensor_group", "num_bits": 4, "group_size": 16,
+                  "symmetric": true, "actorder": null, "scale_dtype": "torch.float8_e4m3fn"},
+      "input_activations": null,
+      "output_activations": null
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>The <code>quantization_config</code> block for <code>MXFP4A16-g32</code></summary>
+
+```json
+"quantization_config": {
+  "quant_method": "compressed-tensors",
+  "format": "mxfp4-pack-quantized",
+  "ignore": ["lm_head"],
+  "kv_cache_scheme": null,
+  "config_groups": {
+    "group_0": {
+      "targets": ["Linear"],
+      "format": "mxfp4-pack-quantized",
+      "weights": {"type": "float", "strategy": "group", "num_bits": 4, "group_size": 32,
+                  "symmetric": true, "actorder": null, "scale_dtype": "torch.uint8"},
+      "input_activations": null,
+      "output_activations": null
+    }
+  }
+}
+```
 
 </details>
 
 With llm-compressor:
 
 - `GPTQModifier` defaults to `actorder="static"`, which writes an `actorder` the config check rejects. Pass `actorder=None`.
-- Save with `model.save_pretrained(path, save_compressed=True, quantization_format="pack-quantized")`. An `int-quantized` checkpoint (unpacked weights) fails the tensor check.
+- Save with `model.save_pretrained(path, save_compressed=True, quantization_format="pack-quantized")` for an integer format. An `int-quantized` checkpoint (unpacked weights) fails the tensor check.
 
-**Tensors.** The tensors must be exactly the set the input model implies under the spec ([`expected_fixed_tensor_set`](../validator/evaluation/quant_structure.py)). Every 2-D `*.weight` except `embed_tokens` and `lm_head.weight` is replaced by:
+#### Tensors
 
-| Tensor | dtype | Shape for a Linear `[out, in]` |
+The tensors must be exactly the set the input model implies under the spec ([`expected_fixed_tensor_set`](../validator/evaluation/quant_structure.py)). Every 2-D `*.weight` except `embed_tokens` and `lm_head.weight` is replaced by the tensors below, named `<module>.<tensor>`. The layouts are the ones vLLM 0.31.0 reads for compressed-tensors 0.17.0, the versions in the evaluator image.
+
+Integer formats (`pack-quantized`), for a Linear `[out, in]`:
+
+| Tensor | dtype | Shape |
 | --- | --- | --- |
 | `weight_packed` | `I32` | `[out, ceil(in x bits / 32)]` |
 | `weight_scale` | `BF16` | `[out, in / group_size]` |
@@ -275,12 +354,38 @@ With llm-compressor:
 | `weight_zero_point` (asymmetric only) | `I32` | `[ceil(out x bits / 32), in / group_size]` |
 
 - `weight_packed` is packed along the input dimension and `weight_zero_point` along the output dimension, so their shapes differ.
-- Every other tensor is `BF16` at its input name and shape.
 - Packing is dense: values form a contiguous bitstream across 32-bit words, with no padding bits.
 - A symmetric format has no `weight_zero_point`.
-- An extra tensor, a missing tensor or a different shape is a scored fail.
+
+4-bit float formats, for a Linear `[out, in]`:
+
+| Tensor | `NVFP4A16-g16` | `MXFP4A16-g32` |
+| --- | --- | --- |
+| `weight_packed` | `U8` `[out, in / 2]` | `U8` `[out, in / 2]` |
+| `weight_scale` | `F8_E4M3` `[out, in / 16]` | `U8` `[out, in / 32]` |
+| `weight_global_scale` | `F32` `[1]` | none |
+
+- `weight_packed` holds two E2M1 values per byte, along the input dimension.
+- MXFP4 scales are E8M0 exponents, stored as `U8`.
+- NVFP4 dequantises a group as `value x weight_scale / weight_global_scale`, the compressed-tensors convention: `weight_global_scale` is a divisor.
+- vLLM runs q/k/v of a block as one layer, and gate/up as one layer. For NVFP4 it uses one global scale for each fused layer, the largest of the parts. Parts saved with different global scales lose accuracy, so give them the same one.
+- There is no `weight_shape`, `weight_zero_point` or `input_global_scale`.
+
+For every format:
+
+- Every other tensor is `BF16` at its input name and shape.
+- An extra tensor, a missing tensor or a different dtype or shape is a scored fail.
 - When the input model ties `lm_head.weight` to the embedding, a stored `lm_head.weight` is optional, as `BF16` at the embedding's shape.
-- After loading, every linear layer must be quantised with the spec's scheme and run the expected kernel ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)).
+
+#### How a submission is checked
+
+| Check | When | What it requires |
+| --- | --- | --- |
+| Tensors ([`quant_structure.py`](../validator/evaluation/quant_structure.py)) | before any GPU, from the safetensors headers | the exact tensor set above |
+| Config ([`quant_config_check.py`](../validator/evaluation/quant_config_check.py)) | before loading | the `quantization_config` above, every other field the input model's |
+| Layers ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)) | after loading | every linear layer loaded with the format's weight type, bits, group size, symmetry and activations, on the format's kernel in [Fixed formats](#fixed-formats) |
+
+Failing any of them is a scored fail.
 
 ### Freeform track: artifact and decoder
 

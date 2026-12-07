@@ -477,17 +477,18 @@ class TestSlotTable:
         formats = [task_creator.quant_slot_format("t1", slot) for slot in fixed]
         assert len(set(formats)) == len(fixed)
 
-    def test_every_tournament_plays_a_two_bit_and_a_three_bit_format_on_different_formats(self):
+    def test_every_tournament_plays_one_format_of_each_weight_bit_width(self):
         counts = Counter()
         for index in range(2000):
             formats = [task_creator.quant_slot_format(f"tourn_{index}", slot) for slot in t_cst.QUANT_FIXED_FORMAT_SLOTS]
             assert formats == [task_creator.quant_slot_format(f"tourn_{index}", s) for s in t_cst.QUANT_FIXED_FORMAT_SLOTS]
             assert len(set(formats)) == len(formats)
-            assert {quant_format.spec().weight_bits for quant_format in formats} == {2, 3}
+            assert sorted(quant_format.spec().weight_bits for quant_format in formats) == [2, 3, 4]
             counts.update(formats)
-        # One format of each width, then one of the four left: a 3-bit format is in 5/8 of tournaments, a 2-bit one in 7/16.
+        # One format of each width per tournament, uniform among the formats of that width.
+        per_width = Counter(quant_format.spec().weight_bits for quant_format in LAUNCH_QUANT_FORMATS)
         for quant_format in LAUNCH_QUANT_FORMATS:
-            expected = 2000 * (5 / 8 if quant_format.spec().weight_bits == 3 else 7 / 16)
+            expected = 2000 / per_width[quant_format.spec().weight_bits]
             assert abs(counts[quant_format] - expected) < 0.1 * expected
 
     def test_each_fixed_slot_draws_every_format(self):
@@ -497,7 +498,7 @@ class TestSlotTable:
             by_bits = Counter()
             for quant_format, count in counts.items():
                 by_bits[quant_format.spec().weight_bits] += count
-            assert abs(by_bits[3] - 3000 * 5 / 12) < 150  # the slots are exchangeable: 1.25 3-bit formats over 3 slots
+            assert all(abs(by_bits[bits] - 1000) < 100 for bits in (2, 3, 4))  # the slots are exchangeable
 
 
 # ------------------------------------------------------------------------------------------------------ the SQL module

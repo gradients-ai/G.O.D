@@ -4,10 +4,13 @@ vLLM loads whatever the config describes, and the kernel it picks does not pin t
 and W2A16-asym-g64 all route to Humming; W4A8-int8 routes to Machete like W4A16), so the config
 must spell out exactly the task's QuantFixedSpec:
 
-- compressed-tensors, pack-quantized (int-quantized checkpoints do not load in vLLM 0.31).
+- compressed-tensors, pack-quantized for integer weights (int-quantized checkpoints do not load in vLLM 0.31),
+  nvfp4-pack-quantized or mxfp4-pack-quantized for 4-bit float weights.
 - One config group targeting Linear, so every linear layer is quantised the same way.
-- Weights: int, group strategy, the spec's bits, group size and symmetry, no activation reordering,
+- Integer weights: int, group strategy, the spec's bits, group size and symmetry, no activation reordering,
   bf16 scales (or none stated: older compressed-tensors omits scale_dtype and stores bf16).
+- 4-bit float weights: float, 4 bits, symmetric, no activation reordering. NVFP4: tensor_group strategy, group 16,
+  FP8 E4M3 scales. MXFP4: group strategy, group 32, uint8 (E8M0) scales. Either may leave scale_dtype unstated.
 - Input activations: none for A16; symmetric dynamic per-token 8-bit float/int for A8fp8/A8int8.
 - Only lm_head ignored; no KV-cache scheme (the KV cache stays bf16), sparsity or transforms.
 
@@ -24,6 +27,7 @@ Pure Python so it runs on CPU against parsed config dicts.
 
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import QuantWeightType
 
 
 COMPRESSED_TENSORS_METHOD = "compressed-tensors"
@@ -31,8 +35,19 @@ PACK_QUANTIZED_FORMAT = "pack-quantized"
 QUANTISED_TARGETS = ["Linear"]
 IGNORED_MODULES = ["lm_head"]
 ACTIVATION_TYPES = {QuantActivationFormat.FP8: "float", QuantActivationFormat.INT8: "int"}
-# compressed-tensors writes scale_dtype as str(torch dtype); None is older versions that omit it.
-ACCEPTED_SCALE_DTYPES = (None, "torch.bfloat16")
+# The checkpoint format each weight type is saved in, at the top level and (when stated) on the config group.
+CHECKPOINT_FORMATS = {
+    QuantWeightType.INT: PACK_QUANTIZED_FORMAT,
+    QuantWeightType.NVFP4: "nvfp4-pack-quantized",
+    QuantWeightType.MXFP4: "mxfp4-pack-quantized",
+}
+WEIGHT_STRATEGIES = {QuantWeightType.INT: "group", QuantWeightType.NVFP4: "tensor_group", QuantWeightType.MXFP4: "group"}
+# compressed-tensors writes scale_dtype as str(torch dtype); unstated (None) is also accepted, as older versions omit it.
+SCALE_DTYPES = {
+    QuantWeightType.INT: "torch.bfloat16",
+    QuantWeightType.NVFP4: "torch.float8_e4m3fn",
+    QuantWeightType.MXFP4: "torch.uint8",
+}
 # Resolved-config keys a submission may change, at any depth. None reaches the scored model:
 # - quantization_config: checked against the spec by quant_config_failure instead.
 # - transformers_version: the writing library's version; to_dict() stamps the reader's anyway.
@@ -53,8 +68,8 @@ def _mismatch(where: str, actual: dict, expected: dict) -> str | None:
 
 def _expected_weights(spec: QuantFixedSpec) -> dict:
     return {
-        "type": "int",
-        "strategy": "group",
+        "type": "float" if spec.is_float else "int",
+        "strategy": WEIGHT_STRATEGIES[spec.weight_type],
         "num_bits": spec.weight_bits,
         "group_size": spec.group_size,
         "symmetric": spec.symmetric,
@@ -64,8 +79,9 @@ def _expected_weights(spec: QuantFixedSpec) -> dict:
 
 def _weights_failure(where: str, weights: dict, spec: QuantFixedSpec) -> str | None:
     failure = _mismatch(where, weights, _expected_weights(spec))
-    if failure is None and weights.get("scale_dtype") not in ACCEPTED_SCALE_DTYPES:
-        return f"{where}.scale_dtype is {weights['scale_dtype']!r}, expected 'torch.bfloat16'"
+    scale_dtype = SCALE_DTYPES[spec.weight_type]
+    if failure is None and weights.get("scale_dtype") not in (None, scale_dtype):
+        return f"{where}.scale_dtype is {weights['scale_dtype']!r}, expected {scale_dtype!r}"
     return failure
 
 
@@ -89,8 +105,9 @@ def _config_group_failure(name: str, group: dict, spec: QuantFixedSpec) -> str |
     failure = _mismatch(where, group, {"targets": QUANTISED_TARGETS, "output_activations": None})
     if failure is not None:
         return failure
-    if group.get("format") not in (None, PACK_QUANTIZED_FORMAT):
-        return f"{where}.format is {group['format']!r}, expected {PACK_QUANTIZED_FORMAT!r}"
+    checkpoint_format = CHECKPOINT_FORMATS[spec.weight_type]
+    if group.get("format") not in (None, checkpoint_format):
+        return f"{where}.format is {group['format']!r}, expected {checkpoint_format!r}"
     weights = group.get("weights")
     if not isinstance(weights, dict):
         return f"{where}.weights is missing"
@@ -108,7 +125,7 @@ def quant_config_failure(config: object, spec: QuantFixedSpec) -> str | None:
         return "config.json has no quantization_config"
     expected = {
         "quant_method": COMPRESSED_TENSORS_METHOD,
-        "format": PACK_QUANTIZED_FORMAT,
+        "format": CHECKPOINT_FORMATS[spec.weight_type],
         "ignore": IGNORED_MODULES,
         "kv_cache_scheme": None,
     }

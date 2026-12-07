@@ -31,6 +31,21 @@ def scheme(name: str, kernel: str, bits: int, group_size: int, symmetric: bool):
     return fake
 
 
+def float_scheme(name: str, kernel: str, group_size: int, use_a16: bool | None = None):
+    """A 4-bit float scheme (CompressedTensorsW4A4Fp4 / W4A4Mxfp4): a kernel and group_size, no quant_type or symmetric;
+    the NVFP4 one also has use_a16."""
+    fake = type(name, (), {})()
+    fake.kernel = type(kernel, (), {})()
+    fake.group_size = group_size
+    if use_a16 is not None:
+        fake.use_a16 = use_a16
+    return fake
+
+
+def float_quantised(**scheme_args) -> LinearBase:
+    return LinearBase("CompressedTensorsLinearMethod", float_scheme(**scheme_args))
+
+
 def unquantised() -> LinearBase:
     return LinearBase("UnquantizedLinearMethod")
 
