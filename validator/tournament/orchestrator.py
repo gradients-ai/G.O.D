@@ -27,8 +27,10 @@ from core.logging import get_logger
 from core.logging import redact_url_queries
 from core.models.dataset_models import FileFormat
 from core.models.dataset_models import InstructTextDatasetType
+from core.models.model_prep_models import AUGMENTATION_VERSION_MIXED
 from core.models.model_prep_models import BaselineStats
 from core.models.payload_models import ModelPrepJob
+from core.models.payload_models import ModelPrepResponse
 from core.models.payload_models import TrainerProxyRequest
 from core.models.payload_models import TrainerTaskLog
 from core.models.payload_models import TrainRequestImage
@@ -2307,6 +2309,25 @@ async def _is_boss_round_task(task, config: Config) -> bool:
     return await is_final_round_task(task.task_id, config.psql_db)
 
 
+def _apply_model_prep_result(task, result: ModelPrepResponse) -> None:
+    """Copy a prep result onto the task: the augmented model, its baseline stats and, for a version 2
+    augmentation config, the calibrated damage scale, so a prep retry applies the same scale."""
+    if result.augmented_model_id:
+        task.augmented_model_id = result.augmented_model_id
+    if result.baseline_stats:
+        task.baseline_stats = result.baseline_stats
+    config = task.augmentation_config
+    if config is None or config.version != AUGMENTATION_VERSION_MIXED or result.augmentation_calibration is None:
+        return
+    calibration = result.augmentation_calibration
+    config.damage_scale = calibration.damage_scale
+    logger.info(
+        f"Task {task.task_id} augmentation calibrated: damage_scale={calibration.damage_scale:.4f}, "
+        f"base_loss={calibration.base_loss:.4f}, augmented_loss={calibration.augmented_loss:.4f}, "
+        f"target_loss={calibration.target_loss:.4f}, in_band={calibration.in_band}, steps={calibration.steps}"
+    )
+
+
 def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
     """True if the prepped dataset's near-duplicate rate is at/above the cutoff.
 
@@ -2380,10 +2401,7 @@ async def _recover_model_prep_from_trainer(task, config: Config) -> bool:
                 config,
                 ended_at=job.finished_at,
             )
-            if job.result.augmented_model_id:
-                task.augmented_model_id = job.result.augmented_model_id
-            if job.result.baseline_stats:
-                task.baseline_stats = job.result.baseline_stats
+            _apply_model_prep_result(task, job.result)
 
             if job.result.baseline_stats and _exceeds_near_duplicate_threshold(
                 task, job.result.baseline_stats
@@ -2676,10 +2694,7 @@ async def process_awaiting_model_prep_tasks(config: Config):
             )
             if prep_result is not None:
                 prep_success = True
-                if prep_result.augmented_model_id:
-                    task.augmented_model_id = prep_result.augmented_model_id
-                if prep_result.baseline_stats:
-                    task.baseline_stats = prep_result.baseline_stats
+                _apply_model_prep_result(task, prep_result)
 
                 if prep_result.baseline_stats and _exceeds_near_duplicate_threshold(
                     task, prep_result.baseline_stats

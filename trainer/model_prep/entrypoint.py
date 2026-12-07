@@ -24,6 +24,8 @@ from transformers import AutoTokenizer
 from core.constants.paths import LORA_ADAPTER_CONFIG_FILE
 from core.downloads import download_s3_file
 from core.merged_repo import merged_repo_name
+from core.models.model_prep_models import AUGMENTATION_VERSION_SINGLE
+from core.models.model_prep_models import AugmentationCalibration
 from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import AugmentationScope
 from core.models.model_prep_models import AugmentationType
@@ -33,7 +35,18 @@ from core.tokenizer_utils import ensure_chat_template
 from core.tokenizer_utils import read_chat_template
 from core.tokenizer_utils import sanitize_tokenizer_config
 from trainer.model_prep.augmentation import augment_for_publish
+from trainer.model_prep.calibration import CALIBRATION_MAX_LENGTH
+from trainer.model_prep.calibration import CALIBRATION_SAMPLE_SIZE
+from trainer.model_prep.calibration import calibrate_damage
+from trainer.model_prep.calibration import calibration_texts
+from trainer.model_prep.calibration import measure_init_loss
+from trainer.model_prep.publish import upload_snapshot
+from trainer.model_prep.publish import write_augmented_snapshot
 from trainer.model_prep.stats import compute_text_stats
+
+
+# Augmented snapshots are written on the cache volume, which has room for a full copy of the weights.
+SNAPSHOT_WORK_DIR = "/cache"
 
 
 def detect_and_merge_lora(model_id: str, hf_token: str) -> ModelPrepResult:
@@ -162,6 +175,8 @@ def parse_args():
         choices=[t.value for t in TaskType],
         help="Task type",
     )
+    parser.add_argument("--augmentation-config", default=None, help="AugmentationConfig JSON (version 2)")
+    # A version 1 config arrives as separate flags.
     parser.add_argument("--aug-type", choices=[t.value for t in AugmentationType], default=None)
     parser.add_argument("--scope", choices=[s.value for s in AugmentationScope], default=None)
     parser.add_argument("--seed", type=int, default=None)
@@ -180,6 +195,8 @@ def parse_args():
 
 
 def build_augmentation_config(args) -> AugmentationConfig | None:
+    if args.augmentation_config is not None:
+        return AugmentationConfig.model_validate_json(args.augmentation_config)
     if args.aug_type is None:
         return None
     return AugmentationConfig(
@@ -285,6 +302,44 @@ def upload_augmented_model(model, tokenizer, repo_id: str, hf_token: str) -> Non
     print(f"Upload complete: {repo_id}")
 
 
+def publish_augmented_model(model, tokenizer, base_dir: str, repo_id: str, hf_token: str) -> None:
+    """Publish with the file layout of the base snapshot at base_dir when it can be mirrored, else via push_to_hub."""
+    if os.path.isdir(base_dir):
+        with tempfile.TemporaryDirectory(dir=SNAPSHOT_WORK_DIR) as out_dir:
+            if write_augmented_snapshot(base_dir, out_dir, model.state_dict()):
+                upload_snapshot(out_dir, repo_id, hf_token)
+                return
+    print(f"[model_prep] {base_dir} has no safetensors layout matching the model, publishing via push_to_hub", flush=True)
+    upload_augmented_model(model, tokenizer, repo_id, hf_token)
+
+
+def augment_calibrated_for_publish(
+    model,
+    tokenizer,
+    config: AugmentationConfig,
+    data_records: list[dict],
+    task_type: TaskType,
+    base_dir: str,
+    repo_id: str,
+    hf_token: str,
+) -> AugmentationCalibration | None:
+    """Augment with a version 2 config at its calibrated damage scale, then publish unless already published.
+
+    A published repo counts only when the config already carries its damage scale: otherwise the scale is
+    calibrated again and the weights re-published, so the published weights and the baseline stats always match.
+    """
+    already_published = config.damage_scale is not None and _published_repo_is_complete(repo_id, hf_token)
+    if already_published:
+        print(f"[model_prep] Augmented model already exists at {repo_id}, skipping upload", flush=True)
+    texts = calibration_texts(data_records, task_type, config.seed, CALIBRATION_SAMPLE_SIZE)
+    calibration = calibrate_damage(
+        model, config, lambda: measure_init_loss(model, tokenizer, texts, CALIBRATION_MAX_LENGTH)
+    )
+    if not already_published:
+        publish_augmented_model(model, tokenizer, base_dir, repo_id, hf_token)
+    return calibration
+
+
 def _published_repo_is_complete(repo_id: str, hf_token: str) -> bool:
     """A repo counts as already-published only if it holds a config AND real weight shards.
 
@@ -364,22 +419,31 @@ def main():
     num_params = sum(p.numel() for p in model.parameters())
     print(f"[model_prep] Model loaded in {time.time() - t0:.1f}s ({num_params / 1e9:.1f}B params)", flush=True)
 
+    # Training records: the calibration sample and the baseline stats both come from them.
+    data_records = load_training_data(args.training_data)
+    task_type_enum = TaskType(args.task_type)
+
     # --- Augmentation ---
     augmented_model_id = None
+    calibration = None
     if aug_config is not None:
         repo_id = generate_anonymous_repo_name(args.model, aug_config.seed)
-
-        already_published = _published_repo_is_complete(repo_id, hf_token)
-        if already_published:
-            print(f"[model_prep] Augmented model already exists at {repo_id}, skipping upload", flush=True)
         t0 = time.time()
-        print(f"[model_prep] Applying augmentation: {aug_config.aug_type.value}", flush=True)
-        augment_for_publish(
-            model,
-            aug_config,
-            already_published,
-            publish=lambda: upload_augmented_model(model, tokenizer, repo_id, hf_token),
-        )
+        print(f"[model_prep] Applying augmentation config version {aug_config.version}", flush=True)
+        if aug_config.version == AUGMENTATION_VERSION_SINGLE:
+            already_published = _published_repo_is_complete(repo_id, hf_token)
+            if already_published:
+                print(f"[model_prep] Augmented model already exists at {repo_id}, skipping upload", flush=True)
+            augment_for_publish(
+                model,
+                aug_config,
+                already_published,
+                publish=lambda: upload_augmented_model(model, tokenizer, repo_id, hf_token),
+            )
+        else:
+            calibration = augment_calibrated_for_publish(
+                model, tokenizer, aug_config, data_records, task_type_enum, model_path, repo_id, hf_token
+            )
         print(f"[model_prep] Augmentation and publish done in {time.time() - t0:.1f}s", flush=True)
         augmented_model_id = repo_id
 
@@ -413,11 +477,9 @@ def main():
 
     t0 = time.time()
     try:
-        data_records = load_training_data(args.training_data)
         reward_functions = json.loads(args.reward_functions) if args.reward_functions else None
 
         if data_records:
-            task_type_enum = TaskType(args.task_type)
             print(f"[model_prep] {len(data_records)} data records, task_type={args.task_type}", flush=True)
             stats = compute_text_stats(
                 model, tokenizer, data_records,
@@ -451,6 +513,7 @@ def main():
         "augmented_model_id": augmented_model_id,
         "baseline_stats": stats.model_dump() if stats else None,
         "lora_merge": prep_result.model_dump() if prep_result.was_lora else None,
+        "augmentation_calibration": calibration.model_dump() if calibration else None,
     }
     def sanitize_floats(obj):
         """Replace NaN/Inf with None for JSON compliance."""
