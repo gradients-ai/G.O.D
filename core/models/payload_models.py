@@ -33,7 +33,7 @@ from core.models.quant_models import QuantCalibrationReference
 from core.models.quant_models import QuantCalibrationRequest
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantFixedSpec
-from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantFreeformRule
 from core.models.quant_models import QuantReferenceScore
 from core.models.quant_models import QuantTarget
 from core.models.reward_models import RewardFunction
@@ -725,22 +725,12 @@ class EnvironmentTaskDetails(TaskDetails):
     model_config = ConfigDict(protected_namespaces=())
 
 
-class QuantFreeformTaskDetails(TaskDetails):
-    """Public view of a freeform quant task: no dataset, calibration or seed information.
-
-    penalty_unit is the unit the task's loss budget is set in. On a nats task budget_nats, cap_nats and
-    penalty_curvature_nats state the rule: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2,
-    out above reference_loss + cap_nats. They are None on a ratio task.
-    """
+class QuantFreeformTaskDetails(TaskDetails, QuantFreeformRule):
+    """Public view of a freeform quant task: no dataset, calibration or seed information. The task's loss rule is in
+    QuantFreeformRule's fields."""
 
     task_type: TaskType = TaskType.QUANTFREEFORMTASK
     base_model_repository: str
-    penalty_unit: QuantPenaltyUnit = QuantPenaltyUnit.RATIO
-    budget_nats: float | None = Field(None, description="Nats tasks only: extra loss per token that is unpenalised")
-    cap_nats: float | None = Field(None, description="Nats tasks only: extra loss per token above which an entry is out")
-    penalty_curvature_nats: float | None = Field(
-        None, description="Nats tasks only: ln P = curvature * max(0, extra - budget_nats)**2, extra in nats per token"
-    )
 
     model_config = ConfigDict(protected_namespaces=())
 

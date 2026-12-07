@@ -72,10 +72,11 @@ def test_freeform_task_converts_without_internal_fields():
     assert "signed.example" not in dumped and "secret/ds" not in dumped and "calibration" not in dumped
 
 
-def test_ratio_freeform_task_states_its_unit_and_no_nats_budget():
+def test_ratio_freeform_task_states_its_rule_as_a_ratio():
     details = convert_task_to_task_details(_freeform())
 
     assert details.penalty_unit == QuantPenaltyUnit.RATIO
+    assert (details.knee, details.cap, details.penalty_curvature) == (1.04, 1.08, 2500.0)
     assert (details.budget_nats, details.cap_nats, details.penalty_curvature_nats) == (None, None, None)
 
 
@@ -86,6 +87,7 @@ def test_nats_freeform_task_states_its_budget():
 
     assert details.penalty_unit == QuantPenaltyUnit.NATS
     assert (details.budget_nats, details.cap_nats, details.penalty_curvature_nats) == (0.0, 0.06, 1800.0)
+    assert (details.knee, details.cap, details.penalty_curvature) == (None, None, None)
     assert '"penalty_unit":"nats"' in details.model_dump_json()
 
 

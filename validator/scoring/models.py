@@ -223,7 +223,8 @@ class MinerResults(BaseModel):
     artifact_revision: str | None = None
     # Freeform: under the cap (the bar before the penalty); persisted to task_nodes.passed_bar.
     passed_bar: bool | None = None
-    # Freeform: ln P as scored, curvature x max(0, r - knee)^2 (0 for a cliff task); persisted to
+    # Freeform: ln P as scored, curvature x max(0, level - knee)^2 with level in the task's penalty_unit (extra nats or
+    # the normalised loss; 0 for a cliff task); persisted to
     # task_nodes.freeform_penalty so a re-rank from the rows alone orders on the same effective bytes.
     freeform_penalty: float | None = None
     # Set for a quant scored fail: ranked last on the task, not an evaluation error.

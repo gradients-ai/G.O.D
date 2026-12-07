@@ -170,6 +170,34 @@ class QuantFreeformPenalty(BaseModel):
         return self.ln_penalty_under_cap(level)
 
 
+class QuantFreeformRule(BaseModel):
+    """A freeform task's loss rule as shown publicly, in the unit the task was set in.
+
+    penalty_unit is None on a task that is not freeform. A ratio task states knee, cap and penalty_curvature:
+    ln P = penalty_curvature x max(0, test_loss / reference_loss - knee)^2, out above cap. A nats task states budget_nats,
+    cap_nats and penalty_curvature_nats: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2,
+    out above cap_nats. The other unit's fields are None.
+    """
+
+    penalty_unit: QuantPenaltyUnit | None = Field(None, description="Freeform only: the unit the task's loss rule is set in")
+    knee: float | None = Field(None, description="Ratio tasks only: normalised loss up to which bytes are unpenalised")
+    cap: float | None = Field(None, description="Ratio tasks only: normalised loss above which an entry is out")
+    penalty_curvature: float | None = Field(None, description="Ratio tasks only: ln P = curvature * max(0, r - knee)**2")
+    budget_nats: float | None = Field(None, description="Nats tasks only: extra loss per token that is unpenalised")
+    cap_nats: float | None = Field(None, description="Nats tasks only: extra loss per token above which an entry is out")
+    penalty_curvature_nats: float | None = Field(
+        None, description="Nats tasks only: ln P = curvature * max(0, extra - budget_nats)**2, extra in nats per token"
+    )
+
+    @classmethod
+    def of(cls, policy: QuantFreeformPenalty) -> "QuantFreeformRule":
+        if policy.unit == QuantPenaltyUnit.NATS:
+            return cls(
+                penalty_unit=policy.unit, budget_nats=policy.knee, cap_nats=policy.cap, penalty_curvature_nats=policy.curvature
+            )
+        return cls(penalty_unit=policy.unit, knee=policy.knee, cap=policy.cap, penalty_curvature=policy.curvature)
+
+
 class QuantTarget(BaseModel):
     """The reference bar a miner's quant submission is judged against, published in its train request.
 

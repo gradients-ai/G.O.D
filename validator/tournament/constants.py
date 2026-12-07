@@ -444,7 +444,8 @@ UPSTREAM_FAILURE_REASON = "upstream instruct run failed"
 NO_USABLE_R1_MODEL_REASON = "no usable round-1 model"
 
 # A freeform head-to-head against the boss is a win when the challenger is under the cap with at least this fraction fewer
-# effective bytes than the boss: total bytes (artifact + decoder) x the loss penalty exp(curvature x max(0, r - knee)^2).
+# effective bytes than the boss: total bytes (artifact + decoder) x the loss penalty exp(curvature x max(0, level - knee)^2),
+# level being the extra loss in nats per token or the normalised loss, in the task's penalty_unit.
 # Byte counts and the penalty are deterministic, so no bootstrap.
 QUANT_FREEFORM_BOSS_BYTE_MARGIN = 0.03
 

@@ -16,6 +16,7 @@ from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import TrainingRepoResponse
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantFreeformRule
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from core.models.trainer_contract_models import GPUInfo
@@ -581,7 +582,9 @@ class BossComparison(BaseModel):
     paired: PairedLossComparison | None = None
 
 
-class DetailedTournamentTaskScore(TournamentTaskScore):
+class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):
+    """A round task with its scores. A freeform compression task also carries its loss rule (QuantFreeformRule)."""
+
     task_type: TaskType | None = None
     environment_names: list[str] | None = None
     pvp_pair_results: list[PvPPairEnvResult] | None = None

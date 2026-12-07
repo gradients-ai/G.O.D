@@ -376,6 +376,25 @@ async def test_tournament_details_pass_the_paired_detail_through() -> None:
 
 
 @pytest.mark.asyncio
+async def test_tournament_details_pass_each_freeform_task_rule_through() -> None:
+    nats = {
+        "task_id": TASK_ID, "participant_scores": [], "task_type": "QuantFreeformTask", "penalty_unit": "nats",
+        "knee": None, "cap": None, "penalty_curvature": None, "budget_nats": 0.04, "cap_nats": 0.08, "penalty_curvature_nats": 2500.0,
+    }  # fmt: skip
+    round_ = {"round_id": "r1", "round_number": 1, "round_type": "group", "is_final_round": False, "status": "completed", "tasks": [nats]}
+    validator = FakeValidator()
+    validator.respond("/v1/tournaments/tourn_abc/details", json=DETAILS | {"rounds": [round_]})
+    async with client(validator) as api:
+        body = (await api.get("/tournament/tourn_abc/details")).json()
+
+    served = body["rounds"][0]["tasks"][0]
+    assert {key: served[key] for key in nats if key not in ("task_id", "participant_scores", "task_type")} == {
+        "penalty_unit": "nats", "knee": None, "cap": None, "penalty_curvature": None,
+        "budget_nats": 0.04, "cap_nats": 0.08, "penalty_curvature_nats": 2500.0,
+    }  # fmt: skip
+
+
+@pytest.mark.asyncio
 async def test_tournament_details_pass_the_place_shares_and_boss_head_to_heads_through() -> None:
     details = DETAILS | {
         "place_shares": [
