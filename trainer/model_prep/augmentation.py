@@ -3,12 +3,13 @@ Model augmentation operations: layer selection and weight modification.
 All operations are deterministic given the same seed.
 """
 
-import re
 import random
+import re
 from collections import defaultdict
+from collections.abc import Callable
 
-import torch
 import numpy as np
+import torch
 
 from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import AugmentationScope
@@ -120,3 +121,14 @@ def augment_model(model, config: AugmentationConfig) -> None:
         if name in target_layers:
             param.data = apply_augmentation(param.data, config.aug_type, config.intensity, rng)
             print(f"  Augmented: {name}")
+
+
+def augment_for_publish(model, config: AugmentationConfig, already_published: bool, publish: Callable[[], None]) -> None:
+    """Augment the loaded model in place, then publish it unless a complete copy is already published.
+
+    The weights are augmented either way: augmentation is deterministic from the seed, and the baseline
+    stats computed afterwards must describe the model the miners receive.
+    """
+    augment_model(model, config)
+    if not already_published:
+        publish()

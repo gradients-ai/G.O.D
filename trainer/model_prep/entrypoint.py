@@ -32,7 +32,7 @@ from core.models.task_models import TaskType
 from core.tokenizer_utils import ensure_chat_template
 from core.tokenizer_utils import read_chat_template
 from core.tokenizer_utils import sanitize_tokenizer_config
-from trainer.model_prep.augmentation import augment_model
+from trainer.model_prep.augmentation import augment_for_publish
 from trainer.model_prep.stats import compute_text_stats
 
 
@@ -369,18 +369,19 @@ def main():
     if aug_config is not None:
         repo_id = generate_anonymous_repo_name(args.model, aug_config.seed)
 
-        if _published_repo_is_complete(repo_id, hf_token):
-            print(f"[model_prep] Augmented model already exists at {repo_id}, skipping", flush=True)
-            augmented_model_id = repo_id
-        else:
-            t0 = time.time()
-            print(f"[model_prep] Applying augmentation: {aug_config.aug_type.value}", flush=True)
-            augment_model(model, aug_config)
-            print(f"[model_prep] Augmentation done in {time.time() - t0:.1f}s, uploading...", flush=True)
-            t0 = time.time()
-            upload_augmented_model(model, tokenizer, repo_id, hf_token)
-            print(f"[model_prep] Upload done in {time.time() - t0:.1f}s", flush=True)
-            augmented_model_id = repo_id
+        already_published = _published_repo_is_complete(repo_id, hf_token)
+        if already_published:
+            print(f"[model_prep] Augmented model already exists at {repo_id}, skipping upload", flush=True)
+        t0 = time.time()
+        print(f"[model_prep] Applying augmentation: {aug_config.aug_type.value}", flush=True)
+        augment_for_publish(
+            model,
+            aug_config,
+            already_published,
+            publish=lambda: upload_augmented_model(model, tokenizer, repo_id, hf_token),
+        )
+        print(f"[model_prep] Augmentation and publish done in {time.time() - t0:.1f}s", flush=True)
+        augmented_model_id = repo_id
 
     # No-augmentation continuation (e.g. continuous-SFT): the downloader may already have
     # flattened a LoRA seed into the local cache, so was_lora can be False even when the
