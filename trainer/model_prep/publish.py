@@ -1,5 +1,6 @@
 """
-Publish an augmented model with the file layout of the base snapshot it was loaded from.
+Publish an augmented model in the same layout as the base snapshot it was loaded from, so every task starts from a
+standard checkpoint.
 
 The published repo holds the base snapshot's files: its model card, configs, tokenizer files and weight index
 are copied byte for byte, and every safetensors shard is rewritten under its own name with the same tensor names,

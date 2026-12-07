@@ -1,4 +1,4 @@
-"""Deterministic toy decoder stacks that stand in for natural checkpoints in the indistinguishability tests.
+"""Deterministic toy decoder stacks that stand in for trained checkpoints in the shortcut-check tests.
 
 A toy checkpoint is a small module whose parameter names follow a decoder layout (`model.embed_tokens.weight`,
 `model.layers.{i}.self_attn.{q,k,v,o}_proj.weight`, `model.layers.{i}.mlp.{gate,up,down}_proj.weight`,
@@ -16,7 +16,7 @@ levels, so two seeds give two checkpoints with different spectra, kurtosis and n
 separate augmented from unaugmented stacks through structure, not through an absolute level.
 
 These assumptions are a stand-in for real weights. The magnitudes (jitter of 0.5-1.5% in log norm between
-neighbouring blocks, dims of 48-96, ten blocks) are chosen so the tests are fast and the positive controls are
+neighbouring blocks, dims of 48-96, ten blocks) are chosen so the tests are fast and the version 1 controls are
 meaningful. Per-channel effects average over far fewer channels, and depth profiles change faster per block, than
 in real models; real checkpoints are measured with `run_real_models.py`.
 """

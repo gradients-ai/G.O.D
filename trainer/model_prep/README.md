@@ -12,7 +12,7 @@ Code that runs in the model-prep container before selected training jobs: adapte
 | `device_probes.py` | Small fixed workloads that time the prep device for compression tasks. A failed probe never fails prep. |
 | `entrypoint.py` | Container entrypoint. Prints its JSON result on the last line of stdout. |
 | `layer_groups.py` | Layer type of a parameter name (attention, FFN, embedding, norm), shared by the weight stats and augmentation. |
-| `publish.py` | Publishes an augmented model with the base snapshot's files, shard names, tensor layout and headers. |
+| `publish.py` | Publishes an augmented model in the same layout as the base repo (files, shard names, tensor layout and headers), so every task starts from a standard checkpoint. |
 | `stats.py` | Dataset, weight-structure and training-dynamics statistics per task type. |
 
 ## Compression tasks

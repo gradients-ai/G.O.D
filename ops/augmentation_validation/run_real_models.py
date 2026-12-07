@@ -1,4 +1,4 @@
-"""Validate version 2 augmentation on real checkpoints: damage curve, indistinguishability AUCs and recoverability.
+"""Validate version 2 augmentation on real checkpoints: damage curve, shortcut-check AUCs and recoverability.
 
 For each model: measure the base init loss on a fixed sample; for each seeded version 2 config (drawn with the
 validator's draw) and each damage scale, augment from CPU snapshots of the targeted tensors, record the augmented

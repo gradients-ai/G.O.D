@@ -7,7 +7,7 @@ Operational files for validator and trainer operators: image builds, Compose sta
 | Path | Purpose |
 | --- | --- |
 | `auditing/` | Auditor scripts. |
-| `augmentation_validation/` | Statistical indistinguishability checks for augmented weights, the toy AUC table and the GPU damage and recovery run. |
+| `augmentation_validation/` | Shortcut checks for augmented weights, the toy AUC table and the GPU damage and recovery run. |
 | `compose/` | Docker Compose stacks for the validator, local development, observability and trainer log shipping. |
 | `devcontainer/` | Development container configuration. |
 | `docker/` | Dockerfiles, Docker-only requirements, patches and build scripts. |

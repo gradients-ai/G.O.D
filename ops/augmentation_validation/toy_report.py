@@ -1,4 +1,4 @@
-"""AUC table of the indistinguishability checks on toy checkpoints, for version 1 and version 2 augmentation.
+"""AUC table of the shortcut checks on toy checkpoints, for version 1 and version 2 augmentation.
 
 Each condition augments toy checkpoints (one config per seed) and compares their check scores with the same toy
 seeds unaugmented, so the AUC measures the augmentation rather than which seeds were drawn. Version 1 conditions

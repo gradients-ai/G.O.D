@@ -1,9 +1,10 @@
-"""Statistical indistinguishability checks between augmented and unaugmented weights.
+"""Shortcut checks: no simple per-tensor statistic should single out the weights an augmentation damaged.
 
-Each check maps a model's named 2-D weight matrices to one score; a larger score means the weights look less like
-an unaugmented checkpoint. No check sees the base model's weights except `bit_equal_fraction`. `auc` turns the
-scores of augmented and unaugmented models into the probability that a check ranks an augmented model above an
-unaugmented one: 0.5 means the check cannot tell them apart.
+Each check maps a model's named 2-D weight matrices to one score; a larger score means the statistic sets the
+weights further apart from an unaugmented checkpoint. No check sees the base model's weights except
+`bit_equal_fraction`. `auc` turns the scores of augmented and unaugmented models into the probability that a check
+ranks an augmented model above an unaugmented one: 0.5 means the check does not separate them, so it offers no
+shortcut around real training.
 
 Sibling checks compare a block with its depth neighbours of the same layer type (the same parameter name with a
 different block index), so they measure structure within one checkpoint rather than absolute levels, which differ
@@ -110,7 +111,7 @@ def sibling_outlier(matrices: Matrices, statistic: Callable[[torch.Tensor], floa
     """Largest absolute residual of a block's statistic against its depth neighbours, over all layer types.
 
     The residual is not divided by a scale estimated from the same model: when many blocks deviate, such a scale
-    grows with the deviation and hides it. Statistics are logs or correlations, so residuals are comparable.
+    grows with the deviation and masks it. Statistics are logs or correlations, so residuals are comparable.
     """
     residuals = [
         neighbour_residuals(np.array([statistic(t) for t in tensors], dtype=np.float64))

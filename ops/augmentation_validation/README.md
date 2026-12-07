@@ -1,19 +1,19 @@
 # Augmentation validation
 
-Augmentation makes text tasks more competitive and difficult: an augmented model needs genuine recovery (learning-rate search, a sound recipe) rather than a light fine-tune, and an augmentation should not be identifiable or reversible from the weights. This package measures both properties. Statistical indistinguishability checks compare augmented weights with unaugmented ones, and a GPU run measures how much damage each damage scale does and how well a short fine-tune recovers from it.
+Augmentation makes text tasks more difficult and more competitive. The damage is spread smoothly through the model with no simple pattern to undo, so recovering it takes genuine training (a learning rate chosen for the model, a sound recipe) rather than a targeted fix. This package measures both sides. Shortcut checks verify that no simple per-tensor statistic singles out the damaged weights, so there is no shortcut around real training, and a GPU run measures how much damage each damage scale does and how well a short fine-tune recovers from it.
 
 ## Contents
 
 | Path | Purpose |
 | --- | --- |
-| `checks.py` | The statistical indistinguishability checks, the Mann-Whitney `auc` and the `CheckAuc` result model. |
-| `toy.py` | Deterministic toy decoder checkpoints that stand in for natural weights in the CPU tests. |
+| `checks.py` | The shortcut checks, the Mann-Whitney `auc` and the `CheckAuc` result model. |
+| `toy.py` | Deterministic toy decoder checkpoints that stand in for trained weights in the CPU tests. |
 | `toy_report.py` | AUC table of every check on toy checkpoints, for version 1 types and version 2 ops, mixes and damage scales. |
 | `run_real_models.py` | GPU run on real checkpoints: damage curve, pooled AUCs and recoverability per damage scale. |
 
 ## Checks
 
-Each check maps a model's named 2-D weight matrices to one score; larger means less like an unaugmented checkpoint. Only `bit_equal_fraction` sees the base weights. Sibling checks compare a block with its depth neighbours of the same layer type: the residual of a statistic against the median of straight lines through pairs of neighbours within two blocks, so a smooth depth trend leaves no residual. The residual is not divided by a scale estimated from the same model, because that scale grows with the deviation it should expose when many blocks are modified.
+Each check maps a model's named 2-D weight matrices to one score; larger means the statistic sets the weights further apart from an unaugmented checkpoint. Only `bit_equal_fraction` sees the base weights. Sibling checks compare a block with its depth neighbours of the same layer type: the residual of a statistic against the median of straight lines through pairs of neighbours within two blocks, so a smooth depth trend leaves no residual. The residual is not divided by a scale estimated from the same model, because that scale grows with the deviation it should measure when many blocks are modified.
 
 | Check | Score |
 | --- | --- |
@@ -36,7 +36,7 @@ An AUC of 0.5 means a check ranks augmented and unaugmented models at random. An
 python -m ops.augmentation_validation.toy_report
 ```
 
-The table has one row per condition: version 1 types drawn as the validator draws them (positive controls), version 2 single ops over every layer group at damage scales 1, 2 and 4, and version 2 mixes from the validator's draw. Each row compares 96 augmented toy seeds (32 for version 1) with the same seeds unaugmented. It takes about 25 s on 16 CPU threads and scales with the number of cores. `tests/ops/augmentation_validation/test_indistinguishability.py` asserts on the same table: version 1 controls at AUC >= 0.95 on their checks (in either direction), version 2 conditions within 0.1 of AUC 0.5 on every weight-only check, and no parameter bitwise equal after the wash. Run it with `-s` to print the table.
+The table has one row per condition: version 1 types drawn as the validator draws them, which these checks do flag, as a control, version 2 single ops over every layer group at damage scales 1, 2 and 4, and version 2 mixes from the validator's draw. Each row compares 96 augmented toy seeds (32 for version 1) with the same seeds unaugmented. It takes about 25 s on 16 CPU threads and scales with the number of cores. `tests/ops/augmentation_validation/test_shortcut_checks.py` asserts on the same table: version 1 controls at AUC >= 0.95 on their checks (in either direction), version 2 conditions within 0.1 of AUC 0.5 on every weight-only check, and no parameter bitwise equal after the wash. Run it with `-s` to print the table.
 
 Toy checkpoints have ten blocks and 48-96 channels. Effects that average out over thousands of channels, or that change slowly over dozens of blocks, are larger on the toy than on real models, so the toy table is a stand-in for the GPU run.
 

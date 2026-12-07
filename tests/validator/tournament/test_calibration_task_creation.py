@@ -126,7 +126,7 @@ def _augmented_task(status: TaskStatus) -> InstructTextRawTask:
     return task
 
 
-def test_the_augmentation_config_is_hidden_while_the_task_is_in_flight():
+def test_the_augmentation_config_is_withheld_while_the_task_is_in_flight():
     assert hide_sensitive_data_till_finished(_augmented_task(TaskStatus.TRAINING)).augmentation_config is None
 
 
@@ -134,10 +134,10 @@ def test_the_augmentation_config_is_kept_once_the_task_is_finished():
     assert hide_sensitive_data_till_finished(_augmented_task(TaskStatus.SUCCESS)).augmentation_config is not None
 
 
-def test_the_augmentation_config_is_hidden_for_a_forced_hidden_finished_task():
-    hidden = hide_sensitive_data_till_finished(_augmented_task(TaskStatus.SUCCESS), force_hidden=True)
+def test_the_augmentation_config_is_withheld_for_a_finished_task_when_forced():
+    withheld = hide_sensitive_data_till_finished(_augmented_task(TaskStatus.SUCCESS), force_hidden=True)
 
-    assert hidden.augmentation_config is None
+    assert withheld.augmentation_config is None
 
 
 async def test_the_copy_path_regenerates_the_calibration_presigned_url(monkeypatch):

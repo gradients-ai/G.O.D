@@ -1,8 +1,8 @@
-"""Statistical indistinguishability checks on toy checkpoints, for version 1 and version 2 augmentation.
+"""Shortcut checks on toy checkpoints, for version 1 and version 2 augmentation.
 
-Version 1 ops are positive controls: the checks built for them must separate augmented from unaugmented toy
-stacks. Version 2 ops must leave every weight-only check within 0.1 of AUC 0.5, in either direction, and no parameter
-bitwise equal to the base.
+Version 1 types, which these checks do flag, are a control: the checks built for them must separate augmented from
+unaugmented toy stacks. Version 2 ops must leave every weight-only check within 0.1 of AUC 0.5, in either direction,
+so no simple per-tensor statistic singles out the damaged weights, and no parameter bitwise equal to the base.
 """
 
 import numpy as np
@@ -122,7 +122,7 @@ def test_version1_ops_are_separated_by_their_checks(report, condition, check):
 
 @pytest.mark.parametrize("condition", VERSION2_NAMES)
 @pytest.mark.parametrize("check", WEIGHT_CHECKS)
-def test_version2_ops_stay_indistinguishable(report, condition, check):
+def test_version2_ops_offer_no_shortcut(report, condition, check):
     assert abs(report.auc_of(condition, check) - 0.5) <= MAX_VERSION2_DEVIATION
 
 
