@@ -146,7 +146,7 @@ changes:
       ratio allows far more extra loss per token on a model whose loss is already high. A fixed budget in nats
       per token keeps the quality a customer gets from a compressed model the same on every task.
     areas: [compression]
-    status: in_progress
+    status: testing
     date: 2026-12-14
     miner_action: >-
       Change how your pipeline sets its quality target, from the reference loss times 1.04 to the reference loss
@@ -260,7 +260,7 @@ changes:
       open-weight models, and NVFP4 runs natively on NVIDIA Blackwell. Supporting them makes the fixed track
       reward compression in formats that are served in practice.
     areas: [compression]
-    status: testing
+    status: planned
     date: 2027-01-04
     miner_action: >-
       Nothing yet. If the formats are added, pipelines will need to produce MXFP4 and NVFP4 weights in the layout
