@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from core.models.dataset_models import FileFormat
+from trainer import constants as train_cst
 from trainer.containers import cache_cleanup
 from trainer.containers import downloader
 
@@ -26,7 +27,11 @@ def _job(task_id: str, hotkey: str, status: str, started_at: str, finished_at: s
 
 
 def _dataset_files(datasets: Path, task_id: str, age_hours: float) -> list[Path]:
-    files = [datasets / f"{task_id}_train_data.json", datasets / f"{task_id}_tourn.zip"]
+    files = [
+        datasets / f"{task_id}_train_data.json",
+        datasets / f"{task_id}_train_data.source.json",
+        datasets / f"{task_id}_tourn.zip",
+    ]
     stamp = time.time() - age_hours * 3600
     for path in files:
         path.write_text("[]")
@@ -39,6 +44,7 @@ def datasets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     root = tmp_path / "datasets"
     root.mkdir()
     monkeypatch.setattr(cache_cleanup, "CACHE_DATASETS_DIR", root)
+    monkeypatch.setattr(train_cst, "CACHE_DATASETS_DIR", str(root))
     return root
 
 
@@ -67,13 +73,18 @@ def test_dataset_written_after_the_history_was_read_survives(datasets: Path):
 @pytest.mark.asyncio
 async def test_reusing_a_cached_dataset_marks_it_recent(monkeypatch: pytest.MonkeyPatch, datasets: Path):
     # A job that reuses an old task's cached file must not leave it looking stale to the cleanup.
-    [cached, _] = _dataset_files(datasets, "task", age_hours=cache_cleanup.CUTOFF_HOURS + 1)
-    monkeypatch.setattr(downloader.train_paths, "get_text_dataset_path", lambda task_id: str(cached))
+    [cached, record, _] = _dataset_files(datasets, "task", age_hours=cache_cleanup.CUTOFF_HOURS + 1)
+    record.write_text(downloader.CachedFileSource.from_url("https://bucket.example/data.json").model_dump_json())
+    stamp = time.time() - (cache_cleanup.CUTOFF_HOURS + 1) * 3600
+    os.utime(record, (stamp, stamp))
 
-    await downloader.download_text_dataset("task", "s3://unused", FileFormat.S3.value, str(datasets))
+    await downloader.download_text_dataset(
+        "task", "https://bucket.example/data.json?X-Amz-Signature=abc", FileFormat.S3.value, str(datasets)
+    )
     cache_cleanup.clean_datasets([_job("task", "old-hotkey", "success", OLD, OLD)])
 
     assert cached.exists()
+    assert record.exists()
 
 
 def test_dataset_of_jobs_that_all_finished_long_ago_is_deleted(datasets: Path):
