@@ -26,7 +26,7 @@ import pytest
 
 import validator.tournament.round_results as rr
 from core.constants.environments import TrainingStartPoint
-from core.models.quant_models import QuantFormat
+from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from tests.validator.tournament.quant_source_fakes import FakeQuantSourceStore
@@ -86,7 +86,6 @@ def test_the_plan_is_freeform_on_text_r1_then_fixed_on_text_r2_then_freeform_on_
             task_type=TaskType.QUANTFIXEDTASK,
             input_role=SeedRole.TEXT_R2,
             advance=4,
-            quant_format=QuantFormat.W2A16_ASYM_G64,
         ),
         QuantRoundSpec(
             round_number=3,
@@ -253,31 +252,26 @@ async def test_each_round_creates_one_held_chained_task_on_its_seed(creation, ro
     assert source.source_model_repo is None and not source.source_is_fallback
 
 
-async def test_round_two_is_always_w2_whatever_the_round_seeded_rng_would_draw(creation, monkeypatch):
+async def test_round_two_takes_its_slot_format_from_the_tournament_draw(creation):
     await _create(2)
 
     task = creation.register.call_args.args[0]
-    assert task.quant_spec == QuantFormat.W2A16_ASYM_G64.spec()
+    assert task.quant_spec == task_creator.quant_slot_format(TID, QuantSourceSlot.R2).spec()
     expected = quant_training_hours(TaskType.QUANTFIXEDTASK, PARAMS, boss=False)
     assert task.hours_to_complete == expected
 
-    # The pin wins over any rng: force the draw to the other launch format and over many round ids.
-    monkeypatch.setattr(task_creator, "draw_quant_format", lambda rng: QuantFormat.W3A16_ASYM_G128)
-    for tournament_id in ("tourn_a", "tourn_b", "tourn_c", "tourn_d"):
+
+async def test_round_two_is_not_pinned_to_one_format(creation):
+    """Across tournaments round 2 draws every launch format, not a fixed one."""
+    drawn = set()
+    for index in range(200):
+        tournament_id = f"tourn_{index}"
         creation.register.reset_mock()
         creation.store.bind(tournament_id, f"text_{tournament_id}")
         await task_creator.create_quant_tournament_tasks(_round(2), tournament_id, MagicMock())
-        assert creation.register.call_args.args[0].quant_spec == QuantFormat.W2A16_ASYM_G64.spec()
+        drawn.add(creation.register.call_args.args[0].quant_spec)
 
-
-async def test_a_fixed_round_without_a_pinned_format_keeps_the_round_seeded_draw(creation, monkeypatch):
-    monkeypatch.setattr(
-        t_cst, "QUANT_ROUND_PLAN", tuple(spec.model_copy(update={"quant_format": None}) for spec in t_cst.QUANT_ROUND_PLAN)
-    )
-    await _create(2)
-
-    task = creation.register.call_args.args[0]
-    assert task.quant_spec == draw_quant_format(random.Random(f"{TID}_round_002:quant_format:0")).spec()
+    assert drawn == {quant_format.spec() for quant_format in LAUNCH_QUANT_FORMATS}
 
 
 @pytest.mark.parametrize("round_number", [1, 3])
@@ -469,7 +463,7 @@ async def test_replacing_a_round_task_is_an_identical_held_copy_on_the_same_seed
     assert new_task.status == TaskStatus.AWAITING_UPSTREAM
     assert new_task.upstream_task_id == original.upstream_task_id
     assert (new_task.task_type, new_task.quant_spec, new_task.ds) == (original.task_type, original.quant_spec, original.ds)
-    assert new_task.quant_spec == QuantFormat.W2A16_ASYM_G64.spec()  # a replaced R2 stays on its fixed format
+    assert new_task.quant_spec == task_creator.quant_slot_format(TID, QuantSourceSlot.R2).spec()  # R2 keeps its format
     assert new_task.hours_to_complete == original.hours_to_complete  # still the non-boss budget
     assert register.call_args.kwargs["group_id"] == f"{TID}_round_002_group_001"
     # The slot's link moves to the replacement and the replaced task's row is superseded.

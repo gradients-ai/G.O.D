@@ -282,7 +282,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- The fixed format of a compression boss-round seed is drawn from `QUANT_BOSS_ROUND_FIXED_FORMATS`, seeded by tournament and role, so a redraw gets the same format.
+- Each fixed-track slot of a compression tournament (round 2 and the two fixed boss-round tasks, `QUANT_FIXED_FORMAT_SLOTS`) takes the format at its position in a sequence seeded by the tournament: `LAUNCH_QUANT_FORMATS` shuffled, reshuffled once every format has been used. No format repeats within a tournament until all have been drawn, the three slots together hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit), and a redraw of a slot gets the same format.
 
 </details>
 

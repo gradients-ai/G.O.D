@@ -15,7 +15,6 @@ from core.constants.environments import EnvironmentName as EnvironmentName
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import TrainingRepoResponse
-from core.models.quant_models import QuantFormat
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from core.models.trainer_contract_models import GPUInfo
@@ -1432,7 +1431,6 @@ class QuantRoundSpec(BaseModel):
     task_type: TaskType
     input_role: SeedRole  # the TEXT seed role of the bound text tournament whose boss model the round compresses
     advance: int
-    quant_format: QuantFormat | None = None  # a fixed round's pinned format; None draws one from the round id
 
 
 # The quant boss round's tasks: four compressions of the text boss's models, the R2 model freeform, the R3 model fixed, and

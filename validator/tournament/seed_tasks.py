@@ -83,6 +83,7 @@ from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
+from validator.tournament.task_creator import quant_slot_format
 from validator.tournament.task_creator import swap_seed_task_registration
 
 
@@ -168,12 +169,6 @@ def _draw_band(role: SeedRole) -> tuple[float, float]:
 def _seed_quant_format(tournament_id: str, task_type: TaskType):
     """The tournament-seeded fixed format: stable across replacements and restarts."""
     return draw_quant_format(random.Random(f"{tournament_id}:seed:quant_format:{task_type.value}"))
-
-
-def _boss_fixed_format(tournament_id: str, role: SeedRole):
-    """The format of a fixed quant boss-round task: 2-bit or 3-bit, seeded by tournament AND role, so a restart or a replacement
-    redraws the same one and the three fixed tasks may differ."""
-    return random.Random(f"{tournament_id}:seed:quant_format:{role.value}").choice(t_cst.QUANT_BOSS_ROUND_FIXED_FORMATS)
 
 
 async def live_seed_tasks(tournament_id: str, psql_db: PSQLDB) -> dict[SeedRole, TournamentSeedTask]:
@@ -387,9 +382,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
 
     The compressions of the round-1, round-2 and round-3 models copy the text task's data at release
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
-    read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and its round's format (the
-    pinned one of QUANT_ROUND_PLAN, else one seeded by tournament and role); a boss-round role takes the boss budget and, when
-    fixed, a 2-bit or 3-bit format seeded by tournament and role.
+    read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
+    boss budget. A fixed slot takes its format from the tournament's draw sequence (quant_slot_format).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -397,15 +391,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     if upstream is None:
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
-    quant_format = None
-    if spec.task_type == TaskType.QUANTFIXEDTASK:
-        round_spec = next((plan for plan in t_cst.QUANT_ROUND_PLAN if plan.slot == slot), None)
-        if round_spec is not None and round_spec.quant_format is not None:
-            quant_format = round_spec.quant_format
-        elif is_round_role:
-            quant_format = _seed_quant_format(tournament_id, spec.task_type)
-        else:
-            quant_format = _boss_fixed_format(tournament_id, role)
+    quant_format = quant_slot_format(tournament_id, slot) if spec.task_type == TaskType.QUANTFIXEDTASK else None
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")

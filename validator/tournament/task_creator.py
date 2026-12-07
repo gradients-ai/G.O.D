@@ -10,6 +10,7 @@ from core.constants.quant import QUANT_MODEL_SIZE_B
 from core.logging import get_logger
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
+from core.models.quant_models import QuantFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -44,7 +45,7 @@ from validator.tasks.synthetics.scheduler import create_continuous_sft_task
 from validator.tasks.synthetics.scheduler import create_synthetic_dpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_grpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_instruct_text_task
-from validator.tasks.synthetics.scheduler import draw_quant_format
+from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
 from validator.tasks.synthetics.scheduler import recreate_chained_quant_task
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import constants as t_cst
@@ -62,6 +63,7 @@ from validator.tournament.models import ImageRoundSpec
 from validator.tournament.models import ImageTaskSpec
 from validator.tournament.models import KnockoutRound
 from validator.tournament.models import QuantRoundSpec
+from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import Round
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
@@ -1506,13 +1508,23 @@ async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: s
     return [task]
 
 
+def quant_slot_format(tournament_id: str, slot: QuantSourceSlot) -> QuantFormat:
+    """The fixed format of a fixed-track slot of a quant tournament: its position in QUANT_FIXED_FORMAT_SLOTS picks the
+    format from the tournament's draw sequence, so formats do not repeat within a tournament until all have been used, and
+    those slots together hold every weight bit-width on the list."""
+    slots = t_cst.QUANT_FIXED_FORMAT_SLOTS + t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS
+    return draw_quant_format_without_replacement(
+        tournament_id, slots.index(slot), covering=len(t_cst.QUANT_FIXED_FORMAT_SLOTS)
+    )
+
+
 async def _create_round_task_without_boss(round_data: GroupRound, tournament_id: str, config: Config) -> RawTask:
     """The task of a quant round whose seed role is `failed`: a new held quant task on the round's text seed, with no seed
     row and no boss assignment, so the boss has no entry on it. It supersedes the failed seed's source row for the slot.
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
-    registered instead of creating another task. The fixed format is the round's pinned one, else drawn from a round-seeded
-    rng.
+    registered instead of creating another task. A fixed round takes its slot's format (quant_slot_format), the one its
+    seed had.
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
@@ -1538,9 +1550,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             raise ValueError(
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
-        quant_format = spec.quant_format
-        if quant_format is None and spec.task_type == TaskType.QUANTFIXEDTASK:
-            quant_format = draw_quant_format(random.Random(f"{round_id}:quant_format:0"))
+        quant_format = quant_slot_format(tournament_id, spec.slot) if spec.task_type == TaskType.QUANTFIXEDTASK else None
         created = await create_chained_quant_task(config, spec.task_type, upstream, quant_format=quant_format, boss=False)
         source = await quant_sources.record_new_quant_task(
             quant_sources.new_task_source(UUID(str(created.task_id)), binding, spec.slot, text_seed), config, replacing_task_id
