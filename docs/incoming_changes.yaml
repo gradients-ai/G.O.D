@@ -242,8 +242,10 @@ changes:
     status: planned
     date: 2026-12-28
     miner_action: >-
-      Nothing yet. Pipelines that compete on these tasks will need to choose a format per layer within the budget;
-      each task's published spec lists the allowed formats and the budget.
+      Build per-layer format selection into your fixed-track pipeline: choose 2-, 3- or 4-bit integer weights for
+      each layer so the average bits per weight, counting scales and zero points, stays within the task's budget,
+      and check that the result loads and runs in vLLM. Each task's published spec lists the allowed formats and
+      the budget.
     prs: []
     docs: []
     shipped_on: null
@@ -263,8 +265,9 @@ changes:
     status: planned
     date: 2027-01-04
     miner_action: >-
-      Nothing yet. Pipelines that compete on these tasks will need to produce MLX checkpoints in the requested
-      format and check that they load and run in mlx-lm.
+      Add MLX output to your pipeline: produce MLX checkpoints with integer weights at 2, 3 and 4 bits, including
+      mixed bit widths across layers, and check that they load and run in mlx-lm. Each task's published spec will
+      list the requested format.
     prs: []
     docs: []
     shipped_on: null
@@ -283,8 +286,8 @@ changes:
     status: planned
     date: 2027-01-11
     miner_action: >-
-      Nothing yet. Pipelines that compete on this task will need to produce GGUF files in the requested
-      quantisation type and check that they load and run in llama.cpp.
+      Add GGUF output to your pipeline: produce GGUF files in llama.cpp's quantisation types and check that they
+      load and run in llama.cpp. Each task's published spec will list the requested quantisation type.
     prs: []
     docs: []
     shipped_on: null
