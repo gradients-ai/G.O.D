@@ -98,7 +98,11 @@ QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
     QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
     QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G64: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
 }
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.

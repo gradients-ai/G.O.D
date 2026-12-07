@@ -215,7 +215,11 @@ class QuantFormat(str, Enum):
     W4A16_SYM_G128 = "W4A16-sym-g128"
     W4A8_FP8_G128 = "W4A8fp8-sym-g128"
     W3A16_ASYM_G128 = "W3A16-asym-g128"
+    W3A16_SYM_G128 = "W3A16-sym-g128"
+    W2A16_ASYM_G128 = "W2A16-asym-g128"
     W2A16_ASYM_G64 = "W2A16-asym-g64"
+    W2A16_SYM_G64 = "W2A16-sym-g64"
+    W2A16_ASYM_G32 = "W2A16-asym-g32"
 
     def spec(self) -> QuantFixedSpec:
         return _QUANT_FORMAT_SPECS[self]
@@ -231,15 +235,31 @@ _QUANT_FORMAT_SPECS: dict[QuantFormat, QuantFixedSpec] = {
     QuantFormat.W3A16_ASYM_G128: QuantFixedSpec(
         weight_bits=3, activation=QuantActivationFormat.BF16, group_size=128, symmetric=False
     ),
+    QuantFormat.W3A16_SYM_G128: QuantFixedSpec(
+        weight_bits=3, activation=QuantActivationFormat.BF16, group_size=128, symmetric=True
+    ),
+    QuantFormat.W2A16_ASYM_G128: QuantFixedSpec(
+        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=128, symmetric=False
+    ),
     QuantFormat.W2A16_ASYM_G64: QuantFixedSpec(
         weight_bits=2, activation=QuantActivationFormat.BF16, group_size=64, symmetric=False
+    ),
+    QuantFormat.W2A16_SYM_G64: QuantFixedSpec(
+        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=64, symmetric=True
+    ),
+    QuantFormat.W2A16_ASYM_G32: QuantFixedSpec(
+        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=32, symmetric=False
     ),
 }
 
 # Fixed-track formats drawn for new tasks. The other QuantFormats remain valid specs.
 LAUNCH_QUANT_FORMATS: tuple[QuantFormat, ...] = (
     QuantFormat.W3A16_ASYM_G128,
+    QuantFormat.W3A16_SYM_G128,
+    QuantFormat.W2A16_ASYM_G128,
     QuantFormat.W2A16_ASYM_G64,
+    QuantFormat.W2A16_SYM_G64,
+    QuantFormat.W2A16_ASYM_G32,
 )
 
 

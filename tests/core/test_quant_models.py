@@ -91,7 +91,11 @@ def test_w2_launch_format_is_asymmetric_g64():
 def test_launch_formats():
     assert LAUNCH_QUANT_FORMATS == (
         QuantFormat.W3A16_ASYM_G128,
+        QuantFormat.W3A16_SYM_G128,
+        QuantFormat.W2A16_ASYM_G128,
         QuantFormat.W2A16_ASYM_G64,
+        QuantFormat.W2A16_SYM_G64,
+        QuantFormat.W2A16_ASYM_G32,
     )
 
 
@@ -112,7 +116,52 @@ def test_format_value_is_its_spec_name(quant_format):
 
 
 def test_spec_names():
-    assert [f.spec().name for f in LAUNCH_QUANT_FORMATS] == ["W3A16-asym-g128", "W2A16-asym-g64"]
+    assert [f.spec().name for f in LAUNCH_QUANT_FORMATS] == [
+        "W3A16-asym-g128",
+        "W3A16-sym-g128",
+        "W2A16-asym-g128",
+        "W2A16-asym-g64",
+        "W2A16-sym-g64",
+        "W2A16-asym-g32",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("quant_format", "layout"),
+    [
+        (QuantFormat.W3A16_SYM_G128, (3, 128, True)),
+        (QuantFormat.W2A16_ASYM_G128, (2, 128, False)),
+        (QuantFormat.W2A16_SYM_G64, (2, 64, True)),
+        (QuantFormat.W2A16_ASYM_G32, (2, 32, False)),
+    ],
+    ids=lambda value: value.value if isinstance(value, QuantFormat) else "",
+)
+def test_two_and_three_bit_layouts(quant_format, layout):
+    spec = quant_format.spec()
+    assert (spec.weight_bits, spec.group_size, spec.symmetric) == layout
+    assert (spec.activation, spec.scale_dtype) == (QuantActivationFormat.BF16, "bfloat16")
+
+
+# The exact bytes miners receive in --quant-spec / QUANT_SPEC.
+SPEC_JSON = {
+    QuantFormat.W4A16_SYM_G128: '{"weight_bits":4,"activation":"bf16","group_size":128,"symmetric":true,'
+    '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
+    QuantFormat.W4A8_FP8_G128: '{"weight_bits":4,"activation":"fp8","group_size":128,"symmetric":true,'
+    '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
+    QuantFormat.W3A16_ASYM_G128: '{"weight_bits":3,"activation":"bf16","group_size":128,"symmetric":false,'
+    '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
+    QuantFormat.W2A16_ASYM_G64: '{"weight_bits":2,"activation":"bf16","group_size":64,"symmetric":false,'
+    '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
+    QuantFormat.W2A16_SYM_G64: '{"weight_bits":2,"activation":"bf16","group_size":64,"symmetric":true,'
+    '"scale_dtype":"bfloat16","kv_cache_dtype":"bfloat16","act_order":false}',
+}
+
+
+@pytest.mark.parametrize("quant_format", list(SPEC_JSON), ids=lambda f: f.value)
+def test_spec_json_bytes(quant_format):
+    spec = quant_format.spec()
+    assert spec.model_dump_json() == SPEC_JSON[quant_format]
+    assert QuantFixedSpec.model_validate_json(SPEC_JSON[quant_format]) == spec
 
 
 def test_fixed_request_requires_spec():
