@@ -1,6 +1,6 @@
 # Augmentation validation
 
-Augmentation makes text tasks more difficult and more competitive. The damage is spread smoothly through the model with no simple pattern to undo, so recovering it takes genuine training (a learning rate chosen for the model, a sound recipe) rather than a targeted fix. This package measures both sides. Shortcut checks verify that no simple per-tensor statistic singles out the damaged weights, so there is no shortcut around real training, and a GPU run measures how much damage each damage scale does and how well a short fine-tune recovers from it.
+Augmentation makes text tasks more difficult and more competitive. The damage is spread smoothly through the model with no simple pattern to undo, so recovering it takes genuine training (a learning rate chosen for the model, a sound recipe). This package measures both sides. Shortcut checks verify that no simple per-tensor statistic singles out the damaged weights, so there is no shortcut around real training, and a GPU run measures how much damage each damage scale does and how well a short fine-tune recovers from it.
 
 ## Contents
 
