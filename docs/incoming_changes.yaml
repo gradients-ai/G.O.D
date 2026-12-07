@@ -179,7 +179,7 @@ changes:
       Make sure your fixed-track pipeline can produce every format on the list in the layout vLLM expects, and
       test that each output loads and serves in vLLM before this date. A task you cannot produce in the
       requested format scores as a failure for that task.
-    prs: []
+    prs: [1496]
     docs: []
     shipped_on: null
 
