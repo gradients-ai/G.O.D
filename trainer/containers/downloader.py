@@ -91,11 +91,20 @@ async def download_text_dataset(task_id, dataset_url, file_format, dataset_dir):
 
 async def download_image_dataset(dataset_zip_url, task_id, dataset_dir):
     os.makedirs(dataset_dir, exist_ok=True)
-    local_zip_path = train_paths.get_image_training_zip_save_path(task_id)
+    local_zip_path = Path(train_paths.get_image_training_zip_save_path(task_id))
+    local_zip_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Downloading image dataset for task {task_id}")
-    local_path = await download_s3_file(dataset_zip_url, local_zip_path)
-    print(f"Downloaded image dataset to: {local_path}")
-    return local_path
+    # Every job for a task shares this path, and another job may be reading it while this one downloads: write to a
+    # private partial file and rename it into place, so a reader always sees a whole zip.
+    partial_dir = _new_partial_download_dir(local_zip_path)
+    try:
+        partial_zip = Path(await download_s3_file(dataset_zip_url, str(partial_dir / local_zip_path.name)))
+        partial_zip.chmod(CACHE_FILE_MODE)
+        os.replace(partial_zip, local_zip_path)
+    finally:
+        shutil.rmtree(partial_dir, ignore_errors=True)
+    print(f"Downloaded image dataset to: {local_zip_path}")
+    return str(local_zip_path)
 
 
 def _repo_file_metadata(repo_id: str) -> tuple[RepoFileMetadata, ...]:
