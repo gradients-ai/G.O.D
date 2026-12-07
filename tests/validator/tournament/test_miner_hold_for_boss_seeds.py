@@ -23,6 +23,9 @@ import pytest
 import validator.tournament.constants as t_cst
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
+from core.models.trainer_contract_models import GPUInfo
+from core.models.trainer_contract_models import GPUInterconnect
+from core.models.trainer_contract_models import GPUType
 from tests.validator.tournament.test_quant_dispatch_bucket import Dispatch
 from tests.validator.tournament.test_quant_scheduling_isolation import CONFIG
 from tests.validator.tournament.test_quant_scheduling_isolation import Scheduling
@@ -37,6 +40,7 @@ from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentType
+from validator.tournament.models import TrainerInfo
 from validator.tournament.models import TrainingStatus
 
 
@@ -624,6 +628,21 @@ class BossRound:
         self.turn_lookup = AsyncMock(side_effect=lambda *_: self.turn)
         self.tournaments = [SimpleNamespace(tournament_id=TID)]
         self.rounds = {TID: [SimpleNamespace(round_id=ROUND_ID, round_number=4, is_final_round=True)]}
+        self.free_gpus = 8  # on one SXM trainer
+        self.closed: set[str] = set()  # tasks the manager closed since the cycle read them
+
+        async def trainers(_db):
+            gpus = [
+                GPUInfo(
+                    gpu_id=i, gpu_type=GPUType.H100, vram_gb=80, available=i < self.free_gpus, interconnect=GPUInterconnect.SXM
+                )
+                for i in range(8)
+            ]
+            return [TrainerInfo(trainer_ip="1.2.3.4", gpus=gpus)]
+
+        async def current_task(task_id, _db):
+            status = TaskStatus.SUCCESS if str(task_id) in self.closed else TaskStatus.TRAINING
+            return SimpleNamespace(task_id=task_id, status=status)
 
         async def tournament_task(task_id, _db):
             return SimpleNamespace(round_id=ROUND_ID) if task_id in self.in_round else None
@@ -643,6 +662,8 @@ class BossRound:
         monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_rounds", rounds_of)
         monkeypatch.setattr(orchestrator, "boss_run_made_upfront", upfront)
         monkeypatch.setattr(orchestrator, "boss_round_turn_of", self.turn_lookup)
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_trainers", trainers)
+        monkeypatch.setattr(orchestrator.task_sql, "get_task", current_task)
 
     @property
     def turn(self) -> BossRoundTurn | None:
@@ -664,8 +685,10 @@ class BossRound:
             BossRoundTask(
                 task_id=task_id,
                 task_type=task_type,
+                status=TaskStatus.TRAINING,
                 scored=False,
                 started=started,
+                runs=2,
                 gpu_requirement=GpuRequirement.H100_1X,
                 hours_to_complete=hours,
             )
@@ -804,14 +827,51 @@ class TestExtraRelease:
         assert await orchestrator.schedule_tasks_for_training([self.next], CONFIG)
         assert scheduling.built == []
 
-    async def test_no_free_gpus_allow_no_extra_release(self, scheduling):
-        orchestrator._check_suitable_gpus.return_value = None
+    @pytest.mark.parametrize("free_gpus", [0, 1], ids=["none", "one run's worth"])
+    async def test_free_gpus_short_of_every_run_of_the_task_allow_no_extra_release(self, scheduling, free_gpus):
+        self.round.free_gpus = free_gpus  # the task's two runs need a GPU each
 
         assert await orchestrator.schedule_tasks_for_training([self.next], CONFIG)
         assert scheduling.built == []
+
+    async def test_a_released_task_closed_since_the_cycle_read_it_is_not_dispatched(self, scheduling):
+        self.round.closed.add(str(self.in_flight.task.task_id))
+
+        await orchestrator.schedule_tasks_for_training([self.in_flight], CONFIG)
+
+        assert scheduling.built == []
+        orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
+
 
     async def test_an_impossible_crown_allows_no_extra_release(self, scheduling):
         self.round.possible = False
 
         assert await orchestrator.schedule_tasks_for_training([self.next], CONFIG)
         assert scheduling.built == []
+
+
+class TestClaimingFreeGpus:
+    @staticmethod
+    def _trainers(free: int, interconnect=GPUInterconnect.SXM) -> list[TrainerInfo]:
+        gpus = [
+            GPUInfo(gpu_id=i, gpu_type=GPUType.H100, vram_gb=80, available=i < free, interconnect=interconnect) for i in range(4)
+        ]
+        return [TrainerInfo(trainer_ip="1.2.3.4", gpus=gpus)]
+
+    def test_every_run_must_fit_and_the_gpus_are_marked_taken(self):
+        trainers = self._trainers(free=4)
+
+        assert orchestrator._claim_free_gpus(trainers, GpuRequirement.H100_2X, runs=2)
+        assert not any(gpu.available for gpu in trainers[0].gpus)
+
+    def test_a_second_round_cannot_claim_what_the_first_took(self):
+        trainers = self._trainers(free=3)
+
+        assert orchestrator._claim_free_gpus(trainers, GpuRequirement.H100_1X, runs=2)
+        assert not orchestrator._claim_free_gpus(trainers, GpuRequirement.H100_1X, runs=2)
+        assert sum(gpu.available for gpu in trainers[0].gpus) == 1  # a claim that does not fit takes nothing
+
+    def test_a_multi_gpu_run_needs_a_high_interconnect(self):
+        pcie = self._trainers(free=4, interconnect=GPUInterconnect.PCIE)
+
+        assert not orchestrator._claim_free_gpus(pcie, GpuRequirement.H100_2X, runs=1)

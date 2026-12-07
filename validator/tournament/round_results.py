@@ -1321,13 +1321,22 @@ async def boss_run_made_upfront(task_id: str, psql_db: PSQLDB) -> bool:
     return seed is not None and seed.role in TEXT_SEED_ROLES
 
 
-async def boss_round_task_played(task_id: str, psql_db: PSQLDB) -> bool:
-    """Whether a player's run on a boss-round task has begun: a training row past pending. The boss's run on a text seed,
-    made at tournament start, does not count. A task a boss round closed before anyone started it is never played."""
+async def _boss_round_runs(task_id: str, psql_db: PSQLDB) -> dict[str, str]:
+    """A boss-round task's training rows by hotkey, the boss's run on a text seed (made at tournament start) left out."""
     statuses = await get_training_status_for_task(task_id, psql_db)
     if await boss_run_made_upfront(task_id, psql_db):
         statuses.pop(EMISSION_BURN_HOTKEY, None)
-    return any(status != TrainingStatus.PENDING.value for status in statuses.values())
+    return statuses
+
+
+async def boss_round_task_played(task_id: str, psql_db: PSQLDB) -> bool:
+    """Whether a player's run on a boss-round task has begun: a training row past pending. The boss's run on a text seed,
+    made at tournament start, does not count. A task a boss round closed before anyone started it is never played."""
+    return _played(await _boss_round_runs(task_id, psql_db))
+
+
+def _played(runs: dict[str, str]) -> bool:
+    return any(status != TrainingStatus.PENDING.value for status in runs.values())
 
 
 def _known_gpu_cost(task_object: AnyTypeTask) -> tuple[GpuRequirement | None, float | None]:
@@ -1380,12 +1389,15 @@ async def boss_round_turn(
         if is_scored:
             scored.append(round_task)
         gpu_requirement, hours = _known_gpu_cost(task_object)
+        runs = await _boss_round_runs(task_id, psql_db)
         tasks.append(
             BossRoundTask(
                 task_id=task_id,
                 task_type=task_object.task_type,
+                status=TaskStatus(task_object.status),
                 scored=is_scored,
-                started=not is_scored and await boss_round_task_played(task_id, psql_db),
+                started=not is_scored and _played(runs),
+                runs=max(len(runs), 1),
                 gpu_requirement=gpu_requirement,
                 hours_to_complete=hours,
             )

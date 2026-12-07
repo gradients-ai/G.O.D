@@ -18,6 +18,7 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.db.sql import tasks as task_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
 from validator.tournament.boss_round_order import ActiveTournament
 from validator.tournament.boss_round_order import BossRoundTask
@@ -49,6 +50,7 @@ def _task(task_id: str, task_type=TaskType.DPOTASK, gpus: int = 1, hours: float 
     return BossRoundTask(
         task_id=task_id,
         task_type=task_type,
+        status=TaskStatus.TRAINING if hours is not None else TaskStatus.PREPARING_DATA,
         scored=flags.get("scored", False),
         started=flags.get("started", False),
         gpu_requirement=GPUS[gpus] if hours is not None else None,
@@ -109,6 +111,26 @@ class TestWhatIsReleased:
 
     def test_every_task_scored_closes_nothing(self):
         assert not _turn(_task("a", scored=True), possible=None).closes_early
+
+
+class TestWhatStallsARound:
+    def test_with_nothing_in_flight_the_tasks_still_in_prep(self):
+        turn = _turn(_task("a", scored=True), _task("b", hours=None), _task("c"))
+
+        assert [task.task_id for task in turn.stalled_on] == ["b"]
+        assert turn.stalled_on[0].status == TaskStatus.PREPARING_DATA
+
+    @pytest.mark.parametrize(
+        "turn",
+        [
+            _turn(_task("a", started=True), _task("b", hours=None)),  # something is training
+            _turn(_task("a"), _task("b")),  # every hour known: the next task is released
+            _turn(_task("a", hours=None), possible=False),  # closing early
+        ],
+        ids=["in flight", "hours known", "closing"],
+    )
+    def test_nothing_otherwise(self, turn):
+        assert turn.stalled_on == []
 
 
 def _context(*tournaments: ActiveTournament, fits: bool = True) -> ExtraReleaseContext:
@@ -277,11 +299,12 @@ def boss_round(request, monkeypatch) -> Round:
         ]
         return rr.ChallengerHeadToHeads(rounds=earlier, boss_round=boss_round)
 
-    async def set_status_if_in(task_id, status, from_statuses, _db):
+    async def close_unstarted(task_id, ignored_hotkey, _db):
         task = tasks[str(task_id)]
-        if task.status not in from_statuses:
+        runs = {hotkey: status for hotkey, status in state.rows[str(task_id)].items() if hotkey != ignored_hotkey}
+        if task.status not in task_sql.UNSTARTED_TASK_STATUSES or any(status != "pending" for status in runs.values()):
             return False
-        task.status = status
+        task.status = TaskStatus.SUCCESS
         state.closed.append(str(task_id))
         return True
 
@@ -312,7 +335,7 @@ def boss_round(request, monkeypatch) -> Round:
         ("_GPU_REQUIREMENTS", {}),
     ]:
         monkeypatch.setattr(rr, name, fake)
-    monkeypatch.setattr(task_sql, "set_task_status_if_in", set_status_if_in)
+    monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
     monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
     monkeypatch.setattr(tm, "get_training_status_for_task", statuses)
     monkeypatch.setattr(
@@ -394,6 +417,63 @@ class TestEachBossRoundStopsOnceTheBossIsSafe:
         assert sorted(boss_round.closed) == sorted(task.task_id for task in rest)
         assert second.status == TaskStatus.TRAINING
         assert await boss_round.released() == [second.task_id]
+
+
+class TestARoundThatCannotBeRead:
+    async def test_a_crown_evaluation_fault_is_alerted_once_and_the_round_waits(self, boss_round, monkeypatch):
+        alerts = AsyncMock()
+        monkeypatch.setattr(tm, "_notify_discord", alerts)
+        monkeypatch.setattr(tm, "_CROWN_EVALUATION_FAULT_ROUNDS_ALERTED", set())
+        monkeypatch.setattr(rr, "challenger_head_to_heads", AsyncMock(side_effect=rr.CrownEvaluationFault(["t1"])))
+        monkeypatch.setattr(tm, "get_tournament", rr.get_tournament)
+
+        for _ in range(3):
+            assert not await boss_round.close()
+            assert await boss_round.released() == []
+
+        alerts.assert_awaited_once()
+        assert "t1" in alerts.await_args.args[0]
+        assert boss_round.closed == []
+
+
+class TestAStalledRound:
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch):
+        self.now = 1000.0
+        self.alerts = AsyncMock()
+        monkeypatch.setattr(tm.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(tm, "_notify_discord", self.alerts)
+        monkeypatch.setattr(tm, "_BOSS_ROUND_STALLED_SINCE", {})
+        monkeypatch.setattr(tm, "_BOSS_ROUND_STALL_ALERTED", set())
+
+    async def test_a_task_in_prep_past_the_threshold_is_named_once(self, boss_round):
+        blocking = boss_round.in_order()[-1]
+        blocking.status = TaskStatus.PREPARING_DATA
+
+        await boss_round.close()
+        self.now += t_cst.BOSS_ROUND_STALL_ALERT_SECONDS - 1
+        await boss_round.close()
+        self.alerts.assert_not_awaited()
+
+        self.now += 1
+        await boss_round.close()
+        await boss_round.close()
+        self.alerts.assert_awaited_once()
+        assert blocking.task_id in self.alerts.await_args.args[0] and "preparing_data" in self.alerts.await_args.args[0]
+        assert boss_round.closed == []  # nothing else changes
+
+    async def test_the_wait_restarts_once_the_round_moves(self, boss_round):
+        blocking = boss_round.in_order()[-1]
+        blocking.status = TaskStatus.PREPARING_DATA
+        await boss_round.close()
+
+        self.now += t_cst.BOSS_ROUND_STALL_ALERT_SECONDS
+        blocking.status = TaskStatus.TRAINING
+        await boss_round.close()
+        blocking.status = TaskStatus.PREPARING_DATA
+        await boss_round.close()
+
+        self.alerts.assert_not_awaited()
 
 
 class TestTheScoredSignal:

@@ -1419,12 +1419,13 @@ class OrderedRound:
 
         self.boss_evaluation = "success"  # the boss's evaluation of its run on the continuous seed
 
-        async def set_status_if_in(task_id, status, from_statuses, _db):
+        async def close_unstarted(task_id, ignored_hotkey, _db):
             task = cup.tasks[str(task_id)]
-            if task.status not in from_statuses:
+            runs = {hotkey: status for hotkey, status in (await statuses(task_id, _db)).items() if hotkey != ignored_hotkey}
+            if task.status not in task_sql.UNSTARTED_TASK_STATUSES or any(status != "pending" for status in runs.values()):
                 return False
-            task.status = status
-            self.updated.append((str(task_id), status))
+            task.status = TaskStatus.SUCCESS
+            self.updated.append((str(task_id), TaskStatus.SUCCESS))
             return True
 
         async def evaluation_rows(task_id, _db):
@@ -1440,7 +1441,7 @@ class OrderedRound:
         monkeypatch.setattr(rr, "get_task_failure_review", AsyncMock(return_value=None))
         monkeypatch.setattr(tm, "get_training_status_for_task", statuses)
         monkeypatch.setattr(tm, "get_tournament", get_tournament)
-        monkeypatch.setattr(task_sql, "set_task_status_if_in", set_status_if_in)
+        monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
         monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
         monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", tournament_task)
         # No other tournament is listed, so a round never releases a second task while one is in flight.

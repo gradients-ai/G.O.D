@@ -95,6 +95,7 @@ from validator.tournament import quant_sources
 from validator.tournament.boss_round_order import ActiveTournament
 from validator.tournament.boss_round_order import BossRoundTurn
 from validator.tournament.boss_round_order import ExtraReleaseContext
+from validator.tournament.boss_round_order import allows_extra_release
 from validator.tournament.boss_round_order import released_task_ids
 from validator.tournament.boss_round_order import wants_extra_release
 from validator.tournament.gpu_requirements import get_task_gpu_requirement
@@ -116,6 +117,7 @@ from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentTaskTraining
 from validator.tournament.models import TournamentType
+from validator.tournament.models import TrainerInfo
 from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import notify_model_prep_failure_limit
@@ -871,6 +873,16 @@ class BossSeedHold:
         return bool(self._seeds[tournament_id])
 
 
+async def _closed_meanwhile(row: TournamentTaskTraining, config: Config) -> bool:
+    """Whether a boss-round task released earlier in this cycle was closed since (its boss round stopped early): read again
+    right before its run starts, so a stale row never starts a run on a closed task."""
+    current = await task_sql.get_task(row.task.task_id, config.psql_db)
+    if current is not None and current.status != TaskStatus.SUCCESS:
+        return False
+    logger.info(f"Boss-round task {row.task.task_id} was closed since this cycle read it; its row is not dispatched")
+    return True
+
+
 class BossRoundOrderHold:
     """Which pending training rows of a boss round wait for their task's turn, as seen by one cycle (one turn lookup per
     round).
@@ -890,7 +902,10 @@ class BossRoundOrderHold:
         self._unreadable: set[str] = set()
         self._released: dict[str, set[str]] = {}
         self._active: list[ActiveTournament] | None = None
+        self._trainers: list[TrainerInfo] | None = None
         self.held_round_ids: set[str] = set()
+        # Every boss-round task whose rows this cycle let through: its status is read again right before a run starts.
+        self.released_task_ids: set[str] = set()
 
     async def holds(self, row: TournamentTaskTraining) -> bool:
         tournament_id = await get_tournament_id_by_task_id(row.task.task_id, self._config.psql_db)
@@ -932,12 +947,23 @@ class BossRoundOrderHold:
         if turn.round_id not in self._released:
             context = None
             if wants_extra_release(turn):
-                fits = await _check_suitable_gpus(self._config, turn.next_task.gpu_requirement) is not None
-                context = ExtraReleaseContext(
-                    active_tournaments=await self._active_tournaments(), next_task_fits_free_gpus=fits
-                )
+                active = await self._active_tournaments()
+                fits = False
+                if allows_extra_release(ExtraReleaseContext(active_tournaments=active, next_task_fits_free_gpus=True)):
+                    # Every run of the task, against what the extra releases of other rounds took this cycle.
+                    next_task = turn.next_task
+                    fits = _claim_free_gpus(await self._free_gpus(), next_task.gpu_requirement, next_task.runs)
+                context = ExtraReleaseContext(active_tournaments=active, next_task_fits_free_gpus=fits)
             self._released[turn.round_id] = released_task_ids(turn, context)
+            self.released_task_ids |= self._released[turn.round_id]
         return self._released[turn.round_id]
+
+    async def _free_gpus(self) -> list[TrainerInfo]:
+        """The trainers' GPUs as the scheduler sees them, read once per cycle; extra releases claim from this copy."""
+        if self._trainers is None:
+            trainers = await tournament_sql.get_trainers(self._config.psql_db)
+            self._trainers = [trainer.model_copy(deep=True) for trainer in trainers]
+        return self._trainers
 
     async def _active_tournaments(self) -> list[ActiveTournament]:
         """Every tournament not completed or cancelled, with its boss round's turn when it is in one (its latest round is
@@ -966,6 +992,33 @@ class BossRoundOrderHold:
                 )
             self._active = active
         return self._active
+
+
+def _claim_free_gpus(trainers: list[TrainerInfo], requirement: GpuRequirement, runs: int) -> bool:
+    """Whether ``runs`` jobs of ``requirement`` fit the free GPUs of ``trainers``, each placed as _check_suitable_gpus would
+    accept it (enough grouped GPUs of the type, high interconnect for a multi-GPU job). When they all fit, their GPUs are
+    marked taken in ``trainers``; otherwise ``trainers`` is left as it was."""
+    claimed: list[GPUInfo] = []
+    for _ in range(runs):
+        placement = None
+        for trainer in trainers:
+            gpu_ids = _trainer_has_sufficient_gpus(trainer.gpus, requirement)
+            if not gpu_ids:
+                continue
+            if requirement.gpu_count > 1 and cst.MULTI_GPU_REQUIRES_HIGH_INTERCONNECT and not _is_high_interconnect(
+                trainer.gpus, gpu_ids
+            ):
+                continue
+            placement = [gpu for gpu in trainer.gpus if gpu.gpu_id in gpu_ids]
+            break
+        if placement is None:
+            for gpu in claimed:
+                gpu.available = True
+            return False
+        for gpu in placement:
+            gpu.available = False
+        claimed.extend(placement)
+    return True
 
 
 def _is_quant_tournament_row(row_rank: int, task: AnyTypeRawTask) -> bool:
@@ -1117,6 +1170,9 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
 
         try:
             training_task = pending_training_tasks[-1]
+            if str(training_task.task.task_id) in order.released_task_ids and await _closed_meanwhile(training_task, config):
+                pending_training_tasks.pop()
+                continue
             tournament_id = await get_tournament_id_by_task_id(training_task.task.task_id, config.psql_db)
             with LogContext(task_id=str(training_task.task.task_id), hotkey=training_task.hotkey, tournament_id=tournament_id):
                 training_request = await _create_training_request(

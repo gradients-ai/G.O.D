@@ -19,6 +19,7 @@ Until then nothing new is released, so a task still in prep is never overtaken b
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.tournament.models import GpuRequirement
 
@@ -27,15 +28,18 @@ class BossRoundTask(BaseModel):
     """One task of a boss round as the order sees it.
 
     ``started`` is whether a player's run on it has begun; the boss's run on a text seed, made at tournament start, does not
-    count. ``gpu_requirement`` and ``hours_to_complete`` are None until the task's prep is done.
+    count. ``runs`` is how many training runs releasing it starts (its training rows, that upfront run left out).
+    ``gpu_requirement`` and ``hours_to_complete`` are None until the task's prep is done.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     task_id: str
     task_type: TaskType
+    status: TaskStatus
     scored: bool
     started: bool = False
+    runs: int = 1
     gpu_requirement: GpuRequirement | None = None
     hours_to_complete: float | None = None
 
@@ -78,6 +82,14 @@ class BossRoundTurn(BaseModel):
     def closes_early(self) -> bool:
         """Whether the round closes its unstarted tasks: some are left and the challenger can no longer be crowned."""
         return bool(self.unstarted) and self.can_still_be_crowned is False
+
+    @property
+    def stalled_on(self) -> list[BossRoundTask]:
+        """The unstarted tasks whose unknown GPU hours keep the round from releasing anything, while nothing is in flight;
+        empty when the round is not stalled that way."""
+        if self.in_flight or self.closes_early:
+            return []
+        return [task for task in self.unstarted if task.gpu_hours is None]
 
     @property
     def busy_or_done(self) -> bool:
