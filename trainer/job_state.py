@@ -25,6 +25,7 @@ logger = get_logger(__name__)
 task_history: list[TrainerJob] = []
 TASK_HISTORY_FILE = Path(cst.TASKS_FILE_PATH)
 # Trainings failed because their GPU throttled. complete_task will not later record these as success.
+# An entry covers only the run it aborted: starting a new run of the same task and hotkey clears it.
 _gpu_throttle_failures: set[tuple[str, str]] = set()
 _task_lock = asyncio.Lock()
 _task_file_lock = threading.Lock()
@@ -50,9 +51,12 @@ async def _start_task_unlocked(task: TrainerProxyRequest) -> tuple[str, str]:
     hotkey = task.hotkey
 
     existing_task = get_task(task_id, hotkey)
+    if existing_task and existing_task.status == TaskStatus.TRAINING:
+        raise ValueError(f"Task {task_id} for hotkey {hotkey} is already training")
+    # A throttle failure belongs to the run it aborted, not to this new run.
+    _gpu_throttle_failures.discard((task_id, hotkey))
+
     if existing_task:
-        if existing_task.status == TaskStatus.TRAINING:
-            raise ValueError(f"Task {task_id} for hotkey {hotkey} is already training")
         existing_task.logs.clear()
         existing_task.status = TaskStatus.TRAINING
         existing_task.started_at = datetime.utcnow()
