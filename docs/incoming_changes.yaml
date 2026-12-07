@@ -138,8 +138,8 @@ changes:
       percentage of the reference loss. A submission is within the line when its test loss is at most the
       reference model's loss plus the budget, in nats per token; going past it is penalised the same way as
       crossing the line is today. The allowed quality loss then means the same on every task, whether the base
-      model is strong or weak. The budget is 0.04 nats per token, with a cap at 0.08 nats; the penalty between
-      them is unchanged.
+      model is strong or weak. The budget value is set by the threshold recalibration and published in the docs
+      before this date.
     why: >-
       A percentage of the reference loss gives weak models a much looser budget than strong ones: the same
       ratio allows far more extra loss per token on a model whose loss is already high. A fixed budget in nats
