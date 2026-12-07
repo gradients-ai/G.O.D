@@ -108,25 +108,30 @@ changes:
     shipped_on: 2026-12-04
 
   - id: grpo-revamp
-    title: GRPO task revamp
+    title: GRPO task revamp on Affine rollouts
     summary: >-
-      The GRPO task in text tournaments will be restructured. Tasks will be able to include pre-generated
-      rollouts with their rewards as training input, alongside the prompts. Reward functions will vary more from
-      task to task and will be chosen to suit the dataset each task is drawn from, so that they measure what is
-      useful for that data rather than applying the same generic checks everywhere. GRPO will also become the
-      final task of round 3, the one that decides who goes through to the boss round.
+      The GRPO task in text tournaments moves to training on rollouts from Affine (Bittensor subnet 120). Each task
+      ships Affine's published maths rollouts with their rewards, reference traces and gold answers as training
+      data, and starts from Affine's challenge starting-point model. Submissions are scored on 500 held-out
+      questions from Affine's active question pool, none of which appear in the training data: the model generates
+      four answers per question with up to 32,768 new tokens, and the last boxed answer is checked against the gold
+      answer. GRPO becomes the final task of round 3, the one that decides who goes through to the boss round. A
+      challenger beats the boss by scoring at least one point higher with a 99% lower bound above zero on the
+      paired per-question results. Reward functions stay part of the task. Full details are in PR #1490
+      (https://github.com/gradients-ai/G.O.D/pull/1490), which will be merged on Friday 11 December.
     why: >-
-      GRPO research has moved on since the task was last updated, and we want to expand what we offer
-      customers in this direction. Rollouts as training input and rewards matched to each dataset bring the
-      task in line with how GRPO is used now.
+      Affine trains reasoning models with reinforcement learning on verifiable maths, and its published rollouts
+      are real RL training data with rewards attached. Building the GRPO task on them brings it in line with how
+      GRPO is used now and rewards pipelines that improve a strong reasoning model on questions it has not seen.
     areas: [text]
-    status: planned
+    status: testing
     date: 2026-12-14
     miner_action: >-
-      Before this date, update your GRPO pipeline to accept rollouts with rewards as training input when a task
-      includes them, and stop relying on a fixed set of reward functions: read each task's reward functions from
-      the task and test against a range of them.
-    prs: []
+      Before this date, update your GRPO pipeline to train from a task's rollouts, rewards, reference traces and
+      gold answers, starting from the task's model, and test that the trained model answers well within 32,768 new
+      tokens with its final answer in a box. Read each task's reward functions from the task rather than relying on
+      a fixed set; the maths reward function grades with math-verify 0.9.0.
+    prs: [1490]
     docs: []
     shipped_on: null
 
@@ -241,8 +246,10 @@ changes:
     status: planned
     date: 2026-12-28
     miner_action: >-
-      Nothing yet. Pipelines that compete on these tasks will need to choose a format per layer within the budget;
-      each task's published spec lists the allowed formats and the budget.
+      Build per-layer format selection into your fixed-track pipeline: choose 2-, 3- or 4-bit integer weights for
+      each layer so the average bits per weight, counting scales and zero points, stays within the task's budget,
+      and check that the result loads and runs in vLLM. Each task's published spec lists the allowed formats and
+      the budget.
     prs: []
     docs: []
     shipped_on: null
@@ -262,8 +269,9 @@ changes:
     status: planned
     date: 2027-01-04
     miner_action: >-
-      Nothing yet. Pipelines that compete on these tasks will need to produce MLX checkpoints in the requested
-      format and check that they load and run in mlx-lm.
+      Add MLX output to your pipeline: produce MLX checkpoints with integer weights at 2, 3 and 4 bits, including
+      mixed bit widths across layers, and check that they load and run in mlx-lm. Each task's published spec will
+      list the requested format.
     prs: []
     docs: []
     shipped_on: null
@@ -282,8 +290,8 @@ changes:
     status: planned
     date: 2027-01-11
     miner_action: >-
-      Nothing yet. Pipelines that compete on this task will need to produce GGUF files in the requested
-      quantisation type and check that they load and run in llama.cpp.
+      Add GGUF output to your pipeline: produce GGUF files in llama.cpp's quantisation types and check that they
+      load and run in llama.cpp. Each task's published spec will list the requested quantisation type.
     prs: []
     docs: []
     shipped_on: null
