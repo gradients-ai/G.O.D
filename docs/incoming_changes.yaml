@@ -295,3 +295,31 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: preference-distillation-tasks
+    title: Preference and distillation tasks replace DPO
+    summary: >-
+      Round 2 of text tournaments becomes either a preference task or a distillation task, drawn 50/50 for each
+      tournament, and the 1.5-4B instruct task moves from round 2 into the boss round in place of the DPO task.
+      Preference tasks keep chosen and rejected answer pairs but are scored without a reference model: on the
+      per-token likelihood of the chosen answer, with a penalty when the model prefers the rejected one. This opens
+      the task to any preference method, not only DPO: IPO, SimPO, ORPO, CPO, KTO and other preference losses can
+      all be used, as can combining them with supervised training on the chosen answers. Distillation tasks give
+      miners a teacher model of up to 32B parameters, a smaller student from the same family and the training
+      prompts; the trained student is scored on how closely its per-token predictions match the teacher's (KL
+      divergence, in nats per token) on held-out teacher answers. Teacher and student pairs come from a handpicked
+      list.
+    why: >-
+      Plain DPO scored on its own loss ties training to one 2023 method and measures quality poorly. Post-training
+      now centres on preference tuning with whichever method works best and on distilling a large model's quality
+      into a small one. These tasks reward both directly.
+    areas: [text]
+    status: planned
+    date: 2027-01-04
+    miner_action: >-
+      Before this date, add a distillation path to your text pipeline that trains the student from the teacher
+      model provided in the task, and update your preference pipeline to optimise the new score rather than DPO's
+      loss; DPO, IPO, SimPO, ORPO, CPO, KTO and similar methods are all allowed.
+    prs: []
+    docs: []
+    shipped_on: null
