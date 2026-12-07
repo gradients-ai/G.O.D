@@ -145,7 +145,7 @@ changes:
       ratio allows far more extra loss per token on a model whose loss is already high. A fixed budget in nats
       per token keeps the quality a customer gets from a compressed model the same on every task.
     areas: [compression]
-    status: planned
+    status: in_progress
     date: 2026-12-14
     miner_action: >-
       Change how your pipeline sets its quality target, from the reference loss times 1.04 to the reference loss
@@ -164,14 +164,13 @@ changes:
       2-bit asymmetric g64, 2-bit symmetric g64, 2-bit asymmetric g32, 3-bit asymmetric g128 and 3-bit symmetric
       g128. Each fixed-track task's format is drawn at random from the list in every round, with no format repeated
       within a tournament until every format on the list has been used. A submission must be in the requested
-      format and load and run in vLLM to be scored. 4-bit and wider formats are not on the list, because they lose
-      so little quality that they leave little room to tell submissions apart.
+      format and load and run in vLLM to be scored. 4-bit floating-point formats are planned separately.
     why: >-
       Compressed models are served with vLLM, so the formats that matter are the ones it runs efficiently. Low-bit
       integer layouts are where compression methods differ most, and covering more of them makes the fixed track
       reward compression that can be deployed directly.
     areas: [compression]
-    status: planned
+    status: in_progress
     date: 2026-12-14
     miner_action: >-
       Make sure your fixed-track pipeline can produce every format on the list in the layout vLLM expects, and
@@ -252,10 +251,11 @@ changes:
       The fixed compression track may add two 4-bit floating-point weight-only formats: MXFP4 with group size 32
       and NVFP4 with group size 16. vLLM serves both on H100 (Hopper) GPUs through its Marlin kernels, with bf16
       activations. They are added to the fixed-track list only if testing confirms that they score reproducibly and
-      leave room to tell submissions apart.
+      the validator can verify them.
     why: >-
-      MXFP4 and NVFP4 are widely used for deploying compressed models. If they separate submissions well, adding
-      them makes the fixed track reward compression in formats that are served in practice.
+      These are the formats compressed models are deployed in on current GPUs: MXFP4 is used for released
+      open-weight models, and NVFP4 runs natively on NVIDIA Blackwell. Supporting them makes the fixed track
+      reward compression in formats that are served in practice.
     areas: [compression]
     status: planned
     date: 2027-01-04
