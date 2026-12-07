@@ -1,5 +1,7 @@
+from core.models.model_prep_models import AugmentationOpType
 from core.models.model_prep_models import AugmentationScope
 from core.models.model_prep_models import AugmentationType
+from core.models.model_prep_models import ShuffleSelector
 from core.models.task_models import TaskType
 
 
@@ -50,6 +52,39 @@ AUGMENTATION_INTENSITY_RANGES: dict[AugmentationType, tuple[float, float]] = {
     AugmentationType.MAGNITUDE_PRUNING: (0.25, 0.50),
     AugmentationType.LAYER_REINIT: (0.01, 0.10),
 }
+
+# Text tasks draw a version 2 mixed config when True; trainers must run a build that understands version 2 first.
+AUGMENTATION_MIXED_ENABLED = False
+# Damaging ops per version 2 config, inclusive: one noise op plus ops drawn by the weights below; a wash op is added on top.
+AUGMENTATION_OPS_PER_TASK_RANGE = (2, 3)
+AUGMENTATION_OP_WEIGHTS: dict[AugmentationOpType, float] = {
+    AugmentationOpType.SHUFFLE: 0.30,
+    AugmentationOpType.GAIN: 0.25,
+    AugmentationOpType.LOWRANK: 0.20,
+}
+AUGMENTATION_SHUFFLE_SELECTOR_WEIGHTS: dict[ShuffleSelector, float] = {
+    ShuffleSelector.SMALL_MAGNITUDE: 0.5,
+    ShuffleSelector.RANDOM: 0.35,
+    ShuffleSelector.ROWS: 0.15,
+}
+AUGMENTATION_OP_INTENSITY_RANGES: dict[AugmentationOpType, tuple[float, float]] = {
+    AugmentationOpType.NOISE: (0.02, 0.15),
+    AugmentationOpType.GAIN: (0.03, 0.15),
+    AugmentationOpType.LOWRANK: (0.1, 0.5),
+}
+AUGMENTATION_SHUFFLE_INTENSITY_RANGES: dict[ShuffleSelector, tuple[float, float]] = {
+    ShuffleSelector.SMALL_MAGNITUDE: (0.2, 0.5),
+    ShuffleSelector.RANDOM: (0.01, 0.10),
+    ShuffleSelector.ROWS: (0.005, 0.02),
+}
+AUGMENTATION_LOWRANK_RANK_RANGE = (1, 8)  # directions added per lowrank op, inclusive
+AUGMENTATION_GAIN_DEPTH_RANGE = (0.02, 0.10)  # amplitude of a gain op's per-tensor log-offset over depth
+AUGMENTATION_WASH_INTENSITY = 1e-3  # relative noise added to every float tensor
+AUGMENTATION_PROFILE_MODES = 3  # cosine modes in each op's depth profile
+AUGMENTATION_PROFILE_MAX_AMPLITUDE = 0.4  # each mode's amplitude is uniform in plus or minus this
+AUGMENTATION_ALL_GROUPS_PROBABILITY = 0.5  # chance an op targets every layer group rather than a random subset
+AUGMENTATION_TARGET_LOSS_RATIO_RANGE = (1.3, 2.0)  # augmented init loss over base init loss; to confirm on GPU
+AUGMENTATION_MIN_LOSS_INCREASE = 0.3  # nats; floor so low-loss tasks still get real damage; to confirm on GPU
 
 # Quant prep tokenises the held-out split once into the scorer's test set (validator/tasks/quant_eval_set.py).
 # Longer examples are dropped: the scorer's max_model_len is the longest prompt + 1, so this bounds H100 memory.
