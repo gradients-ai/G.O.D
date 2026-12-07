@@ -19,7 +19,7 @@ def _load_transformers():
 def _load_model_prep_stats():
     pytest.importorskip("torch", reason="comprehensive stats test requires torch")
     pytest.importorskip("transformers", reason="comprehensive stats test requires transformers")
-    from trainer.model_prep.stats import classify_layer
+    from trainer.model_prep.layer_groups import classify_layer
     from trainer.model_prep.stats import compute_text_stats
 
     return classify_layer, compute_text_stats

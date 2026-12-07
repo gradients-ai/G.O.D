@@ -157,7 +157,7 @@ class AugmentationConfig(BaseModel):
 
 
 class AugmentationCalibration(BaseModel):
-    """Outcome of calibrating a version 2 config on the prep trainer. Never sent to miners."""
+    """Outcome of calibrating a version 2 config on the prep trainer. Never sent to training jobs."""
 
     damage_scale: float
     base_loss: float
