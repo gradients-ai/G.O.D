@@ -332,3 +332,48 @@ def test_cache_entries_are_readable_by_other_users(tmp_path: Path) -> None:
     dest = tmp_path / "datasets" / "rows.json"
     downloader._copy_file_into_place(source, dest)
     assert dest.stat().st_mode & 0o777 == downloader.CACHE_FILE_MODE
+
+
+def _install_image_zip_download(monkeypatch, tmp_path: Path, contents: bytes, fail: bool = False) -> Path:
+    zip_path = tmp_path / "datasets" / "task_tourn.zip"
+    monkeypatch.setattr(downloader.train_paths, "get_image_training_zip_save_path", lambda task_id: str(zip_path))
+
+    async def fake_download_s3_file(url, destination):
+        assert Path(destination) != zip_path
+        Path(destination).write_bytes(contents[: len(contents) // 2])
+        if fail:
+            raise DownloadKilled()
+        Path(destination).write_bytes(contents)
+        return destination
+
+    monkeypatch.setattr(downloader, "download_s3_file", fake_download_s3_file)
+    return zip_path
+
+
+@pytest.mark.asyncio
+async def test_image_dataset_download_never_truncates_a_zip_another_job_is_reading(monkeypatch, tmp_path):
+    zip_path = _install_image_zip_download(monkeypatch, tmp_path, b"second download")
+    zip_path.parent.mkdir(parents=True)
+    zip_path.write_bytes(b"first download")
+
+    with zip_path.open("rb") as reader:
+        result = await downloader.download_image_dataset("https://datasets.example/task.zip", "task", str(tmp_path))
+        assert reader.read() == b"first download"
+
+    assert result == str(zip_path)
+    assert zip_path.read_bytes() == b"second download"
+    assert zip_path.stat().st_mode & 0o777 == downloader.CACHE_FILE_MODE
+    assert _partials(zip_path.parent) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_image_dataset_download_keeps_existing_zip_and_leaves_no_partial(monkeypatch, tmp_path):
+    zip_path = _install_image_zip_download(monkeypatch, tmp_path, b"second download", fail=True)
+    zip_path.parent.mkdir(parents=True)
+    zip_path.write_bytes(b"first download")
+
+    with pytest.raises(DownloadKilled):
+        await downloader.download_image_dataset("https://datasets.example/task.zip", "task", str(tmp_path))
+
+    assert zip_path.read_bytes() == b"first download"
+    assert _partials(zip_path.parent) == []

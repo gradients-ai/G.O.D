@@ -327,6 +327,7 @@ async def test_image_dataset_download_does_not_log_signed_url(monkeypatch, tmp_p
 
     async def fake_download_s3_file(url, destination):
         assert url == signed_url
+        Path(destination).write_bytes(b"zip")
         return destination
 
     monkeypatch.setattr(downloader, "download_s3_file", fake_download_s3_file)
