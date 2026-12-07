@@ -39,6 +39,9 @@ from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainingStatus
 
 
+REAL_GET_TOURNAMENT_TRAINING_TASKS = orchestrator.tournament_sql.get_tournament_training_tasks
+
+
 TID = "tourn_text"
 OTHER_TID = "tourn_other"
 SEED_HOURS = 3.0
@@ -519,6 +522,90 @@ class TestTheFetchCycle:
         await dispatch.run()
 
         assert self.benchmark_passes == 0
+
+
+class FakeTrainingsDb:
+    """A database whose training-row query returns every row given; the rows' tasks are loaded as given."""
+
+    def __init__(self, rows: list[SimpleNamespace]) -> None:
+        self.rows = rows
+
+    async def connection(self):
+        rows = self.rows
+
+        class Connection:
+            async def fetch(self, query, status):
+                return rows
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return Connection()
+
+
+class TestRowsOfAClosedTask:
+    """A pending row whose task is SUCCESS (closed unplayed by a boss round that stopped early) is never fetched, so it
+    cannot fill the pending queues."""
+
+    @pytest.fixture(autouse=True)
+    def trainings(self, monkeypatch):
+        async def as_loaded(results, _db, _connection):
+            return list(results)
+
+        monkeypatch.setattr(orchestrator.tournament_sql, "_trainings_from_rows", as_loaded)
+
+    @staticmethod
+    def _rows(count: int, status: TaskStatus) -> list[SimpleNamespace]:
+        rows = [_row(TaskType.GRPOTASK, f"5Miner{i}") for i in range(count)]
+        for row in rows:
+            row.task.status = status
+        return rows
+
+    async def test_pending_rows_of_a_success_task_are_left_out(self):
+        closed, live = self._rows(3, TaskStatus.SUCCESS), self._rows(1, TaskStatus.TRAINING)
+
+        fetched = await REAL_GET_TOURNAMENT_TRAINING_TASKS(FakeTrainingsDb(closed + live), TrainingStatus.PENDING)
+
+        assert fetched == live
+
+    async def test_rows_in_any_other_training_status_are_all_fetched(self):
+        rows = self._rows(2, TaskStatus.SUCCESS)
+
+        assert await REAL_GET_TOURNAMENT_TRAINING_TASKS(FakeTrainingsDb(rows), TrainingStatus.TRAINING) == rows
+
+    @pytest.fixture
+    def dispatch(self, monkeypatch, scheduling) -> Dispatch:
+        dispatch = Dispatch(monkeypatch)
+        self.benchmark_passes = 0
+
+        async def process(tasks, config, priority):
+            if priority == 2:
+                dispatch.processed.append((list(tasks), priority))
+            elif priority == 3:
+                self.benchmark_passes += 1
+
+        monkeypatch.setattr(orchestrator, "_process_tasks_for_training", process)
+        return dispatch
+
+    async def test_closed_tasks_never_starve_text_or_benchmark_tasks(self, dispatch, monkeypatch):
+        closed = self._rows(20, TaskStatus.SUCCESS)
+        for row in closed:
+            dispatch.types[str(row.task.task_id)] = TournamentType.TEXT
+        monkeypatch.setattr(
+            orchestrator.tournament_sql,
+            "get_tournament_training_tasks",
+            lambda _db, status: REAL_GET_TOURNAMENT_TRAINING_TASKS(FakeTrainingsDb(closed), status),
+        )
+        waiting = dispatch.task(TaskType.INSTRUCTTEXTTASK, TournamentType.TEXT)
+        dispatch.waiting = [waiting]
+
+        buckets = await dispatch.run()
+
+        assert buckets["text"] == [waiting]
+        assert self.benchmark_passes == 1
 
 
 class TestBossRoundOrder:

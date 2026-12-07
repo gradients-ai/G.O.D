@@ -1461,8 +1461,18 @@ class OrderedRound:
         async def statuses(task_id, _db):
             return dict(self.rows.get(str(task_id), {}))
 
-        async def update_task(task, _db):
-            self.updated.append((str(task.task_id), task.status))
+        self.boss_evaluation = "success"  # the boss's evaluation of its run on the continuous seed
+
+        async def set_status_if_in(task_id, status, from_statuses, _db):
+            task = cup.tasks[str(task_id)]
+            if task.status not in from_statuses:
+                return False
+            task.status = status
+            self.updated.append((str(task_id), status))
+            return True
+
+        async def evaluation_rows(task_id, _db):
+            return [{"hotkey": BOSS, "evaluation_status": self.boss_evaluation}] if str(task_id) == str(cup.seed.task_id) else []
 
         async def tournament_task(task_id, _db):
             return next((row for row in cup.registry if str(row.task_id) == str(task_id)), None)
@@ -1474,7 +1484,8 @@ class OrderedRound:
         monkeypatch.setattr(rr, "get_task_failure_review", AsyncMock(return_value=None))
         monkeypatch.setattr(tm, "get_training_status_for_task", statuses)
         monkeypatch.setattr(tm, "get_tournament", get_tournament)
-        monkeypatch.setattr(task_sql, "update_task", update_task)
+        monkeypatch.setattr(task_sql, "set_task_status_if_in", set_status_if_in)
+        monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
         monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", tournament_task)
 
     @property
@@ -1670,6 +1681,39 @@ class TestTheBossRoundStopsOnceTheBossIsSafe:
         assert ordered.cup.carried == [
             (LINEAGE, "lowest/loss-repo", ordered.cup.final_round.round_id, str(ordered.cup.seed.task_id))
         ]
+
+    @pytest.mark.parametrize("boss_row, evaluation", [("pending", None), ("training", None), ("success", "evaluating")])
+    async def test_the_close_waits_for_the_bosss_continuous_run_to_be_trained_and_evaluated(self, ordered, boss_row, evaluation):
+        seed_id = str(ordered.cup.seed.task_id)
+        ordered.rows[seed_id][BOSS] = boss_row
+        ordered.boss_evaluation = evaluation
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert ordered.updated == []
+        assert await ordered.held(TaskType.GRPOTASK, BOSS)  # nothing else starts meanwhile
+
+        ordered.rows[seed_id][BOSS], ordered.boss_evaluation = TrainingStatus.SUCCESS.value, "success"
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        await ordered.cup.advance()
+        assert ordered.cup.carried == [
+            (LINEAGE, "boss/continuous-output", ordered.cup.final_round.round_id, seed_id)
+        ]
+
+    async def test_a_failed_boss_run_on_the_seed_does_not_hold_the_close(self, ordered):
+        ordered.rows[str(ordered.cup.seed.task_id)][BOSS] = TrainingStatus.FAILURE.value
+        ordered.boss_evaluation = None
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+
+    async def test_a_task_that_moved_on_is_not_closed_and_the_round_is_rechecked(self, ordered):
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+        grpo = ordered.task(TaskType.GRPOTASK)
+        grpo.status = TaskStatus.PREEVALUATION  # moved on since its rows were read: not a status a close acts on
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert grpo.status == TaskStatus.PREEVALUATION
 
     async def test_a_possible_crown_plays_on(self, ordered):
         ordered.play(TaskType.DPOTASK, BEHIND_SLIGHT)  # one non-win within the larger allowance: still within reach

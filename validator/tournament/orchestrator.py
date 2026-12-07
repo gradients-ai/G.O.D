@@ -998,7 +998,6 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
                 held_for_boss_seeds.append(pending_training_tasks.pop())
                 continue
 
-
             if task.task_type in QUANT_TASK_TYPES and not has_published_calibration(task):
                 await _alert_quant_inputs_missing(task, oldest_task_training.hotkey, config)
                 missing_calibration.append(pending_training_tasks.pop())

@@ -871,6 +871,38 @@ async def get_table_fields(table_name: str, connection: Connection) -> set[str]:
     return {row["column_name"] for row in rows}
 
 
+# Statuses of a task still being prepared. A task already SUCCESS never goes back to one of them: a prep step that finishes
+# after its task was closed (a seeded text boss round that stopped early) writes from a stale copy and must not reopen it.
+_PREP_STATUSES = frozenset(
+    {
+        TaskStatus.PREPARING_DATA,
+        TaskStatus.AWAITING_MODEL_PREP,
+        TaskStatus.LOOKING_FOR_NODES,
+        TaskStatus.PREP_TASK_FAILURE,
+    }
+)
+
+
+async def set_task_status_if_in(
+    task_id: UUID | str, status: TaskStatus, from_statuses: frozenset[TaskStatus], psql_db: PSQLDB
+) -> bool:
+    """Set a task's status only while it is one of ``from_statuses``, in one statement. Returns whether it was set."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        updated = await connection.fetchval(
+            f"""
+            UPDATE {cst.TASKS_TABLE}
+            SET {cst.STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+            WHERE {cst.TASK_ID} = $1 AND {cst.STATUS} = ANY($3::text[])
+            RETURNING {cst.TASK_ID}
+            """,
+            UUID(str(task_id)),
+            status.value,
+            [from_status.value for from_status in from_statuses],
+        )
+    return updated is not None
+
+
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:
     _reject_quant_without_calibration(updated_task)
     existing_task = await get_task(updated_task.task_id, psql_db)
@@ -883,6 +915,9 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
     for field, value in updated_task.dict(exclude_unset=True, exclude={cst.ASSIGNED_MINERS, cst.UPDATED_AT}).items():
         if existing_task_dict.get(field, None) != value:
             updates[field] = value
+    if existing_task.status == TaskStatus.SUCCESS and cst.STATUS in updates and TaskStatus(updates[cst.STATUS]) in _PREP_STATUSES:
+        logger.warning(f"Task {updated_task.task_id} is already SUCCESS; not moving it back to {updates[cst.STATUS]}")
+        del updates[cst.STATUS]
 
     async with await psql_db.connection() as connection:
         connection: Connection

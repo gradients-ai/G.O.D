@@ -6,10 +6,12 @@ import time
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from uuid import UUID
 
 from fiber.chain.models import Node
 from pydantic import BaseModel
 
+import validator.db.constants as db_cst
 import validator.infrastructure.service_constants as service_cst
 from core.constants.environments import TrainingStartPoint
 from core.datasets.whitelist import validate_requested_datasets
@@ -112,6 +114,7 @@ from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentTaskFailureReview
 from validator.tournament.models import TournamentType
+from validator.tournament.models import TrainingStatus
 from validator.tournament.models import generate_round_id
 from validator.tournament.models import generate_tournament_id
 from validator.tournament.notifications import notify_tournament_completed
@@ -168,6 +171,21 @@ _CROWN_EVALUATION_FAULT_ROUNDS_ALERTED: set[str] = set()
 _DECIDER_CREATION_FAILED_ROUNDS: set[str] = set()
 # Same, for a seeded text boss round whose big task could not be created.
 _BIG_TASK_CREATION_FAILED_ROUNDS: set[str] = set()
+# Statuses of a boss-round task nobody has started, from which a round that stops early closes it as SUCCESS: before or
+# at TRAINING (its rows still pending), never one an evaluation or a replacement is acting on.
+_UNSTARTED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.PENDING,
+        TaskStatus.PREPARING_DATA,
+        TaskStatus.AWAITING_MODEL_PREP,
+        TaskStatus.LOOKING_FOR_NODES,
+        TaskStatus.DELAYED,
+        TaskStatus.READY,
+        TaskStatus.TRAINING,
+    }
+)
+# Evaluation statuses of an entry whose evaluation is over.
+_FINISHED_EVALUATION_STATUSES = frozenset({"success", "failure"})
 # Tournaments already pinged about being close to the Friday completion deadline. Process-local
 # for the same reason as the sets above: a restart re-alerts, which is fine for a once-a-week ping.
 _DEADLINE_ALERTED_TOURNAMENTS: set[str] = set()
@@ -2511,10 +2529,13 @@ async def _close_text_boss_round_early(round_data: TournamentRoundData, config: 
     """Stop the boss round of a seeded text tournament before its next task once the challenger can no longer be crowned on
     rounds 1-3 and the boss-round tasks scored so far (TextBossRoundTurn.closes_early).
 
-    Every task of the round nobody has started is closed as SUCCESS, unplayed: its rows stay pending and are never
+    Every task of the round nobody has started is closed as SUCCESS, unplayed (only from a status before training, in one
+    statement, so a task that moved on meanwhile is left alone and rechecked): its rows stay pending and are never
     dispatched (orchestrator.BossRoundOrderHold), and the head-to-heads leave it out (round_results.challenger_head_to_heads),
     so the round is resolved on the tasks it played with the boss retained, as when its big task is never created. Returns
     True when the round is complete after that: no task it played is still unscored. Any other round is left alone (False).
+    The close waits while the boss's own run on the continuous seed is not trained and evaluated yet, so its output can
+    still be carried forward.
     """
     tournament = await get_tournament(round_data.tournament_id, config.psql_db)
     if tournament is None or tournament.tournament_type != TournamentType.TEXT:
@@ -2529,11 +2550,32 @@ async def _close_text_boss_round_early(round_data: TournamentRoundData, config: 
         f"crowned ({turn.verdict.reason}); closing the unstarted task(s) {turn.unstarted_task_ids} unplayed"
     )
     for task_id in turn.unstarted_task_ids:
-        task_object = await task_sql.get_task(task_id, config.psql_db)
-        if task_object is not None and task_object.status != TaskStatus.SUCCESS:
-            task_object.status = TaskStatus.SUCCESS
-            await task_sql.update_task(task_object, config.psql_db)
+        if await seeds_sql.get_seed_task_by_task_id(task_id, config.psql_db) is not None and not await _boss_seed_run_settled(
+            task_id, config.psql_db
+        ):
+            logger.info(
+                f"Boss round {round_data.round_id}: the boss's own run on seed task {task_id} is not trained and evaluated "
+                f"yet; the round stops once it is, so its output can still be carried forward"
+            )
+            return False
+    for task_id in turn.unstarted_task_ids:
+        if not await task_sql.set_task_status_if_in(task_id, TaskStatus.SUCCESS, _UNSTARTED_TASK_STATUSES, config.psql_db):
+            logger.warning(f"Boss-round task {task_id} moved on before it could be closed; rechecked next cycle")
+            return False
     return set(turn.unstarted_task_ids) == set(turn.unscored_task_ids)
+
+
+async def _boss_seed_run_settled(task_id: str, psql_db: PSQLDB) -> bool:
+    """Whether the boss is done with its own run on a seed: the run failed, or it trained and its evaluation finished."""
+    boss_status = (await get_training_status_for_task(task_id, psql_db)).get(EMISSION_BURN_HOTKEY)
+    if boss_status == TrainingStatus.FAILURE.value:
+        return True
+    if boss_status != TrainingStatus.SUCCESS.value:
+        return False
+    return any(
+        row[db_cst.HOTKEY] == EMISSION_BURN_HOTKEY and row[db_cst.EVALUATION_STATUS] in _FINISHED_EVALUATION_STATUSES
+        for row in await task_sql.get_task_evaluation_rows(UUID(task_id), psql_db)
+    )
 
 
 async def process_tournament_scheduling(config: Config):

@@ -41,6 +41,7 @@ from validator.scoring.models import MinerResults
 from validator.scoring.models import MinerResultsText
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.models import AnyTypeTask
 from validator.tournament import constants as t_cst
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
@@ -1276,7 +1277,7 @@ def exceeds_failure_threshold(trainings: dict[str, str]) -> bool:
     return (failures / total) > t_cst.PERCENTAGE_OF_TASKS_SHOULD_BE_SUCCESS
 
 
-async def text_task_is_scored(task_object, psql_db: PSQLDB) -> bool:
+async def text_task_is_scored(task_object: AnyTypeTask, psql_db: PSQLDB) -> bool:
     """Whether a text tournament task is scored: SUCCESS (every entry whose training succeeded has its evaluation finalised)
     and not held for review of a majority of failed trainings, or that review approved. The round's completion check
     (tournament_manager.is_tourn_task_completed) reads a text task the same way; this read has none of its side effects."""
