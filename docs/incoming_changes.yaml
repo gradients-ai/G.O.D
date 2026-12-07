@@ -139,7 +139,8 @@ changes:
       reference model's loss plus the budget, in nats per token. The budget is 0.04 nats per token: going past
       it is penalised the same way as crossing the line is today, and a submission more than 0.08 nats per token
       above the reference loss is out. The allowed quality loss then means the same on every task, whether the
-      base model is strong or weak. Full details are in PR #1494 (https://github.com/gradients-ai/G.O.D/pull/1494).
+      base model is strong or weak. Full details are in PR #1494 (https://github.com/gradients-ai/G.O.D/pull/1494),
+      which will be merged on Friday 11 December.
     why: >-
       A percentage of the reference loss gives weak models a much looser budget than strong ones: the same
       ratio allows far more extra loss per token on a model whose loss is already high. A fixed budget in nats
@@ -165,7 +166,8 @@ changes:
       g128. Each fixed-track task's format is drawn at random from the list in every round, with no format repeated
       within a tournament until every format on the list has been used. A submission must be in the requested
       format and load and run in vLLM to be scored. 4-bit floating-point formats are planned separately. Full
-      details are in PR #1496 (https://github.com/gradients-ai/G.O.D/pull/1496).
+      details are in PR #1496 (https://github.com/gradients-ai/G.O.D/pull/1496), which will be merged on Friday 11
+      December.
     why: >-
       Compressed models are served with vLLM, so the formats that matter are the ones it runs efficiently. Low-bit
       integer layouts are where compression methods differ most, and covering more of them makes the fixed track
