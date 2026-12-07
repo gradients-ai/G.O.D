@@ -9,6 +9,9 @@ from uuid import uuid4
 import pytest
 
 from core.models.dataset_models import InstructTextDatasetType
+from core.models.model_prep_models import AugmentationConfig
+from core.models.model_prep_models import AugmentationOp
+from core.models.model_prep_models import AugmentationOpType
 from core.models.quant_models import QuantFormat
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -109,6 +112,32 @@ def test_calibration_is_hidden_while_the_task_is_in_flight_and_shown_after():
 
     assert (in_flight.calibration_data, in_flight.calibration_fingerprint, in_flight.calibration_n_examples) == (None, None, None)
     assert finished.calibration_data == CAL_URL and finished.calibration_fingerprint == "fp"
+
+
+def _augmented_task(status: TaskStatus) -> InstructTextRawTask:
+    task = _instruct_task(status)
+    task.augmentation_config = AugmentationConfig(
+        version=2,
+        seed=7,
+        ops=[AugmentationOp(op_type=AugmentationOpType.NOISE, intensity=0.1)],
+        target_loss_ratio=1.5,
+        min_loss_increase=0.3,
+    )
+    return task
+
+
+def test_the_augmentation_config_is_hidden_while_the_task_is_in_flight():
+    assert hide_sensitive_data_till_finished(_augmented_task(TaskStatus.TRAINING)).augmentation_config is None
+
+
+def test_the_augmentation_config_is_kept_once_the_task_is_finished():
+    assert hide_sensitive_data_till_finished(_augmented_task(TaskStatus.SUCCESS)).augmentation_config is not None
+
+
+def test_the_augmentation_config_is_hidden_for_a_forced_hidden_finished_task():
+    hidden = hide_sensitive_data_till_finished(_augmented_task(TaskStatus.SUCCESS), force_hidden=True)
+
+    assert hidden.augmentation_config is None
 
 
 async def test_the_copy_path_regenerates_the_calibration_presigned_url(monkeypatch):
