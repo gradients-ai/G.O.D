@@ -108,7 +108,7 @@ This is `--quant-spec` for `W2A16-asym-g64`:
 | Variable | Set on | Meaning |
 | --- | --- | --- |
 | `QUANT_SPEC` | fixed tasks | the same JSON as `--quant-spec` |
-| `QUANT_TARGET` | every task | JSON: the reference loss and, on freeform, the knee and cap |
+| `QUANT_TARGET` | every task | JSON: the reference loss and, on freeform, the loss budget and cap |
 | `QUANT_CALIBRATION_PATH` | every task | path of the calibration file |
 | `WANDB_MODE` | every task | `offline` |
 | `WANDB_DIR`, `WANDB_CACHE_DIR`, `WANDB_ARTIFACT_DIR`, `WANDB_DATA_DIR`, `WANDB_CONFIG_DIR` | every task | `/app/checkpoints/wandb_logs/{task_id}_{hotkey}` |
@@ -122,10 +122,14 @@ Every task sets `QUANT_TARGET`.
 | `reference_model` | the bf16 model you were given |
 | `reference_loss` | its loss on the task's eval set |
 | `reference_sku` | the GPU type that loss was measured on |
-| `knee`, `cap` | freeform only, as ratios of the reference loss: bytes are unpenalised up to the knee, and an entry above the cap ranks behind every entry at or under it |
-| `knee_loss`, `cap_loss` | freeform only: the same two as absolute losses |
-| `penalty_curvature` | freeform only: curvature of the penalty |
+| `penalty_unit` | freeform only: `nats` when the task's budget is set in nats per token, as described under [Freeform](#freeform) |
+| `budget_nats`, `cap_nats` | freeform `nats` tasks only: the extra loss per token, over the reference loss, that is unpenalised (the budget) and above which an entry ranks behind every entry at or under it (the cap) |
+| `penalty_curvature_nats` | freeform `nats` tasks only: curvature of the penalty, per nat squared |
+| `knee_loss`, `cap_loss` | freeform only: the budget and the cap as absolute losses, `reference_loss + budget_nats` and `reference_loss + cap_nats` |
+| `knee`, `cap`, `penalty_curvature` | freeform only: the same penalty written for the ratio `r = test_loss / reference_loss`, so that `S = total_bytes x exp(penalty_curvature x max(0, r - knee)^2)` and the cap at `r = cap` hold for this task's `reference_loss`. They are derived: `knee = 1 + budget_nats / reference_loss`, `cap = 1 + cap_nats / reference_loss`, `penalty_curvature = penalty_curvature_nats x reference_loss^2` |
 | `bar_cap`, `bar` | freeform only: other names for the knee. `bar_cap` is `knee - 1` and `bar` is `knee_loss` |
+
+A freeform task whose `penalty_unit` is `ratio` has no nats fields: its budget is a fraction of the reference loss, stated by `knee`, `cap` and `penalty_curvature` directly.
 
 ### The calibration set
 
@@ -314,7 +318,7 @@ Enrolment adds a decoder check to the shared checks in [Entering a tournament](m
 
 ## Scoring
 
-Losses are normalised: `r = test_loss / reference_loss`. The reference is the bf16 input model, scored on the same GPU type as your entry. Rank key: [`quant_rank_key`](../validator/scoring/quant_ranking.py).
+Every loss is compared with the reference, the bf16 input model scored on the same GPU type as your entry. Fixed entries are ranked by `r = test_loss / reference_loss`; freeform entries by their extra loss `test_loss - reference_loss`, in nats per token. Rank key: [`quant_rank_key`](../validator/scoring/quant_ranking.py).
 
 ### Evaluation
 
@@ -332,24 +336,27 @@ Source: [`evaluators/quant.py`](../validator/evaluation/evaluators/quant.py), [`
 ### Freeform
 
 ```text
-S = total_bytes x exp(penalty_curvature x max(0, r - knee)^2)
+extra = test_loss - reference_loss                  # nats per token
+S = total_bytes x exp(penalty_curvature_nats x max(0, extra - budget_nats)^2)
 ```
 
-Entries at or under the cap rank first, by lowest effective size `S`, then by `r`. Entries over the cap rank after all of them, by lower `r`. Scored fails rank last.
+Entries with `extra` at or under `cap_nats` rank first, by lowest effective size `S`, then by `extra`. Entries over the cap rank after all of them, by lower `extra`. Scored fails rank last.
 
-The knee (1.04), cap (1.08) and curvature (2500) are in [`validator/scoring/constants.py`](../validator/scoring/constants.py). They are pinned on each task at creation and published in `QUANT_TARGET`.
+Each task carries its own `budget_nats`, `cap_nats` and `penalty_curvature_nats`, pinned at creation and published in `QUANT_TARGET`; read them from there. The defaults a task is created with are a budget of 0.04 nats per token, a cap of 0.08 and a curvature of 2500 ([`validator/scoring/constants.py`](../validator/scoring/constants.py)). A budget of 0.04 nats means the compressed model's perplexity is at most about 4% above the reference's. A budget of 0 is allowed: every nat of extra loss is then penalised.
 
 <details>
-<summary>The multiplier at sample values of <code>r</code></summary>
+<summary>The multiplier at sample values of <code>extra - budget_nats</code>, at the default curvature</summary>
 
-| `r` | Multiplier on bytes |
+| `extra - budget_nats` | Multiplier on bytes |
 | --- | --- |
-| at or under 1.040 | x1.000 |
-| 1.050 | x1.284 |
-| 1.060 | x2.72 |
-| 1.070 | x9.5 |
-| 1.080 | x54.6 |
-| above 1.080 | behind every entry at or under the cap |
+| at or under 0 | x1.000 |
+| 0.010 | x1.284 |
+| 0.020 | x2.72 |
+| 0.030 | x9.5 |
+| 0.040 | x54.6 |
+| above `cap_nats - budget_nats` | behind every entry at or under the cap |
+
+At the default budget and cap, `extra - budget_nats = 0.040` is the cap.
 
 </details>
 

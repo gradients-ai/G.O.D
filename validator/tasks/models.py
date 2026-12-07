@@ -1,6 +1,7 @@
 import hashlib
 import math
 from datetime import datetime
+from datetime import timezone
 from enum import Enum
 from uuid import UUID
 
@@ -25,11 +26,13 @@ from core.models.model_prep_models import BaselineStats
 from core.models.quant_artifact_models import QuantDecodedFile
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFreeformPenalty
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.scoring.constants import QUANT_BAR_CAP
+from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
 from validator.scoring.models import EnvironmentWeight
@@ -252,21 +255,36 @@ class QuantFixedRawTask(QuantRawTask):
 
 
 class QuantFreeformRawTask(QuantRawTask):
-    # The penalty's three constants, as the excess over the reference (0.04, 0.08), pinned per task at
-    # creation so re-tuning the constants never moves an old task. bar_cap is the hard cap. NULL penalty_knee /
-    # penalty_curvature mean the cliff at bar_cap.
+    # The penalty's three constants, as the excess over the reference in the task's penalty_unit (0.04, 0.08: a fraction
+    # of the reference loss for ratio, nats per token for nats), pinned per task at creation so re-tuning the constants
+    # never moves an old task. bar_cap is the hard cap. NULL penalty_knee / penalty_curvature mean the cliff at bar_cap.
     bar_cap: float = QUANT_BAR_CAP
     penalty_knee: float | None = QUANT_PENALTY_KNEE
     penalty_curvature: float | None = QUANT_PENALTY_CURVATURE
+    penalty_unit: QuantPenaltyUnit = QuantPenaltyUnit.RATIO
     task_type: TaskType = TaskType.QUANTFREEFORMTASK
 
 
+def quant_penalty_unit_for(tournament_created_at: datetime) -> QuantPenaltyUnit:
+    """The unit a tournament's freeform tasks are set in: nats when the tournament was created on or after
+    QUANT_NATS_BUDGET_EFFECTIVE_FROM, ratio before. A naive timestamp is UTC."""
+    if tournament_created_at.tzinfo is None:
+        tournament_created_at = tournament_created_at.replace(tzinfo=timezone.utc)
+    return QuantPenaltyUnit.NATS if tournament_created_at >= QUANT_NATS_BUDGET_EFFECTIVE_FROM else QuantPenaltyUnit.RATIO
+
+
 def freeform_penalty_policy(task: QuantFreeformRawTask) -> QuantFreeformPenalty:
-    """The task's pinned penalty in ratio units; the cliff at bar_cap when the task carries no curvature."""
-    cap = 1 + task.bar_cap
+    """The task's pinned penalty in its own unit; the cliff at bar_cap when the task carries no curvature.
+
+    A ratio task's knee and cap are 1 + the pinned excess; a nats task's are the pinned excess itself.
+    """
+    base = 0.0 if task.penalty_unit == QuantPenaltyUnit.NATS else 1.0
+    cap = base + task.bar_cap
     if task.penalty_curvature is None or task.penalty_knee is None:
-        return QuantFreeformPenalty.cliff(cap)
-    return QuantFreeformPenalty(knee=1 + task.penalty_knee, curvature=task.penalty_curvature, cap=cap)
+        return QuantFreeformPenalty.cliff(cap, unit=task.penalty_unit)
+    return QuantFreeformPenalty(
+        knee=base + task.penalty_knee, curvature=task.penalty_curvature, cap=cap, unit=task.penalty_unit
+    )
 
 
 # The statuses of a task that has left data prep and can still be handed to miners. A compression task in one of them always has
@@ -395,15 +413,17 @@ class ScorecardBytes(BaseModel):
 
 
 class ScorecardQuality(BaseModel):
-    """Non-finite floats are null; a scored fail carries test_loss null and quant_failure set."""
+    """Non-finite floats are null; a scored fail carries test_loss null and quant_failure set.
+    excess_nats is test_loss - reference_loss, the extra loss in nats per token."""
 
     test_loss: float | None = None
     reference_loss: float | None = None
     ratio: float | None = None
+    excess_nats: float | None = None
     passed_bar: bool | None = None
     quant_failure: str | None = None
 
-    @field_validator("test_loss", "reference_loss", "ratio", mode="after")
+    @field_validator("test_loss", "reference_loss", "ratio", "excess_nats", mode="after")
     @classmethod
     def _non_finite_is_null(cls, value: float | None) -> float | None:
         return _finite_or_none(value)

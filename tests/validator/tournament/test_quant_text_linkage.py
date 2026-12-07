@@ -311,7 +311,7 @@ class QuantWorld:
 
     # --- creation seams
 
-    async def _chained(self, config, task_type, upstream, *, quant_format, boss=True):
+    async def _chained(self, config, task_type, upstream, *, quant_format, boss=True, tournament_id=None):
         task = _held_quant(task_type, upstream, quant_format=quant_format, hours_to_complete=2.0 if boss else 1.0)
         self.created.append((task, upstream, quant_format, boss))
         self.env.tasks[task.task_id] = task
@@ -1711,6 +1711,8 @@ class _CreationSeams:
             return {"train_s3_url": "https://minio/train?sig=1", "test_s3_url": "https://minio/test?sig=2", "ds": "label-x"}
 
         monkeypatch.setattr(scheduler, "add_task", add_task)
+        created = AsyncMock(return_value=(MagicMock(), datetime(2026, 1, 1)))
+        monkeypatch.setattr(scheduler.tournament_sql, "get_tournament_with_created_at", created)
         monkeypatch.setattr(scheduler, "call_content_service", content_service)
         monkeypatch.setattr(scheduler.create_chained_continuous_quant_task.retry, "wait", wait_none())
 

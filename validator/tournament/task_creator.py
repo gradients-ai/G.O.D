@@ -1541,7 +1541,9 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
         quant_format = spec.quant_format
         if quant_format is None and spec.task_type == TaskType.QUANTFIXEDTASK:
             quant_format = draw_quant_format(random.Random(f"{round_id}:quant_format:0"))
-        created = await create_chained_quant_task(config, spec.task_type, upstream, quant_format=quant_format, boss=False)
+        created = await create_chained_quant_task(
+            config, spec.task_type, upstream, quant_format=quant_format, boss=False, tournament_id=tournament_id
+        )
         source = await quant_sources.record_new_quant_task(
             quant_sources.new_task_source(UUID(str(created.task_id)), binding, spec.slot, text_seed), config, replacing_task_id
         )

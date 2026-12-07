@@ -17,7 +17,6 @@ from validator.scoring.models import QuantSkuReference
 from validator.scoring.quant_ranking import SCORED_FAIL_REASON_PREFIX
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.quant_ranking import effective_bytes
-from validator.scoring.quant_ranking import freeform_bar
 from validator.scoring.quant_ranking import normalised_loss
 from validator.scoring.quant_ranking import passes_bar
 from validator.scoring.quant_ranking import quant_rank_key
@@ -72,12 +71,12 @@ def _hotkeys(results):
 
 class TestFreeformBar:
     def test_bar_is_cap_over_reference(self) -> None:
-        assert freeform_bar(2.0, 0.05) == pytest.approx(2.1)
+        assert QuantFreeformPenalty.cliff(1.05).cap_loss(2.0) == pytest.approx(2.1)
 
     @pytest.mark.parametrize("reference_loss", [0.0, -1.0, math.inf, math.nan])
     def test_rejects_unusable_reference(self, reference_loss) -> None:
         with pytest.raises(ValueError):
-            freeform_bar(reference_loss, 0.05)
+            QuantFreeformPenalty.cliff(1.05).cap_loss(reference_loss)
 
     def test_loss_exactly_on_the_bar_passes(self) -> None:
         assert passes_bar(BAR, BAR)

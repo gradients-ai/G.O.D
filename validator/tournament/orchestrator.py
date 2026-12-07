@@ -39,6 +39,7 @@ from core.models.quant_artifact_models import QuantDecodeRequest
 from core.models.quant_artifact_models import QuantDecodeResult
 from core.models.quant_models import QuantCalibrationReference
 from core.models.quant_models import QuantCalibrationRequest
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantTarget
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
@@ -69,7 +70,6 @@ from validator.infrastructure.service_constants import TASK_DETAILS_ENDPOINT
 from validator.infrastructure.trainer_auth import trainer_auth_headers
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import QuantSkuReference
-from validator.scoring.quant_ranking import freeform_bar
 from validator.scoring.tasks import _get_dataset_type
 from validator.tasks.details import try_db_connections
 from validator.tasks.models import AnyQuantRawTask
@@ -1354,25 +1354,43 @@ def _quant_training_data(
 def quant_target_from_reference(task: AnyQuantRawTask, reference: QuantSkuReference) -> QuantTarget:
     """The target published to a miner from its measured bf16 reference; fixed has no bar, freeform adds the penalty.
 
-    bar_cap / bar point at the knee for a penalised task. A task with no curvature has its knee at its cap and the
-    curvature 0.
+    The ratio-form fields (bar_cap, bar, knee, knee_loss, penalty_curvature, cap, cap_loss) always state the task's penalty
+    as a formula in loss / reference_loss, so a miner that reads them is scored correctly under either unit. bar_cap / bar
+    point at the knee for a penalised task. A task with no curvature has its knee at its cap and the curvature 0. A nats task
+    adds penalty_unit and the budget, cap and curvature as set in nats per token.
     """
     if task.task_type != TaskType.QUANTFREEFORMTASK:
         return QuantTarget(reference_model=reference.model, reference_loss=reference.loss, reference_sku=reference.sku)
     policy = freeform_penalty_policy(task)
-    knee_excess = task.bar_cap if policy.is_cliff else task.penalty_knee
-    knee_loss = freeform_bar(reference.loss, knee_excess)
-    return QuantTarget(
+    loss = reference.loss
+    common = dict(
         reference_model=reference.model,
-        reference_loss=reference.loss,
+        reference_loss=loss,
         reference_sku=reference.sku,
-        bar_cap=knee_excess,
-        bar=knee_loss,
+        knee_loss=policy.knee_loss(loss),
+        cap_loss=policy.cap_loss(loss),
+        penalty_unit=policy.unit,
+    )
+    if policy.unit == QuantPenaltyUnit.NATS:
+        # ln P = c x (d - k)^2 with d = loss - ref equals c x ref^2 x (loss / ref - (1 + k / ref))^2.
+        return QuantTarget(
+            **common,
+            bar_cap=policy.knee / loss,
+            bar=common["knee_loss"],
+            knee=1 + policy.knee / loss,
+            penalty_curvature=policy.curvature * loss**2,
+            cap=1 + policy.cap / loss,
+            budget_nats=policy.knee,
+            cap_nats=policy.cap,
+            penalty_curvature_nats=policy.curvature,
+        )
+    return QuantTarget(
+        **common,
+        bar_cap=task.bar_cap if policy.is_cliff else task.penalty_knee,
+        bar=common["knee_loss"],
         knee=policy.knee,
-        knee_loss=knee_loss,
         penalty_curvature=policy.curvature,
         cap=policy.cap,
-        cap_loss=freeform_bar(reference.loss, task.bar_cap),
     )
 
 

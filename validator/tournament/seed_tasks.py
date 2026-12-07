@@ -371,7 +371,9 @@ async def _draw_seed_task(
     task_type = CHAINED_SEED_TASK_TYPES[role]
     quant_format = _seed_quant_format(tournament_id, task_type) if task_type == TaskType.QUANTFIXEDTASK else None
     # Both players train this one task, so it takes the boss budget (the same hours for the challenger).
-    return await create_chained_quant_task(config, task_type, upstream, quant_format=quant_format, boss=True)
+    return await create_chained_quant_task(
+        config, task_type, upstream, quant_format=quant_format, boss=True, tournament_id=tournament_id
+    )
 
 
 async def _discard_unrecorded_task(task_id: UUID, config: Config) -> None:
@@ -422,7 +424,9 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
         )
     if not isinstance(upstream, InstructTextRawTask):
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not an instruct task")
-    return await create_chained_quant_task(config, spec.task_type, upstream, quant_format=quant_format, boss=not is_round_role)
+    return await create_chained_quant_task(
+        config, spec.task_type, upstream, quant_format=quant_format, boss=not is_round_role, tournament_id=tournament_id
+    )
 
 
 async def _acquire_compression_task(

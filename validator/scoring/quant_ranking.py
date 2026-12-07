@@ -1,17 +1,18 @@
 """Rank keys and the freeform loss penalty for quant tasks.
 
-Every loss comparison is on the normalised loss, r = test_loss / reference_loss, where reference_loss is the
-row's own bf16 reference scored on the same GPU SKU as the row (quant_sku_references): its miner's own
-model on an own-model task, the task-common model otherwise. Kernel drift between
-SKUs scales the served and the reference loss alike, so it cancels to first order and rows scored on
-different SKUs compare.
+Every loss comparison is against reference_loss, the row's own bf16 reference scored on the same GPU SKU as
+the row (quant_sku_references): its miner's own model on an own-model task, the task-common model otherwise.
+Kernel drift between SKUs moves the served and the reference loss together, so it cancels to first order and
+rows scored on different SKUs compare.
 
-Fixed track: lower normalised loss wins; scored fails rank last.
-Freeform track: an entry at or under the cap (cap x its own SKU's reference loss) ranks by effective size,
-total bytes x exp(curvature x max(0, r - knee)^2), then r. Bytes are free up to the knee and priced
-smoothly above it. Entries over the cap rank after every under-cap entry by r, so when nobody is under the
-cap the closest entry wins rather than the smallest garbage. A cliff policy (knee == cap, no curvature) is
-a plain pass/fail bar. Scored fails (the submission did not load or failed the structural check) rank
+Fixed track: lower normalised loss, r = test_loss / reference_loss, wins; scored fails rank last.
+Freeform track: each task's policy measures an entry's level against its reference, as the extra loss
+test_loss - reference_loss in nats per token (a nats task) or as r (a ratio task). An entry at or under the cap
+(the policy's cap_loss on its own SKU's reference) ranks by effective size, total bytes x
+exp(curvature x max(0, level - knee)^2), then its level. Bytes are free up to the knee and priced smoothly
+above it. Entries over the cap rank after every under-cap entry by level, so when nobody is under the cap the
+closest entry wins rather than the smallest garbage. A cliff policy (knee == cap, no curvature) is a plain
+pass/fail bar. Scored fails (the submission did not load or failed the structural check) rank
 after everything.
 """
 
@@ -52,12 +53,6 @@ def reference_on(hotkey: str, eval_gpu: QuantEvalGpu | None, references: QuantSk
     return references.get((hotkey, eval_gpu.reference_key)) or references.get(("", eval_gpu.reference_key))
 
 
-def freeform_bar(reference_loss: float, bar_cap: float) -> float:
-    if not math.isfinite(reference_loss) or reference_loss <= 0:
-        raise ValueError(f"Reference loss must be finite and positive, got {reference_loss}")
-    return (1 + bar_cap) * reference_loss
-
-
 def passes_bar(test_loss: float, bar: float) -> bool:
     return math.isfinite(test_loss) and test_loss <= bar
 
@@ -77,9 +72,23 @@ def normalised_loss(result: MinerResultsText) -> float:
     return result.test_loss / _usable_reference(result)
 
 
+def excess_nats(result: MinerResultsText) -> float:
+    """test_loss - reference_loss, the extra loss in nats per token on the row's own SKU; inf for a non-finite loss."""
+    if not math.isfinite(result.test_loss):
+        return math.inf
+    return result.test_loss - _usable_reference(result)
+
+
+def freeform_level(result: MinerResultsText, policy: QuantFreeformPolicy) -> float:
+    """The row's level in the policy's unit (extra nats, or the normalised loss); the normalised loss with no policy."""
+    if policy is None or not math.isfinite(result.test_loss):
+        return normalised_loss(result)
+    return policy.level(result.test_loss, _usable_reference(result))
+
+
 def row_bar(result: MinerResultsText, policy: QuantFreeformPenalty) -> float:
-    """The loss above which this row is out: the policy cap x the reference loss on its SKU."""
-    return policy.cap * _usable_reference(result)
+    """The loss above which this row is out: the policy's cap on the reference loss on its SKU."""
+    return policy.cap_loss(_usable_reference(result))
 
 
 def freeform_passed(result: MinerResultsText, policy: QuantFreeformPolicy) -> bool:
@@ -94,7 +103,7 @@ def freeform_passed(result: MinerResultsText, policy: QuantFreeformPolicy) -> bo
 def freeform_ln_penalty(result: MinerResultsText, policy: QuantFreeformPolicy) -> float:
     """ln P for an under-cap row: from the policy, or the persisted value (0.0 when none is persisted)."""
     if policy is not None:
-        return policy.ln_penalty_under_cap(normalised_loss(result))
+        return policy.ln_penalty_under_cap(freeform_level(result, policy))
     return result.freeform_penalty or 0.0
 
 
@@ -121,8 +130,8 @@ def quant_rank_key(result: MinerResultsText, policy: QuantFreeformPolicy) -> tup
     if is_scored_fail:
         return (2.0, math.inf, math.inf)
     if not freeform_passed(result, policy):
-        return (1.0, normalised_loss(result), math.inf)
-    return (0.0, effective_bytes(result, policy), normalised_loss(result))
+        return (1.0, freeform_level(result, policy), math.inf)
+    return (0.0, effective_bytes(result, policy), freeform_level(result, policy))
 
 
 def rank_quant_results(results: list[MinerResultsText], policy: QuantFreeformPolicy) -> list[MinerResultsText]:
@@ -130,10 +139,13 @@ def rank_quant_results(results: list[MinerResultsText], policy: QuantFreeformPol
 
 
 def rank_metric_for(result: MinerResultsText, policy: QuantFreeformPolicy) -> float:
-    """The value the rank key ordered on: effective bytes for an under-cap freeform entry, the normalised
-    loss otherwise, inf for a scored fail."""
+    """The value the rank key ordered on: effective bytes for an under-cap freeform entry, the level (the
+    normalised loss, or the extra nats of a nats task) for a freeform entry over the cap, the normalised loss
+    otherwise, inf for a scored fail."""
     if scored_fail_reason(result, policy) is not None:
         return math.inf
     if result.task_type == TaskType.QUANTFREEFORMTASK and freeform_passed(result, policy):
         return effective_bytes(result, policy)
+    if result.task_type == TaskType.QUANTFREEFORMTASK:
+        return freeform_level(result, policy)
     return normalised_loss(result)

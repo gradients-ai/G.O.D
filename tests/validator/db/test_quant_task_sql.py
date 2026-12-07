@@ -11,6 +11,7 @@ from core.models.dataset_models import FileFormat
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantFreeformPenalty
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
 from validator.db.sql import tasks as task_sql
 from validator.scoring.constants import QUANT_BAR_CAP
@@ -196,3 +197,20 @@ async def test_add_task_inserts_upstream():
     # The per-SKU references live in quant_sku_references, never on the task row.
     assert not {"reference_loss", "reference_per_example_losses", "reference_fingerprint"} & set(columns)
     assert values[cst.UPSTREAM_TASK_ID] == UPSTREAM_TASK_ID
+
+
+async def test_add_freeform_task_inserts_its_penalty_unit_and_fixed_holds_ratio():
+    psql, conn = _mock_psql(fetchrow={cst.TASK_ID: TASK_ID})
+    await task_sql.add_task(QuantFreeformRawTask(**_raw_task_fields(), penalty_unit=QuantPenaltyUnit.NATS), psql)
+    assert _quant_insert_args(conn)[-1] == "nats"
+
+    psql, conn = _mock_psql(fetchrow={cst.TASK_ID: TASK_ID})
+    await task_sql.add_task(QuantFixedRawTask(**_raw_task_fields(), quant_spec=SPEC), psql)
+    assert _quant_insert_args(conn)[-1] == "ratio"
+
+
+async def test_get_freeform_task_reads_its_penalty_unit():
+    row = {**_freeform_row(), cst.PENALTY_UNIT: "nats"}
+    psql, _ = _mock_psql(fetchrow=[_base_fields(TaskType.QUANTFREEFORMTASK), row])
+    task = await task_sql.get_task(TASK_ID, psql)
+    assert task.penalty_unit == QuantPenaltyUnit.NATS

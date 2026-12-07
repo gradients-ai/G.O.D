@@ -208,9 +208,10 @@ EVAL_SEED = "eval_seed"
 # Quant Tasks Table Columns (file_format reuses FILE_FORMAT)
 DATASET_TYPE = "dataset_type"
 QUANT_SPEC = "quant_spec"
-BAR_CAP = "bar_cap"  # freeform: the hard cap as the excess over the reference (the bar before the penalty)
-PENALTY_KNEE = "penalty_knee"  # freeform: unpenalised excess over the reference; NULL = cliff at bar_cap
-PENALTY_CURVATURE = "penalty_curvature"  # freeform: ln P = penalty_curvature x max(0, r - knee)^2; NULL = cliff at bar_cap
+BAR_CAP = "bar_cap"  # freeform: the hard cap as the excess over the reference, in the task's penalty_unit
+PENALTY_KNEE = "penalty_knee"  # freeform: unpenalised excess over the reference, in penalty_unit; NULL = cliff at bar_cap
+PENALTY_CURVATURE = "penalty_curvature"  # freeform: ln P = penalty_curvature x max(0, excess - knee)^2; NULL = cliff at bar_cap
+PENALTY_UNIT = "penalty_unit"  # freeform: 'ratio' (excess = r - 1) or 'nats' (loss - reference); fixed: 'ratio'
 UPSTREAM_TASK_ID = "upstream_task_id"
 SYNTHETIC_DATA = "synthetic_data"
 
