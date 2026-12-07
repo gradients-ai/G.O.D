@@ -217,6 +217,9 @@ class Cup:
         for name, fake in [
             ("get_task_results_for_ranking", results),
             ("get_training_status_for_task_and_hotkeys", training_status),
+            # Every task was played (round_results.boss_round_task_played).
+            ("get_training_status_for_task", AsyncMock(return_value={BOSS: "success", CONTENDER: "success"})),
+            ("get_seed_task_by_task_id", AsyncMock(return_value=None)),
             ("get_task", get_task),
             ("get_tournament_rounds", rounds),
             ("get_tournament_tasks", tasks_of_round),
@@ -349,6 +352,22 @@ class TestBossRoundVerdict:
 
         assert len(boss_ids) == 3 and outcome.winners == [BOSS]
         assert len(cup.persisted) == 3
+
+    async def test_a_task_closed_unplayed_is_neither_a_win_nor_a_loss_and_the_boss_retains(self, cup, caplog):
+        _, boss_ids = cup.play([CLEAR_WIN] * 3 + [BEYOND] + [CLEAR_WIN] * 3)
+        unplayed = set(boss_ids[1:])  # the round stopped after its first task: the rest were closed before anyone started
+
+        async def statuses(task_id, _db):
+            state = TrainingStatus.PENDING if str(task_id) in unplayed else TrainingStatus.SUCCESS
+            return {BOSS: state.value, CONTENDER: state.value}
+
+        cup.mp.setattr(rr, "get_training_status_for_task", statuses)
+        with caplog.at_level("ERROR"):
+            outcome = await cup.knockout()
+
+        assert outcome.winners == [BOSS]
+        assert [str(call["task_id"]) for call in cup.persisted] == boss_ids[:1]
+        assert "expected" not in caplog.text
 
     def test_the_boss_round_holds_four_tasks(self):
         assert t_cst.IMAGE_BOSS_ROUND_TASKS == BOSS_ROUND_TASKS

@@ -51,7 +51,7 @@ The miner that advances from round 3 is the challenger.
 
 ## The boss round
 
-The challenger and the boss both train four tasks: two edit and two text-to-image, drawn from the six final slots other than the one round 3 played. No slot is played twice in a tournament.
+The challenger and the boss both train four tasks: two edit and two text-to-image, drawn from the six final slots other than the one round 3 played. No slot is played twice in a tournament. They are played one at a time, least compute first, and the round stops once the crown is out of reach ([Boss round order](../validator/tournament/README.md#boss-round-order)).
 
 | Training mode | Final slots |
 | --- | --- |

@@ -871,6 +871,45 @@ async def get_table_fields(table_name: str, connection: Connection) -> set[str]:
     return {row["column_name"] for row in rows}
 
 
+# Statuses of a task before or at TRAINING, from which a task nobody has started may be closed. A boss round that stops
+# early closes its unstarted tasks as SUCCESS only from one of these (set_task_status_if_in), and a task already SUCCESS
+# never moves back to one of them or to PREP_TASK_FAILURE: a prep or dispatch step that finishes after the close writes from
+# a stale copy and must not reopen it.
+UNSTARTED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.PENDING,
+        TaskStatus.AWAITING_UPSTREAM,
+        TaskStatus.PREPARING_DATA,
+        TaskStatus.AWAITING_MODEL_PREP,
+        TaskStatus.LOOKING_FOR_NODES,
+        TaskStatus.DELAYED,
+        TaskStatus.READY,
+        TaskStatus.TRAINING,
+    }
+)
+_NEVER_AFTER_SUCCESS = UNSTARTED_TASK_STATUSES | {TaskStatus.PREP_TASK_FAILURE}
+
+
+async def set_task_status_if_in(
+    task_id: UUID | str, status: TaskStatus, from_statuses: frozenset[TaskStatus], psql_db: PSQLDB
+) -> bool:
+    """Set a task's status only while it is one of ``from_statuses``, in one statement. Returns whether it was set."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        updated = await connection.fetchval(
+            f"""
+            UPDATE {cst.TASKS_TABLE}
+            SET {cst.STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+            WHERE {cst.TASK_ID} = $1 AND {cst.STATUS} = ANY($3::text[])
+            RETURNING {cst.TASK_ID}
+            """,
+            UUID(str(task_id)),
+            status.value,
+            [from_status.value for from_status in from_statuses],
+        )
+    return updated is not None
+
+
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:
     _reject_quant_without_calibration(updated_task)
     existing_task = await get_task(updated_task.task_id, psql_db)
@@ -883,6 +922,10 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
     for field, value in updated_task.dict(exclude_unset=True, exclude={cst.ASSIGNED_MINERS, cst.UPDATED_AT}).items():
         if existing_task_dict.get(field, None) != value:
             updates[field] = value
+    reopens = cst.STATUS in updates and TaskStatus(updates[cst.STATUS]) in _NEVER_AFTER_SUCCESS
+    if existing_task.status == TaskStatus.SUCCESS and reopens:
+        logger.warning(f"Task {updated_task.task_id} is already SUCCESS; not moving it back to {updates[cst.STATUS]}")
+        del updates[cst.STATUS]
 
     async with await psql_db.connection() as connection:
         connection: Connection

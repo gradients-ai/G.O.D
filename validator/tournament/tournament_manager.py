@@ -6,10 +6,12 @@ import time
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from uuid import UUID
 
 from fiber.chain.models import Node
 from pydantic import BaseModel
 
+import validator.db.constants as db_cst
 import validator.infrastructure.service_constants as service_cst
 from core.constants.environments import TrainingStartPoint
 from core.datasets.whitelist import validate_requested_datasets
@@ -112,6 +114,7 @@ from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentTaskFailureReview
 from validator.tournament.models import TournamentType
+from validator.tournament.models import TrainingStatus
 from validator.tournament.models import generate_round_id
 from validator.tournament.models import generate_tournament_id
 from validator.tournament.notifications import notify_tournament_completed
@@ -127,6 +130,10 @@ from validator.tournament.registration_lint import check_registration_lint
 from validator.tournament.repo_uploader import upload_tournament_participant_repository
 from validator.tournament.reports import generate_diff_report_and_notify_tournament_completed
 from validator.tournament.round_results import CrownEvaluationFault
+from validator.tournament.round_results import boss_round_task_played
+from validator.tournament.round_results import boss_round_turn_of
+from validator.tournament.round_results import boss_run_made_upfront
+from validator.tournament.round_results import exceeds_failure_threshold
 from validator.tournament.round_results import find_groups_with_no_valid_scores
 from validator.tournament.round_results import get_planned_runner_up
 from validator.tournament.round_results import get_quant_pre_boss_runner_up
@@ -165,6 +172,8 @@ _CROWN_EVALUATION_FAULT_ROUNDS_ALERTED: set[str] = set()
 _DECIDER_CREATION_FAILED_ROUNDS: set[str] = set()
 # Same, for a seeded text boss round whose big task could not be created.
 _BIG_TASK_CREATION_FAILED_ROUNDS: set[str] = set()
+# Evaluation statuses of an entry whose evaluation is over.
+_FINISHED_EVALUATION_STATUSES = frozenset({"success", "failure"})
 # Tournaments already pinged about being close to the Friday completion deadline. Process-local
 # for the same reason as the sets above: a restart re-alerts, which is fine for a once-a-week ping.
 _DEADLINE_ALERTED_TOURNAMENTS: set[str] = set()
@@ -181,16 +190,6 @@ _PARTICIPANT_NEXT_PASS_AT: dict[str, float] = {}
 _BOSS_DECODER_DETERMINISTIC: set[str] = set()
 _BOSS_DECODER_NEXT_REPAIR_AT: dict[str, float] = {}
 _BOSS_DECODER_ALERTED: set[str] = set()
-
-
-def exceeds_failure_threshold(trainings: dict[str, str]) -> bool:
-    """Return True if the fraction of failed trainings exceeds the allowed threshold."""
-    total = len(trainings)
-    if total == 0:
-        return False
-
-    failures = sum(1 for status in trainings.values() if status in {TaskStatus.FAILURE.value, TaskStatus.PREP_TASK_FAILURE.value})
-    return (failures / total) > t_cst.PERCENTAGE_OF_TASKS_SHOULD_BE_SUCCESS
 
 
 def organise_tournament_round(
@@ -308,9 +307,10 @@ async def _create_tournament_tasks(
 
 async def _carry_forward_continuous_sft(
     round_tasks: list[TournamentTask], source_round_id: str, psql_db: PSQLDB, *, only_hotkey: str | None = None
-) -> None:
+) -> bool:
     """After a TEXT boss round, carry each lineage's lowest-eval-loss winner forward as its next base
     and advance continuous_sft_state (idempotent on source_round_id, so reprocessing can't double-advance).
+    Returns whether the round held a continuous-SFT task that was played (one closed unplayed is skipped).
 
     With only_hotkey the carried model is that hotkey's own evaluated repo instead of the lowest-loss one (None when it
     has none): used when the challenger is disqualified, so only the boss's model can be carried while the cursor still
@@ -328,6 +328,9 @@ async def _carry_forward_continuous_sft(
         if not task_obj:
             continue
         if not t_cst.is_continuous_sft_task(task_obj):
+            continue
+        if not await boss_round_task_played(str(round_task.task_id), psql_db):
+            logger.info(f"Continuous-SFT task {round_task.task_id} was closed unplayed; it carries nothing from the round")
             continue
         lineage = t_cst.continuous_sft_lineage_from_ds(task_obj.ds)
         if not lineage:
@@ -353,6 +356,7 @@ async def _carry_forward_continuous_sft(
 
     if not found:
         logger.info("No continuous-SFT task in completed text boss round; nothing to carry forward")
+    return found
 
 
 async def _carry_forward_seeded_text_continuous(
@@ -992,12 +996,15 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
             # A disqualified challenger's model is never carried: only the boss's own evaluated repo can be.
             if tournament.tournament_type == TournamentType.TEXT:
                 try:
-                    await _carry_forward_continuous_sft(
+                    carried = await _carry_forward_continuous_sft(
                         round_tasks,
                         completed_round.round_id,
                         psql_db,
                         only_hotkey=EMISSION_BURN_HOTKEY if integrity.disqualified else None,
                     )
+                    if not carried:
+                        # A seeded boss round that stopped before its continuous task closed the seed unplayed.
+                        await _carry_forward_seeded_text_continuous(tournament, completed_round, psql_db)
                 except Exception:
                     logger.error(
                         f"Continuous-SFT carry-forward failed for tournament {tournament.tournament_id}; "
@@ -2499,9 +2506,61 @@ async def check_if_round_is_completed(round_data: TournamentRoundData, config: C
     if all(completion_check[0] for completion_check in task_completion_checks):
         logger.info(f"Round {round_data.round_id} is completed.")
         return True
-    else:
-        logger.info(f"Round {round_data.round_id} is not completed.")
+    if round_data.is_final_round and await _close_boss_round_early(round_data, config):
+        logger.info(f"Round {round_data.round_id} is completed: it stopped before the tasks nobody started.")
+        return True
+    logger.info(f"Round {round_data.round_id} is not completed.")
+    return False
+
+
+async def _close_boss_round_early(round_data: TournamentRoundData, config: Config) -> bool:
+    """Close the unstarted tasks of a boss round played in order once the challenger can no longer be crowned on rounds 1-3
+    and the boss-round tasks scored so far (boss_round_order.BossRoundTurn.closes_early).
+
+    Every unstarted task is set to SUCCESS, unplayed, in one statement that applies only from a status before training
+    starts (UNSTARTED_TASK_STATUSES), so a task that moved on meanwhile is left alone and rechecked. Nothing is deleted:
+    its rows stay pending and are never fetched (tournament_sql.get_tournament_training_tasks), and the head-to-heads leave
+    it out (round_results.challenger_head_to_heads). A task already in flight keeps running and is scored as usual; its
+    result cannot bring the crown back. Returns True when the round is complete after that: nothing is in flight. The close
+    waits while the boss's own run on a text seed (made at tournament start) is not trained and evaluated, so its output can
+    still be carried forward. Any other round is left alone (False).
+    """
+    turn = await boss_round_turn_of(round_data.tournament_id, round_data.round_id, config.psql_db)
+    if turn is None or not turn.closes_early:
         return False
+    unstarted = [task.task_id for task in turn.unstarted]
+    logger.info(
+        f"Boss round {round_data.round_id}: the challenger cannot be crowned ({turn.crown_reason}); closing the unstarted "
+        f"task(s) {unstarted} unplayed"
+    )
+    for task_id in unstarted:
+        if await boss_run_made_upfront(task_id, config.psql_db) and not await _boss_upfront_run_settled(task_id, config.psql_db):
+            logger.info(
+                f"Boss round {round_data.round_id}: the boss's own run on seed task {task_id} is not trained and evaluated "
+                f"yet; the round stops once it is, so its output can still be carried forward"
+            )
+            return False
+    for task_id in unstarted:
+        closed = await task_sql.set_task_status_if_in(
+            task_id, TaskStatus.SUCCESS, task_sql.UNSTARTED_TASK_STATUSES, config.psql_db
+        )
+        if not closed:
+            logger.warning(f"Boss-round task {task_id} moved on before it could be closed; rechecked next cycle")
+            return False
+    return not turn.in_flight
+
+
+async def _boss_upfront_run_settled(task_id: str, psql_db: PSQLDB) -> bool:
+    """Whether the boss is done with its run on a text seed: the run failed, or it trained and its evaluation finished."""
+    boss_status = (await get_training_status_for_task(task_id, psql_db)).get(EMISSION_BURN_HOTKEY)
+    if boss_status == TrainingStatus.FAILURE.value:
+        return True
+    if boss_status != TrainingStatus.SUCCESS.value:
+        return False
+    return any(
+        row[db_cst.HOTKEY] == EMISSION_BURN_HOTKEY and row[db_cst.EVALUATION_STATUS] in _FINISHED_EVALUATION_STATUSES
+        for row in await task_sql.get_task_evaluation_rows(UUID(task_id), psql_db)
+    )
 
 
 async def process_tournament_scheduling(config: Config):

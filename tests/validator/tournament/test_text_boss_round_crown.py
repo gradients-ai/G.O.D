@@ -24,10 +24,12 @@ from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
 from validator.tournament import constants as t_cst
 from validator.tournament import crown
+from validator.tournament import orchestrator
 from validator.tournament import task_creator
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
 from validator.tournament.crown import crown_verdict
+from validator.tournament.models import GpuRequirement
 from validator.tournament.models import GroupRound
 from validator.tournament.models import KnockoutRound
 from validator.tournament.models import PairedLossComparison
@@ -54,6 +56,8 @@ RUNNER_UP = "runner_up_hk"
 OTHER = "other_hk"
 LINEAGE = "qwen3-8b"
 BOSS_SCORE = 1000.0
+# Each boss-round task's training hours, on one GPU each: the round plays DPO, then continuous, then GRPO, then big.
+TASK_HOURS = {TaskType.DPOTASK: 1.0, TaskType.CHATTASK: 2.0, TaskType.GRPOTASK: 3.0, TaskType.INSTRUCTTEXTTASK: 4.0}
 
 # Challenger scores against a boss score of 1000 on a lower-is-better task.
 WIN = 980.0  # 2% better
@@ -387,6 +391,7 @@ class Cup:
             status=TaskStatus.SUCCESS,
             model_id="org/model",
             model_params_count=params,
+            hours_to_complete=TASK_HOURS.get(TaskType.CHATTASK if continuous else task_type, 1.0),
         )
         self.tasks[str(task_id)] = task
         return task
@@ -469,6 +474,12 @@ class Cup:
         async def training_status(task_id, hotkeys, _db):
             return self.training.get(str(task_id), {})
 
+        async def all_training_statuses(task_id, _db):
+            """Every scored entry trained; self.training overrides."""
+            statuses = {hotkey: TrainingStatus.SUCCESS.value for hotkey in self.losses.get(str(task_id), {})}
+            statuses.update({hotkey: status.value for hotkey, status in self.training.get(str(task_id), {}).items()})
+            return statuses
+
         async def per_example_losses(task_id, hotkey, _db):
             loss = self.losses.get(str(task_id), {}).get(hotkey)
             if loss is None or (str(task_id), hotkey) in self.missing_vectors:
@@ -535,6 +546,8 @@ class Cup:
         for name, fake in [
             ("get_task_results_for_ranking", results),
             ("get_training_status_for_task_and_hotkeys", training_status),
+            ("get_training_status_for_task", all_training_statuses),
+            ("get_seed_task_by_task_id", seed_of_task),
             ("get_per_example_losses", per_example_losses),
             ("get_task", get_task),
             ("get_tournament_rounds", tournament_rounds),
@@ -548,6 +561,9 @@ class Cup:
         ]:
             mp.setattr(rr, name, fake)
         mp.setattr(rr, "planned_round_ordered_hotkeys", AsyncMock(side_effect=lambda *_: list(self.ordering)))
+        mp.setattr(rr, "get_task_gpu_requirement", lambda _task: GpuRequirement.H100_1X)
+        mp.setattr(rr, "_CROWN_VERDICTS", {})
+        mp.setattr(rr, "_GPU_REQUIREMENTS", {})
 
         mp.setattr(seeds_sql, "is_seeded_text_tournament", seeded_flag)
         mp.setattr(seeds_sql, "get_active_seed_tasks", active_seeds)
@@ -574,6 +590,7 @@ class Cup:
         mp.setattr(tm, "update_round_status", status)
         mp.setattr(tm, "get_tournament_tasks", tasks_of_round)
         mp.setattr(tm, "advance_continuous_sft_state", advance_state)
+        mp.setattr(tm, "get_training_status_for_task", all_training_statuses)
         mp.setattr(tm, "create_next_round", self.create_next_round)
         mp.setattr(tm, "notify_tournament_completed", AsyncMock())
         mp.setattr(tm, "upload_participant_repository", AsyncMock(return_value="uploaded/repo"))
@@ -1381,3 +1398,365 @@ class TestTheBossEvaluationQuery:
     )
     async def test_a_ranked_task_ignores_the_ranking_verdict_but_needs_a_finite_loss(self, row, expected):
         assert await task_sql.get_evaluated_repo_for_hotkey(uuid4(), BOSS, self._Db(row), ranked=True) == expected
+
+
+class OrderedRound:
+    """A seeded text boss round in play: every task in the round, none scored, both players' rows pending except the boss's
+    run on the continuous seed, made at tournament start."""
+
+    def __init__(self, cup: Cup, monkeypatch) -> None:
+        self.cup = cup
+        self.rows: dict[str, dict[str, str]] = {}
+        self.updated: list[tuple[str, TaskStatus]] = []
+        cup.rounds.append(cup.final_round.model_copy(update={"status": RoundStatus.ACTIVE}))
+        for task in self.boss_round_tasks:
+            task.status = TaskStatus.TRAINING
+            self.rows[str(task.task_id)] = {BOSS: TrainingStatus.PENDING.value, CHALLENGER: TrainingStatus.PENDING.value}
+        self.rows[str(cup.seed.task_id)][BOSS] = TrainingStatus.SUCCESS.value
+
+        async def statuses(task_id, _db):
+            return dict(self.rows.get(str(task_id), {}))
+
+        self.boss_evaluation = "success"  # the boss's evaluation of its run on the continuous seed
+
+        async def set_status_if_in(task_id, status, from_statuses, _db):
+            task = cup.tasks[str(task_id)]
+            if task.status not in from_statuses:
+                return False
+            task.status = status
+            self.updated.append((str(task_id), status))
+            return True
+
+        async def evaluation_rows(task_id, _db):
+            return [{"hotkey": BOSS, "evaluation_status": self.boss_evaluation}] if str(task_id) == str(cup.seed.task_id) else []
+
+        async def tournament_task(task_id, _db):
+            return next((row for row in cup.registry if str(row.task_id) == str(task_id)), None)
+
+        async def get_tournament(_tid, _db):
+            return cup.tournament
+
+        monkeypatch.setattr(rr, "get_training_status_for_task", statuses)
+        monkeypatch.setattr(rr, "get_task_failure_review", AsyncMock(return_value=None))
+        monkeypatch.setattr(tm, "get_training_status_for_task", statuses)
+        monkeypatch.setattr(tm, "get_tournament", get_tournament)
+        monkeypatch.setattr(task_sql, "set_task_status_if_in", set_status_if_in)
+        monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", tournament_task)
+        # No other tournament is listed, so a round never releases a second task while one is in flight.
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournaments_with_status", AsyncMock(return_value=[]))
+        monkeypatch.setattr(orchestrator, "_check_suitable_gpus", AsyncMock(return_value=None))
+
+    @property
+    def boss_round_tasks(self) -> list[SimpleNamespace]:
+        return [self.cup.tasks[str(row.task_id)] for row in self.cup.round_tasks(self.cup.final_round.round_id)]
+
+    @property
+    def active_round(self) -> TournamentRoundData:
+        return self.cup.rounds[-1]
+
+    def task(self, task_type: TaskType) -> SimpleNamespace:
+        return next(task for task in self.boss_round_tasks if task.task_type == task_type)
+
+    def play(self, task_type: TaskType, challenger: float) -> SimpleNamespace:
+        """Both players trained the task and it is scored (challenger in lower-is-better terms against a boss of 1000)."""
+        task = self.task(task_type)
+        if task_type == TaskType.GRPOTASK:
+            challenger = 2 * BOSS_SCORE - challenger
+        self.cup.score(task, BOSS_SCORE, challenger)
+        task.status = TaskStatus.SUCCESS
+        self.rows[str(task.task_id)] = {BOSS: TrainingStatus.SUCCESS.value, CHALLENGER: TrainingStatus.SUCCESS.value}
+        return task
+
+    def turn(self):
+        return rr.boss_round_turn(self.cup.tournament, self.active_round, None)
+
+    async def held(self, task_type: TaskType, hotkey: str) -> bool:
+        """Whether this cycle's hold keeps the player's pending row on the task."""
+        task = self.task(task_type)
+        row_task = SimpleNamespace(task_id=task.task_id, task_type=task.task_type, status=task.status)
+        row = SimpleNamespace(task=row_task, hotkey=hotkey, priority=2)
+        return await orchestrator.BossRoundOrderHold(self.cup.config).holds_in(row, TID)
+
+
+class TestTheBossRoundIsPlayedInOrder:
+    @pytest.fixture
+    async def ordered(self, cup, monkeypatch) -> OrderedRound:
+        cup.earlier_rounds([(BOSS_SCORE, WIN)] * 3)
+        await cup.start_boss_round()
+        cup.assign_everything()
+        return OrderedRound(cup, monkeypatch)
+
+    async def test_dpo_plays_first_and_every_other_row_waits_the_bosss_included(self, ordered):
+        turn = await ordered.turn()
+
+        assert turn.next_task.task_type == TaskType.DPOTASK and turn.can_still_be_crowned
+        for hotkey in (BOSS, CHALLENGER):
+            assert not await ordered.held(TaskType.DPOTASK, hotkey)
+            assert await ordered.held(TaskType.GRPOTASK, hotkey)
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+    async def test_the_bosss_upfront_run_on_the_continuous_seed_is_never_held(self, ordered):
+        ordered.rows[str(ordered.cup.seed.task_id)][BOSS] = TrainingStatus.PENDING.value  # a run given back for a retry
+
+        assert not await ordered.held(TaskType.CHATTASK, BOSS)
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)
+        assert not (await ordered.turn()).in_flight  # nor does it count as the continuous task having started
+
+    async def test_the_challengers_continuous_row_waits_until_dpo_is_scored(self, ordered):
+        dpo = ordered.task(TaskType.DPOTASK)
+        ordered.rows[str(dpo.task_id)] = {BOSS: TrainingStatus.SUCCESS.value, CHALLENGER: TrainingStatus.SUCCESS.value}
+        dpo.status = TaskStatus.EVALUATING  # trained, not scored yet
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+        ordered.play(TaskType.DPOTASK, WIN)
+
+        assert not await ordered.held(TaskType.CHATTASK, CHALLENGER)
+        assert await ordered.held(TaskType.GRPOTASK, CHALLENGER) and await ordered.held(TaskType.GRPOTASK, BOSS)
+
+    async def test_grpo_waits_until_the_continuous_task_is_scored(self, ordered):
+        ordered.play(TaskType.DPOTASK, WIN)
+        assert await ordered.held(TaskType.GRPOTASK, BOSS)
+
+        ordered.play(TaskType.CHATTASK, WIN)
+
+        turn = await ordered.turn()
+        assert turn.next_task.task_type == TaskType.GRPOTASK
+        for hotkey in (BOSS, CHALLENGER):
+            assert not await ordered.held(TaskType.GRPOTASK, hotkey)
+
+    async def test_a_task_held_for_review_of_its_failed_trainings_is_not_scored(self, ordered, monkeypatch):
+        dpo = ordered.play(TaskType.DPOTASK, WIN)
+        ordered.rows[str(dpo.task_id)] = {BOSS: TrainingStatus.FAILURE.value, CHALLENGER: TrainingStatus.FAILURE.value}
+        assert [task.task_type for task in (await ordered.turn()).in_flight] == [TaskType.DPOTASK]
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+        review = SimpleNamespace(status=tm.TaskFailureReviewStatus.APPROVED)
+        monkeypatch.setattr(rr, "get_task_failure_review", AsyncMock(return_value=review))
+        assert not (await ordered.turn()).in_flight
+        assert not await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+    async def test_a_started_task_keeps_going_once_the_crown_is_out_of_reach(self, ordered):
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)  # the crown is out of reach from here on
+        continuous = ordered.task(TaskType.CHATTASK)
+        ordered.rows[str(continuous.task_id)][CHALLENGER] = TrainingStatus.TRAINING.value  # started before that was known
+
+        turn = await ordered.turn()
+
+        assert [task.task_type for task in turn.in_flight] == [TaskType.CHATTASK] and turn.closes_early
+        assert not await ordered.held(TaskType.CHATTASK, CHALLENGER)
+        assert await ordered.held(TaskType.GRPOTASK, CHALLENGER)
+
+    async def test_the_big_task_plays_once_the_first_three_are_scored(self, ordered):
+        for task_type in (TaskType.DPOTASK, TaskType.CHATTASK, TaskType.GRPOTASK):
+            ordered.play(task_type, WIN)
+
+        await ordered.cup.advance()  # the round completed on its three tasks: the big task is created as before
+
+        assert _types(ordered.cup.created).count(TaskType.INSTRUCTTEXTTASK) == 1
+        big = ordered.task(TaskType.INSTRUCTTEXTTASK)
+        big.status = TaskStatus.TRAINING
+        ordered.rows[str(big.task_id)] = {BOSS: TrainingStatus.PENDING.value, CHALLENGER: TrainingStatus.PENDING.value}
+        for hotkey in (BOSS, CHALLENGER):
+            assert not await ordered.held(TaskType.INSTRUCTTEXTTASK, hotkey)
+
+
+class TestTheBossRoundStopsOnceTheBossIsSafe:
+    @pytest.fixture
+    async def ordered(self, cup, monkeypatch) -> OrderedRound:
+        cup.earlier_rounds([(BOSS_SCORE, WIN)] * 3)
+        await cup.start_boss_round()
+        cup.assign_everything()
+        return OrderedRound(cup, monkeypatch)
+
+    async def stop_after_dpo(self, ordered) -> tuple[SimpleNamespace, SimpleNamespace]:
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        return ordered.task(TaskType.CHATTASK), ordered.task(TaskType.GRPOTASK)
+
+    async def test_a_lost_dpo_closes_the_unstarted_tasks_as_success_and_deletes_nothing(self, ordered):
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER) and await ordered.held(TaskType.GRPOTASK, BOSS)
+
+        continuous, grpo = await self.stop_after_dpo(ordered)
+
+        assert ordered.updated == [(str(continuous.task_id), TaskStatus.SUCCESS), (str(grpo.task_id), TaskStatus.SUCCESS)]
+        assert len(ordered.boss_round_tasks) == 3  # every task keeps its slot, its nodes and its rows
+        assert ordered.rows[str(continuous.task_id)] == {
+            BOSS: TrainingStatus.SUCCESS.value,
+            CHALLENGER: TrainingStatus.PENDING.value,
+        }
+        assert ordered.rows[str(grpo.task_id)] == {BOSS: TrainingStatus.PENDING.value, CHALLENGER: TrainingStatus.PENDING.value}
+
+    async def test_the_rows_of_a_closed_task_are_never_dispatched(self, ordered):
+        await self.stop_after_dpo(ordered)
+
+        for task_type in (TaskType.CHATTASK, TaskType.GRPOTASK):
+            for hotkey in (BOSS, CHALLENGER):
+                assert await ordered.held(task_type, hotkey)
+
+    async def test_the_round_is_complete_and_a_closed_task_is_neither_a_win_nor_a_loss(self, ordered):
+        await self.stop_after_dpo(ordered)
+        cup = ordered.cup
+
+        assert await tm.check_if_round_is_completed(ordered.active_round, cup.config)  # every task now completes as usual
+        head_to_heads = await rr.challenger_head_to_heads(
+            cup.tournament, CHALLENGER, cup.round_tasks(cup.final_round.round_id), None
+        )
+        assert [result.task_type for result in head_to_heads.boss_round] == [TaskType.DPOTASK]
+        assert (await rr.get_round_winners(cup.final_round, None, cup.config)).winners == [BOSS]
+
+    async def test_a_closed_task_is_left_out_even_when_the_challenger_would_otherwise_win_it_by_default(self, ordered):
+        continuous, grpo = await self.stop_after_dpo(ordered)
+        ordered.cup.score(grpo, None, WIN)  # a stray result on a closed task changes nothing: nobody played it
+
+        head_to_heads = await rr.challenger_head_to_heads(
+            ordered.cup.tournament, CHALLENGER, ordered.cup.round_tasks(ordered.cup.final_round.round_id), None
+        )
+
+        assert [result.task_type for result in head_to_heads.boss_round] == [TaskType.DPOTASK]
+
+    async def test_the_stopped_round_completes_with_the_boss_retained_and_no_big_task(self, ordered):
+        await self.stop_after_dpo(ordered)
+        cup = ordered.cup
+
+        await cup.advance()
+
+        assert _types(cup.created).count(TaskType.INSTRUCTTEXTTASK) == 0
+        assert cup.status_updates == []
+        assert cup.placements == [(TID, BOSS, CHALLENGER, RUNNER_UP)]
+        # only the task played is persisted; the lineage is carried from the boss's own run on the seed closed unplayed
+        assert [str(call["task_id"]) for call in cup.persisted] == [str(ordered.task(TaskType.DPOTASK).task_id)]
+        assert cup.carried == [(LINEAGE, "boss/continuous-output", cup.final_round.round_id, str(cup.seed.task_id))]
+
+    async def test_a_lost_continuous_task_stops_the_round_before_grpo(self, ordered):
+        ordered.play(TaskType.DPOTASK, WIN)
+        ordered.play(TaskType.CHATTASK, BEHIND_OVER)
+        grpo = ordered.task(TaskType.GRPOTASK)
+
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        await ordered.cup.advance()
+
+        assert ordered.updated == [(str(grpo.task_id), TaskStatus.SUCCESS)]
+        assert ordered.cup.placements == [(TID, BOSS, CHALLENGER, RUNNER_UP)]
+        assert _types(ordered.cup.created).count(TaskType.INSTRUCTTEXTTASK) == 0
+        assert ordered.cup.carried == [
+            (LINEAGE, "lowest/loss-repo", ordered.cup.final_round.round_id, str(ordered.cup.seed.task_id))
+        ]
+
+    @pytest.mark.parametrize("boss_row, evaluation", [("pending", None), ("training", None), ("success", "evaluating")])
+    async def test_the_close_waits_for_the_bosss_continuous_run_to_be_trained_and_evaluated(self, ordered, boss_row, evaluation):
+        seed_id = str(ordered.cup.seed.task_id)
+        ordered.rows[seed_id][BOSS] = boss_row
+        ordered.boss_evaluation = evaluation
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert ordered.updated == []
+        assert await ordered.held(TaskType.GRPOTASK, BOSS)  # nothing else starts meanwhile
+
+        ordered.rows[seed_id][BOSS], ordered.boss_evaluation = TrainingStatus.SUCCESS.value, "success"
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        await ordered.cup.advance()
+        assert ordered.cup.carried == [
+            (LINEAGE, "boss/continuous-output", ordered.cup.final_round.round_id, seed_id)
+        ]
+
+    async def test_a_failed_boss_run_on_the_seed_does_not_hold_the_close(self, ordered):
+        ordered.rows[str(ordered.cup.seed.task_id)][BOSS] = TrainingStatus.FAILURE.value
+        ordered.boss_evaluation = None
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+
+    async def test_a_task_that_moved_on_is_not_closed_and_the_round_is_rechecked(self, ordered):
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+        grpo = ordered.task(TaskType.GRPOTASK)
+        grpo.status = TaskStatus.PREEVALUATION  # moved on since its rows were read: not a status a close acts on
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert grpo.status == TaskStatus.PREEVALUATION
+
+    async def test_a_possible_crown_plays_on(self, ordered):
+        ordered.play(TaskType.DPOTASK, BEHIND_SLIGHT)  # one non-win within the larger allowance: still within reach
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert ordered.updated == []
+        assert not await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+    async def test_a_task_still_in_prep_holds_every_release_until_its_hours_are_known(self, ordered):
+        ordered.play(TaskType.DPOTASK, WIN)
+        grpo = ordered.task(TaskType.GRPOTASK)
+        grpo.status = TaskStatus.PREPARING_DATA  # a replacement still in prep: its GPU hours are unknown
+
+        assert (await ordered.turn()).next_task is None
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+        grpo.status = TaskStatus.TRAINING
+        assert not await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+    async def test_tasks_already_running_at_deploy_keep_running_and_the_rest_waits_for_both(self, ordered):
+        for task_type in (TaskType.DPOTASK, TaskType.GRPOTASK):
+            ordered.rows[str(ordered.task(task_type).task_id)][CHALLENGER] = TrainingStatus.TRAINING.value
+
+        for hotkey in (BOSS, CHALLENGER):
+            assert not await ordered.held(TaskType.DPOTASK, hotkey) and not await ordered.held(TaskType.GRPOTASK, hotkey)
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+        ordered.play(TaskType.DPOTASK, WIN)
+        assert await ordered.held(TaskType.CHATTASK, CHALLENGER)  # GRPO is still in flight
+        ordered.play(TaskType.GRPOTASK, WIN)
+        assert not await ordered.held(TaskType.CHATTASK, CHALLENGER)
+
+    async def test_a_task_in_flight_when_the_crown_goes_out_of_reach_is_scored_but_cannot_bring_it_back(self, ordered):
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+        continuous = ordered.task(TaskType.CHATTASK)
+        ordered.rows[str(continuous.task_id)][CHALLENGER] = TrainingStatus.TRAINING.value
+        grpo = ordered.task(TaskType.GRPOTASK)
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert ordered.updated == [(str(grpo.task_id), TaskStatus.SUCCESS)]  # closed; the running task is left alone
+
+        ordered.play(TaskType.CHATTASK, WIN)  # its result is recorded as usual
+        assert await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        head_to_heads = await rr.challenger_head_to_heads(
+            ordered.cup.tournament, CHALLENGER, ordered.cup.round_tasks(ordered.cup.final_round.round_id), None
+        )
+        assert sorted(result.task_type.value for result in head_to_heads.boss_round) == sorted(
+            [TaskType.DPOTASK.value, TaskType.CHATTASK.value]
+        )
+        await ordered.cup.advance()
+        assert ordered.cup.placements == [(TID, BOSS, CHALLENGER, RUNNER_UP)]
+        assert _types(ordered.cup.created).count(TaskType.INSTRUCTTEXTTASK) == 0
+
+    async def test_a_round_with_a_task_in_flight_is_not_stopped(self, ordered):
+        ordered.play(TaskType.DPOTASK, WIN)
+        ordered.rows[str(ordered.task(TaskType.CHATTASK).task_id)][CHALLENGER] = TrainingStatus.TRAINING.value
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert ordered.updated == []
+
+
+class TestOtherRoundsAreNotOrdered:
+    @pytest.fixture
+    async def ordered(self, cup, monkeypatch) -> OrderedRound:
+        cup.earlier_rounds([(BOSS_SCORE, WIN)] * 3)
+        await cup.start_boss_round()
+        cup.assign_everything()
+        return OrderedRound(cup, monkeypatch)
+
+    async def test_an_unseeded_text_boss_round_is_never_held_or_stopped(self, ordered):
+        ordered.cup.seeded = False
+        ordered.play(TaskType.DPOTASK, BEHIND_OVER)
+
+        assert not await tm.check_if_round_is_completed(ordered.active_round, ordered.cup.config)
+        assert ordered.updated == []
+        assert not await ordered.held(TaskType.GRPOTASK, CHALLENGER)
+
+    async def test_rows_of_rounds_one_to_three_are_never_held(self, ordered):
+        round_one = ordered.cup.round_tasks(f"{TID}_round_001")[0]
+        row = SimpleNamespace(
+            task=SimpleNamespace(task_id=round_one.task_id, task_type=TaskType.INSTRUCTTEXTTASK), hotkey=CHALLENGER, priority=2
+        )
+
+        assert not await orchestrator.BossRoundOrderHold(ordered.cup.config).holds_in(row, TID)

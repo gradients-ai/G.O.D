@@ -10,6 +10,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | --- | --- |
 | `benchmark_utils.py` | Benchmark task copies for a tournament winner. |
 | `boss_head_to_heads.py` | Place bonuses: the stored head-to-heads against the boss of the miners in 2nd and 3rd place. |
+| `boss_round_order.py` | The boss round's play order, one task at a time, and its early close, as pure functions ([Boss round order](#boss-round-order)). |
 | `boss_rank_shares.py` | Per-contender rule: each paid contender's average rank against the boss's. |
 | `brackets.py` | Bracket creation and advancement helpers. |
 | `chaining.py` | Read-only helpers for chained compression tasks (`upstream_task_id`). |
@@ -161,6 +162,18 @@ For a fixed compression task scored on two GPU SKUs, the challenger's per-exampl
 Every one of rounds 1-3 runs in full. The rounds decide second and third place, and each round's task is one of the crown's head-to-heads, so a round is played even with one miner left. The crown is checked once the round-3 cut leaves the challenger. The rule is applied to its three head-to-heads, with the four boss-round tasks counted as wins. If the crown is out of reach, no boss round is created and the tournament ends with the boss retained.
 
 In the text boss round the big task runs last. It is created only if the crown is in reach after the continuous, GRPO and DPO tasks.
+
+### Boss round order
+
+The boss round of every tournament on the round plan (text, image and compression) plays its tasks one at a time (`boss_round_order.py`, `orchestrator.BossRoundOrderHold`, `tournament_manager._close_boss_round_early`).
+
+- **Order.** From the least to the most GPU hours: `hours_to_complete` times the GPUs the task needs (`gpu_requirements.get_task_gpu_requirement`, the figure the scheduler dispatches on). Ties go by task type, then task id. The text big task is created only after the other three are scored, so it plays last.
+- **Unknown hours.** A task's GPU hours are known once its prep is done (status `looking_for_nodes` or later). While any unstarted task is still in prep, nothing new is released, so a task is never overtaken by a heavier one.
+- **One at a time.** A task is in flight once a player's run on it has begun, until it is scored. The next task is released, for both players, only when nothing is in flight. The text boss's run on its continuous seed, made at tournament start, does not count and is never held.
+- **Scored.** A task is scored when the round's completion check would count it complete, read without side effects (`round_results.boss_round_task_scored`): `success`, which is set only once every player's training is over and every evaluation is finalised (compression: quality scores written against the bf16 references), and not waiting for a review of a majority of failed trainings. A compression boss-round seed also counts once the boss's side alone died, or the boss's entry failed.
+- **Extra releases.** A round with a task in flight may release its next task too only when the free trainer GPUs fit that task, and every tournament that is not completed or cancelled is in its boss round with a task in flight or none left to start.
+- **Stop.** While a task is unstarted, the crown rule is applied to rounds 1-3 and the boss-round tasks scored so far, every undecided task counted as a win. If the crown is out of reach, every unstarted task is set to `success`, unplayed, in one statement that applies only from a status before training starts. Nothing is deleted; the pending rows of a closed task are never fetched. A text continuous seed is closed only once the boss's run on it is trained and evaluated, so its lineage can still be carried forward. A task already in flight keeps running and is scored as usual. Its result cannot bring the crown back, because a further result can only add a non-win. The round completes once nothing is in flight, with the boss retained.
+- **Unplayed tasks.** A boss-round task nobody played is left out of the head-to-heads, so it is neither a win nor a loss for the crown, the stored per-task winners or the 2nd and 3rd place bonuses.
 
 ### Placements
 

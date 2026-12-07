@@ -300,6 +300,7 @@ class TestSchedulingWaitsForTheReference:
         )
         monkeypatch.setattr(orchestrator, "get_tournament_id_by_task_id", AsyncMock(return_value="tourn"))
         monkeypatch.setattr(orchestrator.seeds_sql, "get_latest_seed_tasks", AsyncMock(return_value=[]))
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=None))
         monkeypatch.setattr(
             orchestrator,
             "training_ranks",

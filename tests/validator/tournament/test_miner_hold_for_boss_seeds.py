@@ -6,6 +6,9 @@ stops holding once the boss's row on it is training or finished (or failed with 
 `training`, it is past its time bound, or its tournament is decided; it holds again while a run a trainer gave back waits
 for its next attempt. Held rows do not count towards the pending-queue thresholds, so the seed tasks they wait for still
 reach training.
+
+The rows of a boss round are also held, the boss's included, until their task's turn in the round's order
+(BossRoundOrderHold); the boss's upfront run on a text seed never is.
 """
 
 import uuid
@@ -26,12 +29,18 @@ from tests.validator.tournament.test_quant_scheduling_isolation import Schedulin
 from tests.validator.tournament.test_quant_scheduling_isolation import _row
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tournament import orchestrator
+from validator.tournament.boss_round_order import BossRoundTask
+from validator.tournament.boss_round_order import BossRoundTurn
+from validator.tournament.models import GpuRequirement
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainingStatus
+
+
+REAL_GET_TOURNAMENT_TRAINING_TASKS = orchestrator.tournament_sql.get_tournament_training_tasks
 
 
 TID = "tourn_text"
@@ -514,3 +523,295 @@ class TestTheFetchCycle:
         await dispatch.run()
 
         assert self.benchmark_passes == 0
+
+
+class FakeTrainingsDb:
+    """A database whose training-row query returns every row given; the rows' tasks are loaded as given."""
+
+    def __init__(self, rows: list[SimpleNamespace]) -> None:
+        self.rows = rows
+
+    async def connection(self):
+        rows = self.rows
+
+        class Connection:
+            async def fetch(self, query, status):
+                return rows
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return Connection()
+
+
+class TestRowsOfAClosedTask:
+    """A pending row whose task is SUCCESS (closed unplayed by a boss round that stopped early) is never fetched, so it
+    cannot fill the pending queues."""
+
+    @pytest.fixture(autouse=True)
+    def trainings(self, monkeypatch):
+        async def as_loaded(results, _db, _connection):
+            return list(results)
+
+        monkeypatch.setattr(orchestrator.tournament_sql, "_trainings_from_rows", as_loaded)
+
+    @staticmethod
+    def _rows(count: int, status: TaskStatus) -> list[SimpleNamespace]:
+        rows = [_row(TaskType.GRPOTASK, f"5Miner{i}") for i in range(count)]
+        for row in rows:
+            row.task.status = status
+        return rows
+
+    async def test_pending_rows_of_a_success_task_are_left_out(self):
+        closed, live = self._rows(3, TaskStatus.SUCCESS), self._rows(1, TaskStatus.TRAINING)
+
+        fetched = await REAL_GET_TOURNAMENT_TRAINING_TASKS(FakeTrainingsDb(closed + live), TrainingStatus.PENDING)
+
+        assert fetched == live
+
+    async def test_rows_in_any_other_training_status_are_all_fetched(self):
+        rows = self._rows(2, TaskStatus.SUCCESS)
+
+        assert await REAL_GET_TOURNAMENT_TRAINING_TASKS(FakeTrainingsDb(rows), TrainingStatus.TRAINING) == rows
+
+    @pytest.fixture
+    def dispatch(self, monkeypatch, scheduling) -> Dispatch:
+        dispatch = Dispatch(monkeypatch)
+        self.benchmark_passes = 0
+
+        async def process(tasks, config, priority):
+            if priority == 2:
+                dispatch.processed.append((list(tasks), priority))
+            elif priority == 3:
+                self.benchmark_passes += 1
+
+        monkeypatch.setattr(orchestrator, "_process_tasks_for_training", process)
+        return dispatch
+
+    async def test_closed_tasks_never_starve_text_or_benchmark_tasks(self, dispatch, monkeypatch):
+        closed = self._rows(20, TaskStatus.SUCCESS)
+        for row in closed:
+            dispatch.types[str(row.task.task_id)] = TournamentType.TEXT
+        monkeypatch.setattr(
+            orchestrator.tournament_sql,
+            "get_tournament_training_tasks",
+            lambda _db, status: REAL_GET_TOURNAMENT_TRAINING_TASKS(FakeTrainingsDb(closed), status),
+        )
+        waiting = dispatch.task(TaskType.INSTRUCTTEXTTASK, TournamentType.TEXT)
+        dispatch.waiting = [waiting]
+
+        buckets = await dispatch.run()
+
+        assert buckets["text"] == [waiting]
+        assert self.benchmark_passes == 1
+
+
+ROUND_ID = f"{TID}_round_004"
+
+
+class BossRound:
+    """The tasks of a boss round as BossRoundOrderHold reads them, and the active tournaments it reads for an extra
+    release: one tournament, in its boss round, unless a test adds more."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.in_round: set[str] = set()
+        self.upfront: set[str] = set()
+        self.tasks: list[BossRoundTask] | None = []
+        self.possible: bool | None = True
+        self.turn_lookup = AsyncMock(side_effect=lambda *_: self.turn)
+        self.tournaments = [SimpleNamespace(tournament_id=TID)]
+        self.rounds = {TID: [SimpleNamespace(round_id=ROUND_ID, round_number=4, is_final_round=True)]}
+
+        async def tournament_task(task_id, _db):
+            return SimpleNamespace(round_id=ROUND_ID) if task_id in self.in_round else None
+
+        async def upfront(task_id, _db):
+            return task_id in self.upfront
+
+        async def tournaments_with_status(status, _db):
+            return self.tournaments if status == TournamentStatus.ACTIVE else []
+
+        async def rounds_of(tournament_id, _db):
+            return self.rounds.get(tournament_id, [])
+
+        monkeypatch.setattr(orchestrator, "get_tournament_id_by_task_id", AsyncMock(return_value=TID))
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", tournament_task)
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournaments_with_status", tournaments_with_status)
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_rounds", rounds_of)
+        monkeypatch.setattr(orchestrator, "boss_run_made_upfront", upfront)
+        monkeypatch.setattr(orchestrator, "boss_round_turn_of", self.turn_lookup)
+
+    @property
+    def turn(self) -> BossRoundTurn | None:
+        if self.tasks is None:
+            return None
+        return BossRoundTurn(round_id=ROUND_ID, tasks=self.tasks, can_still_be_crowned=self.possible)
+
+    def row(
+        self, task_type: TaskType, hotkey: str = "5Miner", hours: float = 2.0, started: bool = False, upfront: bool = False
+    ) -> SimpleNamespace:
+        """A pending row of a new boss-round task."""
+        row = _row(task_type, hotkey)
+        row.task.status = TaskStatus.TRAINING
+        task_id = str(row.task.task_id)
+        self.in_round.add(task_id)
+        if upfront:
+            self.upfront.add(task_id)
+        self.tasks.append(
+            BossRoundTask(
+                task_id=task_id,
+                task_type=task_type,
+                scored=False,
+                started=started,
+                gpu_requirement=GpuRequirement.H100_1X,
+                hours_to_complete=hours,
+            )
+        )
+        return row
+
+    @staticmethod
+    def second_row(row: SimpleNamespace, hotkey: str) -> SimpleNamespace:
+        """The other player's row on the same task."""
+        other = _row(row.task.task_type, hotkey)
+        other.task = row.task
+        return other
+
+
+class TestBossRoundOrder:
+    """The rows of a boss round wait for their task's turn (BossRoundOrderHold), the boss's rows included."""
+
+    @pytest.fixture(autouse=True)
+    def boss_round(self, scheduling, monkeypatch):
+        self.round = BossRound(monkeypatch)
+
+    async def test_only_the_least_gpu_hours_task_is_dispatched_for_both_players(self, scheduling):
+        light_boss = self.round.row(TaskType.DPOTASK, EMISSION_BURN_HOTKEY, hours=1.0)
+        light_miner = self.round.second_row(light_boss, "5Miner")
+        heavy_boss = self.round.row(TaskType.GRPOTASK, EMISSION_BURN_HOTKEY, hours=5.0)
+        heavy_miner = self.round.second_row(heavy_boss, "5Miner")
+
+        all_held = await orchestrator.schedule_tasks_for_training([heavy_boss, heavy_miner, light_boss, light_miner], CONFIG)
+
+        assert scheduling.built == [light_boss.task.task_id, light_boss.task.task_id]
+        assert not all_held
+        self.round.turn_lookup.assert_awaited_once()  # one lookup per round per cycle
+
+    async def test_the_bosss_upfront_run_on_a_seed_is_never_held(self, scheduling):
+        self.round.row(TaskType.DPOTASK, hours=1.0)
+        boss_seed_row = self.round.row(TaskType.CHATTASK, EMISSION_BURN_HOTKEY, hours=4.0, upfront=True)
+        miner_seed_row = self.round.second_row(boss_seed_row, "5Miner")
+
+        await orchestrator.schedule_tasks_for_training([miner_seed_row, boss_seed_row], CONFIG)
+
+        assert scheduling.built == [boss_seed_row.task.task_id]
+
+    async def test_a_cycle_holding_every_row_does_no_gpu_lookup_and_waits(self, scheduling, caplog):
+        self.round.possible = False
+        pending = [self.round.row(TaskType.CHATTASK), self.round.row(TaskType.GRPOTASK, EMISSION_BURN_HOTKEY)]
+
+        with caplog.at_level("INFO"):
+            all_held = await orchestrator.schedule_tasks_for_training(pending, CONFIG)
+
+        assert all_held and scheduling.built == []
+        orchestrator._check_suitable_gpus.assert_not_awaited()
+        orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
+        assert "Held 2 boss-round training row(s)" in caplog.text
+
+    async def test_the_rows_of_a_task_closed_unplayed_are_never_dispatched_or_failed(self, scheduling):
+        closed_miner = self.round.row(TaskType.GRPOTASK)
+        closed_boss_seed = self.round.row(TaskType.CHATTASK, EMISSION_BURN_HOTKEY, upfront=True)
+        closed_miner.training_repo = None  # would otherwise be failed for having no repository
+        closed_miner.n_training_attempts = 99  # or for its attempts
+        self.round.tasks = [task.model_copy(update={"scored": True}) for task in self.round.tasks]
+        for row in (closed_miner, closed_boss_seed):
+            row.task.status = TaskStatus.SUCCESS
+
+        all_held = await orchestrator.schedule_tasks_for_training([closed_miner, closed_boss_seed], CONFIG)
+
+        assert all_held and scheduling.built == []
+        orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
+
+    async def test_a_started_task_keeps_dispatching_its_rows_and_holds_the_next(self, scheduling):
+        given_back = self.round.row(TaskType.CHATTASK, hours=9.0, started=True)
+        lighter = self.round.row(TaskType.DPOTASK, hours=1.0)
+        self.round.tournaments.append(SimpleNamespace(tournament_id=OTHER_TID))  # not in its boss round: no extra release
+
+        await orchestrator.schedule_tasks_for_training([lighter, given_back], CONFIG)
+
+        assert scheduling.built == [given_back.task.task_id]
+
+    async def test_nothing_is_released_while_an_unstarted_tasks_hours_are_unknown(self, scheduling):
+        light = self.round.row(TaskType.DPOTASK, hours=1.0)
+        self.round.row(TaskType.GRPOTASK)
+        self.round.tasks[1] = self.round.tasks[1].model_copy(update={"gpu_requirement": None, "hours_to_complete": None})
+
+        assert await orchestrator.schedule_tasks_for_training([light], CONFIG)
+        assert scheduling.built == []
+
+    async def test_rows_outside_a_boss_round_and_benchmark_rows_are_not_looked_up(self, scheduling):
+        outside = _row(TaskType.GRPOTASK)
+        benchmark = self.round.row(TaskType.GRPOTASK)
+        benchmark.priority = 3
+
+        await orchestrator.schedule_tasks_for_training([outside, benchmark], CONFIG)
+
+        assert len(scheduling.built) == 2
+        self.round.turn_lookup.assert_not_awaited()
+
+    async def test_a_round_that_is_not_played_in_order_holds_nothing(self, scheduling):
+        rows = [self.round.row(TaskType.GRPOTASK), self.round.row(TaskType.CHATTASK)]
+        self.round.tasks = None
+
+        await orchestrator.schedule_tasks_for_training(rows, CONFIG)
+
+        assert len(scheduling.built) == 2
+
+    async def test_a_round_whose_turn_cannot_be_read_holds_its_rows_and_the_cycle_goes_on(self, scheduling):
+        self.round.turn_lookup.side_effect = ValueError("round 2 holds 0 task(s)")
+        held, organic = self.round.row(TaskType.DPOTASK), _row(TaskType.INSTRUCTTEXTTASK)
+        orchestrator.get_tournament_id_by_task_id.side_effect = lambda task_id, _db: (
+            TID if str(task_id) == str(held.task.task_id) else None
+        )
+
+        await orchestrator.schedule_tasks_for_training([held, organic], CONFIG)
+
+        assert scheduling.built == [organic.task.task_id]
+
+
+class TestExtraRelease:
+    """A round with a task in flight releases its next task too only when every active tournament is in its boss round
+    with a task in flight (or none left to start) and the free GPUs fit that task."""
+
+    @pytest.fixture(autouse=True)
+    def rounds(self, scheduling, monkeypatch):
+        self.round = BossRound(monkeypatch)
+        self.in_flight = self.round.row(TaskType.DPOTASK, hours=1.0, started=True)
+        self.next = self.round.row(TaskType.GRPOTASK, hours=3.0)
+        self.last = self.round.row(TaskType.CHATTASK, hours=8.0)
+
+    async def test_every_tournament_in_its_boss_round_with_free_gpus_releases_the_next_task_only(self, scheduling):
+        await orchestrator.schedule_tasks_for_training([self.last, self.next], CONFIG)
+
+        assert scheduling.built == [self.next.task.task_id]
+
+    async def test_a_tournament_not_in_its_boss_round_allows_no_extra_release(self, scheduling):
+        self.round.tournaments.append(SimpleNamespace(tournament_id=OTHER_TID))
+        self.round.rounds[OTHER_TID] = [SimpleNamespace(round_id="other_round_002", round_number=2, is_final_round=False)]
+
+        assert await orchestrator.schedule_tasks_for_training([self.next], CONFIG)
+        assert scheduling.built == []
+
+    async def test_no_free_gpus_allow_no_extra_release(self, scheduling):
+        orchestrator._check_suitable_gpus.return_value = None
+
+        assert await orchestrator.schedule_tasks_for_training([self.next], CONFIG)
+        assert scheduling.built == []
+
+    async def test_an_impossible_crown_allows_no_extra_release(self, scheduling):
+        self.round.possible = False
+
+        assert await orchestrator.schedule_tasks_for_training([self.next], CONFIG)
+        assert scheduling.built == []
