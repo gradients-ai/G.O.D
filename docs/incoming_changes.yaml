@@ -157,21 +157,19 @@ changes:
     shipped_on: null
 
   - id: fixed-vllm-quant-types
-    title: More fixed quantisation formats
+    title: More 2-bit and 3-bit fixed quantisation formats
     summary: >-
-      The fixed compression track adds more quantisation formats that vLLM can serve, alongside the current
-      W2 and W3 integer formats. From this date each fixed-track task's format is drawn at random from the list
-      in every round, with no format repeated within a tournament until every format on the list has been used.
-      A submission must be in the requested format and load and run in vLLM to be scored. The list is set by a
-      study of which formats vLLM runs with optimised kernels on H100 (Hopper) GPUs. Standard 4-bit and 8-bit
-      formats are not on the list, because they leave little room to tell submissions apart. Specialised
-      formats being explored include 4-bit integer weights with FP8 activations (W4A8), 4-bit floating-point
-      weights (MXFP4, NVFP4, which run as weight-only formats on H100), and mixed precision per layer. Formats,
-      group sizes and layouts are confirmed here as the study completes, and each is tested further before it
-      is added to the validator.
+      The fixed compression track adds more 2-bit and 3-bit integer layouts: integer weights with bf16 activations
+      at more group sizes, with symmetric and asymmetric options. The list is 2-bit asymmetric with group size 128,
+      2-bit asymmetric g64, 2-bit symmetric g64, 2-bit asymmetric g32, 3-bit asymmetric g128 and 3-bit symmetric
+      g128. Each fixed-track task's format is drawn at random from the list in every round, with no format repeated
+      within a tournament until every format on the list has been used. A submission must be in the requested
+      format and load and run in vLLM to be scored. 4-bit and wider formats are not on the list, because they lose
+      so little quality that they leave little room to tell submissions apart.
     why: >-
-      Compressed models are served with vLLM, so the formats that matter are the ones it runs efficiently.
-      Covering more of them makes the fixed track reward compression that can be deployed directly.
+      Compressed models are served with vLLM, so the formats that matter are the ones it runs efficiently. Low-bit
+      integer layouts are where compression methods differ most, and covering more of them makes the fixed track
+      reward compression that can be deployed directly.
     areas: [compression]
     status: planned
     date: 2026-12-14
@@ -244,6 +242,26 @@ changes:
     miner_action: >-
       Nothing yet. Pipelines that compete on these tasks will need to choose a format per layer within the budget;
       each task's published spec lists the allowed formats and the budget.
+    prs: []
+    docs: []
+    shipped_on: null
+
+  - id: fixed-fp4-formats
+    title: 4-bit floating-point formats in the fixed track
+    summary: >-
+      The fixed compression track may add two 4-bit floating-point weight-only formats: MXFP4 with group size 32
+      and NVFP4 with group size 16. vLLM serves both on H100 (Hopper) GPUs through its Marlin kernels, with bf16
+      activations. They are added to the fixed-track list only if testing confirms that they score reproducibly and
+      leave room to tell submissions apart.
+    why: >-
+      MXFP4 and NVFP4 are widely used for deploying compressed models. If they separate submissions well, adding
+      them makes the fixed track reward compression in formats that are served in practice.
+    areas: [compression]
+    status: planned
+    date: 2027-01-04
+    miner_action: >-
+      Nothing yet. If the formats are added, pipelines will need to produce MXFP4 and NVFP4 weights in the layout
+      vLLM expects and check that each output loads and serves in vLLM.
     prs: []
     docs: []
     shipped_on: null
