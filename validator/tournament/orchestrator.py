@@ -92,6 +92,7 @@ from validator.tasks.synthetics.scheduler import quant_hours_after_prep
 from validator.tasks.synthetics.scheduler import quant_training_hours
 from validator.tournament import chaining
 from validator.tournament import quant_sources
+from validator.tournament.crown import TextBossRoundTurn
 from validator.tournament.gpu_requirements import get_task_gpu_requirement
 from validator.tournament.image_builds import ImageGate
 from validator.tournament.image_builds import image_for_training
@@ -118,6 +119,7 @@ from validator.tournament.notifications import notify_quant_decode_infra_error
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.quant_reference import reference_hotkey_for
 from validator.tournament.quant_reference_prepass import measure_quant_references_cycle
+from validator.tournament.round_results import text_boss_round_turn_of
 from validator.tournament.seed_tasks import INSTRUCT_INPUT_SEED_ROLES
 from validator.tournament.seed_tasks import NON_SEED_TRAINING_RANK
 from validator.tournament.seed_tasks import SEED_ADAPTER_MERGE_COOLDOWN_BASE_SECONDS
@@ -860,6 +862,48 @@ class BossSeedHold:
         return bool(self._seeds[tournament_id])
 
 
+class BossRoundOrderHold:
+    """Which pending training rows of a seeded text boss round wait for their task's turn, as seen by one cycle (one turn
+    lookup per round).
+
+    The round's tasks are played one at a time in TEXT_BOSS_ROUND_TASK_ORDER: a row is held unless its task is the next one
+    and has started already or the challenger can still be crowned on what is scored so far (TextBossRoundTurn.releases).
+    The boss's and the challenger's rows are held alike. Never held: the boss's row on a seed (its run at tournament start),
+    benchmark rows, organic rows and the rows of every other round and tournament.
+    """
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._turns: dict[str, TextBossRoundTurn | None] = {}
+        self.held_round_ids: set[str] = set()
+
+    async def holds_in(self, row: TournamentTaskTraining, tournament_id: str | None) -> bool:
+        if not tournament_id or row.priority == _BENCHMARK_TRAINING_PRIORITY:
+            return False
+        if row.task.task_type not in cst.TEXT_BOSS_ROUND_TASK_ORDER:
+            return False
+        task_id = str(row.task.task_id)
+        tournament_task = await tournament_sql.get_tournament_task_by_task_id(task_id, self._config.psql_db)
+        if tournament_task is None:
+            return False
+        round_id = tournament_task.round_id
+        if round_id not in self._turns:
+            try:
+                self._turns[round_id] = await text_boss_round_turn_of(tournament_id, round_id, self._config.psql_db)
+            except Exception as e:
+                # A round whose results cannot be read (a data fault the round's advance reports too) must not stop the
+                # cycle for every other row: its rows wait, with a turn that releases nothing.
+                logger.error(f"Boss round {round_id}: its turn could not be read ({e}); its rows wait", exc_info=True)
+                self._turns[round_id] = TextBossRoundTurn(next_task_type=None, started=False)
+        turn = self._turns[round_id]
+        if turn is None or turn.releases(row.task.task_type):
+            return False
+        if row.hotkey == EMISSION_BURN_HOTKEY and await seeds_sql.get_seed_task_by_task_id(task_id, self._config.psql_db):
+            return False
+        self.held_round_ids.add(round_id)
+        return True
+
+
 def _is_quant_tournament_row(row_rank: int, task: AnyTypeRawTask) -> bool:
     """Whether a training row belongs to a quant tournament: a quant task, or an input seed task (an instruct task only a
     quant tournament has, and the rows whose rank is not the ordinary one)."""
@@ -873,9 +917,10 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
 
     A miner row (any hotkey but the boss's) of a tournament is held until the boss is training every text seed of that
     tournament (BossSeedHold); the boss's rows, benchmark rows and the rows of other tournaments and of organic tasks are not.
+    A row of a seeded text boss round is held until its task's turn (BossRoundOrderHold).
 
-    Returns True when every row was held (seeds waiting to be trained, no calibration set, no reference yet, or raising
-    while checked), so the caller waits before fetching them again.
+    Returns True when every row was held (seeds waiting to be trained, a boss-round task waiting for its turn, no
+    calibration set, no reference yet, or raising while checked), so the caller waits before fetching them again.
     """
     n_rows = len(pending_training_tasks)
     # Track failed attempts for this scheduling session
@@ -886,8 +931,10 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
     missing_calibration = []
     failing_quant_rows = []
     held_for_boss_seeds = []
+    held_for_their_turn = []
     waiting_for_image = []
     hold = BossSeedHold(config)
+    order = BossRoundOrderHold(config)
 
     # Rows are taken from the END of the list. Order them small input seed, large input seed, then every other row; the
     # rank is the task's, so every player's row on a task ties. The query returns newest first and the sort is stable, so
@@ -935,6 +982,10 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
 
             if await hold.holds_in(oldest_task_training, tournament_id):
                 held_for_boss_seeds.append(pending_training_tasks.pop())
+                continue
+
+            if await order.holds_in(oldest_task_training, tournament_id):
+                held_for_their_turn.append(pending_training_tasks.pop())
                 continue
 
             if task.task_type in QUANT_TASK_TYPES and not has_published_calibration(task):
@@ -1117,6 +1168,12 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
             f"tournament; not training yet: {awaiting}. They are checked again in the next cycle."
         )
 
+    if held_for_their_turn:
+        logger.info(
+            f"Held {len(held_for_their_turn)} boss-round training row(s) of round(s) {sorted(order.held_round_ids)} until "
+            f"their task's turn; they are checked again in the next cycle."
+        )
+
     if waiting_for_image:
         logger.info(
             f"Held {len(waiting_for_image)} training row(s) whose image is not built yet; they are checked again in the next "
@@ -1149,6 +1206,7 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
     logger.info(f"Completed scheduling cycle, {len(pending_training_tasks)} tasks remaining")
     held = (
         len(held_for_boss_seeds)
+        + len(held_for_their_turn)
         + len(missing_calibration)
         + len(waiting_for_reference)
         + len(failing_quant_rows)
@@ -3294,7 +3352,8 @@ async def _add_challenger_rows(seed_role: SeedRole, task: AnyTypeRawTask, config
     The boss (EMISSION_BURN_HOTKEY) never gets a row here: it has one from the task's move to TRAINING (a text seed's
     upfront run; a compression seed moves there only once its round attached it). A task still before TRAINING gets its
     rows when it moves there (_process_tasks_for_training), so this only adds rows to a task already past that (a player
-    assigned after the move); for an own-upstream task it also settles each player's starting model first.
+    assigned after the move); for an own-upstream task it also settles each player's starting model first. The challenger's
+    row on the continuous seed waits for that task's turn in the boss round (BossRoundOrderHold).
     """
     challengers = [
         node.hotkey

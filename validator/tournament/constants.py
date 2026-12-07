@@ -653,6 +653,12 @@ def round_plan(
 # belong to the boss round of a text tournament that has no seeds and are left as they are.
 TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES = (TaskType.GRPOTASK, TaskType.DPOTASK)
 
+# The order the tasks of a seeded text boss round are played in, one at a time: DPO, continuous (the round's only chat
+# task), GRPO, big (its only instruct task). No player's run on a task starts before the task ahead of it is scored, and
+# none starts once the challenger can no longer be crowned on what is scored so far. The boss's own run on the continuous
+# seed, made at tournament start, is not part of the order.
+TEXT_BOSS_ROUND_TASK_ORDER = (TaskType.DPOTASK, TaskType.CHATTASK, TaskType.GRPOTASK, TaskType.INSTRUCTTEXTTASK)
+
 # Relative slack on the "at least" and "at most" crown boundaries, so that scores exactly on a decimal boundary count as
 # meeting it despite floating-point rounding (a pair exactly 1% apart can compute as 0.99999999999999%).
 CROWN_BOUNDARY_RELATIVE_TOLERANCE = 1e-9

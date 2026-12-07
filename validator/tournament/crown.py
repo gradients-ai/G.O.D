@@ -12,6 +12,7 @@ allowance and the other within the larger one.
 """
 
 import math
+from collections.abc import Collection
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -89,6 +90,49 @@ class CrownVerdict(BaseModel):
     @property
     def crowned(self) -> bool:
         return self.crowned_if_complete and self.complete
+
+
+class TextBossRoundTurn(BaseModel):
+    """Where a seeded text boss round stands in TEXT_BOSS_ROUND_TASK_ORDER.
+
+    ``next_task_type`` is the type that plays next (next_boss_round_task), None once every type in the order is scored.
+    ``started`` is whether a player's run on it has begun (the boss's run on a seed, made at tournament start, does not
+    count). ``verdict`` is the crown rule on rounds 1-3 and the boss-round tasks scored so far; it is read only while there
+    is a decision to make (a next task not started yet), else None. ``unscored_task_ids`` are the round's tasks not scored
+    yet and ``unstarted_task_ids`` those of them nobody has started.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    next_task_type: TaskType | None
+    started: bool
+    verdict: CrownVerdict | None = None
+    unscored_task_ids: list[str] = []
+    unstarted_task_ids: list[str] = []
+
+    def releases(self, task_type: TaskType) -> bool:
+        """Whether runs on a task of this type may start: it is the next task, and it has started already or the challenger
+        can still be crowned."""
+        if task_type != self.next_task_type:
+            return False
+        return self.started or (self.verdict is not None and self.verdict.can_still_be_crowned)
+
+    @property
+    def closes_early(self) -> bool:
+        """Whether the round stops before its next task: one is still to play, nobody has started it and the challenger can
+        no longer be crowned."""
+        return (
+            self.next_task_type is not None
+            and not self.started
+            and self.verdict is not None
+            and not self.verdict.can_still_be_crowned
+        )
+
+
+def next_boss_round_task(order: tuple[TaskType, ...], scored: Collection[TaskType]) -> TaskType | None:
+    """The task type that plays next in a boss round played one task at a time in ``order``: the first not scored yet; None
+    once all of them are."""
+    return next((task_type for task_type in order if task_type not in scored), None)
 
 
 def is_valid_score(score: float | None) -> bool:

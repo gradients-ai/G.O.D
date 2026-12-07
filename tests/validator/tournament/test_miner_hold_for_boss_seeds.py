@@ -6,6 +6,9 @@ stops holding once the boss's row on it is training or finished (or failed with 
 `training`, it is past its time bound, or its tournament is decided; it holds again while a run a trainer gave back waits
 for its next attempt. Held rows do not count towards the pending-queue thresholds, so the seed tasks they wait for still
 reach training.
+
+The rows of a seeded text boss round are also held, the boss's included, until their task's turn in the round's order
+(BossRoundOrderHold); the boss's row on a seed never is.
 """
 
 import uuid
@@ -26,6 +29,8 @@ from tests.validator.tournament.test_quant_scheduling_isolation import Schedulin
 from tests.validator.tournament.test_quant_scheduling_isolation import _row
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tournament import orchestrator
+from validator.tournament.crown import CrownVerdict
+from validator.tournament.crown import TextBossRoundTurn
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentSeedTask
@@ -514,3 +519,109 @@ class TestTheFetchCycle:
         await dispatch.run()
 
         assert self.benchmark_passes == 0
+
+
+class TestBossRoundOrder:
+    """The rows of a seeded text boss round wait for their task's turn (BossRoundOrderHold), the boss's rows included."""
+
+    ROUND_ID = f"{TID}_round_004"
+
+    @pytest.fixture(autouse=True)
+    def boss_round(self, scheduling, monkeypatch):
+        self.in_round: set[str] = set()
+        self.seed_task_ids: set[str] = set()
+        self.turn = TextBossRoundTurn(next_task_type=TaskType.DPOTASK, started=False, verdict=self._verdict(True))
+        self.turn_lookup = AsyncMock(side_effect=lambda *_: self.turn)
+
+        async def tournament_task(task_id, _db):
+            return SimpleNamespace(round_id=self.ROUND_ID) if task_id in self.in_round else None
+
+        async def seed_of(task_id, _db):
+            return SimpleNamespace(role=SeedRole.TEXT_CONTINUOUS) if task_id in self.seed_task_ids else None
+
+        monkeypatch.setattr(orchestrator, "get_tournament_id_by_task_id", AsyncMock(return_value=TID))
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", tournament_task)
+        monkeypatch.setattr(orchestrator.seeds_sql, "get_seed_task_by_task_id", seed_of)
+        monkeypatch.setattr(orchestrator, "text_boss_round_turn_of", self.turn_lookup)
+
+    @staticmethod
+    def _verdict(possible: bool) -> CrownVerdict:
+        return CrownVerdict(crowned_if_complete=possible, non_wins=0 if possible else 3, decided=4, reason="test")
+
+    def _row(self, task_type: TaskType, hotkey: str = "5Miner", seed: bool = False) -> SimpleNamespace:
+        row = _row(task_type, hotkey)
+        self.in_round.add(str(row.task.task_id))
+        if seed:
+            self.seed_task_ids.add(str(row.task.task_id))
+        return row
+
+    async def test_only_the_next_tasks_rows_are_dispatched_for_both_players(self, scheduling):
+        dpo_boss, dpo_miner = self._row(TaskType.DPOTASK, EMISSION_BURN_HOTKEY), self._row(TaskType.DPOTASK)
+        grpo_boss, grpo_miner = self._row(TaskType.GRPOTASK, EMISSION_BURN_HOTKEY), self._row(TaskType.GRPOTASK)
+        continuous_miner = self._row(TaskType.CHATTASK, seed=True)
+
+        all_held = await orchestrator.schedule_tasks_for_training(
+            [grpo_boss, grpo_miner, continuous_miner, dpo_boss, dpo_miner], CONFIG
+        )
+
+        assert sorted(scheduling.built, key=str) == sorted([dpo_boss.task.task_id, dpo_miner.task.task_id], key=str)
+        assert not all_held
+        self.turn_lookup.assert_awaited_once()  # one lookup per round per cycle
+
+    async def test_the_bosss_row_on_a_seed_is_never_held(self, scheduling):
+        boss_seed_row = self._row(TaskType.CHATTASK, EMISSION_BURN_HOTKEY, seed=True)
+        miner_seed_row = self._row(TaskType.CHATTASK, seed=True)
+
+        await orchestrator.schedule_tasks_for_training([miner_seed_row, boss_seed_row], CONFIG)
+
+        assert scheduling.built == [boss_seed_row.task.task_id]
+
+    async def test_a_cycle_holding_every_row_does_no_gpu_lookup_and_waits(self, scheduling, caplog):
+        self.turn = TextBossRoundTurn(next_task_type=TaskType.CHATTASK, started=False, verdict=self._verdict(False))
+        pending = [self._row(TaskType.CHATTASK), self._row(TaskType.GRPOTASK, EMISSION_BURN_HOTKEY)]
+
+        with caplog.at_level("INFO"):
+            all_held = await orchestrator.schedule_tasks_for_training(pending, CONFIG)
+
+        assert all_held and scheduling.built == []
+        orchestrator._check_suitable_gpus.assert_not_awaited()
+        orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
+        assert "Held 2 boss-round training row(s)" in caplog.text
+
+    async def test_a_started_task_keeps_dispatching_its_rows(self, scheduling):
+        self.turn = TextBossRoundTurn(next_task_type=TaskType.CHATTASK, started=True)
+        given_back = self._row(TaskType.CHATTASK)
+
+        await orchestrator.schedule_tasks_for_training([given_back], CONFIG)
+
+        assert scheduling.built == [given_back.task.task_id]
+
+    async def test_rows_outside_a_boss_round_benchmark_rows_and_other_task_types_are_not_looked_up(self, scheduling):
+        outside = _row(TaskType.GRPOTASK)
+        benchmark = self._row(TaskType.GRPOTASK)
+        benchmark.priority = 3
+        image = self._row(TaskType.IMAGETASK)
+
+        await orchestrator.schedule_tasks_for_training([outside, benchmark, image], CONFIG)
+
+        assert len(scheduling.built) == 3
+        self.turn_lookup.assert_not_awaited()
+
+    async def test_a_round_that_is_not_a_seeded_text_boss_round_holds_nothing(self, scheduling):
+        self.turn = None
+        rows = [self._row(TaskType.GRPOTASK), self._row(TaskType.CHATTASK)]
+
+        await orchestrator.schedule_tasks_for_training(rows, CONFIG)
+
+        assert len(scheduling.built) == 2
+
+    async def test_a_round_whose_turn_cannot_be_read_holds_its_rows_and_the_cycle_goes_on(self, scheduling):
+        self.turn_lookup.side_effect = ValueError("round 2 holds 0 task(s)")
+        held, organic = self._row(TaskType.DPOTASK), _row(TaskType.INSTRUCTTEXTTASK)
+        orchestrator.get_tournament_id_by_task_id.side_effect = lambda task_id, _db: (
+            TID if str(task_id) == str(held.task.task_id) else None
+        )
+
+        await orchestrator.schedule_tasks_for_training([held, organic], CONFIG)
+
+        assert scheduling.built == [organic.task.task_id]

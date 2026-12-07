@@ -507,6 +507,7 @@ class TestTrainerPriority:
         # free_gpus None = unlimited; needs maps task_id -> GPUs the row requires (default 1)
         ns = SimpleNamespace(order=order, gpu_lookups=gpu_lookups, no_gpus=False, free_gpus=None, needs={})
         monkeypatch.setattr(orchestrator, "get_tournament_id_by_task_id", AsyncMock(return_value=TID))
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=None))
         monkeypatch.setattr(orchestrator, "_update_all_trainers_gpu_availability", AsyncMock())
         monkeypatch.setattr(orchestrator, "_reference_ready", AsyncMock(return_value=True))
         monkeypatch.setattr(orchestrator, "get_task_gpu_requirement", MagicMock(side_effect=lambda task: requirement(task)))

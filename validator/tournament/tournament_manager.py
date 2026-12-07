@@ -127,6 +127,7 @@ from validator.tournament.registration_lint import check_registration_lint
 from validator.tournament.repo_uploader import upload_tournament_participant_repository
 from validator.tournament.reports import generate_diff_report_and_notify_tournament_completed
 from validator.tournament.round_results import CrownEvaluationFault
+from validator.tournament.round_results import exceeds_failure_threshold
 from validator.tournament.round_results import find_groups_with_no_valid_scores
 from validator.tournament.round_results import get_planned_runner_up
 from validator.tournament.round_results import get_quant_pre_boss_runner_up
@@ -136,6 +137,7 @@ from validator.tournament.round_results import plays_round_plan
 from validator.tournament.round_results import quant_round_head_to_heads
 from validator.tournament.round_results import round_head_to_heads
 from validator.tournament.round_results import select_round2_entrants
+from validator.tournament.round_results import text_boss_round_turn
 from validator.tournament.seed_tasks import alert_seed_issue
 from validator.tournament.seed_tasks import boss_side_failure_key
 from validator.tournament.seed_tasks import create_seed_tasks
@@ -181,16 +183,6 @@ _PARTICIPANT_NEXT_PASS_AT: dict[str, float] = {}
 _BOSS_DECODER_DETERMINISTIC: set[str] = set()
 _BOSS_DECODER_NEXT_REPAIR_AT: dict[str, float] = {}
 _BOSS_DECODER_ALERTED: set[str] = set()
-
-
-def exceeds_failure_threshold(trainings: dict[str, str]) -> bool:
-    """Return True if the fraction of failed trainings exceeds the allowed threshold."""
-    total = len(trainings)
-    if total == 0:
-        return False
-
-    failures = sum(1 for status in trainings.values() if status in {TaskStatus.FAILURE.value, TaskStatus.PREP_TASK_FAILURE.value})
-    return (failures / total) > t_cst.PERCENTAGE_OF_TASKS_SHOULD_BE_SUCCESS
 
 
 def organise_tournament_round(
@@ -308,9 +300,10 @@ async def _create_tournament_tasks(
 
 async def _carry_forward_continuous_sft(
     round_tasks: list[TournamentTask], source_round_id: str, psql_db: PSQLDB, *, only_hotkey: str | None = None
-) -> None:
+) -> bool:
     """After a TEXT boss round, carry each lineage's lowest-eval-loss winner forward as its next base
     and advance continuous_sft_state (idempotent on source_round_id, so reprocessing can't double-advance).
+    Returns whether the round held a continuous-SFT task.
 
     With only_hotkey the carried model is that hotkey's own evaluated repo instead of the lowest-loss one (None when it
     has none): used when the challenger is disqualified, so only the boss's model can be carried while the cursor still
@@ -353,6 +346,7 @@ async def _carry_forward_continuous_sft(
 
     if not found:
         logger.info("No continuous-SFT task in completed text boss round; nothing to carry forward")
+    return found
 
 
 async def _carry_forward_seeded_text_continuous(
@@ -992,12 +986,15 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
             # A disqualified challenger's model is never carried: only the boss's own evaluated repo can be.
             if tournament.tournament_type == TournamentType.TEXT:
                 try:
-                    await _carry_forward_continuous_sft(
+                    carried = await _carry_forward_continuous_sft(
                         round_tasks,
                         completed_round.round_id,
                         psql_db,
                         only_hotkey=EMISSION_BURN_HOTKEY if integrity.disqualified else None,
                     )
+                    if not carried:
+                        # A seeded boss round that stopped before its continuous task withdrew the seed unplayed.
+                        await _carry_forward_seeded_text_continuous(tournament, completed_round, psql_db)
                 except Exception:
                     logger.error(
                         f"Continuous-SFT carry-forward failed for tournament {tournament.tournament_id}; "
@@ -2499,9 +2496,59 @@ async def check_if_round_is_completed(round_data: TournamentRoundData, config: C
     if all(completion_check[0] for completion_check in task_completion_checks):
         logger.info(f"Round {round_data.round_id} is completed.")
         return True
-    else:
-        logger.info(f"Round {round_data.round_id} is not completed.")
+    if round_data.is_final_round and await _close_text_boss_round_early(round_data, config):
+        logger.info(f"Round {round_data.round_id} is completed: it stopped before the tasks nobody started.")
+        return True
+    logger.info(f"Round {round_data.round_id} is not completed.")
+    return False
+
+
+async def _close_text_boss_round_early(round_data: TournamentRoundData, config: Config) -> bool:
+    """Stop the boss round of a seeded text tournament before its next task once the challenger can no longer be crowned on
+    rounds 1-3 and the boss-round tasks scored so far (TextBossRoundTurn.closes_early).
+
+    Every task of the round nobody has started is withdrawn (_withdraw_unstarted_boss_round_task), as if the round had never
+    created it, so the round is resolved on the tasks it played with the boss retained, as when its big task is never
+    created. Returns True when the round is complete after that: no task it played is still unscored. Any other round is
+    left alone (False).
+    """
+    tournament = await get_tournament(round_data.tournament_id, config.psql_db)
+    if tournament is None or tournament.tournament_type != TournamentType.TEXT:
         return False
+    if not await seeds_sql.is_seeded_text_tournament(tournament.tournament_id, config.psql_db):
+        return False
+    turn = await text_boss_round_turn(tournament, round_data, config.psql_db)
+    if turn is None or not turn.closes_early:
+        return False
+    logger.info(
+        f"Boss round {round_data.round_id} stops before its {turn.next_task_type.value} task: the challenger cannot be "
+        f"crowned ({turn.verdict.reason}); withdrawing the unstarted task(s) {turn.unstarted_task_ids}"
+    )
+    for task_id in turn.unstarted_task_ids:
+        await _withdraw_unstarted_boss_round_task(tournament.tournament_id, task_id, config.psql_db)
+    return set(turn.unstarted_task_ids) == set(turn.unscored_task_ids)
+
+
+async def _withdraw_unstarted_boss_round_task(tournament_id: str, task_id: str, psql_db: PSQLDB) -> None:
+    """Take a boss-round task nobody has started out of its round, as if the round had never created it: it has no
+    head-to-head, no place bonus and no weight.
+
+    A task the round drew is closed as FAILURE first, so nothing prepares, trains or evaluates it again; then its pending
+    training rows, node assignments and round slot go in one transaction. The continuous seed keeps its status and the
+    boss's run on it: it is left as a seed no round attached, which finalises with the boss's result once the tournament is
+    decided, and its lineage is carried forward from the boss's output (_carry_forward_seeded_text_continuous). Repeating
+    it after an interruption is safe.
+    """
+    seed = await seeds_sql.get_seed_task_by_task_id(task_id, psql_db)
+    if seed is None:
+        task_object = await task_sql.get_task(task_id, psql_db)
+        if task_object is not None and task_object.status != TaskStatus.FAILURE:
+            task_object.status = TaskStatus.FAILURE
+            await task_sql.update_task(task_object, psql_db)
+    await task_sql.withdraw_task_from_tournament(
+        task_id, tournament_id, psql_db, kept_hotkey=EMISSION_BURN_HOTKEY if seed is not None else None
+    )
+    logger.info(f"Boss-round task {task_id} withdrawn from tournament {tournament_id} before anyone started it")
 
 
 async def process_tournament_scheduling(config: Config):

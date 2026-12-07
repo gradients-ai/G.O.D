@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from core.logging import get_logger
 from core.models.task_models import QUANT_TASK_TYPES
+from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from core.models.task_models import higher_is_better
 from validator.app.config import Config
@@ -20,6 +21,7 @@ from validator.db.database import PSQLDB
 from validator.db.sql.submissions_and_scoring import get_eligible_hotkeys_for_task
 from validator.db.sql.submissions_and_scoring import get_per_example_losses
 from validator.db.sql.submissions_and_scoring import get_task_winner
+from validator.db.sql.task_failure_reviews import get_task_failure_review
 from validator.db.sql.tasks import count_hotkeys_assigned_to_task
 from validator.db.sql.tasks import get_nodes_assigned_to_task
 from validator.db.sql.tasks import get_task
@@ -31,6 +33,7 @@ from validator.db.sql.tournaments import get_tournament_group_members
 from validator.db.sql.tournaments import get_tournament_pairs
 from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
+from validator.db.sql.tournaments import get_training_status_for_task
 from validator.db.sql.tournaments import get_training_status_for_task_and_hotkeys
 from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
@@ -41,6 +44,7 @@ from validator.scoring.tasks import calculate_miner_ranking_and_scores
 from validator.tournament import constants as t_cst
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
+from validator.tournament.crown import TextBossRoundTurn
 from validator.tournament.crown import crown_verdict
 from validator.tournament.crown import fixed_head_to_head
 from validator.tournament.crown import freeform_head_to_head
@@ -48,6 +52,7 @@ from validator.tournament.crown import image_head_to_head
 from validator.tournament.crown import is_text_big_task
 from validator.tournament.crown import is_unpairable
 from validator.tournament.crown import is_valid_score
+from validator.tournament.crown import next_boss_round_task
 from validator.tournament.crown import text_head_to_head
 from validator.tournament.crown import text_needs_paired_test
 from validator.tournament.models import BossComparison
@@ -63,6 +68,7 @@ from validator.tournament.models import Round3ViabilityVerdict
 from validator.tournament.models import RoundOutcome
 from validator.tournament.models import RoundRanks
 from validator.tournament.models import RoundType
+from validator.tournament.models import TaskFailureReviewStatus
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentResultsWithWinners
 from validator.tournament.models import TournamentRoundData
@@ -1256,6 +1262,102 @@ async def _persist_boss_round_winners(
         )
 
 
+def exceeds_failure_threshold(trainings: dict[str, str]) -> bool:
+    """Return True if the fraction of failed trainings exceeds the allowed threshold."""
+    total = len(trainings)
+    if total == 0:
+        return False
+
+    failures = sum(1 for status in trainings.values() if status in {TaskStatus.FAILURE.value, TaskStatus.PREP_TASK_FAILURE.value})
+    return (failures / total) > t_cst.PERCENTAGE_OF_TASKS_SHOULD_BE_SUCCESS
+
+
+async def text_task_is_scored(task_object, psql_db: PSQLDB) -> bool:
+    """Whether a text tournament task is scored: SUCCESS (every entry whose training succeeded has its evaluation finalised)
+    and not held for review of a majority of failed trainings, or that review approved. The round's completion check
+    (tournament_manager.is_tourn_task_completed) reads a text task the same way; this read has none of its side effects."""
+    if task_object.status != TaskStatus.SUCCESS:
+        return False
+    if not exceeds_failure_threshold(await get_training_status_for_task(str(task_object.task_id), psql_db)):
+        return True
+    review = await get_task_failure_review(str(task_object.task_id), psql_db)
+    return review is not None and review.status == TaskFailureReviewStatus.APPROVED
+
+
+async def _run_started(task_id: str, psql_db: PSQLDB) -> bool:
+    """Whether a player's run on a boss-round task has begun: a training row past pending. The boss's row on a seed, its run
+    at tournament start, does not count."""
+    statuses = await get_training_status_for_task(task_id, psql_db)
+    if await get_seed_task_by_task_id(task_id, psql_db) is not None:
+        statuses.pop(EMISSION_BURN_HOTKEY, None)
+    return any(status != TrainingStatus.PENDING.value for status in statuses.values())
+
+
+async def text_boss_round_turn(
+    tournament: TournamentData, boss_round: TournamentRoundData, psql_db: PSQLDB
+) -> TextBossRoundTurn | None:
+    """Where the boss round of a seeded text tournament stands in TEXT_BOSS_ROUND_TASK_ORDER (TextBossRoundTurn); None when
+    it has no challenger.
+
+    A task is scored as text_task_is_scored reads it. The crown verdict, on rounds 1-3 and the scored boss-round tasks
+    (challenger_head_to_heads), is read only while the next task has not started: that is when the round decides whether
+    to play it.
+    """
+    round_tasks = await get_tournament_tasks(boss_round.round_id, psql_db)
+    challenger = await _boss_round_challenger(boss_round, round_tasks, psql_db)
+    if challenger is None:
+        logger.error(f"Boss round {boss_round.round_id}: no challenger found; its task order is not applied")
+        return None
+
+    scored: list[TournamentTask] = []
+    scored_types: list[TaskType] = []
+    unscored: list[tuple[TournamentTask, TaskType]] = []
+    for round_task in round_tasks:
+        task_object = await get_task(round_task.task_id, psql_db)
+        if task_object is None:
+            continue
+        if await text_task_is_scored(task_object, psql_db):
+            scored.append(round_task)
+            scored_types.append(task_object.task_type)
+        else:
+            unscored.append((round_task, task_object.task_type))
+
+    next_task_type = next_boss_round_task(t_cst.TEXT_BOSS_ROUND_TASK_ORDER, scored_types)
+    unstarted_task_ids: list[str] = []
+    started = False
+    for round_task, task_type in unscored:
+        if await _run_started(str(round_task.task_id), psql_db):
+            started = started or task_type == next_task_type
+        else:
+            unstarted_task_ids.append(str(round_task.task_id))
+    turn = TextBossRoundTurn(
+        next_task_type=next_task_type,
+        started=started,
+        unscored_task_ids=[str(round_task.task_id) for round_task, _ in unscored],
+        unstarted_task_ids=unstarted_task_ids,
+    )
+    if next_task_type is None or started:
+        return turn
+
+    head_to_heads = await challenger_head_to_heads(tournament, challenger, scored, psql_db)
+    head_to_heads.raise_on_fault()
+    return turn.model_copy(update={"verdict": crown_verdict(head_to_heads.decided)})
+
+
+async def text_boss_round_turn_of(tournament_id: str, round_id: str, psql_db: PSQLDB) -> TextBossRoundTurn | None:
+    """text_boss_round_turn for a round known by its id; None unless it is the boss round of a seeded text tournament."""
+    tournament = await get_tournament(tournament_id, psql_db)
+    if tournament is None or tournament.tournament_type != TournamentType.TEXT:
+        return None
+    if not await is_seeded_text_tournament(tournament_id, psql_db):
+        return None
+    rounds = await get_tournament_rounds(tournament_id, psql_db)
+    boss_round = next((round_data for round_data in rounds if round_data.round_id == round_id), None)
+    if boss_round is None or not boss_round.is_final_round:
+        return None
+    return await text_boss_round_turn(tournament, boss_round, psql_db)
+
+
 def _text_boss_round_label(task_object) -> str:
     if t_cst.is_continuous_sft_task(task_object):
         return "boss round continuous"
@@ -1274,9 +1376,11 @@ async def _get_seeded_text_boss_round_outcome(
 
     The head-to-heads are rounds 1-3 plus every boss-round task present. While the big task is not in the round the
     verdict is "can the challenger still be crowned": if so the outcome is deferred with needs_text_big_task so the caller
-    adds the big task, otherwise the boss is retained and the big task is never created. Once the big task is in, all seven
-    are decided and the verdict is final. The persisted per-task winners cover the boss-round tasks only: rounds 1-3 keep
-    the scores their own rankings stored.
+    adds the big task, otherwise the boss is retained and the big task is never created. A round that stopped early holds
+    only the tasks it played (the others were withdrawn before anyone started them, tournament_manager
+    _close_text_boss_round_early): the challenger cannot be crowned on them, so the boss is retained the same way. Once the
+    big task is in, all seven are decided and the verdict is final. The persisted per-task winners cover the boss-round
+    tasks only: rounds 1-3 keep the scores their own rankings stored.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
     challenger = await _boss_round_challenger(completed_round, round_tasks, psql_db)
@@ -1297,19 +1401,19 @@ async def _get_seeded_text_boss_round_outcome(
     stage_one_expected = 1 + len(t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES)
 
     if not big_task_present:
-        if verdict.crowned_if_complete and stage_one_tasks == stage_one_expected:
+        if not verdict.crowned_if_complete:
+            logger.info(
+                f"Text crown, boss round {completed_round.round_id}: the challenger cannot be crowned ({verdict.reason}) on "
+                f"the {len(boss_round)} boss-round task(s) played; the boss retains and the big task is never created"
+            )
+        elif stage_one_tasks == stage_one_expected:
             reason = f"stage 1 scored, the challenger can still be crowned ({verdict.reason}); the big task is needed"
             logger.info(f"Text crown, boss round {completed_round.round_id}: {reason}")
             return RoundOutcome(deferred_reason=reason, needs_text_big_task=True)
-        if stage_one_tasks != stage_one_expected:
+        else:
             logger.error(
                 f"Text crown, boss round {completed_round.round_id}: holds {stage_one_tasks} stage-1 task(s), expected "
                 f"{stage_one_expected}; the boss retains"
-            )
-        else:
-            logger.info(
-                f"Text crown, boss round {completed_round.round_id}: the challenger cannot be crowned ({verdict.reason}); "
-                f"the boss retains and the big task is never created"
             )
         winners = [boss_hotkey]
     else:
