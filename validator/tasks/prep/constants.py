@@ -84,7 +84,7 @@ AUGMENTATION_WASH_INTENSITY = 1e-3  # relative noise added to every float tensor
 AUGMENTATION_PROFILE_MODES = 3  # cosine modes in each op's depth profile
 AUGMENTATION_PROFILE_MAX_AMPLITUDE = 0.4  # each mode's amplitude is uniform in plus or minus this
 AUGMENTATION_ALL_GROUPS_PROBABILITY = 0.5  # chance an op targets every layer group rather than a random subset
-AUGMENTATION_TARGET_LOSS_RATIO_RANGE = (1.3, 2.0)  # augmented init loss over base init loss; to confirm on GPU
+AUGMENTATION_TARGET_LOSS_RATIO_RANGE = (1.2, 2.0)  # augmented init loss over base init loss; to confirm on GPU
 AUGMENTATION_MIN_LOSS_INCREASE = 0.3  # nats; floor so low-loss tasks still get real damage; to confirm on GPU
 
 # Quant prep tokenises the held-out split once into the scorer's test set (validator/tasks/quant_eval_set.py).
