@@ -25,6 +25,7 @@ from core.models.dataset_models import TextDatasetType
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.image_models import supports_image_training_mode
+from core.models.model_prep_models import AugmentationCalibration
 from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import BaselineStats
 from core.models.quant_artifact_models import QuantDecodeRequest
@@ -319,6 +320,7 @@ class ModelPrepRequest(BaseModel):
 class ModelPrepResponse(BaseModel):
     augmented_model_id: str | None = None
     baseline_stats: BaselineStats | None = None
+    augmentation_calibration: AugmentationCalibration | None = None
 
 
 class DiffusionLosses(BaseModel):

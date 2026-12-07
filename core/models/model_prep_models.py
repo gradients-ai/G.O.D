@@ -43,11 +43,94 @@ class AugmentationScope(str, Enum):
     ALL_LAYERS = "all_layers"
 
 
-class AugmentationConfig(BaseModel):
-    aug_type: AugmentationType
-    scope: AugmentationScope
-    seed: int
+class AugmentationOpType(str, Enum):
+    NOISE = "noise"
+    SHUFFLE = "shuffle"
+    GAIN = "gain"
+    LOWRANK = "lowrank"
+    WASH = "wash"
+
+
+class ShuffleSelector(str, Enum):
+    SMALL_MAGNITUDE = "small_magnitude"
+    RANDOM = "random"
+    ROWS = "rows"
+
+
+class AugmentationLayerGroup(str, Enum):
+    """Layer groups an op can target; the values match the weight-stats group names."""
+
+    ATTENTION_QKV = "attention_qkv"
+    ATTENTION_OUTPUT = "attention_output"
+    FFN_UP = "ffn_up"
+    FFN_DOWN = "ffn_down"
+
+
+class DepthProfile(BaseModel):
+    """Smooth intensity multiplier over depth: clip(1 + sum_k amplitudes[k] * cos(pi * (k + 1) * x + phases[k]), low, high).
+
+    x is the block's position in [0, 1]. Every targeted layer gets a non-zero multiplier, so an op never
+    leaves an on/off boundary between neighbouring blocks.
+    """
+
+    amplitudes: list[float]
+    phases: list[float]
+    low: float = 0.3
+    high: float = 2.0
+
+    @model_validator(mode="after")
+    def same_length(self) -> "DepthProfile":
+        if len(self.amplitudes) != len(self.phases):
+            raise ValueError("amplitudes and phases must have the same length")
+        return self
+
+
+class AugmentationOp(BaseModel):
+    """One weight modification. intensity is the nominal strength, multiplied by the config's damage scale.
+
+    noise: standard deviation of the added noise, relative to the tensor's standard deviation.
+    shuffle: fraction of the selector's set (entries, or rows for ROWS) whose magnitudes are permuted.
+    gain: standard deviation of the per-channel log-gains; depth_gain is the amplitude of the per-tensor log-offset.
+    lowrank: singular value of each added direction, relative to the tensor's largest singular value.
+    wash: standard deviation of noise added to every float tensor, relative to the tensor's; never scaled.
+    """
+
+    op_type: AugmentationOpType
     intensity: float
+    layer_groups: list[AugmentationLayerGroup] = Field(default_factory=list, description="Empty targets every group")
+    profile: DepthProfile | None = None
+    selector: ShuffleSelector | None = None
+    rank: int | None = None
+    depth_gain: float | None = None
+
+    @model_validator(mode="after")
+    def op_fields_present(self) -> "AugmentationOp":
+        if self.op_type == AugmentationOpType.SHUFFLE and self.selector is None:
+            raise ValueError("a shuffle op needs a selector")
+        if self.op_type == AugmentationOpType.LOWRANK and self.rank is None:
+            raise ValueError("a lowrank op needs a rank")
+        return self
+
+
+AUGMENTATION_VERSION_SINGLE = 1
+AUGMENTATION_VERSION_MIXED = 2
+
+
+class AugmentationConfig(BaseModel):
+    """Version 1 is one type, scope and intensity. Version 2 is a mix of ops calibrated to a loss target.
+
+    A stored config without a version is version 1.
+    """
+
+    version: int = AUGMENTATION_VERSION_SINGLE
+    seed: int
+    aug_type: AugmentationType | None = None
+    scope: AugmentationScope | None = None
+    intensity: float | None = None
+    ops: list[AugmentationOp] = Field(default_factory=list)
+    target_loss_ratio: float | None = Field(default=None, description="Augmented init loss over the base init loss")
+    min_loss_increase: float | None = Field(default=None, description="Floor on the init loss increase, in nats")
+    damage_scale: float | None = Field(default=None, description="Calibrated multiplier on op intensities; None before prep")
 
     @model_validator(mode="before")
     @classmethod
@@ -55,6 +138,33 @@ class AugmentationConfig(BaseModel):
         if isinstance(data, str):
             return json.loads(data)
         return data
+
+    @model_validator(mode="after")
+    def version_fields_present(self) -> "AugmentationConfig":
+        if self.version == AUGMENTATION_VERSION_SINGLE:
+            if self.aug_type is None or self.scope is None or self.intensity is None:
+                raise ValueError("a version 1 config needs aug_type, scope and intensity")
+        elif self.version == AUGMENTATION_VERSION_MIXED:
+            if not self.ops or self.target_loss_ratio is None or self.min_loss_increase is None:
+                raise ValueError("a version 2 config needs ops, target_loss_ratio and min_loss_increase")
+        else:
+            raise ValueError(f"unknown augmentation config version: {self.version}")
+        return self
+
+    def target_loss(self, base_loss: float) -> float:
+        """Init loss the calibrated augmentation aims for, given the base model's init loss."""
+        return max(base_loss * self.target_loss_ratio, base_loss + self.min_loss_increase)
+
+
+class AugmentationCalibration(BaseModel):
+    """Outcome of calibrating a version 2 config on the prep trainer. Never sent to miners."""
+
+    damage_scale: float
+    base_loss: float
+    augmented_loss: float
+    target_loss: float
+    in_band: bool
+    steps: int
 
 
 # --- Shared stats building blocks ---
