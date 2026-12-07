@@ -1221,12 +1221,16 @@ async def challenger_head_to_heads(
     bonuses are stored from it (boss_head_to_heads.py), so both see the same outcomes. Pass no boss-round tasks for a miner
     that played none. Compression leaves out a round that holds no single task. Text and image raise ValueError when a
     round or its task is missing; a task with an evaluation fault is named in ``faulted_task_ids`` instead of decided.
+    Text leaves out a boss-round task nobody played (boss_round_task_played): a round that stopped early closed it as
+    SUCCESS unplayed, and it is neither a win nor a loss.
     """
     if tournament.tournament_type == TournamentType.QUANT:
         return ChallengerHeadToHeads(
             rounds=await quant_round_head_to_heads(tournament.tournament_id, challenger_hotkey, psql_db),
             boss_round=await _quant_boss_round_head_to_heads(boss_round_tasks, challenger_hotkey, psql_db),
         )
+    if tournament.tournament_type == TournamentType.TEXT:
+        boss_round_tasks = [task for task in boss_round_tasks if await boss_round_task_played(str(task.task_id), psql_db)]
     label = _image_boss_round_label if tournament.tournament_type == TournamentType.IMAGE else _text_boss_round_label
     rounds, boss_round, faulted = await _boss_round_head_to_heads(
         tournament, challenger_hotkey, boss_round_tasks, label, psql_db
@@ -1284,9 +1288,10 @@ async def text_task_is_scored(task_object, psql_db: PSQLDB) -> bool:
     return review is not None and review.status == TaskFailureReviewStatus.APPROVED
 
 
-async def _run_started(task_id: str, psql_db: PSQLDB) -> bool:
+async def boss_round_task_played(task_id: str, psql_db: PSQLDB) -> bool:
     """Whether a player's run on a boss-round task has begun: a training row past pending. The boss's row on a seed, its run
-    at tournament start, does not count."""
+    at tournament start, does not count. A task of a seeded text boss round closed before anyone started it (the round
+    stopped early) is never played."""
     statuses = await get_training_status_for_task(task_id, psql_db)
     if await get_seed_task_by_task_id(task_id, psql_db) is not None:
         statuses.pop(EMISSION_BURN_HOTKEY, None)
@@ -1326,7 +1331,7 @@ async def text_boss_round_turn(
     unstarted_task_ids: list[str] = []
     started = False
     for round_task, task_type in unscored:
-        if await _run_started(str(round_task.task_id), psql_db):
+        if await boss_round_task_played(str(round_task.task_id), psql_db):
             started = started or task_type == next_task_type
         else:
             unstarted_task_ids.append(str(round_task.task_id))
@@ -1376,9 +1381,9 @@ async def _get_seeded_text_boss_round_outcome(
 
     The head-to-heads are rounds 1-3 plus every boss-round task present. While the big task is not in the round the
     verdict is "can the challenger still be crowned": if so the outcome is deferred with needs_text_big_task so the caller
-    adds the big task, otherwise the boss is retained and the big task is never created. A round that stopped early holds
-    only the tasks it played (the others were withdrawn before anyone started them, tournament_manager
-    _close_text_boss_round_early): the challenger cannot be crowned on them, so the boss is retained the same way. Once the
+    adds the big task, otherwise the boss is retained and the big task is never created. In a round that stopped early the
+    tasks nobody started were closed as SUCCESS unplayed (tournament_manager._close_text_boss_round_early) and are left out
+    of the head-to-heads: the challenger cannot be crowned on the tasks played, so the boss is retained the same way. Once the
     big task is in, all seven are decided and the verdict is final. The persisted per-task winners cover the boss-round
     tasks only: rounds 1-3 keep the scores their own rankings stored.
     """

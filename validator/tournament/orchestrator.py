@@ -868,8 +868,9 @@ class BossRoundOrderHold:
 
     The round's tasks are played one at a time in TEXT_BOSS_ROUND_TASK_ORDER: a row is held unless its task is the next one
     and has started already or the challenger can still be crowned on what is scored so far (TextBossRoundTurn.releases).
-    The boss's and the challenger's rows are held alike. Never held: the boss's row on a seed (its run at tournament start),
-    benchmark rows, organic rows and the rows of every other round and tournament.
+    The boss's and the challenger's rows are held alike, and every row of a task the round closed unplayed (SUCCESS) is
+    held for good. Never held: the boss's row on a seed (its run at tournament start) while the seed is open, benchmark
+    rows, organic rows and the rows of every other round and tournament.
     """
 
     def __init__(self, config: Config) -> None:
@@ -896,9 +897,17 @@ class BossRoundOrderHold:
                 logger.error(f"Boss round {round_id}: its turn could not be read ({e}); its rows wait", exc_info=True)
                 self._turns[round_id] = TextBossRoundTurn(next_task_type=None, started=False)
         turn = self._turns[round_id]
-        if turn is None or turn.releases(row.task.task_type):
+        if turn is None:
             return False
-        if row.hotkey == EMISSION_BURN_HOTKEY and await seeds_sql.get_seed_task_by_task_id(task_id, self._config.psql_db):
+        # A task the round closed unplayed when it stopped early is SUCCESS: none of its rows is ever dispatched.
+        closed = row.task.status == TaskStatus.SUCCESS
+        if not closed and turn.releases(row.task.task_type):
+            return False
+        if (
+            not closed
+            and row.hotkey == EMISSION_BURN_HOTKEY
+            and await seeds_sql.get_seed_task_by_task_id(task_id, self._config.psql_db)
+        ):
             return False
         self.held_round_ids.add(round_id)
         return True
@@ -955,6 +964,11 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
             task = oldest_task_training.task
             task_key = f"{task.task_id}_{oldest_task_training.hotkey}"
 
+            # Before the checks that can fail a row: a held row is left exactly as it is.
+            if await order.holds_in(oldest_task_training, tournament_id):
+                held_for_their_turn.append(pending_training_tasks.pop())
+                continue
+
             if oldest_task_training.n_training_attempts >= cst.MAX_TRAINING_ATTEMPTS:
                 logger.warning(
                     f"Task {task.task_id} with hotkey {oldest_task_training.hotkey} has exceeded max attempts "
@@ -984,9 +998,6 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
                 held_for_boss_seeds.append(pending_training_tasks.pop())
                 continue
 
-            if await order.holds_in(oldest_task_training, tournament_id):
-                held_for_their_turn.append(pending_training_tasks.pop())
-                continue
 
             if task.task_type in QUANT_TASK_TYPES and not has_published_calibration(task):
                 await _alert_quant_inputs_missing(task, oldest_task_training.hotkey, config)

@@ -550,6 +550,7 @@ class TestBossRoundOrder:
 
     def _row(self, task_type: TaskType, hotkey: str = "5Miner", seed: bool = False) -> SimpleNamespace:
         row = _row(task_type, hotkey)
+        row.task.status = TaskStatus.TRAINING
         self.in_round.add(str(row.task.task_id))
         if seed:
             self.seed_task_ids.add(str(row.task.task_id))
@@ -587,6 +588,20 @@ class TestBossRoundOrder:
         orchestrator._check_suitable_gpus.assert_not_awaited()
         orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
         assert "Held 2 boss-round training row(s)" in caplog.text
+
+    async def test_the_rows_of_a_task_closed_unplayed_are_never_dispatched_or_failed(self, scheduling):
+        self.turn = TextBossRoundTurn(next_task_type=TaskType.GRPOTASK, started=True)
+        closed_miner = self._row(TaskType.GRPOTASK)
+        closed_boss_seed = self._row(TaskType.CHATTASK, EMISSION_BURN_HOTKEY, seed=True)
+        closed_miner.training_repo = None  # would otherwise be failed for having no repository
+        closed_miner.n_training_attempts = 99  # or for its attempts
+        for row in (closed_miner, closed_boss_seed):
+            row.task.status = TaskStatus.SUCCESS
+
+        all_held = await orchestrator.schedule_tasks_for_training([closed_miner, closed_boss_seed], CONFIG)
+
+        assert all_held and scheduling.built == []
+        orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
 
     async def test_a_started_task_keeps_dispatching_its_rows(self, scheduling):
         self.turn = TextBossRoundTurn(next_task_type=TaskType.CHATTASK, started=True)

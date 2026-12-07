@@ -1205,50 +1205,26 @@ async def delete_task(task_id: UUID, psql_db: PSQLDB) -> None:
             )
 
 
-async def _delete_tournament_slot(connection: Connection, task_id: UUID, tournament_id: str) -> None:
-    await connection.execute(
-        f"""
-        DELETE FROM {cst.TASK_NODES_TABLE}
-        WHERE {cst.TASK_ID} = $1 AND {cst.NETUID} = $2
-        """,
-        task_id,
-        NETUID,
-    )
-    await connection.execute(
-        f"""
-        DELETE FROM {cst.TOURNAMENT_TASKS_TABLE}
-        WHERE {cst.TASK_ID} = $1 AND {cst.TOURNAMENT_ID} = $2
-        """,
-        task_id,
-        tournament_id,
-    )
-
-
 async def detach_task_from_tournament(task_id: UUID, tournament_id: str, psql_db: PSQLDB) -> None:
     """Drop a task's tournament slot and node assignments but keep the task row (and its baseline_stats)."""
     async with await psql_db.connection() as connection:
         async with connection.transaction():
-            await _delete_tournament_slot(connection, task_id, tournament_id)
-
-
-async def withdraw_task_from_tournament(
-    task_id: UUID | str, tournament_id: str, psql_db: PSQLDB, *, kept_hotkey: str | None = None
-) -> None:
-    """Take a task nobody has started out of its tournament, in one transaction: its pending training rows (every one but
-    ``kept_hotkey``'s), then its node assignments and its slot. The task row is kept."""
-    task_uuid = UUID(str(task_id))
-    async with await psql_db.connection() as connection:
-        async with connection.transaction():
             await connection.execute(
                 f"""
-                DELETE FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
-                WHERE {cst.TASK_ID} = $1 AND {cst.TRAINING_STATUS} = 'pending'
-                AND {cst.HOTKEY} IS DISTINCT FROM $2
+                DELETE FROM {cst.TASK_NODES_TABLE}
+                WHERE {cst.TASK_ID} = $1 AND {cst.NETUID} = $2
                 """,
-                task_uuid,
-                kept_hotkey,
+                task_id,
+                NETUID,
             )
-            await _delete_tournament_slot(connection, task_uuid, tournament_id)
+            await connection.execute(
+                f"""
+                DELETE FROM {cst.TOURNAMENT_TASKS_TABLE}
+                WHERE {cst.TASK_ID} = $1 AND {cst.TOURNAMENT_ID} = $2
+                """,
+                task_id,
+                tournament_id,
+            )
 
 
 async def get_miners_for_task(task_id: UUID, psql_db: PSQLDB) -> list[Node]:
