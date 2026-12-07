@@ -165,7 +165,7 @@ changes:
       2-bit asymmetric g64, 2-bit symmetric g64, 2-bit asymmetric g32, 3-bit asymmetric g128 and 3-bit symmetric
       g128. Each fixed-track task's format is drawn at random from the list in every round, with no format repeated
       within a tournament until every format on the list has been used. A submission must be in the requested
-      format and load and run in vLLM to be scored. 4-bit floating-point formats are planned separately. Full
+      format and load and run in vLLM to be scored. Full
       details are in PR #1496 (https://github.com/gradients-ai/G.O.D/pull/1496), which will be merged on Friday 11
       December.
     why: >-
