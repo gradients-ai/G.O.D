@@ -8,6 +8,7 @@ from core.models.payload_models import InstructTextTaskDetails
 from core.models.payload_models import QuantFixedTaskDetails
 from core.models.payload_models import QuantFreeformTaskDetails
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.tasks.details import convert_task_to_task_details
@@ -40,8 +41,8 @@ def _quant_kwargs() -> dict:
     return dict(_common(), dataset_type=InstructTextDatasetType(field_instruction="instruction", field_output="output"))
 
 
-def _freeform() -> QuantFreeformTask:
-    return QuantFreeformTask(**_quant_kwargs())
+def _freeform(**overrides) -> QuantFreeformTask:
+    return QuantFreeformTask(**_quant_kwargs(), **overrides)
 
 
 def _fixed() -> QuantFixedTask:
@@ -69,6 +70,31 @@ def test_freeform_task_converts_without_internal_fields():
     assert details.hours_to_complete == 3.0 and details.trained_model_repository == "org/trained"
     dumped = details.model_dump_json()
     assert "signed.example" not in dumped and "secret/ds" not in dumped and "calibration" not in dumped
+
+
+def test_ratio_freeform_task_states_its_unit_and_no_nats_budget():
+    details = convert_task_to_task_details(_freeform())
+
+    assert details.penalty_unit == QuantPenaltyUnit.RATIO
+    assert (details.budget_nats, details.cap_nats, details.penalty_curvature_nats) == (None, None, None)
+
+
+def test_nats_freeform_task_states_its_budget():
+    task = _freeform(penalty_unit=QuantPenaltyUnit.NATS, penalty_knee=0.0, bar_cap=0.06, penalty_curvature=1800.0)
+
+    details = convert_task_to_task_details(task)
+
+    assert details.penalty_unit == QuantPenaltyUnit.NATS
+    assert (details.budget_nats, details.cap_nats, details.penalty_curvature_nats) == (0.0, 0.06, 1800.0)
+    assert '"penalty_unit":"nats"' in details.model_dump_json()
+
+
+def test_nats_cliff_task_states_the_cap_as_its_budget():
+    task = _freeform(penalty_unit=QuantPenaltyUnit.NATS, penalty_knee=None, penalty_curvature=None, bar_cap=0.08)
+
+    details = convert_task_to_task_details(task)
+
+    assert (details.budget_nats, details.cap_nats, details.penalty_curvature_nats) == (0.08, 0.08, 0.0)
 
 
 def test_fixed_task_converts_with_its_format():

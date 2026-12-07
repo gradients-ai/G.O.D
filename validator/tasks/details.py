@@ -23,10 +23,12 @@ from core.models.payload_models import ImageTaskDetails
 from core.models.payload_models import InstructTextTaskDetails
 from core.models.payload_models import QuantFixedTaskDetails
 from core.models.payload_models import QuantFreeformTaskDetails
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.models import AnyTypeTask
+from validator.tasks.models import freeform_penalty_policy
 
 
 if TYPE_CHECKING:
@@ -224,6 +226,8 @@ def convert_task_to_task_details(task: AnyTypeTask) -> AnyTypeTaskDetails:
             result_model_name=task.result_model_name,
         )
     elif task.task_type == TaskType.QUANTFREEFORMTASK:
+        policy = freeform_penalty_policy(task)
+        nats = policy.unit == QuantPenaltyUnit.NATS
         return QuantFreeformTaskDetails(
             id=task.task_id,
             account_id=task.account_id,
@@ -236,6 +240,10 @@ def convert_task_to_task_details(task: AnyTypeTask) -> AnyTypeTaskDetails:
             trained_model_repository=task.trained_model_repository,
             task_type=task.task_type,
             result_model_name=task.result_model_name,
+            penalty_unit=policy.unit,
+            budget_nats=policy.knee if nats else None,
+            cap_nats=policy.cap if nats else None,
+            penalty_curvature_nats=policy.curvature if nats else None,
         )
 
 
