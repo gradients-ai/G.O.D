@@ -268,17 +268,33 @@ def with_norm_of(result: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     return result * (reference.norm() / result.norm().clamp_min(1e-30))
 
 
+def add_wash(w: torch.Tensor, intensity: float, resolution: float, rng: np.random.Generator) -> torch.Tensor:
+    """w + sigma * eps, sigma = max(intensity * std(w), resolution * rms(w)), eps iid N(0, 1).
+
+    resolution is the relative spacing of the dtype the tensor is stored in, so the noise survives rounding to it:
+    a smaller wash would round away on low-spread tensors such as norm weights and leave them bitwise unchanged.
+    """
+    sigma = max(intensity * reference_scale(w), resolution * w.pow(2).mean().sqrt().item())
+    return w + sigma * standard_normal(rng, w.numel(), w.device).view_as(w)
+
+
 def apply_op(
-    w: torch.Tensor, op: AugmentationOp, scale: float, depth: float, rng_for: Callable[[int], np.random.Generator]
+    w: torch.Tensor,
+    op: AugmentationOp,
+    scale: float,
+    depth: float,
+    rng_for: Callable[[int], np.random.Generator],
+    resolution: float = 0.0,
 ) -> torch.Tensor:
     """One op on a float32 tensor at damage scale `scale` and depth multiplier `depth`.
 
     Noise and lowrank are rescaled to the tensor's Frobenius norm; shuffle and gain keep it by construction. The
-    only norm change is gain's log-offset, which varies smoothly with depth.
+    only norm change is gain's log-offset, which varies smoothly with depth. resolution is the relative spacing of
+    the tensor's storage dtype, used by the wash.
     """
     strength = max(op.intensity * scale * depth, 0.0)
     if op.op_type == AugmentationOpType.WASH:
-        return add_noise(w, op.intensity, rng_for(0))
+        return add_wash(w, op.intensity, resolution, rng_for(0))
     if op.op_type == AugmentationOpType.NOISE:
         return with_norm_of(add_noise(w, strength, rng_for(0)), w)
     if op.op_type == AugmentationOpType.SHUFFLE:
@@ -305,7 +321,8 @@ def _augment_mixed(model, config: AugmentationConfig, scale: float) -> None:
                     continue
                 depth = profile_value(op.profile, positions[name])
                 rng_for = partial(op_rng, config.seed, op_index, name)
-                result = apply_op(param.detach().float(), op, scale, depth, rng_for)
+                resolution = torch.finfo(param.dtype).eps
+                result = apply_op(param.detach().float(), op, scale, depth, rng_for, resolution)
                 param.data.copy_(result.to(param.dtype))
 
 

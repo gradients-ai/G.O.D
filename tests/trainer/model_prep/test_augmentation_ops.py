@@ -188,6 +188,17 @@ def test_wash_changes_every_float_parameter_independently_of_scale():
     assert all(torch.equal(low[n], high[n]) for n in low)
 
 
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_wash_changes_every_low_precision_parameter(dtype):
+    """A wash far below the dtype's spacing still changes every tensor, norm weights included."""
+    config = _config([AugmentationOp(op_type=AugmentationOpType.WASH, intensity=1e-3)])
+    model = _toy_model().to(dtype)
+    before = _params(model)
+    augment_model(model, config)
+
+    assert _changed(before, _params(model)) == set(before)
+
 def _gaussian(rows: int = 256, cols: int = 192) -> "torch.Tensor":
     return torch.randn(rows, cols, generator=torch.Generator().manual_seed(3))
 
