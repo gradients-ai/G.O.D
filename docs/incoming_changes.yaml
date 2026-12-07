@@ -170,7 +170,7 @@ changes:
       integer layouts are where compression methods differ most, and covering more of them makes the fixed track
       reward compression that can be deployed directly.
     areas: [compression]
-    status: in_progress
+    status: testing
     date: 2026-12-14
     miner_action: >-
       Make sure your fixed-track pipeline can produce every format on the list in the layout vLLM expects, and
@@ -257,7 +257,7 @@ changes:
       open-weight models, and NVFP4 runs natively on NVIDIA Blackwell. Supporting them makes the fixed track
       reward compression in formats that are served in practice.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2027-01-04
     miner_action: >-
       Nothing yet. If the formats are added, pipelines will need to produce MXFP4 and NVFP4 weights in the layout
