@@ -136,49 +136,50 @@ changes:
     summary: >-
       Freeform compression submissions are judged against a fixed budget of extra loss per token instead of a
       percentage of the reference loss. A submission is within the line when its test loss is at most the
-      reference model's loss plus the budget, in nats per token; going past it is penalised the same way as
-      crossing the line is today. The allowed quality loss then means the same on every task, whether the base
-      model is strong or weak. The budget value is set by the threshold recalibration and published in the docs
-      before this date.
+      reference model's loss plus the budget, in nats per token. The budget is 0.04 nats per token: going past
+      it is penalised the same way as crossing the line is today, and a submission more than 0.08 nats per token
+      above the reference loss is out. The allowed quality loss then means the same on every task, whether the
+      base model is strong or weak. Full details are in PR #1494 (https://github.com/gradients-ai/G.O.D/pull/1494),
+      which will be merged on Friday 11 December.
     why: >-
       A percentage of the reference loss gives weak models a much looser budget than strong ones: the same
       ratio allows far more extra loss per token on a model whose loss is already high. A fixed budget in nats
       per token keeps the quality a customer gets from a compressed model the same on every task.
     areas: [compression]
-    status: planned
+    status: in_progress
     date: 2026-12-14
     miner_action: >-
       Change how your pipeline sets its quality target, from the reference loss times 1.04 to the reference loss
       plus the budget, and re-tune your landing: expect less room on tasks whose base model has a high loss and
       more on tasks with a low loss. The budget is included in each task's published target, so read it from
       there rather than hard-coding it.
-    prs: []
+    prs: [1494]
     docs: []
     shipped_on: null
 
   - id: fixed-vllm-quant-types
-    title: More fixed quantisation formats
+    title: More 2-bit and 3-bit fixed quantisation formats
     summary: >-
-      The fixed compression track adds more quantisation formats that vLLM can serve, alongside the current
-      W2 and W3 integer formats. From this date fixed-track tasks can request any format on the list, and a
-      submission must be in the requested format and load and run in vLLM to be scored. The list is set by a
-      study of which formats vLLM runs with optimised kernels on H100 (Hopper) GPUs. Standard 4-bit and 8-bit
-      formats are not on the list, because they leave little room to tell submissions apart. Specialised
-      formats being explored include 4-bit integer weights with FP8 activations (W4A8), 4-bit floating-point
-      weights (MXFP4, NVFP4, which run as weight-only formats on H100), and mixed precision per layer. Formats,
-      group sizes and layouts are confirmed here as the study completes, and each is tested further before it
-      is added to the validator.
+      The fixed compression track adds more 2-bit and 3-bit integer layouts: integer weights with bf16 activations
+      at more group sizes, with symmetric and asymmetric options. The list is 2-bit asymmetric with group size 128,
+      2-bit asymmetric g64, 2-bit symmetric g64, 2-bit asymmetric g32, 3-bit asymmetric g128 and 3-bit symmetric
+      g128. Each fixed-track task's format is drawn at random from the list in every round, with no format repeated
+      within a tournament until every format on the list has been used. A submission must be in the requested
+      format and load and run in vLLM to be scored. 4-bit floating-point formats are planned separately. Full
+      details are in PR #1496 (https://github.com/gradients-ai/G.O.D/pull/1496), which will be merged on Friday 11
+      December.
     why: >-
-      Compressed models are served with vLLM, so the formats that matter are the ones it runs efficiently.
-      Covering more of them makes the fixed track reward compression that can be deployed directly.
+      Compressed models are served with vLLM, so the formats that matter are the ones it runs efficiently. Low-bit
+      integer layouts are where compression methods differ most, and covering more of them makes the fixed track
+      reward compression that can be deployed directly.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2026-12-14
     miner_action: >-
       Make sure your fixed-track pipeline can produce every format on the list in the layout vLLM expects, and
       test that each output loads and serves in vLLM before this date. A task you cannot produce in the
       requested format scores as a failure for that task.
-    prs: []
+    prs: [1496]
     docs: []
     shipped_on: null
 
@@ -243,6 +244,27 @@ changes:
     miner_action: >-
       Nothing yet. Pipelines that compete on these tasks will need to choose a format per layer within the budget;
       each task's published spec lists the allowed formats and the budget.
+    prs: []
+    docs: []
+    shipped_on: null
+
+  - id: fixed-fp4-formats
+    title: 4-bit floating-point formats in the fixed track
+    summary: >-
+      The fixed compression track may add two 4-bit floating-point weight-only formats: MXFP4 with group size 32
+      and NVFP4 with group size 16. vLLM serves both on H100 (Hopper) GPUs through its Marlin kernels, with bf16
+      activations. They are added to the fixed-track list only if testing confirms that they score reproducibly and
+      the validator can verify them.
+    why: >-
+      These are the formats compressed models are deployed in on current GPUs: MXFP4 is used for released
+      open-weight models, and NVFP4 runs natively on NVIDIA Blackwell. Supporting them makes the fixed track
+      reward compression in formats that are served in practice.
+    areas: [compression]
+    status: testing
+    date: 2027-01-04
+    miner_action: >-
+      Nothing yet. If the formats are added, pipelines will need to produce MXFP4 and NVFP4 weights in the layout
+      vLLM expects and check that each output loads and serves in vLLM.
     prs: []
     docs: []
     shipped_on: null
