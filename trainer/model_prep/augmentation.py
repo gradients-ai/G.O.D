@@ -36,8 +36,8 @@ DEFAULT_BLOCK_POSITION = 0.5
 MAX_SMALL_MAGNITUDE_FRACTION = 0.7
 MAX_RANDOM_FRACTION = 0.5
 MAX_ROW_FRACTION = 0.25
-# Per-channel log-gain spread and added singular values stay within what a tensor's own channels and spectrum span.
-MAX_GAIN_SPREAD = 0.2
+# Added singular values stay within the tensor's own spectrum.
+MAX_GAIN_FRACTION = 0.25
 MAX_LOWRANK_STRENGTH = 0.5
 MAX_DEPTH_GAIN_SCALE = 1.0
 ALL_LAYER_GROUPS = frozenset(group.value for group in AugmentationLayerGroup)
@@ -191,11 +191,30 @@ def shuffle_rows(
     return out
 
 
-def apply_gain(w: torch.Tensor, spread: float, log_offset: float, rng: np.random.Generator) -> torch.Tensor:
-    """exp(log_offset) * diag(exp(u)) W diag(exp(v)), u and v iid N(0, spread^2) per output and input channel."""
-    u = standard_normal(rng, w.shape[0], w.device)
-    v = standard_normal(rng, w.shape[1], w.device)
-    return w * torch.exp(spread * u + log_offset)[:, None] * torch.exp(spread * v)[None, :]
+def exchange_norms(w: torch.Tensor, fraction: float, keys: torch.Tensor, dim: int) -> torch.Tensor:
+    """Rescale a selected fraction of the slices along dim so each takes the norm of the next along the key order.
+
+    The selected slices are those whose key is below fraction. The multiset of slice norms is unchanged.
+    """
+    norms = w.norm(dim=1 - dim)
+    positions = torch.nonzero(keys < fraction, as_tuple=True)[0]
+    if positions.numel() < 2:
+        return w
+    ordered = positions[torch.sort(keys[positions], stable=True).indices]
+    factors = torch.ones_like(norms)
+    factors[ordered] = torch.roll(norms[ordered], 1) / norms[ordered].clamp_min(1e-30)
+    return w * (factors[:, None] if dim == 0 else factors[None, :])
+
+
+def apply_gain(w: torch.Tensor, fraction: float, rng: np.random.Generator) -> torch.Tensor:
+    """Exchange the norms of a fraction of rows among themselves, then of a fraction of columns.
+
+    Each step rescales whole rows or columns and keeps the tensor's set of row (or column) norms, so the
+    Frobenius norm and the distribution of channel norms stay where they were.
+    """
+    row_keys = uniform_keys(rng, w.shape[0], w.device)
+    column_keys = uniform_keys(rng, w.shape[1], w.device)
+    return exchange_norms(exchange_norms(w, fraction, row_keys, 0), fraction, column_keys, 1)
 
 
 def largest_singular_value(w: torch.Tensor, rng: np.random.Generator, iterations: int = POWER_ITERATIONS) -> float:
@@ -254,8 +273,8 @@ def apply_op(
 ) -> torch.Tensor:
     """One op on a float32 tensor at damage scale `scale` and depth multiplier `depth`.
 
-    Noise, gain and lowrank keep the tensor's Frobenius norm (shuffle keeps it by construction); the only norm
-    change is gain's log-offset, which varies smoothly with depth.
+    Noise and lowrank are rescaled to the tensor's Frobenius norm; shuffle and gain keep it by construction. The
+    only norm change is gain's log-offset, which varies smoothly with depth.
     """
     strength = max(op.intensity * scale * depth, 0.0)
     if op.op_type == AugmentationOpType.WASH:
@@ -269,7 +288,7 @@ def apply_op(
         return shuffle_entries(w, op.selector, min(strength, limit), rng_for)
     if op.op_type == AugmentationOpType.GAIN:
         log_offset = (op.depth_gain or 0.0) * min(scale, MAX_DEPTH_GAIN_SCALE) * (depth - 1.0)
-        return with_norm_of(apply_gain(w, min(strength, MAX_GAIN_SPREAD), 0.0, rng_for(0)), w) * math.exp(log_offset)
+        return apply_gain(w, min(strength, MAX_GAIN_FRACTION), rng_for(0)) * math.exp(log_offset)
     if op.op_type == AugmentationOpType.LOWRANK:
         return with_norm_of(add_lowrank(w, min(strength, MAX_LOWRANK_STRENGTH), op.rank, rng_for(0)), w)
     raise ValueError(f"unknown augmentation op: {op.op_type}")

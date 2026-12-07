@@ -150,10 +150,13 @@ def test_untargeted_parameters_never_change():
 
 
 def test_non_finite_loss_counts_as_too_much_damage():
-    config = _config(1.2)
+    first_trial = _ToyLM()
+    augment_model(first_trial, _config(), damage_scale=1.0)
+    first_increase = _measure(first_trial)() - BASE_LOSS
+    config = _config((BASE_LOSS + 0.5 * first_increase) / BASE_LOSS)
     model = _ToyLM()
     measure = _measure(model)
-    overflow_at = BASE_LOSS * 1.2 + 0.1
+    overflow_at = BASE_LOSS + 0.75 * first_increase
     calls = []
 
     def measure_with_overflow():

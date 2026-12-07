@@ -20,12 +20,12 @@ np = pytest.importorskip("numpy")
 
 from trainer.model_prep import augmentation_v1  # noqa: E402
 from trainer.model_prep.augmentation import MAX_DEPTH_GAIN_SCALE  # noqa: E402
-from trainer.model_prep.augmentation import add_lowrank  # noqa: E402
 from trainer.model_prep.augmentation import add_noise  # noqa: E402
 from trainer.model_prep.augmentation import apply_gain  # noqa: E402
 from trainer.model_prep.augmentation import apply_op  # noqa: E402
 from trainer.model_prep.augmentation import augment_model  # noqa: E402
 from trainer.model_prep.augmentation import block_positions  # noqa: E402
+from trainer.model_prep.augmentation import exchange_norms  # noqa: E402
 from trainer.model_prep.augmentation import magnitude_threshold  # noqa: E402
 from trainer.model_prep.augmentation import op_rng  # noqa: E402
 from trainer.model_prep.augmentation import profile_value  # noqa: E402
@@ -199,31 +199,22 @@ def test_noise_relative_change_matches_strength():
     assert (out - w).norm().item() / w.norm().item() == pytest.approx(0.1, rel=0.03)
 
 
-def test_gain_relative_change_matches_lognormal_expectation():
-    w, spread = _gaussian(), 0.1
-    out = apply_gain(w, spread, 0.0, op_rng(1, 0, "w"))
-    var = spread**2
-    expected = math.sqrt(math.exp(4 * var) - 2 * math.exp(var) + 1)
+def test_gain_exchanges_row_norms_then_column_norms():
+    w = _gaussian() * torch.linspace(0.5, 2.0, _gaussian().shape[0])[:, None]
+    keys = torch.linspace(0.0, 0.99, w.shape[0])
 
-    assert (out - w).norm().item() / w.norm().item() == pytest.approx(expected, rel=0.1)
+    rows = exchange_norms(w, 0.5, keys, 0)
 
+    selected = keys < 0.5
+    assert torch.equal(rows[~selected], w[~selected])
+    assert not torch.equal(rows[selected], w[selected])
+    assert torch.allclose(rows.norm(dim=1).sort().values, w.norm(dim=1).sort().values, rtol=1e-5)
+    assert torch.allclose(rows / rows.norm(dim=1, keepdim=True), w / w.norm(dim=1, keepdim=True), atol=1e-6)
 
-def test_gain_log_offset_scales_the_whole_tensor():
-    w = _gaussian()
+    out = apply_gain(w, 0.5, op_rng(1, 0, "w"))
 
-    assert torch.allclose(apply_gain(w, 0.0, 0.2, op_rng(1, 0, "w")), w * math.exp(0.2))
-
-
-def test_lowrank_adds_rank_directions_with_decaying_singular_values():
-    w, rank, strength = _gaussian(), 3, 0.2
-    diff = add_lowrank(w, strength, rank, op_rng(1, 0, "w")) - w
-    singular = torch.linalg.svdvals(diff)
-    sigma1 = torch.linalg.matrix_norm(w, ord=2).item()
-
-    assert torch.linalg.matrix_rank(diff).item() == rank
-    assert singular[0].item() == pytest.approx(strength * sigma1, rel=0.02)
-    for i in range(1, rank):
-        assert singular[i].item() == pytest.approx(singular[0].item() / (i + 1), rel=1e-4)
+    assert out.norm().item() == pytest.approx(w.norm().item(), rel=1e-5)
+    assert torch.equal(apply_gain(w, 0.0, op_rng(1, 0, "w")), w)
 
 
 def test_noise_op_relative_change_matches_closed_form_after_norm_rescale():

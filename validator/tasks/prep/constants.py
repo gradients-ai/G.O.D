@@ -69,7 +69,7 @@ AUGMENTATION_SHUFFLE_SELECTOR_WEIGHTS: dict[ShuffleSelector, float] = {
 }
 AUGMENTATION_OP_INTENSITY_RANGES: dict[AugmentationOpType, tuple[float, float]] = {
     AugmentationOpType.NOISE: (0.02, 0.15),
-    AugmentationOpType.GAIN: (0.03, 0.15),
+    AugmentationOpType.GAIN: (0.05, 0.2),
     AugmentationOpType.LOWRANK: (0.1, 0.5),
 }
 AUGMENTATION_SHUFFLE_INTENSITY_RANGES: dict[ShuffleSelector, tuple[float, float]] = {

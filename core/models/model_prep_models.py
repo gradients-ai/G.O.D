@@ -90,7 +90,8 @@ class AugmentationOp(BaseModel):
 
     noise: standard deviation of the added noise, relative to the tensor's standard deviation.
     shuffle: fraction of the selector's set (entries, or rows for ROWS) whose magnitudes are permuted.
-    gain: standard deviation of the per-channel log-gains; depth_gain is the amplitude of the per-tensor log-offset.
+    gain: fraction of rows and of columns whose norms are exchanged; depth_gain is the amplitude of the per-tensor
+        log-offset over depth.
     lowrank: singular value of each added direction, relative to the tensor's largest singular value.
     wash: standard deviation of noise added to every float tensor, relative to the tensor's; never scaled.
     """

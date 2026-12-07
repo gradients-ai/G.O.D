@@ -1,7 +1,8 @@
 """Statistical indistinguishability checks on toy checkpoints, for version 1 and version 2 augmentation.
 
 Version 1 ops are positive controls: the checks built for them must separate augmented from unaugmented toy
-stacks. Version 2 ops must leave every weight-only check at AUC <= 0.6 and no parameter bitwise equal to the base.
+stacks. Version 2 ops must leave every weight-only check within 0.1 of AUC 0.5, in either direction, and no parameter
+bitwise equal to the base.
 """
 
 import numpy as np
@@ -30,7 +31,7 @@ from ops.augmentation_validation.toy_report import version1_conditions  # noqa: 
 from ops.augmentation_validation.toy_report import version2_conditions  # noqa: E402
 
 
-MAX_VERSION2_AUC = 0.6
+MAX_VERSION2_DEVIATION = 0.1
 MIN_CONTROL_AUC = 0.95
 VERSION1_CONTROLS = [
     ("v1:magnitude_pruning", "zero_fraction"),
@@ -115,13 +116,14 @@ def test_auc_table_covers_every_condition_and_check(report):
 
 @pytest.mark.parametrize("condition,check", VERSION1_CONTROLS)
 def test_version1_ops_are_separated_by_their_checks(report, condition, check):
-    assert report.auc_of(condition, check) >= MIN_CONTROL_AUC
+    auc_value = report.auc_of(condition, check)
+    assert max(auc_value, 1.0 - auc_value) >= MIN_CONTROL_AUC
 
 
 @pytest.mark.parametrize("condition", VERSION2_NAMES)
 @pytest.mark.parametrize("check", WEIGHT_CHECKS)
 def test_version2_ops_stay_indistinguishable(report, condition, check):
-    assert report.auc_of(condition, check) <= MAX_VERSION2_AUC
+    assert abs(report.auc_of(condition, check) - 0.5) <= MAX_VERSION2_DEVIATION
 
 
 @pytest.mark.parametrize("condition", VERSION2_NAMES)

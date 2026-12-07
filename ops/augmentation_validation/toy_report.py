@@ -218,15 +218,17 @@ def build_report(conditions: list[ToyCondition], workers: int | None = None) -> 
 
 
 def format_table(report: ToyReport) -> str:
-    """Markdown table: one row per condition, one AUC column per check, then the largest bit-equal fraction."""
+    """Markdown table: one row per condition, an AUC column per check, the largest |AUC - 0.5| and bit-equal fraction."""
     checks = list(WEIGHT_CHECKS)
     lines = [
-        "| condition | " + " | ".join(checks) + " | bit_equal |",
-        "| --- |" + " --- |" * (len(checks) + 1),
+        "| condition | " + " | ".join(checks) + " | max_deviation | bit_equal |",
+        "| --- |" + " --- |" * (len(checks) + 2),
     ]
     for row in report.bit_equality:
-        aucs = " | ".join(f"{report.auc_of(row.condition, check):.2f}" for check in checks)
-        lines.append(f"| {row.condition} | {aucs} | {row.max_fraction:.2f} |")
+        values = [report.auc_of(row.condition, check) for check in checks]
+        aucs = " | ".join(f"{value:.2f}" for value in values)
+        deviation = max(abs(value - 0.5) for value in values)
+        lines.append(f"| {row.condition} | {aucs} | {deviation:.2f} | {row.max_fraction:.2f} |")
     return "\n".join(lines)
 
 
