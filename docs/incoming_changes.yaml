@@ -187,6 +187,26 @@ changes:
     docs: []
     shipped_on: null
 
+  - id: text-augmentation-v2
+    title: Mixed augmentation for text tasks
+    summary: >-
+      An augmented text task will start from a model changed by a mix of several augmentations, each with its
+      own layers and strength, rather than a single one. The damage is stronger and varies smoothly through the
+      model, so the starting model needs real recovery, and an augmented model is not distinguishable from a
+      regular checkpoint. Full details are in PR #1505 (https://github.com/gradients-ai/G.O.D/pull/1505).
+    why: >-
+      To make text tasks more competitive and difficult: recovering a damaged model takes a sound training
+      recipe, such as a learning rate chosen for the model in hand, rather than a light fine-tune.
+    areas: [text]
+    status: testing
+    date: 2026-12-14
+    miner_action: >-
+      Concentrate on a general training solution that recovers from damaged starting weights on any model,
+      rather than on per-model or per-task lookup tables, which are brittle.
+    prs: [1505]
+    docs: [docs/miner.md]
+    shipped_on: null
+
   - id: image-sibling-checkpoints
     title: Sibling checkpoints in image tasks, and rules for captioning models and pre-trained LoRAs
     summary: >-
