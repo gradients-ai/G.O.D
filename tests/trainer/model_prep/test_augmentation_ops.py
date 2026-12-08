@@ -19,6 +19,7 @@ torch = pytest.importorskip("torch", reason="augmentation requires torch")
 np = pytest.importorskip("numpy")
 
 from trainer.model_prep import augmentation_v1  # noqa: E402
+from trainer.model_prep.augmentation import GAIN_RAMP  # noqa: E402
 from trainer.model_prep.augmentation import MAX_DEPTH_GAIN_SCALE  # noqa: E402
 from trainer.model_prep.augmentation import add_noise  # noqa: E402
 from trainer.model_prep.augmentation import apply_gain  # noqa: E402
@@ -32,6 +33,7 @@ from trainer.model_prep.augmentation import profile_value  # noqa: E402
 from trainer.model_prep.augmentation import shuffle_entries  # noqa: E402
 from trainer.model_prep.augmentation import shuffle_rows  # noqa: E402
 from trainer.model_prep.augmentation import targeted_parameter_names  # noqa: E402
+from trainer.model_prep.augmentation import uniform_keys  # noqa: E402
 
 
 HIDDEN = 16
@@ -196,8 +198,20 @@ def test_wash_changes_every_low_precision_parameter(dtype):
     model = _toy_model().to(dtype)
     before = _params(model)
     augment_model(model, config)
+    after = _params(model)
 
-    assert _changed(before, _params(model)) == set(before)
+    assert _changed(before, after) == set(before)
+    assert not any((after[n] == before[n]).any() for n in before)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_mix_leaves_no_low_precision_entry_equal_to_the_base(dtype):
+    model = _toy_model().to(dtype)
+    before = _params(model)
+    augment_model(model, _config(list(DAMAGING_OPS.values()) + [AugmentationOp(op_type=AugmentationOpType.WASH, intensity=1e-3)]))
+    after = _params(model)
+
+    assert not any((after[n] == before[n]).any() for n in before)
 
 def _gaussian(rows: int = 256, cols: int = 192) -> "torch.Tensor":
     return torch.randn(rows, cols, generator=torch.Generator().manual_seed(3))
@@ -217,15 +231,42 @@ def test_gain_exchanges_row_norms_then_column_norms():
     rows = exchange_norms(w, 0.5, keys, 0)
 
     selected = keys < 0.5
+    angle = ((0.5 - keys) / GAIN_RAMP).clamp(0.0, 1.0) * (math.pi / 2)
+    deviations = w.norm(dim=1).log() - w.norm(dim=1).log().median()
+    expected = w.norm(dim=1).log().median() + torch.cos(angle) * deviations + torch.sin(angle) * torch.roll(deviations, 1)
     assert torch.equal(rows[~selected], w[~selected])
     assert not torch.equal(rows[selected], w[selected])
-    assert torch.allclose(rows.norm(dim=1).sort().values, w.norm(dim=1).sort().values, rtol=1e-5)
+    assert torch.allclose(rows.norm(dim=1).log(), expected, atol=1e-5)
     assert torch.allclose(rows / rows.norm(dim=1, keepdim=True), w / w.norm(dim=1, keepdim=True), atol=1e-6)
 
     out = apply_gain(w, 0.5, op_rng(1, 0, "w"))
 
     assert out.norm().item() == pytest.approx(w.norm().item(), rel=1e-5)
     assert torch.equal(apply_gain(w, 0.0, op_rng(1, 0, "w")), w)
+
+
+def test_gain_changes_continuously_with_the_fraction():
+    w = _gaussian()
+    keys = uniform_keys(op_rng(2, 0, "w"), w.shape[0], w.device)
+    steps = [exchange_norms(w, fraction, keys, 0) for fraction in torch.linspace(0.0, 0.25, 101).tolist()]
+
+    jumps = [(b - a).norm().item() / w.norm().item() for a, b in zip(steps, steps[1:])]
+    assert max(jumps) < 0.02
+
+
+def test_gain_keeps_the_norm_of_outlier_slices():
+    w = _gaussian()
+    w[:, 5] *= 0.05
+    w[7] *= 20.0
+    keys = torch.zeros(w.shape[1])
+
+    columns = exchange_norms(w, 1.0, keys, 1)
+    rows = exchange_norms(w, 1.0, torch.zeros(w.shape[0]), 0)
+
+    assert torch.equal(columns[:, 5], w[:, 5])
+    assert torch.equal(rows[7], w[7])
+    assert not torch.equal(columns, w) and not torch.equal(rows, w)
+    assert torch.allclose(columns.norm(dim=0).sort().values, w.norm(dim=0).sort().values, rtol=1e-5)
 
 
 def test_noise_op_relative_change_matches_closed_form_after_norm_rescale():

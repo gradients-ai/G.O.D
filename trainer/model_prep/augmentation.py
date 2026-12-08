@@ -38,6 +38,10 @@ MAX_RANDOM_FRACTION = 0.5
 MAX_ROW_FRACTION = 0.25
 # Added singular values stay within the tensor's own spectrum.
 MAX_GAIN_FRACTION = 0.25
+# Slices whose log norm is further than this many robust standard deviations from the median keep their norm.
+GAIN_MAX_ROBUST_Z = 3.0
+# Fraction past a slice's key over which its norm moves all the way to its partner's.
+GAIN_RAMP = MAX_GAIN_FRACTION
 MAX_LOWRANK_STRENGTH = 0.5
 MAX_DEPTH_GAIN_SCALE = 1.0
 ALL_LAYER_GROUPS = frozenset(group.value for group in AugmentationLayerGroup)
@@ -191,30 +195,49 @@ def shuffle_rows(
     return out
 
 
-def exchange_norms(w: torch.Tensor, fraction: float, keys: torch.Tensor, dim: int) -> torch.Tensor:
-    """Rescale a selected fraction of the slices along dim so each takes the norm of the next along the key order.
+def bulk_slices(norms: torch.Tensor, max_z: float = GAIN_MAX_ROBUST_Z) -> torch.Tensor:
+    """Mask of the slices whose log norm is within max_z robust standard deviations (1.4826 MAD) of the median.
 
-    The selected slices are those whose key is below fraction. The multiset of slice norms is unchanged.
+    Outlier slices, such as the tiny input columns that pair with a model's massive activation channels, carry
+    norms the rest of the network depends on: moving one onto an ordinary slice breaks the model outright.
+    """
+    log_norms = norms.clamp_min(1e-30).log()
+    deviation = (log_norms - log_norms.median()).abs()
+    return deviation <= max_z * 1.4826 * deviation.median()
+
+
+def exchange_norms(w: torch.Tensor, fraction: float, keys: torch.Tensor, dim: int) -> torch.Tensor:
+    """Move the log norm of each selected slice along dim toward the norm of its partner.
+
+    Every slice with an ordinary norm (bulk_slices) is paired with the previous one along the key order, whatever
+    the fraction. A slice is selected once fraction passes its key; with share s = min((fraction - key) / GAIN_RAMP, 1)
+    and angle t = s * pi / 2, its log norm's deviation from the median becomes cos(t) times its own plus sin(t) times
+    its partner's. The result changes continuously with the fraction (no slice switches on at full strength), the
+    spread of the log norms is kept, and a fully moved set of slices exchanges its norms exactly.
     """
     norms = w.norm(dim=1 - dim)
-    positions = torch.nonzero(keys < fraction, as_tuple=True)[0]
-    if positions.numel() < 2:
+    positions = torch.nonzero(bulk_slices(norms), as_tuple=True)[0]
+    if fraction <= 0 or positions.numel() < 2:
         return w
     ordered = positions[torch.sort(keys[positions], stable=True).indices]
+    log_norms = norms[ordered].clamp_min(1e-30).log()
+    deviations = log_norms - log_norms.median()
+    angle = ((fraction - keys[ordered]) / GAIN_RAMP).clamp(0.0, 1.0) * (math.pi / 2)
+    moved = torch.cos(angle) * deviations + torch.sin(angle) * torch.roll(deviations, 1)
     factors = torch.ones_like(norms)
-    factors[ordered] = torch.roll(norms[ordered], 1) / norms[ordered].clamp_min(1e-30)
+    factors[ordered] = torch.exp(moved - deviations)
     return w * (factors[:, None] if dim == 0 else factors[None, :])
 
 
 def apply_gain(w: torch.Tensor, fraction: float, rng: np.random.Generator) -> torch.Tensor:
-    """Exchange the norms of a fraction of rows among themselves, then of a fraction of columns.
+    """Move the norms of a fraction of rows toward their partners' norms, then of a fraction of columns.
 
-    Each step rescales whole rows or columns and keeps the tensor's set of row (or column) norms, so the
-    Frobenius norm and the distribution of channel norms stay where they were.
+    Each step rescales whole rows or columns to norms between existing ones, so the distribution of channel norms
+    stays where it was; the result is rescaled to the tensor's Frobenius norm.
     """
     row_keys = uniform_keys(rng, w.shape[0], w.device)
     column_keys = uniform_keys(rng, w.shape[1], w.device)
-    return exchange_norms(exchange_norms(w, fraction, row_keys, 0), fraction, column_keys, 1)
+    return with_norm_of(exchange_norms(exchange_norms(w, fraction, row_keys, 0), fraction, column_keys, 1), w)
 
 
 def largest_singular_value(w: torch.Tensor, rng: np.random.Generator, iterations: int = POWER_ITERATIONS) -> float:
@@ -268,33 +291,33 @@ def with_norm_of(result: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     return result * (reference.norm() / result.norm().clamp_min(1e-30))
 
 
-def add_wash(w: torch.Tensor, intensity: float, resolution: float, rng: np.random.Generator) -> torch.Tensor:
-    """w + sigma * eps, sigma = max(intensity * std(w), resolution * rms(w)), eps iid N(0, 1).
+def step_unchanged(stored: torch.Tensor, previous: torch.Tensor, rng: np.random.Generator) -> torch.Tensor:
+    """Move every entry of stored that equals previous to the adjacent representable value, up or down at random.
 
-    resolution is the relative spacing of the dtype the tensor is stored in, so the noise survives rounding to it:
-    a smaller wash would round away on low-spread tensors such as norm weights and leave them bitwise unchanged.
+    previous is the tensor before augmentation, so no entry of the result equals its original value.
+
+    The wash is added in float32 and rounded to the storage dtype; in bfloat16 or float16 a small relative noise
+    rounds back to the same value for most entries. One step of the storage dtype is the smallest change it can hold.
     """
-    sigma = max(intensity * reference_scale(w), resolution * w.pow(2).mean().sqrt().item())
-    return w + sigma * standard_normal(rng, w.numel(), w.device).view_as(w)
+    unchanged = stored == previous
+    if not unchanged.any():
+        return stored
+    keys = uniform_keys(rng, stored.numel(), stored.device).view_as(stored)
+    direction = torch.where(keys < 0.5, -math.inf, math.inf).to(stored.dtype)
+    return torch.where(unchanged, torch.nextafter(stored, direction), stored)
 
 
 def apply_op(
-    w: torch.Tensor,
-    op: AugmentationOp,
-    scale: float,
-    depth: float,
-    rng_for: Callable[[int], np.random.Generator],
-    resolution: float = 0.0,
+    w: torch.Tensor, op: AugmentationOp, scale: float, depth: float, rng_for: Callable[[int], np.random.Generator]
 ) -> torch.Tensor:
     """One op on a float32 tensor at damage scale `scale` and depth multiplier `depth`.
 
     Noise and lowrank are rescaled to the tensor's Frobenius norm; shuffle and gain keep it by construction. The
-    only norm change is gain's log-offset, which varies smoothly with depth. resolution is the relative spacing of
-    the tensor's storage dtype, used by the wash.
+    only norm change is gain's log-offset, which varies smoothly with depth.
     """
     strength = max(op.intensity * scale * depth, 0.0)
     if op.op_type == AugmentationOpType.WASH:
-        return add_wash(w, op.intensity, resolution, rng_for(0))
+        return add_noise(w, op.intensity, rng_for(0))
     if op.op_type == AugmentationOpType.NOISE:
         return with_norm_of(add_noise(w, strength, rng_for(0)), w)
     if op.op_type == AugmentationOpType.SHUFFLE:
@@ -314,16 +337,19 @@ def _augment_mixed(model, config: AugmentationConfig, scale: float) -> None:
     params = dict(model.named_parameters())
     positions = block_positions(list(params))
     print(f"Augmenting with {len(config.ops)} ops (damage_scale={scale:.4f}, seed={config.seed})")
+    # Each op's draws depend only on (seed, op index, parameter name), so the ops run parameter by parameter;
+    # the wash compares against the parameter as it was before any op.
     with torch.no_grad():
-        for op_index, op in enumerate(config.ops):
-            for name, param in params.items():
-                if not op_targets(op, name, param):
-                    continue
+        for name, param in params.items():
+            ops = [(index, op) for index, op in enumerate(config.ops) if op_targets(op, name, param)]
+            original = param.detach().clone() if any(op.op_type == AugmentationOpType.WASH for _, op in ops) else None
+            for op_index, op in ops:
                 depth = profile_value(op.profile, positions[name])
                 rng_for = partial(op_rng, config.seed, op_index, name)
-                resolution = torch.finfo(param.dtype).eps
-                result = apply_op(param.detach().float(), op, scale, depth, rng_for, resolution)
-                param.data.copy_(result.to(param.dtype))
+                result = apply_op(param.detach().float(), op, scale, depth, rng_for).to(param.dtype)
+                if op.op_type == AugmentationOpType.WASH:
+                    result = step_unchanged(result, original, rng_for(1))
+                param.data.copy_(result)
 
 
 def augment_model(model, config: AugmentationConfig, damage_scale: float | None = None) -> None:

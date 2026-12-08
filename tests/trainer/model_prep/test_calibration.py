@@ -247,6 +247,15 @@ def test_calibration_texts_follow_the_task_type(task_type, record, text):
     assert calibration_texts([record], task_type, seed=0, n=1) == [text]
 
 
+def test_overshooting_upper_trial_bisects_the_bracket():
+    base, target = 2.0, 3.0
+    lower, upper = (0.5, 2.1), (1.0, 9.0)
+
+    assert calibration._next_scale(lower, upper, base, target, bisect=False) == pytest.approx(math.sqrt(0.5))
+    fitted = calibration._next_scale(lower, (1.0, 3.5), base, target, bisect=False)
+    assert fitted != pytest.approx(math.sqrt(0.5))
+
+
 def test_trial_scales_stay_within_the_bounds(monkeypatch):
     scales = []
     real_augment = calibration.augment_model

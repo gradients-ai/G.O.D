@@ -38,6 +38,9 @@ INTERPOLATION_MIN = 0.1
 INTERPOLATION_MAX = 0.9
 # Consecutive trials on the same side of the target after which the next trial bisects the bracket.
 BISECT_AFTER_SAME_SIDE = 2
+# An upper trial whose loss increase is this many times the target's is past a steep rise: the power fit through
+# it says little about the target, so the next trial bisects the bracket.
+OVERSHOOT_FACTOR = 4.0
 
 
 def calibration_texts(data_records: list[dict], task_type: TaskType, seed: int, n: int) -> list[str]:
@@ -85,7 +88,8 @@ def _next_scale(
 
     Doubles or halves until the target is bracketed. Inside the bracket the loss increase over the base is
     fitted as a power of the scale through both ends (a straight line in log-log), kept inside the bracket;
-    the geometric midpoint is used when bisect is set or the fit is undefined (a non-finite or non-positive end).
+    the geometric midpoint is used when bisect is set, the upper end overshoots the target increase OVERSHOOT_FACTOR
+    times or more, or the fit is undefined (a non-finite or non-positive end).
     """
     if upper is None:
         return min(lower[0] * 2.0, CALIBRATION_MAX_SCALE)
@@ -94,7 +98,8 @@ def _next_scale(
     (low_scale, low_loss), (high_scale, high_loss) = lower, upper
     fraction = 0.5
     low_increase, high_increase = low_loss - base_loss, high_loss - base_loss
-    if not bisect and math.isfinite(high_loss) and 0.0 < low_increase < high_increase:
+    overshoot = high_increase > OVERSHOOT_FACTOR * (target - base_loss)
+    if not bisect and not overshoot and math.isfinite(high_loss) and 0.0 < low_increase < high_increase:
         fraction = math.log((target - base_loss) / low_increase) / math.log(high_increase / low_increase)
         fraction = min(max(fraction, INTERPOLATION_MIN), INTERPOLATION_MAX)
     return math.exp(math.log(low_scale) + fraction * (math.log(high_scale) - math.log(low_scale)))
