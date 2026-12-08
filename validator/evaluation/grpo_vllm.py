@@ -8,12 +8,6 @@ Generation drives the engine step by step and receives each request's new tokens
 (grpo_loops) runs on every sample as it grows and a sample it fires on is aborted at once, the way vLLM's own output
 processor stops a request on a stop string. The rule reads only the sample's own tokens and aborting a request does not
 touch any other request's seeded sampling, so which samples are stopped, and where, depends on the tokens alone.
-
-The token budget (GrpoGenerationSettings.token_budget) is checked every GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS: once the
-running total of a group's samples, counting each unfinished one at the tokens it has so far, passes the group's budget,
-the unfinished samples from that point on are aborted as over budget, so a model cannot make the evaluation run past its
-budget. grpo_generation.apply_token_budget then fixes the cut from the token counts, so it does not depend on when the
-check ran.
 """
 
 import os
@@ -35,9 +29,6 @@ from core.logging import get_logger
 from core.models.grpo_eval_models import GrpoGenerationSettings
 from validator.evaluation.grpo_generation import GrpoGenerationRequest
 from validator.evaluation.grpo_generation import GrpoSample
-from validator.evaluation.grpo_generation import apply_token_budget
-from validator.evaluation.grpo_generation import budget_group_positions
-from validator.evaluation.grpo_generation import first_past_budget
 from validator.evaluation.grpo_loops import LoopDetector
 
 
@@ -89,9 +80,7 @@ class VllmSampler:
         self, requests: list[GrpoGenerationRequest], settings: GrpoGenerationSettings, stop_token_ids: list[int]
     ) -> list[GrpoSample]:
         """One sample per request, in request order. A sample the loop rule fires on is aborted there: its text is its
-        tokens up to and including the one that completed the repeat, decoded, and it is neither capped nor finished.
-        requests must hold whole budget groups (grpo_generation.shard_requests); a sample past its group's token budget
-        is aborted, or marked once finished, as over_budget (apply_token_budget)."""
+        tokens up to and including the one that completed the repeat, decoded, and it is neither capped nor finished."""
         engine = self.llm.llm_engine
         detectors: dict[str, LoopDetector | None] = {}
         token_ids: dict[str, list[int]] = {}
@@ -116,7 +105,6 @@ class VllmSampler:
 
         samples: dict[str, GrpoSample] = {}
         progress = _Progress(len(requests))
-        budget_check = _BudgetCheck(requests, settings)
         while engine.has_unfinished_requests():
             progress.maybe_log(samples)
             for output in engine.step():
@@ -146,42 +134,11 @@ class VllmSampler:
                     )
                 if request_id in samples:
                     del detectors[request_id], token_ids[request_id], texts[request_id]
-            for request_id in budget_check.maybe_past_budget(samples, token_ids):
-                engine.abort_request([request_id])
-                samples[request_id] = GrpoSample(
-                    text="".join(texts[request_id]), capped=False, over_budget=True, n_tokens=len(token_ids[request_id])
-                )
-                del detectors[request_id], token_ids[request_id], texts[request_id]
         progress.log(samples)
         missing = [request_id for request_id in map(str, range(len(requests))) if request_id not in samples]
         if missing:
             raise RuntimeError(f"the engine finished without an output for {len(missing)} requests")
-        return apply_token_budget(requests, [samples[str(index)] for index in range(len(requests))], settings.token_budget)
-
-
-class _BudgetCheck:
-    """Which unfinished requests are already past their group's token budget, checked every
-    GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS (each check walks every request, too slow for every engine step)."""
-
-    def __init__(self, requests: list[GrpoGenerationRequest], settings: GrpoGenerationSettings):
-        self.budget = settings.token_budget
-        self.groups = budget_group_positions(requests, self.budget) if self.budget else []
-        self.last_checked = time.monotonic()
-
-    def maybe_past_budget(self, samples: dict[str, GrpoSample], token_ids: dict[str, list[int]]) -> list[str]:
-        """Request ids of unfinished requests at or after the first position where the running total of the group's
-        token counts (an unfinished request's tokens so far, a lower bound on its length) passes the budget."""
-        if self.budget is None or time.monotonic() - self.last_checked < vcst.GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS:
-            return []
-        self.last_checked = time.monotonic()
-        past: list[str] = []
-        for positions in self.groups:
-            ids = [str(position) for position in positions]
-            counts = [samples[i].n_tokens if i in samples else len(token_ids[i]) for i in ids]
-            cut = first_past_budget(counts, self.budget.tokens_per_sample * len(ids))
-            if cut is not None:
-                past.extend(i for i in ids[cut:] if i not in samples)
-        return past
+        return [samples[str(index)] for index in range(len(requests))]
 
 
 class _Progress:
@@ -204,9 +161,7 @@ class _Progress:
         elapsed = max(now - self.started, 1e-9)
         looped = sum(1 for sample in samples.values() if sample.looped)
         capped = sum(1 for sample in samples.values() if sample.capped)
-        over_budget = sum(1 for sample in samples.values() if sample.over_budget)
         logger.info(
-            f"GPU {self.device}: {len(samples)}/{self.total} requests finished ({looped} looped, {capped} capped, "
-            f"{over_budget} over budget), "
+            f"GPU {self.device}: {len(samples)}/{self.total} requests finished ({looped} looped, {capped} capped), "
             f"{self.tokens} tokens in {elapsed:.0f} s, {self.tokens / elapsed:.0f} tokens/s"
         )

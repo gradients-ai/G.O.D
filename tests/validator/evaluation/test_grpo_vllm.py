@@ -9,7 +9,6 @@ import pytest
 
 import validator.evaluation.constants as vcst
 from core.models.grpo_eval_models import GrpoLoopRule
-from core.models.grpo_eval_models import GrpoTokenBudget
 from validator.evaluation.grpo_generation import GrpoGenerationRequest
 from validator.evaluation.grpo_generation import generation_settings
 
@@ -203,7 +202,7 @@ def test_each_engine_logs_its_progress_while_generating(grpo_vllm, monkeypatch):
 
     assert len(lines.lines) >= 2
     assert lines.lines[0].startswith("GPU 1: 0/2 requests finished")
-    assert lines.lines[-1].startswith("GPU 1: 2/2 requests finished (0 looped, 0 capped, 0 over budget), 12 tokens in")
+    assert lines.lines[-1].startswith("GPU 1: 2/2 requests finished (0 looped, 0 capped), 12 tokens in")
     assert lines.lines[-1].endswith("tokens/s")
 
 
@@ -225,79 +224,3 @@ def test_a_request_the_engine_ends_without_a_stop_or_the_cap_fails_the_generatio
 
     with pytest.raises(RuntimeError, match="finish reason"):
         sampler.generate(requests, generation_settings(), stop_token_ids=[7])
-
-
-def _budget_requests(n_rows: int, samples_per_prompt: int = 2) -> list[GrpoGenerationRequest]:
-    return [
-        GrpoGenerationRequest(row_index=row, sample_index=j, prompt_token_ids=[1], seed=500 + row * samples_per_prompt + j)
-        for row in range(n_rows)
-        for j in range(samples_per_prompt)
-    ]
-
-
-def _long_scripts(requests, long_seeds):
-    """Seeds in long_seeds run 6 steps of 4 tokens to the cap; the others stop after 1 step of 2 tokens."""
-    return {r.seed: ([[1, 1, 1, 1]] * 6, "length") if r.seed in long_seeds else ([[2, 2]], "stop") for r in requests}
-
-
-@pytest.mark.parametrize("check_seconds", [0, 10**9])
-def test_samples_past_the_token_budget_are_over_budget_whenever_the_engine_checks(grpo_vllm, monkeypatch, check_seconds):
-    # One group, 4 samples, 5 tokens per sample: 20 tokens. Lengths in request order 24, 2, 24, 2: the running total
-    # passes 20 at the first sample, so all four are over budget.
-    monkeypatch.setattr(grpo_vllm.vcst, "GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS", check_seconds)
-    requests = _budget_requests(2)
-    monkeypatch.setattr(FakeLLM, "scripts", _long_scripts(requests, {500, 502}))
-    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
-    settings = generation_settings().model_copy(
-        update={"token_budget": GrpoTokenBudget(tokens_per_sample=5, groups=1), "loop_stop": None}
-    )
-
-    samples = sampler.generate(requests, settings, stop_token_ids=[7])
-
-    assert [s.over_budget for s in samples] == [True, True, True, True]
-
-
-@pytest.mark.parametrize("check_seconds", [0, 10**9])
-def test_the_cut_is_the_same_whenever_the_engine_checks(grpo_vllm, monkeypatch, check_seconds):
-    # One group, 6 samples x 9 tokens = 54. Lengths 2, 2, 24, 24, 2, 2: the running totals 2, 4, 28, 52, 54, 56 pass
-    # 54 at the sixth sample only.
-    monkeypatch.setattr(grpo_vllm.vcst, "GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS", check_seconds)
-    requests = _budget_requests(3)
-    monkeypatch.setattr(FakeLLM, "scripts", _long_scripts(requests, {502, 503}))
-    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
-    settings = generation_settings().model_copy(
-        update={"token_budget": GrpoTokenBudget(tokens_per_sample=9, groups=1), "loop_stop": None}
-    )
-
-    samples = sampler.generate(requests, settings, stop_token_ids=[7])
-
-    assert [s.over_budget for s in samples] == [False, False, False, False, False, True]
-    assert [s.n_tokens for s in samples[:5]] == [2, 2, 24, 24, 2]
-
-
-def test_unfinished_samples_already_past_the_budget_are_aborted(grpo_vllm, monkeypatch):
-    # One group, 4 samples x 3 tokens = 12. Every sample runs to 24 tokens; after the first step each has 4, so the
-    # running total passes 12 at the fourth sample, which is aborted; once the first ones grow, the rest go too.
-    monkeypatch.setattr(grpo_vllm.vcst, "GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS", 0)
-    requests = _budget_requests(2)
-    monkeypatch.setattr(FakeLLM, "scripts", _long_scripts(requests, {500, 501, 502, 503}))
-    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
-    settings = generation_settings().model_copy(
-        update={"token_budget": GrpoTokenBudget(tokens_per_sample=3, groups=1), "loop_stop": None}
-    )
-
-    samples = sampler.generate(requests, settings, stop_token_ids=[7])
-
-    assert all(s.over_budget for s in samples)
-    assert sorted(sampler.llm.llm_engine.aborted) == ["0", "1", "2", "3"]
-    assert all(s.n_tokens < 24 for s in samples)
-
-
-def test_within_the_budget_nothing_is_aborted(grpo_vllm, monkeypatch):
-    monkeypatch.setattr(grpo_vllm.vcst, "GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS", 0)
-    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
-
-    samples = sampler.generate(_budget_requests(2), generation_settings(), stop_token_ids=[7])
-
-    assert sampler.llm.llm_engine.aborted == []
-    assert not any(s.over_budget for s in samples)

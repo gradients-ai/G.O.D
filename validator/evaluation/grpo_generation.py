@@ -20,7 +20,6 @@ import validator.evaluation.constants as vcst
 from core.models.dataset_models import GrpoDatasetType
 from core.models.grpo_eval_models import GrpoGenerationSettings
 from core.models.grpo_eval_models import GrpoLoopRule
-from core.models.grpo_eval_models import GrpoTokenBudget
 from core.models.reward_models import RewardFunction
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
@@ -58,21 +57,13 @@ class GrpoGenerationRequest(BaseModel):
 
 
 class GrpoSample(BaseModel):
-    """One generated completion, raw (reasoning included), whether it stopped at the token cap, whether the loop rule
-    stopped it (its text then ends where the rule fired, and it scores 0), and whether it is past the token budget
-    (apply_token_budget: it scores 0, and its text is whatever was generated before it was stopped, possibly nothing).
-    n_tokens counts the generated tokens kept."""
+    """One generated completion, raw (reasoning included), whether it stopped at the token cap, and whether the loop rule
+    stopped it (its text then ends where the rule fired, and it scores 0). n_tokens counts the generated tokens kept."""
 
     text: str
     capped: bool
     looped: bool = False
-    over_budget: bool = False
     n_tokens: int = 0
-
-    @property
-    def scores_zero(self) -> bool:
-        """Not graded: the loop rule stopped it or it is past the token budget."""
-        return self.looped or self.over_budget
 
 
 class GrpoGenerationJob(BaseModel):
@@ -146,9 +137,6 @@ def generation_settings() -> GrpoGenerationSettings:
         skip_special_tokens=vcst.GRPO_EVAL_SKIP_SPECIAL_TOKENS,
         seed_rule=vcst.GRPO_EVAL_SEED_RULE,
         loop_stop=GrpoLoopRule(ngram_tokens=vcst.GRPO_EVAL_LOOP_NGRAM_TOKENS, repeats=vcst.GRPO_EVAL_LOOP_REPEATS),
-        token_budget=GrpoTokenBudget(
-            tokens_per_sample=vcst.GRPO_EVAL_TOKEN_BUDGET_PER_SAMPLE, groups=vcst.GRPO_EVAL_TOKEN_BUDGET_GROUPS
-        ),
     )
 
 
@@ -254,75 +242,16 @@ def generation_requests(prompts: list[RenderedPrompt], seed_key: str, samples_pe
     ]
 
 
-def shard_requests(
-    requests: list[GrpoGenerationRequest], n_shards: int, budget: GrpoTokenBudget | None = None
-) -> list[list[GrpoGenerationRequest]]:
-    """The requests split between n_shards engines, all of a row's samples on one engine, in request order. Without a
-    budget the rows are dealt round-robin (shard s gets every row r with r % n_shards == s); with one, the budget groups
-    are (shard s gets group g when g % n_shards == s), so every group is whole on one engine, which applies its budget
-    alone. More engines than groups leaves the extra ones without work. Each request keeps its seed, so a sample is
-    generated from the same seed however many engines there are."""
+def shard_requests(requests: list[GrpoGenerationRequest], n_shards: int) -> list[list[GrpoGenerationRequest]]:
+    """The requests split between n_shards engines: rows dealt round-robin (shard s gets every row r with
+    r % n_shards == s), all of a row's samples on one engine, in request order. Each
+    request keeps its seed, so a sample is generated from the same seed however many engines there are."""
     if n_shards < 1:
         raise ValueError(f"need at least one shard, got {n_shards}")
     shards: list[list[GrpoGenerationRequest]] = [[] for _ in range(n_shards)]
     for request in requests:
-        unit = request.row_index if budget is None else budget_group(request.row_index, budget)
-        shards[unit % n_shards].append(request)
+        shards[request.row_index % n_shards].append(request)
     return [shard for shard in shards if shard]
-
-
-def budget_group(row_index: int, budget: GrpoTokenBudget) -> int:
-    return row_index % budget.groups
-
-
-def budget_group_positions(requests: list[GrpoGenerationRequest], budget: GrpoTokenBudget) -> list[list[int]]:
-    """Per budget group present, the positions in requests of its requests, in request order (the order the budget
-    is spent in)."""
-    groups: dict[int, list[int]] = {}
-    for position, request in enumerate(requests):
-        groups.setdefault(budget_group(request.row_index, budget), []).append(position)
-    return [groups[group] for group in sorted(groups)]
-
-
-def first_past_budget(token_counts: list[int], budget_tokens: int) -> int | None:
-    """The first position whose running total of token_counts passes budget_tokens, or None when the total stays within.
-
-    Given lower bounds (the tokens a sample has so far), every position from the answer on is past the budget whatever
-    the samples' final lengths, since a running total can only grow."""
-    total = 0
-    for position, count in enumerate(token_counts):
-        total += count
-        if total > budget_tokens:
-            return position
-    return None
-
-
-def apply_token_budget(
-    requests: list[GrpoGenerationRequest], samples: list[GrpoSample], budget: GrpoTokenBudget | None
-) -> list[GrpoSample]:
-    """samples (one per request, in request order) with every sample past its group's budget marked over_budget.
-
-    requests must hold whole budget groups (a shard of shard_requests, or all of them). In each group the cut is the
-    first sample, in request order, whose running total of n_tokens passes tokens_per_sample x the group's sample count,
-    or the first sample already marked over_budget, whichever comes first; it and every later sample of the group are
-    over budget. An engine marks a sample over_budget only once the running total of lower bounds passes the budget at
-    it, so the cut is the one the samples' full lengths give: which samples score 0 depends on the token counts alone,
-    not on when the engine checked."""
-    if len(requests) != len(samples):
-        raise ValueError(f"{len(requests)} requests but {len(samples)} samples")
-    if budget is None:
-        return samples
-    marked = list(samples)
-    for positions in budget_group_positions(requests, budget):
-        group_samples = [samples[position] for position in positions]
-        cut = first_past_budget([sample.n_tokens for sample in group_samples], budget.tokens_per_sample * len(positions))
-        flagged = next((index for index, sample in enumerate(group_samples) if sample.over_budget), None)
-        cuts = [index for index in (cut, flagged) if index is not None]
-        if not cuts:
-            continue
-        for position in positions[min(cuts) :]:
-            marked[position] = samples[position].model_copy(update={"over_budget": True})
-    return marked
 
 
 def merge_shards(

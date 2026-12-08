@@ -18,9 +18,8 @@ returns the same values on every retry.
   map: a function whose rewards mostly fall outside [0, 1] (the synthetic templates' -abs(target - metric) and
   sign x metric rewards) loses its signal, and its tasks need bounded rewards before they are scored this way.
 
-A sample the loop rule stopped (GrpoSample.looped) or past the token budget (GrpoSample.over_budget) scores 0: it is not
-graded, and every one of its rewards is taken as 0 (zero_unscored_rewards), so it counts as 0 in eval_loss, in the
-vector and in both reward breakdowns. It keeps its place, so every vector has one entry per prompt in row order.
+A sample the loop rule stopped (GrpoSample.looped) scores 0: it is not graded, and every one of its rewards is taken as
+0 (zero_looped_rewards), so it counts as 0 in eval_loss, in the vector and in both reward breakdowns.
 
 final_raw_rewards are the means of the unclipped raw rewards (a diagnostic); final_weighted_rewards are the means of
 normalised weight x clipped reward, so they sum to eval_loss. The results keys format each function's weight as the
@@ -122,13 +121,13 @@ def aggregate(raw_rewards: list[list[list[float]]], names: list[str], weights: l
     )
 
 
-def zero_unscored_rewards(raw_rewards: list[list[list[float]]], unscored: list[list[bool]]) -> list[list[list[float]]]:
-    """raw_rewards[row][sample][function] with every reward of an unscored sample (looped or over budget) replaced by 0."""
-    if len(raw_rewards) != len(unscored) or any(len(samples) != len(flags) for samples, flags in zip(raw_rewards, unscored)):
-        raise ValueError("the unscored flags must have one entry per graded sample")
+def zero_looped_rewards(raw_rewards: list[list[list[float]]], looped: list[list[bool]]) -> list[list[list[float]]]:
+    """raw_rewards[row][sample][function] with every reward of a looped sample replaced by 0."""
+    if len(raw_rewards) != len(looped) or any(len(samples) != len(flags) for samples, flags in zip(raw_rewards, looped)):
+        raise ValueError("the loop flags must have one entry per graded sample")
     return [
-        [[0.0] * len(rewards) if is_unscored else rewards for rewards, is_unscored in zip(samples, row_unscored)]
-        for samples, row_unscored in zip(raw_rewards, unscored)
+        [[0.0] * len(rewards) if is_looped else rewards for rewards, is_looped in zip(samples, row_looped)]
+        for samples, row_looped in zip(raw_rewards, looped)
     ]
 
 
@@ -146,9 +145,8 @@ def grpo_eval_set_fingerprint(
     """The identity of a GRPO evaluation: two results pair only when this matches.
 
     Parts, in order: each reward function's source hash and weight, in task order; the canonical generation settings
-    (with the thinking flag, the seed rule, the loop rule and the token budget); the system prompt; the original model's
-    chat template hash or "none"; then per row the prompt and the raw extra-data string. Image, vLLM version and GPU are
-    not parts.
+    (with the thinking flag, the seed rule and the loop rule); the system prompt; the original model's chat template hash
+    or "none"; then per row the prompt and the raw extra-data string. Image, vLLM version and GPU are not parts.
     """
 
     def parts() -> Iterator[bytes]:
@@ -172,16 +170,14 @@ def build_report(
     looped: list[bool],
     texts: list[str],
     clipped_reward_rate: float,
-    over_budget: list[bool] | None = None,
 ) -> GrpoEvalReport:
-    """capped, looped, over_budget and texts (the raw completions) are flat over every sample."""
+    """capped, looped and texts (the raw completions) are flat over every sample."""
     n_samples = len(capped)
     return GrpoEvalReport(
         n_prompts=n_prompts,
         samples_per_prompt=settings.samples_per_prompt,
         capped_rate=sum(capped) / n_samples if n_samples else 0.0,
         loop_rate=sum(looped) / n_samples if n_samples else 0.0,
-        over_budget_rate=sum(over_budget or []) / n_samples if n_samples else 0.0,
         capped_while_thinking_rate=(
             sum(1 for c, text in zip(capped, texts) if c and vcst.GRPO_REASONING_CLOSE_TAG not in text) / n_samples
             if n_samples

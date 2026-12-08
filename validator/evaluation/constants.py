@@ -81,32 +81,14 @@ GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # allows for many slow expressions, each capped by math-verify's own timeouts, and fits inside
 # GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
 GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
-# The token budget, part of the scoring rules and of the eval-set fingerprint (GrpoGenerationSettings.token_budget): the
-# rows are split into GRPO_EVAL_TOKEN_BUDGET_GROUPS groups (row index modulo the count), and within a group the samples,
-# in request order, may spend GRPO_EVAL_TOKEN_BUDGET_PER_SAMPLE new tokens per sample between them. The sample whose
-# running total passes the budget and every later sample of its group score 0, as a sample that never finished
-# (grpo_generation.apply_token_budget). The budget is the model's: it bounds how long the model may make the evaluation
-# run, and it is counted in tokens so the same samples are over budget on any GPU, in any batch, on either side of a
-# paired comparison. One group per GPU (GRPO_EVAL_GPU_COUNT), so each engine holds whole groups and applies their budget
-# on its own. Sized from two measured runs on 2x H100 PCIe at the 32k cap: the untrained model took 9,610 s (48% of
-# samples capped) and a model whose samples nearly all reach the cap takes about 15,800 s, which puts throughput near
-# 4,100 tokens/s and the untrained model's mean near 20,000 tokens per sample. At that rate a model that spends its
-# whole budget generates for about 9,800 s, inside GRPO_EVAL_GENERATION_TIMEOUT_SECONDS with room for the download,
-# the engine load and slower throughput; a trained model (3,620 s) uses well under half of it.
-GRPO_EVAL_TOKEN_BUDGET_PER_SAMPLE = 20000
-GRPO_EVAL_TOKEN_BUDGET_GROUPS = 2
-# How often an engine checks its groups' token budgets and aborts the samples already past them. Only how much work is
-# wasted depends on it; which samples are over budget does not (apply_token_budget decides that from token counts).
-GRPO_EVAL_TOKEN_BUDGET_CHECK_SECONDS = 10
 # Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 500 prompts x 4
-# samples of up to GRPO_EVAL_MAX_NEW_TOKENS tokens, at most the token budget between them). The token budget bounds the
-# work a model can cause, so running past this limit means the hardware or the engine is far slower than the H100s it
-# is sized on, or hung: the process tree is killed and the repo gets an evaluation error, so a hung vLLM engine cannot
-# hold the pod until the backend kills it and lose the result. Measured on 2x H100 PCIe with these settings (500
-# prompts x 4 at the 32k cap, data parallel): the untrained base model takes 9,610 s (48% of its samples capped), a
-# trained one 3,620 s. 3.5 h leaves 30 min of the 4 h backend limits (EVAL_RUNPOD_MAX_DURATION_SECONDS and
-# EVAL_BASILICA_TIMEOUT) for pod start, the dataset download and self-test before, and grading and writing the result
-# after.
+# samples of up to GRPO_EVAL_MAX_NEW_TOKENS tokens). On timeout the process tree is killed and the repo gets an
+# evaluation error, so a hung vLLM engine cannot hold the pod until the backend kills it and lose the result. Measured
+# on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
+# 9,610 s (48% of its samples capped), a trained one 3,620 s; the base model is the slow case, since capped samples run
+# the full 32k tokens. 3.5 h leaves 30 min of the 4 h backend limits (EVAL_RUNPOD_MAX_DURATION_SECONDS and
+# EVAL_BASILICA_TIMEOUT) for pod start, the dataset download and self-test before, and grading and writing the
+# result after.
 GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
 # On a generation timeout the generation process gets SIGTERM and this long to stop its engine processes (each in its own
 # process group, which a SIGKILL of the generation process's group does not reach) before it is killed.

@@ -171,32 +171,6 @@ def test_a_looped_sample_scores_zero_under_a_reward_that_pays_for_any_text():
     assert result["grpo"]["loop_rate"] == 1.0
 
 
-def test_an_over_budget_sample_scores_zero_even_with_the_right_answer_and_keeps_its_place():
-    over = GrpoSample(text="<think>working</think>The answer is 11", capped=False, over_budget=True)
-    samples = [[_sample("10"), _sample("10"), _sample("10"), _sample("10")], [_sample("11"), _sample("11"), over, over]]
-
-    result, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(samples))
-
-    assert result["eval_loss"] == pytest.approx(6 / 8)
-    assert result["per_example_losses"] == pytest.approx([0.0, 1 - 2 / 4])
-    assert result["grpo"]["over_budget_rate"] == pytest.approx(2 / 8)
-    assert result["grpo"]["loop_rate"] == 0.0
-    assert result["grpo"]["generation"]["token_budget"] == {
-        "tokens_per_sample": vcst.GRPO_EVAL_TOKEN_BUDGET_PER_SAMPLE,
-        "groups": vcst.GRPO_EVAL_TOKEN_BUDGET_GROUPS,
-    }
-
-
-def test_a_model_whose_every_sample_is_over_budget_is_scored_zero_not_an_evaluation_error():
-    over = GrpoSample(text="x", capped=False, over_budget=True)
-
-    result, _ = _evaluate(_dataset_type((DOUBLE_FN, 1.0)), _output([[over] * 4] * 2))
-
-    assert EVALUATION_ERROR_RESULT_KEY not in result
-    assert result["eval_loss"] == 0.0
-    assert result["per_example_losses"] == [1.0, 1.0]
-
-
 def test_result_parses_and_passes_the_dispatchers_completeness_check():
     result, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(SAMPLES))
 

@@ -25,8 +25,7 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 | `test_grpo_loops.py` | The loop rule on token ids, and the split and merge of requests between data-parallel engines. |
 | `test_grpo_reasoning_split.py` | The text after the reasoning block that reward functions grade. |
 | `test_grpo_rewards.py` | Reward function plumbing, grading in worker processes and the TRL wrappers. |
-| `test_grpo_token_budget.py` | The GRPO token budget: which samples are over it, per group and whatever the number of engines. |
-| `test_grpo_vllm.py` | The GRPO vLLM sampler on stand-ins: pinned engine inputs, streaming, loop and token-budget aborts and progress lines. |
+| `test_grpo_vllm.py` | The GRPO vLLM sampler on stand-ins: pinned engine inputs, streaming, loop aborts and progress lines. |
 | `test_model_checks_text_only.py` | A text-only save of a multimodal original's language model passes the fine-tune check. |
 | `test_quant_artifacts.py` | Decoded model materialisation checks and artifact byte counting. |
 | `test_quant_config_check.py` | `quantization_config` against the fixed-track spec, and config drift from the input model. |

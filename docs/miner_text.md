@@ -205,7 +205,6 @@ Each model is scored on its own, with no other model or reference in the calcula
 
 - For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, drawn when the task's data is prepared, seeded by the task's id, so the sample is fixed for the task and cannot be known before the task exists; none of them appears in the training data.
 - A completion stops, and scores 0, once the same 48-token sequence has appeared 10 times in its output; occurrences may overlap.
-- A model has a token budget. The prompts are split into two halves, alternate prompts in each, and each half's completions may use 20,000 new tokens per completion between them. They are counted in prompt order: the completion whose running total of new tokens passes the half's budget, and every completion after it in that half, scores 0. The budget is counted in tokens, so the same completions are over it on any hardware.
 - Each other completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].
 - A model's score is the mean of the completion scores over all prompts. A prompt's result for the [crown](#the-crown) is the mean of its four completion scores.
 
