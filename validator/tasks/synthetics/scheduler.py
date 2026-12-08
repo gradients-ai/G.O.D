@@ -773,10 +773,11 @@ def _as_utc(moment: datetime) -> datetime:
 
 # Process-local alert state, like seed_tasks._SEED_ISSUE_ALERTED: task creation is retried every cycle (and by
 # retry_with_backoff within one), so each condition alerts once (a stale build, a locked-out build) or at most every
-# AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS (a hold), not on every retry.
+# AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS (a hold, keyed by build and cause), not on every retry. A task created again
+# clears the hold state, so the next failure alerts at once.
 _AFFINE_GRPO_STALE_BUILDS_ALERTED: set[int] = set()
 _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
-_AFFINE_GRPO_HOLD_LAST_ALERTED: dict[int | None, datetime] = {}
+_AFFINE_GRPO_HOLD_LAST_ALERTED: dict[tuple[int | None, str], datetime] = {}
 
 
 def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> float:
@@ -840,23 +841,40 @@ async def _alert_affine_grpo_stale_build(build: AffineGrpoBuild, check_age_hours
         _AFFINE_GRPO_STALE_BUILDS_ALERTED.add(build.build_id)
 
 
-async def _alert_affine_grpo_hold(build_id: int | None, reason: str, config: Config) -> None:
-    """Log every refusal; alert Discord at most every AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS per build (None: no build)."""
+def _affine_grpo_hold_key(build_id: int | None, error: Exception) -> tuple[int | None, str]:
+    """What a hold alert is deduplicated on: the build (None: no build) and the kind of failure. The message is not part
+    of it, since it changes every cycle (a check age, a task id)."""
+    return build_id, type(error).__name__
+
+
+async def _alert_affine_grpo_hold(build_id: int | None, error: Exception, config: Config) -> None:
+    """Log every failure to create the task; alert Discord at most every AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS per build
+    and kind of failure. A ValueError is the build being refused; anything else (the database, the model-size lookup, an
+    outage) is a failure to create a task from a usable build."""
+    if isinstance(error, ValueError):
+        needs = (
+            f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days, over the size floors "
+            f"and with fewer than {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} failed preps."
+        )
+    else:
+        needs = f"Creating the task failed with {type(error).__name__}, not a refusal of the build."
     message = redact_url_queries(
-        f"Affine GRPO task cannot be created, so its round is HOLDING: {reason}. It retries every cycle. "
-        f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days, over the size floors "
-        f"and with fewer than {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} failed preps."
+        f"Affine GRPO task cannot be created, so its round is HOLDING: {str(error) or type(error).__name__}. "
+        f"It retries every cycle. {needs}"
     )
     logger.error(message)
+    key = _affine_grpo_hold_key(build_id, error)
     now = datetime.now(timezone.utc)
-    last = _AFFINE_GRPO_HOLD_LAST_ALERTED.get(build_id)
+    last = _AFFINE_GRPO_HOLD_LAST_ALERTED.get(key)
     if last is not None and now - last < timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS):
         return
     if await _send_affine_grpo_alert(message, config):
-        _AFFINE_GRPO_HOLD_LAST_ALERTED[build_id] = now
+        _AFFINE_GRPO_HOLD_LAST_ALERTED[key] = now
 
 
-async def _alert_affine_grpo_build_locked_out(build: AffineGrpoBuild, prep_failures: int, config: Config) -> None:
+async def _alert_affine_grpo_build_locked_out(
+    build: AffineGrpoBuild, prep_failures: int, refusal: ValueError, config: Config
+) -> None:
     """Alert Discord once per build that its tasks failed prep too often to make another. Sent, it stands for the first
     hold alert of the refusal, which then repeats on its own interval."""
     if build.build_id in _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED:
@@ -869,7 +887,20 @@ async def _alert_affine_grpo_build_locked_out(build: AffineGrpoBuild, prep_failu
     logger.error(message)
     if await _send_affine_grpo_alert(message, config):
         _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED.add(build.build_id)
-        _AFFINE_GRPO_HOLD_LAST_ALERTED[build.build_id] = datetime.now(timezone.utc)
+        _AFFINE_GRPO_HOLD_LAST_ALERTED[_affine_grpo_hold_key(build.build_id, refusal)] = datetime.now(timezone.utc)
+
+
+async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, config: Config) -> None:
+    """After a hold was alerted: say the task was created, and clear the hold state so the next failure alerts at once."""
+    if not _AFFINE_GRPO_HOLD_LAST_ALERTED:
+        return
+    _AFFINE_GRPO_HOLD_LAST_ALERTED.clear()
+    message = (
+        f"Affine GRPO task created again: task {task.task_id} from build {build.build_id} ({build.ds}); "
+        f"its round is no longer holding."
+    )
+    logger.info(message)
+    await _send_affine_grpo_alert(message, config)
 
 
 @retry_network_with_backoff
@@ -884,10 +915,11 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     the errors raised here carry them.
 
     A stale build (checked over AFFINE_GRPO_MAX_CHECK_AGE_HOURS ago, within AFFINE_GRPO_MAX_STALE_DAYS) is used with an
-    alert, sent once the task is stored. A build that cannot be fetched or is refused raises, with an alert: the caller's
-    round holds and retries. A build whose tasks already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is
-    refused the same way, with an alert of its own once per build: a new task from it would be the identical task. Only a
-    network or HTTP error is retried within the call. The build each task used is recorded in affine_grpo_task_builds.
+    alert, sent once the task is stored. Any failure raises with a hold alert (_alert_affine_grpo_hold): the caller's
+    round holds and retries. That covers a build that cannot be fetched or is refused, and a task or build record that
+    cannot be stored. A build whose tasks already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is refused the
+    same way, with an alert of its own once per build: a new task from it would be the identical task. Only a network or
+    HTTP error is retried within the call. The build each task used is recorded in affine_grpo_task_builds.
     """
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
@@ -897,68 +929,73 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
         check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
         prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
         if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
-            await _alert_affine_grpo_build_locked_out(build, prep_failures, config)
-            raise ValueError(
+            refusal = ValueError(
                 f"{prep_failures} tasks created from Affine GRPO build {build.build_id} failed prep; a new task from it "
                 f"would be the same task, so it waits for a newer build"
             )
-    except Exception as e:
-        await _alert_affine_grpo_hold(build.build_id if build is not None else None, str(e), config)
-        raise
-    stale = check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
-    report = build.report
-    logger.info(
-        f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, {build.n_batches} batches, "
-        f"built {_as_utc(build.built_at).isoformat()}, checked {_as_utc(build.checked_at).isoformat()}, "
-        f"{'STALE' if stale else 'fresh'}): "
-        f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
-        f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
-    )
-    number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
-    task = GrpoRawTask(
-        model_id=t_cst.AFFINE_GRPO_MODEL_ID,
-        ds=build.ds,
-        file_format=FileFormat.S3,
-        training_data=build.train_s3_url,
-        test_data=build.test_s3_url,
-        field_prompt="prompt",
-        extra_column="extra",
-        field_rollouts="rollouts",
-        field_sft="sft",
-        system_prompt=synth_cst.AFFINE_GRPO_SYSTEM_PROMPT,
-        reward_functions=[math_answer_reward_function(reward_weight=1.0)],
-        status=TaskStatus.PENDING,
-        is_organic=False,
-        created_at=current_time,
-        termination_at=current_time + timedelta(hours=number_of_hours),
-        hours_to_complete=number_of_hours,
-        account_id=service_cst.NULL_ACCOUNT_ID,
-        yarn_factor=None,
-        augmentation_config=None,
-    )
-    task = await add_task(task, config.psql_db)
-    try:
-        await record_affine_grpo_task_build(
-            AffineGrpoTaskBuild(
-                task_id=task.task_id,
-                build_id=build.build_id,
-                ds=build.ds,
-                built_at=_as_utc(build.built_at),
-                checked_at=_as_utc(build.checked_at),
-                check_age_hours=check_age_hours,
-                stale=stale,
-            ),
-            config.psql_db,
+            await _alert_affine_grpo_build_locked_out(build, prep_failures, refusal, config)
+            raise refusal
+        stale = check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
+        report = build.report
+        logger.info(
+            f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, "
+            f"{build.n_batches} batches, built {_as_utc(build.built_at).isoformat()}, "
+            f"checked {_as_utc(build.checked_at).isoformat()}, "
+            f"{'STALE' if stale else 'fresh'}): "
+            f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
+            f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
         )
-    except Exception:
-        # No Affine GRPO task may exist without its build record: a stale task would be indistinguishable from a fresh one.
-        logger.error(f"AFFINE_GRPO_TASK: recording the build of task {task.task_id} failed; deleting the task")
-        await delete_task(task.task_id, config.psql_db)
+        number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
+        task = GrpoRawTask(
+            model_id=t_cst.AFFINE_GRPO_MODEL_ID,
+            ds=build.ds,
+            file_format=FileFormat.S3,
+            training_data=build.train_s3_url,
+            test_data=build.test_s3_url,
+            field_prompt="prompt",
+            extra_column="extra",
+            field_rollouts="rollouts",
+            field_sft="sft",
+            system_prompt=synth_cst.AFFINE_GRPO_SYSTEM_PROMPT,
+            reward_functions=[math_answer_reward_function(reward_weight=1.0)],
+            status=TaskStatus.PENDING,
+            is_organic=False,
+            created_at=current_time,
+            termination_at=current_time + timedelta(hours=number_of_hours),
+            hours_to_complete=number_of_hours,
+            account_id=service_cst.NULL_ACCOUNT_ID,
+            yarn_factor=None,
+            augmentation_config=None,
+        )
+        task = await add_task(task, config.psql_db)
+        try:
+            await record_affine_grpo_task_build(
+                AffineGrpoTaskBuild(
+                    task_id=task.task_id,
+                    build_id=build.build_id,
+                    ds=build.ds,
+                    built_at=_as_utc(build.built_at),
+                    checked_at=_as_utc(build.checked_at),
+                    check_age_hours=check_age_hours,
+                    stale=stale,
+                ),
+                config.psql_db,
+            )
+        except Exception:
+            # No Affine GRPO task may exist without its build record: a stale task would be indistinguishable from a fresh one.
+            logger.error(f"AFFINE_GRPO_TASK: recording the build of task {task.task_id} failed; deleting the task")
+            await delete_task(task.task_id, config.psql_db)
+            raise
+        logger.info(
+            f"AFFINE_GRPO_TASK: saved task {task.task_id} on {task.model_id}, ds={task.ds}, hours={number_of_hours}, "
+            f"stale={stale}"
+        )
+    except Exception as e:
+        # Every failure holds the round, each with an alert: a refused build, the database, the model-size lookup or an
+        # outage.
+        await _alert_affine_grpo_hold(build.build_id if build is not None else None, e, config)
         raise
-    logger.info(
-        f"AFFINE_GRPO_TASK: saved task {task.task_id} on {task.model_id}, ds={task.ds}, hours={number_of_hours}, "
-        f"stale={stale}"
-    )
+    await _alert_affine_grpo_recovered(task, build, config)
     if stale:
         await _alert_affine_grpo_stale_build(build, check_age_hours, config)
     return task

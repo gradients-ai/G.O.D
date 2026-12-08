@@ -4,8 +4,10 @@ Mocks the content-service call, the model-size lookup and add_task, and asserts 
 the fixed model, the math reward function, the rollout and SFT columns, Affine's system prompt, no YaRN or
 augmentation, the build's ds label untouched. A build checked over 6 h ago (checked_at; built_at may be old) is used as
 stale, with one Discord alert per build and its staleness recorded; one checked over 14 days ago, an undersized build and
-a malformed response are refused before anything is stored, with a rate-limited hold alert. A failed alert send never
-stops creation, and no presigned url ever reaches a log line, an alert or an error.
+a malformed response are refused before anything is stored, with a rate-limited hold alert. Every other creation failure
+(storing the task or its record, the model-size lookup) holds with the same alert, deduplicated per build and kind of
+failure; a build locked out by prep failures gets one alert of its own; a task created after a hold says so. A failed
+alert send never stops creation, and no presigned url ever reaches a log line, an alert or an error.
 """
 
 import logging
@@ -258,7 +260,7 @@ async def test_the_hold_alert_is_rate_limited_per_build(monkeypatch, _alerts):
 
     # Past the interval the same refusal alerts again.
     past = datetime.now(timezone.utc) - timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS + 0.1)
-    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[17] = past
+    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[(17, "ValueError")] = past
     with pytest.raises(ValueError):
         await _single_attempt()(_config())
     assert _alerts.await_count == 2
@@ -373,7 +375,7 @@ async def test_a_build_whose_tasks_keep_failing_prep_is_refused_with_a_lockout_a
 
     # The hold reminder repeats on its own interval; the lockout alert does not.
     past = datetime.now(timezone.utc) - timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS + 0.1)
-    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[17] = past
+    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[(17, "ValueError")] = past
     with pytest.raises(ValueError):
         await _single_attempt()(_config())
     assert _alerts.await_count == 2
@@ -411,6 +413,70 @@ async def test_a_lockout_alert_that_failed_to_send_is_sent_on_the_next_retry(mon
     assert ["LOCKED OUT" in m for m in messages] == [True, False, True]
 
 
+@pytest.mark.parametrize(
+    "failing",
+    ["add_task", "record_affine_grpo_task_build", "get_model_num_params", "count_affine_grpo_build_prep_failures"],
+)
+async def test_every_creation_failure_holds_with_an_alert(monkeypatch, _alerts, failing):
+    _patch(monkeypatch, _response())
+    error = RuntimeError("db down")
+    monkeypatch.setattr(scheduler, failing, (MagicMock if failing == "get_model_num_params" else AsyncMock)(side_effect=error))
+
+    with pytest.raises(RuntimeError, match="db down"):
+        await _single_attempt()(_config())
+
+    _alerts.assert_awaited_once()
+    message = _alerts.await_args.kwargs["message"]
+    assert "HOLDING" in message and "db down" in message and "RuntimeError" in message
+    assert "secret" not in message
+
+
+async def test_a_creation_failure_alerts_once_per_cause_until_the_interval(monkeypatch, _alerts):
+    _, add_task = _patch(monkeypatch, _response())
+    add_task.side_effect = RuntimeError("db down")
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            await _single_attempt()(_config())
+    _alerts.assert_awaited_once()
+
+    # Another kind of failure on the same build is a new cause: it alerts at once.
+    add_task.side_effect = OSError("disk full")
+    with pytest.raises(OSError):
+        await _single_attempt()(_config())
+    assert _alerts.await_count == 2
+
+    # Past the interval the first cause alerts again.
+    add_task.side_effect = RuntimeError("db down")
+    past = datetime.now(timezone.utc) - timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS + 0.1)
+    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[(17, "RuntimeError")] = past
+    with pytest.raises(RuntimeError):
+        await _single_attempt()(_config())
+    assert _alerts.await_count == 3
+
+
+async def test_a_task_created_after_a_held_failure_says_so_and_rearms_the_alert(monkeypatch, _alerts):
+    _, add_task = _patch(monkeypatch, _response())
+    add_task.side_effect = RuntimeError("db down")
+    with pytest.raises(RuntimeError):
+        await _single_attempt()(_config())
+
+    add_task.side_effect = _assign_task_id
+    task = await scheduler.create_affine_grpo_task(_config())
+    assert _alerts.await_count == 2
+    recovered = _alerts.await_args.kwargs["message"]
+    assert "created again" in recovered and str(task.task_id) in recovered and "build 17" in recovered
+
+    # The next failure alerts at once, and a second success after no failure sends nothing.
+    add_task.side_effect = RuntimeError("db down")
+    with pytest.raises(RuntimeError):
+        await _single_attempt()(_config())
+    assert _alerts.await_count == 3
+    add_task.side_effect = _assign_task_id
+    await scheduler.create_affine_grpo_task(_config())
+    await scheduler.create_affine_grpo_task(_config())
+    assert _alerts.await_count == 4
+
+
 async def test_a_build_under_the_prep_failure_cap_is_used(monkeypatch):
     _, add_task = _patch(monkeypatch, _response())
     monkeypatch.setattr(
@@ -446,11 +512,11 @@ async def test_the_stale_alert_is_sent_only_once_the_task_is_stored(monkeypatch,
     add_task.side_effect = RuntimeError("db down")
     with pytest.raises(RuntimeError, match="db down"):
         await _single_attempt()(_config())
-    _alerts.assert_not_called()
+    assert ["STALE" in call.kwargs["message"] for call in _alerts.await_args_list] == [False]
 
     add_task.side_effect = _assign_task_id
     await scheduler.create_affine_grpo_task(_config())
-    _alerts.assert_awaited_once()
+    assert ["STALE" in call.kwargs["message"] for call in _alerts.await_args_list] == [False, False, True]
 
 
 async def test_a_stale_alert_that_failed_to_send_is_sent_on_the_next_use(monkeypatch, _alerts):
