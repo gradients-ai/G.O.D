@@ -772,9 +772,10 @@ def _as_utc(moment: datetime) -> datetime:
 
 
 # Process-local alert state, like seed_tasks._SEED_ISSUE_ALERTED: task creation is retried every cycle (and by
-# retry_with_backoff within one), so each condition alerts once (a stale build) or at most every
+# retry_with_backoff within one), so each condition alerts once (a stale build, a locked-out build) or at most every
 # AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS (a hold), not on every retry.
 _AFFINE_GRPO_STALE_BUILDS_ALERTED: set[int] = set()
+_AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
 _AFFINE_GRPO_HOLD_LAST_ALERTED: dict[int | None, datetime] = {}
 
 
@@ -855,6 +856,22 @@ async def _alert_affine_grpo_hold(build_id: int | None, reason: str, config: Con
         _AFFINE_GRPO_HOLD_LAST_ALERTED[build_id] = now
 
 
+async def _alert_affine_grpo_build_locked_out(build: AffineGrpoBuild, prep_failures: int, config: Config) -> None:
+    """Alert Discord once per build that its tasks failed prep too often to make another. Sent, it stands for the first
+    hold alert of the refusal, which then repeats on its own interval."""
+    if build.build_id in _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED:
+        return
+    message = (
+        f"Affine GRPO build {build.build_id} ({build.ds}) is LOCKED OUT: {prep_failures} tasks created from it failed prep "
+        f"(the limit is {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD}). Round 3 is HOLDING: its GRPO task waits until "
+        f"the content service has a newer Affine build, after Affine publishes a new batch. Check the failed tasks' prep."
+    )
+    logger.error(message)
+    if await _send_affine_grpo_alert(message, config):
+        _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED.add(build.build_id)
+        _AFFINE_GRPO_HOLD_LAST_ALERTED[build.build_id] = datetime.now(timezone.utc)
+
+
 @retry_network_with_backoff
 async def create_affine_grpo_task(config: Config) -> RawTask:
     """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
@@ -869,8 +886,8 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     A stale build (checked over AFFINE_GRPO_MAX_CHECK_AGE_HOURS ago, within AFFINE_GRPO_MAX_STALE_DAYS) is used with an
     alert, sent once the task is stored. A build that cannot be fetched or is refused raises, with an alert: the caller's
     round holds and retries. A build whose tasks already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is
-    refused the same way: a new task from it would be the identical task. Only a network or HTTP error is retried within
-    the call. The build each task used is recorded in affine_grpo_task_builds.
+    refused the same way, with an alert of its own once per build: a new task from it would be the identical task. Only a
+    network or HTTP error is retried within the call. The build each task used is recorded in affine_grpo_task_builds.
     """
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
@@ -880,6 +897,7 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
         check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
         prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
         if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
+            await _alert_affine_grpo_build_locked_out(build, prep_failures, config)
             raise ValueError(
                 f"{prep_failures} tasks created from Affine GRPO build {build.build_id} failed prep; a new task from it "
                 f"would be the same task, so it waits for a newer build"

@@ -91,6 +91,7 @@ def _response(
 def _alerts(monkeypatch):
     """Fresh alert state per test, and a recorded Discord send in place of the real one."""
     monkeypatch.setattr(scheduler, "_AFFINE_GRPO_STALE_BUILDS_ALERTED", set())
+    monkeypatch.setattr(scheduler, "_AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED", set())
     monkeypatch.setattr(scheduler, "_AFFINE_GRPO_HOLD_LAST_ALERTED", {})
     send = AsyncMock()
     monkeypatch.setattr(scheduler, "send_to_discord", send)
@@ -352,18 +353,62 @@ def test_the_test_pool_floor_is_one_full_test_sample():
     assert synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS == data_cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS
 
 
-async def test_a_build_whose_tasks_keep_failing_prep_is_refused_with_a_hold_alert(monkeypatch, _alerts):
+async def test_a_build_whose_tasks_keep_failing_prep_is_refused_with_a_lockout_alert_once(monkeypatch, _alerts):
     _, add_task = _patch(monkeypatch, _response())
     failures = AsyncMock(return_value=synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD)
     monkeypatch.setattr(scheduler, "count_affine_grpo_build_prep_failures", failures)
 
-    with pytest.raises(ValueError, match="failed prep"):
-        await _single_attempt()(_config())
+    for _ in range(3):
+        with pytest.raises(ValueError, match="failed prep"):
+            await _single_attempt()(_config())
 
     assert failures.await_args.args[0] == 17
     add_task.assert_not_called()
+    # One alert for the lockout, standing for the first hold alert; the retries send nothing more.
     _alerts.assert_awaited_once()
-    assert "HOLDING" in _alerts.await_args.kwargs["message"]
+    message = _alerts.await_args.kwargs["message"]
+    assert "build 17" in message and DS in message and "LOCKED OUT" in message
+    assert f"{synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} tasks created from it failed prep" in message
+    assert "Round 3 is HOLDING" in message and "newer Affine build" in message
+
+    # The hold reminder repeats on its own interval; the lockout alert does not.
+    past = datetime.now(timezone.utc) - timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS + 0.1)
+    scheduler._AFFINE_GRPO_HOLD_LAST_ALERTED[17] = past
+    with pytest.raises(ValueError):
+        await _single_attempt()(_config())
+    assert _alerts.await_count == 2
+    assert "LOCKED OUT" not in _alerts.await_args.kwargs["message"]
+
+
+async def test_a_newer_locked_out_build_alerts_again(monkeypatch, _alerts):
+    _patch(monkeypatch, _response())
+    locked_out = AsyncMock(return_value=synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD)
+    monkeypatch.setattr(scheduler, "count_affine_grpo_build_prep_failures", locked_out)
+    with pytest.raises(ValueError):
+        await _single_attempt()(_config())
+    monkeypatch.setattr(scheduler, "call_content_service", AsyncMock(return_value=_response(build_id=18)))
+    with pytest.raises(ValueError):
+        await _single_attempt()(_config())
+
+    messages = [call.kwargs["message"] for call in _alerts.await_args_list]
+    assert [("LOCKED OUT" in m, "build 17" in m, "build 18" in m) for m in messages] == [
+        (True, True, False),
+        (True, False, True),
+    ]
+
+
+async def test_a_lockout_alert_that_failed_to_send_is_sent_on_the_next_retry(monkeypatch, _alerts):
+    _patch(monkeypatch, _response())
+    locked_out = AsyncMock(return_value=synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD)
+    monkeypatch.setattr(scheduler, "count_affine_grpo_build_prep_failures", locked_out)
+    # The lockout send fails, the generic hold alert goes out, then the lockout alert on the next retry.
+    _alerts.side_effect = [RuntimeError("discord down"), None, None, None]
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            await _single_attempt()(_config())
+
+    messages = [call.kwargs["message"] for call in _alerts.await_args_list]
+    assert ["LOCKED OUT" in m for m in messages] == [True, False, True]
 
 
 async def test_a_build_under_the_prep_failure_cap_is_used(monkeypatch):
