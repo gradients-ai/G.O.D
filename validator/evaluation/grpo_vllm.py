@@ -8,6 +8,10 @@ Generation drives the engine step by step and receives each request's new tokens
 (grpo_loops) runs on every sample as it grows and a sample it fires on is aborted at once, the way vLLM's own output
 processor stops a request on a stop string. The rule reads only the sample's own tokens and aborting a request does not
 touch any other request's seeded sampling, so which samples are stopped, and where, depends on the tokens alone.
+
+At the generation's time limit (deadline_unix) every unfinished request is aborted and kept as an unfinished sample,
+which scores 0. An engine that finished no sample at all by then produced nothing to score: that is the engine's failure
+(RuntimeError), not the model's.
 """
 
 import os
@@ -77,10 +81,15 @@ class VllmSampler:
         self.tokenizer = self.llm.get_tokenizer()
 
     def generate(
-        self, requests: list[GrpoGenerationRequest], settings: GrpoGenerationSettings, stop_token_ids: list[int]
+        self,
+        requests: list[GrpoGenerationRequest],
+        settings: GrpoGenerationSettings,
+        stop_token_ids: list[int],
+        deadline_unix: float | None = None,
     ) -> list[GrpoSample]:
         """One sample per request, in request order. A sample the loop rule fires on is aborted there: its text is its
-        tokens up to and including the one that completed the repeat, decoded, and it is neither capped nor finished."""
+        tokens up to and including the one that completed the repeat, decoded, and it is neither capped nor finished. At
+        deadline_unix the unfinished requests are aborted and returned as unfinished samples."""
         engine = self.llm.llm_engine
         detectors: dict[str, LoopDetector | None] = {}
         token_ids: dict[str, list[int]] = {}
@@ -106,6 +115,9 @@ class VllmSampler:
         samples: dict[str, GrpoSample] = {}
         progress = _Progress(len(requests))
         while engine.has_unfinished_requests():
+            if deadline_unix is not None and time.time() >= deadline_unix:
+                self._stop_at_deadline(engine, samples, token_ids, texts)
+                break
             progress.maybe_log(samples)
             for output in engine.step():
                 request_id = output.request_id
@@ -135,10 +147,31 @@ class VllmSampler:
                 if request_id in samples:
                     del detectors[request_id], token_ids[request_id], texts[request_id]
         progress.log(samples)
+        unfinished = sum(1 for sample in samples.values() if sample.unfinished)
+        if unfinished:
+            if unfinished == len(requests):
+                raise RuntimeError(f"no sample of {len(requests)} finished before the generation time limit")
+            logger.warning(
+                f"GPU {progress.device}: {unfinished} of {len(requests)} samples unfinished at the generation time limit; "
+                f"each scores 0"
+            )
         missing = [request_id for request_id in map(str, range(len(requests))) if request_id not in samples]
         if missing:
             raise RuntimeError(f"the engine finished without an output for {len(missing)} requests")
         return [samples[str(index)] for index in range(len(requests))]
+
+    @staticmethod
+    def _stop_at_deadline(
+        engine, samples: dict[str, GrpoSample], token_ids: dict[str, list[int]], texts: dict[str, list[str]]
+    ) -> None:
+        """Abort every request still running or waiting and keep it as an unfinished sample."""
+        pending = [request_id for request_id in token_ids if request_id not in samples]
+        if pending:
+            engine.abort_request(pending)
+        for request_id in pending:
+            samples[request_id] = GrpoSample(
+                text="".join(texts[request_id]), capped=False, unfinished=True, n_tokens=len(token_ids[request_id])
+            )
 
 
 class _Progress:
@@ -161,7 +194,9 @@ class _Progress:
         elapsed = max(now - self.started, 1e-9)
         looped = sum(1 for sample in samples.values() if sample.looped)
         capped = sum(1 for sample in samples.values() if sample.capped)
+        unfinished = sum(1 for sample in samples.values() if sample.unfinished)
         logger.info(
-            f"GPU {self.device}: {len(samples)}/{self.total} requests finished ({looped} looped, {capped} capped), "
+            f"GPU {self.device}: {len(samples)}/{self.total} requests finished ({looped} looped, {capped} capped, "
+            f"{unfinished} unfinished), "
             f"{self.tokens} tokens in {elapsed:.0f} s, {self.tokens / elapsed:.0f} tokens/s"
         )

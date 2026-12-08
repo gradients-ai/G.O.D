@@ -39,6 +39,12 @@ class GrpoEvalReport(BaseModel):
         le=1,
         description="Share of samples stopped by the loop rule (generation.loop_stop), each scored 0",
     )
+    unfinished_rate: float = Field(
+        default=0.0,
+        ge=0,
+        le=1,
+        description="Share of samples not finished when the generation time limit was reached, each scored 0",
+    )
     capped_while_thinking_rate: float = Field(
         default=0.0,
         ge=0,

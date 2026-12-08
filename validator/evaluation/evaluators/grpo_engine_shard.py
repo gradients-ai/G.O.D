@@ -34,7 +34,7 @@ def run_shard(job: GrpoShardJob) -> GrpoShardOutput | GrpoShardFailure:
         logger.error(f"vLLM failed to load {job.served_path}: {e}", exc_info=True)
         return GrpoShardFailure(stage=GrpoShardStage.ENGINE_START, error=describe_error(e), infra_error=is_infra_error(e))
     try:
-        samples = sampler.generate(job.requests, job.settings, job.stop_token_ids)
+        samples = sampler.generate(job.requests, job.settings, job.stop_token_ids, job.deadline_unix)
     except Exception as e:
         logger.error(f"Generation failed for {job.served_path}: {e}", exc_info=True)
         return GrpoShardFailure(stage=GrpoShardStage.GENERATION, error=describe_error(e), infra_error=is_infra_error(e))

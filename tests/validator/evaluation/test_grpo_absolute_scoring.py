@@ -315,7 +315,9 @@ def test_generation_output_written_by_the_process_is_read_back(monkeypatch):
     def fake_run(command, timeout_seconds):
         Path(command[-1]).write_text(_output(SAMPLES).model_dump_json())
         assert json.loads(Path(command[-2]).read_text())["repo"] == REPO
-        assert timeout_seconds == vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS
+        assert timeout_seconds == vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+        deadline = json.loads(Path(command[-2]).read_text())["deadline_unix"]
+        assert deadline == pytest.approx(time.time() + vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, abs=60)
         return 0
 
     monkeypatch.setattr(grpo_absolute, "run_process_tree", fake_run)
@@ -396,7 +398,12 @@ def test_main_grades_with_the_bounded_process_count(monkeypatch, tmp_path):
 
 def test_the_generation_timeout_fires_before_either_backend_kills_the_pod():
     backend_limit = min(vcst.EVAL_RUNPOD_MAX_DURATION_SECONDS, vcst.EVAL_BASILICA_TIMEOUT)
-    assert vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS + vcst.GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS <= backend_limit
+    assert (
+        vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS
+        + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+        + vcst.GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS
+        <= backend_limit
+    )
 
 
 def test_a_process_past_its_timeout_is_killed_with_its_children(tmp_path):
@@ -481,6 +488,33 @@ def test_a_generation_that_times_out_is_an_evaluation_error(monkeypatch):
     assert isinstance(outcome, GrpoGenerationFailure)
     assert outcome.evaluation_error is True
     assert "killed" in outcome.error
+
+
+def test_samples_unfinished_at_the_time_limit_score_zero_and_keep_their_place():
+    # Row 0 finished; row 1 has one right sample and three cut off at the limit, one of them already holding the answer.
+    unfinished = GrpoSample(text="<think>working</think>The answer is 11", capped=False, unfinished=True, n_tokens=9)
+    samples = [
+        [_sample("10"), _sample("10"), _sample("10"), _sample("9")],
+        [_sample("11"), unfinished, unfinished.model_copy(update={"text": ""}), unfinished],
+    ]
+
+    result, _ = _evaluate(_dataset_type((ANSWER_FN, 1.0)), _output(samples))
+
+    assert EVALUATION_ERROR_RESULT_KEY not in result
+    assert result["eval_loss"] == pytest.approx(4 / 8)
+    assert result["per_example_losses"] == pytest.approx([1 - 3 / 4, 1 - 1 / 4])
+    assert result["grpo"]["unfinished_rate"] == pytest.approx(3 / 8)
+    assert result["grpo"]["loop_rate"] == 0.0 and result["grpo"]["capped_rate"] == 0.0
+
+
+def test_a_model_with_every_sample_unfinished_is_scored_zero_not_an_evaluation_error():
+    unfinished = GrpoSample(text="x", capped=False, unfinished=True)
+
+    result, _ = _evaluate(_dataset_type((DOUBLE_FN, 1.0)), _output([[unfinished] * 4] * 2))
+
+    assert EVALUATION_ERROR_RESULT_KEY not in result
+    assert result["eval_loss"] == 0.0
+    assert result["per_example_losses"] == [1.0, 1.0]
 
 
 def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, generate=None, grade=None):

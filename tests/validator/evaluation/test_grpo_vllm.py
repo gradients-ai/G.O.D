@@ -202,7 +202,7 @@ def test_each_engine_logs_its_progress_while_generating(grpo_vllm, monkeypatch):
 
     assert len(lines.lines) >= 2
     assert lines.lines[0].startswith("GPU 1: 0/2 requests finished")
-    assert lines.lines[-1].startswith("GPU 1: 2/2 requests finished (0 looped, 0 capped), 12 tokens in")
+    assert lines.lines[-1].startswith("GPU 1: 2/2 requests finished (0 looped, 0 capped, 0 unfinished), 12 tokens in")
     assert lines.lines[-1].endswith("tokens/s")
 
 
@@ -224,3 +224,55 @@ def test_a_request_the_engine_ends_without_a_stop_or_the_cap_fails_the_generatio
 
     with pytest.raises(RuntimeError, match="finish reason"):
         sampler.generate(requests, generation_settings(), stop_token_ids=[7])
+
+
+class SlowEngine(FakeEngine):
+    """A FakeEngine whose clock moves one second per step, so a deadline falls between steps."""
+
+    def __init__(self, scripts, clock):
+        super().__init__(scripts)
+        self.clock = clock
+
+    def step(self):
+        self.clock["now"] += 1
+        return super().step()
+
+
+def _deadline_sampler(grpo_vllm, monkeypatch, scripts):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(grpo_vllm.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(FakeLLM, "scripts", scripts)
+    sampler = grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1)
+    sampler.llm.llm_engine = SlowEngine(scripts, clock)
+    return sampler, clock
+
+
+def test_at_the_time_limit_unfinished_samples_are_aborted_and_kept_in_place(grpo_vllm, monkeypatch):
+    # Seed 600 stops after one step; 601 and 602 would need ten. The limit falls after the third step.
+    long = ([[4, 4]] * 10, "length")
+    sampler, clock = _deadline_sampler(grpo_vllm, monkeypatch, {600: ([[1, 2]], "stop"), 601: long, 602: long})
+    requests = [GrpoGenerationRequest(row_index=j, sample_index=0, prompt_token_ids=[1], seed=600 + j) for j in range(3)]
+
+    samples = sampler.generate(requests, generation_settings(), stop_token_ids=[7], deadline_unix=clock["now"] + 3)
+
+    assert [(s.unfinished, s.capped) for s in samples] == [(False, False), (True, False), (True, False)]
+    assert samples[0].text == "<1><2>"
+    assert [s.n_tokens for s in samples[1:]] == [6, 6]
+    assert sorted(sampler.llm.llm_engine.aborted) == ["1", "2"]
+
+
+def test_an_engine_that_finished_nothing_by_the_time_limit_is_a_failure(grpo_vllm, monkeypatch):
+    long = ([[4, 4]] * 10, "length")
+    sampler, clock = _deadline_sampler(grpo_vllm, monkeypatch, {600: long, 601: long})
+    requests = [GrpoGenerationRequest(row_index=j, sample_index=0, prompt_token_ids=[1], seed=600 + j) for j in range(2)]
+
+    with pytest.raises(RuntimeError, match="no sample"):
+        sampler.generate(requests, generation_settings(), stop_token_ids=[7], deadline_unix=clock["now"] + 3)
+
+
+def test_a_limit_already_past_before_any_step_is_a_failure(grpo_vllm, monkeypatch):
+    sampler, clock = _deadline_sampler(grpo_vllm, monkeypatch, {})
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=0, prompt_token_ids=[1], seed=600)]
+
+    with pytest.raises(RuntimeError, match="no sample"):
+        sampler.generate(requests, generation_settings(), stop_token_ids=[7], deadline_unix=clock["now"] - 1)

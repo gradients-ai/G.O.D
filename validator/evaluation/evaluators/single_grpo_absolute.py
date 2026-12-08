@@ -8,7 +8,9 @@ here: evaluators/grpo_absolute.py grades the samples once this process has exite
 
 The GPUs are used data parallel: one full engine per GPU (evaluators/grpo_engine_shard.py, one process each), the rows
 dealt between them (grpo_generation.shard_requests) and the samples merged back in request order. Every request keeps
-the seed it has in the whole evaluation, so the samples do not depend on how many GPUs there are.
+the seed it has in the whole evaluation, so the samples do not depend on how many GPUs there are. Every engine gets the
+same time limit (GrpoGenerationJob.deadline_unix): at it each one stops and returns its unfinished samples as such, so
+the merged samples are complete.
 
 Whose fault a failure is. The miner is charged only for properties of the submission:
 
@@ -599,6 +601,7 @@ def generate_on_gpus(
             settings=job.settings,
             stop_token_ids=stop_token_ids,
             requests=shard,
+            deadline_unix=job.deadline_unix,
         )
         for shard in shards
     ]

@@ -242,6 +242,8 @@ class FakeSampler:
     instances: list["FakeSampler"] = []
     start_error: BaseException | None = None
     generate_error: BaseException | None = None
+    # Rows whose samples this stand-in returns as unfinished at the time limit.
+    unfinished_rows: set[int] = set()
 
     def __init__(self, model_path, tokenizer, max_model_len, tensor_parallel_size):
         if FakeSampler.start_error:
@@ -252,12 +254,20 @@ class FakeSampler:
         self.args = (model_path, tokenizer, max_model_len, tensor_parallel_size)
         FakeSampler.instances.append(self)
 
-    def generate(self, requests, settings, stop_token_ids):
+    def generate(self, requests, settings, stop_token_ids, deadline_unix=None):
         if FakeSampler.generate_error:
             raise FakeSampler.generate_error
         self.stop_token_ids = stop_token_ids
+        self.deadline_unix = deadline_unix
         self.requests = requests
-        return [GrpoSample(text=f"r{r.row_index}s{r.sample_index}", capped=r.sample_index == 0) for r in requests]
+        return [
+            GrpoSample(
+                text=f"r{r.row_index}s{r.sample_index}",
+                capped=r.sample_index == 0 and r.row_index not in FakeSampler.unfinished_rows,
+                unfinished=r.row_index in FakeSampler.unfinished_rows,
+            )
+            for r in requests
+        ]
 
 
 class ShardRunner:
@@ -313,6 +323,7 @@ def sga(monkeypatch, hub):
     monkeypatch.setattr(FakeSampler, "instances", [])
     monkeypatch.setattr(FakeSampler, "start_error", None)
     monkeypatch.setattr(FakeSampler, "generate_error", None)
+    monkeypatch.setattr(FakeSampler, "unfinished_rows", set())
     monkeypatch.setattr(module, "HfApi", lambda token=None: hub)
     monkeypatch.setattr(module, "hf_hub_download", hub.hf_hub_download)
     monkeypatch.setattr(module, "snapshot_download", hub.snapshot_download)
@@ -744,6 +755,31 @@ def test_generation_failure_is_an_evaluation_error(sga, hub):
     FakeSampler.generate_error = RuntimeError("CUDA out of memory")
 
     assert failure(sga.generate(job()))[0] is True
+
+
+def test_every_engine_stops_at_the_same_time_limit_and_the_merged_samples_are_complete(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    # Row 1 is on the second engine (rows are dealt round-robin), which ran out of time on it.
+    FakeSampler.unfinished_rows = {1}
+    limited = job().model_copy(update={"deadline_unix": 1_000_000.0})
+
+    result = sga.generate(limited)
+
+    assert isinstance(result, GrpoGenerationOutput)
+    assert len(FakeSampler.instances) == 2
+    assert [sampler.deadline_unix for sampler in FakeSampler.instances] == [1_000_000.0, 1_000_000.0]
+    assert [[sample.unfinished for sample in row] for row in result.samples] == [[False, False], [True, True]]
+    assert [[sample.text for sample in row] for row in result.samples] == [["r0s0", "r0s1"], ["r1s0", "r1s1"]]
+
+
+def test_an_engine_that_finished_nothing_by_the_time_limit_is_an_evaluation_error(sga, hub):
+    hub.repos[SUBMISSION] = full_model_files()
+    FakeSampler.generate_error = RuntimeError("no sample of 2 finished before the generation time limit")
+
+    evaluation_error, error = failure(sga.generate(job().model_copy(update={"deadline_unix": 1.0})))
+
+    assert evaluation_error is True
+    assert "time limit" in error
 
 
 def test_main_writes_the_output_file(sga, hub, tmp_path, monkeypatch):

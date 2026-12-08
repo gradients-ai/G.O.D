@@ -81,20 +81,26 @@ GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # allows for many slow expressions, each capped by math-verify's own timeouts, and fits inside
 # GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
 GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
-# Wall-clock limit of one repo's generation subprocess (model download, LoRA merge, vLLM load, 500 prompts x 4
-# samples of up to GRPO_EVAL_MAX_NEW_TOKENS tokens). On timeout the process tree is killed and the repo gets an
-# evaluation error, so a hung vLLM engine cannot hold the pod until the backend kills it and lose the result. Measured
+# Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
+# to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
+# the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the
+# model is scored on the rest. Only an engine that finished no sample at all by then is an evaluation error. Measured
 # on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
 # 9,610 s (48% of its samples capped), a trained one 3,620 s; the base model is the slow case, since capped samples run
-# the full 32k tokens. 3.5 h leaves 30 min of the 4 h backend limits (EVAL_RUNPOD_MAX_DURATION_SECONDS and
-# EVAL_BASILICA_TIMEOUT) for pod start, the dataset download and self-test before, and grading and writing the
-# result after.
+# the full 32k tokens; a model whose samples mostly reach the cap would need about 15,800 s. 3.5 h, plus
+# GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS, leaves GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS of the 4 h backend limits
+# (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT).
 GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
-# On a generation timeout the generation process gets SIGTERM and this long to stop its engine processes (each in its own
+# A generation process still running this long after the time limit (its engines should have stopped at the limit and
+# written their samples) is hung: its process tree is killed and the repo gets an evaluation error, so a hung vLLM engine
+# cannot hold the pod until the backend kills it and lose the result.
+GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS = 300
+# On a generation kill the generation process gets SIGTERM and this long to stop its engine processes (each in its own
 # process group, which a SIGKILL of the generation process's group does not reach) before it is killed.
 GRPO_EVAL_STOP_GRACE_SECONDS = 30
-# Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS (checked by a test).
-GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1800
+# Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS and GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+# (checked by a test): pod start, the dataset download and self-test before, grading and writing the result after.
+GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1500
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
 # Share of the self-test rows whose own gold answer, boxed, may fail to grade 1.0 before the evaluation stops. A broken
@@ -296,6 +302,6 @@ EVAL_GHOST_GRACE_SECONDS = 240
 
 EVAL_RUNPOD_ORPHAN_GRACE_SECONDS = 2100
 # Runpod's hard limit on one eval pod's life (its max_duration): a pod whose evaluator hangs is stopped and billed no
-# further. 4 h covers the longest evaluation, a GRPO absolute one (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS plus its
+# further. 4 h covers the longest evaluation, a GRPO absolute one (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, its kill grace and its
 # margin, checked by a test).
 EVAL_RUNPOD_MAX_DURATION_SECONDS = 14400
