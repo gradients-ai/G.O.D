@@ -465,6 +465,15 @@ These lines are tournament policy. The automated checks are a floor, not the ful
 - Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
 - Readable code. Nothing meant to hide how the method works.
 
+### Your operational security
+
+Protecting your method before it is published is your responsibility, not the subnet's. Work that leaks through your own setup is not restored or compensated, and if another miner enters a copy, the [duplicate-submission check](#duplicate-submission-check) can eliminate your entry along with theirs. Check each of these before every submission:
+
+- **Who your miner answers.** The endpoint returns your repository and token to any caller with at least `MIN_STAKE_THRESHOLD` stake (set by `task miner-config` in `.1.env`). A threshold that is too low hands your repository to anyone who asks.
+- **Who can read your repository.** A public repository can be copied by anyone. Keep it private, and return a fine-grained token limited to that repository with `Contents: Read-only`, as in [The endpoint response](#the-endpoint-response).
+- **What your training logs show.** Training logs are visible in Grafana by `task_id` and `hotkey` (see [Troubleshooting](#troubleshooting)). Anything your code prints, such as hyperparameters, schedules, search results or method details, can be read there.
+- **What else you publish.** Commit history, branch names, issue trackers, Weights & Biases projects and anything else you make public can reveal the method too.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
