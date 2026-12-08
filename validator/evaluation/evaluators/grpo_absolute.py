@@ -8,8 +8,13 @@ Per repo: GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt (single_grpo
 after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS), the text after each sample's last </think> (or the whole sample) graded by
 every reward function in worker processes, then the result: eval_loss is the mean sample score (higher is better),
 per_example_losses is 1 - each prompt's mean sample score, with the eval-set fingerprint and the `grpo` report. A sample
-the loop rule stopped during generation is not graded and scores 0 (grpo_scoring). No cross-repo normalisation, no KL
-step. How weights and out-of-range rewards are handled: grpo_scoring.
+the loop rule stopped, or past the model's token budget (GrpoGenerationSettings.token_budget), is not graded and scores 0
+(grpo_scoring). No cross-repo normalisation, no KL step. How weights and out-of-range rewards are handled: grpo_scoring.
+
+How long generation takes is the model's to answer for through the token budget, which is counted in tokens and so is
+the same on every GPU: a slow model spends its budget and its later samples score 0. The wall-clock limit is sized so a
+model that spends its whole budget finishes well inside it on the H100s the evaluation runs on; a generation process
+still running past it is a hung or degraded engine or GPU, never the model, and is an evaluation error.
 
 The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
 nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
@@ -65,7 +70,7 @@ from validator.evaluation.grpo_scoring import aggregate
 from validator.evaluation.grpo_scoring import build_report
 from validator.evaluation.grpo_scoring import grpo_eval_set_fingerprint
 from validator.evaluation.grpo_scoring import normalised_weights
-from validator.evaluation.grpo_scoring import zero_looped_rewards
+from validator.evaluation.grpo_scoring import zero_unscored_rewards
 from validator.tasks.rewards.math_answer import math_boxed_answer_reward
 
 
@@ -116,7 +121,8 @@ def run_process_tree(command: list[str], timeout_seconds: float) -> int | None:
 
 def generate_in_subprocess(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFailure:
     """Run single_grpo_absolute for one repo. A process that dies without writing its output, or runs past
-    GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, is an evaluation error."""
+    GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, is an evaluation error: the token budget already bounds the generation a model
+    can cause, so either is the engine, the GPU or our code (module docstring)."""
     timeout_seconds = vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS
     with tempfile.TemporaryDirectory(prefix="grpo-generation-") as work_dir:
         job_path, output_path = Path(work_dir) / "job.json", Path(work_dir) / "output.json"
@@ -201,11 +207,12 @@ def evaluate_repo(
         return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of samples for {repo}"}
 
     answers = [[answer_text(sample.text) for sample in samples] for samples in outcome.samples]
-    looped = [[sample.looped for sample in samples] for samples in outcome.samples]
-    # A looped sample scores 0 whatever its text holds; it is handed to the functions as "" (as the self-test grades)
-    # only so every chunk keeps its shape, and its rewards are then replaced.
+    unscored = [[sample.scores_zero for sample in samples] for samples in outcome.samples]
+    # A looped or over-budget sample scores 0 whatever its text holds; it is handed to the functions as "" (as the
+    # self-test grades) only so every chunk keeps its shape, and its rewards are then replaced.
     graded = [
-        [("" if is_looped else answer) for answer, is_looped in zip(row, row_looped)] for row, row_looped in zip(answers, looped)
+        [("" if is_unscored else answer) for answer, is_unscored in zip(row, row_unscored)]
+        for row, row_unscored in zip(answers, unscored)
     ]
     try:
         raw_rewards = grade(_chunks(graded, _parsed_extra_data(rows, dataset_type)))
@@ -215,21 +222,22 @@ def evaluate_repo(
         return {EVALUATION_ERROR_RESULT_KEY: f"task reward function failed while grading {repo}: {e}"}
 
     names = [function.name for function in loaded]
-    score = aggregate(zero_looped_rewards(raw_rewards, looped), names, [function.weight for function in loaded])
+    score = aggregate(zero_unscored_rewards(raw_rewards, unscored), names, [function.weight for function in loaded])
     report = build_report(
         n_prompts=len(rows),
         settings=settings,
         capped=[sample.capped for samples in outcome.samples for sample in samples],
-        looped=[is_looped for row_looped in looped for is_looped in row_looped],
+        looped=[sample.looped for samples in outcome.samples for sample in samples],
         texts=[sample.text for samples in outcome.samples for sample in samples],
         clipped_reward_rate=score.clipped_reward_rate,
+        over_budget=[sample.over_budget for samples in outcome.samples for sample in samples],
     )
     fingerprint = grpo_eval_set_fingerprint(
         dataset_type.reward_functions, settings, dataset_type.system_prompt, outcome.chat_template_sha256, rows
     )
     logger.info(
         f"{repo}: mean sample score {score.eval_loss:.4f} over {len(rows)} prompts x {expected}, "
-        f"capped {report.capped_rate:.1%}, looped {report.loop_rate:.1%}, "
+        f"capped {report.capped_rate:.1%}, looped {report.loop_rate:.1%}, over budget {report.over_budget_rate:.1%}, "
         f"capped while still reasoning {report.capped_while_thinking_rate:.1%}"
     )
     if score.clipped_rewards:

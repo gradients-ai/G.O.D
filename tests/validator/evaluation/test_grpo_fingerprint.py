@@ -111,3 +111,16 @@ def test_changes_with_the_loop_rule():
 
     fingerprints = {_fingerprint(settings=s) for s in (settings, longer, more, none)}
     assert len(fingerprints) == 4
+
+
+def test_changes_with_the_token_budget():
+    settings = generation_settings()
+    budget = settings.token_budget
+    larger = settings.model_copy(
+        update={"token_budget": budget.model_copy(update={"tokens_per_sample": budget.tokens_per_sample + 1})}
+    )
+    regrouped = settings.model_copy(update={"token_budget": budget.model_copy(update={"groups": budget.groups + 1})})
+    none = settings.model_copy(update={"token_budget": None})
+
+    fingerprints = {_fingerprint(settings=s) for s in (settings, larger, regrouped, none)}
+    assert len(fingerprints) == 4
