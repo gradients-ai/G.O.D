@@ -153,6 +153,7 @@ At least 250 rows are carved, at most 1,000 and at most 10% of train, aiming at 
 ### GPUs
 
 The GPU count follows the input model's parameter count.
+You can rent these GPUs by the hour on Lium: https://lium.io/gpu/h100
 
 | Model size | GPUs |
 | --- | --- |
