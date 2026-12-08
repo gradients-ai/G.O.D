@@ -191,9 +191,9 @@ changes:
     title: Mixed augmentation for text tasks
     summary: >-
       An augmented text task will start from a model changed by a mix of several augmentations, each with its
-      own layers and strength, rather than a single one. The damage is stronger and varies smoothly through the
-      model, so the starting model needs real recovery, and an augmented model is not distinguishable from a
-      regular checkpoint. Full details are in PR #1505 (https://github.com/gradients-ai/G.O.D/pull/1505).
+      own layers and strength, rather than a single one. The damage is stronger and spread smoothly through the
+      model with no simple pattern to undo, so recovering it takes genuine training, such as a learning rate
+      chosen for the model and a sound recipe. Full details are in PR #1505 (https://github.com/gradients-ai/G.O.D/pull/1505).
     why: >-
       To make text tasks more competitive and difficult: recovering a damaged model takes a sound training
       recipe, such as a learning rate chosen for the model in hand, rather than a light fine-tune.
