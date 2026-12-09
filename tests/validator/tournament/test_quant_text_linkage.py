@@ -311,13 +311,13 @@ class QuantWorld:
 
     # --- creation seams
 
-    async def _chained(self, config, task_type, upstream, *, quant_format, boss=True, tournament_id=None):
+    async def _chained(self, config, task_type, upstream, *, quant_format, boss=True, tournament_id=None, nats_budget=None):
         task = _held_quant(task_type, upstream, quant_format=quant_format, hours_to_complete=2.0 if boss else 1.0)
         self.created.append((task, upstream, quant_format, boss))
         self.env.tasks[task.task_id] = task
         return task
 
-    async def _continuous(self, config, task_type, upstream, *, quant_format, train_index, tournament_id):
+    async def _continuous(self, config, task_type, upstream, *, quant_format, train_index, tournament_id, nats_budget=None):
         task = _held_quant(
             task_type,
             upstream,
