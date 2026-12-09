@@ -10,6 +10,7 @@ import validator.db.constants as db_cst
 from core.constants.environments import TrainingStartPoint
 from core.models.payload_models import EvaluationResultText
 from core.models.quant_models import QuantEvalGpu
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
 from validator.scoring import constants as scoring_cst
 from validator.scoring import tasks as scoring_tasks
@@ -38,6 +39,7 @@ def _freeform_task(training_start_point=TrainingStartPoint.DEFAULT, bar_cap=0.05
         bar_cap=bar_cap,
         penalty_knee=penalty_knee,
         penalty_curvature=penalty_curvature,
+        penalty_unit=QuantPenaltyUnit.RATIO,
     )
 
 

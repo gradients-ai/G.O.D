@@ -90,7 +90,9 @@ def build_quant_scorecard(
     )
     ln_penalty = row.freeform_penalty
     effective_bytes = _effective_bytes(total_bytes, ln_penalty)
-    ratio = row.test_loss / reference_loss if _usable(row.test_loss) and _usable(reference_loss) and reference_loss > 0 else None
+    has_loss = _usable(row.test_loss) and _usable(reference_loss) and reference_loss > 0
+    ratio = row.test_loss / reference_loss if has_loss else None
+    excess_nats = row.test_loss - reference_loss if has_loss else None
 
     release = None
     if participant is not None and participant.decoder_released_at is not None:
@@ -113,6 +115,7 @@ def build_quant_scorecard(
             test_loss=row.test_loss,
             reference_loss=reference_loss if _usable(reference_loss) else None,
             ratio=ratio,
+            excess_nats=excess_nats,
             passed_bar=row.passed_bar,
             quant_failure=row.quant_failure,
         ),

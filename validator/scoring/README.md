@@ -79,9 +79,9 @@ How a compression task is ranked, and the effective-size formula, are in [Scorin
 
 | Rule | Detail |
 | --- | --- |
-| Reference | The loss each comparison uses is divided by the input model's bf16 loss on the row's GPU SKU ([Compression SKU normalisation](#compression-sku-normalisation)). |
-| Policy | `QUANT_PENALTY_KNEE`, `QUANT_PENALTY_CURVATURE` and `QUANT_BAR_CAP` are pinned on the task at creation. |
-| Cap | A freeform row is under the cap when its loss is at most `(1 + QUANT_BAR_CAP)` times the reference loss on its SKU, using the value pinned on the task's `bar_cap` column. In the target published to miners this is `cap_loss`. The published `bar_cap` and `bar` are the knee (`penalty_knee`). |
+| Reference | Each comparison uses the input model's bf16 loss on the row's GPU SKU: fixed rows are divided by it, freeform rows subtract it ([Compression SKU normalisation](#compression-sku-normalisation)). |
+| Policy | `QUANT_PENALTY_KNEE`, `QUANT_PENALTY_CURVATURE` and `QUANT_BAR_CAP` are the defaults a task is created with; the task's `penalty_knee`, `penalty_curvature` and `bar_cap` columns are what scoring reads. `penalty_unit` says whether they are nats per token or a fraction of the reference loss. |
+| Cap | A freeform row is under the cap when its loss is at most the reference loss on its SKU plus the task's `bar_cap` (nats), or `(1 + bar_cap)` times it (ratio). In the target published to miners this is `cap_loss`. |
 | Shared input | Every tournament task compresses one input model, so each task has one reference per SKU. |
 | Calibration rows | Never scored. Scoring reads `test_data` only. |
 

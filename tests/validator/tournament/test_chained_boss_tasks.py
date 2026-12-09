@@ -11,6 +11,7 @@ import pytest
 
 from core.constants.environments import TrainingStartPoint
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
@@ -234,3 +235,29 @@ async def test_chained_input_repo_is_the_expected_upstream_repo(monkeypatch):
 
     assert await chaining.chained_input_repo(uuid4(), "5A", MagicMock()) == f"{chaining.RAYONLABS_HF_USERNAME}/abc123"
     assert await chaining.chained_input_repo(uuid4(), "5B", MagicMock()) is None
+
+
+@pytest.mark.parametrize(
+    "created_at, unit",
+    [
+        (datetime(2026, 12, 13, 23, 59), QuantPenaltyUnit.RATIO),
+        (datetime(2026, 12, 14), QuantPenaltyUnit.NATS),
+        (datetime(2027, 1, 5), QuantPenaltyUnit.NATS),
+    ],
+)
+async def test_freeform_unit_follows_the_tournament_creation_date(scheduler_seams, monkeypatch, created_at, unit):
+    monkeypatch.setattr(
+        scheduler.tournament_sql, "get_tournament_with_created_at", AsyncMock(return_value=(MagicMock(), created_at))
+    )
+    freeform = await scheduler.create_chained_quant_task(
+        MagicMock(), TaskType.QUANTFREEFORMTASK, _instruct_task(), quant_format=None, tournament_id="tourn"
+    )
+    assert freeform.penalty_unit == unit
+    assert (await scheduler.recreate_chained_quant_task(MagicMock(), freeform)).penalty_unit == unit
+
+
+async def test_a_task_made_outside_a_tournament_is_a_ratio_task(scheduler_seams):
+    freeform = await scheduler.create_chained_quant_task(
+        MagicMock(), TaskType.QUANTFREEFORMTASK, _instruct_task(), quant_format=None
+    )
+    assert freeform.penalty_unit == QuantPenaltyUnit.RATIO

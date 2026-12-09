@@ -70,6 +70,8 @@ def seams(monkeypatch):
     monkeypatch.setattr(task_creator, "filter_quant_compatible", lambda models: models)
     chunk = {"train_s3_url": "https://minio/train?sig=1", "test_s3_url": "https://minio/test?sig=2"}
     monkeypatch.setattr(scheduler, "call_content_service", AsyncMock(return_value=chunk))
+    created = AsyncMock(return_value=(MagicMock(), datetime(2026, 1, 1)))
+    monkeypatch.setattr(scheduler.tournament_sql, "get_tournament_with_created_at", created)
     monkeypatch.setattr(task_creator, "_get_existing_tasks_by_identifier", AsyncMock(return_value=[]))
     monkeypatch.setattr(task_creator, "_get_existing_tasks", AsyncMock(return_value=[]))
     register = AsyncMock()

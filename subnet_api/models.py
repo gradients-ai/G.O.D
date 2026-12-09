@@ -270,6 +270,16 @@ class TournamentTaskScorePublic(PublicModel):
     pvp_individual_scores: list[TournamentPvPIndividualScore] | None = None
     paired_example_wins: PairedExampleWinsPublic | None = None
     boss_comparisons: list[BossComparisonPublic] | None = None
+    # A freeform compression task's loss rule, in the unit it was set in ("ratio" or "nats"); None on other tasks.
+    # Ratio: ln P = penalty_curvature x max(0, test_loss / reference_loss - knee)^2, out above cap.
+    # Nats: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2, out above cap_nats.
+    penalty_unit: str | None = None
+    knee: float | None = None
+    cap: float | None = None
+    penalty_curvature: float | None = None
+    budget_nats: float | None = None
+    cap_nats: float | None = None
+    penalty_curvature_nats: float | None = None
 
 
 class TournamentRoundPublic(PublicModel):

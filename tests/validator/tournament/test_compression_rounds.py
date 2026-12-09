@@ -201,6 +201,9 @@ def creation(monkeypatch):
     monkeypatch.setattr(task_creator.seeds_sql, "get_latest_seed_tasks", AsyncMock(return_value=rows + failed_quant_rows))
     monkeypatch.setattr(task_creator.seeds_sql, "get_seed_task_by_task_id", AsyncMock(return_value=None))
     monkeypatch.setattr(task_creator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        task_creator.tournament_sql, "get_tournament_with_created_at", AsyncMock(return_value=(MagicMock(), datetime(2026, 1, 1)))
+    )
     monkeypatch.setattr(task_creator.task_sql, "get_task", AsyncMock(side_effect=lambda task_id, psql_db: by_id.get(task_id)))
     monkeypatch.setattr(task_creator, "_get_existing_tasks_by_identifier", AsyncMock(return_value=[]))
     monkeypatch.setattr(task_creator, "_get_existing_tasks", AsyncMock(return_value=[]))

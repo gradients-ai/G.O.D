@@ -33,6 +33,7 @@ from core.models.quant_models import QuantCalibrationReference
 from core.models.quant_models import QuantCalibrationRequest
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import QuantFreeformRule
 from core.models.quant_models import QuantReferenceScore
 from core.models.quant_models import QuantTarget
 from core.models.reward_models import RewardFunction
@@ -46,6 +47,8 @@ from core.models.task_models import TaskType
 logger = logging.getLogger(__name__)
 
 FREEFORM_TARGET_FIELDS = ("bar_cap", "bar", "knee", "knee_loss", "penalty_curvature", "cap", "cap_loss")
+# Freeform-only target fields a freeform target may leave unset (a ratio task states no nats budget).
+FREEFORM_OPTIONAL_TARGET_FIELDS = ("penalty_unit", "budget_nats", "cap_nats", "penalty_curvature_nats")
 
 
 class TrainRequest(BaseModel):
@@ -112,8 +115,11 @@ class TrainRequestQuant(TrainRequest):
         if target is None:  # only a StoredTrainRequestQuant
             return self
         freeform_values = [getattr(target, name) for name in FREEFORM_TARGET_FIELDS]
-        if self.task_type == TaskType.QUANTFIXEDTASK and any(value is not None for value in freeform_values):
-            raise ValueError(f"QuantFixedTask quant_target must not set {', '.join(FREEFORM_TARGET_FIELDS)}")
+        optional_values = [getattr(target, name) for name in FREEFORM_OPTIONAL_TARGET_FIELDS]
+        if self.task_type == TaskType.QUANTFIXEDTASK and any(value is not None for value in freeform_values + optional_values):
+            raise ValueError(
+                f"QuantFixedTask quant_target must not set {', '.join(FREEFORM_TARGET_FIELDS + FREEFORM_OPTIONAL_TARGET_FIELDS)}"
+            )
         if self.task_type == TaskType.QUANTFREEFORMTASK and any(value is None for value in freeform_values):
             raise ValueError(f"QuantFreeformTask quant_target requires {', '.join(FREEFORM_TARGET_FIELDS)}")
         return self
@@ -719,8 +725,9 @@ class EnvironmentTaskDetails(TaskDetails):
     model_config = ConfigDict(protected_namespaces=())
 
 
-class QuantFreeformTaskDetails(TaskDetails):
-    """Public view of a freeform quant task: no dataset, calibration or seed information."""
+class QuantFreeformTaskDetails(TaskDetails, QuantFreeformRule):
+    """Public view of a freeform quant task: no dataset, calibration or seed information. The task's loss rule is in
+    QuantFreeformRule's fields."""
 
     task_type: TaskType = TaskType.QUANTFREEFORMTASK
     base_model_repository: str

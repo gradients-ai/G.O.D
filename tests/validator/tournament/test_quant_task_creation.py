@@ -12,6 +12,7 @@ import pytest
 from core.constants.environments import TrainingStartPoint
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.tasks import quant_input_repo
@@ -291,3 +292,14 @@ async def test_replacing_a_task_copies_each_nodes_starting_model_and_quant_failu
 
     set_starting.assert_awaited_once_with(replacement.task_id, "hk_ok", f"{NAMESPACE}/r1-ok", config.psql_db)
     set_failure.assert_awaited_once_with(replacement.task_id, "hk_failed", t_cst.NO_USABLE_R1_MODEL_REASON, config.psql_db)
+
+
+@pytest.mark.parametrize("unit", list(QuantPenaltyUnit))
+async def test_recreate_keeps_the_penalty_unit(monkeypatch, unit):
+    """A re-created task keeps the rule it was announced with, whatever the tournament's date says now."""
+    _patch_scheduler_persistence(monkeypatch)
+    source = _freeform_source(penalty_unit=unit, upstream_task_id=uuid4(), status=TaskStatus.AWAITING_UPSTREAM)
+
+    assert (await scheduler.recreate_quant_task(MagicMock(), source)).penalty_unit == unit
+    assert (await scheduler.recreate_chained_quant_task(MagicMock(), source)).penalty_unit == unit
+

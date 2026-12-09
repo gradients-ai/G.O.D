@@ -14,6 +14,7 @@ import validator.lifecycle.constants as lifecycle_cst
 from core.constants.network import NETUID
 from core.logging import get_logger
 from core.models.dataset_models import ImageTextPair
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
@@ -60,7 +61,8 @@ TOURNAMENT_AND_SEED_TASK_IDS = (
 # quant_tasks.reference_hotkey is unused: never read or written.
 _QUANT_SELECT = (
     f"qt.{cst.DATASET_TYPE}, qt.{cst.FILE_FORMAT}, qt.{cst.QUANT_SPEC}, "
-    f"qt.{cst.BAR_CAP}, qt.{cst.PENALTY_KNEE}, qt.{cst.PENALTY_CURVATURE}, qt.{cst.UPSTREAM_TASK_ID}"
+    f"qt.{cst.BAR_CAP}, qt.{cst.PENALTY_KNEE}, qt.{cst.PENALTY_CURVATURE}, qt.{cst.UPSTREAM_TASK_ID}, "
+    f"qt.{cst.PENALTY_UNIT}"
 )
 _QUANT_RAW_TASK_CLASSES: dict[str, type[QuantRawTask]] = {
     TaskType.QUANTFIXEDTASK.value: QuantFixedRawTask,
@@ -482,8 +484,8 @@ async def _insert_quant_task(connection: Connection, task: AnyQuantRawTask, task
     query = f"""
         INSERT INTO {cst.QUANT_TASKS_TABLE}
         ({cst.TASK_ID}, {cst.DATASET_TYPE}, {cst.FILE_FORMAT}, {cst.QUANT_SPEC}, {cst.BAR_CAP},
-        {cst.PENALTY_KNEE}, {cst.PENALTY_CURVATURE}, {cst.UPSTREAM_TASK_ID}, {cst.SYNTHETIC_DATA})
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        {cst.PENALTY_KNEE}, {cst.PENALTY_CURVATURE}, {cst.UPSTREAM_TASK_ID}, {cst.SYNTHETIC_DATA}, {cst.PENALTY_UNIT})
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     """
     is_fixed = isinstance(task, QuantFixedRawTask)
     await connection.execute(
@@ -497,6 +499,7 @@ async def _insert_quant_task(connection: Connection, task: AnyQuantRawTask, task
         None if is_fixed else task.penalty_curvature,
         task.upstream_task_id,
         task.synthetic_data,
+        QuantPenaltyUnit.RATIO.value if is_fixed else task.penalty_unit.value,
     )
 
 

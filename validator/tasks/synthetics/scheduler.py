@@ -29,6 +29,7 @@ from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantWorkload
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
@@ -37,6 +38,7 @@ from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
 from validator.db.sql import grpo as grpo_sql
+from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.continuous_sft import get_continuous_sft_state
 from validator.db.sql.continuous_sft import record_continuous_sft_task_chunk
 from validator.db.sql.tasks import add_task
@@ -58,6 +60,7 @@ from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import QuantPreppedSplit
 from validator.tasks.models import RawTask
+from validator.tasks.models import quant_penalty_unit_for
 from validator.tasks.prep.augmentation import maybe_get_augmentation_config
 from validator.tasks.prep.augmentation import skip_augmentation_for_params
 from validator.tasks.requests import get_model_num_params
@@ -1020,6 +1023,19 @@ async def _draw_quant_instruct_dataset(
     return dataset.dataset_id, dataset_type, dataset.num_rows
 
 
+async def _freeform_penalty_unit(config: Config, task_type: TaskType, tournament_id: str | None) -> QuantPenaltyUnit:
+    """The unit a tournament's freeform tasks are set in, from the tournament's creation time (see quant_penalty_unit_for).
+
+    The fixed track has no penalty, and a task made outside a tournament is a ratio task.
+    """
+    if task_type != TaskType.QUANTFREEFORMTASK or tournament_id is None:
+        return QuantPenaltyUnit.RATIO
+    tournament, created_at = await tournament_sql.get_tournament_with_created_at(tournament_id, config.psql_db)
+    if tournament is None or created_at is None:
+        raise ValueError(f"Tournament {tournament_id} not found; cannot pick the penalty unit of its compression task")
+    return quant_penalty_unit_for(created_at)
+
+
 @retry_with_backoff
 async def create_chained_quant_task(
     config: Config,
@@ -1028,6 +1044,7 @@ async def create_chained_quant_task(
     *,
     quant_format: QuantFormat | None,
     boss: bool = True,
+    tournament_id: str | None = None,
 ) -> RawTask:
     """Create a chained task held in AWAITING_UPSTREAM on an instruct task (a boss-round instruct or an input seed).
 
@@ -1037,7 +1054,8 @@ async def create_chained_quant_task(
     rounds R1-R3 on an input seed) takes the non-boss budget instead, which the release recomputes from the seed.
 
     The data is the upstream's (raw columns here; the release re-copies the prepped upstream's columns
-    and URLs). The fixed format is drawn by the caller.
+    and URLs). The fixed format is drawn by the caller. A freeform task is set in the unit of the tournament it is
+    created for (tournament_id), pinned for its life.
     """
     ds = upstream.ds
     dataset_type = _upstream_dataset_type(upstream)
@@ -1049,6 +1067,7 @@ async def create_chained_quant_task(
         dataset_type=dataset_type,
         hours_to_complete=_chained_hours(upstream, task_type, boss=boss),
         quant_spec=quant_spec,
+        penalty_unit=await _freeform_penalty_unit(config, task_type, tournament_id),
         upstream_task_id=upstream.task_id,
         status=TaskStatus.AWAITING_UPSTREAM,
         model_params_count=upstream.model_params_count,
@@ -1150,6 +1169,7 @@ async def create_chained_continuous_quant_task(
         dataset_type=_continuous_quant_dataset_type(),
         hours_to_complete=quant_flat_hours(task_type, upstream.model_params_count, boss=True),
         quant_spec=quant_spec,
+        penalty_unit=await _freeform_penalty_unit(config, task_type, tournament_id),
         file_format=FileFormat.S3,
         training_data=chunk.train_url,
         test_data=chunk.test_url,
@@ -1247,6 +1267,7 @@ async def recreate_chained_quant_task(config: Config, task: QuantFixedRawTask | 
         bar_cap=getattr(task, "bar_cap", QUANT_BAR_CAP),
         penalty_knee=getattr(task, "penalty_knee", None),
         penalty_curvature=getattr(task, "penalty_curvature", None),
+        penalty_unit=getattr(task, "penalty_unit", QuantPenaltyUnit.RATIO),
         upstream_task_id=task.upstream_task_id,
         status=TaskStatus.AWAITING_UPSTREAM,
         model_params_count=task.model_params_count,
@@ -1312,6 +1333,7 @@ async def recreate_quant_task(
         bar_cap=getattr(task, "bar_cap", QUANT_BAR_CAP),
         penalty_knee=getattr(task, "penalty_knee", None),
         penalty_curvature=getattr(task, "penalty_curvature", None),
+        penalty_unit=getattr(task, "penalty_unit", QuantPenaltyUnit.RATIO),
         model_params_count=task.model_params_count,
         training_start_point=task.training_start_point,
         **_prepped_split_fields(prepped_split),
@@ -1344,6 +1366,7 @@ def _new_quant_task(
     bar_cap: float = QUANT_BAR_CAP,
     penalty_knee: float | None = QUANT_PENALTY_KNEE,
     penalty_curvature: float | None = QUANT_PENALTY_CURVATURE,
+    penalty_unit: QuantPenaltyUnit = QuantPenaltyUnit.RATIO,
     file_format: FileFormat = FileFormat.HF,
     training_data: str | None = None,
     test_data: str | None = None,
@@ -1392,6 +1415,7 @@ def _new_quant_task(
             bar_cap=bar_cap,
             penalty_knee=penalty_knee,
             penalty_curvature=penalty_curvature,
+            penalty_unit=penalty_unit,
             **calibration,
         )
     raise ValueError(f"{task_type} is not a quant task type")

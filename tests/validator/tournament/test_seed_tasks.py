@@ -184,7 +184,7 @@ def env(monkeypatch):
         ns.instruct_calls.append((models, kwargs))
         return register(_instruct())
 
-    async def make_chained(config, task_type, upstream, *, quant_format, boss=True):
+    async def make_chained(config, task_type, upstream, *, quant_format, boss=True, tournament_id=None):
         ns.chained_calls.append((task_type, upstream, quant_format, boss))
         return register(_quant(task_type, upstream_task_id=upstream.task_id, status=TaskStatus.AWAITING_UPSTREAM))
 
@@ -953,10 +953,10 @@ class TestBossRoundSeedsAreNeverReplacedLate:
         real = seed_tasks.create_chained_quant_task
         broken = {"value": True}
 
-        async def flaky(config, task_type, upstream, *, quant_format, boss=True):
+        async def flaky(config, task_type, upstream, *, quant_format, boss=True, tournament_id=None):
             if broken["value"]:
                 raise RuntimeError("pool is empty")
-            return await real(config, task_type, upstream, quant_format=quant_format, boss=boss)
+            return await real(config, task_type, upstream, quant_format=quant_format, boss=boss, tournament_id=tournament_id)
 
         monkeypatch.setattr(seed_tasks, "create_chained_quant_task", flaky)
         env.tasks[seeds[SeedRole.BOSS_INSTRUCT].task_id].status = TaskStatus.PREP_TASK_FAILURE

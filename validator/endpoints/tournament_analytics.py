@@ -15,6 +15,7 @@ from fastapi import HTTPException
 import validator.scoring.constants as cts
 import validator.tournament.constants as tourn_cst
 from core.logging import get_logger
+from core.models.quant_models import QuantFreeformRule
 from core.models.task_models import QUANT_TASK_TYPES
 from validator.app.config import Config
 from validator.app.dependencies import get_api_key
@@ -29,6 +30,8 @@ from validator.scoring.tournaments import paid_place_shares
 from validator.scoring.weights import get_tournament_burn_details
 from validator.scoring.weights import stored_boss_head_to_heads
 from validator.scoring.weights import stored_boss_rank_comparisons
+from validator.tasks.models import QuantFreeformRawTask
+from validator.tasks.models import freeform_penalty_policy
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_TTL
 from validator.tournament.cost_calculator import calculate_weekly_costs
@@ -398,6 +401,11 @@ async def get_tournament_details(
                             if row.is_complete
                         ] or None
 
+                    rule = (
+                        QuantFreeformRule.of(freeform_penalty_policy(task_details))
+                        if isinstance(task_details, QuantFreeformRawTask)
+                        else QuantFreeformRule()
+                    )
                     detailed_task = DetailedTournamentTaskScore(
                         task_id=str(task.task_id),
                         group_id=task.group_id,
@@ -410,6 +418,7 @@ async def get_tournament_details(
                         pvp_individual_scores=pvp_individual_scores,
                         paired_example_wins=paired_wins_results[i],
                         boss_comparisons=boss_comparisons,
+                        **rule.model_dump(),
                     )
                     detailed_tasks.append(detailed_task)
 

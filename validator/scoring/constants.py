@@ -1,3 +1,7 @@
+from datetime import datetime
+from datetime import timezone
+
+
 EMISSION_BURN_HOTKEY = "5GU4Xkd3dCGTU3s8VLcHGc5wsD5M8XyxDca5yDQhYm1mVXFu"
 
 # General miner pool sizes
@@ -16,15 +20,19 @@ STRUCTURAL_CHECK_READ_BACKOFF_SECONDS = 5.0
 SCORE_PENALTY = -1
 FIRST_PLACE_SCORE = 3
 
-# Freeform quant penalty, all three pinned per task at creation (QuantFreeformRawTask) so retuning here
-# never moves an old task. Every ratio is against the UNCOMPRESSED same-SKU bf16 reference loss of the
-# input model, which is never compressed and never competes. An entry's effective size is
-# total_bytes x exp(QUANT_PENALTY_CURVATURE x max(0, r - (1 + QUANT_PENALTY_KNEE))^2), lowest wins;
-# above (1 + QUANT_BAR_CAP) x the reference the entry is out (ranks after every under-cap entry, closest
-# ratio first). A task with NULL knee/curvature keeps the cliff at its bar_cap.
+# Freeform quant penalty, all pinned per task at creation (QuantFreeformRawTask) so retuning here never moves an old
+# task. An entry's level is measured against the UNCOMPRESSED same-SKU bf16 reference loss of the input model, which is
+# never compressed and never competes: the extra loss in nats per token (test_loss - reference_loss) for a nats task, the
+# ratio test_loss / reference_loss for a ratio task. Its effective size is
+# total_bytes x exp(QUANT_PENALTY_CURVATURE x max(0, extra - QUANT_PENALTY_KNEE)^2), lowest wins; above QUANT_BAR_CAP the entry
+# is out (ranks after every under-cap entry, closest first). A ratio task reads the same three numbers as the excess over 1
+# of the ratio. A task with NULL knee/curvature keeps the cliff at its bar_cap.
 QUANT_PENALTY_KNEE = 0.04
 QUANT_PENALTY_CURVATURE = 2500.0
 QUANT_BAR_CAP = 0.08
+# A tournament created at or after this instant sets its freeform tasks in nats, an earlier one in ratio; a tournament
+# never mixes the two rules. Remove the gate once the last ratio tournament has completed.
+QUANT_NATS_BUDGET_EFFECTIVE_FROM = datetime(2026, 12, 14, tzinfo=timezone.utc)
 
 # PvP and individual environment scoring
 INDIVIDUAL_WIN_MARGIN = 0.015

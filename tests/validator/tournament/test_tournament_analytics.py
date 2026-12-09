@@ -2,14 +2,19 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 from unittest.mock import patch
+from datetime import datetime
+from uuid import UUID
 from uuid import uuid4
 
 import pytest
 
+from core.models.dataset_models import InstructTextDatasetType
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
 from validator.endpoints import tournament_analytics
 from validator.endpoints.tournament_analytics import get_tournament_details
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.tasks.models import QuantFreeformRawTask
 from validator.tournament import round_results
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
@@ -555,3 +560,52 @@ async def test_a_failed_boss_comparison_does_not_fail_the_endpoint(
         details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
 
     assert details.rounds[0].tasks[0].boss_comparisons is None
+
+
+def _freeform_task(task_id: str, unit: QuantPenaltyUnit) -> QuantFreeformRawTask:
+    return QuantFreeformRawTask(
+        task_id=UUID(task_id),
+        is_organic=False,
+        status="success",
+        model_id="org/base",
+        ds="org/ds",
+        account_id=uuid4(),
+        hours_to_complete=2.0,
+        created_at=datetime(2026, 12, 14),
+        dataset_type=InstructTextDatasetType(field_instruction="i", field_output="o"),
+        penalty_unit=unit,
+    )
+
+
+@pytest.mark.asyncio
+async def test_each_freeform_task_carries_its_loss_rule_in_its_own_unit(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    tasks = {
+        MOCK_GROUP_TASK_ID: _freeform_task(MOCK_GROUP_TASK_ID, QuantPenaltyUnit.NATS),
+        MOCK_FINAL_TASK_ID: _freeform_task(MOCK_FINAL_TASK_ID, QuantPenaltyUnit.RATIO),
+    }
+    mock_task_sql.get_task = AsyncMock(side_effect=lambda task_id, psql_db: tasks[task_id])
+
+    details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+
+    nats, ratio = details.rounds[0].tasks[0], details.rounds[1].tasks[0]
+    assert nats.penalty_unit == QuantPenaltyUnit.NATS
+    assert (nats.budget_nats, nats.cap_nats, nats.penalty_curvature_nats) == (0.04, 0.08, 2500.0)
+    assert (nats.knee, nats.cap, nats.penalty_curvature) == (None, None, None)
+    assert ratio.penalty_unit == QuantPenaltyUnit.RATIO
+    assert (ratio.knee, ratio.cap, ratio.penalty_curvature) == (1.04, 1.08, 2500.0)
+    assert (ratio.budget_nats, ratio.cap_nats, ratio.penalty_curvature_nats) == (None, None, None)
+    dumped = details.model_dump(mode="json")["rounds"][0]["tasks"][0]
+    assert dumped["penalty_unit"] == "nats" and dumped["budget_nats"] == 0.04
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_is_not_freeform_carries_no_loss_rule(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+
+    task = details.rounds[0].tasks[0]
+    rule = (task.penalty_unit, task.knee, task.cap, task.penalty_curvature, task.budget_nats, task.cap_nats)
+    assert rule == (None,) * 6 and task.penalty_curvature_nats is None

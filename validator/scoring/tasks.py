@@ -32,6 +32,7 @@ from core.models.payload_models import EvaluationResultImage
 from core.models.payload_models import EvaluationResultText
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TEXT_TASK_TYPES
 from core.models.task_models import TaskType
@@ -78,6 +79,7 @@ from validator.scoring.models import Submission
 from validator.scoring.quant_ranking import SCORED_FAIL_REASON_PREFIX
 from validator.scoring.quant_ranking import QuantFreeformPolicy
 from validator.scoring.quant_ranking import eval_gpu_from_column
+from validator.scoring.quant_ranking import excess_nats
 from validator.scoring.quant_ranking import freeform_ln_penalty
 from validator.scoring.quant_ranking import freeform_passed
 from validator.scoring.quant_ranking import normalised_loss
@@ -134,14 +136,18 @@ _RANKING_TYPES = {
     TaskType.QUANTFIXEDTASK: "quant test_loss / same-SKU reference",
     TaskType.QUANTFREEFORMTASK: "quant penalised bytes under cap",
 }
-# A freeform row over the cap is out of the bytes race and ranks after every under-cap row, closest normalised loss first.
+# A freeform row over the cap is out of the bytes race and ranks after every under-cap row, closest first: by normalised loss
+# on a ratio task, by extra loss in nats per token on a nats task.
 FREEFORM_OVER_CAP_RANKING_TYPE = "quant normalised loss, over cap"
+FREEFORM_OVER_CAP_NATS_RANKING_TYPE = "quant extra loss in nats, over cap"
 
 
-def _ranking_type_for(result: MinerResults, ranking_type: str) -> str:
+def _ranking_type_for(result: MinerResults, ranking_type: str, policy: QuantFreeformPolicy) -> str:
     """What this row was actually ranked on: the task's ranking type, except for a freeform row over the cap
     (passed_bar is set by _set_freeform_verdict before ranking)."""
     if result.task_type == TaskType.QUANTFREEFORMTASK and result.passed_bar is False:
+        if policy is not None and policy.unit == QuantPenaltyUnit.NATS:
+            return FREEFORM_OVER_CAP_NATS_RANKING_TYPE
         return FREEFORM_OVER_CAP_RANKING_TYPE
     return ranking_type
 
@@ -176,11 +182,11 @@ def _set_freeform_verdict(miner_results: list[MinerResults], policy: QuantFreefo
 
 
 def _freeform_log_suffix(result: MinerResults, metric: float) -> str:
-    """Why a freeform entry ranked where it did: r, effective size S and ln P; empty for other rows."""
+    """Why a freeform entry ranked where it did: r, extra loss in nats, effective size S and ln P; empty for other rows."""
     if result.task_type != TaskType.QUANTFREEFORMTASK:
         return ""
     ln_penalty = f"{result.freeform_penalty:.4f}" if result.freeform_penalty is not None else "n/a"
-    return f" r={normalised_loss(result):.4f} S={metric:.0f} lnP={ln_penalty}"
+    return f" r={normalised_loss(result):.4f} extra_nats={excess_nats(result):.4f} S={metric:.0f} lnP={ln_penalty}"
 
 
 def _score_quant_scored_fails(scored_fails: list[MinerResults], rank: int) -> None:
@@ -250,11 +256,11 @@ def _calculate_quant_ranking_and_scores(
         top_result, top_metric = ranked_results[0]
         with LogContext(miner_hotkey=top_result.hotkey):
             top_result.score = scoring_cst.FIRST_PLACE_SCORE
-            top_result.score_reason = f"{RANKED_FIRST_REASON_PREFIX}{_ranking_type_for(top_result, ranking_type)}"
+            top_result.score_reason = f"{RANKED_FIRST_REASON_PREFIX}{_ranking_type_for(top_result, ranking_type, policy)}"
             logger.info(
                 f"Miner {top_result.hotkey} (finetuned):"
                 f" test_loss={top_result.test_loss:.4f}"
-                f" {_ranking_type_for(top_result, ranking_type)}={top_metric:.4f}"
+                f" {_ranking_type_for(top_result, ranking_type, policy)}={top_metric:.4f}"
                 f"{_freeform_log_suffix(top_result, top_metric)}"
                 f" score={top_result.score:.4f}"
                 f" score_reason={top_result.score_reason}"
@@ -267,11 +273,11 @@ def _calculate_quant_ranking_and_scores(
 
         for result, metric in ranked_results[1:penalty_start_idx]:
             with LogContext(miner_hotkey=result.hotkey):
-                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type)}"
+                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type, policy)}"
                 logger.info(
                     f"Miner {result.hotkey} (finetuned):"
                     f" test_loss={result.test_loss:.4f}"
-                    f" {_ranking_type_for(result, ranking_type)}={metric:.4f}"
+                    f" {_ranking_type_for(result, ranking_type, policy)}={metric:.4f}"
                     f"{_freeform_log_suffix(result, metric)}"
                     f" score=0.0"
                     f" score_reason={result.score_reason}"
@@ -280,11 +286,11 @@ def _calculate_quant_ranking_and_scores(
         for result, metric in ranked_results[penalty_start_idx:]:
             with LogContext(miner_hotkey=result.hotkey):
                 result.score = scoring_cst.SCORE_PENALTY
-                result.score_reason = f"{BOTTOM_PENALTY_REASON_PREFIX}{_ranking_type_for(result, ranking_type)}"
+                result.score_reason = f"{BOTTOM_PENALTY_REASON_PREFIX}{_ranking_type_for(result, ranking_type, policy)}"
                 logger.info(
                     f"Miner {result.hotkey} (finetuned):"
                     f" test_loss={result.test_loss:.4f}"
-                    f" {_ranking_type_for(result, ranking_type)}={metric:.4f}"
+                    f" {_ranking_type_for(result, ranking_type, policy)}={metric:.4f}"
                     f"{_freeform_log_suffix(result, metric)}"
                     f" score={result.score:.4f}"
                     f" score_reason={result.score_reason}"
@@ -292,11 +298,11 @@ def _calculate_quant_ranking_and_scores(
     else:
         for result, metric in ranked_results[1:]:
             with LogContext(miner_hotkey=result.hotkey):
-                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type)}"
+                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type, policy)}"
                 logger.info(
                     f"Miner {result.hotkey} (finetuned):"
                     f" test_loss={result.test_loss:.4f}"
-                    f" {_ranking_type_for(result, ranking_type)}={metric:.4f}"
+                    f" {_ranking_type_for(result, ranking_type, policy)}={metric:.4f}"
                     f"{_freeform_log_suffix(result, metric)}"
                     f" score=0.0"
                     f" score_reason={result.score_reason}"
