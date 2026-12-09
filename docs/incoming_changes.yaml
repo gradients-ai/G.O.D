@@ -233,16 +233,14 @@ changes:
   - id: compression-sampled-nats-budget
     title: Varied quality budget per freeform task
     summary: >-
-      Each freeform compression task gets its own quality budget instead of the fixed 0.04 nats per token. The budget
-      is one of 0, 0.01, 0.02, 0.03, 0.04 or 0.05 nats per token above the reference model's loss, and every
-      tournament has at least one task with a budget of 0; the other tasks are drawn at random. Any freeform task can
-      get any budget, including the boss-round tasks. A submission is out when its loss is more than twice the budget
-      above the reference (more than 0.01 for a budget of 0). Between the budget and that line the penalty grows the
-      same way on every task: right at the line, a submission counts as about 55 times its size, as at 0.08 today.
-      A budget of 0 has no free loss at all, but very small losses cost little (0.0005 nats per token counts as about
-      1% larger). The budget, the out line and the penalty curvature are in each task's published target. Full
-      details are in PR #1514 (https://github.com/gradients-ai/G.O.D/pull/1514), which builds on PR #1494 and will
-      be merged on Friday 18 December.
+      Each freeform compression task gets its own quality budget instead of the fixed 0.04 nats per token: one of 0,
+      0.01, 0.02, 0.03, 0.04 or 0.05 above the reference loss. Every tournament has at least one task at 0; the
+      others are random, on any freeform task including the boss round. A submission is out above twice the budget
+      (above 0.01 for a budget of 0), and right at that line it counts as about 55 times its size on every task, as
+      at 0.08 today. What to do: read budget_nats, cap_nats and penalty_curvature_nats from each task's published
+      target instead of hard-coding 0.04 and 0.08, and make sure your pipeline lands well at every budget, including
+      0, where any extra loss is penalised. Details: PR #1514 (https://github.com/gradients-ai/G.O.D/pull/1514),
+      merging Friday 18 December.
     why: >-
       Customers need compressed models at different quality levels, down to near-lossless. Varying the budget per
       task rewards pipelines that land well at any quality level, not ones tuned to a single value.
