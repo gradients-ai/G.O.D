@@ -69,8 +69,8 @@ def _row(hotkey: str, extra: float, artifact_bytes: int, reference: float = 1.5)
 
 
 class TestRuleForABudget:
-    @pytest.mark.parametrize("budget, cap", [(0.0, 0.001), (0.01, 0.02), (0.02, 0.04), (0.03, 0.06), (0.04, 0.08), (0.05, 0.10)])
-    def test_out_line_is_twice_the_budget_or_0_001_at_zero(self, budget, cap) -> None:
+    @pytest.mark.parametrize("budget, cap", [(0.0, 0.01), (0.01, 0.02), (0.02, 0.04), (0.03, 0.06), (0.04, 0.08), (0.05, 0.10)])
+    def test_out_line_is_twice_the_budget_or_0_01_at_zero(self, budget, cap) -> None:
         assert nats_penalty_for_budget(budget).cap == pytest.approx(cap)
 
     @pytest.mark.parametrize("budget", QUANT_NATS_BUDGET_CHOICES)
@@ -90,15 +90,15 @@ class TestRuleForABudget:
 
 
 class TestZeroBudgetScoring:
-    def test_a_lossless_entry_passes_and_one_over_0_001_is_out(self) -> None:
+    def test_a_lossless_entry_passes_and_one_over_0_01_is_out(self) -> None:
         policy = freeform_penalty_policy(_nats_task(0.0))
         assert freeform_passed(_row("lossless", 0.0, 1000), policy)
         assert freeform_passed(_row("noise", 0.0005, 1000), policy)
-        assert not freeform_passed(_row("lossy", 0.002, 1000), policy)
+        assert not freeform_passed(_row("lossy", 0.011, 1000), policy)
 
     def test_a_small_lossy_entry_ranks_after_a_bigger_lossless_one(self) -> None:
         policy = freeform_penalty_policy(_nats_task(0.0))
-        ranked = rank_quant_results([_row("small_lossy", 0.002, 500), _row("big_lossless", 0.0, 1000)], policy)
+        ranked = rank_quant_results([_row("small_lossy", 0.011, 500), _row("big_lossless", 0.0, 1000)], policy)
         assert [row.hotkey for row in ranked] == ["big_lossless", "small_lossy"]
 
 
@@ -290,7 +290,8 @@ class TestFablePoints:
     def test_zero_budget_penalty_inside_the_cap(self) -> None:
         policy = freeform_penalty_policy(_nats_task(0.0))
         assert policy.ln_penalty(0.0) == 0.0
-        assert policy.ln_penalty(0.0005) == pytest.approx(1.0)
+        assert policy.ln_penalty(0.0005) == pytest.approx(0.01)
+        assert policy.ln_penalty(0.01) == pytest.approx(4.0)
 
     def test_zero_budget_target_publishes_a_valid_rule(self) -> None:
         from validator.scoring.models import QuantSkuReference
@@ -308,9 +309,9 @@ class TestFablePoints:
             eval_gpu=GPU,
         )
         target = orchestrator.quant_target_from_reference(task, reference)
-        assert (target.budget_nats, target.cap_nats) == (0.0, 0.001)
+        assert (target.budget_nats, target.cap_nats) == (0.0, 0.01)
         assert target.knee == 1.0
-        assert target.cap_loss == pytest.approx(1.501)
+        assert target.cap_loss == pytest.approx(1.51)
 
     async def test_a_nats_tournament_from_before_the_draw_keeps_the_default_rule(self, scheduler_seams, monkeypatch) -> None:
         _tournament_created(monkeypatch, datetime(2026, 12, 14, 12))

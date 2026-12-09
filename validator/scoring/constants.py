@@ -31,12 +31,12 @@ QUANT_PENALTY_KNEE = 0.04
 QUANT_PENALTY_CURVATURE = 2500.0
 QUANT_BAR_CAP = 0.08
 # Nats tournaments draw each freeform task's budget (nats per token) from these steps; one task of every tournament takes 0.
-# The out line is QUANT_NATS_CAP_MULTIPLE x the budget, or QUANT_NATS_ZERO_BUDGET_CAP for a budget of 0 (lossless only, with
-# room for measurement noise). The curvature is set so an entry at the out line pays ln P = QUANT_NATS_LN_PENALTY_AT_CAP,
+# The out line is QUANT_NATS_CAP_MULTIPLE x the budget, or QUANT_NATS_ZERO_BUDGET_CAP for a budget of 0 (nothing free, so the
+# smallest loss costs, but measurement noise is cheap). The curvature is set so an entry at the out line pays ln P = QUANT_NATS_LN_PENALTY_AT_CAP,
 # as the fixed 0.04 / 0.08 / 2500 rule does.
 QUANT_NATS_BUDGET_CHOICES = (0.0, 0.01, 0.02, 0.03, 0.04, 0.05)
 QUANT_NATS_CAP_MULTIPLE = 2.0
-QUANT_NATS_ZERO_BUDGET_CAP = 0.001
+QUANT_NATS_ZERO_BUDGET_CAP = 0.01
 QUANT_NATS_LN_PENALTY_AT_CAP = 4.0
 # A nats tournament created at or after this instant draws its freeform budgets; an earlier one keeps 0.04 / 0.08 on every
 # task, so a tournament running when the draw is deployed never mixes the two. Remove once those tournaments completed.
