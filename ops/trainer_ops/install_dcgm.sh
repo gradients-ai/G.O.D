@@ -19,6 +19,20 @@ export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 export NEEDRESTART_SUSPEND=1
 
+# Without systemd as PID 1 (containers such as Lium pods) run the hostengine directly. It daemonizes itself.
+has_systemd() { [[ "$(cat /proc/1/comm 2>/dev/null)" == "systemd" ]]; }
+start_hostengine() {
+  if pgrep -x nv-hostengine >/dev/null 2>&1 || nv-hostengine; then
+    exit 0
+  fi
+  echo "nv-hostengine did not start; the trainer will use NVML health checks until it does" >&2
+  exit 0
+}
+
+if command -v dcgmi >/dev/null 2>&1 && ! has_systemd; then
+  start_hostengine
+fi
+
 if command -v dcgmi >/dev/null 2>&1 && systemctl is-active --quiet nvidia-dcgm; then
   exit 0
 fi
@@ -49,6 +63,9 @@ if ! apt-cache show datacenter-gpu-manager >/dev/null 2>&1; then
 fi
 
 apt-get install -y datacenter-gpu-manager
+if ! has_systemd; then
+  start_hostengine
+fi
 systemctl enable nvidia-dcgm >/dev/null 2>&1 || true
 if ! systemctl start nvidia-dcgm; then
   echo "datacenter-gpu-manager installed, but nvidia-dcgm did not start; the trainer will use NVML health checks until it does" >&2

@@ -289,6 +289,16 @@ The trainer pulls each job's image (built by the [image build box](../ops/image_
 
 Endpoint paths are defined in `validator/infrastructure/service_constants.py` and registered in `trainer/endpoints.py`. Every trainer route requires both an allowed source IP (`ORCHESTRATOR_IPS`) and the `X-Trainer-Auth: <TRAINER_API_KEY>` header (`trainer/auth.py`); the validator adds the header from its own `TRAINER_API_KEY`.
 
+### Trainer on a Lium pod
+
+A Lium pod is a sysbox container: Docker runs inside it, but there is no systemd and only some ports are published, each mapped to an external port. Rent it with the Docker-in-Docker template, then:
+
+1. Clone G.O.D into `/root` (the pod volume) and put `.trainer.env` in the repo root.
+2. Run `TRAINER_PORT=<published internal port> bash ops/trainer_ops/lium/setup.sh` (default port `20000`). It installs the dependencies without `bootstrap.sh`, pulls the trainer images, starts `nv-hostengine` directly, deploys log shipping with `ops/compose/docker-compose.trainer-server.sysbox.yml` (which `task deploy-trainer-logs` adds by itself inside sysbox) and starts the trainer under pm2.
+3. Register `<ip>:<external port>`.
+
+`setup.sh` is idempotent, so `bash /root/G.O.D/ops/trainer_ops/lium/setup.sh && sleep infinity` can be the pod's start command; a restarted pod keeps only its volume, and the script reinstalls the rest. `ops/trainer_ops/lium/start.sh` restarts DCGM, log shipping and the trainer without reinstalling. `task trainer TRAINER_PORT=<port>` sets the port on any host.
+
 ### GPU monitor
 
 The GPU throttle monitor starts with the trainer. `task trainer` and `ops/trainer_ops/trainer.service` both run `uvicorn trainer.asgi:app`, and that process starts the monitor. Set `DISCORD_WEBHOOK` in `.trainer.env` to post alerts; omit it to log only.

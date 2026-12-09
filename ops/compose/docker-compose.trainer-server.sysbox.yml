@@ -1,0 +1,10 @@
+# Override for trainers that run inside a sysbox container (Lium pods). Task deploy-trainer-logs adds it on its own.
+# - Docker there refuses bind mounts under its own root unless they are rslave.
+# - node-exporter needs the host root as a shared mount, which a pod does not have: it only starts with --profile host-metrics.
+services:
+  vector-log-shipper:
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro,rslave
+
+  node-exporter:
+    profiles: ["host-metrics"]
