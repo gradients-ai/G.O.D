@@ -68,6 +68,7 @@ from validator.tournament.models import SeedStatus
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
+from validator.tournament.quant_nats_budget import slot_nats_budget
 from validator.tournament.task_results import get_task_results_for_ranking
 
 
@@ -1542,7 +1543,13 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
         if quant_format is None and spec.task_type == TaskType.QUANTFIXEDTASK:
             quant_format = draw_quant_format(random.Random(f"{round_id}:quant_format:0"))
         created = await create_chained_quant_task(
-            config, spec.task_type, upstream, quant_format=quant_format, boss=False, tournament_id=tournament_id
+            config,
+            spec.task_type,
+            upstream,
+            quant_format=quant_format,
+            boss=False,
+            tournament_id=tournament_id,
+            nats_budget=slot_nats_budget(tournament_id, spec.slot),
         )
         source = await quant_sources.record_new_quant_task(
             quant_sources.new_task_source(UUID(str(created.task_id)), binding, spec.slot, text_seed), config, replacing_task_id

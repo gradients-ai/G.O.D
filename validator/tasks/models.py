@@ -33,6 +33,9 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
+from validator.scoring.constants import QUANT_NATS_CAP_MULTIPLE
+from validator.scoring.constants import QUANT_NATS_LN_PENALTY_AT_CAP
+from validator.scoring.constants import QUANT_NATS_ZERO_BUDGET_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
 from validator.scoring.models import EnvironmentWeight
@@ -271,6 +274,25 @@ def quant_penalty_unit_for(tournament_created_at: datetime) -> QuantPenaltyUnit:
     if tournament_created_at.tzinfo is None:
         tournament_created_at = tournament_created_at.replace(tzinfo=timezone.utc)
     return QuantPenaltyUnit.NATS if tournament_created_at >= QUANT_NATS_BUDGET_EFFECTIVE_FROM else QuantPenaltyUnit.RATIO
+
+
+class NatsPenalty(BaseModel):
+    """A nats task's pinned penalty columns for one budget: knee (penalty_knee), curvature and cap (bar_cap)."""
+
+    knee: float
+    curvature: float
+    cap: float
+
+
+def nats_penalty_for_budget(budget_nats: float) -> NatsPenalty:
+    """The penalty of a nats task with this budget: out at QUANT_NATS_CAP_MULTIPLE x the budget (QUANT_NATS_ZERO_BUDGET_CAP
+    for a budget of 0), with the curvature that makes an entry at the out line pay ln P = QUANT_NATS_LN_PENALTY_AT_CAP."""
+    if budget_nats < 0:
+        raise ValueError(f"budget_nats must be at least 0, got {budget_nats}")
+    cap = QUANT_NATS_CAP_MULTIPLE * budget_nats if budget_nats > 0 else QUANT_NATS_ZERO_BUDGET_CAP
+    # Rounded so the 0.04 budget pins exactly 2500 rather than a float-noise neighbour.
+    curvature = round(QUANT_NATS_LN_PENALTY_AT_CAP / (cap - budget_nats) ** 2, 6)
+    return NatsPenalty(knee=budget_nats, curvature=curvature, cap=cap)
 
 
 def freeform_penalty_policy(task: QuantFreeformRawTask) -> QuantFreeformPenalty:
