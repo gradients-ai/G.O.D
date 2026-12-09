@@ -5,7 +5,8 @@ datasources:
     type: loki
     uid: PABAB4B93E00F8D83
     access: proxy
-    url: http://loki-training:3100
+    # loki-gateway's internal GET-only listener: anonymous viewers use this through Grafana's datasource proxy.
+    url: http://loki-gateway:3102
     basicAuth: false
     isDefault: true
     editable: true

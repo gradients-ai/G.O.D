@@ -191,7 +191,16 @@ tasks:
           docker run --rm -v $(pwd)/ops/observability/nginx:/work httpd:alpine htpasswd -b -B -c /work/.htpasswd ${LOKI_USERNAME:-trainer} ${LOKI_PASSWORD}
         fi
         chmod 644 ops/observability/nginx/.htpasswd
+      - |
+        # Check the gateway config before anything restarts: a broken nginx.conf would cut off trainer pushes.
+        docker compose -f ops/compose/docker-compose.observability-server.yml --env-file .env.observability \
+          run --rm -T loki-gateway nginx -t
       - docker compose -f ops/compose/docker-compose.observability-server.yml --env-file .env.observability up -d
+      - |
+        # `up -d` does not restart a container when only a mounted config file changed, and git replaces files
+        # (new inode), so a running container keeps the old copy. Restart the cheap ones whose config is mounted.
+        docker compose -f ops/compose/docker-compose.observability-server.yml --env-file .env.observability \
+          restart loki-gateway grafana-training
       - |
         export $(cat .vali.env | grep -v '^#' | xargs)
         echo "========================================="

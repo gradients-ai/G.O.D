@@ -333,6 +333,8 @@ Grafana listens on port `3001`. Loki itself is not published: `loki-gateway` (ng
 - anyone may read: `GET` on `query`, `query_range`, `labels`, `label/<name>/values`, `series`, `index/stats` and `tail`;
 - everything else (deleting logs, config, other push paths, any other method) is refused with `403`.
 
+The training Grafana reads Loki through a second, unpublished `loki-gateway` listener on port `3102` (`GET` on the read endpoints only), so its anonymous viewers cannot push or delete logs through Grafana's datasource proxy.
+
 The deploy writes the push credentials to `ops/observability/nginx/.htpasswd` from `.vali.env` every time, so changing `LOKI_PASSWORD` there and redeploying is enough on the server.
 
 On each trainer, set these in `.trainer.env`:
