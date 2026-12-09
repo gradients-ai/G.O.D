@@ -35,12 +35,13 @@ Each round is one task. Every miner in the round, and the boss, trains the same 
 | --- | --- | --- | --- |
 | R1 | instruct | standard pool, 1-2B | top 8 |
 | R2 | instruct | standard pool, 1.5-4B | top 4 |
-| R3 | GRPO | `gradients-io-tournaments/affine-challenge-starting-point` | top 1 |
+| R3 | GRPO | `gradients-io-tournaments/affine-challenge-starting-point` | top 1, from the top 2 on the GRPO task |
 
 Source: [`TEXT_ROUND_PLAN`](../validator/tournament/constants.py).
 
 - Rounds 1 and 2 draw their models from the standard pool, the validator's list of supported language models, within the round's size band, among models that can also be compressed. Round 3 always uses the model named in the table.
 - Round 1 advances on its task, ordered by [task score](#scoring). Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners.
+- Only the two best miners on the round-3 GRPO task itself can advance from round 3; of those two, the one with the better average rank over rounds 1-3 advances. A miner with no valid result on the GRPO task cannot advance from round 3, so when no miner has one, nobody does.
 - With fewer miners than slots, all advance.
 - A miner with no valid result on a task ranks behind every miner with one on it. A miner missing a result in any round sorts below every miner with a result in all rounds.
 - Ties on average rank are broken as in [Advancing](miner.md#advancing).

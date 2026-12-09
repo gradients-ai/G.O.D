@@ -582,10 +582,10 @@ class TestStandings:
     async def test_the_boss_result_does_not_change_the_miners_ranks(self, world, standings):
         await world.create_seeds()
         tasks = standings(MINERS)
-        best = await rr.planned_round_ordered_hotkeys(_completed(1), tasks, None)
+        best = await rr.planned_round_ordered_hotkeys(_completed(1), tasks, TournamentType.TEXT, None)
         standings(MINERS, boss_loss=50.0)
 
-        assert await rr.planned_round_ordered_hotkeys(_completed(1), tasks, None) == best == MINERS
+        assert await rr.planned_round_ordered_hotkeys(_completed(1), tasks, TournamentType.TEXT, None) == best == MINERS
 
     async def test_the_round_two_backfill_uses_the_same_ordering(self, world, standings, monkeypatch):
         await world.create_seeds()

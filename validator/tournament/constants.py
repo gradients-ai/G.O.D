@@ -618,11 +618,14 @@ MINER_HOLD_MARGIN_HOURS = 6
 # alongside the round's miners. A round 3 given a seed role here attaches that seed instead, and the boss round then draws
 # its own GRPO task (task_creator.round_three_played_grpo); change the plan only between tournaments.
 # Round 1 advances on its task; rounds 2 and 3 on average rank over every round played so far, among the remaining miners.
+# Round 3 advances only one of its top TEXT_ROUND_THREE_TASK_TOP miners on the GRPO task itself (round_task_top), so a lead
+# built in rounds 1 and 2 cannot carry a weak GRPO result into the boss round.
 # The boss's entry is ranked in a round's standings but never takes an advancement slot.
+TEXT_ROUND_THREE_TASK_TOP = 2
 TEXT_ROUND_PLAN = (
     TextRoundSpec(round_number=1, seed_role=SeedRole.TEXT_R1, advance=8),
     TextRoundSpec(round_number=2, seed_role=SeedRole.TEXT_R2, advance=4),
-    TextRoundSpec(round_number=3, seed_role=None, advance=1),
+    TextRoundSpec(round_number=3, seed_role=None, advance=1, round_task_top=TEXT_ROUND_THREE_TASK_TOP),
 )
 
 # Rounds 1-3 of an image tournament are one task each, in one group: the boss trains the task alongside the miners and is

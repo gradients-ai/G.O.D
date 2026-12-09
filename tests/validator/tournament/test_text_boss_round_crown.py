@@ -590,6 +590,9 @@ class Cup:
         ]:
             mp.setattr(rr, name, fake)
         mp.setattr(rr, "planned_round_ordered_hotkeys", AsyncMock(side_effect=lambda *_: list(self.ordering)))
+        # self.ordering is the whole advancement decision here; the round-3 top-two gate is tested in
+        # test_text_cumulative_advancement.py.
+        mp.setattr(rr, "round_task_eligible", AsyncMock(return_value=None))
 
         mp.setattr(seeds_sql, "is_seeded_text_tournament", seeded_flag)
         mp.setattr(seeds_sql, "get_active_seed_tasks", active_seeds)

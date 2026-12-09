@@ -58,12 +58,14 @@ from validator.tournament.models import ContinuousSftLineageOutcome
 from validator.tournament.models import EmptyScoreGroup
 from validator.tournament.models import FirstTwoRoundRanks
 from validator.tournament.models import GroupMatchStanding
+from validator.tournament.models import ImageRoundSpec
 from validator.tournament.models import MatchRanking
 from validator.tournament.models import PairedLossComparison
 from validator.tournament.models import Round3ViabilityVerdict
 from validator.tournament.models import RoundOutcome
 from validator.tournament.models import RoundRanks
 from validator.tournament.models import RoundType
+from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentResultsWithWinners
 from validator.tournament.models import TournamentRoundData
@@ -1172,14 +1174,17 @@ async def round_head_to_heads(tournament: TournamentData, challenger_hotkey: str
 
 
 async def get_planned_runner_up(tournament: TournamentData, challenger_hotkey: str, psql_db: PSQLDB) -> str | None:
-    """Third place of a seeded text or planned image tournament: the next miner after the challenger in the cumulative
-    standings after round 3, the order that picked the round's winner. None when round 3 or another ranked miner is missing."""
+    """Third place of a seeded text or planned image tournament: the next miner after the challenger in the order that picked
+    round 3's winner (planned_round_ordered_hotkeys: the cumulative standings after round 3, with a text round 3's top
+    TEXT_ROUND_THREE_TASK_TOP on the GRPO task first). None when round 3 or another ranked miner is missing."""
     final_miner_round = t_cst.round_plan(tournament.tournament_type)[-1].round_number
     rounds = await get_tournament_rounds(tournament.tournament_id, psql_db)
     played = next((round_data for round_data in rounds if round_data.round_number == final_miner_round), None)
     if played is None:
         return None
-    ordered = await planned_round_ordered_hotkeys(played, await get_tournament_tasks(played.round_id, psql_db), psql_db)
+    ordered = await planned_round_ordered_hotkeys(
+        played, await get_tournament_tasks(played.round_id, psql_db), tournament.tournament_type, psql_db
+    )
     return next((hotkey for hotkey in ordered if hotkey not in (challenger_hotkey, EMISSION_BURN_HOTKEY)), None)
 
 
@@ -1803,7 +1808,7 @@ async def select_round2_entrants(
         )
         return selected
     if tournament.tournament_type != TournamentType.QUANT and await plays_round_plan(tournament, psql_db):
-        ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, psql_db)
+        ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament.tournament_type, psql_db)
         selected = take_standings_slots(ordered, exclude, t_cst.round_plan(tournament.tournament_type)[0].advance)
         logger.info(
             f"R2 backfill for {tournament.tournament_id}: excluded={sorted(exclude_hotkeys)}, selected={selected}"
@@ -2228,28 +2233,60 @@ async def _group_members_of_round(round_tasks: list[TournamentTask], psql_db: PS
     return members
 
 
+def _planned_round_spec(tournament_type: TournamentType, round_number: int) -> TextRoundSpec | ImageRoundSpec:
+    return next(spec for spec in t_cst.round_plan(tournament_type) if spec.round_number == round_number)
+
+
+async def round_task_eligible(
+    completed_round: TournamentRoundData, round_tasks: list[TournamentTask], tournament_type: TournamentType, psql_db: PSQLDB
+) -> set[str] | None:
+    """The miners a planned round may advance under its spec's round_task_top: the top round_task_top of the group's members
+    on the round's own task, among those with a valid result on it. None when the round has no such limit."""
+    spec = _planned_round_spec(tournament_type, completed_round.round_number)
+    top = spec.round_task_top if isinstance(spec, TextRoundSpec) else None
+    if top is None:
+        return None
+    cohort = await _group_members_of_round(round_tasks, psql_db)
+    standings = await _small_tournament_standings(round_tasks, psql_db, cohort)
+    eligible = [standing.hotkey for standing in standings if not standing.has_error][:top]
+    logger.info(
+        f"Round {completed_round.round_number} of {completed_round.tournament_id}: only the top {top} on the round's task "
+        f"may advance: {eligible}"
+    )
+    return set(eligible)
+
+
 async def planned_round_ordered_hotkeys(
-    completed_round: TournamentRoundData, round_tasks: list[TournamentTask], psql_db: PSQLDB
+    completed_round: TournamentRoundData,
+    round_tasks: list[TournamentTask],
+    tournament_type: TournamentType,
+    psql_db: PSQLDB,
 ) -> list[str]:
     """Advancement order of a seeded text or planned image round: round 1 by its own task, rounds 2 and 3 by average rank
     over every round played so far (_quant_cumulative_ordered_hotkeys, as in compression). Ranked among the group's members,
-    so the boss's result on the round's task never takes a slot (its rank in the round is round_ranks_with_boss)."""
+    so the boss's result on the round's task never takes a slot (its rank in the round is round_ranks_with_boss).
+
+    A round limited by round_task_top puts the miners it may advance first, each part in average-rank order."""
     if completed_round.round_number == 1:
         cohort = await _group_members_of_round(round_tasks, psql_db)
         return await _quant_ordered_hotkeys(round_tasks, psql_db, cohort=cohort)
-    return await _quant_cumulative_ordered_hotkeys(completed_round.tournament_id, completed_round, psql_db)
+    ordered = await _quant_cumulative_ordered_hotkeys(completed_round.tournament_id, completed_round, psql_db)
+    eligible = await round_task_eligible(completed_round, round_tasks, tournament_type, psql_db)
+    if eligible is None:
+        return ordered
+    return [hotkey for hotkey in ordered if hotkey in eligible] + [hotkey for hotkey in ordered if hotkey not in eligible]
 
 
 async def get_planned_group_winners(
     completed_round: TournamentRoundData, round_tasks: list[TournamentTask], tournament_type: TournamentType, psql_db: PSQLDB
 ) -> list[str]:
     """Winners of a seeded text or planned image tournament's single-group round: the top advance of the tournament's round
-    plan among its members by planned_round_ordered_hotkeys."""
-    advance = next(
-        spec.advance for spec in t_cst.round_plan(tournament_type) if spec.round_number == completed_round.round_number
-    )
-    ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, psql_db)
-    winners = [hotkey for hotkey in ordered if hotkey != EMISSION_BURN_HOTKEY][:advance]
+    plan among its members by planned_round_ordered_hotkeys, taken only from the miners round_task_eligible allows."""
+    advance = _planned_round_spec(tournament_type, completed_round.round_number).advance
+    ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament_type, psql_db)
+    eligible = await round_task_eligible(completed_round, round_tasks, tournament_type, psql_db)
+    winners = [hotkey for hotkey in ordered if hotkey != EMISSION_BURN_HOTKEY and (eligible is None or hotkey in eligible)]
+    winners = winners[:advance]
     logger.info(
         f"advancing top {len(winners)} of {tournament_type.value} round {completed_round.round_number}: {winners}"
     )
