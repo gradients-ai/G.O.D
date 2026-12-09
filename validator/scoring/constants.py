@@ -38,6 +38,9 @@ QUANT_NATS_BUDGET_CHOICES = (0.0, 0.01, 0.02, 0.03, 0.04, 0.05)
 QUANT_NATS_CAP_MULTIPLE = 2.0
 QUANT_NATS_ZERO_BUDGET_CAP = 0.001
 QUANT_NATS_LN_PENALTY_AT_CAP = 4.0
+# A nats tournament created at or after this instant draws its freeform budgets; an earlier one keeps 0.04 / 0.08 on every
+# task, so a tournament running when the draw is deployed never mixes the two. Remove once those tournaments completed.
+QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM = datetime(2026, 12, 19, tzinfo=timezone.utc)
 # A tournament created at or after this instant sets its freeform tasks in nats, an earlier one in ratio; a tournament
 # never mixes the two rules. Remove the gate once the last ratio tournament has completed.
 QUANT_NATS_BUDGET_EFFECTIVE_FROM = datetime(2026, 12, 14, tzinfo=timezone.utc)

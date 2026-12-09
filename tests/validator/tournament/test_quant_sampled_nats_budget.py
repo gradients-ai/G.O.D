@@ -215,7 +215,7 @@ class TestCreation:
 
 
 class TestTournamentPaths:
-    async def test_the_compression_seed_and_the_seedless_round_task_take_the_slot_budget(self, monkeypatch) -> None:
+    async def test_the_round_compression_seed_takes_its_slot_budget(self, monkeypatch) -> None:
         from validator.tournament import seed_tasks
 
         calls = []
@@ -231,3 +231,96 @@ class TestTournamentPaths:
         role = QUANT_SLOT_SPECS[QuantSourceSlot.R1].quant_seed_role
         await seed_tasks.draw_compression_task(role, "tourn_0007", text_seed, MagicMock())
         assert calls == [slot_nats_budget("tourn_0007", QuantSourceSlot.R1)]
+
+    async def test_the_continuous_compression_seed_takes_its_slot_budget(self, monkeypatch) -> None:
+        from validator.tasks.models import ChatRawTask
+        from validator.tournament import seed_tasks
+
+        calls = []
+
+        async def fake_continuous(config, task_type, upstream, **kwargs):
+            calls.append(kwargs.get("nats_budget"))
+            return SimpleNamespace(task_id=uuid.uuid4())
+
+        monkeypatch.setattr(seed_tasks, "create_chained_continuous_quant_task", fake_continuous)
+        upstream = MagicMock(spec=ChatRawTask)
+        upstream.task_id = uuid.uuid4()
+        monkeypatch.setattr(seed_tasks.task_sql, "get_task", AsyncMock(return_value=upstream))
+        monkeypatch.setattr(seed_tasks, "get_continuous_sft_task_chunk", AsyncMock(return_value=SimpleNamespace(train_index=3)))
+        slot = QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM
+        text_seed = SimpleNamespace(task_id=upstream.task_id, role=QUANT_SLOT_SPECS[slot].text_role)
+        await seed_tasks.draw_compression_task(QUANT_SLOT_SPECS[slot].quant_seed_role, "tourn_0007", text_seed, MagicMock())
+        assert calls == [slot_nats_budget("tourn_0007", slot)]
+
+    async def test_the_round_task_without_its_seed_takes_the_slot_budget(self, monkeypatch) -> None:
+        from validator.tournament import task_creator
+
+        calls = []
+        created_id = uuid.uuid4()
+
+        async def fake_chained(config, task_type, upstream, **kwargs):
+            calls.append(kwargs.get("nats_budget"))
+            return SimpleNamespace(task_id=created_id)
+
+        monkeypatch.setattr(task_creator, "create_chained_quant_task", fake_chained)
+        monkeypatch.setattr(task_creator.quant_sources, "bind_quant_source_tournament", AsyncMock(return_value=MagicMock()))
+        monkeypatch.setattr(task_creator.quant_sources_sql, "get_live_quant_task_source", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            task_creator.quant_sources, "slot_text_seed", AsyncMock(return_value=SimpleNamespace(task_id=uuid.uuid4()))
+        )
+        monkeypatch.setattr(task_creator.task_sql, "get_task", AsyncMock(return_value=_instruct_task()))
+        monkeypatch.setattr(task_creator.quant_sources, "new_task_source", MagicMock())
+        monkeypatch.setattr(
+            task_creator.quant_sources,
+            "record_new_quant_task",
+            AsyncMock(return_value=SimpleNamespace(quant_task_id=created_id)),
+        )
+        monkeypatch.setattr(task_creator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=MagicMock()))
+        round_data = SimpleNamespace(round_id="tourn_0007_round_001", round_number=1)
+        await task_creator._create_round_task_without_boss(round_data, "tourn_0007", MagicMock())
+        assert calls == [slot_nats_budget("tourn_0007", QuantSourceSlot.R1)]
+
+
+class TestFablePoints:
+    def test_known_draws_never_move(self) -> None:
+        # Pinned: a change here moves the budget of tasks in running tournaments.
+        assert [slot_nats_budget("tourn_a", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.02, 0.0, 0.05, 0.05]
+        assert [slot_nats_budget("tourn_b", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.0, 0.02, 0.03, 0.03]
+
+    def test_zero_budget_penalty_inside_the_cap(self) -> None:
+        policy = freeform_penalty_policy(_nats_task(0.0))
+        assert policy.ln_penalty(0.0) == 0.0
+        assert policy.ln_penalty(0.0005) == pytest.approx(1.0)
+
+    def test_zero_budget_target_publishes_a_valid_rule(self) -> None:
+        from validator.scoring.models import QuantSkuReference
+        from validator.tournament import orchestrator
+
+        task = _nats_task(0.0)
+        reference = QuantSkuReference(
+            task_id=task.task_id,
+            hotkey="",
+            sku="h100-sxm",
+            model="org/bf16",
+            loss=1.5,
+            per_example_losses=[1.5],
+            eval_set_fingerprint="fp",
+            eval_gpu=GPU,
+        )
+        target = orchestrator.quant_target_from_reference(task, reference)
+        assert (target.budget_nats, target.cap_nats) == (0.0, 0.001)
+        assert target.knee == 1.0
+        assert target.cap_loss == pytest.approx(1.501)
+
+    async def test_a_nats_tournament_from_before_the_draw_keeps_the_default_rule(self, scheduler_seams, monkeypatch) -> None:
+        _tournament_created(monkeypatch, datetime(2026, 12, 14, 12))
+        task = await scheduler.create_chained_quant_task(
+            MagicMock(),
+            TaskType.QUANTFREEFORMTASK,
+            _instruct_task(),
+            quant_format=None,
+            tournament_id="tourn",
+            nats_budget=0.0,
+        )
+        assert task.penalty_unit == QuantPenaltyUnit.NATS
+        assert (task.penalty_knee, task.penalty_curvature, task.bar_cap) == (0.04, 2500.0, 0.08)

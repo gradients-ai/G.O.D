@@ -35,6 +35,7 @@ from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_NATS_CAP_MULTIPLE
 from validator.scoring.constants import QUANT_NATS_LN_PENALTY_AT_CAP
+from validator.scoring.constants import QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_NATS_ZERO_BUDGET_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
@@ -293,6 +294,14 @@ def nats_penalty_for_budget(budget_nats: float) -> NatsPenalty:
     # Rounded so the 0.04 budget pins exactly 2500 rather than a float-noise neighbour.
     curvature = round(QUANT_NATS_LN_PENALTY_AT_CAP / (cap - budget_nats) ** 2, 6)
     return NatsPenalty(knee=budget_nats, curvature=curvature, cap=cap)
+
+
+def quant_draws_nats_budget(tournament_created_at: datetime) -> bool:
+    """Whether a tournament's nats freeform tasks take drawn budgets: created on or after
+    QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM. A naive timestamp is UTC."""
+    if tournament_created_at.tzinfo is None:
+        tournament_created_at = tournament_created_at.replace(tzinfo=timezone.utc)
+    return tournament_created_at >= QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM
 
 
 def freeform_penalty_policy(task: QuantFreeformRawTask) -> QuantFreeformPenalty:
