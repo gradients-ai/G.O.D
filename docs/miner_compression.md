@@ -37,12 +37,12 @@ Each round is one task. Every miner in the round, and the boss, compresses the s
 | Round | Track | Input model | Advance |
 | --- | --- | --- | --- |
 | R1 | freeform | text boss's round-1 model | top 8 |
-| R2 | fixed, `W2A16-asym-g64` | text boss's round-2 model | top 4, then the viability cut |
+| R2 | fixed | text boss's round-2 model | top 4, then the viability cut |
 | R3 | freeform | text boss's round-3 model | top 1 |
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
-The format name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
+A fixed task draws its format from the [fixed formats](#fixed-formats).
 
 - The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
@@ -67,14 +67,14 @@ The challenger and the boss meet on four tasks. Both compress the same input mod
 | Task | Track | Input model | Format |
 | --- | --- | --- | --- |
 | 1 | freeform | text boss's round-2 model | yours |
-| 2 | fixed | text boss's round-3 model | `W3A16-asym-g128` or `W2A16-asym-g64` |
+| 2 | fixed | text boss's round-3 model | drawn |
 | 3 | freeform | text boss's continuous model | yours |
-| 4 | fixed | text boss's continuous model | `W3A16-asym-g128` or `W2A16-asym-g64` |
+| 4 | fixed | text boss's continuous model | drawn |
 
-Source: [`FINAL_ROUND_QUANT_TASK_DISTRIBUTION`, `QUANT_BOSS_ROUND_FIXED_FORMATS`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
+Source: [`FINAL_ROUND_QUANT_TASK_DISTRIBUTION`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
 
 - The boss trains its four entries in the boss round, alongside the challenger.
-- Each fixed task draws one of the two formats. Both players get the same format on a task. The two fixed tasks may differ.
+- Each fixed task draws one of the [fixed formats](#fixed-formats). Both players get the same format on a task. The two fixed tasks get different formats.
 
 ## What your code receives
 
@@ -210,6 +210,32 @@ Source: [`check_quant_output`](../trainer/quant_upload_check.py), [`QUANT_ARTIFA
 
 You are scored on the model the evaluator serves from your upload. Only `config.json` and the safetensors weights are read. The tokenizer is the input model's.
 
+#### Fixed formats
+
+A fixed task's format is one of these ([`LAUNCH_QUANT_FORMATS`](../core/models/quant_models.py)):
+
+| Format | Weight bits | Group size | Symmetric |
+| --- | --- | --- | --- |
+| `W3A16-asym-g128` | 3 | 128 | no |
+| `W3A16-sym-g128` | 3 | 128 | yes |
+| `W2A16-asym-g128` | 2 | 128 | no |
+| `W2A16-asym-g64` | 2 | 64 | no |
+| `W2A16-sym-g64` | 2 | 64 | yes |
+| `W2A16-asym-g32` | 2 | 32 | no |
+
+Source: [`core/models/quant_models.py`](../core/models/quant_models.py), [`QUANT_EXPECTED_KERNEL_CLASSES`](../validator/evaluation/constants.py).
+
+- The name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
+- All six have integer weights, bf16 scales and bf16 activations, and run on vLLM's `HummingLinearKernel`.
+
+#### How formats are drawn
+
+- Every fixed task, in every round and in the boss round, draws its format at random from the list above.
+- A tournament has three fixed tasks: round 2 and the two fixed boss-round tasks. They get three different formats, at least one 2-bit and at least one 3-bit. Which task gets which is random.
+- The draw is seeded by the tournament, so a replaced task keeps the format of the task it replaces.
+
+Source: [`QUANT_FIXED_FORMAT_SLOTS`](../validator/tournament/constants.py), [`quant_slot_format`](../validator/tournament/task_creator.py).
+
 **Config.** `config.json` is the input model's, with a `quantization_config` added that matches the spec. Configs are compared as the evaluator resolves them. Five keys may differ from the input model's: `quantization_config`, `transformers_version`, `_name_or_path`, `dtype` and `torch_dtype`. Any other changed, missing or added field is a scored fail ([`quant_config_check.py`](../validator/evaluation/quant_config_check.py)).
 
 <details>
@@ -234,9 +260,14 @@ You are scored on the model the evaluator serves from your upload. Only `config.
 }
 ```
 
-`scale_dtype` may be `"torch.bfloat16"` or omitted.
+`scale_dtype` may be `"torch.bfloat16"` or omitted. The other formats differ only in `num_bits`, `group_size` and `symmetric`.
 
 </details>
+
+With llm-compressor:
+
+- `GPTQModifier` defaults to `actorder="static"`, which writes an `actorder` the config check rejects. Pass `actorder=None`.
+- Save with `model.save_pretrained(path, save_compressed=True, quantization_format="pack-quantized")`. An `int-quantized` checkpoint (unpacked weights) fails the tensor check.
 
 **Tensors.** The tensors must be exactly the set the input model implies under the spec ([`expected_fixed_tensor_set`](../validator/evaluation/quant_structure.py)). Every 2-D `*.weight` except `embed_tokens` and `lm_head.weight` is replaced by:
 
@@ -250,6 +281,7 @@ You are scored on the model the evaluator serves from your upload. Only `config.
 - `weight_packed` is packed along the input dimension and `weight_zero_point` along the output dimension, so their shapes differ.
 - Every other tensor is `BF16` at its input name and shape.
 - Packing is dense: values form a contiguous bitstream across 32-bit words, with no padding bits.
+- A symmetric format has no `weight_zero_point`.
 - An extra tensor, a missing tensor or a different shape is a scored fail.
 - When the input model ties `lm_head.weight` to the embedding, a stored `lm_head.weight` is optional, as `BF16` at the embedding's shape.
 - After loading, every linear layer must be quantised with the spec's scheme and run the expected kernel ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)).

@@ -4,7 +4,6 @@ from core.constants.environments import TrainingStartPoint
 from core.models.image_models import IMAGE_MODEL_CAPABILITIES
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
-from core.models.quant_models import QuantFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
@@ -401,7 +400,6 @@ QUANT_ROUND_PLAN = (
         task_type=QUANT_SLOT_SPECS[QuantSourceSlot.R2].task_type,
         input_role=QUANT_SLOT_SPECS[QuantSourceSlot.R2].text_role,
         advance=4,
-        quant_format=QuantFormat.W2A16_ASYM_G64,
     ),
     QuantRoundSpec(
         round_number=3,
@@ -423,7 +421,7 @@ R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 # The quant boss round is four compression tasks: the text boss's round-2 model freeform, its round-3 model fixed, and its
 # continuous model freeform and fixed. The quant boss trains its four entries as soon as each source model has landed (they
 # are seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
-# over these four and rounds 1-3 (crown.py). The fixed tasks use 2-bit or 3-bit formats only (QUANT_BOSS_ROUND_FIXED_FORMATS).
+# over these four and rounds 1-3 (crown.py).
 FINAL_ROUND_QUANT_TASK_DISTRIBUTION: dict[TaskType, int] = {
     TaskType.QUANTFREEFORMTASK: 2,
     TaskType.QUANTFIXEDTASK: 2,
@@ -434,9 +432,13 @@ FINAL_ROUND_QUANT_TASKS = sum(FINAL_ROUND_QUANT_TASK_DISTRIBUTION.values())
 # mapped type. After its first completed tournament the mapping is never consulted again.
 BOSS_SEED_TOURNAMENT_TYPE: dict[TournamentType, TournamentType] = {TournamentType.QUANT: TournamentType.TEXT}
 
-# The formats the two fixed tasks of the quant boss round draw from: 2-bit and 3-bit only, so the win margin stays reachable.
-# Drawn per tournament and role (a restart or a replacement redraws the same format; the two tasks may differ).
-QUANT_BOSS_ROUND_FIXED_FORMATS = (QuantFormat.W3A16_ASYM_G128, QuantFormat.W2A16_ASYM_G64)
+# The fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the tournament's draw
+# sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats within a
+# tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same format.
+# Between them these slots hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit).
+QUANT_FIXED_FORMAT_SLOTS = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+# The fixed slot nothing creates. It draws after the slots above, so that a row of it can still be replaced.
+QUANT_UNCREATED_FIXED_FORMAT_SLOTS = (QuantSourceSlot.BOSS_R2_FIXED,)
 
 # quant_failure for every player of a chained task when no upstream instruct output is usable.
 UPSTREAM_FAILURE_REASON = "upstream instruct run failed"

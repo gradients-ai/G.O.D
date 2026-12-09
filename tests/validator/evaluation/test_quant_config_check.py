@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
 from validator.evaluation.quant_config_check import CONFIG_KEYS_FREE_TO_DIFFER
@@ -325,3 +326,14 @@ def test_long_values_are_shortened_in_the_reason():
 
     assert reason.startswith("config.layer_types is ['full_attention', ")
     assert "..." in reason and len(reason) < 250
+
+
+@pytest.mark.parametrize("quant_format", LAUNCH_QUANT_FORMATS, ids=lambda f: f.value)
+def test_every_launch_format_accepts_its_config_and_rejects_its_neighbours(quant_format):
+    spec = quant_format.spec()
+    flipped = spec.model_copy(update={"symmetric": not spec.symmetric})
+    other_group = spec.model_copy(update={"group_size": 64 if spec.group_size != 64 else 128})
+
+    assert quant_config_failure(_config(spec), spec) is None
+    assert "symmetric is" in quant_config_failure(_config(flipped), spec)
+    assert "group_size is" in quant_config_failure(_config(other_group), spec)
