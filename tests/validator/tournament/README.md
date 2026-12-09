@@ -85,6 +85,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_chained_fixed_judging.py` | A fixed boss task on a shared input, on one SKU. |
 | `test_boss_allowed_loss.py` | What the boss-battle analytics count as a narrow loss. |
 | `test_boss_round_draws.py` | A draw on a fixed task, freeform never drawing, the built size of the compression boss round, and a round deferred for a task with no nodes. |
+| `test_boss_round_order.py` | The boss round's play order by GPU hours, one task at a time, extra releases and the early close, for text, image and compression. |
 | `test_boss_round_draw_deciders.py` | Draws and decider tasks in a boss round with draws. |
 | `test_boss_round_large_instruct_model.py` | The large-model instruct task of a text boss round. |
 | `test_quant_boss_round_constants.py` | Boss-round composition and the continuous dataset-id encoding. |

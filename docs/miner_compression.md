@@ -62,7 +62,7 @@ A fixed task draws its format from the [fixed formats](#fixed-formats).
 
 ## The boss round
 
-The challenger and the boss meet on four tasks. Both compress the same input model on each.
+The challenger and the boss meet on four tasks. Both compress the same input model on each. They are played one at a time, least compute first, and the round stops once the crown is out of reach ([Boss round order](../validator/tournament/README.md#boss-round-order)).
 
 | Task | Track | Input model | Format |
 | --- | --- | --- | --- |

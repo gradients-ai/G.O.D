@@ -1489,6 +1489,9 @@ async def get_tournament_training_tasks(psql_db: PSQLDB, status: TrainingStatus)
 
     Returns:
         List of TournamentTaskTraining objects ordered by priority (1 first) then creation time (newest first)
+
+    A pending row whose task is already SUCCESS is left out: it can never train or be scored (its task was closed before
+    anyone started it, by a boss round that stopped early), so it must not count towards any pending queue.
     """
     async with await psql_db.connection() as connection:
         query = f"""
@@ -1498,7 +1501,10 @@ async def get_tournament_training_tasks(psql_db: PSQLDB, status: TrainingStatus)
             ORDER BY {cst.PRIORITY} ASC, {cst.CREATED_AT} DESC, {cst.TASK_ID}
         """
         results = await connection.fetch(query, status)
-        return await _trainings_from_rows(results, psql_db, connection)
+        trainings = await _trainings_from_rows(results, psql_db, connection)
+    if status != TrainingStatus.PENDING:
+        return trainings
+    return [training for training in trainings if training.task.status != TaskStatus.SUCCESS]
 
 
 async def get_training_rows_for_task(task_id: str, status: TrainingStatus, psql_db: PSQLDB) -> list[TournamentTaskTraining]:

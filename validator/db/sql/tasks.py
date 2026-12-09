@@ -44,6 +44,7 @@ from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import QuantFreeformTask
 from validator.tasks.models import QuantRawTask
 from validator.tasks.models import quant_task_missing_calibration
+from validator.tournament.models import TrainingStatus
 
 
 if TYPE_CHECKING:
@@ -874,6 +875,52 @@ async def get_table_fields(table_name: str, connection: Connection) -> set[str]:
     return {row["column_name"] for row in rows}
 
 
+# Statuses of a task before or at TRAINING, from which a task nobody has started may be closed. A boss round that stops
+# early closes its unstarted tasks as SUCCESS only from one of these (close_unstarted_task), and a task already SUCCESS
+# never moves back to one of them or to PREP_TASK_FAILURE: a prep or dispatch step that finishes after the close writes from
+# a stale copy and must not reopen it.
+UNSTARTED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.PENDING,
+        TaskStatus.AWAITING_UPSTREAM,
+        TaskStatus.PREPARING_DATA,
+        TaskStatus.AWAITING_MODEL_PREP,
+        TaskStatus.LOOKING_FOR_NODES,
+        TaskStatus.DELAYED,
+        TaskStatus.READY,
+        TaskStatus.TRAINING,
+    }
+)
+_NEVER_AFTER_SUCCESS = UNSTARTED_TASK_STATUSES | {TaskStatus.PREP_TASK_FAILURE}
+
+
+async def close_unstarted_task(task_id: UUID | str, ignored_hotkey: str | None, psql_db: PSQLDB) -> bool:
+    """Set a task nobody has started to SUCCESS, in one statement: only while its status is one of UNSTARTED_TASK_STATUSES
+    and none of its training rows, ``ignored_hotkey``'s aside, has left pending. Returns whether it was set."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        updated = await connection.fetchval(
+            f"""
+            UPDATE {cst.TASKS_TABLE} AS task
+            SET {cst.STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+            WHERE task.{cst.TASK_ID} = $1 AND task.{cst.STATUS} = ANY($3::text[])
+            AND NOT EXISTS (
+                SELECT 1 FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE} AS training
+                WHERE training.{cst.TASK_ID} = task.{cst.TASK_ID}
+                AND training.{cst.TRAINING_STATUS} <> $4
+                AND training.{cst.HOTKEY} IS DISTINCT FROM $5
+            )
+            RETURNING task.{cst.TASK_ID}
+            """,
+            UUID(str(task_id)),
+            TaskStatus.SUCCESS.value,
+            [status.value for status in UNSTARTED_TASK_STATUSES],
+            TrainingStatus.PENDING.value,
+            ignored_hotkey,
+        )
+    return updated is not None
+
+
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:
     _reject_quant_without_calibration(updated_task)
     existing_task = await get_task(updated_task.task_id, psql_db)
@@ -886,6 +933,9 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
     for field, value in updated_task.dict(exclude_unset=True, exclude={cst.ASSIGNED_MINERS, cst.UPDATED_AT}).items():
         if existing_task_dict.get(field, None) != value:
             updates[field] = value
+    # A task already SUCCESS never moves back to an unstarted or prep status; checked in the UPDATE itself, so a copy read
+    # before the task was closed cannot reopen it.
+    guards_status = cst.STATUS in updates and TaskStatus(updates[cst.STATUS]) in _NEVER_AFTER_SUCCESS
 
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -899,14 +949,22 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
                 val = base_updates[cst.BASELINE_STATS]
                 base_updates[cst.BASELINE_STATS] = val if isinstance(val, dict) else val.model_dump()
             if base_updates:
-                set_clause = ", ".join([f"{column} = ${i + 2}" for i, column in enumerate(base_updates.keys())])
+                set_clause = ", ".join(
+                    f"{column} = CASE WHEN {cst.STATUS} = '{TaskStatus.SUCCESS.value}' THEN {column} ELSE ${i + 2} END"
+                    if column == cst.STATUS and guards_status
+                    else f"{column} = ${i + 2}"
+                    for i, column in enumerate(base_updates.keys())
+                )
                 values = list(base_updates.values())
                 query = f"""
                     UPDATE {cst.TASKS_TABLE}
                     SET {set_clause}, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
                     WHERE {cst.TASK_ID} = $1
+                    RETURNING {cst.STATUS}
                 """
-                await connection.execute(query, updated_task.task_id, *values)
+                stored_status = await connection.fetchval(query, updated_task.task_id, *values)
+                if guards_status and stored_status == TaskStatus.SUCCESS.value:
+                    logger.warning(f"Task {updated_task.task_id} is already SUCCESS; not moving it back to {updates[cst.STATUS]}")
             else:
                 query = f"""
                     UPDATE {cst.TASKS_TABLE}

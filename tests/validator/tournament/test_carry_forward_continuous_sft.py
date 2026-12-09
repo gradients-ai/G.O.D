@@ -35,7 +35,7 @@ def _cont_task(lineage_label, *, ds=None):
     return SimpleNamespace(task_type=TaskType.CHATTASK, training_start_point=TrainingStartPoint.CONTINUOUS_SFT, ds=ds)
 
 
-def _wire(monkeypatch, *, tasks_by_id, winners_by_id, advance=None):
+def _wire(monkeypatch, *, tasks_by_id, winners_by_id, advance=None, unplayed=frozenset()):
     monkeypatch.setattr(
         tournament_manager.task_sql, "get_task", AsyncMock(side_effect=lambda tid, db: tasks_by_id.get(tid))
     )
@@ -44,6 +44,7 @@ def _wire(monkeypatch, *, tasks_by_id, winners_by_id, advance=None):
         "get_lowest_loss_repo_for_task",
         AsyncMock(side_effect=lambda tid, db: winners_by_id.get(tid)),
     )
+    monkeypatch.setattr(tournament_manager, "boss_round_task_played", AsyncMock(side_effect=lambda tid, db: tid not in unplayed))
     advance = advance or AsyncMock()
     monkeypatch.setattr(tournament_manager, "advance_continuous_sft_state", advance)
     return advance
@@ -229,3 +230,13 @@ async def test_non_continuous_and_missing_tasks_are_skipped(monkeypatch):
     )
     calls = [(*c.args, c.kwargs["task_id"]) for c in advance.call_args_list]
     assert calls == [("qwen", "org/w", SRID, PSQL, "cont")]  # only the real continuous task advanced
+
+
+async def test_a_continuous_task_closed_unplayed_carries_nothing_and_reports_none_found(monkeypatch):
+    tasks = {"t1": _cont_task("qwen")}
+    advance = _wire(monkeypatch, tasks_by_id=tasks, winners_by_id={"t1": "org/boss-win"}, unplayed={"t1"})
+
+    found = await tournament_manager._carry_forward_continuous_sft([_round_task("t1")], SRID, PSQL)
+
+    assert not found
+    advance.assert_not_awaited()

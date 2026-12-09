@@ -92,6 +92,12 @@ from validator.tasks.synthetics.scheduler import quant_hours_after_prep
 from validator.tasks.synthetics.scheduler import quant_training_hours
 from validator.tournament import chaining
 from validator.tournament import quant_sources
+from validator.tournament.boss_round_order import ActiveTournament
+from validator.tournament.boss_round_order import BossRoundTurn
+from validator.tournament.boss_round_order import ExtraReleaseContext
+from validator.tournament.boss_round_order import allows_extra_release
+from validator.tournament.boss_round_order import released_task_ids
+from validator.tournament.boss_round_order import wants_extra_release
 from validator.tournament.gpu_requirements import get_task_gpu_requirement
 from validator.tournament.image_builds import ImageGate
 from validator.tournament.image_builds import image_for_training
@@ -111,6 +117,7 @@ from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentTaskTraining
 from validator.tournament.models import TournamentType
+from validator.tournament.models import TrainerInfo
 from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import notify_model_prep_failure_limit
@@ -118,6 +125,8 @@ from validator.tournament.notifications import notify_quant_decode_infra_error
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.quant_reference import reference_hotkey_for
 from validator.tournament.quant_reference_prepass import measure_quant_references_cycle
+from validator.tournament.round_results import boss_round_turn_of
+from validator.tournament.round_results import boss_run_made_upfront
 from validator.tournament.seed_tasks import INSTRUCT_INPUT_SEED_ROLES
 from validator.tournament.seed_tasks import NON_SEED_TRAINING_RANK
 from validator.tournament.seed_tasks import SEED_ADAPTER_MERGE_COOLDOWN_BASE_SECONDS
@@ -487,13 +496,17 @@ async def _fetch_tournament_tasks_ready_to_train(config: Config):
 
     # Count pending tasks by type. A miner row held for the boss's text seeds is not counted: it cannot be dispatched until
     # the boss is training those seeds, so counting it would keep the seed tasks themselves (and benchmark tasks) out of training.
+    # Nor is a boss-round row waiting for its task's turn (BossRoundOrderHold), which can wait for a whole boss round.
     pending_text_count = 0
     pending_image_count = 0
     pending_quant_count = 0
     held_count = 0
     hold = BossSeedHold(config)
+    order = BossRoundOrderHold(config)
     for training_task in pending_training_tasks:
-        if training_task.task.task_type == TaskType.IMAGETASK:
+        if await order.holds(training_task):
+            held_count += 1
+        elif training_task.task.task_type == TaskType.IMAGETASK:
             pending_image_count += 1
         elif await _belongs_to_quant_tournament(training_task.task, config):
             pending_quant_count += 1
@@ -507,7 +520,7 @@ async def _fetch_tournament_tasks_ready_to_train(config: Config):
     if pending_quant_count:
         logger.info(f"Pending quant tournament assignments: {pending_quant_count}")
     if held_count:
-        logger.info(f"Pending miner assignments held for the boss's text seeds (not counted): {held_count}")
+        logger.info(f"Pending assignments held for the boss's text seeds or their boss-round turn (not counted): {held_count}")
 
     # Fetch tournament tasks by type
     all_tournament_tasks = await task_sql.get_tasks_with_status(
@@ -860,6 +873,154 @@ class BossSeedHold:
         return bool(self._seeds[tournament_id])
 
 
+async def _closed_meanwhile(row: TournamentTaskTraining, config: Config) -> bool:
+    """Whether a boss-round task released earlier in this cycle was closed since (its boss round stopped early): read again
+    right before its run starts, so a stale row never starts a run on a closed task."""
+    current = await task_sql.get_task(row.task.task_id, config.psql_db)
+    if current is not None and current.status != TaskStatus.SUCCESS:
+        return False
+    logger.info(f"Boss-round task {row.task.task_id} was closed since this cycle read it; its row is not dispatched")
+    return True
+
+
+class BossRoundOrderHold:
+    """Which pending training rows of a boss round wait for their task's turn, as seen by one cycle (one turn lookup per
+    round).
+
+    A boss round of a tournament that plays the round plan (compression, seeded text, planned image) plays its tasks in
+    the order of boss_round_order: a row is held unless its task is released (released_task_ids). The boss's and the
+    challenger's rows are held alike, and every row of a task the round closed unplayed (SUCCESS) is held for good. An
+    extra release (a next task while one is in flight) reads every active tournament and the scheduler's free-GPU view once
+    per round per cycle. Never held: the boss's run on a text seed (made at tournament start) while the seed is open,
+    benchmark rows, organic rows and the rows of every other round. A round whose turn cannot be read holds only its own
+    rows.
+    """
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._turns: dict[str, BossRoundTurn | None] = {}
+        self._unreadable: set[str] = set()
+        self._released: dict[str, set[str]] = {}
+        self._active: list[ActiveTournament] | None = None
+        self._trainers: list[TrainerInfo] | None = None
+        self.held_round_ids: set[str] = set()
+        # Every boss-round task whose rows this cycle let through: its status is read again right before a run starts.
+        self.released_task_ids: set[str] = set()
+
+    async def holds(self, row: TournamentTaskTraining) -> bool:
+        tournament_id = await get_tournament_id_by_task_id(row.task.task_id, self._config.psql_db)
+        return await self.holds_in(row, tournament_id)
+
+    async def holds_in(self, row: TournamentTaskTraining, tournament_id: str | None) -> bool:
+        if not tournament_id or row.priority == _BENCHMARK_TRAINING_PRIORITY:
+            return False
+        task_id = str(row.task.task_id)
+        tournament_task = await tournament_sql.get_tournament_task_by_task_id(task_id, self._config.psql_db)
+        if tournament_task is None:
+            return False
+        round_id = tournament_task.round_id
+        turn = await self._turn(tournament_id, round_id)
+        if turn is None and round_id not in self._unreadable:
+            return False
+        # A task the round closed unplayed when it stopped early is SUCCESS: none of its rows is ever dispatched.
+        closed = row.task.status == TaskStatus.SUCCESS
+        if not closed and turn is not None and task_id in await self._released_in(turn):
+            return False
+        if not closed and row.hotkey == EMISSION_BURN_HOTKEY and await boss_run_made_upfront(task_id, self._config.psql_db):
+            return False
+        self.held_round_ids.add(round_id)
+        return True
+
+    async def _turn(self, tournament_id: str, round_id: str) -> BossRoundTurn | None:
+        if round_id not in self._turns:
+            try:
+                self._turns[round_id] = await boss_round_turn_of(tournament_id, round_id, self._config.psql_db)
+            except Exception as e:
+                # A round whose results cannot be read (a data fault the round's advance reports too) must not stop the
+                # cycle for every other row: its rows wait.
+                logger.error(f"Boss round {round_id}: its turn could not be read ({e}); its rows wait", exc_info=True)
+                self._turns[round_id] = None
+                self._unreadable.add(round_id)
+        return self._turns[round_id]
+
+    async def _released_in(self, turn: BossRoundTurn) -> set[str]:
+        if turn.round_id not in self._released:
+            context = None
+            if wants_extra_release(turn):
+                active = await self._active_tournaments()
+                fits = False
+                if allows_extra_release(ExtraReleaseContext(active_tournaments=active, next_task_fits_free_gpus=True)):
+                    # Every run of the task, against what the extra releases of other rounds took this cycle.
+                    next_task = turn.next_task
+                    fits = _claim_free_gpus(await self._free_gpus(), next_task.gpu_requirement, next_task.runs)
+                context = ExtraReleaseContext(active_tournaments=active, next_task_fits_free_gpus=fits)
+            self._released[turn.round_id] = released_task_ids(turn, context)
+            self.released_task_ids |= self._released[turn.round_id]
+        return self._released[turn.round_id]
+
+    async def _free_gpus(self) -> list[TrainerInfo]:
+        """The trainers' GPUs as the scheduler sees them, read once per cycle; extra releases claim from this copy."""
+        if self._trainers is None:
+            trainers = await tournament_sql.get_trainers(self._config.psql_db)
+            self._trainers = [trainer.model_copy(deep=True) for trainer in trainers]
+        return self._trainers
+
+    async def _active_tournaments(self) -> list[ActiveTournament]:
+        """Every tournament not completed or cancelled, with its boss round's turn when it is in one (its latest round is
+        the boss round). One whose boss round cannot be read counts as not in its boss round."""
+        if self._active is None:
+            psql_db = self._config.psql_db
+            tournaments = [
+                tournament
+                for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE)
+                for tournament in await tournament_sql.get_tournaments_with_status(status, psql_db)
+            ]
+            active = []
+            for tournament in tournaments:
+                rounds = await tournament_sql.get_tournament_rounds(tournament.tournament_id, psql_db)
+                latest = max(rounds, key=lambda round_data: round_data.round_number, default=None)
+                if latest is None or not latest.is_final_round:
+                    active.append(ActiveTournament(tournament_id=tournament.tournament_id, in_boss_round=False))
+                    continue
+                turn = await self._turn(tournament.tournament_id, latest.round_id)
+                active.append(
+                    ActiveTournament(
+                        tournament_id=tournament.tournament_id,
+                        in_boss_round=latest.round_id not in self._unreadable,
+                        turn=turn,
+                    )
+                )
+            self._active = active
+        return self._active
+
+
+def _claim_free_gpus(trainers: list[TrainerInfo], requirement: GpuRequirement, runs: int) -> bool:
+    """Whether ``runs`` jobs of ``requirement`` fit the free GPUs of ``trainers``, each placed as _check_suitable_gpus would
+    accept it (enough grouped GPUs of the type, high interconnect for a multi-GPU job). When they all fit, their GPUs are
+    marked taken in ``trainers``; otherwise ``trainers`` is left as it was."""
+    claimed: list[GPUInfo] = []
+    for _ in range(runs):
+        placement = None
+        for trainer in trainers:
+            gpu_ids = _trainer_has_sufficient_gpus(trainer.gpus, requirement)
+            if not gpu_ids:
+                continue
+            if requirement.gpu_count > 1 and cst.MULTI_GPU_REQUIRES_HIGH_INTERCONNECT and not _is_high_interconnect(
+                trainer.gpus, gpu_ids
+            ):
+                continue
+            placement = [gpu for gpu in trainer.gpus if gpu.gpu_id in gpu_ids]
+            break
+        if placement is None:
+            for gpu in claimed:
+                gpu.available = True
+            return False
+        for gpu in placement:
+            gpu.available = False
+        claimed.extend(placement)
+    return True
+
+
 def _is_quant_tournament_row(row_rank: int, task: AnyTypeRawTask) -> bool:
     """Whether a training row belongs to a quant tournament: a quant task, or an input seed task (an instruct task only a
     quant tournament has, and the rows whose rank is not the ordinary one)."""
@@ -873,9 +1034,10 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
 
     A miner row (any hotkey but the boss's) of a tournament is held until the boss is training every text seed of that
     tournament (BossSeedHold); the boss's rows, benchmark rows and the rows of other tournaments and of organic tasks are not.
+    A row of a boss round is held until its task's turn (BossRoundOrderHold).
 
-    Returns True when every row was held (seeds waiting to be trained, no calibration set, no reference yet, or raising
-    while checked), so the caller waits before fetching them again.
+    Returns True when every row was held (seeds waiting to be trained, a boss-round task waiting for its turn, no
+    calibration set, no reference yet, or raising while checked), so the caller waits before fetching them again.
     """
     n_rows = len(pending_training_tasks)
     # Track failed attempts for this scheduling session
@@ -886,8 +1048,10 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
     missing_calibration = []
     failing_quant_rows = []
     held_for_boss_seeds = []
+    held_for_their_turn = []
     waiting_for_image = []
     hold = BossSeedHold(config)
+    order = BossRoundOrderHold(config)
 
     # Rows are taken from the END of the list. Order them small input seed, large input seed, then every other row; the
     # rank is the task's, so every player's row on a task ties. The query returns newest first and the sort is stable, so
@@ -907,6 +1071,11 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
         ):
             task = oldest_task_training.task
             task_key = f"{task.task_id}_{oldest_task_training.hotkey}"
+
+            # Before the checks that can fail a row: a held row is left exactly as it is.
+            if await order.holds_in(oldest_task_training, tournament_id):
+                held_for_their_turn.append(pending_training_tasks.pop())
+                continue
 
             if oldest_task_training.n_training_attempts >= cst.MAX_TRAINING_ATTEMPTS:
                 logger.warning(
@@ -1001,6 +1170,9 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
 
         try:
             training_task = pending_training_tasks[-1]
+            if str(training_task.task.task_id) in order.released_task_ids and await _closed_meanwhile(training_task, config):
+                pending_training_tasks.pop()
+                continue
             tournament_id = await get_tournament_id_by_task_id(training_task.task.task_id, config.psql_db)
             with LogContext(task_id=str(training_task.task.task_id), hotkey=training_task.hotkey, tournament_id=tournament_id):
                 training_request = await _create_training_request(
@@ -1117,6 +1289,12 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
             f"tournament; not training yet: {awaiting}. They are checked again in the next cycle."
         )
 
+    if held_for_their_turn:
+        logger.info(
+            f"Held {len(held_for_their_turn)} boss-round training row(s) of round(s) {sorted(order.held_round_ids)} until "
+            f"their task's turn; they are checked again in the next cycle."
+        )
+
     if waiting_for_image:
         logger.info(
             f"Held {len(waiting_for_image)} training row(s) whose image is not built yet; they are checked again in the next "
@@ -1149,6 +1327,7 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
     logger.info(f"Completed scheduling cycle, {len(pending_training_tasks)} tasks remaining")
     held = (
         len(held_for_boss_seeds)
+        + len(held_for_their_turn)
         + len(missing_calibration)
         + len(waiting_for_reference)
         + len(failing_quant_rows)
