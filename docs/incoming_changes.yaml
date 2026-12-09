@@ -233,19 +233,25 @@ changes:
   - id: compression-sampled-nats-budget
     title: Varied quality budget per freeform task
     summary: >-
-      Each freeform compression task gets its own quality budget, drawn at random between 0.0 and 0.05 nats per
-      token above the reference model's loss. A task with a small budget asks for a near-lossless model; a task with
-      a large one rewards compressing further at a higher loss. The budget is in each task's published target.
+      Each freeform compression task gets its own quality budget instead of the fixed 0.04 nats per token: one of 0,
+      0.01, 0.02, 0.03, 0.04 or 0.05 above the reference loss. Every tournament has at least one task at 0; the
+      others are random, on any freeform task including the boss round. A submission is out above twice the budget
+      (above 0.01 for a budget of 0), and right at that line it counts as about 55 times its size on every task, as
+      at 0.08 today. What to do: read budget_nats, cap_nats and penalty_curvature_nats from each task's published
+      target instead of hard-coding 0.04 and 0.08, and make sure your pipeline lands well at every budget, including
+      0, where any extra loss is penalised. Details: PR #1514 (https://github.com/gradients-ai/G.O.D/pull/1514),
+      merging Friday 18 December.
     why: >-
-      Customers need compressed models at different quality levels. Varying the budget per task rewards pipelines
-      that land well at any quality level, not ones tuned to a single value.
+      Customers need compressed models at different quality levels, down to near-lossless. Varying the budget per
+      task rewards pipelines that land well at any quality level, not ones tuned to a single value.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2026-12-21
     miner_action: >-
-      Read the budget from each task's published target and make sure your pipeline lands correctly across the
-      whole range, including budgets close to zero.
-    prs: []
+      Read budget_nats, cap_nats and penalty_curvature_nats from each task's published target rather than
+      hard-coding 0.04 and 0.08, and make sure your pipeline lands correctly at every budget from 0 to 0.05,
+      including budget 0, where only (near-)lossless compression is unpenalised.
+    prs: [1514]
     docs: []
     shipped_on: null
 
