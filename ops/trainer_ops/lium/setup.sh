@@ -1,7 +1,7 @@
 #!/bin/bash
 # Set up and start a trainer on a Lium pod (a sysbox container: Docker runs inside it, systemd does not).
 # Idempotent, so it also serves as the pod's start command after a restart:
-#   bash /root/G.O.D/ops/trainer_ops/lium/setup.sh && sleep infinity
+#   bash /root/G.O.D/ops/trainer_ops/lium/setup.sh; sleep infinity
 # Needs .trainer.env in the repo root. TRAINER_PORT must be one of the pod's published internal ports (default 20000);
 # register the trainer with the validator as <ip>:<external port of TRAINER_PORT>.
 # Run as root from anywhere.

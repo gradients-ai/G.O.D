@@ -297,7 +297,7 @@ A Lium pod is a sysbox container: Docker runs inside it, but there is no systemd
 2. Run `TRAINER_PORT=<published internal port> bash ops/trainer_ops/lium/setup.sh` (default port `20000`). It installs the dependencies without `bootstrap.sh`, pulls the trainer images, starts `nv-hostengine` directly, deploys log shipping with `ops/compose/docker-compose.trainer-server.sysbox.yml` (which `task deploy-trainer-logs` adds by itself inside sysbox) and starts the trainer under pm2.
 3. Register `<ip>:<external port>`.
 
-`setup.sh` is idempotent, so `bash /root/G.O.D/ops/trainer_ops/lium/setup.sh && sleep infinity` can be the pod's start command; a restarted pod keeps only its volume, and the script reinstalls the rest. `ops/trainer_ops/lium/start.sh` restarts DCGM, log shipping and the trainer without reinstalling. `task trainer TRAINER_PORT=<port>` sets the port on any host.
+`setup.sh` is idempotent, so `bash /root/G.O.D/ops/trainer_ops/lium/setup.sh; sleep infinity` can be the pod's start command (`;`, so a failed setup leaves the pod up to debug). A restarted pod keeps only its volume: Docker images, the checkpoint and cache volumes and any running jobs are lost, and the script reinstalls the rest. `ops/trainer_ops/lium/start.sh` restarts DCGM, log shipping and the trainer without reinstalling. `task trainer TRAINER_PORT=<port>` (or `TRAINER_PORT` exported in the shell) sets the port on any host; `TRAINER_PORT` in `.trainer.env` is not read by `task trainer`.
 
 ### GPU monitor
 

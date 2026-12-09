@@ -228,7 +228,7 @@ tasks:
         if [ -z "$LOKI_ENDPOINT" ] || [ -z "$LOKI_PASSWORD" ]; then
           echo "ERROR: Missing required variables in .trainer.env:"
           echo "  LOKI_ENDPOINT=${LOKI_ENDPOINT:-<not set>}"
-          echo "  LOKI_PASSWORD=${LOKI_PASSWORD:-<not set>}"
+          if [ -n "$LOKI_PASSWORD" ]; then echo "  LOKI_PASSWORD=<set>"; else echo "  LOKI_PASSWORD=<not set>"; fi
           exit 1
         fi
 

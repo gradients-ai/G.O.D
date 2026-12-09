@@ -12,13 +12,16 @@ TRAINER_PORT="${TRAINER_PORT:-20000}"
 # Starts nv-hostengine directly when systemd is not PID 1.
 bash ops/trainer_ops/install_dcgm.sh || echo "lium start: DCGM unavailable; the trainer will use NVML health checks" >&2
 
-if grep -qE '^LOKI_PASSWORD=.' .trainer.env; then
-  task deploy-trainer-logs
-  chmod 600 .env.trainer-logs
+# Log shipping is best effort: a failure here must not keep the trainer down.
+if grep -qE '^LOKI_PASSWORD=.' .trainer.env && grep -qE '^LOKI_ENDPOINT=.' .trainer.env; then
+  if task deploy-trainer-logs; then
+    chmod 600 .env.trainer-logs
+  else
+    echo "lium start: log shipping failed to deploy; starting the trainer without it" >&2
+  fi
 else
-  echo "lium start: no LOKI_PASSWORD in .trainer.env, skipping log shipping" >&2
+  echo "lium start: LOKI_ENDPOINT or LOKI_PASSWORD missing in .trainer.env, skipping log shipping" >&2
 fi
 
 task trainer TRAINER_PORT="$TRAINER_PORT"
-pm2 save
 echo "lium start: trainer on port $TRAINER_PORT"
