@@ -13,6 +13,7 @@ Tests for the trainer service: job runtime, containers, cleanup, model prep and 
 | `test_dataset_and_anonymizer_flow.py` | Requested-dataset whitelist validation, field propagation and model anonymisation. |
 | `test_downloader_image_cache.py` | Image-model cache classification, validation and atomic replacement, without network. |
 | `test_gpu_blacklist.py` | Withdrawn GPUs stay out of availability and job starts for the life of the process. |
+| `test_model_prep_augmentation_args.py` | Model-prep container arguments for version 1 and version 2 augmentation configs. |
 | `test_gpu_dcgm.py` | Parsing of `dcgmi health` output. |
 | `test_gpu_health.py` | NVML fallback checks: ECC, NVLink and Xid. |
 | `test_gpu_monitor_startup.py` | The GPU monitor starts with the trainer app. |

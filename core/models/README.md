@@ -8,7 +8,7 @@ Pydantic models that cross runtime boundaries. Validator-only schemas live in `v
 | --- | --- |
 | `dataset_models.py` | Dataset format enums, dataset type schemas and image/text pair schemas. |
 | `image_models.py` | Image model type enum and FLUX checkpoint selection. |
-| `model_prep_models.py` | Baseline stats and augmentation schemas produced by model prep. |
+| `model_prep_models.py` | Augmentation config (single op or mixed ops) and calibration outcome, and baseline stats produced by model prep. |
 | `payload_models.py` | API payloads exchanged by miner, trainer and validator. |
 | `pvp_models.py` | Input and result models for player-versus-player environment evaluation. |
 | `quant_artifact_models.py` | Freeform decode request and result, the decoded model index and the miner-written `quant_manifest.json`. |

@@ -138,6 +138,10 @@ Every container receives these. The guides list the rest.
 
 The uploader reads only that output path. Task data paths are in the guides.
 
+### The starting model
+
+A text job's starting model may be an augmented copy of a public checkpoint: its weights are perturbed by a mix of operations calibrated to raise its initial loss. Do not assume the starting weights are a healthy checkpoint; recover from them, for example by choosing the learning rate from the model you are given.
+
 ### Deadline
 
 | Outcome | Result |
@@ -462,7 +466,7 @@ A miner eliminated at the round-2 duplicate review or by the code review is repl
 These lines are tournament policy. The automated checks are a floor, not the full definition of what is allowed.
 
 - Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows.
-- Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
+- Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Data derived from pretrained checkpoints, for example weight statistics, counts as pre-computed weights. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
 - Readable code. Nothing meant to hide how the method works.
 
 ### Your operational security

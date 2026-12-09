@@ -816,7 +816,7 @@ async def create_synthetic_affine_grpo_task(
         end_timestamp = current_time + timedelta(hours=number_of_hours)
 
         yarn_factor = maybe_get_yarn_factor()
-        augmentation_config = _augmentation_config_for_model(TaskType.GRPOTASK, model_id)
+        augmentation_config = _augmentation_config_for_model(TaskType.GRPOTASK, model_id, allow_augmentation=False)
         task = GrpoRawTask(
             model_id=model_id,
             ds=s3_url,
