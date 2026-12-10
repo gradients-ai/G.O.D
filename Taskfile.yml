@@ -195,7 +195,7 @@ tasks:
         export $(cat .vali.env | grep -v '^#' | xargs)
         echo "========================================="
         echo "Observability server started!"
-        echo "Grafana: http://127.0.0.1:3001 (this host only)"
+        echo "Grafana: http://$(hostname -I | awk '{print $1}' 2>/dev/null || echo ${OBSERVABILITY_DOMAIN}):3001"
         echo "Login: ${GRAFANA_TRAINING_USERNAME:-admin} / [password from .vali.env]"
         echo "========================================="
 
