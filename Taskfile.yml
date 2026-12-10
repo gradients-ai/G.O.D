@@ -175,7 +175,6 @@ tasks:
         OBSERVABILITY_DOMAIN=${OBSERVABILITY_DOMAIN}
         GRAFANA_TRAINING_USERNAME=${GRAFANA_TRAINING_USERNAME:-admin}
         GRAFANA_TRAINING_PASSWORD=${GRAFANA_TRAINING_PASSWORD}
-        GRAFANA_ANONYMOUS_ENABLED=${GRAFANA_ANONYMOUS_ENABLED:-true}
         LOKI_AUTH_ENABLED=false
         LOKI_USERNAME=${LOKI_USERNAME:-trainer}
         LOKI_PASSWORD=${LOKI_PASSWORD}
@@ -196,7 +195,7 @@ tasks:
         export $(cat .vali.env | grep -v '^#' | xargs)
         echo "========================================="
         echo "Observability server started!"
-        echo "Grafana: http://$(hostname -I | awk '{print $1}' 2>/dev/null || echo ${OBSERVABILITY_DOMAIN}):3001"
+        echo "Grafana: http://127.0.0.1:3001 (this host only)"
         echo "Login: ${GRAFANA_TRAINING_USERNAME:-admin} / [password from .vali.env]"
         echo "========================================="
 

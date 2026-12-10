@@ -324,10 +324,9 @@ task deploy-observability-server
 | --- | --- |
 | `OBSERVABILITY_DOMAIN` | Domain or IP of the server. Detected from the public IP when unset. |
 | `GRAFANA_TRAINING_USERNAME`, `GRAFANA_TRAINING_PASSWORD` | Grafana admin login. Required; there is no default. |
-| `GRAFANA_ANONYMOUS_ENABLED` | Default `true`. Set `false` to require a login. |
 | `LOKI_USERNAME`, `LOKI_PASSWORD` | Credentials the trainers push logs with. `LOKI_PASSWORD` is required. |
 
-Grafana listens on port `3001`. Loki itself is not published: `loki-gateway` (nginx, `ops/observability/nginx/nginx.conf`) serves port `3101` over plain HTTP, and
+Grafana listens on `127.0.0.1:3001` and requires that admin login. Loki itself is not published: `loki-gateway` (nginx, `ops/observability/nginx/nginx.conf`) serves port `3101` over plain HTTP, and
 
 - pushing logs (`POST /loki/api/v1/push`) needs `LOKI_USERNAME`/`LOKI_PASSWORD`;
 - anyone may read: `GET` on `query`, `query_range`, `labels`, `label/<name>/values`, `series`, `index/stats` and `tail`;

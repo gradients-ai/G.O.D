@@ -27,17 +27,14 @@ services:
     restart: always
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_TRAINING_USERNAME:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_TRAINING_PASSWORD:-changeme}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_TRAINING_PASSWORD:?Set GRAFANA_TRAINING_PASSWORD in .vali.env}
       GF_INSTALL_PLUGINS: redis-datasource
       GF_SERVER_HTTP_PORT: 3001
-      GF_SERVER_ROOT_URL: http://localhost:3001
-      GF_AUTH_ANONYMOUS_ENABLED: ${GRAFANA_ANONYMOUS_ENABLED:-false}
-      GF_AUTH_ANONYMOUS_ORG_NAME: "Main Org."
-      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_SERVER_ROOT_URL: http://127.0.0.1:3001
       GF_AUTH_BASIC_ENABLED: "true"
       GF_DATAPROXY_TIMEOUT: "30"
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     volumes:
       - ../observability/grafana-training-datasource.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
       - ../observability/grafana-training-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
@@ -111,7 +108,7 @@ services:
     volumes:
       - ../observability/vector/vector-validator.toml:/etc/vector/vector.toml:ro
     ports:
-      - "8689:8689"
+      - "127.0.0.1:8689:8689"
     depends_on:
       - loki
     healthcheck:

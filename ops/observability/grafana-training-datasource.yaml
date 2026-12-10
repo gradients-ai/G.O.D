@@ -8,7 +8,7 @@ datasources:
     url: http://loki-training:3100
     basicAuth: false
     isDefault: true
-    editable: true
+    editable: false
     jsonData:
       timeout: 30
       maxLines: 1000
@@ -19,7 +19,7 @@ datasources:
     url: http://prometheus-training:9090
     basicAuth: false
     isDefault: false
-    editable: true
+    editable: false
     jsonData:
       httpMethod: POST
       timeInterval: 30s
