@@ -9,6 +9,7 @@ import httpx
 from core.git import build_authenticated_git_url
 from core.git import git_subprocess_env
 from core.git import sanitize_git_text
+from core.git import validate_commit_hash
 from core.logging import get_logger
 from validator.tournament import constants as t_cst
 from validator.tournament.models import GitHubOwnerRepo
@@ -35,6 +36,7 @@ async def validate_repo_obfuscation(
         clone_url = build_authenticated_git_url(repo_url, github_token)
         cmd = [t_cst.OBFUSCATION_DETECTION_PATH, "--repo", clone_url]
         if commit_hash:
+            commit_hash = validate_commit_hash(commit_hash)
             cmd += ["--commit", commit_hash]
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=git_subprocess_env())
@@ -68,6 +70,8 @@ async def validate_repo_license(repo_url: str, github_token: str | None = None, 
         bool: True if repo has valid LICENSE and NOTICE files, False otherwise
     """
     try:
+        if commit_hash:
+            commit_hash = validate_commit_hash(commit_hash)
         with tempfile.TemporaryDirectory() as temp_dir:
             logger.info(f"Cloning repository {repo_url} for license validation")
             clone_url = build_authenticated_git_url(repo_url, github_token)
@@ -91,6 +95,7 @@ async def validate_repo_license(repo_url: str, github_token: str | None = None, 
                     capture_output=True,
                     text=True,
                     timeout=60,
+                    env=git_subprocess_env(),
                 )
                 if checkout_proc.returncode != 0:
                     sanitized_stderr = sanitize_git_text(checkout_proc.stderr, github_token)

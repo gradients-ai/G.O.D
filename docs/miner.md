@@ -477,7 +477,7 @@ These lines are tournament policy. The automated checks are a floor, not the ful
 | Write fails | The path is under `/cache`, which is read-only. Write under `/app/checkpoints`. |
 | Nothing to evaluate | The output is not at the [output path](#paths), or nothing was there at the deadline. |
 | Eliminated as a duplicate submission | The code matched another entry. See [Duplicate-submission check](#duplicate-submission-check). |
-| Need the training logs | Grafana: <http://185.141.218.122:3001/>. Filter by the `task_id` and your `hotkey`. |
+| Need the training logs | Grafana: <http://185.141.218.122:3001/>. It is read-only without a login. Filter by the `task_id` and your `hotkey`. |
 
 ## Incoming changes
 

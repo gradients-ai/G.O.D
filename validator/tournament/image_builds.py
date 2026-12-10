@@ -22,6 +22,7 @@ Every IMAGE_BUILD_* setting is required. Without them no image is built and tour
 import asyncio
 import hashlib
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -34,7 +35,10 @@ from core.constants.docker import IMAGE_DOCKERFILE_PATHS
 from core.constants.docker import IMAGE_TOOLKIT_DOCKERFILE_PATHS
 from core.constants.docker import TEXT_DOCKERFILE_PATHS
 from core.git import build_authenticated_git_url
+from core.git import git_subprocess_env
 from core.git import sanitize_git_text
+from core.git import validate_commit_hash
+from core.git import validate_github_repo_url
 from core.logging import get_logger
 from core.models.image_models import ImageModelType
 from core.models.task_models import TaskType
@@ -60,6 +64,8 @@ HTTP_TIMEOUT_SECONDS = 30
 BUILD_DEADLINE_SECONDS = 4 * 3600
 UNTRACKED_SCOPE = "untracked"
 SNAPSHOT_BRANCH_PREFIX = "t/"
+# Scope and source are path segments of a git ref. Reject option-like names and anything git treats specially.
+_SNAPSHOT_BRANCH_PATTERN = re.compile(r"t/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 REGISTRY_REPOSITORY = "god/trainers"
 WOODPECKER_CONFIG_PATHS = (".woodpecker.yml", ".woodpecker.yaml", ".woodpecker")
 
@@ -156,10 +162,33 @@ class SnapshotError(RuntimeError):
     pass
 
 
+def _git_env() -> dict[str, str]:
+    """The few host variables git needs, with https as the only allowed remote protocol.
+
+    The empty config is a normal file. Git rewrites its global config by replacing the file, so this must not be a device node.
+    """
+    empty = os.path.join(tempfile.gettempdir(), "god-empty-gitconfig")
+    if not os.path.exists(empty):
+        with open(empty, "a"):
+            pass
+    kept = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if key in os.environ}
+    kept.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=empty)
+    return git_subprocess_env(kept)
+
+
+def _check_snapshot_branch(branch: str) -> None:
+    if not _SNAPSHOT_BRANCH_PATTERN.fullmatch(branch) or ".." in branch or "@{" in branch:
+        raise SnapshotError(f"refusing snapshot branch {branch!r}")
+
+
 def _git(args: list[str], cwd: str, *secrets: str | None) -> str:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     proc = subprocess.run(
-        ["git", "-c", "credential.helper=", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS
+        ["git", "-c", "credential.helper=", *args],
+        cwd=cwd,
+        env=_git_env(),
+        capture_output=True,
+        text=True,
+        timeout=GIT_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0:
         raise SnapshotError(sanitize_git_text(f"git {args[0]} failed: {proc.stderr.strip()[-500:]}", *secrets))
@@ -171,10 +200,21 @@ def snapshot_submission(
 ) -> dict[TrainerImageVariant, str | None]:
     """Copy the tree at `commit` (the default branch when None) to `branch` of the snapshot repo, as a single commit
     without history. Returns the first Dockerfile found for each variant (None: the repository has none)."""
+    try:
+        repo = validate_github_repo_url(repo)
+        if commit is not None:
+            commit = validate_commit_hash(commit)
+    except ValueError as e:
+        raise SnapshotError(str(e)) from e
+    _check_snapshot_branch(branch)
     with tempfile.TemporaryDirectory(prefix="god-snapshot-") as work:
         secrets = (github_token, settings.snapshot_token)
         _git(["init", "-q"], work)
-        _git(["fetch", "-q", "--depth", "1", build_authenticated_git_url(repo, github_token), commit or "HEAD"], work, *secrets)
+        _git(
+            ["fetch", "-q", "--depth", "1", "--", build_authenticated_git_url(repo, github_token), commit or "HEAD"],
+            work,
+            *secrets,
+        )
         # Drop any Woodpecker config: the snapshot repo runs only our recipe, never one from a submission.
         _git(["read-tree", "FETCH_HEAD"], work)
         _git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *WOODPECKER_CONFIG_PATHS], work)
@@ -188,6 +228,7 @@ def snapshot_submission(
 
 
 def delete_snapshot_branch(branch: str, settings: ImageBuildSettings) -> None:
+    _check_snapshot_branch(branch)
     with tempfile.TemporaryDirectory(prefix="god-snapshot-") as work:
         _git(["init", "-q"], work)  # git push needs a repository, even to only delete a remote branch
         target = build_authenticated_git_url(settings.snapshot_repo, settings.snapshot_token)

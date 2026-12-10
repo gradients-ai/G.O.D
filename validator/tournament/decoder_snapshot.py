@@ -38,6 +38,7 @@ from core.constants.quant import DECODER_MAX_XZ_BYTES
 from core.git import GIT_ALLOWED_PROTOCOL_ENV
 from core.git import build_authenticated_git_url
 from core.git import sanitize_git_text
+from core.git import validate_commit_hash
 from core.logging import get_logger
 from validator.infrastructure.minio_client import async_minio_client
 
@@ -125,7 +126,15 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _commit(commit_hash: str) -> str:
+    try:
+        return validate_commit_hash(commit_hash)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from e
+
+
 def clone_at_commit(repo_url: str, commit_hash: str, github_token: str | None, dest: Path) -> None:
+    commit_hash = _commit(commit_hash)
     clone_url = build_authenticated_git_url(repo_url, github_token)
     clone_proc = _run(
         ["git", "clone", "--quiet", "--", clone_url, str(dest)],
@@ -138,7 +147,10 @@ def clone_at_commit(repo_url: str, commit_hash: str, github_token: str | None, d
         raise RuntimeError(f"Failed to clone {repo_url}: {sanitize_git_text(clone_proc.stderr, github_token)}")
 
     checkout_proc = _run(
-        ["git", "-C", str(dest), "checkout", "--quiet", commit_hash], capture_output=True, text=True, env=_git_env()
+        ["git", "-C", str(dest), "checkout", "--quiet", commit_hash],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
     )
     if checkout_proc.returncode != 0:
         raise RuntimeError(
@@ -148,6 +160,7 @@ def clone_at_commit(repo_url: str, commit_hash: str, github_token: str | None, d
 
 def archive_decoder_dir(repo_dir: Path, commit_hash: str, out_tar: Path) -> None:
     """Write the canonical tar of decoder/ at commit_hash to out_tar."""
+    commit_hash = _commit(commit_hash)
     args = ["git", "-C", str(repo_dir), "archive", f"--format={GIT_ARCHIVE_FORMAT}", commit_hash, f"{DECODER_DIR_NAME}/"]
     with open(out_tar, "wb") as f:
         proc = _run(args, stdout=f, stderr=subprocess.PIPE, env=_git_env())
@@ -162,6 +175,7 @@ def archive_decoder_dir(repo_dir: Path, commit_hash: str, out_tar: Path) -> None
 
 def decoder_tree_sha(repo_dir: Path, commit_hash: str) -> str:
     """Git tree id of decoder/ at commit_hash: content only, so it survives a squash into an orphan commit."""
+    commit_hash = _commit(commit_hash)
     proc = _run(
         ["git", "-C", str(repo_dir), "rev-parse", f"{commit_hash}:{DECODER_DIR_NAME}"],
         capture_output=True,

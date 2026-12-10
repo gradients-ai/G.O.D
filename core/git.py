@@ -6,9 +6,17 @@ from urllib.parse import urlunsplit
 
 
 GITHUB_REPO_URL_PATTERN = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(\.git)?/?$")
+COMMIT_HASH_PATTERN = re.compile(r"[0-9a-f]{40}")
 
 # Only https remotes: set on every git subprocess that clones or fetches a repository URL.
 GIT_ALLOWED_PROTOCOL_ENV = {"GIT_ALLOW_PROTOCOL": "https"}
+
+
+def validate_commit_hash(commit_hash: str) -> str:
+    """The commit lowercased if it is a 40-character hex SHA; ValueError otherwise."""
+    if not isinstance(commit_hash, str) or not COMMIT_HASH_PATTERN.fullmatch(commit_hash.lower()):
+        raise ValueError("commit_hash must be a 40-character hex SHA")
+    return commit_hash.lower()
 
 
 def validate_github_repo_url(repo_url: str) -> str:

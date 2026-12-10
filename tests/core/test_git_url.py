@@ -4,6 +4,7 @@ from pydantic import ValidationError
 from core.git import build_authenticated_git_url
 from core.git import git_subprocess_env
 from core.git import sanitize_git_text
+from core.git import validate_commit_hash
 from core.git import validate_github_repo_url
 from core.models.payload_models import TrainerProxyRequest
 from core.models.payload_models import TrainingRepoResponse
@@ -87,6 +88,13 @@ def test_trainer_request_rejects_a_non_github_repo():
     TrainerProxyRequest.model_validate({**payload, "github_repo": "https://github.com/o/r"})
     with pytest.raises(ValidationError):
         TrainerProxyRequest.model_validate({**payload, "github_repo": "ext::sh -c id"})
+
+
+def test_commit_hash_must_be_40_hex_characters():
+    assert validate_commit_hash("AB" * 20) == "ab" * 20
+    for commit in ("", "abc", "g" * 40, "ab" * 20 + "\n", "-" + "a" * 39):
+        with pytest.raises(ValueError):
+            validate_commit_hash(commit)
 
 
 def test_git_subprocess_env_allows_only_https():
