@@ -7,6 +7,7 @@ Pydantic models that cross runtime boundaries. Validator-only schemas live in `v
 | Path | Purpose |
 | --- | --- |
 | `dataset_models.py` | Dataset format enums, dataset type schemas and image/text pair schemas. |
+| `grpo_eval_models.py` | The `grpo` report block of a GRPO absolute-scoring result and its generation settings. Pydantic only. |
 | `image_models.py` | Image model type enum and FLUX checkpoint selection. |
 | `model_prep_models.py` | Augmentation config (single op or mixed ops) and calibration outcome, and baseline stats produced by model prep. |
 | `payload_models.py` | API payloads exchanged by miner, trainer and validator. |

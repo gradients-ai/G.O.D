@@ -3,15 +3,18 @@ the boss.
 
 Pure functions and models only. The seven tasks are the task of each of rounds 1-3 and the four tasks of the boss round.
 Each head-to-head is a win or a non-win; a non-win is within the smaller allowance (strictly better than the boss), within the
-larger allowance (level with the boss, or worse by at most CROWN_LARGER_ALLOWANCE) or beyond both (worse by more). Only what
-a win is depends on the task (text_head_to_head, image_head_to_head, freeform_head_to_head, fixed_head_to_head); the non-win
-bands are the same (non_win_outcome). The challenger is crowned when it has at most CROWN_MAX_NON_WINS non-wins, every non-win
-is within the larger allowance and, with two non-wins, at least one is within the smaller allowance (crown_verdict). With all
-seven decided that is: six wins and a seventh within the larger allowance, or five wins, one non-win within the smaller
-allowance and the other within the larger one.
+larger allowance (level with the boss, or worse by at most CROWN_LARGER_ALLOWANCE) or beyond both (worse by more). What a win
+is depends on the task (text_head_to_head, image_head_to_head, freeform_head_to_head, fixed_head_to_head, grpo_head_to_head);
+the non-win bands are the same (non_win_outcome), except on an absolutely scored GRPO task, where a non-win is beyond only when
+the boss passes the paired test against the challenger, or, unpaired, when the challenger trails by more than
+GRPO_CROWN_UNPAIRABLE_ALLOWANCE points of score (grpo_head_to_head). The challenger is crowned when it has at most
+CROWN_MAX_NON_WINS non-wins, every non-win is within the larger allowance and, with two non-wins, at least one is within the
+smaller allowance (crown_verdict). With all seven decided that is: six wins and a seventh within the larger allowance, or five
+wins, one non-win within the smaller allowance and the other within the larger one.
 """
 
 import math
+from typing import Literal
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -31,12 +34,13 @@ class HeadToHead(BaseModel):
     ``paired`` is the paired per-example comparison the decision used, None where the task type has none or it could not be
     made.
 
-    ``boss_score`` and ``challenger_score`` are the compared scalars: the adjusted loss (higher is better for GRPO) on a text
-    or fixed task, the weighted loss on an image task, the effective bytes on a freeform task; None for a side with no valid
-    result. ``deficit`` is how far the challenger trails the boss relative to the boss's value (0.0 when level, ahead or a
-    win, infinite when it cannot be measured); None only on a result that has no comparison to measure. ``improvement`` is
-    how much better the challenger is, as a fraction of the boss's value (negative when behind); None when it cannot be
-    measured.
+    ``boss_score`` and ``challenger_score`` are the compared scalars: the adjusted loss on a text or fixed task (on a GRPO
+    task the score, higher is better; scored absolutely it is the mean reward in [0, 1]), the weighted loss on an image task,
+    the effective bytes on a freeform task; None for a side with no valid result. ``deficit`` is how far the challenger trails
+    the boss (0.0 when level, ahead or a win, infinite when it cannot be measured); None only on a result that has no
+    comparison to measure. ``improvement`` is how much better the challenger is (negative when behind); None when it cannot be
+    measured. Both are in ``deficit_unit``: ``relative`` to the boss's value, or, on an absolutely scored GRPO task
+    (grpo_head_to_head), ``points`` of score as an absolute difference (0.01 is one point).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -51,14 +55,19 @@ class HeadToHead(BaseModel):
     improvement: float | None = None
     reason: str = ""
     paired: PairedLossComparison | None = None
+    deficit_unit: Literal["relative", "points"] = "relative"
 
     @property
     def is_win(self) -> bool:
         return self.outcome == HeadToHeadOutcome.WIN
 
     def describe(self) -> str:
-        measured = "" if self.improvement is None else f", challenger {self.improvement * 100:+.3f}% vs the boss"
-        deficit = "" if self.deficit is None or self.is_win else f", deficit {_percent(self.deficit)}"
+        if self.deficit_unit == "points":
+            measured = "" if self.improvement is None else f", challenger {self.improvement * 100:+.2f} points vs the boss"
+            deficit = "" if self.deficit is None or self.is_win else f", deficit {_points(self.deficit)}"
+        else:
+            measured = "" if self.improvement is None else f", challenger {self.improvement * 100:+.3f}% vs the boss"
+            deficit = "" if self.deficit is None or self.is_win else f", deficit {_percent(self.deficit)}"
         return f"{self.outcome.value}{deficit}{measured}: {self.reason}"
 
 
@@ -95,14 +104,12 @@ def is_valid_score(score: float | None) -> bool:
     return score is not None and math.isfinite(score)
 
 
-def is_text_big_task(task_type: TaskType) -> bool:
-    """The big task of a seeded text boss round is its only instruct task: the continuous seed is a chat task and the
-    others are GRPO and DPO."""
-    return task_type == TaskType.INSTRUCTTEXTTASK
-
-
 def _percent(value: float) -> str:
     return "unbounded" if math.isinf(value) else f"{value * 100:.3f}%"
+
+
+def _points(value: float) -> str:
+    return "unbounded" if math.isinf(value) else f"{value * 100:.2f} points"
 
 
 def _within(value: float, allowance: float) -> bool:
@@ -168,7 +175,8 @@ def scalar_head_to_head(
     example (is_unpairable), means the per-example vectors were missing or could not be paired: the boss keeps the task. A
     non-win is banded on the score alone (non_win_outcome): within the smaller allowance when the score is strictly better than
     the boss's, within the larger one when level or worse by at most CROWN_LARGER_ALLOWANCE, beyond both otherwise. A type
-    without per-example losses (GRPO, image) is decided on the scalar alone.
+    without per-example losses (image, and a GRPO task scored within its batch) is decided on the scalar alone; an absolutely
+    scored GRPO task is decided by grpo_head_to_head instead.
     """
     fields = dict(
         task_id=str(task_id), label=label, task_type=task_type, boss_score=boss_score, challenger_score=challenger_score
@@ -221,10 +229,77 @@ def text_head_to_head(
     challenger_score: float | None,
     paired: PairedLossComparison | None = None,
 ) -> HeadToHead:
-    """Decide one text task: scalar_head_to_head with TEXT_CROWN_WIN_MARGIN."""
+    """Decide one text task: scalar_head_to_head with TEXT_CROWN_WIN_MARGIN. Not for an absolutely scored GRPO task, which
+    grpo_head_to_head decides."""
     return scalar_head_to_head(
         task_id, label, task_type, boss_score, challenger_score, t_cst.TEXT_CROWN_WIN_MARGIN, paired=paired
     )
+
+
+def grpo_head_to_head(
+    task_id: str,
+    label: str,
+    boss_score: float | None,
+    challenger_score: float | None,
+    paired: PairedLossComparison | None,
+    boss_takes_paired_test: bool,
+) -> HeadToHead:
+    """Decide one absolutely scored GRPO task: the score is the mean reward in [0, 1], higher is better.
+
+    A challenger with no valid score: beyond both allowances. A boss with no valid score while the challenger has one: a win.
+    With both valid, a win when ``paired`` (thresholds.PASS_RATE_RULE on the per-prompt results) is a comparison the
+    challenger won: a mean gap of at least GRPO_CROWN_MIN_MEAN_GAP with a GRPO_CROWN_BOOTSTRAP_CONFIDENCE lower bound above
+    zero. A non-win with a paired comparison is beyond both allowances when the boss passes the same test with the sides
+    swapped (``boss_takes_paired_test``), else within the smaller allowance when the challenger's score is strictly higher
+    and within the larger one otherwise. ``paired`` None, or a comparison with no comparable example (is_unpairable), is never
+    a win: within the smaller allowance when the challenger's score is strictly higher, within the larger one when it trails
+    by at most GRPO_CROWN_UNPAIRABLE_ALLOWANCE (exactly on it counts), beyond both when it trails by more. ``deficit`` and
+    ``improvement`` are absolute differences of score (deficit_unit ``points``).
+    """
+    fields = dict(
+        task_id=str(task_id),
+        label=label,
+        task_type=TaskType.GRPOTASK,
+        boss_score=boss_score,
+        challenger_score=challenger_score,
+        deficit_unit="points",
+    )
+    if not is_valid_score(challenger_score):
+        return HeadToHead(**fields, outcome=HeadToHeadOutcome.BEYOND, deficit=math.inf, reason="no valid challenger result")
+    if not is_valid_score(boss_score):
+        return HeadToHead(
+            **fields, outcome=HeadToHeadOutcome.WIN, deficit=0.0, reason="no valid boss result, the challenger takes it"
+        )
+
+    improvement = challenger_score - boss_score
+    deficit = max(0.0, -improvement)
+    strictly_higher = challenger_score > boss_score
+    if is_unpairable(paired):
+        allowance = t_cst.GRPO_CROWN_UNPAIRABLE_ALLOWANCE
+        if strictly_higher:
+            outcome = HeadToHeadOutcome.WITHIN_SMALLER
+        elif _within(deficit, allowance):
+            outcome = HeadToHeadOutcome.WITHIN_LARGER
+        else:
+            outcome = HeadToHeadOutcome.BEYOND
+        reason = f"no pairable per-prompt results, never a win; banded on the score with a {_points(allowance)} allowance"
+        return HeadToHead(**fields, outcome=outcome, deficit=deficit, improvement=improvement, reason=reason, paired=paired)
+
+    if paired.challenger_won and not paired.is_draw:
+        return HeadToHead(
+            **fields,
+            outcome=HeadToHeadOutcome.WIN,
+            deficit=0.0,
+            improvement=improvement,
+            reason=f"paired test passed ({paired.reason})",
+            paired=paired,
+        )
+    if boss_takes_paired_test:
+        outcome, reason = HeadToHeadOutcome.BEYOND, f"the boss takes it on the paired test ({paired.reason})"
+    else:
+        outcome = HeadToHeadOutcome.WITHIN_SMALLER if strictly_higher else HeadToHeadOutcome.WITHIN_LARGER
+        reason = f"paired test not passed by either side ({paired.reason})"
+    return HeadToHead(**fields, outcome=outcome, deficit=deficit, improvement=improvement, reason=reason, paired=paired)
 
 
 def image_head_to_head(task_id: str, label: str, boss_score: float | None, challenger_score: float | None) -> HeadToHead:

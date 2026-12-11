@@ -34,7 +34,7 @@ from validator.tournament import tournament_manager
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
 from validator.tournament.models import QUANT_ROUND_SEED_ROLES
-from validator.tournament.models import TEXT_ROUND_SEED_ROLES
+from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentData
@@ -231,7 +231,7 @@ def env(monkeypatch):
     monkeypatch.setattr(tournament_sql, "get_tournament_training_repo_and_commit", AsyncMock(return_value=PINNED))
 
     async def get_task(task_id, _db, connection=None):
-        return tasks.get(task_id)
+        return tasks.get(task_id) or tasks.get(UUID(str(task_id)))
 
     async def nodes_assigned(task_id, _db):
         return [SimpleNamespace(hotkey=hotkey) for hotkey in assigned.get(str(task_id), [])]
@@ -469,7 +469,11 @@ class TestHoursRouting:
     @pytest.mark.parametrize(
         ("role", "non_boss", "boss"),
         [
-            (role, role in INPUT_SEED_ROLES | TEXT_ROUND_SEED_ROLES | QUANT_ROUND_SEED_ROLES, role in ANY_BOSS_ROUND_SEED_ROLES)
+            (
+                role,
+                role in INPUT_SEED_ROLES | TEXT_INSTRUCT_SEED_ROLES | QUANT_ROUND_SEED_ROLES,
+                role in ANY_BOSS_ROUND_SEED_ROLES,
+            )
             for role in SeedRole
         ],
     )

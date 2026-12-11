@@ -6,6 +6,7 @@ Query functions for the validator database, one module per domain. Table and col
 
 | Path | Purpose |
 | --- | --- |
+| `affine_grpo.py` | The content-service build each Affine GRPO task was made from (`affine_grpo_task_builds`). |
 | `auditing.py` | Task history and audit detail queries, and the latest scores URL. |
 | `benchmark_tasks.py` | Benchmark root tasks, their copies and timelines. |
 | `calibration.py` | Dataset rows already used in a calibration set (`dataset_calibration_rows`). |

@@ -63,7 +63,7 @@ def _task(cls=QuantFreeformRawTask, carve=True, label="chunk-7", **overrides):
 def seams(monkeypatch):
     state = SimpleNamespace(train=_rows(0, N_TRAIN), test=_rows(N_TRAIN, N_TEST), uploads={}, record_calls=[])
 
-    async def download(name, file_format, max_file_size_bytes=None):
+    async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
         return Dataset.from_list(state.train if name == TRAIN_URL else state.test)
 
     async def upload(path, bucket, object_name):

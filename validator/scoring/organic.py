@@ -7,6 +7,7 @@ evaluation path (see ``load_eval_pair_state_for_models``).
 
 import math
 
+import validator.evaluation.constants as vcst
 import validator.lifecycle.constants as lifecycle_cst
 from core.models.payload_models import EvaluationResultImage
 from core.models.task_models import TaskType
@@ -14,6 +15,7 @@ from validator.scoring.tasks import _calculate_weighted_loss_for_image_eval
 from validator.scoring.tasks import _evaluate_submissions
 from validator.scoring.tasks import _get_dataset_type
 from validator.tasks.models import AnyTypeRawTask
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.requests import get_model_num_params
 
 
@@ -25,6 +27,9 @@ _PARAMETER_MULTIPLIERS = {
 
 
 def organic_eval_gpu_count(task: AnyTypeRawTask) -> int:
+    """As lifecycle.tasks.compute_required_gpus: a GRPO task scored per model gets GRPO_EVAL_GPU_COUNT."""
+    if is_absolutely_scored_grpo(task):
+        return vcst.GRPO_EVAL_GPU_COUNT
     num_params = task.model_params_count or get_model_num_params(task.model_id)
     if not num_params:
         return 1
@@ -39,12 +44,15 @@ def organic_eval_gpu_count(task: AnyTypeRawTask) -> int:
 async def evaluate_organic_repo(task: AnyTypeRawTask, repo: str, num_gpus: int | None = None) -> dict:
     """Evaluate one trained repository against the task's held-out test split.
 
-    Raises when evaluation fails or the repository is not a finetune of the base model.
+    Raises when evaluation fails or the repository is not a finetune of the base model. num_gpus overrides the task's GPU
+    count, except for a GRPO task scored per model: its evaluation layout is GRPO_EVAL_GPU_COUNT engines, always.
     """
+    if is_absolutely_scored_grpo(task) or not num_gpus:
+        num_gpus = organic_eval_gpu_count(task)
     results = await _evaluate_submissions(
         task,
         [repo],
-        num_gpus or organic_eval_gpu_count(task),
+        num_gpus,
         _get_dataset_type(task),
         config=None,
     )

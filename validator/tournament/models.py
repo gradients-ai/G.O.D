@@ -419,12 +419,19 @@ class PvPIndividualEnvScore(BaseModel):
     score: float
 
 
+# What the gaps of a paired comparison are measured in: nats of log-likelihood loss, or points of a GRPO score in [0, 1]
+# (1 - each prompt's mean sample score per side, so a gap of 0.01 is one point).
+PairedTestUnit = Literal["nats", "pass_rate"]
+
+
 class PairedExampleWins(BaseModel):
     """How a two-way task split example by example, for the two competitors that were scored on it.
 
     Reporting only - the winner is decided in round_results.py. Null on tasks with no stored
-    per-example vectors, which is every task before the paired rollout and every task type outside
-    PAIRED_BOSS_ROUND_TASK_TYPES, so consumers must keep their mean-loss view for those.
+    per-example vectors, which is every task before the paired rollout, every GRPO task scored within
+    its batch and every task type outside PAIRED_BOSS_ROUND_TASK_TYPES, QUANT_PAIRED_TASK_TYPES and
+    GRPO_PAIRED_TASK_TYPES, so consumers must keep their mean-loss view for those. ``deadzone_nats``
+    is in ``unit``: points of score on a GRPO task, whose dead zone is 0.
     """
 
     hotkey_a: str
@@ -434,6 +441,7 @@ class PairedExampleWins(BaseModel):
     ties: int  # examples inside the dead zone, won by neither
     n_examples: int
     deadzone_nats: float
+    unit: PairedTestUnit = "nats"
 
 
 class TournamentRoundResult(BaseModel):
@@ -538,11 +546,37 @@ class TournamentResultsWithWinners(BaseModel):
     boss_head_to_heads: list[BossHeadToHeadRecord] = Field(default_factory=list)
 
 
+class PairedTestRule(BaseModel):
+    """The bars of a paired per-example comparison (thresholds.compare_paired_losses).
+
+    ``deadzone``: an example is decided only when the gap exceeds it either way. ``min_win_rate``: the challenger must win
+    this share of decided examples at the bootstrap lower bound; None for no win-rate test. ``min_mean_gap``: the floor on
+    the mean gap over every comparable example, scaled up to BOSS_ROUND_WIN_MARGIN of the boss's mean loss when
+    ``gap_floor_scales_with_boss_mean``. ``mean_gap_test``: ``lower_bound_at_least_floor`` asks the bootstrap lower bound of
+    the mean gap to reach the floor; ``point_at_least_floor_and_bound_positive`` asks the point estimate to reach it (exactly
+    on it counts, despite float rounding) and the lower bound to be above zero. ``confidence``: the one-sided bootstrap
+    confidence. ``unit``: what the gaps, the dead zone and the floor are measured in.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deadzone: float
+    min_win_rate: float | None
+    min_mean_gap: float
+    gap_floor_scales_with_boss_mean: bool
+    mean_gap_test: Literal["lower_bound_at_least_floor", "point_at_least_floor_and_bound_positive"]
+    confidence: float
+    unit: PairedTestUnit
+
+
 class PairedLossComparison(BaseModel):
     """Outcome of comparing boss and challenger example by example on the same held-out set.
 
     Recorded on every boss-round task whether the challenger won or lost — the observed win rate
     is the data needed to calibrate BOSS_ROUND_MIN_WIN_RATE against real matchups.
+
+    The ``*_nats`` fields are in ``unit``: nats of loss, or, for ``pass_rate`` (a GRPO task), points of score as a fraction
+    of 1 (0.01 is one point). A rule with no win-rate test reports ``required_win_rate`` 0.0, a bar every win rate meets.
     """
 
     n_examples: int
@@ -566,6 +600,7 @@ class PairedLossComparison(BaseModel):
     required_mean_gap_nats: float
     # The per-example tie dead zone the verdict was judged with.
     deadzone_nats: float
+    unit: PairedTestUnit = "nats"
 
 
 class BossComparison(BaseModel):
@@ -710,8 +745,8 @@ class RoundOutcome(BaseModel):
     # Seeded text boss round only: stage 1 is scored and the challenger can still be crowned, so the round needs its big
     # task before it can be resolved. The caller creates it and returns the round to PENDING.
     needs_text_big_task: bool = False
-    # Planned image boss round only: crown tasks on which both sides trained and neither has a valid result. The round is held
-    # and an alert is sent; it resolves on its own once the evaluation results exist.
+    # Planned image or seeded text boss round: crown tasks on which both sides trained and neither has a valid result. The
+    # round is held and an alert is sent; it resolves on its own once the evaluation results exist.
     evaluation_fault_task_ids: list[str] = Field(default_factory=list)
 
     @property
@@ -1311,7 +1346,7 @@ class SeedRole(str, Enum):
             SeedRole.BOSS_CONTINUOUS_FIXED: "Continuous model fixed",
             SeedRole.TEXT_R1: "Text R1",
             SeedRole.TEXT_R2: "Text R2",
-            SeedRole.TEXT_R3: "Text R3",
+            SeedRole.TEXT_R3: "Text medium instruct",
             SeedRole.TEXT_CONTINUOUS: "Text continuous",
             SeedRole.BOSS_R2_FREEFORM: "R2 model freeform",
             SeedRole.BOSS_R2_FIXED: "R2 model fixed",
@@ -1467,12 +1502,16 @@ BOSS_INSTRUCT_SEED_ROLES = frozenset({SeedRole.BOSS_INSTRUCT, SeedRole.BOSS_CONT
 # cannot change the boss's code.
 BOSS_COMPRESSION_SEED_ROLES = BOSS_ROUND_SEED_ROLES
 ANY_BOSS_COMPRESSION_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES - BOSS_INSTRUCT_SEED_ROLES
-# The text tournament's seeds: the instruct task of each of rounds 1-3 and the continuous-SFT task of the boss round. All are
-# trained by the boss at tournament start and attached to their round later.
-TEXT_ROUND_SEED_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2, SeedRole.TEXT_R3})
-TEXT_SEED_ROLES = TEXT_ROUND_SEED_ROLES | {SeedRole.TEXT_CONTINUOUS}
+# The text tournament's instruct seeds: each draws its own model from its size band (TEXT_SEED_SIZE_B) and its own dataset.
+# text_r1 and text_r2 are the tasks of rounds 1 and 2; text_r3 is the medium (4-8B) instruct task of the boss round. Each
+# counts as a non-boss task for the hours cap wherever it is played.
+TEXT_INSTRUCT_SEED_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2, SeedRole.TEXT_R3})
+# Every text seed: the three instruct seeds and the continuous-SFT task of the boss round. They are the tasks whose boss
+# model a compression tournament compresses (QUANT_SLOT_SPECS), which is why the boss trains them at tournament start; each
+# is attached to its round later. Round 3's GRPO task is not a seed: the round creates it and the boss trains it there.
+TEXT_SEED_ROLES = TEXT_INSTRUCT_SEED_ROLES | {SeedRole.TEXT_CONTINUOUS}
 # Seeds a round attaches by registering the seed task itself in the round's group or pair: a prep failure after attach is
-# redrawn and the replacement takes the attached task's place (replace_seed).
+# replaced and the replacement takes the attached task's place (replace_seed).
 SWAPPED_SEED_ROLES = TEXT_SEED_ROLES | QUANT_ROUND_SEED_ROLES
 # Every role whose task is attached to a round after it was created: its finalisation is held until it is attached.
 ATTACHED_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES | TEXT_SEED_ROLES | QUANT_ROUND_SEED_ROLES
@@ -1500,12 +1539,18 @@ class TournamentRoundRanks(BaseModel):
 
 
 class TextRoundSpec(BaseModel):
-    """One miner round of a seeded text tournament: the seed task every entrant plays, its size band and the cut after it."""
+    """One miner round of a seeded text tournament: the task every entrant plays and the cut after it.
+
+    seed_role is the seed the round attaches as its task. None for a round that has no seed: it creates the GRPO task when
+    it starts and the boss trains it alongside the round's miners (round 3: task_creator.create_text_round_grpo_task).
+
+    round_task_top, when set, limits who may advance to the miners placed in that many top places on the round's own task
+    (with a valid result there); average rank over every round played so far then orders them as usual. None: no limit."""
 
     round_number: int
-    seed_role: SeedRole
-    model_size_b: tuple[float, float]
+    seed_role: SeedRole | None
     advance: int
+    round_task_top: int | None = Field(default=None, ge=1)
 
 
 ImageTaskSpec = tuple[ImageModelType, ImageTrainingMode]

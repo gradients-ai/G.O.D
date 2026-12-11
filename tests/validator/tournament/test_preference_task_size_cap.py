@@ -68,6 +68,8 @@ async def test_boss_round_preference_tasks_draw_from_the_capped_pool(sizes, monk
     monkeypatch.setattr(task_creator, "_get_existing_tasks", AsyncMock(return_value=[continuous]))
     monkeypatch.setattr(task_creator.t_cst, "is_continuous_sft_task", lambda task: task.task_id == "cont")
     monkeypatch.setattr(task_creator.seeds_sql, "get_seed_task_by_task_id", AsyncMock(return_value=None))
+    # round 3 played the text_r3 seed: the boss round draws both preference tasks, GRPO and DPO
+    monkeypatch.setattr(task_creator, "round_three_played_grpo", AsyncMock(return_value=False))
     created = AsyncMock(side_effect=lambda task_type, *_args, **_kwargs: SimpleNamespace(task_id=task_type.value))
     monkeypatch.setattr(task_creator, "_create_single_new_text_task", created)
 
@@ -75,3 +77,15 @@ async def test_boss_round_preference_tasks_draw_from_the_capped_pool(sizes, monk
 
     assert [task.task_id for task in tasks][0] == "cont"
     assert sizes.calls == [{"smallest": 0.1, "largest": t_cst.PREFERENCE_TASK_MAX_SIZE_B}]
+
+
+async def test_the_affine_grpo_task_is_never_redrawn_under_the_cap(sizes, monkeypatch):
+    made = AsyncMock(return_value=SimpleNamespace(task_id="affine"))
+    monkeypatch.setattr(task_creator, "create_affine_grpo_task", made)
+    task = _task(TaskType.GRPOTASK, 9.0)
+    task.model_id = t_cst.AFFINE_GRPO_MODEL_ID
+
+    assert (await task_creator.create_new_task_of_same_type(task, MagicMock())).task_id == "affine"
+
+    made.assert_awaited_once()
+    assert sizes.calls == []  # no pool is drawn from, so the 8B cap never meets the 9B model

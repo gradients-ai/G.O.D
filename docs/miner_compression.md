@@ -30,15 +30,15 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 
 ## Rounds
 
-The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains: one in each of its three rounds and one on its [continuous task](miner_text.md#the-boss-round).
+The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed.
 
 Each round is one task. Every miner in the round, and the boss, compresses the same input model at the same time.
 
 | Round | Track | Input model | Advance |
 | --- | --- | --- | --- |
-| R1 | freeform | text boss's round-1 model | top 8 |
-| R2 | fixed | text boss's round-2 model | top 4, then the viability cut |
-| R3 | freeform | text boss's round-3 model | top 1 |
+| R1 | freeform | text boss's model on text round 1's instruct task | top 8 |
+| R2 | fixed | text boss's model on text round 2's instruct task | top 4, then the viability cut |
+| R3 | freeform | text boss's model on the medium instruct task | top 1 |
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
@@ -66,8 +66,8 @@ The challenger and the boss meet on four tasks. Both compress the same input mod
 
 | Task | Track | Input model | Format |
 | --- | --- | --- | --- |
-| 1 | freeform | text boss's round-2 model | yours |
-| 2 | fixed | text boss's round-3 model | drawn |
+| 1 | freeform | text boss's model on text round 2's instruct task | yours |
+| 2 | fixed | text boss's model on the medium instruct task | drawn |
 | 3 | freeform | text boss's continuous model | yours |
 | 4 | fixed | text boss's continuous model | drawn |
 

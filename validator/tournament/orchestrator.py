@@ -82,6 +82,7 @@ from validator.tasks.models import EnvRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import has_published_calibration
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.prep.model import dispatch_augmentation_and_stats
 from validator.tasks.quant_input_repo import delete_merged_repo
 from validator.tasks.quant_input_repo import full_model_rejection
@@ -108,7 +109,7 @@ from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import ATTACHED_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
 from validator.tournament.models import QUANT_ROUND_SEED_ROLES
-from validator.tournament.models import TEXT_ROUND_SEED_ROLES
+from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import GpuRequirement
 from validator.tournament.models import SeedRole
@@ -142,6 +143,7 @@ from validator.tournament.seed_tasks import live_seed_tasks
 from validator.tournament.seed_tasks import repoint_task_onto_seed
 from validator.tournament.seed_tasks import seed_awaits_replacement
 from validator.tournament.seed_tasks import training_ranks
+from validator.tournament.task_creator import is_text_big_task
 
 
 logger = get_logger(__name__)
@@ -2454,8 +2456,9 @@ async def _hours_after_prep(task, config: Config) -> float:
 
     Quant budgets are resized from the task's own prep stats (flat when they are unusable); the boss
     multiplier follows the round.
-    Instruct/chat/DPO tournament tasks outside the boss round are capped at NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS;
-    boss-round and organic tasks keep the MAX_TRAINING_HOURS cap of the throughput estimate.
+    Instruct/chat/DPO tournament tasks that are non-boss tasks (_is_non_boss_tournament_task) are capped at
+    NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS; other boss-round tasks and organic tasks keep the MAX_TRAINING_HOURS cap of the
+    throughput estimate.
     """
     if task.task_type in QUANT_TASK_TYPES:
         return quant_hours_after_prep(task, task.baseline_stats, boss=await _is_boss_round_task(task, config))
@@ -2482,18 +2485,24 @@ async def _is_non_boss_tournament_task(task, config: Config) -> bool:
     """True for a task of a quant tournament round that is not the final (boss) round; organic tasks and the tasks of
     the text and image tournaments are neither.
 
-    An input seed and a text or quant round seed (rounds 1-3) are non-boss tasks, even before a round attaches them; a
-    boss-round seed is a boss task even before the boss round attaches it. The task a round of a seeded text tournament drew
-    for itself (its seed role failed) is a non-boss task like the seed it stands in for.
+    An input seed, a quant round seed (rounds 1-3) and a text instruct seed (text_r1 to text_r3) are non-boss tasks, even
+    before a round attaches them: text_r3 keeps that in the boss round, which plays it. Any other seed (a boss-round
+    compression, the continuous text seed) is a boss task. A task a miner round of a seeded text tournament holds with no
+    seed row (round 3's GRPO task, or the task drawn for a failed seed role) is a non-boss task, and so is the instruct task
+    its boss round drew in place of a failed text_r3 role: an instruct task there that is not the big task
+    (task_creator.is_text_big_task).
     """
     role = await _seed_role(task, config)
     if role is not None:
-        return role in INPUT_SEED_ROLES or role in TEXT_ROUND_SEED_ROLES or role in QUANT_ROUND_SEED_ROLES
-    if not await _belongs_to_quant_tournament(task, config):
-        tournament_id = await get_tournament_id_by_task_id(task.task_id, config.psql_db)
-        if not tournament_id or not await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db):
-            return False
-    return not await is_final_round_task(task.task_id, config.psql_db)
+        return role in INPUT_SEED_ROLES or role in TEXT_INSTRUCT_SEED_ROLES or role in QUANT_ROUND_SEED_ROLES
+    if await _belongs_to_quant_tournament(task, config):
+        return not await is_final_round_task(task.task_id, config.psql_db)
+    tournament_id = await get_tournament_id_by_task_id(task.task_id, config.psql_db)
+    if not tournament_id or not await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db):
+        return False
+    if not await is_final_round_task(task.task_id, config.psql_db):
+        return True
+    return task.task_type == TaskType.INSTRUCTTEXTTASK and not is_text_big_task(task)
 
 
 async def _is_boss_round_task(task, config: Config) -> bool:
@@ -2529,8 +2538,9 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
     """True if the prepped dataset's near-duplicate rate is at/above the cutoff.
 
     Only text tasks (instruct/dpo/grpo) carry dataset stats; env tasks and any
-    stats without a dataset are never rejected. Organic tasks are exempt: we log
-    but let them proceed. Instruct tasks are gated too: dropping exact duplicate
+    stats without a dataset are never rejected. Organic tasks, continuous-SFT
+    chunks and absolutely scored GRPO tasks are exempt: we log but let them
+    proceed. Instruct tasks are gated too: dropping exact duplicate
     rows before the split does not remove near-duplicates.
     """
     dataset = getattr(baseline_stats, "dataset", None)
@@ -2552,6 +2562,14 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
         logger.warning(
             f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
             f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is organic — allowing through"
+        )
+        return False
+
+    # A fixed build a replacement cannot redraw, scored on its own held-out pool (preparation.reject_near_duplicate_dataset).
+    if is_absolutely_scored_grpo(task):
+        logger.warning(
+            f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
+            f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is an absolutely scored GRPO task — allowing through"
         )
         return False
 

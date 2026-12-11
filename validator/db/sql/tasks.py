@@ -20,6 +20,8 @@ from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.db.database import PSQLDB
+from validator.db.sql.affine_grpo import get_affine_grpo_task_build
+from validator.db.sql.affine_grpo import record_affine_grpo_task_build
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.models import AnyQuantRawTask
 from validator.tasks.models import AnyTypeRawTask
@@ -426,8 +428,9 @@ async def _insert_dpo_task(connection: Connection, task: DpoRawTask, task_record
 async def _insert_grpo_task(connection: Connection, task: GrpoRawTask, task_record: dict) -> None:
     query_grpo = f"""
         INSERT INTO {cst.GRPO_TASKS_TABLE}
-        ({cst.TASK_ID}, {cst.FIELD_PROMPT}, {cst.FILE_FORMAT}, {cst.FIELD_EXTRA_COLUMN})
-        VALUES ($1, $2, $3, $4)
+        ({cst.TASK_ID}, {cst.FIELD_PROMPT}, {cst.FILE_FORMAT}, {cst.FIELD_EXTRA_COLUMN},
+         {cst.FIELD_ROLLOUTS}, {cst.FIELD_SFT}, {cst.SYSTEM_PROMPT})
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
     """
     await connection.execute(
         query_grpo,
@@ -435,6 +438,9 @@ async def _insert_grpo_task(connection: Connection, task: GrpoRawTask, task_reco
         task.field_prompt,
         task.file_format,
         task.extra_column,
+        task.field_rollouts,
+        task.field_sft,
+        task.system_prompt,
     )
 
     for reward_function in task.reward_functions:
@@ -668,7 +674,8 @@ async def get_tasks_with_status(
                 """
             elif task_type == TaskType.GRPOTASK.value:
                 specific_query = f"""
-                    SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column
+                    SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column,
+                           gt.field_rollouts, gt.field_sft, gt.system_prompt
                     FROM {cst.TASKS_TABLE} t
                     LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON t.{cst.TASK_ID} = gt.{cst.TASK_ID}
                     WHERE t.{cst.TASK_ID} = $1
@@ -1340,7 +1347,7 @@ async def get_task(task_id: UUID, psql_db: PSQLDB, connection: Connection | None
             """
         elif task_type == TaskType.GRPOTASK.value:
             specific_query = f"""
-                SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column
+                SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column, gt.field_rollouts, gt.field_sft, gt.system_prompt
                 FROM {cst.TASKS_TABLE} t
                 LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON t.{cst.TASK_ID} = gt.{cst.TASK_ID}
                 WHERE t.{cst.TASK_ID} = $1
@@ -1504,7 +1511,7 @@ async def get_task_by_id(task_id: UUID, psql_db: PSQLDB) -> AnyTypeTask:
                 {victorious_repo_cte}
                 SELECT
                     tasks.*,
-                    gt.field_prompt, gt.file_format, gt.extra_column,
+                    gt.field_prompt, gt.file_format, gt.extra_column, gt.field_rollouts, gt.field_sft, gt.system_prompt,
                     COALESCE(tasks.training_repo_backup, victorious_repo.repo) as trained_model_repository
                 FROM {cst.TASKS_TABLE} tasks
                 LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON tasks.{cst.TASK_ID} = gt.{cst.TASK_ID}
@@ -1689,7 +1696,7 @@ def _get_specific_query_for_task_type(task_type: str) -> str | None:
         """
     elif task_type == TaskType.GRPOTASK.value:
         return f"""
-            SELECT t.*, gt.field_prompt, gt.file_format
+            SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column, gt.field_rollouts, gt.field_sft, gt.system_prompt
             FROM {cst.TASKS_TABLE} t
             LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON t.{cst.TASK_ID} = gt.{cst.TASK_ID}
             WHERE t.{cst.TASK_ID} = ANY($1)
@@ -1829,7 +1836,7 @@ async def get_tasks_by_account_id(psql_db: PSQLDB, account_id: UUID, limit: int 
                 tasks.append(DpoTask(**task_data))
             elif task_type == TaskType.GRPOTASK.value:
                 grpo_query = f"""
-                    SELECT field_prompt, file_format
+                    SELECT field_prompt, file_format, extra_column, field_rollouts, field_sft, system_prompt
                     FROM {cst.GRPO_TASKS_TABLE}
                     WHERE {cst.TASK_ID} = $1
                 """
@@ -2716,6 +2723,9 @@ async def get_reward_functions(task_id: UUID, psql_db: PSQLDB, connection: Conne
             FROM {cst.REWARD_FUNCTIONS_TABLE} rf
             JOIN {cst.GRPO_TASK_FUNCTIONS_TABLE} gtf ON rf.{cst.REWARD_ID} = gtf.{cst.REWARD_ID}
             WHERE gtf.{cst.TASK_ID} = $1
+            -- func_hash is unique per function and (task_id, reward_id) is the key, so a task cannot hold one hash twice;
+            -- reward_id only makes the order total by construction.
+            ORDER BY rf.{cst.FUNC_HASH}, rf.{cst.REWARD_ID}
         """
         rows = await conn.fetch(query, task_id)
         return [
@@ -2920,6 +2930,11 @@ async def copy_task_for_benchmark(
             copied_task.training_data = await async_minio_client.get_new_presigned_url(copied_task.training_data)
 
         copied_task = await add_task(copied_task, psql_db)
+
+        # An Affine GRPO task's prep fetches its build again by the recorded build id: the copy needs that record too.
+        build = await get_affine_grpo_task_build(original_task.task_id, psql_db)
+        if build is not None:
+            await record_affine_grpo_task_build(build.model_copy(update={"task_id": copied_task.task_id}), psql_db)
 
         logger.info(f"Created benchmark task copy {copied_task.task_id} from original {original_task.task_id}")
         return copied_task

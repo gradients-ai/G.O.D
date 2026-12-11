@@ -1,0 +1,21 @@
+# GRPO absolute-scoring stack (validator/evaluation/evaluators/grpo_absolute.py). The engine pins are the quant
+# evaluator's (quant-evaluator.txt): vLLM, torch and transformers move together across both images. The repo itself
+# is installed with --no-deps.
+vllm==0.31.0
+torch==2.13.0
+# Must equal the validator's `gpu` extra pin in pyproject.toml.
+transformers==5.17.0
+# LoRA submissions are merged into the original model before serving. Unpinned, as in pyproject.toml.
+peft
+# core.constants loads .env files; validator.infrastructure.retries (model_checks) needs tenacity.
+python-dotenv==1.0.1
+tenacity==9.0.0
+# The math answer reward function (validator/tasks/rewards/math_answer.py): math-verify and the closure Affine pins.
+math-verify==0.9.0
+latex2sympy2_extended==1.11.0
+sympy==1.14.0
+antlr4-python3-runtime==4.13.2
+# Libraries the existing reward functions import, as in validator.txt.
+textstat==0.7.7
+langcheck==0.9.0
+detoxify

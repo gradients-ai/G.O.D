@@ -124,7 +124,7 @@ changes:
       are real RL training data with rewards attached. Building the GRPO task on them brings it in line with how
       GRPO is used now and rewards pipelines that improve a strong reasoning model on questions it has not seen.
     areas: [text]
-    status: testing
+    status: shipped
     date: 2026-12-14
     miner_action: >-
       Before this date, update your GRPO pipeline to train from a task's rollouts, rewards, reference traces and
@@ -133,7 +133,7 @@ changes:
       a fixed set; the maths reward function grades with math-verify 0.9.0.
     prs: [1490]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-11
 
   - id: compression-nats-budget
     title: Compression quality budget in nats per token

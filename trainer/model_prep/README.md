@@ -13,6 +13,7 @@ Code that runs in the model-prep container before selected training jobs: adapte
 | `entrypoint.py` | Container entrypoint. Prints its JSON result on the last line of stdout. |
 | `layer_groups.py` | Layer type of a parameter name (attention, FFN, embedding, norm), shared by the weight stats and augmentation. |
 | `publish.py` | Publishes an augmented model in the same layout as the base repo (files, shard names, tensor layout and headers), so every task starts from a standard checkpoint. |
+| `reward_probe.py` | GRPO baseline reward probe: each reward function scored on short base-model completions, with each row's extra data for functions that accept `extra_data`. A failing function scores 0.0. |
 | `stats.py` | Dataset, weight-structure and training-dynamics statistics per task type. |
 
 ## Compression tasks

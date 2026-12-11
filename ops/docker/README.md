@@ -10,6 +10,7 @@ Dockerfiles and build support files for the trainer, model prep, decoder sandbox
 | `requirements/` | Requirements files used only inside Docker builds. |
 | `scripts/` | Build checks and entrypoints: `check_quant_packed_layout.py`, `image_eval_entrypoint.sh`, `image_toolkit_entrypoint.py`. |
 | `cache-cleanup.dockerfile` | Trainer cache cleanup image. |
+| `grpo-evaluator.dockerfile` | GRPO absolute-scoring image (`gradientsio/grpo-evaluator`): vLLM plus the reward function libraries. The build checks its pinned versions and grades one math answer. |
 | `hf-uploader.dockerfile` | Hugging Face upload image run after training. |
 | `miner.dockerfile` | Axolotl training image with config, output and input data directories. |
 | `model-prep-text.dockerfile` | Model prep image for text tasks. |

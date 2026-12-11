@@ -30,8 +30,11 @@ from validator.evaluation.remote import run_remote_eval_repos
 from validator.evaluation.result_processing import is_evaluation_error_result
 from validator.evaluation.result_processing import normalize_rewards_and_compute_loss
 from validator.evaluation.result_processing import process_evaluation_results
+from validator.evaluation.result_processing import require_grpo_absolute_outputs
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
+from validator.tasks.models import grpo_requires_absolute_scoring
+from validator.tasks.models import refuse_within_batch_grpo
 
 
 logger = get_logger(__name__)
@@ -155,7 +158,11 @@ async def run_evaluation_basilica_text(
     kl_coef: float | None = None,
     continuous_sft_tokenizer_repo: str | None = None,
     emit_per_example_losses: bool = False,
+    absolute_scoring: bool = False,
 ) -> DockerEvaluationResults:
+    """absolute_scoring (GRPO only) scores each repo on its own with evaluators/grpo_absolute.py instead of the
+    within-batch evaluator; see run_evaluation_basilica_grpo_absolute. Ignored for the other dataset types. A GRPO task
+    that requires absolute scoring (grpo_requires_absolute_scoring) is scored that way whatever the flag says."""
     deployment_ids_by_repo = {}
     db_deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
         lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
@@ -170,6 +177,22 @@ async def run_evaluation_basilica_text(
     elif isinstance(dataset_type, DpoDatasetType):
         command = ["python", "-m", "validator.evaluation.evaluators.dpo"]
     elif isinstance(dataset_type, GrpoDatasetType):
+        if not absolute_scoring and grpo_requires_absolute_scoring(dataset_type):
+            logger.warning(f"Task {task_id}: GRPO task with rollout or SFT columns; scoring it absolutely though not requested")
+            absolute_scoring = True
+        if absolute_scoring:
+            return await run_evaluation_basilica_grpo_absolute(
+                dataset,
+                models,
+                original_model,
+                dataset_type,
+                file_format,
+                num_gpus,
+                task_id=task_id,
+                psql_db=psql_db,
+                deployment_ids_by_repo=deployment_ids_by_repo,
+                local_logging=local_logging,
+            )
         return await run_evaluation_basilica_grpo(
             dataset, models, original_model, dataset_type, file_format, num_gpus,
             task_id=task_id,
@@ -442,6 +465,7 @@ async def run_evaluation_basilica_grpo(
     psql_db: PSQLDB | None = None,
     deployment_ids_by_repo: dict[str, str | dict[str, str]] | None = None,
 ) -> DockerEvaluationResults:
+    refuse_within_batch_grpo(dataset_type)
     deployment_ids_by_repo = deployment_ids_by_repo or {}
     db_deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
         lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
@@ -504,6 +528,84 @@ async def run_evaluation_basilica_grpo(
     evaluation_results = normalize_rewards_and_compute_loss(evaluation_results)
     logger.debug(f"Grpo evaluation results post normalization: {evaluation_results}")
     return process_evaluation_results(evaluation_results, is_image=False)
+
+
+async def run_evaluation_basilica_grpo_absolute(
+    dataset: str,
+    models: list[str],
+    original_model: str,
+    dataset_type: GrpoDatasetType,
+    file_format: FileFormat,
+    num_gpus: int,
+    task_id: UUID | None = None,
+    psql_db: PSQLDB | None = None,
+    deployment_ids_by_repo: dict[str, str | dict[str, str]] | None = None,
+    local_logging: bool | None = False,
+) -> DockerEvaluationResults:
+    """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
+
+    Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
+    (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
+
+    A deployment that fails, or a results file without the repo's entry, is an evaluation error (re-queued), never a
+    score. A result without the per-prompt vector, the fingerprint or the `grpo` report is the repo's failed evaluation.
+    """
+    if not dataset.startswith("http://") and not dataset.startswith("https://"):
+        raise ValueError(
+            "Basilica GRPO eval expects dataset to be an S3/HTTP URL. "
+            "Use validator.evaluation.local_evaluation.run_evaluation_docker_grpo for local file paths."
+        )
+    deployment_ids_by_repo = deployment_ids_by_repo or {}
+    db_deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
+        lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
+        "load_eval_pair_state_for_models",
+    )
+    for repo, dep_info in db_deployment_ids_by_repo.items():
+        deployment_ids_by_repo.setdefault(repo, dep_info)
+
+    command = ["python", "-m", "validator.evaluation.evaluators.grpo_absolute"]
+    base_env = {
+        "ORIGINAL_MODEL": original_model,
+        "DATASET_TYPE": dataset_type.model_dump_json(),
+        "FILE_FORMAT": _effective_remote_file_format(dataset, file_format).value,
+        "DATASET_URL": dataset,
+        docker_cst.GRPO_EVAL_SEED_KEY_ENV: str(task_id) if task_id is not None else "",
+        **vcst.HF_CONTAINER_ENV,
+    }
+
+    def build_env_for_repo(repo: str) -> dict[str, str]:
+        return {**base_env, "MODELS": repo}
+
+    logger.debug(f"Running Basilica GRPO absolute evaluation (per-repo deployments) for models: {models}")
+    repo_results = await run_remote_eval_repos(
+        repos=models,
+        model_name=original_model,
+        task_type=vcst.GRPO_ABSOLUTE_EVAL_TASK_TYPE,
+        image=docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE,
+        source=create_basilica_eval_runner_source(command, CONTAINER_EVAL_RESULTS_PATH),
+        build_env_for_repo=build_env_for_repo,
+        gpu_count=max(1, num_gpus),
+        gpu_models=vcst.GRPO_EVAL_GPU_MODELS,
+        runpod_instance_types=vcst.GRPO_EVAL_RUNPOD_INSTANCE_TYPES,
+        min_gpu_memory_gb=vcst.BASILICA_SGLANG_MIN_GPU_MEMORY_GB,
+        storage=False,
+        task_id=task_id,
+        psql_db=psql_db,
+        repo_to_hotkey=repo_to_hotkey,
+        deployment_ids_by_repo={r: v for r, v in deployment_ids_by_repo.items() if isinstance(v, str)},
+        local_logging=local_logging,
+        persist_deployment_ids=True,
+        reserve_deployment_id=True,
+        requeue_infra_errors=True,
+    )
+
+    for raw_result in repo_results.values():
+        # A base-model entry (GRPO_SCORE_BASE_MODEL, never set here) has no reader yet; dropped so it can never stand in
+        # for a repo whose own entry is missing.
+        if isinstance(raw_result, dict):
+            raw_result.pop(vcst.GRPO_BASE_REFERENCE_RESULT_KEY, None)
+    evaluation_results = _collect_quant_repo_evaluation_results(models, repo_results)
+    return require_grpo_absolute_outputs(process_evaluation_results(evaluation_results, is_image=False))
 
 
 async def run_evaluation_basilica_image(

@@ -39,6 +39,9 @@ GET_IMAGE_MODELS_ENDPOINT = f"{CONTENT_BASE_URL}/images/models"
 # Continuous-SFT chunk data. Called with a `train_index` query param; the (stateless) content
 # service maps it to a stage-1 chunk and returns fresh randomized train/test S3 URLs each call.
 GET_CONTINUOUS_SFT_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/continuous-sft-data"
+# Latest Affine GRPO build: train and test files (rollouts, SFT traces, gold answers) at fresh presigned URLs per call.
+# Optional `build_id` query param re-reads a specific build.
+GET_AFFINE_GRPO_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/affine-grpo-data"
 
 GET_ALL_MODELS_ID = "model_id"
 

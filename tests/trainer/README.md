@@ -37,7 +37,7 @@ Tests for the trainer service: job runtime, containers, cleanup, model prep and 
 | `test_telemetry_vector_handler.py` | The Vector log handler never raises when its sink is absent. |
 | `test_trainer_cleanup_scope.py` | Stale-container cleanup removes only the trainer's prefixed containers. |
 | `test_trainer_env_load_order.py` | `.trainer.env` is loaded before settings are read, and the process environment wins. |
-| `test_trainer_get_task_type.py` | Task-type routing for text, image and compression requests. |
+| `test_trainer_get_task_type.py` | Task-type routing for text, image and compression requests, including a GRPO dataset type with rollout fields. |
 | `test_uploader_tokenizer_sanitize.py` | The uploader pushes outputs with a loadable tokenizer config. |
 | `test_uploader_verbatim.py` | `UPLOAD_VERBATIM=1` uploads the root unpatched. Without it, subfolder detection and patching run. |
 

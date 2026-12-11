@@ -2,6 +2,8 @@ VALIDATOR_DOCKER_IMAGE = "gradientsio/text-evaluator:basilica"
 VALIDATOR_DOCKER_IMAGE_DIFFUSION = "gradientsio/image-evaluator:basilica"
 VALIDATOR_DOCKER_IMAGE_QUANT = "gradientsio/quant-evaluator:basilica"
 VALIDATOR_DOCKER_IMAGE_DIFFUSION_TOOLKIT = "gradientsio/image-evaluator-toolkit:basilica"
+# GRPO absolute scoring (validator/evaluation/evaluators/grpo_absolute.py): vLLM generation plus the reward libraries.
+GRPO_EVALUATOR_DOCKER_IMAGE = "gradientsio/grpo-evaluator:basilica"
 
 # Env vars used to signal KL-regularized instruct training to miner containers and evaluators.
 USE_KL_ENV = "USE_KL"
@@ -42,6 +44,11 @@ QUANT_EVAL_ALLOW_ANY_GPU_ENV = "QUANT_EVAL_ALLOW_ANY_GPU"
 # Freeform track only: JSON {repo: {filename: presigned GET url}} for the decoded bf16 model the
 # trainer uploaded; the evaluator scores those weights instead of the miner's HF artifact.
 DECODED_MODEL_URLS_ENV = "DECODED_MODEL_URLS"
+# GRPO absolute scoring inputs. GRPO_EVAL_SEED_KEY is the first part of every per-request sampling seed (the task id;
+# the dispatcher sets it). GRPO_SCORE_BASE_MODEL=1 also scores ORIGINAL_MODEL, written under
+# GRPO_BASE_REFERENCE_RESULT_KEY (validator/evaluation/constants.py) next to the repos' results.
+GRPO_EVAL_SEED_KEY_ENV = "GRPO_EVAL_SEED_KEY"
+GRPO_SCORE_BASE_MODEL_ENV = "GRPO_SCORE_BASE_MODEL"
 # Written last by the decode job, so its presence marks a complete upload.
 DECODED_MODEL_INDEX_NAME = "index.json"
 

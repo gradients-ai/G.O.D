@@ -1,8 +1,9 @@
 """A text seed role that ran out of replacements (`failed`) never halts or blocks the text tournament.
 
-The failed role is a boss result that does not exist: a round plays an ordinary task of its own (rounds 1-3 draw an instruct
-task like the seed's, the boss round draws its own continuous task) and the crown rule gives a task with no valid boss score
-to a challenger with a valid one. Same faking style as test_text_seed_rounds.py (its `world` fixture).
+The failed role is a boss result that does not exist: a round plays an ordinary task of its own (round 1 or 2 draws an
+instruct task like the seed's, the boss round draws its own continuous or text_r3 task) and the crown rule gives a task with
+no valid boss score to a challenger with a valid one. A prep-failed GRPO task of round 3 is created again and keeps the
+boss. Same faking style as test_text_seed_rounds.py (its `world` fixture).
 """
 
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from validator.tournament import constants as t_cst
 from validator.tournament import seed_tasks
 from validator.tournament import task_creator
 from validator.tournament.crown import text_head_to_head
+from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentData
@@ -56,7 +58,7 @@ async def _fail(world: TextWorld, role: SeedRole) -> TournamentSeedTask:
 
 
 class TestHalt:
-    @pytest.mark.parametrize("role", [SeedRole.TEXT_CONTINUOUS, SeedRole.TEXT_R1, SeedRole.TEXT_R2, SeedRole.TEXT_R3])
+    @pytest.mark.parametrize("role", sorted(TEXT_SEED_ROLES, key=lambda role: role.value))
     async def test_a_failed_text_role_does_not_halt(self, world, role):
         await _fail(world, role)
 
@@ -84,7 +86,7 @@ class TestAlert:
         seed.attempt = t_cst.SEED_MAX_REPLACEMENTS + 1
         return seed
 
-    @pytest.mark.parametrize("role", [SeedRole.TEXT_CONTINUOUS, SeedRole.TEXT_R2])
+    @pytest.mark.parametrize("role", [SeedRole.TEXT_CONTINUOUS, SeedRole.TEXT_R2, SeedRole.TEXT_R3])
     async def test_running_out_of_charged_replacements_alerts_once_without_halting(self, world, role):
         await world.create_seeds()
         seed = self._out_of_replacements(world, role)
@@ -96,9 +98,11 @@ class TestAlert:
         world.env.alerts.assert_awaited_once()
         message = world.env.alerts.await_args.kwargs["message"]
         assert role.value in message and "not halted" in message and "HALTED" not in message
-        assert "base model" in message
+        assert "base model" in message  # every text seed feeds a compression task
         if role == SeedRole.TEXT_CONTINUOUS:
             assert "own continuous task" in message and "no upfront boss result" in message
+        elif role == SeedRole.TEXT_R3:
+            assert "boss round draws its own 4-8B instruct task" in message and "both players train" in message
         else:
             assert "plays a task" in message
         assert seed_tasks._SEED_HALT_ALERTED == set()
@@ -120,6 +124,11 @@ class TestAlert:
         assert seed_tasks._SEED_HALT_ALERTED == set()
 
 
+async def _play_round_three(world: TextWorld) -> None:
+    """Round 3 creates its GRPO task, so the boss round attaches text_r3."""
+    await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
+
+
 @pytest.fixture
 def drawn(world, monkeypatch) -> list:
     """The ordinary instruct draws of task_creator, recorded (models pool, kwargs)."""
@@ -138,18 +147,19 @@ def drawn(world, monkeypatch) -> list:
     return calls
 
 
-class TestRoundsOneToThree:
-    @pytest.mark.parametrize("number", [1, 2, 3])
-    async def test_a_failed_role_draws_the_rounds_own_task_with_no_seed_and_no_boss(self, world, drawn, number):
-        spec = t_cst.TEXT_ROUND_PLAN[number - 1]
-        await _fail(world, spec.seed_role)
+class TestRoundsOneAndTwo:
+    @pytest.mark.parametrize("number, role", [(1, SeedRole.TEXT_R1), (2, SeedRole.TEXT_R2)])
+    async def test_a_failed_instruct_role_draws_the_rounds_own_task_with_no_seed_and_no_boss(
+        self, world, drawn, number, role
+    ):
+        await _fail(world, role)
         rows = _snapshot(world)
 
         task_ids = await task_creator.create_text_tournament_tasks(world.round_of(number), TID, world.env.config)
 
         assert len(task_ids) == 1 and len(drawn) == 1
         assert drawn[0] == (
-            ("pool", *spec.model_size_b),
+            ("pool", *t_cst.TEXT_SEED_SIZE_B[role]),
             dict(enable_kl=False, allow_augmentation=True, carve_calibration=True),
         )
         (registered,) = world.registry.values()
@@ -162,6 +172,13 @@ class TestRoundsOneToThree:
         again = await task_creator.create_text_tournament_tasks(world.round_of(number), TID, world.env.config)
 
         assert again == task_ids and len(world.registry) == 1 and len(drawn) == 1
+
+    async def test_a_failed_text_r3_role_does_not_touch_round_three(self, world, drawn):
+        await _fail(world, SeedRole.TEXT_R3)
+
+        (task_id,) = await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
+
+        assert world.env.tasks[UUID(task_id)].task_type == TaskType.GRPOTASK and drawn == []
 
     async def test_a_pending_replacement_still_keeps_the_round_pending(self, world, drawn):
         await _fail(world, SeedRole.TEXT_R2)
@@ -214,10 +231,35 @@ class TestAttachedSeedThatFails:
         (registered,) = world.registry.values()
         assert registered.task_id != old.task_id
         assert (registered.round_id, registered.group_id) == (f"{ROUND_ID}_1", f"{ROUND_ID}_1_group_001")
-        assert len(drawn) == 1 and drawn[0][0] == ("pool", *t_cst.TEXT_ROUND_PLAN[0].model_size_b)  # not the unseeded redraw
+        assert len(drawn) == 1 and drawn[0][0] == ("pool", *t_cst.TEXT_SEED_SIZE_B[SeedRole.TEXT_R1])  # not the unseeded redraw
         assert world.env.assigned[str(registered.task_id)] == ["m1", "m2"]
         assert EMISSION_BURN_HOTKEY not in world.env.assigned[str(registered.task_id)]
         assert str(old.task_id) not in world.env.assigned or old.task_id not in world.registry
+
+    async def test_a_prep_failed_grpo_task_of_round_three_is_created_again_and_keeps_the_boss(self, world, monkeypatch, drawn):
+        await world.create_seeds()
+        (task_id,) = await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
+        original = world.env.tasks[UUID(task_id)]
+        original.status = TaskStatus.PREP_TASK_FAILURE.value
+        world.env.assigned[task_id] = [EMISSION_BURN_HOTKEY, "m1", "m2"]  # the boss trains it with the round
+        monkeypatch.setattr(task_creator, "get_tournament_rounds", AsyncMock(return_value=[
+            SimpleNamespace(round_id=f"{ROUND_ID}_3", round_number=3)
+        ]))
+        monkeypatch.setattr(
+            task_sql, "get_task", AsyncMock(side_effect=lambda task_id, *_a, **_k: world.env.tasks.get(UUID(str(task_id))))
+        )
+        monkeypatch.setattr(task_sql, "get_expected_repo_name", AsyncMock(side_effect=lambda t, hk, _db: f"orig-{hk}"))
+
+        completed, reason = await tm.is_tourn_task_completed(world.registry[original.task_id], original, world.env.config)
+
+        assert completed is False and "Replaced with a new task" in reason
+        (registered,) = world.registry.values()
+        replacement = world.env.tasks[UUID(str(registered.task_id))]
+        assert replacement.task_id != original.task_id
+        assert replacement.task_type == TaskType.GRPOTASK and replacement.model_id == t_cst.AFFINE_GRPO_MODEL_ID
+        assert world.grpo_calls == ["round", "round"] and drawn == []  # the GRPO task again, never a model redraw
+        # the boss moves to the replacement with the miners: it has a head-to-head on the task the round plays
+        assert world.env.assigned[str(registered.task_id)] == [EMISSION_BURN_HOTKEY, "m1", "m2"]
 
     async def test_a_seed_that_is_still_being_replaced_is_left_to_the_seed_loop(self, world, monkeypatch, drawn):
         old, row = await self._attached_prep_failure(world, monkeypatch, drawn)
@@ -259,27 +301,31 @@ class TestBossRound:
 
     async def test_a_failed_continuous_role_draws_the_rounds_own_continuous_task(self, world, boss_round):
         await _fail(world, SeedRole.TEXT_CONTINUOUS)
+        await _play_round_three(world)
         rows = _snapshot(world)
 
         tasks = await task_creator._create_seeded_text_boss_round_tasks(TID, "round_boss", world.env.config)
 
         assert boss_round.continuous == [next(iter(t_cst.CONTINUOUS_SFT_LINEAGES.items()))]
-        assert [task.task_type for task in tasks] == [TaskType.CHATTASK, TaskType.GRPOTASK, TaskType.DPOTASK]
-        registered = {str(row.task_id): row for row in world.registry.values()}
+        assert [task.task_type for task in tasks] == [TaskType.CHATTASK, TaskType.INSTRUCTTEXTTASK, TaskType.DPOTASK]
+        registered = {str(row.task_id): row for row in world.registry.values() if row.round_id == "round_boss"}
         assert set(registered) == {str(task.task_id) for task in tasks}
         assert all(row.pair_id == "round_boss_pair_001" for row in registered.values())
-        assert _snapshot(world) == rows  # no seed row, no marker
+        # no seed row for the drawn continuous task; text_r3 is attached to the boss round
+        assert [row for row in _snapshot(world) if row[0] != SeedRole.TEXT_R3] == [r for r in rows if r[0] != SeedRole.TEXT_R3]
+        assert next(row for row in world.env.store.rows if row.role == SeedRole.TEXT_R3).attached_round_id == "round_boss"
         assert str(tasks[0].task_id) not in world.env.assigned
 
     async def test_a_second_pass_creates_nothing_more(self, world, boss_round):
         await _fail(world, SeedRole.TEXT_CONTINUOUS)
+        await _play_round_three(world)
         first = await task_creator._create_seeded_text_boss_round_tasks(TID, "round_boss", world.env.config)
 
         second = await task_creator._create_seeded_text_boss_round_tasks(TID, "round_boss", world.env.config)
 
         assert [t.task_id for t in second] == [t.task_id for t in first]
-        assert len(boss_round.continuous) == 1 and boss_round.other == [TaskType.GRPOTASK, TaskType.DPOTASK]
-        assert len(world.registry) == 3
+        assert len(boss_round.continuous) == 1 and boss_round.other == [TaskType.DPOTASK]
+        assert len([row for row in world.registry.values() if row.round_id == "round_boss"]) == 3
 
     async def test_a_pending_replacement_still_raises_before_anything_is_drawn(self, world, boss_round):
         await _fail(world, SeedRole.TEXT_CONTINUOUS)
@@ -290,8 +336,41 @@ class TestBossRound:
 
         assert boss_round.continuous == [] and boss_round.other == [] and world.registry == {}
 
+    async def test_a_failed_text_r3_role_draws_a_4_to_8b_instruct_task_both_players_train(self, world, boss_round, monkeypatch):
+        await _fail(world, SeedRole.TEXT_R3)
+        await _play_round_three(world)
+        drawn: list = []
+
+        async def make_instruct(config, models, datasets, **kwargs):
+            drawn.append(models)
+            task = _instruct()
+            world.env.tasks[task.task_id] = task
+            return task
+
+        monkeypatch.setattr(
+            task_creator, "_get_text_models", lambda _keypair, low=None, high=None, **kw: ("pool", low, high, *kw.values())
+        )
+        monkeypatch.setattr(task_creator, "filter_quant_compatible", lambda pool: pool)
+        monkeypatch.setattr(task_creator, "create_synthetic_instruct_text_task", make_instruct)
+        rows = _snapshot(world)
+
+        tasks = await task_creator._create_seeded_text_boss_round_tasks(TID, "round_boss", world.env.config)
+
+        continuous = next(row for row in world.env.store.rows if row.role == SeedRole.TEXT_CONTINUOUS)
+        assert tasks[0].task_id == continuous.task_id
+        assert [task.task_type for task in tasks[1:]] == [TaskType.INSTRUCTTEXTTASK, TaskType.DPOTASK]
+        assert drawn == [("pool", 4.0, 8.0)]
+        assert len(_snapshot(world)) == len(rows)  # no seed row for the drawn task
+        assert str(tasks[1].task_id) not in {str(r.task_id) for r in world.env.store.rows}
+        assert world.registry[tasks[1].task_id].pair_id == "round_boss_pair_001"
+
+        again = await task_creator._create_seeded_text_boss_round_tasks(TID, "round_boss", world.env.config)
+
+        assert [t.task_id for t in again] == [t.task_id for t in tasks] and len(drawn) == 1
+
     async def test_a_live_continuous_seed_is_still_attached_and_marked(self, world, boss_round):
         seeds = await world.create_seeds()
+        await _play_round_three(world)
 
         tasks = await task_creator._create_seeded_text_boss_round_tasks(TID, "round_boss", world.env.config)
 

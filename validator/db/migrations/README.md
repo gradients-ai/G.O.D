@@ -145,6 +145,8 @@ task dbup
 | `20261125170000_tournament_images.sql` | Add `tournament_images`: the trainer image built once per tournament participant and Dockerfile variant. |
 | `20261129120000_tournament_boss_head_to_heads.sql` | Create `tournament_boss_head_to_heads`. |
 | `20261207120000_quant_freeform_nats_budget.sql` | Add `quant_tasks.penalty_unit` (`ratio` or `nats`), the unit a freeform task's penalty constants are set in. |
+| `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
+| `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
 
 ## See also
 

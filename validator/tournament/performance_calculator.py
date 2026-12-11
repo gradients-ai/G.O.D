@@ -17,11 +17,13 @@ from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tournament import constants as t_cst
 from validator.tournament.models import BossTaskAnalytics
 from validator.tournament.models import PairedLossComparison
 from validator.tournament.models import TaskPerformanceDifference
 from validator.tournament.models import TournamentPerformanceData
+from validator.tournament.round_results import text_task_head_to_head
 from validator.tournament.task_results import get_task_results_for_ranking
 from validator.tournament.thresholds import challenger_beats_boss
 from validator.tournament.thresholds import challenger_takes_paired_task
@@ -323,7 +325,14 @@ async def calculate_boss_round_performance_differences(tournament_id: str, psql_
                 perf_diff = (challenger_score - boss_score) / abs(boss_score)
             else:
                 perf_diff = 0.0
-            challenger_won = challenger_beats_boss(boss_score, challenger_score, True, threshold)
+            if is_absolutely_scored_grpo(task_obj):
+                # The crown's own decision (PASS_RATE_RULE on the per-prompt results), not the relative margin.
+                head_to_head = await text_task_head_to_head(task.task_id, "boss round GRPO", task_obj, challenger_hotkey, psql_db)
+                challenger_won = head_to_head.is_win
+                paired_comparison = head_to_head.paired
+                decision_reason = head_to_head.reason
+            else:
+                challenger_won = challenger_beats_boss(boss_score, challenger_score, True, threshold)
         else:
             if challenger_score != 0:
                 perf_diff = (boss_score - challenger_score) / abs(challenger_score)

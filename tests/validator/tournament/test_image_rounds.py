@@ -92,7 +92,9 @@ class ImageWorld:
         return await rr.get_group_winners(_round(number), tasks, psql_db=None)
 
     async def ordered(self, number: int) -> list[str]:
-        return await rr.planned_round_ordered_hotkeys(_round(number), await rr.get_tournament_tasks(f"r{number}", None), None)
+        return await rr.planned_round_ordered_hotkeys(
+            _round(number), await rr.get_tournament_tasks(f"r{number}", None), TournamentType.IMAGE, None
+        )
 
 
 @pytest.fixture

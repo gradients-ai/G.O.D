@@ -144,6 +144,7 @@ async def test_the_copy_path_regenerates_the_calibration_presigned_url(monkeypat
     regenerate = AsyncMock(side_effect=lambda url: url + "?fresh")
     monkeypatch.setattr(task_sql.async_minio_client, "get_new_presigned_url", regenerate)
     monkeypatch.setattr(task_sql, "add_task", AsyncMock(side_effect=lambda task, psql_db: task))
+    monkeypatch.setattr(task_sql, "get_affine_grpo_task_build", AsyncMock(return_value=None))
 
     copied = await task_sql.copy_task_for_benchmark(_instruct_task(), MagicMock())
 

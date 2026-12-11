@@ -87,8 +87,10 @@ from validator.scoring.quant_ranking import rank_metric_for
 from validator.scoring.quant_ranking import rank_quant_results
 from validator.scoring.quant_ranking import reference_on
 from validator.scoring.quant_ranking import scored_fail_reason
+from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
+from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import freeform_penalty_policy
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
@@ -481,7 +483,12 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         return GrpoDatasetType(
             field_prompt=task.field_prompt,
             reward_functions=task.reward_functions,
-            extra_column=task.extra_column,
+            # Every caller builds this for a prepped task, whose files carry the extra column under the standard name
+            # whatever the raw dataset called it.
+            extra_column=STANDARD_GRPO_EXTRA_COLUMN if task.extra_column else None,
+            field_rollouts=task.field_rollouts,
+            field_sft=task.field_sft,
+            system_prompt=task.system_prompt,
         )
     elif task.task_type == TaskType.ENVIRONMENTTASK:
         env_names = getattr(task, "environment_names", [])
@@ -1172,6 +1179,8 @@ async def process_miners_pool(
         return []
 
     is_quant = task.task_type in QUANT_TASK_TYPES
+    # Whether an error that is not the evaluator's verdict about a repo is ours: re-queued, never scored as the miner's.
+    errors_are_ours = evaluation_errors_are_never_the_miners(task)
     miner_repos: dict[str, str] = {}
     results = []
     persisted = await _persisted_quant_rows(task, config)
@@ -1181,7 +1190,7 @@ async def process_miners_pool(
             expected_name = await get_expected_repo_name(task.task_id, miner.hotkey, config.psql_db)
 
             if not expected_name:
-                if is_quant:
+                if errors_are_ours:
                     # We assign the repo name when the miner is attached, so its absence is our bug, not the miner's.
                     raise EvaluationInfraError(f"No expected repo name found for miner {miner.hotkey} on task {task.task_id}")
                 logger.error(f"No expected repo name found for miner {miner.hotkey} on task {task.task_id}")
@@ -1203,7 +1212,7 @@ async def process_miners_pool(
             try:
                 HfApi(token=HUGGINGFACE_TOKEN if is_quant else None).repo_info(repo, timeout=30)
             except Exception as e:
-                if is_quant and not isinstance(e, RepositoryNotFoundError):
+                if errors_are_ours and not isinstance(e, RepositoryNotFoundError):
                     # Only an answer that the repo does not exist is the miner's: a timeout, a 5xx or anything else is the
                     # hub or us, and must never score the miner 0.
                     raise as_infra_error(e, f"repo_info for {repo}") from e
@@ -1232,12 +1241,13 @@ async def process_miners_pool(
                 repo_to_hotkey={repo: hotkey for hotkey, repo in miner_repos.items()},
             )
 
-            # Only the evaluator's own error report about a repo (RepoEvaluationFailed) is the miner's failure. Any
-            # other exception in the results is infrastructure or our code: the whole call is re-queued, never scored.
+            # Only the evaluator's own error report about a repo (RepoEvaluationFailed) is the miner's failure. On a task
+            # whose evaluator reports everything else as an evaluation error (quant, absolutely scored GRPO), any other
+            # exception in the results is infrastructure or our code: the whole call is re-queued, never scored.
             not_miners_fault = {
                 hotkey: describe_error(eval_results[repo])
                 for hotkey, repo in miner_repos.items()
-                if is_quant
+                if errors_are_ours
                 and isinstance(eval_results.get(repo), Exception)
                 and not isinstance(eval_results.get(repo), RepoEvaluationFailed)
             }
@@ -1343,7 +1353,7 @@ async def process_miners_pool(
         except EvaluationRetryableError:
             raise
         except Exception as e:
-            if is_quant:
+            if errors_are_ours:
                 # An exception out of the evaluation call is infrastructure or our code, never a verdict on a repo: re-queue
                 # (lifecycle counts, alerts and eventually holds the rows) rather than score every miner in the batch 0.
                 logger.error(f"Error during batch evaluation: {describe_error(e)}", exc_info=True)

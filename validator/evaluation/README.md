@@ -12,7 +12,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `basilica_deployments.py` | Deployment health checks, deletion and the runner source a deployment starts. |
 | `chat_labels.py` | The chat labelling rule: which tokens of a conversation are scored. Standard library and pydantic only. |
 | `chat_templates.py` | Chat template resolution by name, and the tokenizer adapter for `chat_labels`. |
-| `common.py` | Shared text evaluation helpers: model and tokenizer loading, parameter counts, eval-set fingerprint. |
+| `common.py` | Shared text evaluation helpers: model and tokenizer loading, parameter counts. Re-exports the eval-set fingerprint. |
 | `constants.py` | Evaluation constants: GPU SKUs, engine settings, deployment timings and container env. |
 | `dataset_configs.py` | Picks a dataset's default config name. |
 | `dataset_utils.py` | Builds the placeholder train dataset an evaluation run needs. |
@@ -21,6 +21,12 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `docker_evaluation.py` | Remote evaluation dispatch per task type, and presigned URLs for decoded models. |
 | `errors.py` | Failure classes, `is_infra_error` and `describe_error`. Standard library only. |
 | `evaluation_logging.py` | Evaluation step logging and cleaning of relayed deployment logs. |
+| `fingerprint.py` | The eval-set fingerprint. Standard library only. |
+| `grpo_generation.py` | GRPO absolute scoring inputs and outputs: test rows, prompt rendering, seeds, the reasoning split. No torch or vLLM. |
+| `grpo_loops.py` | The GRPO loop rule on generated token ids. Standard library and pydantic only. |
+| `grpo_rewards.py` | Reward function loading, calling and grading shared by both GRPO evaluators. No torch or vLLM. |
+| `grpo_scoring.py` | GRPO absolute scoring: the score, the per-prompt vector and the fingerprint. No torch or vLLM. |
+| `grpo_vllm.py` | vLLM sampler for GRPO absolute scoring. Imported only in the GRPO evaluator image. |
 | `image_artifacts.py` | Pinned model artifact loading and atomic result writing for image evaluation. |
 | `image_denoising.py` | Prediction evaluation on the shared test cases. |
 | `image_encoder.py` | Deterministic float32 VAE encoding. |
@@ -44,6 +50,43 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `runpod.py` | Runpod backend, implemented as dstack services. |
 | `runtime.py` | Process stop and deployment health wait helpers. |
 | `utils.py` | Re-exports of commonly used evaluation helpers. |
+
+## GRPO absolute scoring
+
+`run_evaluation_basilica_text(..., absolute_scoring=True)` and `local_evaluation.run_evaluation_docker_grpo(..., absolute_scoring=True)` score each GRPO repo on its own with `evaluators/grpo_absolute.py` on `GRPO_EVALUATOR_DOCKER_IMAGE`. Without the flag, GRPO tasks go to the within-batch evaluator (`evaluators/grpo.py`), whose scores are normalised across the repos of a batch. A task whose dataset type has rollout or SFT columns (`grpo_requires_absolute_scoring`, `validator/tasks/models.py`) is always scored absolutely, flag or not; the within-batch functions and `evaluators/grpo.py` refuse it.
+
+| Rule | Detail |
+| --- | --- |
+| Self-test | Before any model is loaded, the weights are checked (finite, none negative, a sum above 0), every reward function is validated on the first test rows, and the first row is graded in a worker process on its prompt and on `""`. A failure exits the container non-zero. |
+| Model | A submission is a LoRA adapter or full weights. A LoRA, fetched at the repo's listed commit, is merged into the original model on disk and the merged directory is served. Before the engine starts, the weights are checked: every tensor the original model has is present, with its shape, and finite. Weights are safetensors only. The tokenizer, chat template and stop tokens are the original model's. |
+| Prompt | The chat template on the task's `system_prompt` (when set) and the prompt, with a generation prompt and thinking on. Without a template: system prompt, a blank line, prompt. |
+| Hardware | `GRPO_EVAL_GPU_COUNT` (2) GPUs of the H100 family (`GRPO_EVAL_GPU_MODELS`, SXM or PCIe, neither preferred), so the wall-time limits below hold. The GPUs are used data parallel: one full vLLM engine per GPU (`evaluators/grpo_engine_shard.py`, tensor parallel size 1), with the test rows dealt round-robin between them and all of a row's samples on one engine (`shard_requests`). The first engine to fail stops the others. Prefix caching is off (`GRPO_VLLM_ENABLE_PREFIX_CACHING`): the samples share only their prompt, and on this model's architecture the cache costs throughput and KV-cache space. |
+| Samples | `GRPO_EVAL_SAMPLES_PER_PROMPT` (4) per prompt, temperature 1.0, top-p 0.95, top-k 20, at most `GRPO_EVAL_MAX_NEW_TOKENS` (32,768) new tokens, one seed per sample (`GRPO_EVAL_SEED_RULE`, keyed by the task id). |
+| Loop rule | A sample is stopped, and scores 0, as soon as the same `GRPO_EVAL_LOOP_NGRAM_TOKENS`-token (48) sequence has appeared `GRPO_EVAL_LOOP_REPEATS` (10) times in its output; occurrences may overlap (`grpo_loops.py`). The rule reads the generated token ids only, so it stops a given sample at the same place on any GPU and in any batch. A stopped sample is not graded. The rule is part of the generation settings, so it is in the eval-set fingerprint. |
+| Timeouts | The generation of one repo (model download, LoRA merge, engine load and every sample) has a time limit of `GRPO_EVAL_GENERATION_TIMEOUT_SECONDS` (12,600 s, 3.5 h) from the start of its generation subprocess, the same wall-clock moment for every engine (`deadline_unix`). At the limit each engine aborts its unfinished samples, which score 0 like a sample stopped by the loop rule; the finished samples are graded as usual and the per-prompt vector keeps one entry per prompt in row order. The number unfinished is logged and reported (`unfinished_rate`). An engine that finished no sample by the limit is an evaluation error, as is a generation process still running `GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS` (300 s) after it: that one gets SIGTERM, on which it kills its engine processes (each in a process group of its own, with its engine-core child), then SIGKILL to its whole process group after `GRPO_EVAL_STOP_GRACE_SECONDS`. That leaves `GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS` (25 min) of the 4 h backend limits (`EVAL_RUNPOD_MAX_DURATION_SECONDS`, `EVAL_BASILICA_TIMEOUT`) for pod start, download, the self-test and grading. On 2x H100 PCIe, 500 prompts x 4 samples at the 32k cap took 9,610 s for the untrained model (48% of samples capped) and 3,620 s for a trained one. Grading has its own wall-clock bound, `GRPO_EVAL_GRADING_TIMEOUT_SECONDS`. |
+| Graded text | The text after the last `</think>`, or the whole sample when it has none: the content service's rule for the training rollouts, which the math reward function also applies itself. A sample cut off while reasoning is graded on its whole text, so a `\boxed{}` written in unfinished reasoning counts. |
+| Sample score | The weighted mean of the task's rewards: sum of (weight / sum of weights) x reward, each raw reward clipped to [0, 1] first. Both are the same for every repo on a task, so no comparison changes; clipping loses the signal of a function whose rewards fall mostly outside [0, 1]. Functions run in the main thread of at most `GRPO_EVAL_MAX_GRADING_PROCESSES` worker processes. |
+| `eval_loss` | The mean sample score. Higher is better. |
+| `per_example_losses` | 1 - each prompt's mean sample score. Always emitted. |
+| `final_raw_rewards`, `final_weighted_rewards`, `weights` | Per function, under the keys the within-batch evaluator writes: the mean unclipped raw reward, the mean normalised-weight x clipped reward (these sum to `eval_loss`), and the weight as the task gives it. |
+| `eval_set_fingerprint` | Reward function source hashes and weights, the generation settings, the system prompt, the chat template hash and every row's prompt and raw extra data. |
+| `grpo` | `GrpoEvalReport`: prompts, samples per prompt, the capped rate (samples that stopped at the token cap), `loop_rate` (samples stopped by the loop rule), `unfinished_rate` (samples unfinished at the time limit), `capped_while_thinking_rate` (samples that hit the cap with no `</think>`), the clipped-reward rate and the generation settings. |
+| Base model | `GRPO_SCORE_BASE_MODEL=1` also scores the original model, under `GRPO_BASE_REFERENCE_RESULT_KEY`. The dispatcher does not set it. |
+
+| Outcome | Handling |
+| --- | --- |
+| A reward function raises, or returns the wrong number of rewards or a non-finite one, while grading a repo | Evaluation error (`EvaluationInfraError`): the task's function, not the submission. Re-queued up to `MAX_EVAL_INFRA_ATTEMPTS`, then held for a human; never a zero score |
+| Weights that cannot be normalised, or a function that fails the self-test | The container exits non-zero before any model is loaded |
+| An unusable submission (the hub refuses the repo, its config does not parse, its context is shorter than the evaluation needs, its safetensors are missing or corrupt, or its shapes, dtypes or quantization conflict with the original model), a LoRA that will not load onto or merge into the original model, weights that fail the pre-engine check (every tensor the original model has, present, with its shape, and finite), or a model that is not a fine-tune and will not start | The repo's failed evaluation (`RepoEvaluationFailed`) |
+| A fine-tune that passed those checks but will not start in the engine, or a test prompt longer than the original model's context | Evaluation error (`EvaluationInfraError`) |
+| Loading the original model or saving the merged one fails (a full disk, a hub outage) | Evaluation error (`EvaluationInfraError`) |
+| A sample that ends for any reason other than a stop token or the token cap (an engine error or abort) | Evaluation error (`EvaluationInfraError`) |
+| A grading worker that dies, or grading that runs past its wall-clock bound | Evaluation error (`EvaluationInfraError`) |
+| A failed deployment, a missing result, a result without the vector, the fingerprint or the `grpo` report, a hub outage, a generation error, an engine that finished no sample by the time limit, a generation process killed past it | Evaluation error (`EvaluationInfraError`) |
+
+The task-type string the backends see is `GRPO_ABSOLUTE_EVAL_TASK_TYPE`, so Runpod runs the repos in parallel.
+
+A change to the generation settings, the token cap, the seed rule or a task's reward functions changes the eval-set fingerprint, so results scored before and after it do not pair. Such changes are deployed only between tournaments, and with no GRPO evaluation in flight.
 
 ## Compression evaluation path
 
@@ -108,7 +151,7 @@ On both tracks the tokenizer is the input model's, prompts enter as token ids, a
 
 Only a verdict on the repo is scored against the miner. `errors.py` defines the classes.
 
-For compression tasks:
+For compression tasks, and GRPO tasks that require absolute scoring (`evaluation_errors_are_never_the_miners`, `validator/tasks/models.py`):
 
 | Outcome | Examples | Handling |
 | --- | --- | --- |
@@ -127,9 +170,11 @@ Evaluation errors on a compression task:
 - A missing decoded model, or a missing reference model on a common-input task.
 - Any exception out of the evaluation call.
 
-On a seed task that no round has attached, an evaluation error goes to the seed-time retry in `validator/lifecycle/boss_seed_eval.py`, not to the counted path.
+For an absolutely scored GRPO task, the scored fail is the evaluator's `RepoEvaluationFailed` (see "GRPO absolute scoring") and the hub answering that the repo does not exist.
 
-For text and image tasks:
+On a compression seed task that no round has attached, an evaluation error goes to the seed-time retry in `validator/lifecycle/boss_seed_eval.py`, not to the counted path.
+
+For other text tasks and image tasks:
 
 | Outcome | Handling |
 | --- | --- |

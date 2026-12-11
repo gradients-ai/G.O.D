@@ -88,7 +88,7 @@ def seams(monkeypatch):
         train=_rows(0, N_TRAIN), test=_rows(N_TRAIN, N_TEST), uploads={}, urls={}, record_calls=[], chunks={}
     )
 
-    async def download(name, file_format, max_file_size_bytes=None):
+    async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
         if name in state.urls:  # a file prep uploaded earlier
             return Dataset.from_list(state.urls[name])
         return Dataset.from_list(state.train if name == TRAIN_URL else state.test)

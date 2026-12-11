@@ -1,5 +1,4 @@
 import glob
-import hashlib
 import inspect
 import json
 import os
@@ -8,7 +7,6 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
 from math import ceil
 
 import psutil
@@ -28,6 +26,7 @@ import core.constants as core_cst
 import validator.evaluation.constants as cst
 from core.logging import get_logger
 from core.training_config import create_dataset_entry
+from validator.evaluation.fingerprint import eval_set_fingerprint  # noqa: F401  re-exported for the evaluators
 from validator.evaluation.models import EvaluationArgs
 from validator.infrastructure.retries import retry_on_5xx
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
@@ -437,23 +436,6 @@ def load_results_dict():
             logger.error(f"Could not read existing results from {CONTAINER_EVAL_RESULTS_PATH}, starting fresh: {e}")
 
     return results_dict
-
-
-def eval_set_fingerprint(parts: Iterable[bytes]) -> str:
-    """Stable identifier for the exact held-out examples, in the exact order they were scored.
-
-    The paired boss-round comparison matches example i of one model against example i of another,
-    which is only meaningful if both were scored on the same set in the same order. That is NOT
-    guaranteed: the eval set is filtered by a sequence_len derived from the candidate model's
-    max_position_embeddings, so models with different context windows keep different examples.
-    Equal vector lengths do not catch it - two different 900-example sets are both 900 long - so
-    the comparison refuses to pair unless these match.
-    """
-    digest = hashlib.sha256()
-    for part in parts:
-        digest.update(part)
-        digest.update(b"\x00")
-    return digest.hexdigest()[:32]
 
 
 def _summarise_for_log(results_dict: dict) -> dict:

@@ -59,6 +59,12 @@ def _quant_result(
     )
 
 
+async def get_hotkeys_with_stored_verdict(task_id: str, psql_db: PSQLDB) -> set[str]:
+    """Hotkeys whose evaluation on the task stored a verdict (a quality score), a valid result or a scored failure. A
+    hotkey with none was never scored: its evaluation is missing or held."""
+    return {score_dict[db_cst.HOTKEY] for score_dict in await get_all_scores_and_losses_for_task(task_id, psql_db)}
+
+
 async def get_task_results_for_ranking(task_id: str, psql_db: PSQLDB) -> list[MinerResultsText | MinerResultsImage]:
     """
     Fetch task results from database and convert to MinerResults objects for ranking.

@@ -3,6 +3,7 @@ import math
 import random
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from typing import Any
 from typing import AsyncGenerator
 from uuid import UUID
@@ -37,8 +38,9 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
-from validator.db.sql import grpo as grpo_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.db.sql.affine_grpo import count_affine_grpo_build_prep_failures
+from validator.db.sql.affine_grpo import record_affine_grpo_task_build
 from validator.db.sql.continuous_sft import get_continuous_sft_state
 from validator.db.sql.continuous_sft import record_continuous_sft_task_chunk
 from validator.db.sql.tasks import add_task
@@ -49,8 +51,12 @@ from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
+from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
+from validator.tasks.details import retry_network_with_backoff
 from validator.tasks.details import retry_with_backoff
+from validator.tasks.models import AffineGrpoBuild
+from validator.tasks.models import AffineGrpoTaskBuild
 from validator.tasks.models import ChatRawTask
 from validator.tasks.models import ContinuousChunk
 from validator.tasks.models import DpoRawTask
@@ -64,10 +70,12 @@ from validator.tasks.models import quant_penalty_unit_for
 from validator.tasks.prep.augmentation import maybe_get_augmentation_config
 from validator.tasks.prep.augmentation import skip_augmentation_for_params
 from validator.tasks.requests import get_model_num_params
+from validator.tasks.rewards.math_answer import math_answer_reward_function
 from validator.tasks.rewards.templates import sample_template_groups
 from validator.tournament import constants as t_cst
 from validator.tournament.gpu_requirements import get_tournament_gpu_requirement
 from validator.tournament.models import ContinuousSftTaskChunk
+from validator.tournament.notifications import send_to_discord
 
 
 logger = get_logger(__name__)
@@ -762,86 +770,238 @@ async def create_synthetic_grpo_task(
     return task
 
 
-@retry_with_backoff
-async def create_synthetic_affine_grpo_task(
-    config: Config,
-    models: AsyncGenerator[str, None],
-) -> RawTask:
-    """Create a synthetic GRPO task using affine data from the content service."""
-    model_id = await anext(models)
+def _as_utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
+
+# Process-local alert state, like seed_tasks._SEED_ISSUE_ALERTED: task creation is retried every cycle (and by
+# retry_with_backoff within one), so each condition alerts once (a stale build, a locked-out build) or at most every
+# AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS (a hold, keyed by build and cause), not on every retry. A task created again
+# clears the hold state, so the next failure alerts at once.
+_AFFINE_GRPO_STALE_BUILDS_ALERTED: set[int] = set()
+_AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
+_AFFINE_GRPO_HOLD_LAST_ALERTED: dict[tuple[int | None, str], datetime] = {}
+
+
+def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> float:
+    """The build's check age in hours, or ValueError for a build too stale or too small to make a task from.
+
+    The check age is from checked_at, the last time the content service confirmed the build as the newest possible. Its
+    built_at is not checked: the service rebuilds only when Affine publishes something newer, so a current build can be
+    days old. A check age over AFFINE_GRPO_MAX_CHECK_AGE_HOURS is stale but used (the caller alerts); over
+    AFFINE_GRPO_MAX_STALE_DAYS it is refused.
+    """
+    check_age = now - _as_utc(build.checked_at)
+    check_age_hours = max(check_age.total_seconds(), 0.0) / 3600
+    if check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
+        raise ValueError(
+            f"Affine GRPO build {build.build_id} was last checked {check_age_hours / 24:.1f} days ago, "
+            f"over the {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS}-day limit"
+        )
+    report = build.report
+    if report.test_rows < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
+        raise ValueError(
+            f"Affine GRPO build {build.build_id} has {report.test_rows} eligible test prompts, "
+            f"under the floor of {synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS}"
+        )
+    if report.prompts_mixed_rewards < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
+        raise ValueError(
+            f"Affine GRPO build {build.build_id} has {report.prompts_mixed_rewards} mixed-reward prompts, "
+            f"under the floor of {synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS}"
+        )
+    return check_age_hours
+
+
+def _describe_check_age(hours: float) -> str:
+    return f"{hours / 24:.1f} days" if hours >= 48 else f"{hours:.1f} h"
+
+
+async def _send_affine_grpo_alert(message: str, config: Config) -> bool:
+    """Best-effort: a failed send is logged and never stops task creation. True when the alert was sent, so a failed send
+    is tried again on the next occasion instead of being counted as sent."""
+    if not config.discord_url:
+        return False
     try:
-        response = await call_content_service(synth_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
-        logger.info(f"Retrieved affine GRPO data: {response}")
+        await send_to_discord(webhook=config.discord_url, message=message)
+    except Exception as e:
+        logger.error(f"Failed to send Discord notification: {e}")
+        return False
+    return True
 
-        if not isinstance(response, dict):
-            raise ValueError("Expected dict response from affine GRPO data endpoint")
 
-        s3_url = response.get("s3_url")
-        if not s3_url:
-            raise ValueError("No s3_url in affine GRPO data response")
+async def _alert_affine_grpo_stale_build(build: AffineGrpoBuild, check_age_hours: float, config: Config) -> None:
+    """Warn loudly on every use of a stale build; alert Discord once per build."""
+    message = (
+        f"Affine GRPO task is using STALE data: build {build.build_id} ({build.ds}) was last checked "
+        f"{_describe_check_age(check_age_hours)} ago, over the {synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS} h freshness limit. "
+        f"The round plays it; it is refused (and the round holds) once over {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days. "
+        f"Check the content service's Affine refresh."
+    )
+    logger.warning(message)
+    if build.build_id in _AFFINE_GRPO_STALE_BUILDS_ALERTED:
+        return
+    if await _send_affine_grpo_alert(message, config):
+        _AFFINE_GRPO_STALE_BUILDS_ALERTED.add(build.build_id)
 
-        logger.info(f"Looking for affine reward functions with IDs: {synth_cst.AFFINE_REWARD_FN_IDS}")
 
-        affine_reward_functions = []
-        for reward_id in synth_cst.AFFINE_REWARD_FN_IDS:
-            logger.debug(f"Attempting to fetch reward function with ID: {reward_id}")
-            reward_function = await grpo_sql.get_reward_function_by_id(config.psql_db, UUID(reward_id))
-            if reward_function:
-                affine_reward_functions.append(reward_function)
-            else:
-                logger.warning(f"Reward function {reward_id} not found in database")
+def _affine_grpo_hold_key(build_id: int | None, error: Exception) -> tuple[int | None, str]:
+    """What a hold alert is deduplicated on: the build (None: no build) and the kind of failure. The message is not part
+    of it, since it changes every cycle (a check age, a task id)."""
+    return build_id, type(error).__name__
 
-        logger.info(f"Successfully loaded {len(affine_reward_functions)} affine reward functions")
 
-        # Normalize weights to sum to 1
-        if affine_reward_functions:
-            num_functions = len(affine_reward_functions)
-            normalized_weight = 1.0 / num_functions
-            for reward_function in affine_reward_functions:
-                logger.info(f"Setting weight for {reward_function.reward_id} to {normalized_weight:.4f}")
-                reward_function.reward_weight = normalized_weight
+async def _alert_affine_grpo_hold(build_id: int | None, error: Exception, config: Config) -> None:
+    """Log every failure to create the task; alert Discord at most every AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS per build
+    and kind of failure. A ValueError is the build being refused; anything else (the database, the model-size lookup, an
+    outage) is a failure to create a task from a usable build."""
+    if isinstance(error, ValueError):
+        needs = (
+            f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days, over the size floors "
+            f"and with fewer than {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} failed preps."
+        )
+    else:
+        needs = f"Creating the task failed with {type(error).__name__}, not a refusal of the build."
+    message = redact_url_queries(
+        f"Affine GRPO task cannot be created, so its round is HOLDING: {str(error) or type(error).__name__}. "
+        f"It retries every cycle. {needs}"
+    )
+    logger.error(message)
+    key = _affine_grpo_hold_key(build_id, error)
+    now = datetime.now(timezone.utc)
+    last = _AFFINE_GRPO_HOLD_LAST_ALERTED.get(key)
+    if last is not None and now - last < timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS):
+        return
+    if await _send_affine_grpo_alert(message, config):
+        _AFFINE_GRPO_HOLD_LAST_ALERTED[key] = now
 
-        if not affine_reward_functions:
-            logger.error("No affine reward functions found in database, falling back to generic functions")
-            reward_functions = _get_generic_reward_functions()
-        else:
-            logger.info(f"Using {len(affine_reward_functions)} affine-specific reward functions")
-            reward_functions = affine_reward_functions
 
-        num_entries = response.get("num_entries", 10_000)
-        number_of_hours = _get_training_hours_from_num_rows(num_entries, model_id, task_type=TaskType.GRPOTASK)
+async def _alert_affine_grpo_build_locked_out(
+    build: AffineGrpoBuild, prep_failures: int, refusal: ValueError, config: Config
+) -> None:
+    """Alert Discord once per build that its tasks failed prep too often to make another. Sent, it stands for the first
+    hold alert of the refusal, which then repeats on its own interval."""
+    if build.build_id in _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED:
+        return
+    message = (
+        f"Affine GRPO build {build.build_id} ({build.ds}) is LOCKED OUT: {prep_failures} tasks created from it failed prep "
+        f"(the limit is {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD}). Round 3 is HOLDING: its GRPO task waits until "
+        f"the content service has a newer Affine build, after Affine publishes a new batch. Check the failed tasks' prep."
+    )
+    logger.error(message)
+    if await _send_affine_grpo_alert(message, config):
+        _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED.add(build.build_id)
+        _AFFINE_GRPO_HOLD_LAST_ALERTED[_affine_grpo_hold_key(build.build_id, refusal)] = datetime.now(timezone.utc)
 
-        current_time = datetime.utcnow()
-        end_timestamp = current_time + timedelta(hours=number_of_hours)
 
-        yarn_factor = maybe_get_yarn_factor()
-        augmentation_config = _augmentation_config_for_model(TaskType.GRPOTASK, model_id, allow_augmentation=False)
+async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, config: Config) -> None:
+    """After a hold was alerted: say the task was created, and clear the hold state so the next failure alerts at once."""
+    if not _AFFINE_GRPO_HOLD_LAST_ALERTED:
+        return
+    _AFFINE_GRPO_HOLD_LAST_ALERTED.clear()
+    message = (
+        f"Affine GRPO task created again: task {task.task_id} from build {build.build_id} ({build.ds}); "
+        f"its round is no longer holding."
+    )
+    logger.info(message)
+    await _send_affine_grpo_alert(message, config)
+
+
+@retry_network_with_backoff
+async def create_affine_grpo_task(config: Config) -> RawTask:
+    """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
+
+    The train file holds one row per math prompt with its gold answer (extra), Affine's crowned rollouts and SFT traces;
+    the test file holds the pool of eligible test prompts with their answers (Affine's active pool minus every prompt in
+    the train file), from which prep draws the task's test set (sample_rollout_test_rows). Both always come from the one
+    build. The task is graded by the math answer reward function, with Affine's instruction as the system prompt. No YaRN
+    and no augmentation: miners train the model as published. The response's urls are presigned, so neither the logs nor
+    the errors raised here carry them.
+
+    A stale build (checked over AFFINE_GRPO_MAX_CHECK_AGE_HOURS ago, within AFFINE_GRPO_MAX_STALE_DAYS) is used with an
+    alert, sent once the task is stored. Any failure raises with a hold alert (_alert_affine_grpo_hold): the caller's
+    round holds and retries. That covers a build that cannot be fetched or is refused, and a task or build record that
+    cannot be stored. A build whose tasks already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is refused the
+    same way, with an alert of its own once per build: a new task from it would be the identical task. Only a network or
+    HTTP error is retried within the call. The build each task used is recorded in affine_grpo_task_builds.
+    """
+    current_time = datetime.utcnow()
+    build: AffineGrpoBuild | None = None
+    try:
+        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
+        build = parse_affine_grpo_build(response)
+        check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
+        prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
+        if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
+            refusal = ValueError(
+                f"{prep_failures} tasks created from Affine GRPO build {build.build_id} failed prep; a new task from it "
+                f"would be the same task, so it waits for a newer build"
+            )
+            await _alert_affine_grpo_build_locked_out(build, prep_failures, refusal, config)
+            raise refusal
+        stale = check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
+        report = build.report
+        logger.info(
+            f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, "
+            f"{build.n_batches} batches, built {_as_utc(build.built_at).isoformat()}, "
+            f"checked {_as_utc(build.checked_at).isoformat()}, "
+            f"{'STALE' if stale else 'fresh'}): "
+            f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
+            f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
+        )
+        number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
         task = GrpoRawTask(
-            model_id=model_id,
-            ds=s3_url,
+            model_id=t_cst.AFFINE_GRPO_MODEL_ID,
+            ds=build.ds,
+            file_format=FileFormat.S3,
+            training_data=build.train_s3_url,
+            test_data=build.test_s3_url,
             field_prompt="prompt",
-            reward_functions=reward_functions,
+            extra_column="extra",
+            field_rollouts="rollouts",
+            field_sft="sft",
+            system_prompt=synth_cst.AFFINE_GRPO_SYSTEM_PROMPT,
+            reward_functions=[math_answer_reward_function(reward_weight=1.0)],
             status=TaskStatus.PENDING,
             is_organic=False,
             created_at=current_time,
-            termination_at=end_timestamp,
+            termination_at=current_time + timedelta(hours=number_of_hours),
             hours_to_complete=number_of_hours,
             account_id=service_cst.NULL_ACCOUNT_ID,
-            file_format=FileFormat.S3,
-            extra_column="extra",
-            yarn_factor=yarn_factor,
-            augmentation_config=augmentation_config,
+            yarn_factor=None,
+            augmentation_config=None,
         )
-
-        logger.info(f"New affine GRPO task created with S3 dataset: {s3_url}, augmented={augmentation_config is not None}")
-
         task = await add_task(task, config.psql_db)
-
-        return task
-
+        try:
+            await record_affine_grpo_task_build(
+                AffineGrpoTaskBuild(
+                    task_id=task.task_id,
+                    build_id=build.build_id,
+                    ds=build.ds,
+                    built_at=_as_utc(build.built_at),
+                    checked_at=_as_utc(build.checked_at),
+                    check_age_hours=check_age_hours,
+                    stale=stale,
+                ),
+                config.psql_db,
+            )
+        except Exception:
+            # No Affine GRPO task may exist without its build record: a stale task would be indistinguishable from a fresh one.
+            logger.error(f"AFFINE_GRPO_TASK: recording the build of task {task.task_id} failed; deleting the task")
+            await delete_task(task.task_id, config.psql_db)
+            raise
+        logger.info(
+            f"AFFINE_GRPO_TASK: saved task {task.task_id} on {task.model_id}, ds={task.ds}, hours={number_of_hours}, "
+            f"stale={stale}"
+        )
     except Exception as e:
-        logger.error(f"Failed to create affine GRPO task: {e}")
+        # Every failure holds the round, each with an alert: a refused build, the database, the model-size lookup or an
+        # outage.
+        await _alert_affine_grpo_hold(build.build_id if build is not None else None, e, config)
+        raise
+    await _alert_affine_grpo_recovered(task, build, config)
+    if stale:
+        await _alert_affine_grpo_stale_build(build, check_age_hours, config)
+    return task
 
 
 @retry_with_backoff

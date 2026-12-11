@@ -27,6 +27,7 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 | `quant_tournament_sources`, `quant_task_sources` | Which text tournament and text task each compression tournament and task takes its model from. |
 | `quant_sku_references` | The uncompressed reference loss per task, hotkey and evaluation GPU type. |
 | `continuous_sft_state`, `continuous_sft_task_chunks` | The position of each continuous-SFT lineage and the position each task was created with. |
+| `affine_grpo_task_builds` | The Affine build each Affine GRPO task was created from, and whether it was stale. |
 | `tournament_boss_rank_comparisons` | The rank comparison between the boss and each paid contender, written when a text or compression tournament completes with the boss keeping the crown. |
 | `tournament_boss_head_to_heads` | The head-to-heads against the boss of the miners in 2nd and 3rd place, one row per task, written when a tournament that plays the round plan completes. Each win adds a bonus to that place's share. |
 | `trainers_gpus` | The GPUs each trainer reports. |

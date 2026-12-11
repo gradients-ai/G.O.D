@@ -682,6 +682,30 @@ class TestNonBossInstructCap:
 
         assert await orchestrator._hours_after_prep(_upstream(), CONFIG) == 4.5
 
+    @pytest.mark.parametrize(
+        "task_type, params_b, capped",
+        [
+            (TaskType.INSTRUCTTEXTTASK, 6, True),  # drawn in place of a failed text_r3 role
+            (TaskType.INSTRUCTTEXTTASK, 40, False),  # the big task
+            (TaskType.DPOTASK, 6, False),  # the drawn DPO task
+            (TaskType.CHATTASK, 8, False),  # the continuous task drawn for a failed continuous role
+        ],
+    )
+    async def test_the_boss_round_of_a_seeded_text_tournament_caps_only_the_text_r3_stand_in(
+        self, resized, monkeypatch, task_type, params_b, capped
+    ):
+        self._patch_round(monkeypatch, in_tournament=False, final=True, text_tournament_id="text-1", seeded=True)
+        task = _upstream().model_copy(update={"task_type": task_type, "model_params_count": params_b * 1_000_000_000})
+
+        expected = data_cst.NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS if capped else 4.5
+        assert await orchestrator._hours_after_prep(task, CONFIG) == expected
+
+    async def test_the_boss_round_of_an_unseeded_text_tournament_is_not_capped(self, resized, monkeypatch):
+        self._patch_round(monkeypatch, in_tournament=False, final=True, text_tournament_id="text-1", seeded=False)
+        task = _upstream().model_copy(update={"model_params_count": 6_000_000_000})
+
+        assert await orchestrator._hours_after_prep(task, CONFIG) == 4.5
+
     async def test_env_task_is_not_capped(self, resized, monkeypatch):
         self._patch_round(monkeypatch, in_tournament=True, final=False)
         env_task = SimpleNamespace(task_type=TaskType.ENVIRONMENTTASK, task_id=uuid.uuid4(), hours_to_complete=3.0)

@@ -130,7 +130,7 @@ LATEST_TOURNAMENTS_CACHE_KEY = "latest_tournaments_details"
 # Per-miner boss comparisons of a finished round, cached in Redis. Bump the version whenever the stored shape changes so
 # entries of the old shape are never served.
 BOSS_COMPARISONS_REDIS_PREFIX = "boss_comparisons"
-BOSS_COMPARISONS_SCHEMA_VERSION = 2
+BOSS_COMPARISONS_SCHEMA_VERSION = 3
 
 CLAUDE_REPO_DIFF_MODEL = "claude-sonnet-4-5"
 CLAUDE_REPO_DIFF_MAX_TURNS = 30
@@ -204,6 +204,11 @@ BOSS_ROUND_LARGE_INSTRUCT_MAX_SIZE_B = 72.0
 
 # DPO and GRPO tasks draw models no larger than this, replacements included.
 PREFERENCE_TASK_MAX_SIZE_B = 8.0
+
+# The Affine GRPO task (create_affine_grpo_task) always trains this model: Affine's r000030 head as a text-only
+# Qwen3_5ForCausalLM (the vision tower dropped, the language weights unchanged). It is never drawn, so the size cap
+# above does not apply. It trains on a fixed 2xH100 (gpu_requirements), not the 4xH100 its doubled GRPO size would give.
+AFFINE_GRPO_MODEL_ID = "gradients-io-tournaments/affine-challenge-starting-point"
 
 # --- Continuous-SFT boss task ---------------------------------------------------------------
 # Chat-SFT lineages carried across tournaments; each round trains the next stage-1 chunk from the
@@ -285,9 +290,9 @@ MODEL_PARAMS_TO_BILLIONS = 1e9
 # agree with crowning. See challenger_beats_boss in thresholds.py.
 BOSS_ROUND_WIN_MARGIN = 0.01
 
-# Paired per-example boss-round gate (instruct + DPO only; GRPO/env keep the relative margin
-# above). A relative margin is the wrong scale for a log-likelihood loss: a difference of D nats
-# is D nats of evidence whether the loss is 0.02 or 2.0, so `abs(boss) * 1%` collapses to nothing
+# Paired per-example boss-round gate for log-likelihood losses (instruct, chat, DPO). A relative
+# margin is the wrong scale for a log-likelihood loss: a difference of D nats is D nats of evidence
+# whether the loss is 0.02 or 2.0, so `abs(boss) * 1%` collapses to nothing
 # exactly where the task is most saturated. Worse, a scalar mean carries no information about its
 # own uncertainty, so no threshold on it can separate a real win from held-out sampling noise.
 #
@@ -334,12 +339,17 @@ BOSS_ROUND_BOOTSTRAP_CONFIDENCE = 0.99
 BOSS_ROUND_BOOTSTRAP_RESAMPLES = 10_000
 # Fixed so two validators scoring the same boss round always agree. Never vary this.
 BOSS_ROUND_BOOTSTRAP_SEED = 20260808
-# Task types whose loss is a log-likelihood, and so eligible for the paired gate. GRPO rewards and
-# env scores are on an arbitrary scale where a relative margin is not obviously wrong, and keep it.
+# Task types whose loss is a log-likelihood, and so eligible for the paired gate in nats. A GRPO task
+# scored on its own (GRPO_PAIRED_TASK_TYPES below) has its own paired rule in points of score; a GRPO
+# task scored within its batch, and env scores, are on an arbitrary scale and keep the relative margin.
 # CHATTASK is here because the continuous-SFT boss tasks are ChatRawTask and route to the instruct
 # evaluator - and they carry the "challenger must win EVERY continuous-SFT task" dethrone gate, so
 # leaving them on the relative margin would leave the strictest rule resting on the weakest test.
 PAIRED_BOSS_ROUND_TASK_TYPES = (TaskType.INSTRUCTTEXTTASK, TaskType.DPOTASK, TaskType.CHATTASK)
+# Task types with a paired per-prompt rule in points of score (thresholds.PASS_RATE_RULE): a GRPO task that is scored
+# absolutely (validator.tasks.models.is_absolutely_scored_grpo) stores, per model, 1 - each prompt's mean sample score,
+# with no dead zone between the two sides. A GRPO task scored within its batch stores no such vector.
+GRPO_PAIRED_TASK_TYPES = (TaskType.GRPOTASK,)
 
 def expected_boss_round_task_count(tournament_type: TournamentType) -> int:
     """How many tasks a boss round is built with, for the types that can draw. 0 for the rest.
@@ -574,9 +584,15 @@ def continuous_share_seed(task) -> str | None:
 # Model-size bands in B params for the two instruct input seeds, both inside QUANT_MODEL_SIZE_B.
 SEED_INPUT_SMALL_SIZE_B = (1.0, 4.0)
 SEED_INPUT_LARGE_SIZE_B = (4.0, 8.0)
-# Model-size bands in B params of text rounds 1 and 2, inside QUANT_MODEL_SIZE_B; round 3 uses SEED_INPUT_LARGE_SIZE_B.
+# Model-size bands in B params of the text instruct seeds (TEXT_INSTRUCT_SEED_ROLES), inside QUANT_MODEL_SIZE_B. A task a
+# round draws in place of a failed instruct seed role uses its role's band.
 TEXT_R1_SIZE_B = (1.0, 2.0)
 TEXT_R2_SIZE_B = (1.5, 4.0)
+TEXT_SEED_SIZE_B: dict[SeedRole, tuple[float, float]] = {
+    SeedRole.TEXT_R1: TEXT_R1_SIZE_B,
+    SeedRole.TEXT_R2: TEXT_R2_SIZE_B,
+    SeedRole.TEXT_R3: SEED_INPUT_LARGE_SIZE_B,
+}
 # Text seed roles that never share a model: a draw for one skips the model of every other live one. Models are compared by
 # name without the org, case-insensitively, so one checkpoint published under two orgs is the same model.
 TEXT_SEED_DISTINCT_MODEL_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2})
@@ -599,14 +615,20 @@ SEED_MAX_PREP_ATTEMPTS = 3
 # Past it the seed is reported and the miners are dispatched without it.
 MINER_HOLD_MARGIN_HOURS = 6
 
-# Rounds 1-3 of a seeded text tournament are one instruct task each, in one group: the task is trained by the boss at
-# tournament start and by the round's miners when the round is reached. Round 1 advances on its task; rounds 2 and 3 on
-# average rank over every round played so far, among the remaining miners. The boss's entry is ranked in a round's
-# standings but never takes an advancement slot.
+# Rounds 1-3 of a seeded text tournament are one task each, in one group. Rounds 1 and 2 play the text_r1 and text_r2
+# instruct seeds: trained by the boss at tournament start and by the round's miners when the round is reached. Round 3 has
+# no seed (seed_role None): it creates the GRPO task (create_affine_grpo_task) when it starts, and the boss trains it
+# alongside the round's miners. A round 3 given a seed role here attaches that seed instead, and the boss round then draws
+# its own GRPO task (task_creator.round_three_played_grpo); change the plan only between tournaments.
+# Round 1 advances on its task; rounds 2 and 3 on average rank over every round played so far, among the remaining miners.
+# Round 3 advances only one of its top TEXT_ROUND_THREE_TASK_TOP miners on the GRPO task itself (round_task_top), so a lead
+# built in rounds 1 and 2 cannot carry a weak GRPO result into the boss round.
+# The boss's entry is ranked in a round's standings but never takes an advancement slot.
+TEXT_ROUND_THREE_TASK_TOP = 2
 TEXT_ROUND_PLAN = (
-    TextRoundSpec(round_number=1, seed_role=SeedRole.TEXT_R1, model_size_b=TEXT_R1_SIZE_B, advance=8),
-    TextRoundSpec(round_number=2, seed_role=SeedRole.TEXT_R2, model_size_b=TEXT_R2_SIZE_B, advance=4),
-    TextRoundSpec(round_number=3, seed_role=SeedRole.TEXT_R3, model_size_b=SEED_INPUT_LARGE_SIZE_B, advance=1),
+    TextRoundSpec(round_number=1, seed_role=SeedRole.TEXT_R1, advance=8),
+    TextRoundSpec(round_number=2, seed_role=SeedRole.TEXT_R2, advance=4),
+    TextRoundSpec(round_number=3, seed_role=None, advance=1, round_task_top=TEXT_ROUND_THREE_TASK_TOP),
 )
 
 # Rounds 1-3 of an image tournament are one task each, in one group: the boss trains the task alongside the miners and is
@@ -650,11 +672,15 @@ def round_plan(
 
 
 # --- Boss round of a seeded text tournament ---------------------------------------------------------------------------
-# Four tasks: the continuous-SFT seed (attached), one GRPO and one DPO task (created with the round), then the big task
-# (an instruct task on a 30-72B model, drawn from the BOSS_ROUND_LARGE_INSTRUCT_* pool) which is created only when the
-# challenger can still be crowned after those three. FINAL_ROUND_TEXT_TASK_DISTRIBUTION and FINAL_ROUND_TEXT_TASKS above
-# belong to the boss round of a text tournament that has no seeds and are left as they are.
-TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES = (TaskType.GRPOTASK, TaskType.DPOTASK)
+# Four tasks. Stage one: the continuous-SFT seed (attached), the text_r3 seed (attached) and the task types below (created
+# with the round). Stage two: the big task (an instruct task on a 30-72B model, drawn from the BOSS_ROUND_LARGE_INSTRUCT_*
+# pool), created only when the challenger can still be crowned after stage one. A tournament whose round 3 played the
+# text_r3 seed draws a GRPO task in that seed's slot instead.
+# FINAL_ROUND_TEXT_TASK_DISTRIBUTION and FINAL_ROUND_TEXT_TASKS above belong to the boss round of a text tournament that has
+# no seeds and are left as they are.
+TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES = (TaskType.DPOTASK,)
+# Stage one's tasks: the continuous task, the text_r3 slot's task and the drawn ones.
+TEXT_BOSS_ROUND_STAGE_ONE_TASKS = 2 + len(TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES)
 
 # How long a boss round may have nothing in flight while a task still in prep keeps it from releasing the next one, before an
 # alert names that task (tournament_manager._alert_if_boss_round_stalled). The alert changes nothing.
@@ -676,8 +702,25 @@ CROWN_LARGER_ALLOWANCE = 0.01
 
 # A text task is a win when the challenger beats the boss by at least this fraction of the boss's score magnitude (see
 # challenger_beats_boss) and, on a task with per-example losses (PAIRED_BOSS_ROUND_TASK_TYPES), also passes the paired
-# per-example test. Any other task is a non-win banded by CROWN_LARGER_ALLOWANCE on the score.
+# per-example test. Any other task is a non-win banded by CROWN_LARGER_ALLOWANCE on the score. An absolutely scored GRPO
+# task is decided by the GRPO_CROWN_* rule below instead; a GRPO task scored within its batch takes this margin.
 TEXT_CROWN_WIN_MARGIN = 0.01
+
+# An absolutely scored GRPO task (crown.grpo_head_to_head; score = mean reward in [0, 1], higher is better, one point is
+# 0.01) is a win when, paired prompt by prompt, the challenger's mean gap over the boss is at least GRPO_CROWN_MIN_MEAN_GAP
+# and the one-sided GRPO_CROWN_BOOTSTRAP_CONFIDENCE bootstrap lower bound of that gap is above zero (thresholds.PASS_RATE_RULE;
+# no dead zone, no win-rate test, a floor that does not scale with the boss's score). A non-win is beyond the allowances only
+# when the boss passes the same test against the challenger. When the per-prompt results cannot be paired the task is never
+# a win, and a challenger trailing by more than GRPO_CROWN_UNPAIRABLE_ALLOWANCE points of score is beyond.
+# One point: the same 1% floor the other text tasks use, as an absolute gap because a pass rate has a natural scale.
+GRPO_CROWN_MIN_MEAN_GAP = 0.01
+# Two equal models pass at 1% by construction, so a lucky draw crowns (or, swapped, eliminates) about once in a hundred.
+# With 500 prompts x 4 samples the bound clears zero only at an observed gap of about three points (estimated from a
+# per-prompt gap standard deviation near 0.3, not measured), so it, not the floor, is the test that usually binds.
+GRPO_CROWN_BOOTSTRAP_CONFIDENCE = 0.99
+# Without pairable vectors there is no test to lean on: twice the floor keeps one noisy unpaired evaluation from ending a
+# challenger's run.
+GRPO_CROWN_UNPAIRABLE_ALLOWANCE = 0.02
 
 # An image task is a win when the challenger's weighted loss is lower than the boss's by at least this fraction of the boss's
 # loss (see challenger_beats_boss). The task is decided on the scalar alone, with no paired test; any other result is a non-win

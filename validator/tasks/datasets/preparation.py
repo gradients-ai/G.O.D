@@ -38,6 +38,7 @@ from validator.db.sql.calibration import record_calibration_rows
 from validator.db.sql.continuous_sft import get_continuous_sft_task_chunk
 from validator.evaluation.dataset_configs import get_default_dataset_config
 from validator.infrastructure.cache import delete_dataset_from_cache
+from validator.tasks.datasets.affine_grpo_data import fresh_affine_grpo_task_data
 from validator.tasks.datasets.calibration import ROW_HASH_COLUMN
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.calibration import carve_calibration
@@ -57,6 +58,7 @@ from validator.tasks.models import EnvRawTask
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import QuantRawTask
+from validator.tasks.models import is_absolutely_scored_grpo
 
 
 logger = get_logger(__name__)
@@ -143,11 +145,26 @@ def unzip_to_temp_path(zip_file_path: str) -> str:
     return str(root)
 
 
-async def load_dataset_from_s3(dataset_url: str, max_file_size_bytes: int = None) -> Dataset | DatasetDict:
-    """Load a dataset from S3 storage."""
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(cst.SHA256_READ_BLOCK_BYTES), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+async def load_dataset_from_s3(
+    dataset_url: str, max_file_size_bytes: int = None, expected_sha256: str | None = None
+) -> Dataset | DatasetDict:
+    """Load a dataset from S3 storage. With expected_sha256, a downloaded file of another hash is a DataFetchError (a
+    truncated or swapped download), so prep fetches it again instead of failing the task."""
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             local_file_path = await fetch_s3_file(dataset_url, save_path=temp_dir)
+            if expected_sha256 is not None:
+                actual = await asyncio.to_thread(_file_sha256, local_file_path)
+                if actual != expected_sha256:
+                    raise DataFetchError(f"downloaded file has sha256 {actual}, expected {expected_sha256}")
             if max_file_size_bytes:
                 file_size = os.path.getsize(local_file_path)
                 if file_size > max_file_size_bytes:
@@ -240,8 +257,15 @@ def _near_duplicate_texts(task: AnyTextTypeRawTask, train_dataset: Dataset) -> l
 
 
 async def reject_near_duplicate_dataset(task: AnyTextTypeRawTask, train_dataset: Dataset) -> None:
-    """Fail data prep on a near-duplicate dataset, before a GPU is spent on model prep. Organic tasks are exempt."""
+    """Fail data prep on a near-duplicate dataset, before a GPU is spent on model prep.
+
+    Organic tasks are exempt, and so is an absolutely scored GRPO task (the Affine GRPO task): its train file is a fixed
+    build of prompts with their rollouts, which a replacement cannot redraw, and it is scored on its own held-out test
+    pool, so a repeated prompt cannot leak into the score. Failing it would only re-create the identical task.
+    """
     if task.is_organic or not isinstance(task, (InstructTextRawTask, DpoRawTask, GrpoRawTask)):
+        return
+    if is_absolutely_scored_grpo(task):
         return
     texts = _near_duplicate_texts(task, train_dataset)
     rate = await asyncio.to_thread(compute_near_duplicate_rate, texts)
@@ -331,10 +355,14 @@ def train_test_split_image(dataset_path: str, require_controls: bool = False, n_
 
 
 async def download_and_load_dataset(
-    dataset_name: str, file_format: FileFormat, max_file_size_bytes: int = cst.MAX_FILE_SIZE_BYTES
+    dataset_name: str,
+    file_format: FileFormat,
+    max_file_size_bytes: int = cst.MAX_FILE_SIZE_BYTES,
+    expected_sha256: str | None = None,
 ) -> Dataset:
+    """expected_sha256 (S3 files only) is the hash the downloaded file must have (load_dataset_from_s3)."""
     if file_format == FileFormat.S3:
-        dataset = await load_dataset_from_s3(dataset_name, max_file_size_bytes)
+        dataset = await load_dataset_from_s3(dataset_name, max_file_size_bytes, expected_sha256=expected_sha256)
     else:
         try:
             revision = resolve_code_free_hub_dataset(dataset_name)
@@ -399,11 +427,19 @@ def _rows(dataset: Dataset, columns: list[str]):
             yield dict(zip(names, values))
 
 
+def _grpo_trace_columns(task: AnyTextTypeRawTask | QuantRawTask | None) -> set[str]:
+    """A GRPO task's rollout and SFT columns: lists of {output, ...} per row, written as they are, never stringified."""
+    if not isinstance(task, GrpoRawTask):
+        return set()
+    return {column for column in (task.field_rollouts, task.field_sft) if column}
+
+
 def _converted_rows(dataset: Dataset, columns: list[str], task: AnyTextTypeRawTask | QuantRawTask | None):
     """Yield (row_dict, is_row_empty) for each row kept."""
     is_chat_task = _is_chat_task(task)
     if is_chat_task:
         role_field, content_field = _chat_fields(task)
+    trace_columns = _grpo_trace_columns(task)
 
     for row in _rows(dataset, columns):
         row_dict = {}
@@ -415,6 +451,8 @@ def _converted_rows(dataset: Dataset, columns: list[str], task: AnyTextTypeRawTa
                 # Ensure consistent data types: strings for non-ChatTask, preserve type for ChatTask
                 if is_chat_task:
                     processed_value = process_chat_row(value, role_field, content_field)
+                elif col in trace_columns:
+                    processed_value = list(value) if value is not None else []
                 else:
                     processed_value = str(value) if value is not None else ""
 
@@ -526,8 +564,11 @@ async def _process_and_upload_datasets(
     ds_hf_name=None,
     psql_db=None,
     calibration_dataset=None,
+    test_columns_to_sample: list[str] | None = None,
 ) -> PreparedTextSplit:
+    """test_columns_to_sample, when given, replaces columns_to_sample for the test file (see columns_for_split)."""
     files_to_delete = []
+    test_columns = columns_to_sample if test_columns_to_sample is None else test_columns_to_sample
     logger.info("Processing and uploading datasets to MinIO storage")
     logger.info(f"Train dataset: {train_dataset}\nTest dataset: {test_dataset}")
     logger.info(f"Columns to sample: {columns_to_sample}")
@@ -545,7 +586,7 @@ async def _process_and_upload_datasets(
         else:
             train_json_url = train_dataset
         if should_reupload_test:
-            test_json_path, test_json_size = await _json_file(test_dataset, columns_to_sample, task, prefix="test_data_")
+            test_json_path, test_json_size = await _json_file(test_dataset, test_columns, task, prefix="test_data_")
             files_to_delete.append(test_json_path)
             await _check_file_size(test_json_size, "test_data")
             test_json_url = await upload_file_to_minio(test_json_path, BUCKET_NAME, f"{os.urandom(8).hex()}_test_data.json")
@@ -630,6 +671,7 @@ def pick_columns_to_sample(task: AnyTextTypeRawTask | QuantRawTask, dataset: Dat
         columns_to_sample = [cst.STANDARD_GRPO_PROMPT_COLUMN]
         if task.extra_column:
             columns_to_sample.append(cst.STANDARD_GRPO_EXTRA_COLUMN)
+        columns_to_sample += [column for column in (task.field_rollouts, task.field_sft) if column]
     elif isinstance(task, ChatRawTask):
         columns_to_sample = [task.chat_column if task.chat_column else cst.STANDARD_CHAT_MESSAGES_COLUMN]
     elif isinstance(task, EnvRawTask):
@@ -637,6 +679,15 @@ def pick_columns_to_sample(task: AnyTextTypeRawTask | QuantRawTask, dataset: Dat
     else:
         raise ValueError(f"Unsupported task type: {task.task_type}")
     return columns_to_sample
+
+
+def columns_for_split(task: AnyTextTypeRawTask | QuantRawTask, columns: list[str], dataset: Dataset) -> list[str]:
+    """The sampled columns one split writes: a GRPO task's rollout and SFT columns only where the split has them.
+
+    They are train-only data, so a given test file carries neither. Every other column is written by every split.
+    """
+    trace_columns = _grpo_trace_columns(task)
+    return [column for column in columns if column not in trace_columns or column in dataset.column_names]
 
 
 def standardize_column_names(dataset: Dataset, task: InstructTextRawTask) -> Dataset:
@@ -897,11 +948,29 @@ async def prepare_text_task(
             train_ds = train_ds.remove_columns([ROW_HASH_COLUMN])
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
     else:
+        # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
+        affine_data = (
+            await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
+            if _is_given_rollout_split(task) and keypair is not None and psql_db is not None
+            else None
+        )
+        if affine_data is not None:
+            task.training_data, task.test_data = affine_data.train_url, affine_data.test_url
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
-            train_ds = await download_and_load_dataset(task.training_data, task.file_format)
+            train_ds = await download_and_load_dataset(
+                task.training_data,
+                task.file_format,
+                expected_sha256=affine_data.train_sha256 if affine_data is not None else None,
+            )
             train_ds = select_continuous_rows(task, train_ds)
-            test_ds = await download_and_load_dataset(task.test_data, task.file_format)
+            test_ds = await download_and_load_dataset(
+                task.test_data,
+                task.file_format,
+                expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
+            )
+            if _is_given_rollout_split(task):
+                test_ds = sample_rollout_test_rows(task, test_ds)
             if carve:  # hashed on the raw rows, before standardisation, like the self-split path
                 train_ds = with_row_hashes(train_ds)
                 test_ds = with_row_hashes(test_ds)
@@ -929,10 +998,11 @@ async def prepare_text_task(
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
 
     total_size = len(train_ds) + len(test_ds)
-    check_ds_num_rows(total_size)
+    check_ds_num_rows(total_size, minimum=1 if _is_given_rollout_split(task) else cst.MINIMUM_DATASET_ROWS)
     await reject_near_duplicate_dataset(task, train_ds)
 
     columns_to_sample = pick_columns_to_sample(task, train_ds)
+    test_columns_to_sample = columns_for_split(task, columns_to_sample, test_ds)
 
     if any(col not in train_ds.column_names for col in columns_to_sample):
         raise ValueError(f"Column {columns_to_sample} not found in train dataset")
@@ -963,6 +1033,7 @@ async def prepare_text_task(
         train_dataset_name if task.file_format == FileFormat.HF else None,
         psql_db,
         calibration_dataset=calibration_ds,
+        test_columns_to_sample=test_columns_to_sample,
     )
     if calibration_ds is not None and task.test_data:
         # Not recorded per dataset: a given split is never re-split, and its urls are presigned (no stable dataset key).
@@ -1053,9 +1124,29 @@ async def _check_file_size(file_size: int, file_type: str) -> None:
         )
 
 
-def check_ds_num_rows(num_rows: int) -> int:
-    if num_rows < cst.MINIMUM_DATASET_ROWS:
-        error_msg = f"Dataset has only {num_rows} rows, minimum required is {cst.MINIMUM_DATASET_ROWS}"
+def sample_rollout_test_rows(task: GrpoRawTask, test_ds: Dataset) -> Dataset:
+    """The task's test set drawn from a given rollout split's pool of eligible test prompts: GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+    rows (all of them when the pool is no larger), in the file's order, seeded by the task id. The id is a random uuid
+    assigned when the task is stored, so the sample is fixed for the task (a re-run of prep keeps it) and cannot be
+    known before the task exists."""
+    if task.task_id is None:
+        raise ValueError("A GRPO task with a given rollout split needs its task id to draw its test set")
+    if len(test_ds) <= cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS:
+        return test_ds
+    seed = f"{cst.GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL}:{task.task_id}"
+    kept = sorted(random.Random(seed).sample(range(len(test_ds)), cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS))
+    logger.info(f"Task {task.task_id}: test set is {len(kept)} rows drawn from a pool of {len(test_ds)}")
+    return test_ds.select(kept)
+
+
+def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
+    """A GRPO task with its own test file and a rollout column: its row count is the build's, not a dataset to reject."""
+    return isinstance(task, GrpoRawTask) and bool(task.test_data) and bool(task.field_rollouts)
+
+
+def check_ds_num_rows(num_rows: int, minimum: int = cst.MINIMUM_DATASET_ROWS) -> int:
+    if num_rows < minimum:
+        error_msg = f"Dataset has only {num_rows} rows, minimum required is {minimum}"
         logger.error(error_msg)
         raise ValueError(error_msg)
     if num_rows > cst.MAXIMUM_DATASET_ROWS:
