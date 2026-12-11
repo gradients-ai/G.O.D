@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import tempfile
 from typing import Optional
@@ -73,12 +74,34 @@ async def repository_exists(name: str, token: str, username: str) -> bool:
             return response.status == 200
 
 
-async def repository_has_branch(name: str, branch: str, token: str, username: str) -> bool:
-    """True when the repository exists and has the branch (works for private repos the token can read)."""
-    url = f"https://api.github.com/repos/{username}/{name}/branches/{branch}"
+class GitHubLookupError(RuntimeError):
+    """A GitHub read failed for a reason other than "not found" (rate limit, auth, 5xx)."""
+
+
+async def _github_get(url: str, token: str) -> Optional[dict]:
+    """The JSON of a GitHub GET, None on 404; GitHubLookupError on any other failure."""
     async with aiohttp.ClientSession() as session:
         async with session.get(url, headers=_github_headers(token)) as response:
-            return response.status == 200
+            if response.status == 200:
+                return await response.json()
+            if response.status == 404:
+                return None
+            raise GitHubLookupError(f"GET {url} returned {response.status}")
+
+
+async def get_repository(name: str, token: str, username: str) -> Optional[dict]:
+    """The repository (works for private repos the token can read), or None when it does not exist."""
+    return await _github_get(f"https://api.github.com/repos/{username}/{name}", token)
+
+
+async def repository_has_branch(name: str, branch: str, token: str, username: str) -> bool:
+    """True when the repository has the branch; False when it (or the repository) does not exist."""
+    return await _github_get(f"https://api.github.com/repos/{username}/{name}/branches/{branch}", token) is not None
+
+
+def _is_copy_of(repository: dict, participant_hotkey: str) -> bool:
+    """The repository is the copy of this participant's code (the description names the participant)."""
+    return (repository.get("description") or "").endswith(f"Participant: {participant_hotkey}")
 
 
 async def set_repository_visibility(name: str, private: bool, token: str, username: str) -> bool:
@@ -204,13 +227,15 @@ async def upload_tournament_participant_repository(
             logger.info(f"Repository {repo_name} already exists, will force push to it...")
             new_repo_url = f"https://github.com/{github_username}/{repo_name}.git"
             await update_repository_description(repo_name, description, github_token, github_username)
-            # It may be a private backup whose push never completed; this upload is the public one.
-            if not await set_repository_visibility(repo_name, False, github_token, github_username):
-                raise RuntimeError(f"Could not make repository {repo_name} public")
+            # It may be a private backup (empty, or of an earlier winner); it is made public only after the push
+            # below has replaced its content, so an earlier winner's code is never exposed.
+            existing = await get_repository(repo_name, github_token, github_username)
+            make_public = bool(existing and existing.get("private"))
         else:
             logger.info(f"Creating repository: {repo_name}")
             new_repo = await create_github_repository(repo_name, description, github_token, github_username)
             new_repo_url = new_repo["clone_url"]
+            make_public = False
 
         logger.info(f"Cloning and pushing {training_repo}...")
         clone_and_push_repository(
@@ -220,6 +245,8 @@ async def upload_tournament_participant_repository(
             commit_hash,
             source_github_token=participant_github_token,
         )
+        if make_public and not await set_repository_visibility(repo_name, False, github_token, github_username):
+            raise RuntimeError(f"Could not make repository {repo_name} public")
 
         logger.info(f"Successfully re-uploaded {training_repo} to {new_repo_url}")
 
@@ -243,8 +270,9 @@ async def backup_participant_repository_privately(
     """Copy a participant's repository at its commit into a private repository in our org.
 
     Used as soon as a winner is decided, so the code survives the miner deleting their repo before the tournament is
-    marked completed. publish_participant_repository makes it public on completion. A repository that already has its
-    main branch is left untouched (the miner's repo may be gone by now). Returns the URL, or None on failure.
+    marked completed. publish_participant_repository makes it public on completion. A copy of this participant that
+    already has its main branch is left untouched (the miner's repo may be gone by now); a copy of someone else (the
+    winner changed) is overwritten. Returns the URL, or None on failure.
     """
     github_token = config.github_token
     github_username = config.github_username
@@ -254,21 +282,31 @@ async def backup_participant_repository_privately(
 
     repo_name = participant_repository_name(tournament_id, tournament_type, position)
     new_repo_url = f"https://github.com/{github_username}/{repo_name}.git"
+    description = _participant_repository_description(tournament_id, tournament_type, participant_hotkey, position)
     try:
-        if await repository_has_branch(repo_name, "main", github_token, github_username):
-            logger.info(f"Private backup {repo_name} already exists")
-            return new_repo_url
-        if not await repository_exists(repo_name, github_token, github_username):
-            description = _participant_repository_description(
-                tournament_id, tournament_type, participant_hotkey, position
-            )
+        repository = await get_repository(repo_name, github_token, github_username)
+        if repository is None:
             await create_github_repository(repo_name, description, github_token, github_username, private=True)
-        clone_and_push_repository(
+        elif _is_copy_of(repository, participant_hotkey) and await repository_has_branch(
+            repo_name, "main", github_token, github_username
+        ):
+            logger.info(f"Private backup {repo_name} of {participant_hotkey} already exists")
+            return new_repo_url
+        else:
+            if not repository.get("private"):
+                # Never push a winner's code into a public repo before completion.
+                logger.error(f"{repo_name} exists and is public; not backing up {participant_hotkey} into it")
+                return None
+            # An empty copy (failed push) or a copy of an earlier winner: point it at this participant first.
+            if not await update_repository_description(repo_name, description, github_token, github_username):
+                return None
+        await asyncio.to_thread(
+            clone_and_push_repository,
             training_repo,
             new_repo_url,
             github_token,
             commit_hash,
-            source_github_token=participant_github_token,
+            participant_github_token,
         )
         logger.info(f"Backed up {participant_hotkey}'s repository privately to {new_repo_url}")
         return new_repo_url
@@ -284,9 +322,9 @@ async def publish_participant_repository(
     config: Config,
     position: Optional[int] = None,
 ) -> Optional[str]:
-    """Make the private backup made by backup_participant_repository_privately public.
+    """Make this participant's private backup (backup_participant_repository_privately) public.
 
-    Returns the URL, or None when there is no backup with a main branch or the change fails.
+    Returns the URL, or None when there is no backup of this participant with a main branch, or the change fails.
     """
     github_token = getattr(config, "github_token", None)
     github_username = getattr(config, "github_username", None)
@@ -295,12 +333,15 @@ async def publish_participant_repository(
 
     repo_name = participant_repository_name(tournament_id, tournament_type, position)
     try:
+        repository = await get_repository(repo_name, github_token, github_username)
+        if repository is None or not _is_copy_of(repository, participant_hotkey):
+            return None
         if not await repository_has_branch(repo_name, "main", github_token, github_username):
             return None
-        if not await set_repository_visibility(repo_name, False, github_token, github_username):
+        if repository.get("private") and not await set_repository_visibility(
+            repo_name, False, github_token, github_username
+        ):
             return None
-        description = _participant_repository_description(tournament_id, tournament_type, participant_hotkey, position)
-        await update_repository_description(repo_name, description, github_token, github_username)
         new_repo_url = f"https://github.com/{github_username}/{repo_name}.git"
         logger.info(f"Made the backup of {participant_hotkey}'s repository public: {new_repo_url}")
         return new_repo_url

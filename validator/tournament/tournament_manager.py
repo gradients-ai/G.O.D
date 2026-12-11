@@ -2815,6 +2815,7 @@ def _calculate_next_tournament_start_time(last_created_at: datetime, tournament_
 _winner_upload_attempted_at: dict[str, datetime] = {}
 _winner_backup_attempted_at: dict[str, datetime] = {}
 _winner_backed_up: set[str] = set()
+_winner_backup_alerted: set[str] = set()
 
 
 async def backup_decided_tournament_winner(tournament_type: TournamentType, psql_db: PSQLDB, config: Config) -> None:
@@ -2852,8 +2853,16 @@ async def backup_decided_tournament_winner(tournament_type: TournamentType, psql
         )
         if url:
             _winner_backed_up.add(key)
-        else:
-            logger.warning(f"Private backup of the winner of {tournament.tournament_id} failed; will retry")
+            return
+        logger.warning(f"Private backup of the winner of {tournament.tournament_id} failed; will retry")
+        if key not in _winner_backup_alerted and config.discord_url:
+            _winner_backup_alerted.add(key)
+            await send_to_discord(
+                config.discord_url,
+                f"Private backup of the winner's repo failed for {tournament.tournament_id} ({winner.hotkey}, "
+                f"{winner.training_repo}). Retrying every {t_cst.WINNER_UPLOAD_RETRY_INTERVAL // 60} min; "
+                "if the miner's repo is gone, copy it by hand before completing the tournament.",
+            )
     except Exception as e:
         logger.error(f"Private winner backup for {tournament_type.value} failed: {type(e).__name__}: {e}", exc_info=True)
 
