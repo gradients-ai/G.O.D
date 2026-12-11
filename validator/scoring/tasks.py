@@ -32,6 +32,7 @@ from core.models.payload_models import EvaluationResultImage
 from core.models.payload_models import EvaluationResultText
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TEXT_TASK_TYPES
 from core.models.task_models import TaskType
@@ -78,6 +79,7 @@ from validator.scoring.models import Submission
 from validator.scoring.quant_ranking import SCORED_FAIL_REASON_PREFIX
 from validator.scoring.quant_ranking import QuantFreeformPolicy
 from validator.scoring.quant_ranking import eval_gpu_from_column
+from validator.scoring.quant_ranking import excess_nats
 from validator.scoring.quant_ranking import freeform_ln_penalty
 from validator.scoring.quant_ranking import freeform_passed
 from validator.scoring.quant_ranking import normalised_loss
@@ -85,8 +87,10 @@ from validator.scoring.quant_ranking import rank_metric_for
 from validator.scoring.quant_ranking import rank_quant_results
 from validator.scoring.quant_ranking import reference_on
 from validator.scoring.quant_ranking import scored_fail_reason
+from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
+from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import freeform_penalty_policy
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
@@ -134,14 +138,18 @@ _RANKING_TYPES = {
     TaskType.QUANTFIXEDTASK: "quant test_loss / same-SKU reference",
     TaskType.QUANTFREEFORMTASK: "quant penalised bytes under cap",
 }
-# A freeform row over the cap is out of the bytes race and ranks after every under-cap row, closest normalised loss first.
+# A freeform row over the cap is out of the bytes race and ranks after every under-cap row, closest first: by normalised loss
+# on a ratio task, by extra loss in nats per token on a nats task.
 FREEFORM_OVER_CAP_RANKING_TYPE = "quant normalised loss, over cap"
+FREEFORM_OVER_CAP_NATS_RANKING_TYPE = "quant extra loss in nats, over cap"
 
 
-def _ranking_type_for(result: MinerResults, ranking_type: str) -> str:
+def _ranking_type_for(result: MinerResults, ranking_type: str, policy: QuantFreeformPolicy) -> str:
     """What this row was actually ranked on: the task's ranking type, except for a freeform row over the cap
     (passed_bar is set by _set_freeform_verdict before ranking)."""
     if result.task_type == TaskType.QUANTFREEFORMTASK and result.passed_bar is False:
+        if policy is not None and policy.unit == QuantPenaltyUnit.NATS:
+            return FREEFORM_OVER_CAP_NATS_RANKING_TYPE
         return FREEFORM_OVER_CAP_RANKING_TYPE
     return ranking_type
 
@@ -176,11 +184,11 @@ def _set_freeform_verdict(miner_results: list[MinerResults], policy: QuantFreefo
 
 
 def _freeform_log_suffix(result: MinerResults, metric: float) -> str:
-    """Why a freeform entry ranked where it did: r, effective size S and ln P; empty for other rows."""
+    """Why a freeform entry ranked where it did: r, extra loss in nats, effective size S and ln P; empty for other rows."""
     if result.task_type != TaskType.QUANTFREEFORMTASK:
         return ""
     ln_penalty = f"{result.freeform_penalty:.4f}" if result.freeform_penalty is not None else "n/a"
-    return f" r={normalised_loss(result):.4f} S={metric:.0f} lnP={ln_penalty}"
+    return f" r={normalised_loss(result):.4f} extra_nats={excess_nats(result):.4f} S={metric:.0f} lnP={ln_penalty}"
 
 
 def _score_quant_scored_fails(scored_fails: list[MinerResults], rank: int) -> None:
@@ -250,11 +258,11 @@ def _calculate_quant_ranking_and_scores(
         top_result, top_metric = ranked_results[0]
         with LogContext(miner_hotkey=top_result.hotkey):
             top_result.score = scoring_cst.FIRST_PLACE_SCORE
-            top_result.score_reason = f"{RANKED_FIRST_REASON_PREFIX}{_ranking_type_for(top_result, ranking_type)}"
+            top_result.score_reason = f"{RANKED_FIRST_REASON_PREFIX}{_ranking_type_for(top_result, ranking_type, policy)}"
             logger.info(
                 f"Miner {top_result.hotkey} (finetuned):"
                 f" test_loss={top_result.test_loss:.4f}"
-                f" {_ranking_type_for(top_result, ranking_type)}={top_metric:.4f}"
+                f" {_ranking_type_for(top_result, ranking_type, policy)}={top_metric:.4f}"
                 f"{_freeform_log_suffix(top_result, top_metric)}"
                 f" score={top_result.score:.4f}"
                 f" score_reason={top_result.score_reason}"
@@ -267,11 +275,11 @@ def _calculate_quant_ranking_and_scores(
 
         for result, metric in ranked_results[1:penalty_start_idx]:
             with LogContext(miner_hotkey=result.hotkey):
-                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type)}"
+                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type, policy)}"
                 logger.info(
                     f"Miner {result.hotkey} (finetuned):"
                     f" test_loss={result.test_loss:.4f}"
-                    f" {_ranking_type_for(result, ranking_type)}={metric:.4f}"
+                    f" {_ranking_type_for(result, ranking_type, policy)}={metric:.4f}"
                     f"{_freeform_log_suffix(result, metric)}"
                     f" score=0.0"
                     f" score_reason={result.score_reason}"
@@ -280,11 +288,11 @@ def _calculate_quant_ranking_and_scores(
         for result, metric in ranked_results[penalty_start_idx:]:
             with LogContext(miner_hotkey=result.hotkey):
                 result.score = scoring_cst.SCORE_PENALTY
-                result.score_reason = f"{BOTTOM_PENALTY_REASON_PREFIX}{_ranking_type_for(result, ranking_type)}"
+                result.score_reason = f"{BOTTOM_PENALTY_REASON_PREFIX}{_ranking_type_for(result, ranking_type, policy)}"
                 logger.info(
                     f"Miner {result.hotkey} (finetuned):"
                     f" test_loss={result.test_loss:.4f}"
-                    f" {_ranking_type_for(result, ranking_type)}={metric:.4f}"
+                    f" {_ranking_type_for(result, ranking_type, policy)}={metric:.4f}"
                     f"{_freeform_log_suffix(result, metric)}"
                     f" score={result.score:.4f}"
                     f" score_reason={result.score_reason}"
@@ -292,11 +300,11 @@ def _calculate_quant_ranking_and_scores(
     else:
         for result, metric in ranked_results[1:]:
             with LogContext(miner_hotkey=result.hotkey):
-                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type)}"
+                result.score_reason = f"{RANKED_BELOW_REASON_PREFIX}{_ranking_type_for(result, ranking_type, policy)}"
                 logger.info(
                     f"Miner {result.hotkey} (finetuned):"
                     f" test_loss={result.test_loss:.4f}"
-                    f" {_ranking_type_for(result, ranking_type)}={metric:.4f}"
+                    f" {_ranking_type_for(result, ranking_type, policy)}={metric:.4f}"
                     f"{_freeform_log_suffix(result, metric)}"
                     f" score=0.0"
                     f" score_reason={result.score_reason}"
@@ -475,7 +483,12 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         return GrpoDatasetType(
             field_prompt=task.field_prompt,
             reward_functions=task.reward_functions,
-            extra_column=task.extra_column,
+            # Every caller builds this for a prepped task, whose files carry the extra column under the standard name
+            # whatever the raw dataset called it.
+            extra_column=STANDARD_GRPO_EXTRA_COLUMN if task.extra_column else None,
+            field_rollouts=task.field_rollouts,
+            field_sft=task.field_sft,
+            system_prompt=task.system_prompt,
         )
     elif task.task_type == TaskType.ENVIRONMENTTASK:
         env_names = getattr(task, "environment_names", [])
@@ -1166,6 +1179,8 @@ async def process_miners_pool(
         return []
 
     is_quant = task.task_type in QUANT_TASK_TYPES
+    # Whether an error that is not the evaluator's verdict about a repo is ours: re-queued, never scored as the miner's.
+    errors_are_ours = evaluation_errors_are_never_the_miners(task)
     miner_repos: dict[str, str] = {}
     results = []
     persisted = await _persisted_quant_rows(task, config)
@@ -1175,7 +1190,7 @@ async def process_miners_pool(
             expected_name = await get_expected_repo_name(task.task_id, miner.hotkey, config.psql_db)
 
             if not expected_name:
-                if is_quant:
+                if errors_are_ours:
                     # We assign the repo name when the miner is attached, so its absence is our bug, not the miner's.
                     raise EvaluationInfraError(f"No expected repo name found for miner {miner.hotkey} on task {task.task_id}")
                 logger.error(f"No expected repo name found for miner {miner.hotkey} on task {task.task_id}")
@@ -1197,7 +1212,7 @@ async def process_miners_pool(
             try:
                 HfApi(token=HUGGINGFACE_TOKEN if is_quant else None).repo_info(repo, timeout=30)
             except Exception as e:
-                if is_quant and not isinstance(e, RepositoryNotFoundError):
+                if errors_are_ours and not isinstance(e, RepositoryNotFoundError):
                     # Only an answer that the repo does not exist is the miner's: a timeout, a 5xx or anything else is the
                     # hub or us, and must never score the miner 0.
                     raise as_infra_error(e, f"repo_info for {repo}") from e
@@ -1226,12 +1241,13 @@ async def process_miners_pool(
                 repo_to_hotkey={repo: hotkey for hotkey, repo in miner_repos.items()},
             )
 
-            # Only the evaluator's own error report about a repo (RepoEvaluationFailed) is the miner's failure. Any
-            # other exception in the results is infrastructure or our code: the whole call is re-queued, never scored.
+            # Only the evaluator's own error report about a repo (RepoEvaluationFailed) is the miner's failure. On a task
+            # whose evaluator reports everything else as an evaluation error (quant, absolutely scored GRPO), any other
+            # exception in the results is infrastructure or our code: the whole call is re-queued, never scored.
             not_miners_fault = {
                 hotkey: describe_error(eval_results[repo])
                 for hotkey, repo in miner_repos.items()
-                if is_quant
+                if errors_are_ours
                 and isinstance(eval_results.get(repo), Exception)
                 and not isinstance(eval_results.get(repo), RepoEvaluationFailed)
             }
@@ -1337,7 +1353,7 @@ async def process_miners_pool(
         except EvaluationRetryableError:
             raise
         except Exception as e:
-            if is_quant:
+            if errors_are_ours:
                 # An exception out of the evaluation call is infrastructure or our code, never a verdict on a repo: re-queue
                 # (lifecycle counts, alerts and eventually holds the rows) rather than score every miner in the batch 0.
                 logger.error(f"Error during batch evaluation: {describe_error(e)}", exc_info=True)

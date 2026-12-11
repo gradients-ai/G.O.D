@@ -23,6 +23,7 @@ from validator.tournament.models import RoundStatus
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentType
+from validator.tournament.thresholds import NATS_RULE
 from validator.tournament.thresholds import compare_paired_losses
 
 
@@ -41,7 +42,7 @@ def hotkeys(miners: int) -> list[str]:
 
 
 class Reads:
-    """The four readers of a task, counting how often each is asked."""
+    """The readers of a task, counting how often each is asked."""
 
     def __init__(self, miners: int):
         everyone = [EMISSION_BURN_HOTKEY, *hotkeys(miners)]
@@ -54,6 +55,7 @@ class Reads:
         self.losses = {hk: StoredLosses(losses=[1.0 - 0.001 * i] * EXAMPLES, fingerprint="f") for i, hk in enumerate(everyone)}
         self.mocks = {
             "get_task_results_for_ranking": AsyncMock(return_value=self.results),
+            "get_hotkeys_with_stored_verdict": AsyncMock(return_value=set(everyone)),
             "get_training_status_for_task": AsyncMock(return_value={}),
             "get_per_example_losses_for_task": AsyncMock(return_value=self.losses),
             "get_task_node_eval_gpus": AsyncMock(return_value={}),
@@ -93,8 +95,8 @@ async def test_database_reads_do_not_grow_with_the_number_of_miners():
         assert all(mock.await_count <= 1 for mock in reads.mocks.values())
         assert db.connection.await_count == 0
     assert counts[2] == counts[12]
-    # The ranked results, the statuses and the loss vectors: one read each.
-    assert counts[12] == 3
+    # The ranked results, the stored verdicts, the statuses and the loss vectors: one read each.
+    assert counts[12] == 4
 
 
 @pytest.mark.asyncio
@@ -125,7 +127,8 @@ async def test_a_compression_task_reads_the_gpus_and_references_once_and_runs_in
 
 @pytest.mark.asyncio
 async def test_a_miner_that_cannot_be_decided_is_left_out_and_one_failure_does_not_drop_the_round():
-    async def head_to_head(tournament_type, task_id, label, task_type, hotkey, db, reads):
+    async def head_to_head(tournament_type, task_id, label, task_object, hotkey, db, reads):
+        task_type = task_object.task_type
         if hotkey == "5Miner00":
             raise round_results.CrownEvaluationFault([task_id])
         if hotkey == "5Miner01":
@@ -310,9 +313,11 @@ async def test_a_failed_or_slow_computation_leaves_the_field_out_and_is_remember
 
 @pytest.mark.asyncio
 async def test_a_comparison_without_a_pairable_example_reports_no_paired_detail():
-    async def head_to_head(tournament_type, task_id, label, task_type, hotkey, db, reads):
+    async def head_to_head(tournament_type, task_id, label, task_object, hotkey, db, reads):
         paired = _paired_stub(0 if hotkey == "5Miner00" else 5)
-        return HeadToHead(task_id=task_id, label=label, task_type=task_type, outcome=HeadToHeadOutcome.BEYOND, paired=paired)
+        return HeadToHead(
+            task_id=task_id, label=label, task_type=task_object.task_type, outcome=HeadToHeadOutcome.BEYOND, paired=paired
+        )
 
     with Reads(2), patch.object(round_results, "_task_head_to_head", head_to_head):
         compared = await round_results.round_task_boss_comparisons(tournament(), TASK_ID, task_object(), hotkeys(2), AsyncMock())
@@ -329,7 +334,8 @@ def _paired_stub(n_examples: int) -> PairedLossComparison:
 
 
 def test_the_paired_comparison_keeps_its_deadzone_through_a_round_trip():
-    comparison = compare_paired_losses([1.0, 1.1, 1.2], [1.0, 1.0, 1.0], deadzone_nats=0.123)
+    rule = NATS_RULE.model_copy(update={"deadzone": 0.123})
+    comparison = compare_paired_losses([1.0, 1.1, 1.2], [1.0, 1.0, 1.0], rule=rule)
     assert comparison.deadzone_nats == 0.123
     assert PairedLossComparison.model_validate(comparison.model_dump(mode="json")).deadzone_nats == 0.123
 

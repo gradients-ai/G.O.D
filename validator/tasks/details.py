@@ -23,10 +23,12 @@ from core.models.payload_models import ImageTaskDetails
 from core.models.payload_models import InstructTextTaskDetails
 from core.models.payload_models import QuantFixedTaskDetails
 from core.models.payload_models import QuantFreeformTaskDetails
+from core.models.quant_models import QuantFreeformRule
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.models import AnyTypeTask
+from validator.tasks.models import freeform_penalty_policy
 
 
 if TYPE_CHECKING:
@@ -46,6 +48,15 @@ retry_http_with_backoff = retry(
 retry_with_backoff = retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=10),
+    reraise=True,
+)
+
+# Only a network or HTTP failure is worth retrying within one call; a refusal (a ValueError: too stale, too small,
+# malformed) answers the same way on every attempt.
+retry_network_with_backoff = retry(
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=1, min=4, max=10),
+    retry=retry_if_exception_type(httpx.HTTPError),
     reraise=True,
 )
 
@@ -224,6 +235,7 @@ def convert_task_to_task_details(task: AnyTypeTask) -> AnyTypeTaskDetails:
             result_model_name=task.result_model_name,
         )
     elif task.task_type == TaskType.QUANTFREEFORMTASK:
+        rule = QuantFreeformRule.of(freeform_penalty_policy(task))
         return QuantFreeformTaskDetails(
             id=task.task_id,
             account_id=task.account_id,
@@ -236,6 +248,7 @@ def convert_task_to_task_details(task: AnyTypeTask) -> AnyTypeTaskDetails:
             trained_model_repository=task.trained_model_repository,
             task_type=task.task_type,
             result_model_name=task.result_model_name,
+            **rule.model_dump(),
         )
 
 
@@ -249,7 +262,7 @@ def is_task_in_flight(task: AnyTypeTask) -> bool:
 
 
 def hide_sensitive_data_till_finished(task: AnyTypeTask, force_hidden: bool = False) -> AnyTypeTask:
-    """Blank a task's eval and training data while it is in flight, or whenever force_hidden.
+    """Blank a task's eval and training data and its augmentation config while it is in flight, or whenever force_hidden.
 
     force_hidden is a seed task (or a round task on one) whose last round has not completed: it can be SUCCESS and
     still must not show the data (tournament_seeds.get_hidden_seed_task_ids).
@@ -272,6 +285,7 @@ def hide_sensitive_data_till_finished(task: AnyTypeTask, force_hidden: bool = Fa
 
         task.training_data = None
         task.ds = "Hidden"
+        task.augmentation_config = None
     return task
 
 

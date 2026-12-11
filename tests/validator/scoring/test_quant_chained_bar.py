@@ -11,6 +11,7 @@ import pytest
 import validator.db.constants as db_cst
 from core.constants.environments import TrainingStartPoint
 from core.models.quant_models import QuantEvalGpu
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
 from validator.db.sql import submissions_and_scoring as scoring_sql
 from validator.scoring import constants as scoring_cst
@@ -46,6 +47,7 @@ def _freeform_task():
         bar_cap=0.05,
         penalty_knee=None,
         penalty_curvature=None,
+        penalty_unit=QuantPenaltyUnit.RATIO,
     )
 
 

@@ -16,6 +16,8 @@ import pytest
 import validator.tournament.performance_calculator as performance_calculator
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
+from tests.validator.tournament.test_grpo_head_to_head_reads import _grpo_task
+from tests.validator.tournament.test_grpo_head_to_head_reads import _scores
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
@@ -28,6 +30,7 @@ from validator.tournament.models import TaskPerformanceDifference
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentTask
+from validator.tournament.thresholds import NATS_RULE
 from validator.tournament.thresholds import challenger_within_freeform_allowed_loss
 from validator.tournament.thresholds import challenger_within_paired_allowed_loss
 from validator.tournament.thresholds import compare_paired_losses
@@ -139,13 +142,15 @@ class TestPairedWithin:
 
         (args, kwargs), = calls
         assert args == ()
-        # Only the two vectors are passed, so every bar is the function's own default, as in the forward call.
-        assert set(kwargs) == {"boss_losses", "challenger_losses"}
+        # The two vectors and the rule are passed; the rule is the forward call's default, NATS_RULE.
+        assert set(kwargs) == {"boss_losses", "challenger_losses", "rule"}
         assert kwargs["boss_losses"] == [1.5, 2.5] and kwargs["challenger_losses"] == [1.0, 2.0]
+        assert kwargs["rule"] is NATS_RULE
         defaults = {name: p.default for name, p in inspect.signature(compare_paired_losses).parameters.items()}
-        assert defaults["deadzone_nats"] == t_cst.BOSS_ROUND_TIE_DEADZONE_NATS
-        assert defaults["min_win_rate"] == t_cst.BOSS_ROUND_MIN_WIN_RATE
-        assert defaults["min_mean_gap_nats"] == t_cst.BOSS_ROUND_MIN_MEAN_GAP_NATS
+        assert defaults["rule"] is NATS_RULE
+        assert NATS_RULE.deadzone == t_cst.BOSS_ROUND_TIE_DEADZONE_NATS
+        assert NATS_RULE.min_win_rate == t_cst.BOSS_ROUND_MIN_WIN_RATE
+        assert NATS_RULE.min_mean_gap == t_cst.BOSS_ROUND_MIN_MEAN_GAP_NATS
 
     def test_the_kl_scalar_gate_is_mirrored(self):
         # Boss wins the vectors clearly but carries a worse ranking scalar (a larger KL penalty): the boss does
@@ -398,3 +403,42 @@ async def test_analytics_failed_challenger_score_is_not_within(monkeypatch):
 
     assert diff.challenger_won is False and diff.challenger_score is None
     assert diff.within_allowed_loss is False
+
+
+@pytest.mark.parametrize(
+    "challenger_mean, expected_won",
+    [
+        (0.508, False),  # 1.6% better relatively, but under the paired rule's one-point floor: not a win
+        (0.53, True),  # three points better on the paired rule: a win
+    ],
+)
+async def test_analytics_take_the_crowns_paired_rule_on_an_absolutely_scored_grpo_task(
+    monkeypatch, challenger_mean, expected_won
+):
+    task = _grpo_task(field_rollouts="rollouts", field_sft="sft")
+    boss, challenger = _scores(0.50, 1), _scores(challenger_mean, 2)
+    results = [
+        MinerResultsText(
+            hotkey=hotkey, test_loss=float(s.mean()), synth_loss=float(s.mean()), is_finetune=True, task_type=TaskType.GRPOTASK
+        )
+        for hotkey, s in ((BOSS, boss), (CHALLENGER, challenger))
+    ]
+    vectors = {BOSS: (list(1.0 - boss), "fp"), CHALLENGER: (list(1.0 - challenger), "fp")}
+    for name, value in (
+        ("get_tournament", TournamentData(tournament_id="t", tournament_type=TournamentType.TEXT)),
+        ("get_final_round_id", "round"),
+        ("get_tournament_tasks", [SimpleNamespace(task_id=task.task_id)]),
+        ("get_task", task),
+        ("get_task_results_for_ranking", results),
+    ):
+        monkeypatch.setattr(performance_calculator, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(round_results, "get_task_results_for_ranking", AsyncMock(return_value=results))
+    monkeypatch.setattr(round_results, "get_training_status_for_task_and_hotkeys", AsyncMock(return_value={}))
+    monkeypatch.setattr(round_results, "get_per_example_losses", AsyncMock(side_effect=lambda _t, hk, _db: vectors[hk]))
+
+    (diff,) = await performance_calculator.calculate_boss_round_performance_differences("t", None)
+    crown = await round_results.text_task_head_to_head(task.task_id, "boss round", task, CHALLENGER, None)
+
+    assert diff.challenger_won is crown.is_win is expected_won
+    assert diff.paired_comparison is not None and diff.paired_comparison.unit == "pass_rate"
+    assert diff.decision_reason == crown.reason

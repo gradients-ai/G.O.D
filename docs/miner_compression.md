@@ -30,19 +30,19 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 
 ## Rounds
 
-The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains: one in each of its three rounds and one on its [continuous task](miner_text.md#the-boss-round).
+The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed.
 
 Each round is one task. Every miner in the round, and the boss, compresses the same input model at the same time.
 
 | Round | Track | Input model | Advance |
 | --- | --- | --- | --- |
-| R1 | freeform | text boss's round-1 model | top 8 |
-| R2 | fixed, `W2A16-asym-g64` | text boss's round-2 model | top 4, then the viability cut |
-| R3 | freeform | text boss's round-3 model | top 1 |
+| R1 | freeform | text boss's model on text round 1's instruct task | top 8 |
+| R2 | fixed | text boss's model on text round 2's instruct task | top 4, then the viability cut |
+| R3 | freeform | text boss's model on the medium instruct task | top 1 |
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
-The format name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
+A fixed task draws its format from the [fixed formats](#fixed-formats).
 
 - The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
@@ -62,19 +62,19 @@ The format name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>
 
 ## The boss round
 
-The challenger and the boss meet on four tasks. Both compress the same input model on each.
+The challenger and the boss meet on four tasks. Both compress the same input model on each. They are played one at a time, least compute first, and the round stops once the crown is out of reach ([Boss round order](../validator/tournament/README.md#boss-round-order)).
 
 | Task | Track | Input model | Format |
 | --- | --- | --- | --- |
-| 1 | freeform | text boss's round-2 model | yours |
-| 2 | fixed | text boss's round-3 model | `W3A16-asym-g128` or `W2A16-asym-g64` |
+| 1 | freeform | text boss's model on text round 2's instruct task | yours |
+| 2 | fixed | text boss's model on the medium instruct task | drawn |
 | 3 | freeform | text boss's continuous model | yours |
-| 4 | fixed | text boss's continuous model | `W3A16-asym-g128` or `W2A16-asym-g64` |
+| 4 | fixed | text boss's continuous model | drawn |
 
-Source: [`FINAL_ROUND_QUANT_TASK_DISTRIBUTION`, `QUANT_BOSS_ROUND_FIXED_FORMATS`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
+Source: [`FINAL_ROUND_QUANT_TASK_DISTRIBUTION`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
 
 - The boss trains its four entries in the boss round, alongside the challenger.
-- Each fixed task draws one of the two formats. Both players get the same format on a task. The two fixed tasks may differ.
+- Each fixed task draws one of the [fixed formats](#fixed-formats). Both players get the same format on a task. The two fixed tasks get different formats.
 
 ## What your code receives
 
@@ -108,7 +108,7 @@ This is `--quant-spec` for `W2A16-asym-g64`:
 | Variable | Set on | Meaning |
 | --- | --- | --- |
 | `QUANT_SPEC` | fixed tasks | the same JSON as `--quant-spec` |
-| `QUANT_TARGET` | every task | JSON: the reference loss and, on freeform, the knee and cap |
+| `QUANT_TARGET` | every task | JSON: the reference loss and, on freeform, the loss budget and cap |
 | `QUANT_CALIBRATION_PATH` | every task | path of the calibration file |
 | `WANDB_MODE` | every task | `offline` |
 | `WANDB_DIR`, `WANDB_CACHE_DIR`, `WANDB_ARTIFACT_DIR`, `WANDB_DATA_DIR`, `WANDB_CONFIG_DIR` | every task | `/app/checkpoints/wandb_logs/{task_id}_{hotkey}` |
@@ -122,10 +122,14 @@ Every task sets `QUANT_TARGET`.
 | `reference_model` | the bf16 model you were given |
 | `reference_loss` | its loss on the task's eval set |
 | `reference_sku` | the GPU type that loss was measured on |
-| `knee`, `cap` | freeform only, as ratios of the reference loss: bytes are unpenalised up to the knee, and an entry above the cap ranks behind every entry at or under it |
-| `knee_loss`, `cap_loss` | freeform only: the same two as absolute losses |
-| `penalty_curvature` | freeform only: curvature of the penalty |
+| `penalty_unit` | freeform only: `nats` when the task's budget is set in nats per token, as described under [Freeform](#freeform) |
+| `budget_nats`, `cap_nats` | freeform `nats` tasks only: the extra loss per token, over the reference loss, that is unpenalised (the budget) and above which an entry ranks behind every entry at or under it (the cap) |
+| `penalty_curvature_nats` | freeform `nats` tasks only: curvature of the penalty, per nat squared |
+| `knee_loss`, `cap_loss` | freeform only: the budget and the cap as absolute losses, `reference_loss + budget_nats` and `reference_loss + cap_nats` |
+| `knee`, `cap`, `penalty_curvature` | freeform only: the same penalty written for the ratio `r = test_loss / reference_loss`, so that `S = total_bytes x exp(penalty_curvature x max(0, r - knee)^2)` and the cap at `r = cap` hold for this task's `reference_loss`. They are derived: `knee = 1 + budget_nats / reference_loss`, `cap = 1 + cap_nats / reference_loss`, `penalty_curvature = penalty_curvature_nats x reference_loss^2` |
 | `bar_cap`, `bar` | freeform only: other names for the knee. `bar_cap` is `knee - 1` and `bar` is `knee_loss` |
+
+A freeform task whose `penalty_unit` is `ratio` has no nats fields: its budget is a fraction of the reference loss, stated by `knee`, `cap` and `penalty_curvature` directly.
 
 ### The calibration set
 
@@ -206,6 +210,32 @@ Source: [`check_quant_output`](../trainer/quant_upload_check.py), [`QUANT_ARTIFA
 
 You are scored on the model the evaluator serves from your upload. Only `config.json` and the safetensors weights are read. The tokenizer is the input model's.
 
+#### Fixed formats
+
+A fixed task's format is one of these ([`LAUNCH_QUANT_FORMATS`](../core/models/quant_models.py)):
+
+| Format | Weight bits | Group size | Symmetric |
+| --- | --- | --- | --- |
+| `W3A16-asym-g128` | 3 | 128 | no |
+| `W3A16-sym-g128` | 3 | 128 | yes |
+| `W2A16-asym-g128` | 2 | 128 | no |
+| `W2A16-asym-g64` | 2 | 64 | no |
+| `W2A16-sym-g64` | 2 | 64 | yes |
+| `W2A16-asym-g32` | 2 | 32 | no |
+
+Source: [`core/models/quant_models.py`](../core/models/quant_models.py), [`QUANT_EXPECTED_KERNEL_CLASSES`](../validator/evaluation/constants.py).
+
+- The name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
+- All six have integer weights, bf16 scales and bf16 activations, and run on vLLM's `HummingLinearKernel`.
+
+#### How formats are drawn
+
+- Every fixed task, in every round and in the boss round, draws its format at random from the list above.
+- A tournament has three fixed tasks: round 2 and the two fixed boss-round tasks. They get three different formats, at least one 2-bit and at least one 3-bit. Which task gets which is random.
+- The draw is seeded by the tournament, so a replaced task keeps the format of the task it replaces.
+
+Source: [`QUANT_FIXED_FORMAT_SLOTS`](../validator/tournament/constants.py), [`quant_slot_format`](../validator/tournament/task_creator.py).
+
 **Config.** `config.json` is the input model's, with a `quantization_config` added that matches the spec. Configs are compared as the evaluator resolves them. Five keys may differ from the input model's: `quantization_config`, `transformers_version`, `_name_or_path`, `dtype` and `torch_dtype`. Any other changed, missing or added field is a scored fail ([`quant_config_check.py`](../validator/evaluation/quant_config_check.py)).
 
 <details>
@@ -230,9 +260,14 @@ You are scored on the model the evaluator serves from your upload. Only `config.
 }
 ```
 
-`scale_dtype` may be `"torch.bfloat16"` or omitted.
+`scale_dtype` may be `"torch.bfloat16"` or omitted. The other formats differ only in `num_bits`, `group_size` and `symmetric`.
 
 </details>
+
+With llm-compressor:
+
+- `GPTQModifier` defaults to `actorder="static"`, which writes an `actorder` the config check rejects. Pass `actorder=None`.
+- Save with `model.save_pretrained(path, save_compressed=True, quantization_format="pack-quantized")`. An `int-quantized` checkpoint (unpacked weights) fails the tensor check.
 
 **Tensors.** The tensors must be exactly the set the input model implies under the spec ([`expected_fixed_tensor_set`](../validator/evaluation/quant_structure.py)). Every 2-D `*.weight` except `embed_tokens` and `lm_head.weight` is replaced by:
 
@@ -246,6 +281,7 @@ You are scored on the model the evaluator serves from your upload. Only `config.
 - `weight_packed` is packed along the input dimension and `weight_zero_point` along the output dimension, so their shapes differ.
 - Every other tensor is `BF16` at its input name and shape.
 - Packing is dense: values form a contiguous bitstream across 32-bit words, with no padding bits.
+- A symmetric format has no `weight_zero_point`.
 - An extra tensor, a missing tensor or a different shape is a scored fail.
 - When the input model ties `lm_head.weight` to the embedding, a stored `lm_head.weight` is optional, as `BF16` at the embedding's shape.
 - After loading, every linear layer must be quantised with the spec's scheme and run the expected kernel ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)).
@@ -314,7 +350,7 @@ Enrolment adds a decoder check to the shared checks in [Entering a tournament](m
 
 ## Scoring
 
-Losses are normalised: `r = test_loss / reference_loss`. The reference is the bf16 input model, scored on the same GPU type as your entry. Rank key: [`quant_rank_key`](../validator/scoring/quant_ranking.py).
+Every loss is compared with the reference, the bf16 input model scored on the same GPU type as your entry. Fixed entries are ranked by `r = test_loss / reference_loss`; freeform entries by their extra loss `test_loss - reference_loss`, in nats per token. Rank key: [`quant_rank_key`](../validator/scoring/quant_ranking.py).
 
 ### Evaluation
 
@@ -332,24 +368,27 @@ Source: [`evaluators/quant.py`](../validator/evaluation/evaluators/quant.py), [`
 ### Freeform
 
 ```text
-S = total_bytes x exp(penalty_curvature x max(0, r - knee)^2)
+extra = test_loss - reference_loss                  # nats per token
+S = total_bytes x exp(penalty_curvature_nats x max(0, extra - budget_nats)^2)
 ```
 
-Entries at or under the cap rank first, by lowest effective size `S`, then by `r`. Entries over the cap rank after all of them, by lower `r`. Scored fails rank last.
+Entries with `extra` at or under `cap_nats` rank first, by lowest effective size `S`, then by `extra`. Entries over the cap rank after all of them, by lower `extra`. Scored fails rank last.
 
-The knee (1.04), cap (1.08) and curvature (2500) are in [`validator/scoring/constants.py`](../validator/scoring/constants.py). They are pinned on each task at creation and published in `QUANT_TARGET`.
+Each task carries its own `budget_nats`, `cap_nats` and `penalty_curvature_nats`, pinned at creation and published in `QUANT_TARGET`; read them from there. The defaults a task is created with are a budget of 0.04 nats per token, a cap of 0.08 and a curvature of 2500 ([`validator/scoring/constants.py`](../validator/scoring/constants.py)). A budget of 0.04 nats means the compressed model's perplexity is at most about 4% above the reference's. A budget of 0 is allowed: every nat of extra loss is then penalised.
 
 <details>
-<summary>The multiplier at sample values of <code>r</code></summary>
+<summary>The multiplier at sample values of <code>extra - budget_nats</code>, at the default curvature</summary>
 
-| `r` | Multiplier on bytes |
+| `extra - budget_nats` | Multiplier on bytes |
 | --- | --- |
-| at or under 1.040 | x1.000 |
-| 1.050 | x1.284 |
-| 1.060 | x2.72 |
-| 1.070 | x9.5 |
-| 1.080 | x54.6 |
-| above 1.080 | behind every entry at or under the cap |
+| at or under 0 | x1.000 |
+| 0.010 | x1.284 |
+| 0.020 | x2.72 |
+| 0.030 | x9.5 |
+| 0.040 | x54.6 |
+| above `cap_nats - budget_nats` | behind every entry at or under the cap |
+
+At the default budget and cap, `extra - budget_nats = 0.040` is the cap.
 
 </details>
 

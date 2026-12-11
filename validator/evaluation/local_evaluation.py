@@ -24,10 +24,14 @@ from core.models.dataset_models import InstructTextDatasetType
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import DockerEvaluationResults
+from validator.evaluation.errors import as_infra_error
 from validator.evaluation.result_processing import normalize_rewards_and_compute_loss
 from validator.evaluation.result_processing import process_evaluation_results
+from validator.evaluation.result_processing import require_grpo_absolute_outputs
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.datasets.preparation import unzip_to_temp_path
+from validator.tasks.models import grpo_requires_absolute_scoring
+from validator.tasks.models import refuse_within_batch_grpo
 
 
 logger = get_logger(__name__)
@@ -83,12 +87,20 @@ async def run_evaluation_docker_text(
     gpu_ids: list[int],
     eval_seed: int | None = None,
     continuous_sft_tokenizer_repo: str | None = None,
+    absolute_scoring: bool = False,
+    seed_key: str | None = None,
 ) -> DockerEvaluationResults:
+    """absolute_scoring and seed_key: GRPO only, see run_evaluation_docker_grpo. A GRPO task that requires absolute
+    scoring (grpo_requires_absolute_scoring) is scored that way whatever the flag says."""
     if isinstance(dataset_type, (InstructTextDatasetType, ChatTemplateDatasetType)):
         command = ["python", "-m", "validator.evaluation.evaluators.instruct_text"]
     elif isinstance(dataset_type, DpoDatasetType):
         command = ["python", "-m", "validator.evaluation.evaluators.dpo"]
     elif isinstance(dataset_type, GrpoDatasetType):
+        if absolute_scoring or grpo_requires_absolute_scoring(dataset_type):
+            return await run_evaluation_docker_grpo(
+                dataset, models, original_model, dataset_type, file_format, gpu_ids, absolute_scoring=True, seed_key=seed_key
+            )
         return await run_evaluation_docker_grpo(dataset, models, original_model, dataset_type, file_format, gpu_ids)
     else:
         raise ValueError(f"Unsupported dataset type: {type(dataset_type)}")
@@ -171,7 +183,32 @@ async def run_evaluation_docker_grpo(
     dataset_type: GrpoDatasetType,
     file_format: FileFormat,
     gpu_ids: list[int],
+    absolute_scoring: bool = False,
+    seed_key: str | None = None,
+    score_base_model: bool = False,
 ) -> DockerEvaluationResults:
+    """absolute_scoring scores each repo on its own with evaluators/grpo_absolute.py on the GRPO evaluator image, with
+    no normalisation across repos; seed_key (the task id) keys its sampling seeds and score_base_model also scores
+    original_model. Without it, the within-batch evaluator runs and the scores are normalised across repos. A task that
+    requires absolute scoring (grpo_requires_absolute_scoring) is scored absolutely whatever the flag says."""
+    if absolute_scoring or grpo_requires_absolute_scoring(dataset_type):
+        return await _run_evaluation_docker_grpo_absolute(
+            dataset, models, original_model, dataset_type, file_format, gpu_ids, seed_key, score_base_model
+        )
+    return await _run_evaluation_docker_grpo_within_batch(dataset, models, original_model, dataset_type, file_format, gpu_ids)
+
+
+async def _run_evaluation_docker_grpo_within_batch(
+    dataset: str,
+    models: list[str],
+    original_model: str,
+    dataset_type: GrpoDatasetType,
+    file_format: FileFormat,
+    gpu_ids: list[int],
+) -> DockerEvaluationResults:
+    """The within-batch evaluator (evaluators/grpo.py on the text image), one container per repo, scores normalised
+    across repos. Refuses a task that requires absolute scoring."""
+    refuse_within_batch_grpo(dataset_type)
     logger.info(f"Downloading original GRPO model: {original_model}")
     cache_dir = os.path.expanduser(CACHE_DIR_HUB)
     await asyncio.to_thread(snapshot_download, repo_id=original_model, cache_dir=cache_dir, ignore_patterns=None)
@@ -266,6 +303,80 @@ async def run_evaluation_docker_grpo(
     evaluation_results = normalize_rewards_and_compute_loss(evaluation_results)
     logger.debug(f"Grpo evaluation results post normalization: {evaluation_results}")
     return process_evaluation_results(evaluation_results, is_image=False)
+
+
+async def _run_evaluation_docker_grpo_absolute(
+    dataset: str,
+    models: list[str],
+    original_model: str,
+    dataset_type: GrpoDatasetType,
+    file_format: FileFormat,
+    gpu_ids: list[int],
+    seed_key: str | None,
+    score_base_model: bool,
+) -> DockerEvaluationResults:
+    """One container per repo. The container reaches the hub itself (LoRA detection and the finetune check need it), so
+    it has network. A container that exits non-zero is an evaluation error for its repo, never retried in a loop."""
+    dataset_filename = os.path.basename(dataset)
+    dataset_dir = os.path.dirname(os.path.abspath(dataset))
+    base_environment = {
+        "DATASET": f"/workspace/input_data/{dataset_filename}",
+        "ORIGINAL_MODEL": original_model,
+        "DATASET_TYPE": dataset_type.model_dump_json(),
+        "FILE_FORMAT": file_format.value,
+        docker_cst.GRPO_EVAL_SEED_KEY_ENV: seed_key or "",
+        **vcst.HF_CONTAINER_ENV,
+    }
+    if score_base_model:
+        base_environment[docker_cst.GRPO_SCORE_BASE_MODEL_ENV] = "1"
+    volume_bindings = {
+        dataset_dir: {"bind": "/workspace/input_data", "mode": "ro"},
+        os.path.expanduser(CACHE_DIR_HUB): {"bind": "/root/.cache/huggingface/hub", "mode": "rw"},
+    }
+    command = ["python", "-m", "validator.evaluation.evaluators.grpo_absolute"]
+
+    logger.info(f"Starting GRPO absolute evaluation for {len(models)} repos: {models}")
+    evaluation_results: dict = {}
+    for repo in models:
+        client = docker.from_env()
+        container = None
+        try:
+            container = await asyncio.to_thread(
+                client.containers.run,
+                docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE,
+                command=command,
+                environment={**base_environment, "MODELS": repo},
+                volumes=volume_bindings,
+                runtime="nvidia",
+                device_requests=[docker.types.DeviceRequest(capabilities=[["gpu"]], device_ids=[str(gid) for gid in gpu_ids])],
+                detach=True,
+            )
+            log_task = asyncio.create_task(asyncio.to_thread(stream_container_logs, container, None, get_all_context_tags()))
+            result = await asyncio.to_thread(container.wait)
+            log_task.cancel()
+            if result["StatusCode"] != 0:
+                raise RuntimeError(f"GRPO absolute evaluator for {repo} exited with status {result['StatusCode']}")
+            eval_results = await get_evaluation_results(container)
+            if repo not in eval_results:
+                raise RuntimeError(f"GRPO absolute evaluator wrote no result for {repo}")
+            evaluation_results[repo] = eval_results[repo]
+            if "model_params_count" in eval_results and "model_params_count" not in evaluation_results:
+                evaluation_results["model_params_count"] = eval_results["model_params_count"]
+            if vcst.GRPO_BASE_REFERENCE_RESULT_KEY in eval_results:
+                logger.info(f"Base model result: {eval_results[vcst.GRPO_BASE_REFERENCE_RESULT_KEY]}")
+        except Exception as e:
+            logger.error(f"GRPO absolute evaluation of {repo} failed: {e}", exc_info=True)
+            evaluation_results[repo] = as_infra_error(e, f"GRPO absolute evaluation of {repo} failed")
+        finally:
+            if container is not None:
+                try:
+                    await asyncio.to_thread(container.remove, force=True)
+                    await cleanup_resources(client)
+                except Exception as e:
+                    logger.info(f"Problem with cleaning up container for {repo}: {e}")
+            client.close()
+
+    return require_grpo_absolute_outputs(process_evaluation_results(evaluation_results, is_image=False))
 
 
 async def run_evaluation_docker_image(

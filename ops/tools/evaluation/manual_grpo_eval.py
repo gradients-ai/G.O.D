@@ -16,8 +16,9 @@ from core.constants.docker import VALIDATOR_DOCKER_IMAGE
 from core.constants.paths import CACHE_DIR_HUB
 from core.logging import get_logger
 from core.models.dataset_models import FileFormat
-from core.models.dataset_models import GrpoDatasetType
 from core.models.reward_models import RewardFunction
+from validator.scoring.tasks import _get_dataset_type
+from validator.tasks.models import GrpoRawTask
 
 
 logger = get_logger(__name__)
@@ -86,7 +87,9 @@ async def get_task_info(task_id: str):
             # Get task info including GRPO specific data
             query = """
                 SELECT t.task_id, t.model_id, t.ds as dataset_url, t.test_data, t.training_data, 
-                       t.task_type, gt.field_prompt, gt.file_format, gt.synthetic_data, gt.extra_column
+                       t.task_type, t.is_organic, t.status, t.account_id, t.hours_to_complete, t.created_at,
+                       gt.field_prompt, gt.file_format, gt.synthetic_data, gt.extra_column,
+                       gt.field_rollouts, gt.field_sft, gt.system_prompt
                 FROM tasks t
                 JOIN grpo_tasks gt ON t.task_id = gt.task_id
                 WHERE t.task_id = $1
@@ -143,7 +146,7 @@ def run_grpo_evaluation(task_info, reward_info, model_repo: str):
             if tokenizer_files:
                 print(f"🔤 Tokenizer files found: {tokenizer_files}")
             else:
-                print(f"⚠️ WARNING: No tokenizer files found in original model download!")
+                print("⚠️ WARNING: No tokenizer files found in original model download!")
     except Exception as e:
         print(f"❌ Failed to download original model {original_model}: {e}")
         return False
@@ -199,12 +202,24 @@ def run_grpo_evaluation(task_info, reward_info, model_repo: str):
             )
             reward_functions.append(reward_function)
     
-    # Create GrpoDatasetType (matching validator pattern)
-    dataset_type = GrpoDatasetType(
+    # The validator's own dataset type for the task, so the rollout, SFT and system prompt fields carry through
+    task = GrpoRawTask(
+        task_id=task_row['task_id'],
+        model_id=task_row['model_id'],
+        ds=task_row['dataset_url'],
+        is_organic=task_row['is_organic'],
+        status=task_row['status'],
+        account_id=task_row['account_id'],
+        hours_to_complete=task_row['hours_to_complete'],
+        created_at=task_row['created_at'],
         field_prompt=task_row['field_prompt'],
         reward_functions=reward_functions,
-        extra_column=task_row['extra_column'] if task_row['extra_column'] else 'extra_data'
+        extra_column=task_row['extra_column'],
+        field_rollouts=task_row['field_rollouts'],
+        field_sft=task_row['field_sft'],
+        system_prompt=task_row['system_prompt'],
     )
+    dataset_type = _get_dataset_type(task)
     
     print(f"🚀 Starting GRPO evaluation for task {task_row['task_id']}")
     print(f"📊 Dataset: {dataset_url}")
@@ -240,11 +255,11 @@ def run_grpo_evaluation(task_info, reward_info, model_repo: str):
     ]
     
     print(f"\n🐳 Docker image: {VALIDATOR_DOCKER_IMAGE}")
-    print(f"🐳 Running Docker command:")
+    print("🐳 Running Docker command:")
     print(f"   docker run --rm --gpus {gpu_device_requests} ... {VALIDATOR_DOCKER_IMAGE}")
     
     try:
-        print(f"\n📋 Container Output (streaming):")
+        print("\n📋 Container Output (streaming):")
         print("=" * 80)
         
         # Stream output in real-time without capturing

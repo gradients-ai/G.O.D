@@ -1,9 +1,11 @@
 """Seed tasks: the tasks created for the boss when a tournament's first round is created.
 
-See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_CREATION_ORDER): the instruct task of rounds
-1-3 and the continuous-SFT task of the boss round. The text boss trains them upfront: their models are what the compression
-tournament compresses. A quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (R1
-freeform, R2 fixed, R3 freeform on the text boss's round-1, round-2 and round-3 models) and the four boss-round
+See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_CREATION_ORDER): the instruct tasks text_r1,
+text_r2 and text_r3 and the continuous-SFT task. Rounds 1 and 2 play text_r1 and text_r2; the boss round plays text_r3 and
+the continuous task. The text boss trains them upfront: their models are what the compression tournament compresses.
+Round 3's GRPO task is not a seed (the round creates it and the boss trains it there with the miners: task_creator). A
+quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (R1 freeform, R2 fixed, R3 freeform
+on the text boss's text_r1, text_r2 and text_r3 models) and the four boss-round
 compressions (the R2 model freeform, the R3 model fixed, the continuous model freeform and fixed). A quant seed is a new
 chained quant task on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has
 landed, then prepped. It is not trained until its round attaches it (the orchestrator holds it while
@@ -71,7 +73,7 @@ from validator.tournament.models import QUANT_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import SWAPPED_SEED_ROLES
-from validator.tournament.models import TEXT_ROUND_SEED_ROLES
+from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import UNCREATED_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import SeedRole
@@ -83,6 +85,7 @@ from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
+from validator.tournament.task_creator import quant_slot_format
 from validator.tournament.task_creator import swap_seed_task_registration
 
 
@@ -98,7 +101,7 @@ SEED_CREATION_ORDER = (
     SeedRole.BOSS_CONTINUOUS_FREEFORM,
     SeedRole.BOSS_CONTINUOUS_FIXED,
 )
-# A text tournament's seeds: the instruct task of rounds 1-3, then the continuous-SFT task of the boss round.
+# A text tournament's seeds: the three instruct tasks, then the continuous-SFT task of the boss round.
 TEXT_SEED_CREATION_ORDER = (
     SeedRole.TEXT_R1,
     SeedRole.TEXT_R2,
@@ -122,7 +125,7 @@ COMPRESSION_UPSTREAM_ROLE = {
 # The roles whose task draws its own dataset (an ordinary synthetic instruct task). Only these can be redrawn onto a different
 # dataset after a prep-stage rejection, so only their prep rejections are uncharged (replace_seed). The compressions reuse
 # the instruct seed's data: a same-data redraw cannot fix a prep rejection there, so it counts against SEED_MAX_REPLACEMENTS.
-DATASET_DRAWN_ROLES = INSTRUCT_INPUT_SEED_ROLES | TEXT_ROUND_SEED_ROLES
+DATASET_DRAWN_ROLES = INSTRUCT_INPUT_SEED_ROLES | TEXT_INSTRUCT_SEED_ROLES
 # Consecutive failed merges of one seed's adapter output before the human alert (the merge keeps retrying after it).
 SEED_ADAPTER_MERGE_FAILURES_BEFORE_ALERT = 3
 # After a failed merge the seed is not merged again until a cooldown has passed: it doubles per consecutive failure from the
@@ -155,9 +158,8 @@ def seed_creation_order(tournament_type: TournamentType) -> tuple[SeedRole, ...]
 
 
 def _draw_band(role: SeedRole) -> tuple[float, float]:
-    for spec in t_cst.TEXT_ROUND_PLAN:
-        if spec.seed_role == role:
-            return spec.model_size_b
+    if role in t_cst.TEXT_SEED_SIZE_B:
+        return t_cst.TEXT_SEED_SIZE_B[role]
     if role == SeedRole.INPUT_LARGE and not t_cst.SEED_INPUT_LARGE_FALLS_BACK_TO_SMALL:
         return t_cst.SEED_INPUT_LARGE_SIZE_B
     if role in INPUT_SEED_ROLES:
@@ -168,12 +170,6 @@ def _draw_band(role: SeedRole) -> tuple[float, float]:
 def _seed_quant_format(tournament_id: str, task_type: TaskType):
     """The tournament-seeded fixed format: stable across replacements and restarts."""
     return draw_quant_format(random.Random(f"{tournament_id}:seed:quant_format:{task_type.value}"))
-
-
-def _boss_fixed_format(tournament_id: str, role: SeedRole):
-    """The format of a fixed quant boss-round task: 2-bit or 3-bit, seeded by tournament AND role, so a restart or a replacement
-    redraws the same one and the three fixed tasks may differ."""
-    return random.Random(f"{tournament_id}:seed:quant_format:{role.value}").choice(t_cst.QUANT_BOSS_ROUND_FIXED_FORMATS)
 
 
 async def live_seed_tasks(tournament_id: str, psql_db: PSQLDB) -> dict[SeedRole, TournamentSeedTask]:
@@ -359,7 +355,7 @@ async def _draw_seed_task(
     rejected: frozenset[str] = frozenset(),
 ) -> RawTask | None:
     """A fresh task for the role, or None when it cannot be drawn yet (a compression role without its instruct)."""
-    if role in INSTRUCT_INPUT_SEED_ROLES or role in TEXT_ROUND_SEED_ROLES:
+    if role in INSTRUCT_INPUT_SEED_ROLES or role in TEXT_INSTRUCT_SEED_ROLES:
         return await _draw_instruct(role, tournament_id, config, rejected, await _avoided_models(role, live, config))
     if role == SeedRole.TEXT_CONTINUOUS:
         return await _draw_text_continuous(config)
@@ -371,7 +367,9 @@ async def _draw_seed_task(
     task_type = CHAINED_SEED_TASK_TYPES[role]
     quant_format = _seed_quant_format(tournament_id, task_type) if task_type == TaskType.QUANTFIXEDTASK else None
     # Both players train this one task, so it takes the boss budget (the same hours for the challenger).
-    return await create_chained_quant_task(config, task_type, upstream, quant_format=quant_format, boss=True)
+    return await create_chained_quant_task(
+        config, task_type, upstream, quant_format=quant_format, boss=True, tournament_id=tournament_id
+    )
 
 
 async def _discard_unrecorded_task(task_id: UUID, config: Config) -> None:
@@ -387,9 +385,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
 
     The compressions of the round-1, round-2 and round-3 models copy the text task's data at release
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
-    read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and its round's format (the
-    pinned one of QUANT_ROUND_PLAN, else one seeded by tournament and role); a boss-round role takes the boss budget and, when
-    fixed, a 2-bit or 3-bit format seeded by tournament and role.
+    read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
+    boss budget. A fixed slot takes its format from the tournament's draw sequence (quant_slot_format).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -397,15 +394,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     if upstream is None:
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
-    quant_format = None
-    if spec.task_type == TaskType.QUANTFIXEDTASK:
-        round_spec = next((plan for plan in t_cst.QUANT_ROUND_PLAN if plan.slot == slot), None)
-        if round_spec is not None and round_spec.quant_format is not None:
-            quant_format = round_spec.quant_format
-        elif is_round_role:
-            quant_format = _seed_quant_format(tournament_id, spec.task_type)
-        else:
-            quant_format = _boss_fixed_format(tournament_id, role)
+    quant_format = quant_slot_format(tournament_id, slot) if spec.task_type == TaskType.QUANTFIXEDTASK else None
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")
@@ -422,7 +411,9 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
         )
     if not isinstance(upstream, InstructTextRawTask):
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not an instruct task")
-    return await create_chained_quant_task(config, spec.task_type, upstream, quant_format=quant_format, boss=not is_round_role)
+    return await create_chained_quant_task(
+        config, spec.task_type, upstream, quant_format=quant_format, boss=not is_round_role, tournament_id=tournament_id
+    )
 
 
 async def _acquire_compression_task(
@@ -657,7 +648,7 @@ async def _charged_replacements_remain(seed: TournamentSeedTask, config: Config)
 
 
 async def _evaluate_text_seed(seed: TournamentSeedTask, task: RawTask, config: Config) -> tuple[SeedStatus | None, str | None]:
-    """_evaluate_seed for a text seed (a round's instruct task or the continuous-SFT task).
+    """_evaluate_seed for a text seed (an instruct task or the continuous-SFT task).
 
     The boss trains it at tournament start and the round's miners train it when the round attaches it, so the task is not
     SUCCESS until that round is over. A seed that no round has attached is replaced on any failure. Once attached it is
@@ -762,6 +753,8 @@ async def _alert_role_out_of_replacements(tournament_id: str, role: SeedRole, de
     if role in TEXT_SEED_ROLES:
         if role == SeedRole.TEXT_CONTINUOUS:
             effect = "the boss round draws its own continuous task, which both players train there (no upfront boss result)"
+        elif role == SeedRole.TEXT_R3:
+            effect = "the boss round draws its own 4-8B instruct task, which both players train there (no upfront boss result)"
         else:
             effect = "the round plays a task the boss has no result on, which the challenger takes with a valid score"
         await alert_seed_issue(

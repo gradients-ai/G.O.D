@@ -1,3 +1,4 @@
+import math
 from enum import Enum
 from typing import Literal
 
@@ -89,20 +90,34 @@ class QuantReferenceScore(BaseModel):
     eval_gpu: QuantEvalGpu
 
 
-class QuantFreeformPenalty(BaseModel):
-    """How a freeform entry's normalised loss r = served loss / same-SKU bf16 reference prices its bytes.
+class QuantPenaltyUnit(str, Enum):
+    """What a freeform penalty's knee and cap are measured in.
 
-    Effective size S = total_bytes x exp(curvature x max(0, r - knee)^2); lowest S wins. Above cap the
-    entry is out (ranks after every under-cap entry, closest r first). knee and cap are ratios (1.04,
-    1.08), unlike the task's pinned columns, which are the excess over the reference (0.04, 0.08) as
-    bar_cap is. A cliff is knee == cap with curvature 0: P == 1 under the cap.
+    RATIO: the normalised loss r = test_loss / reference_loss (knee 1.04, cap 1.08).
+    NATS: the extra loss in nats per token, test_loss - reference_loss (knee 0.04, cap 0.08).
+    """
+
+    RATIO = "ratio"
+    NATS = "nats"
+
+
+class QuantFreeformPenalty(BaseModel):
+    """How a freeform entry's loss level, against the same-SKU bf16 reference, prices its bytes.
+
+    The level is r = test_loss / reference_loss for unit RATIO and the extra loss test_loss - reference_loss
+    (nats per token) for unit NATS. Effective size S = total_bytes x exp(curvature x max(0, level - knee)^2);
+    lowest S wins. Above cap the entry is out (ranks after every under-cap entry, closest level first). knee
+    and cap are in the policy's unit (ratio: 1.04 / 1.08; nats: 0.04 / 0.08), unlike the task's pinned columns,
+    which are the same numbers in the task's unit as the excess over the reference (ratio: 0.04 / 0.08) as bar_cap
+    is. A cliff is knee == cap with curvature 0: P == 1 under the cap.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    knee: float = Field(gt=0, description="Normalised loss up to which bytes count unpenalised")
-    curvature: float = Field(ge=0, description="Quadratic coefficient on the excess over the knee, per unit ratio squared")
-    cap: float = Field(gt=0, description="Normalised loss above which an entry is out")
+    knee: float = Field(ge=0, description="Level up to which bytes count unpenalised, in the policy's unit")
+    curvature: float = Field(ge=0, description="Quadratic coefficient on the excess over the knee, per unit squared")
+    cap: float = Field(gt=0, description="Level above which an entry is out, in the policy's unit")
+    unit: QuantPenaltyUnit = QuantPenaltyUnit.RATIO
 
     @model_validator(mode="after")
     def validate_cap_at_or_above_knee(self) -> "QuantFreeformPenalty":
@@ -111,27 +126,76 @@ class QuantFreeformPenalty(BaseModel):
         return self
 
     @classmethod
-    def cliff(cls, cap: float) -> "QuantFreeformPenalty":
+    def cliff(cls, cap: float, unit: QuantPenaltyUnit = QuantPenaltyUnit.RATIO) -> "QuantFreeformPenalty":
         """A step rule: in at or under cap with no penalty, out above it."""
-        return cls(knee=cap, curvature=0.0, cap=cap)
+        return cls(knee=cap, curvature=0.0, cap=cap, unit=unit)
 
     @property
     def is_cliff(self) -> bool:
         return self.curvature == 0.0
 
-    def ln_penalty_under_cap(self, r: float) -> float:
-        """ln P for an entry already known to be under the cap: curvature x max(0, r - knee)^2.
+    def level(self, test_loss: float, reference_loss: float) -> float:
+        """The entry's level: test_loss / reference_loss for RATIO, test_loss - reference_loss for NATS."""
+        if self.unit == QuantPenaltyUnit.NATS:
+            return test_loss - reference_loss
+        return test_loss / reference_loss
 
-        The cap check itself is made on the absolute loss (test_loss <= cap x reference) by the ranking,
+    def knee_loss(self, reference_loss: float) -> float:
+        """The absolute loss up to which bytes are unpenalised on a reference of reference_loss."""
+        return self._absolute(self.knee, reference_loss)
+
+    def cap_loss(self, reference_loss: float) -> float:
+        """The absolute loss above which an entry is out on a reference of reference_loss."""
+        return self._absolute(self.cap, reference_loss)
+
+    def _absolute(self, level: float, reference_loss: float) -> float:
+        if not math.isfinite(reference_loss) or reference_loss <= 0:
+            raise ValueError(f"Reference loss must be finite and positive, got {reference_loss}")
+        if self.unit == QuantPenaltyUnit.NATS:
+            return reference_loss + level
+        return level * reference_loss
+
+    def ln_penalty_under_cap(self, level: float) -> float:
+        """ln P for an entry already known to be under the cap: curvature x max(0, level - knee)^2.
+
+        The cap check itself is made on the absolute loss (test_loss <= cap_loss(reference)) by the ranking,
         so a row one rounding away from the cap is never priced as None here.
         """
-        return self.curvature * max(0.0, r - self.knee) ** 2
+        return self.curvature * max(0.0, level - self.knee) ** 2
 
-    def ln_penalty(self, r: float) -> float | None:
-        """ln P at normalised loss r; None above the cap (the entry is out)."""
-        if r > self.cap:
+    def ln_penalty(self, level: float) -> float | None:
+        """ln P at the given level; None above the cap (the entry is out)."""
+        if level > self.cap:
             return None
-        return self.ln_penalty_under_cap(r)
+        return self.ln_penalty_under_cap(level)
+
+
+class QuantFreeformRule(BaseModel):
+    """A freeform task's loss rule as shown publicly, in the unit the task was set in.
+
+    penalty_unit is None on a task that is not freeform. A ratio task states knee, cap and penalty_curvature:
+    ln P = penalty_curvature x max(0, test_loss / reference_loss - knee)^2, out above cap. A nats task states budget_nats,
+    cap_nats and penalty_curvature_nats: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2,
+    out above cap_nats. The other unit's fields are None.
+    """
+
+    penalty_unit: QuantPenaltyUnit | None = Field(None, description="Freeform only: the unit the task's loss rule is set in")
+    knee: float | None = Field(None, description="Ratio tasks only: normalised loss up to which bytes are unpenalised")
+    cap: float | None = Field(None, description="Ratio tasks only: normalised loss above which an entry is out")
+    penalty_curvature: float | None = Field(None, description="Ratio tasks only: ln P = curvature * max(0, r - knee)**2")
+    budget_nats: float | None = Field(None, description="Nats tasks only: extra loss per token that is unpenalised")
+    cap_nats: float | None = Field(None, description="Nats tasks only: extra loss per token above which an entry is out")
+    penalty_curvature_nats: float | None = Field(
+        None, description="Nats tasks only: ln P = curvature * max(0, extra - budget_nats)**2, extra in nats per token"
+    )
+
+    @classmethod
+    def of(cls, policy: QuantFreeformPenalty) -> "QuantFreeformRule":
+        if policy.unit == QuantPenaltyUnit.NATS:
+            return cls(
+                penalty_unit=policy.unit, budget_nats=policy.knee, cap_nats=policy.cap, penalty_curvature_nats=policy.curvature
+            )
+        return cls(penalty_unit=policy.unit, knee=policy.knee, cap=policy.cap, penalty_curvature=policy.curvature)
 
 
 class QuantTarget(BaseModel):
@@ -141,8 +205,11 @@ class QuantTarget(BaseModel):
     changing a field name or meaning breaks miner code. reference_loss is the miner's own bf16 model
     measured by the quant evaluator on the task's eval set. Fixed submissions are ranked by loss divided
     by it; freeform submissions are ranked by effective size, bytes x exp(penalty_curvature x
-    max(0, loss / reference_loss - knee)^2), and are out above cap. bar_cap and bar duplicate the knee-based
-    values.
+    max(0, loss / reference_loss - knee)^2), and are out above cap. bar_cap, bar, knee, knee_loss, cap,
+    cap_loss and penalty_curvature always describe that ratio formula exactly for this task's reference_loss.
+    penalty_unit names the rule the task was set under; for "nats" the budget_nats, cap_nats and
+    penalty_curvature_nats fields state it directly: ln P = penalty_curvature_nats x
+    max(0, loss - reference_loss - budget_nats)^2, out above reference_loss + cap_nats.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -157,10 +224,30 @@ class QuantTarget(BaseModel):
     penalty_curvature: float | None = Field(None, ge=0, description="Freeform only: ln P = curvature * max(0, r - knee)**2")
     cap: float | None = Field(None, gt=0, description="Freeform only: normalised loss above which the entry is out")
     cap_loss: float | None = Field(None, gt=0, description="Freeform only: cap * reference_loss")
+    penalty_unit: QuantPenaltyUnit | None = Field(None, description="Freeform only: the unit the task's budget is set in")
+    budget_nats: float | None = Field(None, ge=0, description="Nats tasks only: extra loss per token that is unpenalised")
+    cap_nats: float | None = Field(None, gt=0, description="Nats tasks only: extra loss per token above which the entry is out")
+    penalty_curvature_nats: float | None = Field(
+        None, ge=0, description="Nats tasks only: ln P = curvature * max(0, extra - budget_nats)**2, extra in nats per token"
+    )
+
+    @model_validator(mode="after")
+    def validate_nats_fields(self) -> "QuantTarget":
+        nats_values = [self.budget_nats, self.cap_nats, self.penalty_curvature_nats]
+        if self.penalty_unit == QuantPenaltyUnit.NATS:
+            if any(value is None for value in nats_values):
+                raise ValueError("a nats target requires budget_nats, cap_nats and penalty_curvature_nats")
+        elif any(value is not None for value in nats_values):
+            raise ValueError("budget_nats, cap_nats and penalty_curvature_nats are set only on a nats target")
+        return self
 
     @property
     def penalty(self) -> QuantFreeformPenalty | None:
         """The freeform penalty this target was published with; None on the fixed track."""
+        if self.penalty_unit == QuantPenaltyUnit.NATS:
+            return QuantFreeformPenalty(
+                knee=self.budget_nats, curvature=self.penalty_curvature_nats, cap=self.cap_nats, unit=QuantPenaltyUnit.NATS
+            )
         if self.knee is None or self.penalty_curvature is None or self.cap is None:
             return None
         return QuantFreeformPenalty(knee=self.knee, curvature=self.penalty_curvature, cap=self.cap)
@@ -215,7 +302,11 @@ class QuantFormat(str, Enum):
     W4A16_SYM_G128 = "W4A16-sym-g128"
     W4A8_FP8_G128 = "W4A8fp8-sym-g128"
     W3A16_ASYM_G128 = "W3A16-asym-g128"
+    W3A16_SYM_G128 = "W3A16-sym-g128"
+    W2A16_ASYM_G128 = "W2A16-asym-g128"
     W2A16_ASYM_G64 = "W2A16-asym-g64"
+    W2A16_SYM_G64 = "W2A16-sym-g64"
+    W2A16_ASYM_G32 = "W2A16-asym-g32"
 
     def spec(self) -> QuantFixedSpec:
         return _QUANT_FORMAT_SPECS[self]
@@ -231,15 +322,31 @@ _QUANT_FORMAT_SPECS: dict[QuantFormat, QuantFixedSpec] = {
     QuantFormat.W3A16_ASYM_G128: QuantFixedSpec(
         weight_bits=3, activation=QuantActivationFormat.BF16, group_size=128, symmetric=False
     ),
+    QuantFormat.W3A16_SYM_G128: QuantFixedSpec(
+        weight_bits=3, activation=QuantActivationFormat.BF16, group_size=128, symmetric=True
+    ),
+    QuantFormat.W2A16_ASYM_G128: QuantFixedSpec(
+        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=128, symmetric=False
+    ),
     QuantFormat.W2A16_ASYM_G64: QuantFixedSpec(
         weight_bits=2, activation=QuantActivationFormat.BF16, group_size=64, symmetric=False
+    ),
+    QuantFormat.W2A16_SYM_G64: QuantFixedSpec(
+        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=64, symmetric=True
+    ),
+    QuantFormat.W2A16_ASYM_G32: QuantFixedSpec(
+        weight_bits=2, activation=QuantActivationFormat.BF16, group_size=32, symmetric=False
     ),
 }
 
 # Fixed-track formats drawn for new tasks. The other QuantFormats remain valid specs.
 LAUNCH_QUANT_FORMATS: tuple[QuantFormat, ...] = (
     QuantFormat.W3A16_ASYM_G128,
+    QuantFormat.W3A16_SYM_G128,
+    QuantFormat.W2A16_ASYM_G128,
     QuantFormat.W2A16_ASYM_G64,
+    QuantFormat.W2A16_SYM_G64,
+    QuantFormat.W2A16_ASYM_G32,
 )
 
 

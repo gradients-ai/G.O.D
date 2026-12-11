@@ -87,6 +87,16 @@ async def _winners(number: int):
     return await rr.get_group_winners(_round(number), tasks, psql_db=None)
 
 
+async def _ordered(number: int) -> list[str]:
+    tasks = await rr.get_tournament_tasks(f"r{number}", None)
+    return await rr.planned_round_ordered_hotkeys(_round(number), tasks, TournamentType.TEXT, None)
+
+
+async def _runner_up(challenger: str) -> str | None:
+    tournament = TournamentData(tournament_id=TID, tournament_type=TournamentType.TEXT)
+    return await rr.get_planned_runner_up(tournament, challenger, None)
+
+
 def test_round_advance_sizes():
     assert [spec.advance for spec in t_cst.TEXT_ROUND_PLAN] == [8, 4, 1]
 
@@ -137,7 +147,8 @@ async def test_a_tie_on_average_rank_goes_to_the_smaller_summed_gap(tournament):
         losses={1: {"A": 1.0, "B": 2.0}, 2: {"B": 1.0, "A": 1.1}},
     )
 
-    assert await rr.planned_round_ordered_hotkeys(_round(2), await rr.get_tournament_tasks("r2", None), None) == ["A", "B"]
+    ordered = await _ordered(2)
+    assert ordered == ["A", "B"]
 
 
 @pytest.mark.asyncio
@@ -146,7 +157,7 @@ async def test_a_miner_with_no_result_in_a_round_ranks_last_on_it(tournament):
     tournament({1: ["B", "A"], 2: ["A"]}, {1: ["A", "B"], 2: ["A", "B"]})
 
     assert await _winners(2) == ["A", "B"]
-    ordered = await rr.planned_round_ordered_hotkeys(_round(2), await rr.get_tournament_tasks("r2", None), None)
+    ordered = await _ordered(2)
     assert ordered == ["A", "B"]
 
 
@@ -173,8 +184,48 @@ async def test_round_one_advances_on_its_own_task(tournament):
 
 @pytest.mark.asyncio
 async def test_third_place_is_the_runner_up_of_the_cumulative_standings(tournament):
-    cohort = ["A", "B", "C"]
-    # Round 3's task alone ranks C, B, A; cumulative: A (1+1+3)/3, B (2+2+2)/3, C (3+3+1)/3. Challenger A, third B.
-    tournament({1: cohort, 2: cohort, 3: ["C", "B", "A"]}, {1: cohort, 2: cohort, 3: cohort})
+    cohort = ["A", "B", "C", "D"]
+    # Round 3's task ranks B, C, A, D, so B and C may advance. Cumulative: A (1+1+3)/3, B (2+2+1)/3, C (3+3+2)/3,
+    # D (4+4+4)/3. Challenger B; third C, the other miner in round 3's top two, ahead of A's better average.
+    tournament({1: cohort, 2: cohort, 3: ["B", "C", "A", "D"]}, {1: cohort, 2: cohort, 3: cohort})
 
-    assert await rr.get_planned_runner_up(TournamentData(tournament_id=TID, tournament_type=TournamentType.TEXT), "A", None) == "B"
+    assert await _winners(3) == ["B"]
+    assert await _runner_up("B") == "C"
+
+
+def test_round_three_only_advances_from_its_top_two_on_the_grpo_task():
+    assert [spec.round_task_top for spec in t_cst.TEXT_ROUND_PLAN] == [None, None, 2]
+    assert t_cst.TEXT_ROUND_THREE_TASK_TOP == 2
+
+
+@pytest.mark.asyncio
+async def test_a_round_three_result_outside_the_top_two_cannot_advance_however_good_the_average(tournament):
+    cohort = ["A", "B", "C", "D", "E"]
+    # A is 1st, 1st, then 4th on round 3: the best average, (1+1+4)/3=2. Only D and E, the top two on round 3's task, may
+    # advance; D's (4+5+1)/3 beats E's (5+4+2)/3.
+    tournament(
+        {1: ["A", "B", "C", "D", "E"], 2: ["A", "C", "B", "E", "D"], 3: ["D", "E", "C", "A", "B"]},
+        {1: cohort, 2: cohort, 3: cohort},
+    )
+    ordered = await _ordered(3)
+
+    assert await _winners(3) == ["D"]
+    assert ordered == ["D", "E", "A", "C", "B"]
+    assert await _runner_up("D") == "E"
+
+
+@pytest.mark.asyncio
+async def test_a_miner_with_no_round_three_result_is_never_in_its_top_two(tournament):
+    cohort = ["A", "B", "C"]
+    # Only C has a valid round-3 result; A and B rank behind it on the task and are not eligible, whatever their averages.
+    tournament({1: cohort, 2: cohort, 3: ["C"]}, {1: cohort, 2: cohort, 3: cohort})
+
+    assert await _winners(3) == ["C"]
+
+
+@pytest.mark.asyncio
+async def test_nobody_advances_from_round_three_when_no_miner_has_a_valid_result_on_it(tournament):
+    cohort = ["A", "B"]
+    tournament({1: cohort, 2: cohort, 3: []}, {1: cohort, 2: cohort, 3: cohort})
+
+    assert await _winners(3) == []

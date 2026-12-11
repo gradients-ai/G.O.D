@@ -3,17 +3,24 @@ Pure functions for deciding augmentation config.
 No heavy dependencies — only stdlib, core models, and validator constants.
 """
 
+import math
 import random
 from typing import TypeVar
 
 import validator.tasks.prep.constants as vcst
+from core.models.model_prep_models import AUGMENTATION_VERSION_MIXED
 from core.models.model_prep_models import AugmentationConfig
+from core.models.model_prep_models import AugmentationLayerGroup
+from core.models.model_prep_models import AugmentationOp
+from core.models.model_prep_models import AugmentationOpType
 from core.models.model_prep_models import AugmentationScope
 from core.models.model_prep_models import AugmentationType
+from core.models.model_prep_models import DepthProfile
+from core.models.model_prep_models import ShuffleSelector
 from core.models.task_models import TaskType
 
 
-T = TypeVar("T", AugmentationType, AugmentationScope)
+T = TypeVar("T", AugmentationType, AugmentationScope, AugmentationOpType, ShuffleSelector)
 
 
 def weighted_choice(weights: dict[T, float], rng: random.Random) -> T:
@@ -31,6 +38,70 @@ def seeded_intensity(aug_type: AugmentationType, rng: random.Random) -> float:
     return rng.uniform(low, high)
 
 
+def _draw_layer_groups(rng: random.Random) -> list[AugmentationLayerGroup]:
+    """Empty (every group) or a random non-empty proper subset, in enum order."""
+    if rng.random() < vcst.AUGMENTATION_ALL_GROUPS_PROBABILITY:
+        return []
+    groups = list(AugmentationLayerGroup)
+    subset = set(rng.sample(groups, rng.randint(1, len(groups) - 1)))
+    return [group for group in groups if group in subset]
+
+
+def _draw_profile(rng: random.Random) -> DepthProfile:
+    limit = vcst.AUGMENTATION_PROFILE_MAX_AMPLITUDE
+    return DepthProfile(
+        amplitudes=[rng.uniform(-limit, limit) for _ in range(vcst.AUGMENTATION_PROFILE_MODES)],
+        phases=[rng.uniform(0.0, 2 * math.pi) for _ in range(vcst.AUGMENTATION_PROFILE_MODES)],
+    )
+
+
+def _draw_op(op_type: AugmentationOpType, rng: random.Random) -> AugmentationOp:
+    """One damaging op: selector (shuffle), intensity, layer groups, depth profile and its type-specific field."""
+    selector: ShuffleSelector | None = None
+    if op_type == AugmentationOpType.SHUFFLE:
+        selector = weighted_choice(vcst.AUGMENTATION_SHUFFLE_SELECTOR_WEIGHTS, rng)
+        low, high = vcst.AUGMENTATION_SHUFFLE_INTENSITY_RANGES[selector]
+    else:
+        low, high = vcst.AUGMENTATION_OP_INTENSITY_RANGES[op_type]
+    intensity = rng.uniform(low, high)
+    layer_groups = _draw_layer_groups(rng)
+    profile = _draw_profile(rng)
+    rank = rng.randint(*vcst.AUGMENTATION_LOWRANK_RANK_RANGE) if op_type == AugmentationOpType.LOWRANK else None
+    depth_gain = rng.uniform(*vcst.AUGMENTATION_GAIN_DEPTH_RANGE) if op_type == AugmentationOpType.GAIN else None
+    return AugmentationOp(
+        op_type=op_type,
+        intensity=intensity,
+        layer_groups=layer_groups,
+        profile=profile,
+        selector=selector,
+        rank=rank,
+        depth_gain=depth_gain,
+    )
+
+
+def draw_mixed_config(seed: int) -> AugmentationConfig:
+    """Version 2 config: distinct damaging ops, a trailing wash op and a loss target, all reproducible from the seed.
+
+    Every mix has a noise op: its strength has no upper limit, so the loss target is always within reach.
+    """
+    rng = random.Random(seed)
+    num_ops = rng.randint(*vcst.AUGMENTATION_OPS_PER_TASK_RANGE)
+    remaining = dict(vcst.AUGMENTATION_OP_WEIGHTS)
+    ops = [_draw_op(AugmentationOpType.NOISE, rng)]
+    for _ in range(num_ops - 1):
+        op_type = weighted_choice(remaining, rng)
+        del remaining[op_type]
+        ops.append(_draw_op(op_type, rng))
+    ops.append(AugmentationOp(op_type=AugmentationOpType.WASH, intensity=vcst.AUGMENTATION_WASH_INTENSITY))
+    return AugmentationConfig(
+        version=AUGMENTATION_VERSION_MIXED,
+        seed=seed,
+        ops=ops,
+        target_loss_ratio=rng.uniform(*vcst.AUGMENTATION_TARGET_LOSS_RATIO_RANGE),
+        min_loss_increase=vcst.AUGMENTATION_MIN_LOSS_INCREASE,
+    )
+
+
 def skip_augmentation_for_params(num_params: int | None) -> bool:
     """True when an augmented copy would be too large to publish during model-prep."""
     if not num_params:
@@ -41,6 +112,7 @@ def skip_augmentation_for_params(num_params: int | None) -> bool:
 def maybe_get_augmentation_config(task_type: TaskType) -> AugmentationConfig | None:
     """Randomly decide whether to augment a model and return the full config.
 
+    Text tasks get a version 2 mixed config when AUGMENTATION_MIXED_ENABLED, everything else a version 1 config.
     All random choices after the initial coin flip are driven by a single seed,
     so the config is fully reproducible from {seed}.
     """
@@ -55,6 +127,8 @@ def maybe_get_augmentation_config(task_type: TaskType) -> AugmentationConfig | N
         return None
 
     seed = random.randint(0, 2**32 - 1)
+    if vcst.AUGMENTATION_MIXED_ENABLED and task_type not in (TaskType.IMAGETASK, TaskType.ENVIRONMENTTASK):
+        return draw_mixed_config(seed)
     rng = random.Random(seed)
 
     aug_type: AugmentationType = weighted_choice(vcst.AUGMENTATION_TYPE_WEIGHTS, rng)

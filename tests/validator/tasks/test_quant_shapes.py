@@ -12,7 +12,9 @@ from validator.tasks import quant_shapes
 from validator.tasks.quant_shapes import filter_has_chat_template
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.quant_shapes import quant_compatible
+from validator.tasks.synthetics import scheduler
 from validator.tasks.synthetics.scheduler import draw_quant_format
+from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
 
 
 def _qwen2_1_5b(**overrides) -> dict:
@@ -154,3 +156,54 @@ def test_format_draw_is_seeded_and_from_the_launch_set():
     first = draw_quant_format(random.Random(1))
     assert first == draw_quant_format(random.Random(1))
     assert first in LAUNCH_QUANT_FORMATS
+
+
+def test_draw_without_replacement_is_deterministic_per_seed_and_position():
+    assert [draw_quant_format_without_replacement("tourn_a", i) for i in range(30)] == [
+        draw_quant_format_without_replacement("tourn_a", i) for i in range(30)
+    ]
+
+
+@pytest.mark.parametrize("seed", [f"tourn_{i}" for i in range(20)])
+def test_draw_without_replacement_uses_every_format_once_per_pass_then_refills(seed):
+    count = len(LAUNCH_QUANT_FORMATS)
+    for draw_pass in range(3):
+        drawn = [draw_quant_format_without_replacement(seed, draw_pass * count + i) for i in range(count)]
+        assert sorted(drawn) == sorted(LAUNCH_QUANT_FORMATS)
+
+
+def test_draw_without_replacement_is_random_across_seeds():
+    firsts = {draw_quant_format_without_replacement(f"tourn_{i}", 0) for i in range(300)}
+    assert firsts == set(LAUNCH_QUANT_FORMATS)
+    orders = {tuple(draw_quant_format_without_replacement(f"tourn_{i}", p) for p in range(3)) for i in range(50)}
+    assert len(orders) > 1
+
+
+def test_draw_without_replacement_refills_a_short_list(monkeypatch):
+    two = LAUNCH_QUANT_FORMATS[:2]
+    monkeypatch.setattr(scheduler, "LAUNCH_QUANT_FORMATS", two)
+    drawn = [draw_quant_format_without_replacement("tourn_a", i) for i in range(6)]
+    assert all(set(drawn[i : i + 2]) == set(two) for i in (0, 2, 4))
+
+
+LAUNCH_WIDTHS = {quant_format.spec().weight_bits for quant_format in LAUNCH_QUANT_FORMATS}
+
+
+@pytest.mark.parametrize("extra", [0, 1, 2])
+def test_the_covered_positions_hold_every_weight_bit_width(extra):
+    widths, covering = LAUNCH_WIDTHS, len(LAUNCH_WIDTHS) + extra
+    for index in range(300):
+        drawn = [draw_quant_format_without_replacement(f"tourn_{index}", i, covering) for i in range(len(LAUNCH_QUANT_FORMATS))]
+        assert sorted(drawn) == sorted(LAUNCH_QUANT_FORMATS)
+        assert {quant_format.spec().weight_bits for quant_format in drawn[:covering]} == widths
+
+
+def test_covering_follows_the_list_when_a_width_is_missing_or_does_not_fit(monkeypatch):
+    two_bit = tuple(quant_format for quant_format in LAUNCH_QUANT_FORMATS if quant_format.spec().weight_bits == 2)
+    monkeypatch.setattr(scheduler, "LAUNCH_QUANT_FORMATS", two_bit)
+    drawn = [draw_quant_format_without_replacement("tourn_a", i, covering=3) for i in range(len(two_bit))]
+    assert sorted(drawn) == sorted(two_bit)
+
+    monkeypatch.setattr(scheduler, "LAUNCH_QUANT_FORMATS", LAUNCH_QUANT_FORMATS)
+    firsts = {draw_quant_format_without_replacement(f"tourn_{i}", 0, covering=1).spec().weight_bits for i in range(100)}
+    assert firsts == LAUNCH_WIDTHS  # one covered position cannot hold every width; any may take it

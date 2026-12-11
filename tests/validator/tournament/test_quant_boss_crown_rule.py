@@ -90,6 +90,7 @@ class Tournament:
         self.round_tasks: dict[str, list[TournamentTask]] = {}
         self.seed_roles: dict[str, SeedRole] = {}
         self.boss_side_failures: set[str] = set()
+        self.unplayed: set[str] = set()  # boss-round tasks a round that stopped early closed before anyone started them
         for index, (task_id, kind, outcome) in enumerate(zip(TASK_IDS, KINDS, outcomes)):
             if outcome is None:
                 continue
@@ -173,6 +174,13 @@ class Tournament:
             ),
         )
         mp.setattr(round_results, "get_seed_task_by_task_id", seed_of)
+        # Both players trained every task but an unplayed one (round_results.boss_round_task_played).
+        played = AsyncMock(
+            side_effect=lambda task_id, _db: {BOSS: "pending", CHALLENGER: "pending"}
+            if str(task_id) in self.unplayed
+            else {BOSS: "success", CHALLENGER: "success"}
+        )
+        mp.setattr(round_results, "get_training_status_for_task", played)
         mp.setattr(round_results, "get_task_results_for_ranking", results)
         mp.setattr(round_results, "calculate_miner_ranking_and_scores", lambda ranked: ranked)
         mp.setattr(round_results, "get_per_example_losses", losses)
@@ -316,3 +324,15 @@ def test_text_and_image_follow_mains_rule_exactly(tournament_type):
                     assert actual == _main_rule(list(winners), BOSS, outcomes, expected), (winners, outcomes, expected)
                     checked += 1
     assert checked > 1000
+
+
+@pytest.mark.asyncio
+async def test_a_task_closed_unplayed_is_neither_a_win_nor_a_loss_and_the_boss_retains(monkeypatch, caplog):
+    tournament = Tournament(monkeypatch, [WIN] * 3 + [BEYOND, WIN, WIN, WIN])
+    tournament.unplayed.update(TASK_IDS[5:])  # the round stopped after its first two tasks
+
+    with caplog.at_level("ERROR"):
+        assert await tournament.run() == BOSS
+
+    assert [call.kwargs["task_id"] for call in tournament.persisted.call_args_list] == TASK_IDS[3:5]
+    assert "the crown rule needs exactly" not in caplog.text

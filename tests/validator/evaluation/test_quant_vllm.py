@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 import validator.evaluation.constants as vcst
+from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFormat
 from tests.validator.evaluation import fake_vllm
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
@@ -186,7 +187,11 @@ def test_launch_formats_map_to_expected_kernels(quant_vllm):
         QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
         QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
         QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
+        QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
+        QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
         QuantFormat.W2A16_ASYM_G64: frozenset({"HummingLinearKernel"}),
+        QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
+        QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
     }
 
 
@@ -368,3 +373,24 @@ def test_run_checks_the_config_against_the_input_model_and_pins_its_tokenizer(si
     module.run(args)
 
     assert built == [("org/repo", "org/base")]
+
+
+@pytest.mark.parametrize("quant_format", LAUNCH_QUANT_FORMATS, ids=lambda f: f.value)
+def test_every_launch_format_passes_on_humming_and_rejects_a_neighbour(quant_vllm, quant_format):
+    spec = quant_format.spec()
+
+    def layer(symmetric=spec.symmetric, group_size=spec.group_size):
+        return fake_vllm.quantised(
+            name="CompressedTensorsWNA16",
+            kernel="HummingLinearKernel",
+            bits=spec.weight_bits,
+            group_size=group_size,
+            symmetric=symmetric,
+        )
+
+    modules = {name: layer() for name in _model() if name != "lm_head"}
+    kernels = quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), spec, quant_vllm.expected_kernels_for(spec))
+    assert set(kernels.values()) == {"HummingLinearKernel"}
+    for neighbour in (layer(symmetric=not spec.symmetric), layer(group_size=spec.group_size * 2)):
+        mutated = {**modules, "model.layers.0.mlp.down_proj": neighbour}
+        assert "1 of 8" in _mismatch(quant_vllm, mutated, spec=spec, expected=HUMMING)

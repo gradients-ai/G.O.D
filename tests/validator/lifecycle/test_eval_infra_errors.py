@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 import validator.lifecycle.constants as lifecycle_cst
+from core.models.reward_models import RewardFunction
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.evaluation.errors import DeploymentNotReadyError
@@ -17,6 +18,7 @@ from validator.evaluation.errors import EvaluationInfraError
 from validator.evaluation.errors import EvaluationRetryableError
 from validator.lifecycle import eval_infra_errors
 from validator.lifecycle import tasks as lifecycle_tasks
+from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 
 
@@ -217,3 +219,85 @@ async def test_the_held_alert_for_fifty_hotkeys_fits_the_channel(monkeypatch) ->
     content = state.posted[0]
     assert len(content) <= 2000
     assert "evaluation_status='infra_held'" in content and "(+38 more)" in content
+
+
+def _grpo_task(**columns) -> GrpoRawTask:
+    return GrpoRawTask(
+        task_id=uuid.uuid4(),
+        is_organic=False,
+        status=TaskStatus.EVALUATING,
+        model_id="org/base",
+        ds="affine-grpo:r000200:b95:build17",
+        account_id=uuid.uuid4(),
+        hours_to_complete=2.5,
+        created_at=datetime(2026, 11, 30),
+        field_prompt="prompt",
+        extra_column="extra_data",
+        reward_functions=[RewardFunction(reward_func="def f(completions, **kwargs):\n    return [1.0]", reward_weight=1.0)],
+        **columns,
+    )
+
+
+def _rollout_grpo_task() -> GrpoRawTask:
+    """A GRPO task that requires absolute scoring: its evaluator reports every non-verdict problem as an evaluation error."""
+    return _grpo_task(field_rollouts="rollouts", field_sft="sft")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EvaluationInfraError("Evaluation errors that are not the miner's fault: A: vLLM would not start"),
+        DeploymentNotReadyError("not ready in 1800s"),
+        httpx.ReadTimeout(""),
+        KeyError("bug in our code"),
+    ],
+)
+async def test_rollout_grpo_errors_that_are_not_the_miners_are_counted_then_held(monkeypatch, rows, error) -> None:
+    _evaluation_raises(monkeypatch, error)
+    task = _rollout_grpo_task()
+
+    for attempt in range(1, CAP + 1):
+        await lifecycle_tasks._evaluate_and_update_hotkeys(task, ["A", "B"], 1, CONFIG)
+        expected = HELD if attempt == CAP else "pending"
+        assert rows.rows == {"A": [expected, attempt], "B": [expected, attempt]}
+
+    contexts = [alert["context"] for alert in rows.alerts]
+    assert len(contexts) == 2, contexts
+    assert "NOT the miner's fault: re-queued" in contexts[0]
+    assert "rows HELD" in contexts[1]
+    # The quant boss-seed retry is quant's alone.
+    lifecycle_tasks.boss_seed_eval.retry_seed_time_exception.assert_not_awaited()
+
+
+async def test_rollout_grpo_capacity_waits_are_not_counted(monkeypatch, rows) -> None:
+    _evaluation_raises(monkeypatch, EvaluationCapacityUnavailable("no GPUs"))
+
+    await lifecycle_tasks._evaluate_and_update_hotkeys(_rollout_grpo_task(), ["A"], 1, CONFIG)
+
+    assert rows.rows["A"] == ["pending", 0]
+    assert rows.alerts == []
+
+
+async def test_rollout_grpo_scored_failures_still_fail_their_rows(monkeypatch, rows) -> None:
+    outcome = SimpleNamespace(evaluated=["A", "B"], failed=["B"], deferred=[])
+    monkeypatch.setattr(lifecycle_tasks, "evaluate_and_score_hotkeys", AsyncMock(return_value=outcome))
+
+    await lifecycle_tasks._evaluate_and_update_hotkeys(_rollout_grpo_task(), ["A", "B"], 1, CONFIG)
+
+    assert rows.rows == {"A": ["success", 0], "B": ["failure", 0]}
+
+
+async def test_a_plain_grpo_task_follows_mains_handling(monkeypatch, rows) -> None:
+    notify = AsyncMock()
+    monkeypatch.setattr(lifecycle_tasks, "notify_evaluation_exception", notify)
+    monkeypatch.setattr(lifecycle_tasks, "task_deployment_ids_for_hotkeys", AsyncMock(return_value=[]))
+
+    _evaluation_raises(monkeypatch, EvaluationInfraError("transient"))
+    await lifecycle_tasks._evaluate_and_update_hotkeys(_grpo_task(), ["A"], 1, CONFIG)
+    assert rows.rows["A"] == ["pending", 0]  # retryable: re-queued, never counted
+
+    _evaluation_raises(monkeypatch, KeyError("bug"))
+    await lifecycle_tasks._evaluate_and_update_hotkeys(_grpo_task(), ["B"], 1, CONFIG)
+    assert rows.rows["B"] == ["failure", 0]  # any other exception fails the row and notifies
+    notify.assert_awaited_once()
+    assert rows.alerts == []

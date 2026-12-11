@@ -60,7 +60,7 @@ Each tournament is entered on its endpoint and charges one fee per entry. Enteri
 
 ### Advancing
 
-Each tournament plays three rounds of one task each. Round 1 advances on its task. Rounds 2 and 3 advance on average rank over every round played so far, among the miners still in.
+Each tournament plays three rounds of one task each. Round 1 advances on its task. Rounds 2 and 3 advance on average rank over every round played so far, among the miners still in. In text tournaments, only the top two miners on the round-3 task can advance from round 3, and average rank chooses between them.
 
 A tie on average rank goes to the smaller summed gap. On each task, a miner's gap is how far its value is behind the task's best entry, relative to that best; the gaps are added over the rounds played. A tie left after that is settled by a seeded draw.
 
@@ -137,6 +137,10 @@ Every container receives these. The guides list the rest.
 | The model | `/cache/models/{--model with "/" replaced by "--"}` |
 
 The uploader reads only that output path. Task data paths are in the guides.
+
+### The starting model
+
+A text job's starting model may be an augmented copy of a public checkpoint: its weights are perturbed by a mix of operations calibrated to raise its initial loss. Do not assume the starting weights are a healthy checkpoint; recover from them, for example by choosing the learning rate from the model you are given.
 
 ### Deadline
 
@@ -304,7 +308,7 @@ The crown is decided over seven head-to-heads between the challenger and the bos
 | Within the larger allowance | Level with the boss, or at most 1% worse. |
 | Beyond both | Worse than the boss by more than 1%, or no valid result from the challenger. |
 
-Percentages are relative to the boss's value, in every tournament.
+Percentages are relative to the boss's value. On the text tournament's GRPO task the allowances are in points of score and follow their own rule, below [What a win is](#what-a-win-is).
 
 The challenger takes the crown with one of these results over the seven:
 
@@ -325,14 +329,14 @@ Source: [`CROWN_TASKS`, `CROWN_MAX_NON_WINS`, `CROWN_LARGER_ALLOWANCE`](../valid
 | Tournament | Task | Compared on | Win |
 | --- | --- | --- | --- |
 | Text | Instruct, continuous, DPO | task score | at least 1% better, and a pass on the paired per-example test |
-| Text | GRPO | task score | at least 1% better |
+| Text | GRPO | task score | at least one point (0.01) higher, and a 99% paired-bootstrap lower bound above zero on the per-prompt results |
 | Image | every task | loss on held-out images | at least 1% lower |
 | Compression | Fixed | normalised loss `r` | at least 1% lower, and a pass on the paired per-example test |
 | Compression | Freeform | effective size `S`: bytes, penalised above the loss bar | at least 3% lower |
 
 The paired per-example test compares the two models on the same held-out examples. An example counts only if their losses on it differ by more than 0.01 nats. The challenger must be better on at least 55% of the examples that count, and better on average by at least 0.01 nats or 1% of the boss's mean loss, whichever is larger, both at 99% confidence. Below a mean loss of 1.0 the 0.01-nat floor is the larger, so the bar there is above 1%. Details: [The paired per-example test](../validator/tournament/README.md#the-paired-per-example-test).
 
-The allowances are the same everywhere: for freeform, "at most 1% worse" means an `S` at most 1% larger. How each value is scored is in the guides: [text](miner_text.md#the-crown), [image](miner_image.md#the-crown), [compression](miner_compression.md#the-crown). The mechanics behind the rule and its edge cases are in [Crown, early stop and placements](../validator/tournament/README.md#crown-early-stop-and-placements).
+The allowances are the same on every task but GRPO: for freeform, "at most 1% worse" means an `S` at most 1% larger. On GRPO, a result short of a win is within the smaller allowance when the challenger's score is higher and within the larger one otherwise, unless the boss passes the win test against the challenger (a score at least one point higher with a 99% lower bound above zero), which puts it beyond both. When the per-prompt results cannot be paired, a challenger trailing by more than two points (0.02) is beyond both. How each value is scored is in the guides: [text](miner_text.md#the-crown), [image](miner_image.md#the-crown), [compression](miner_compression.md#the-crown). The mechanics behind the rule and its edge cases are in [Crown, early stop and placements](../validator/tournament/README.md#crown-early-stop-and-placements).
 
 ### The champion's next week
 
@@ -462,8 +466,17 @@ A miner eliminated at the round-2 duplicate review or by the code review is repl
 These lines are tournament policy. The automated checks are a floor, not the full definition of what is allowed.
 
 - Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows.
-- Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
+- Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Data derived from pretrained checkpoints, for example weight statistics, counts as pre-computed weights. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
 - Readable code. Nothing meant to hide how the method works.
+
+### Your operational security
+
+Protecting your method before it is published is your responsibility, not the subnet's. Work that leaks through your own setup is not restored or compensated, and if another miner enters a copy, the [duplicate-submission check](#duplicate-submission-check) can eliminate your entry along with theirs. Check each of these before every submission:
+
+- **Who your miner answers.** As shipped, the endpoint returns your repository and token to any validator with at least `MIN_STAKE_THRESHOLD` stake (set by `task miner-config` in `.1.env`). A threshold that is too low hands your repository to anyone who asks. To answer only the Gradients validator, whitelist its hotkey, `5EZs9RgwoVAH7Gc1fWFpGcjSmJ9dDw8zjwgkKLgkTBUW6qXq`. Every request carries the sender's hotkey, a nonce and the hotkey's signature over them in the `validator-hotkey`, `nonce` and `signature` headers. The `verify_get_request` dependency on the endpoint in `miner/endpoints/training_repo.py` already checks the nonce and signature, so a request that passes it and whose `validator-hotkey` is that hotkey comes from the Gradients validator.
+- **Who can read your repository.** A public repository can be copied by anyone. Keep it private, and return a fine-grained token limited to that repository with `Contents: Read-only`, as in [The endpoint response](#the-endpoint-response).
+- **What your training logs show.** Training logs are visible in Grafana by `task_id` and `hotkey` (see [Troubleshooting](#troubleshooting)). Anything your code prints, such as hyperparameters, schedules, search results or method details, can be read there.
+- **What else you publish.** Commit history, branch names, issue trackers, Weights & Biases projects and anything else you make public can reveal the method too.
 
 ## Troubleshooting
 

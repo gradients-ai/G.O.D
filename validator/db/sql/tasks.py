@@ -14,11 +14,14 @@ import validator.lifecycle.constants as lifecycle_cst
 from core.constants.network import NETUID
 from core.logging import get_logger
 from core.models.dataset_models import ImageTextPair
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.db.database import PSQLDB
+from validator.db.sql.affine_grpo import get_affine_grpo_task_build
+from validator.db.sql.affine_grpo import record_affine_grpo_task_build
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.models import AnyQuantRawTask
 from validator.tasks.models import AnyTypeRawTask
@@ -43,6 +46,7 @@ from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import QuantFreeformTask
 from validator.tasks.models import QuantRawTask
 from validator.tasks.models import quant_task_missing_calibration
+from validator.tournament.models import TrainingStatus
 
 
 if TYPE_CHECKING:
@@ -60,7 +64,8 @@ TOURNAMENT_AND_SEED_TASK_IDS = (
 # quant_tasks.reference_hotkey is unused: never read or written.
 _QUANT_SELECT = (
     f"qt.{cst.DATASET_TYPE}, qt.{cst.FILE_FORMAT}, qt.{cst.QUANT_SPEC}, "
-    f"qt.{cst.BAR_CAP}, qt.{cst.PENALTY_KNEE}, qt.{cst.PENALTY_CURVATURE}, qt.{cst.UPSTREAM_TASK_ID}"
+    f"qt.{cst.BAR_CAP}, qt.{cst.PENALTY_KNEE}, qt.{cst.PENALTY_CURVATURE}, qt.{cst.UPSTREAM_TASK_ID}, "
+    f"qt.{cst.PENALTY_UNIT}"
 )
 _QUANT_RAW_TASK_CLASSES: dict[str, type[QuantRawTask]] = {
     TaskType.QUANTFIXEDTASK.value: QuantFixedRawTask,
@@ -423,8 +428,9 @@ async def _insert_dpo_task(connection: Connection, task: DpoRawTask, task_record
 async def _insert_grpo_task(connection: Connection, task: GrpoRawTask, task_record: dict) -> None:
     query_grpo = f"""
         INSERT INTO {cst.GRPO_TASKS_TABLE}
-        ({cst.TASK_ID}, {cst.FIELD_PROMPT}, {cst.FILE_FORMAT}, {cst.FIELD_EXTRA_COLUMN})
-        VALUES ($1, $2, $3, $4)
+        ({cst.TASK_ID}, {cst.FIELD_PROMPT}, {cst.FILE_FORMAT}, {cst.FIELD_EXTRA_COLUMN},
+         {cst.FIELD_ROLLOUTS}, {cst.FIELD_SFT}, {cst.SYSTEM_PROMPT})
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
     """
     await connection.execute(
         query_grpo,
@@ -432,6 +438,9 @@ async def _insert_grpo_task(connection: Connection, task: GrpoRawTask, task_reco
         task.field_prompt,
         task.file_format,
         task.extra_column,
+        task.field_rollouts,
+        task.field_sft,
+        task.system_prompt,
     )
 
     for reward_function in task.reward_functions:
@@ -482,8 +491,8 @@ async def _insert_quant_task(connection: Connection, task: AnyQuantRawTask, task
     query = f"""
         INSERT INTO {cst.QUANT_TASKS_TABLE}
         ({cst.TASK_ID}, {cst.DATASET_TYPE}, {cst.FILE_FORMAT}, {cst.QUANT_SPEC}, {cst.BAR_CAP},
-        {cst.PENALTY_KNEE}, {cst.PENALTY_CURVATURE}, {cst.UPSTREAM_TASK_ID}, {cst.SYNTHETIC_DATA})
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        {cst.PENALTY_KNEE}, {cst.PENALTY_CURVATURE}, {cst.UPSTREAM_TASK_ID}, {cst.SYNTHETIC_DATA}, {cst.PENALTY_UNIT})
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     """
     is_fixed = isinstance(task, QuantFixedRawTask)
     await connection.execute(
@@ -497,6 +506,7 @@ async def _insert_quant_task(connection: Connection, task: AnyQuantRawTask, task
         None if is_fixed else task.penalty_curvature,
         task.upstream_task_id,
         task.synthetic_data,
+        QuantPenaltyUnit.RATIO.value if is_fixed else task.penalty_unit.value,
     )
 
 
@@ -664,7 +674,8 @@ async def get_tasks_with_status(
                 """
             elif task_type == TaskType.GRPOTASK.value:
                 specific_query = f"""
-                    SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column
+                    SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column,
+                           gt.field_rollouts, gt.field_sft, gt.system_prompt
                     FROM {cst.TASKS_TABLE} t
                     LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON t.{cst.TASK_ID} = gt.{cst.TASK_ID}
                     WHERE t.{cst.TASK_ID} = $1
@@ -871,6 +882,52 @@ async def get_table_fields(table_name: str, connection: Connection) -> set[str]:
     return {row["column_name"] for row in rows}
 
 
+# Statuses of a task before or at TRAINING, from which a task nobody has started may be closed. A boss round that stops
+# early closes its unstarted tasks as SUCCESS only from one of these (close_unstarted_task), and a task already SUCCESS
+# never moves back to one of them or to PREP_TASK_FAILURE: a prep or dispatch step that finishes after the close writes from
+# a stale copy and must not reopen it.
+UNSTARTED_TASK_STATUSES = frozenset(
+    {
+        TaskStatus.PENDING,
+        TaskStatus.AWAITING_UPSTREAM,
+        TaskStatus.PREPARING_DATA,
+        TaskStatus.AWAITING_MODEL_PREP,
+        TaskStatus.LOOKING_FOR_NODES,
+        TaskStatus.DELAYED,
+        TaskStatus.READY,
+        TaskStatus.TRAINING,
+    }
+)
+_NEVER_AFTER_SUCCESS = UNSTARTED_TASK_STATUSES | {TaskStatus.PREP_TASK_FAILURE}
+
+
+async def close_unstarted_task(task_id: UUID | str, ignored_hotkey: str | None, psql_db: PSQLDB) -> bool:
+    """Set a task nobody has started to SUCCESS, in one statement: only while its status is one of UNSTARTED_TASK_STATUSES
+    and none of its training rows, ``ignored_hotkey``'s aside, has left pending. Returns whether it was set."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        updated = await connection.fetchval(
+            f"""
+            UPDATE {cst.TASKS_TABLE} AS task
+            SET {cst.STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+            WHERE task.{cst.TASK_ID} = $1 AND task.{cst.STATUS} = ANY($3::text[])
+            AND NOT EXISTS (
+                SELECT 1 FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE} AS training
+                WHERE training.{cst.TASK_ID} = task.{cst.TASK_ID}
+                AND training.{cst.TRAINING_STATUS} <> $4
+                AND training.{cst.HOTKEY} IS DISTINCT FROM $5
+            )
+            RETURNING task.{cst.TASK_ID}
+            """,
+            UUID(str(task_id)),
+            TaskStatus.SUCCESS.value,
+            [status.value for status in UNSTARTED_TASK_STATUSES],
+            TrainingStatus.PENDING.value,
+            ignored_hotkey,
+        )
+    return updated is not None
+
+
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:
     _reject_quant_without_calibration(updated_task)
     existing_task = await get_task(updated_task.task_id, psql_db)
@@ -883,6 +940,9 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
     for field, value in updated_task.dict(exclude_unset=True, exclude={cst.ASSIGNED_MINERS, cst.UPDATED_AT}).items():
         if existing_task_dict.get(field, None) != value:
             updates[field] = value
+    # A task already SUCCESS never moves back to an unstarted or prep status; checked in the UPDATE itself, so a copy read
+    # before the task was closed cannot reopen it.
+    guards_status = cst.STATUS in updates and TaskStatus(updates[cst.STATUS]) in _NEVER_AFTER_SUCCESS
 
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -896,14 +956,22 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
                 val = base_updates[cst.BASELINE_STATS]
                 base_updates[cst.BASELINE_STATS] = val if isinstance(val, dict) else val.model_dump()
             if base_updates:
-                set_clause = ", ".join([f"{column} = ${i + 2}" for i, column in enumerate(base_updates.keys())])
+                set_clause = ", ".join(
+                    f"{column} = CASE WHEN {cst.STATUS} = '{TaskStatus.SUCCESS.value}' THEN {column} ELSE ${i + 2} END"
+                    if column == cst.STATUS and guards_status
+                    else f"{column} = ${i + 2}"
+                    for i, column in enumerate(base_updates.keys())
+                )
                 values = list(base_updates.values())
                 query = f"""
                     UPDATE {cst.TASKS_TABLE}
                     SET {set_clause}, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
                     WHERE {cst.TASK_ID} = $1
+                    RETURNING {cst.STATUS}
                 """
-                await connection.execute(query, updated_task.task_id, *values)
+                stored_status = await connection.fetchval(query, updated_task.task_id, *values)
+                if guards_status and stored_status == TaskStatus.SUCCESS.value:
+                    logger.warning(f"Task {updated_task.task_id} is already SUCCESS; not moving it back to {updates[cst.STATUS]}")
             else:
                 query = f"""
                     UPDATE {cst.TASKS_TABLE}
@@ -1279,7 +1347,7 @@ async def get_task(task_id: UUID, psql_db: PSQLDB, connection: Connection | None
             """
         elif task_type == TaskType.GRPOTASK.value:
             specific_query = f"""
-                SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column
+                SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column, gt.field_rollouts, gt.field_sft, gt.system_prompt
                 FROM {cst.TASKS_TABLE} t
                 LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON t.{cst.TASK_ID} = gt.{cst.TASK_ID}
                 WHERE t.{cst.TASK_ID} = $1
@@ -1443,7 +1511,7 @@ async def get_task_by_id(task_id: UUID, psql_db: PSQLDB) -> AnyTypeTask:
                 {victorious_repo_cte}
                 SELECT
                     tasks.*,
-                    gt.field_prompt, gt.file_format, gt.extra_column,
+                    gt.field_prompt, gt.file_format, gt.extra_column, gt.field_rollouts, gt.field_sft, gt.system_prompt,
                     COALESCE(tasks.training_repo_backup, victorious_repo.repo) as trained_model_repository
                 FROM {cst.TASKS_TABLE} tasks
                 LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON tasks.{cst.TASK_ID} = gt.{cst.TASK_ID}
@@ -1628,7 +1696,7 @@ def _get_specific_query_for_task_type(task_type: str) -> str | None:
         """
     elif task_type == TaskType.GRPOTASK.value:
         return f"""
-            SELECT t.*, gt.field_prompt, gt.file_format
+            SELECT t.*, gt.field_prompt, gt.file_format, gt.extra_column, gt.field_rollouts, gt.field_sft, gt.system_prompt
             FROM {cst.TASKS_TABLE} t
             LEFT JOIN {cst.GRPO_TASKS_TABLE} gt ON t.{cst.TASK_ID} = gt.{cst.TASK_ID}
             WHERE t.{cst.TASK_ID} = ANY($1)
@@ -1768,7 +1836,7 @@ async def get_tasks_by_account_id(psql_db: PSQLDB, account_id: UUID, limit: int 
                 tasks.append(DpoTask(**task_data))
             elif task_type == TaskType.GRPOTASK.value:
                 grpo_query = f"""
-                    SELECT field_prompt, file_format
+                    SELECT field_prompt, file_format, extra_column, field_rollouts, field_sft, system_prompt
                     FROM {cst.GRPO_TASKS_TABLE}
                     WHERE {cst.TASK_ID} = $1
                 """
@@ -2655,6 +2723,9 @@ async def get_reward_functions(task_id: UUID, psql_db: PSQLDB, connection: Conne
             FROM {cst.REWARD_FUNCTIONS_TABLE} rf
             JOIN {cst.GRPO_TASK_FUNCTIONS_TABLE} gtf ON rf.{cst.REWARD_ID} = gtf.{cst.REWARD_ID}
             WHERE gtf.{cst.TASK_ID} = $1
+            -- func_hash is unique per function and (task_id, reward_id) is the key, so a task cannot hold one hash twice;
+            -- reward_id only makes the order total by construction.
+            ORDER BY rf.{cst.FUNC_HASH}, rf.{cst.REWARD_ID}
         """
         rows = await conn.fetch(query, task_id)
         return [
@@ -2859,6 +2930,11 @@ async def copy_task_for_benchmark(
             copied_task.training_data = await async_minio_client.get_new_presigned_url(copied_task.training_data)
 
         copied_task = await add_task(copied_task, psql_db)
+
+        # An Affine GRPO task's prep fetches its build again by the recorded build id: the copy needs that record too.
+        build = await get_affine_grpo_task_build(original_task.task_id, psql_db)
+        if build is not None:
+            await record_affine_grpo_task_build(build.model_copy(update={"task_id": copied_task.task_id}), psql_db)
 
         logger.info(f"Created benchmark task copy {copied_task.task_id} from original {original_task.task_id}")
         return copied_task

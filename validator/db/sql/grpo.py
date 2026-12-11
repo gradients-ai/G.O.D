@@ -1,5 +1,3 @@
-from uuid import UUID
-
 import validator.db.constants as cst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
@@ -41,29 +39,3 @@ async def get_generic_reward_functions_from_db(psql_db: PSQLDB, num_rewards: int
             )
             for row in rows
         ]
-
-
-async def get_reward_function_by_id(psql_db: PSQLDB, reward_id: UUID) -> RewardFunction | None:
-    """Get a reward function by its ID.
-
-    Args:
-        psql_db: Database connection
-        reward_id: UUID of the reward function
-    """
-    query = f"""
-        SELECT {cst.REWARD_ID}, {cst.FUNC_HASH}, {cst.REWARD_FUNC}, {cst.IS_GENERIC}
-        FROM {cst.REWARD_FUNCTIONS_TABLE}
-        WHERE {cst.REWARD_ID} = $1
-    """
-
-    async with await psql_db.connection() as conn:
-        row = await conn.fetchrow(query, reward_id)
-        if row is None:
-            return None
-        return RewardFunction(
-            reward_id=str(row[cst.REWARD_ID]),
-            reward_func=row[cst.REWARD_FUNC],
-            func_hash=row[cst.FUNC_HASH],
-            is_generic=row[cst.IS_GENERIC],
-            reward_weight=1.0,
-        )

@@ -34,7 +34,7 @@ from validator.tournament import tournament_manager
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
 from validator.tournament.models import QUANT_ROUND_SEED_ROLES
-from validator.tournament.models import TEXT_ROUND_SEED_ROLES
+from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentData
@@ -184,7 +184,7 @@ def env(monkeypatch):
         ns.instruct_calls.append((models, kwargs))
         return register(_instruct())
 
-    async def make_chained(config, task_type, upstream, *, quant_format, boss=True):
+    async def make_chained(config, task_type, upstream, *, quant_format, boss=True, tournament_id=None):
         ns.chained_calls.append((task_type, upstream, quant_format, boss))
         return register(_quant(task_type, upstream_task_id=upstream.task_id, status=TaskStatus.AWAITING_UPSTREAM))
 
@@ -231,7 +231,7 @@ def env(monkeypatch):
     monkeypatch.setattr(tournament_sql, "get_tournament_training_repo_and_commit", AsyncMock(return_value=PINNED))
 
     async def get_task(task_id, _db, connection=None):
-        return tasks.get(task_id)
+        return tasks.get(task_id) or tasks.get(UUID(str(task_id)))
 
     async def nodes_assigned(task_id, _db):
         return [SimpleNamespace(hotkey=hotkey) for hotkey in assigned.get(str(task_id), [])]
@@ -469,7 +469,11 @@ class TestHoursRouting:
     @pytest.mark.parametrize(
         ("role", "non_boss", "boss"),
         [
-            (role, role in INPUT_SEED_ROLES | TEXT_ROUND_SEED_ROLES | QUANT_ROUND_SEED_ROLES, role in ANY_BOSS_ROUND_SEED_ROLES)
+            (
+                role,
+                role in INPUT_SEED_ROLES | TEXT_INSTRUCT_SEED_ROLES | QUANT_ROUND_SEED_ROLES,
+                role in ANY_BOSS_ROUND_SEED_ROLES,
+            )
             for role in SeedRole
         ],
     )
@@ -507,6 +511,7 @@ class TestTrainerPriority:
         # free_gpus None = unlimited; needs maps task_id -> GPUs the row requires (default 1)
         ns = SimpleNamespace(order=order, gpu_lookups=gpu_lookups, no_gpus=False, free_gpus=None, needs={})
         monkeypatch.setattr(orchestrator, "get_tournament_id_by_task_id", AsyncMock(return_value=TID))
+        monkeypatch.setattr(orchestrator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=None))
         monkeypatch.setattr(orchestrator, "_update_all_trainers_gpu_availability", AsyncMock())
         monkeypatch.setattr(orchestrator, "_reference_ready", AsyncMock(return_value=True))
         monkeypatch.setattr(orchestrator, "get_task_gpu_requirement", MagicMock(side_effect=lambda task: requirement(task)))
@@ -953,10 +958,10 @@ class TestBossRoundSeedsAreNeverReplacedLate:
         real = seed_tasks.create_chained_quant_task
         broken = {"value": True}
 
-        async def flaky(config, task_type, upstream, *, quant_format, boss=True):
+        async def flaky(config, task_type, upstream, *, quant_format, boss=True, tournament_id=None):
             if broken["value"]:
                 raise RuntimeError("pool is empty")
-            return await real(config, task_type, upstream, quant_format=quant_format, boss=boss)
+            return await real(config, task_type, upstream, quant_format=quant_format, boss=boss, tournament_id=tournament_id)
 
         monkeypatch.setattr(seed_tasks, "create_chained_quant_task", flaky)
         env.tasks[seeds[SeedRole.BOSS_INSTRUCT].task_id].status = TaskStatus.PREP_TASK_FAILURE

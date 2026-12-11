@@ -17,6 +17,7 @@ import validator.infrastructure.service_constants as service_cst
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.payload_models import EvaluationResultText
 from core.models.quant_models import QuantFreeformPenalty
+from core.models.reward_models import RewardFunction
 from core.models.task_models import TaskType
 from validator.evaluation.errors import EvaluationInfraError
 from validator.evaluation.errors import RepoEvaluationFailed
@@ -28,6 +29,7 @@ from validator.scoring.tasks import FREEFORM_OVER_CAP_RANKING_TYPE
 from validator.scoring.tasks import RANKED_FIRST_REASON_PREFIX
 from validator.scoring.tasks import _create_failed_miner_result
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import QuantFreeformRawTask
 
@@ -52,6 +54,20 @@ def _fields() -> dict:
 
 def _instruct_task() -> InstructTextRawTask:
     return InstructTextRawTask(**_fields(), field_instruction="q", field_output="a")
+
+
+def _grpo_task(**columns) -> GrpoRawTask:
+    return GrpoRawTask(
+        **_fields(),
+        field_prompt="prompt",
+        reward_functions=[RewardFunction(reward_func="def f(completions, **kwargs):\n    return [1.0]", reward_weight=1.0)],
+        **columns,
+    )
+
+
+def _rollout_grpo_task() -> GrpoRawTask:
+    """A GRPO task that requires absolute scoring: its evaluator reports every non-verdict problem as an evaluation error."""
+    return _grpo_task(field_rollouts="rollouts", field_sft="sft")
 
 
 def _freeform_task() -> QuantFreeformRawTask:
@@ -257,3 +273,40 @@ class TestFreeformRankingReason:
         scored = {r.hotkey: r for r in calculate_miner_ranking_and_scores([_freeform_row("under", 2.0), fail], self.POLICY)}
 
         assert scored["fail"].score_reason == f"{SCORED_FAIL_REASON_PREFIX}structural: missing [x]"
+
+
+class TestRolloutGrpoErrorsAreOurs:
+    @pytest.mark.parametrize(
+        "error",
+        [EvaluationInfraError("evaluation error: test prompt over the model's context"), Exception("vLLM would not start")],
+    )
+    async def test_a_result_that_is_not_the_evaluators_verdict_is_requeued(self, pool, error) -> None:
+        pool.results = {REPO: error}
+
+        with pytest.raises(EvaluationInfraError, match="not the miner's fault"):
+            await _run(_rollout_grpo_task())
+        pool.notify.assert_not_awaited()
+
+    async def test_an_exception_out_of_the_evaluation_call_is_requeued(self, pool) -> None:
+        pool.results = httpx.ReadTimeout("")
+
+        with pytest.raises(EvaluationInfraError, match="ReadTimeout"):
+            await _run(_rollout_grpo_task())
+
+    async def test_the_evaluators_error_about_the_repo_is_still_the_miners(self, pool) -> None:
+        pool.results = {REPO: RepoEvaluationFailed("submission has no safetensors weights")}
+
+        results = await _run(_rollout_grpo_task())
+
+        assert results["A"].score_reason == "Evaluation failed: submission has no safetensors weights"
+        assert math.isnan(results["A"].test_loss)
+
+    async def test_a_plain_grpo_task_keeps_scored_failures(self, pool) -> None:
+        pool.results = {REPO: EvaluationInfraError("Evaluation failed to complete")}
+        results = await _run(_grpo_task())
+        assert results["A"].score_reason == "Evaluation failed: Evaluation failed to complete"
+
+        pool.results = httpx.ReadTimeout("")
+        results = await _run(_grpo_task())
+        assert results["A"].is_finetune is False
+        assert results["A"].score_reason.startswith("Evaluation failed")

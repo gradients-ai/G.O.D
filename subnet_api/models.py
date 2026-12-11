@@ -105,6 +105,9 @@ class GrpoAuditTask(AuditTask):
     field_prompt: str | None = None
     reward_functions: list[dict[str, Any]] = Field(default_factory=list)
     extra_column: str | None = None
+    field_rollouts: str | None = None
+    field_sft: str | None = None
+    system_prompt: str | None = None
     file_format: str | None = None
 
 
@@ -233,6 +236,8 @@ class PairedExampleWinsPublic(PublicModel):
     ties: int
     n_examples: int
     deadzone_nats: float
+    # What deadzone_nats is measured in: "nats", or "pass_rate" (points of a GRPO score, 0.01 is one point).
+    unit: str = "nats"
 
 
 class PairedLossComparisonPublic(PublicModel):
@@ -247,9 +252,12 @@ class PairedLossComparisonPublic(PublicModel):
     challenger_won: bool
     is_draw: bool = False
     reason: str
+    # 0.0 when the rule has no win-rate test (a GRPO task).
     required_win_rate: float
     required_mean_gap_nats: float
     deadzone_nats: float | None = None
+    # What the *_nats fields are measured in: "nats", or "pass_rate" (points of a GRPO score, 0.01 is one point).
+    unit: str = "nats"
 
 
 class BossComparisonPublic(PublicModel):
@@ -270,6 +278,16 @@ class TournamentTaskScorePublic(PublicModel):
     pvp_individual_scores: list[TournamentPvPIndividualScore] | None = None
     paired_example_wins: PairedExampleWinsPublic | None = None
     boss_comparisons: list[BossComparisonPublic] | None = None
+    # A freeform compression task's loss rule, in the unit it was set in ("ratio" or "nats"); None on other tasks.
+    # Ratio: ln P = penalty_curvature x max(0, test_loss / reference_loss - knee)^2, out above cap.
+    # Nats: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2, out above cap_nats.
+    penalty_unit: str | None = None
+    knee: float | None = None
+    cap: float | None = None
+    penalty_curvature: float | None = None
+    budget_nats: float | None = None
+    cap_nats: float | None = None
+    penalty_curvature_nats: float | None = None
 
 
 class TournamentRoundPublic(PublicModel):

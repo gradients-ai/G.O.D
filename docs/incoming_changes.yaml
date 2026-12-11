@@ -124,7 +124,7 @@ changes:
       are real RL training data with rewards attached. Building the GRPO task on them brings it in line with how
       GRPO is used now and rewards pipelines that improve a strong reasoning model on questions it has not seen.
     areas: [text]
-    status: testing
+    status: shipped
     date: 2026-12-14
     miner_action: >-
       Before this date, update your GRPO pipeline to train from a task's rollouts, rewards, reference traces and
@@ -133,7 +133,7 @@ changes:
       a fixed set; the maths reward function grades with math-verify 0.9.0.
     prs: [1490]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-11
 
   - id: compression-nats-budget
     title: Compression quality budget in nats per token
@@ -150,7 +150,7 @@ changes:
       ratio allows far more extra loss per token on a model whose loss is already high. A fixed budget in nats
       per token keeps the quality a customer gets from a compressed model the same on every task.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2026-12-14
     miner_action: >-
       Change how your pipeline sets its quality target, from the reference loss times 1.04 to the reference loss
@@ -159,7 +159,7 @@ changes:
       there rather than hard-coding it.
     prs: [1494]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-11
 
   - id: fixed-vllm-quant-types
     title: More 2-bit and 3-bit fixed quantisation formats
@@ -177,7 +177,7 @@ changes:
       integer layouts are where compression methods differ most, and covering more of them makes the fixed track
       reward compression that can be deployed directly.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2026-12-14
     miner_action: >-
       Make sure your fixed-track pipeline can produce every format on the list in the layout vLLM expects, and
@@ -185,7 +185,7 @@ changes:
       requested format scores as a failure for that task.
     prs: [1496]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-11
 
   - id: text-augmentation-v2
     title: Mixed augmentation for text tasks
@@ -198,14 +198,14 @@ changes:
       To make text tasks more competitive and difficult: recovering a damaged model takes a sound training
       recipe, such as a learning rate chosen for the model in hand, rather than a light fine-tune.
     areas: [text]
-    status: testing
+    status: shipped
     date: 2026-12-14
     miner_action: >-
       Concentrate on a general training solution that recovers from damaged starting weights on any model,
       rather than on per-model or per-task lookup tables, which are brittle.
     prs: [1505]
     docs: [docs/miner.md]
-    shipped_on: null
+    shipped_on: 2026-12-11
 
   - id: image-sibling-checkpoints
     title: Sibling checkpoints in image tasks, and rules for captioning models and pre-trained LoRAs

@@ -76,6 +76,14 @@ CONTINUOUS_SFT_CHUNK_SCHEME = "chunk_scheme"
 # One row per continuous-SFT task: the cursor value and chunk scheme the task was created with.
 CONTINUOUS_SFT_TASK_CHUNKS_TABLE = "continuous_sft_task_chunks"
 
+# One row per Affine GRPO task: the build it was created from and whether that build was stale.
+AFFINE_GRPO_TASK_BUILDS_TABLE = "affine_grpo_task_builds"
+AFFINE_GRPO_BUILD_ID = "build_id"
+AFFINE_GRPO_BUILT_AT = "built_at"
+AFFINE_GRPO_CHECKED_AT = "checked_at"
+AFFINE_GRPO_CHECK_AGE_HOURS = "check_age_hours"
+AFFINE_GRPO_STALE = "stale"
+
 # PvP Pair Results Table Columns
 PVP_HOTKEY_A = "hotkey_a"
 PVP_HOTKEY_B = "hotkey_b"
@@ -181,6 +189,11 @@ CHOSEN_FORMAT = "chosen_format"
 REJECTED_FORMAT = "rejected_format"
 FIELD_EXTRA_COLUMN = "extra_column"
 
+# GRPO Tasks Table Columns (field_prompt, file_format and extra_column are above)
+FIELD_ROLLOUTS = "field_rollouts"
+FIELD_SFT = "field_sft"
+SYSTEM_PROMPT = "system_prompt"
+
 # Chat Tasks Table Columns
 CHAT_TEMPLATE = "chat_template"
 CHAT_COLUMN = "chat_column"
@@ -208,9 +221,10 @@ EVAL_SEED = "eval_seed"
 # Quant Tasks Table Columns (file_format reuses FILE_FORMAT)
 DATASET_TYPE = "dataset_type"
 QUANT_SPEC = "quant_spec"
-BAR_CAP = "bar_cap"  # freeform: the hard cap as the excess over the reference (the bar before the penalty)
-PENALTY_KNEE = "penalty_knee"  # freeform: unpenalised excess over the reference; NULL = cliff at bar_cap
-PENALTY_CURVATURE = "penalty_curvature"  # freeform: ln P = penalty_curvature x max(0, r - knee)^2; NULL = cliff at bar_cap
+BAR_CAP = "bar_cap"  # freeform: the hard cap as the excess over the reference, in the task's penalty_unit
+PENALTY_KNEE = "penalty_knee"  # freeform: unpenalised excess over the reference, in penalty_unit; NULL = cliff at bar_cap
+PENALTY_CURVATURE = "penalty_curvature"  # freeform: ln P = penalty_curvature x max(0, excess - knee)^2; NULL = cliff at bar_cap
+PENALTY_UNIT = "penalty_unit"  # freeform: 'ratio' (excess = r - 1) or 'nats' (loss - reference); fixed: 'ratio'
 UPSTREAM_TASK_ID = "upstream_task_id"
 SYNTHETIC_DATA = "synthetic_data"
 

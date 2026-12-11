@@ -21,6 +21,8 @@ from validator.scoring.quant_ranking import reference_on
 from validator.tournament.models import BossRoundTaskVerdict
 from validator.tournament.models import PairedExampleWins
 from validator.tournament.models import PairedLossComparison
+from validator.tournament.models import PairedTestRule
+from validator.tournament.models import PairedTestUnit
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.task_results import get_task_results_for_ranking
 
@@ -28,30 +30,84 @@ from validator.tournament.task_results import get_task_results_for_ranking
 logger = get_logger(__name__)
 
 
+# The paired gate on log-likelihood losses (instruct, chat, DPO, fixed quant): the BOSS_ROUND_* bars.
+NATS_RULE = PairedTestRule(
+    deadzone=t_cst.BOSS_ROUND_TIE_DEADZONE_NATS,
+    min_win_rate=t_cst.BOSS_ROUND_MIN_WIN_RATE,
+    min_mean_gap=t_cst.BOSS_ROUND_MIN_MEAN_GAP_NATS,
+    gap_floor_scales_with_boss_mean=True,
+    mean_gap_test="lower_bound_at_least_floor",
+    confidence=t_cst.BOSS_ROUND_BOOTSTRAP_CONFIDENCE,
+    unit="nats",
+)
+# The paired rule of an absolutely scored GRPO task, on 1 - each prompt's mean sample score: the GRPO_CROWN_* bars.
+PASS_RATE_RULE = PairedTestRule(
+    deadzone=0.0,
+    min_win_rate=None,
+    min_mean_gap=t_cst.GRPO_CROWN_MIN_MEAN_GAP,
+    gap_floor_scales_with_boss_mean=False,
+    mean_gap_test="point_at_least_floor_and_bound_positive",
+    confidence=t_cst.GRPO_CROWN_BOOTSTRAP_CONFIDENCE,
+    unit="pass_rate",
+)
+
+
+def _gap_text(value: float, rule: PairedTestRule) -> str:
+    """A gap in the rule's unit: nats to 4 decimals, or points of score (0.01 is one point)."""
+    if rule.unit == "pass_rate":
+        return f"{value * 100:.2f} points"
+    return f"{value:.4f} nats"
+
+
+def _mean_gap_shortfall(mean_gap: float, mean_gap_lb: float, required_mean_gap: float, rule: PairedTestRule) -> str | None:
+    """Why the mean gap fails the rule's mean-gap test, or None when it passes."""
+    if rule.mean_gap_test == "lower_bound_at_least_floor":
+        if mean_gap_lb < required_mean_gap:
+            return (
+                f"Challenger mean gap {mean_gap:.4f} nats (bound {mean_gap_lb:.4f}) below required "
+                f"{required_mean_gap:.4f} nats"
+            )
+        return None
+    # The floor is shortened by a relative tolerance so a gap exactly on it counts despite float rounding.
+    if mean_gap < required_mean_gap * (1 - t_cst.CROWN_BOUNDARY_RELATIVE_TOLERANCE):
+        return f"Challenger mean gap {_gap_text(mean_gap, rule)} below required {_gap_text(required_mean_gap, rule)}"
+    if mean_gap_lb <= 0:
+        return (
+            f"Challenger mean gap {_gap_text(mean_gap, rule)} but its {rule.confidence:.0%} lower bound "
+            f"{_gap_text(mean_gap_lb, rule)} is not above zero"
+        )
+    return None
+
+
 def compare_paired_losses(
     boss_losses: list[float],
     challenger_losses: list[float],
-    deadzone_nats: float = t_cst.BOSS_ROUND_TIE_DEADZONE_NATS,
-    min_win_rate: float = t_cst.BOSS_ROUND_MIN_WIN_RATE,
-    min_mean_gap_nats: float = t_cst.BOSS_ROUND_MIN_MEAN_GAP_NATS,
-    confidence: float = t_cst.BOSS_ROUND_BOOTSTRAP_CONFIDENCE,
+    rule: PairedTestRule = NATS_RULE,
     resamples: int = t_cst.BOSS_ROUND_BOOTSTRAP_RESAMPLES,
     seed: int = t_cst.BOSS_ROUND_BOOTSTRAP_SEED,
 ) -> PairedLossComparison:
-    """Decide a boss-round task by comparing losses example by example on the same held-out set.
+    """Decide a task by comparing losses example by example on the same held-out set.
 
-    Lower-is-better log-likelihood losses only (instruct, DPO). Both models must have been scored
-    on the identical examples in the identical order — index i is the same example for both.
+    Lower-is-better per-example losses only: log-likelihood losses under NATS_RULE (instruct, chat, DPO, fixed quant), or
+    1 - each prompt's mean sample score under PASS_RATE_RULE (an absolutely scored GRPO task). Both models must have been
+    scored on the identical examples in the identical order — index i is the same example for both.
 
-    The challenger takes the task only if it wins a clear majority of decided examples AND is
-    better on average, with both statistics clearing their bar at the one-sided bootstrap bound
-    rather than on the point estimate. Ties and tasks with too few decided examples are not wins.
+    Under NATS_RULE the challenger takes the task only if it wins a clear majority of decided examples AND is better on
+    average, with both statistics clearing their bar at the one-sided bootstrap bound rather than on the point estimate.
+    Under PASS_RATE_RULE there is no dead zone and no win-rate test: the mean gap must reach the floor on the point estimate
+    and its bootstrap lower bound must be above zero. Ties (every gap inside the dead zone, which with no dead zone means
+    every gap exactly 0) are a draw: not a win for either side.
     """
     if len(boss_losses) != len(challenger_losses):
         raise ValueError(
             f"Paired comparison needs equal-length loss vectors, got boss={len(boss_losses)} "
             f"challenger={len(challenger_losses)}"
         )
+
+    deadzone = rule.deadzone
+    # A rule with no win-rate test reports 0.0, the bar every win rate meets.
+    required_win_rate = rule.min_win_rate if rule.min_win_rate is not None else 0.0
+    examples = "prompts" if rule.unit == "pass_rate" else "examples"
 
     boss = np.asarray(boss_losses, dtype=np.float64)
     challenger = np.asarray(challenger_losses, dtype=np.float64)
@@ -75,15 +131,17 @@ def compare_paired_losses(
             challenger_won=False,
             is_draw=False,
             reason="No comparable examples between the two vectors",
-            required_win_rate=min_win_rate,
-            required_mean_gap_nats=min_mean_gap_nats,
-            deadzone_nats=deadzone_nats,
+            required_win_rate=required_win_rate,
+            required_mean_gap_nats=rule.min_mean_gap,
+            deadzone_nats=deadzone,
+            unit=rule.unit,
         )
 
-    # Positive gap = challenger assigned more probability to that example than the boss did.
+    # Positive gap = challenger assigned more probability to that example than the boss did (or, on pass rate, scored
+    # higher on that prompt).
     gaps = boss - challenger
-    challenger_wins = gaps > deadzone_nats
-    boss_wins = gaps < -deadzone_nats
+    challenger_wins = gaps > deadzone
+    boss_wins = gaps < -deadzone
     decided = challenger_wins | boss_wins
 
     n_decided = int(decided.sum())
@@ -96,14 +154,17 @@ def compare_paired_losses(
 
     # Never a weaker requirement than the relative margin it replaces. A flat floor is looser than
     # 1% of the loss once the loss exceeds 2.0, which would have let a uniformly-but-slightly
-    # better challenger take a high-loss task it would have lost under the old rule.
-    required_mean_gap = max(min_mean_gap_nats, t_cst.BOSS_ROUND_WIN_MARGIN * abs(float(boss.mean())))
+    # better challenger take a high-loss task it would have lost under the old rule. A pass-rate
+    # score is bounded in [0, 1], so its floor is flat.
+    required_mean_gap = rule.min_mean_gap
+    if rule.gap_floor_scales_with_boss_mean:
+        required_mean_gap = max(rule.min_mean_gap, t_cst.BOSS_ROUND_WIN_MARGIN * abs(float(boss.mean())))
 
     win_rate_lb, mean_gap_lb = _bootstrap_lower_bounds(
         gaps=gaps,
         challenger_wins=challenger_wins,
         decided=decided,
-        confidence=confidence,
+        confidence=rule.confidence,
         resamples=resamples,
         seed=seed,
     )
@@ -119,24 +180,31 @@ def compare_paired_losses(
     # floor was meant to catch - tiny decided set AND tiny gaps means a tiny mean gap. A floor on
     # top only threw out tasks where the challenger did move the average decisively.
     is_draw = n_decided == 0
-    if is_draw:
+    shortfall = None if is_draw else _mean_gap_shortfall(mean_gap, mean_gap_lb, required_mean_gap, rule)
+    if is_draw and rule.unit == "pass_rate":
+        reason = f"Draw - both models scored the same on all {n_examples} comparable prompts"
+        challenger_won = False
+    elif is_draw:
         reason = (
-            f"Draw - all {n_examples} comparable examples fell inside the {deadzone_nats} nat dead "
+            f"Draw - all {n_examples} comparable examples fell inside the {deadzone} nat dead "
             f"zone, so the two models are indistinguishable on this task"
         )
         challenger_won = False
-    elif win_rate_lb < min_win_rate:
+    elif rule.min_win_rate is not None and win_rate_lb < rule.min_win_rate:
         reason = (
             f"Challenger win rate {win_rate:.1%} (bound {win_rate_lb:.1%}) below required "
-            f"{min_win_rate:.1%} of {n_decided} decided examples"
+            f"{rule.min_win_rate:.1%} of {n_decided} decided examples"
         )
         challenger_won = False
-    elif mean_gap_lb < required_mean_gap:
+    elif shortfall is not None:
+        reason = shortfall
+        challenger_won = False
+    elif rule.min_win_rate is None:
         reason = (
-            f"Challenger mean gap {mean_gap:.4f} nats (bound {mean_gap_lb:.4f}) below required "
-            f"{required_mean_gap:.4f} nats"
+            f"Challenger better by {_gap_text(mean_gap, rule)} (bound {_gap_text(mean_gap_lb, rule)}) over "
+            f"{n_examples} {examples}, ahead on {n_challenger_wins} and behind on {int(boss_wins.sum())}"
         )
-        challenger_won = False
+        challenger_won = True
     else:
         reason = (
             f"Challenger won {win_rate:.1%} of {n_decided} decided examples (bound "
@@ -156,11 +224,12 @@ def compare_paired_losses(
         challenger_won=challenger_won,
         is_draw=is_draw,
         reason=reason,
-        required_win_rate=min_win_rate,
+        required_win_rate=required_win_rate,
         # The bar actually applied, not the floor it was derived from - on a high-loss task the
         # scaled requirement is the one the challenger had to clear.
         required_mean_gap_nats=required_mean_gap,
-        deadzone_nats=deadzone_nats,
+        deadzone_nats=deadzone,
+        unit=rule.unit,
     )
 
 
@@ -266,6 +335,8 @@ async def summarise_paired_examples(
     deadzone_nats: float = t_cst.BOSS_ROUND_TIE_DEADZONE_NATS,
     task_type: TaskType | None = None,
     start_point: TrainingStartPoint | None = None,
+    strict_fingerprint: bool = False,
+    unit: PairedTestUnit = "nats",
 ) -> PairedExampleWins | None:
     """Report how a two-way task split example by example, or None if it cannot be paired.
 
@@ -273,6 +344,8 @@ async def summarise_paired_examples(
     the mean loss for - no stored vector on either side, or vectors that do not line up - so a
     consumer that gets None should show the mean losses instead. A quant task_type aligns hotkey_b
     onto hotkey_a's SKU first, as the gates do, and is None without the references to do it.
+    ``strict_fingerprint`` (a GRPO task) also needs both eval-set fingerprints present; ``unit`` is
+    what the dead zone is measured in.
     """
     a_losses, a_fingerprint = await get_per_example_losses(task_id, hotkey_a, psql_db)
     b_losses, b_fingerprint = await get_per_example_losses(task_id, hotkey_b, psql_db)
@@ -280,6 +353,8 @@ async def summarise_paired_examples(
     if a_losses is None or b_losses is None or len(a_losses) != len(b_losses):
         return None
     if a_fingerprint is not None and b_fingerprint is not None and a_fingerprint != b_fingerprint:
+        return None
+    if strict_fingerprint and (a_fingerprint is None or b_fingerprint is None):
         return None
     if task_type is not None:
         try:
@@ -297,6 +372,7 @@ async def summarise_paired_examples(
         ties=n_examples - a_wins - b_wins,
         n_examples=n_examples,
         deadzone_nats=deadzone_nats,
+        unit=unit,
     )
 
 
@@ -516,13 +592,15 @@ def challenger_within_freeform_allowed_loss(
     return challenger_bytes <= (1 + margin) * boss_bytes
 
 
-def compare_paired_losses_swapped(boss_losses: list[float], challenger_losses: list[float]) -> PairedLossComparison:
+def compare_paired_losses_swapped(
+    boss_losses: list[float], challenger_losses: list[float], rule: PairedTestRule = NATS_RULE
+) -> PairedLossComparison:
     """The paired gate with the sides swapped: does the BOSS clear the bar against the challenger?
 
-    Same function and same default constants as the forward call (dead zone, win rate, mean-gap floor,
-    bootstrap, seed), on the same aligned vectors; comparison.challenger_won then means the boss won.
+    Same function and same rule as the forward call (dead zone, win rate, mean-gap floor, bootstrap, seed),
+    on the same aligned vectors; comparison.challenger_won then means the boss won.
     """
-    return compare_paired_losses(boss_losses=challenger_losses, challenger_losses=boss_losses)
+    return compare_paired_losses(boss_losses=challenger_losses, challenger_losses=boss_losses, rule=rule)
 
 
 def challenger_within_paired_allowed_loss(

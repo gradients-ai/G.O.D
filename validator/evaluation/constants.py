@@ -36,6 +36,114 @@ PER_EXAMPLE_LOSS_CE_CHUNK_SIZE = 512
 GRPO_DEFAULT_NUM_GENERATIONS = 2
 GRPO_KL_SEQUENCE_LENGTH = 512
 
+# GRPO absolute scoring (evaluators/grpo_absolute.py): each model is scored on its own through vLLM, four samples per
+# prompt, with no cross-repo normalisation and no KL step. The sampling settings are Affine's grading settings except
+# the token cap, which covers thinking and answer together.
+GRPO_EVAL_SAMPLES_PER_PROMPT = 4
+GRPO_EVAL_TEMPERATURE = 1.0
+GRPO_EVAL_TOP_P = 0.95
+GRPO_EVAL_TOP_K = 20
+GRPO_EVAL_MAX_NEW_TOKENS = 32768
+GRPO_EVAL_ENABLE_THINKING = True
+# Kept in the completion text so the reasoning split sees </think> even when a tokenizer marks it special.
+GRPO_EVAL_SKIP_SPECIAL_TOKENS = False
+# Per-request seed: int(sha256(f"{seed_key}:{row_index}:{sample_index}").hexdigest()[:12], 16). The rule's text is part
+# of the eval-set fingerprint, so changing the rule changes the fingerprint.
+GRPO_EVAL_SEED_RULE = "int(sha256(f'{seed_key}:{row_index}:{sample_index}').hexdigest()[:12], 16)"
+GRPO_EVAL_SEED_HEX_CHARS = 12
+# The loop rule, part of the scoring rules and of the eval-set fingerprint (GrpoGenerationSettings.loop_stop): a sample
+# is stopped, and scores 0, as soon as the same GRPO_EVAL_LOOP_NGRAM_TOKENS-token sequence has appeared
+# GRPO_EVAL_LOOP_REPEATS times in its output (grpo_loops). The same rule for every model: a sample that repeats itself
+# verbatim is penalised even if it might have recovered. Calibrated on 9,000 samples of MiMo-V2.6-Distill-Qwen-9B on the
+# math task (1,000 at a 32k cap, 8,000 at 8k): it fires on 8 of the 10 32k samples whose capped tail repeats itself,
+# on 2.2% of all 32k samples and 0.2% of the 8k ones, and on 6 of 1,473 correct samples (formula-heavy answers that
+# restate the same expression). Shorter sequences or fewer repeats stop much ordinary long reasoning (16 tokens x 4
+# repeats would stop 44% of correct 32k samples). Most capped samples are not verbatim loops, so it saves little time.
+GRPO_EVAL_LOOP_NGRAM_TOKENS = 48
+GRPO_EVAL_LOOP_REPEATS = 10
+# Reasoning tags. Reward functions grade the text after the LAST close tag, or the whole completion when it has none
+# (grpo_generation.answer_text), the content service's rule for the training rollouts.
+GRPO_REASONING_OPEN_TAG = "<think>"
+GRPO_REASONING_CLOSE_TAG = "</think>"
+# Rows graded per worker task. Small, so the 500 test rows spread evenly over the workers and one slow expression holds
+# up only its own few rows; large enough that a task is not dominated by sending it to a worker. Reward functions run in
+# the main thread of worker processes (math-verify's timeouts use signals, which only work there), never in threads.
+GRPO_EVAL_GRADING_CHUNK_ROWS = 8
+# Most grading worker processes, further bounded by the CPUs this process may run on and by the number of chunks. Each
+# worker imports the reward functions' libraries (sympy and math-verify, a few hundred MB each). The math reward takes
+# about 0.5 ms per sample on simple answers (measured on one core), so 4,000 samples are seconds of work and only slow
+# expressions, each bounded by math-verify's own timeout, need parallelism; 8 workers cover that without a process per
+# core on a large host. Basilica eval containers get EVAL_BASILICA_CPU (4) CPUs by quota, which CPU affinity does not
+# show, so the cap also keeps oversubscription there at 2x.
+GRPO_EVAL_MAX_GRADING_PROCESSES = 8
+# Wall-clock bound on grading one repo's samples (grpo_rewards.grade_in_workers): a worker stuck in a reward function
+# would otherwise hold the pod until the backend kills it. Grading 2,000 samples takes seconds (see above); the bound
+# allows for many slow expressions, each capped by math-verify's own timeouts, and fits inside
+# GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
+GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
+# Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
+# to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
+# the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the
+# model is scored on the rest. Only an engine that finished no sample at all by then is an evaluation error. Measured
+# on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
+# 9,610 s (48% of its samples capped), a trained one 3,620 s; the base model is the slow case, since capped samples run
+# the full 32k tokens; a model whose samples mostly reach the cap would need about 15,800 s. 3.5 h, plus
+# GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS, leaves GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS of the 4 h backend limits
+# (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT).
+GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
+# A generation process still running this long after the time limit (its engines should have stopped at the limit and
+# written their samples) is hung: its process tree is killed and the repo gets an evaluation error, so a hung vLLM engine
+# cannot hold the pod until the backend kills it and lose the result.
+GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS = 300
+# On a generation kill the generation process gets SIGTERM and this long to stop its engine processes (each in its own
+# process group, which a SIGKILL of the generation process's group does not reach) before it is killed.
+GRPO_EVAL_STOP_GRACE_SECONDS = 30
+# Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS and GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+# (checked by a test): pod start, the dataset download and self-test before, grading and writing the result after.
+GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1500
+# Rows handed to each reward function when the self-test validates it, before any model is loaded.
+GRPO_EVAL_SELF_TEST_ROWS = 10
+# Share of the self-test rows whose own gold answer, boxed, may fail to grade 1.0 before the evaluation stops. A broken
+# gold column fails every row; Affine's question bank has a few answers math-verify cannot read back (about 0.7% of
+# rollouts disagree with Affine's own reward), and one of those among the first rows must not hold every evaluation.
+GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE = 0.5
+# GPUs per GRPO absolute-scoring evaluation, used data parallel: one full engine per GPU (a 9B model fits one H100 with
+# room for the KV cache), the prompts split between them. Generation is decode-bound and the requests are independent,
+# so two engines halve the wall time where tensor parallel would buy far less. Two are what keeps the base model's
+# 9,610 s (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS) inside the limit. The engines' max_num_seqs is left at vLLM's
+# default: 256 and 512 measured no faster, because the KV cache, not the sequence limit, bounds the batch.
+GRPO_EVAL_GPU_COUNT = 2
+# How often the generation subprocess checks its engine processes; the first to fail stops the others.
+GRPO_EVAL_SHARD_POLL_SECONDS = 5
+# Results-file key the base model's result is written under when GRPO_SCORE_BASE_MODEL=1, next to the repos' results.
+GRPO_BASE_REFERENCE_RESULT_KEY = "grpo_base_reference"
+# Task-type string the absolute GRPO evaluation reports to the remote backends. It differs from "grpo" so Runpod's
+# SEQUENTIAL_EVAL_TASK_TYPES (the within-batch evaluator's one-pod-at-a-time rule) does not apply.
+GRPO_ABSOLUTE_EVAL_TASK_TYPE = "grpo_absolute"
+# Set in-process before vLLM is imported. FlashInfer's top-k/top-p sampler JIT-compiles with nvcc, which the image lacks.
+GRPO_VLLM_ENV = {
+    "VLLM_USE_FLASHINFER_SAMPLER": "0",
+}
+GRPO_VLLM_TOKENIZER_MODE = "hf"
+GRPO_VLLM_CONFIG_FORMAT = "hf"
+GRPO_VLLM_LOAD_FORMAT = "safetensors"
+# No sampling defaults or stop tokens from a submission's generation_config.json; stop tokens come from the original
+# model (grpo_vllm.original_stop_token_ids).
+GRPO_VLLM_GENERATION_CONFIG = "vllm"
+# The evaluation is text only: a multimodal checkpoint is served without its vision tower, so it needs no processor
+# files. vLLM ignores the flag for a text-only model.
+GRPO_VLLM_LANGUAGE_MODEL_ONLY = True
+# Off: the prompts are short and samples share only their prompt, so there is little to reuse, and on the hybrid
+# (linear-attention) Qwen3.5 architecture vLLM's prefix caching runs in "align" mode, which cost throughput and KV
+# space. Measured on MiMo-V2.6-Distill-Qwen-9B, 1x H100, 600 requests at a 4k cap: 5,685 vs 4,933 tokens/s and 1.17 M
+# vs 0.94 M tokens of KV cache. Caching changes no sampling rule, so it is not part of the eval-set fingerprint.
+GRPO_VLLM_ENABLE_PREFIX_CACHING = False
+# How often each engine logs its progress (requests finished, tokens/s): vLLM's own progress bar and stats are off.
+GRPO_VLLM_PROGRESS_LOG_SECONDS = 300
+# The engine's global seed. Every request carries its own seed (grpo_generation), so this only fixes whatever vLLM
+# samples without one; pinned so a re-run of an evaluation draws the same samples.
+GRPO_VLLM_SEED = 0
+
 BASILICA_GPU_MODELS = ["A100"]
 BASILICA_SGLANG_MIN_GPU_MEMORY_GB = 80
 
@@ -68,6 +176,10 @@ QUANT_REFERENCE_EXTRA_SKUS = (
 QUANT_REFERENCE_ALLOWED_SKUS = QUANT_EVAL_ALLOWED_SKUS + QUANT_REFERENCE_EXTRA_SKUS
 QUANT_REFERENCE_GPU_MODELS = ["H100", "A100"]
 QUANT_REFERENCE_RUNPOD_INSTANCE_TYPES = [sku.runpod_gpu_type for sku in QUANT_REFERENCE_ALLOWED_SKUS]
+# GRPO absolute-scoring evals run on the quant evals' H100 family (SXM or PCIe, neither preferred): the wall-time
+# budget (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS) is sized on H100 throughput, and a slower GPU would run past it.
+GRPO_EVAL_GPU_MODELS = QUANT_EVAL_GPU_MODELS
+GRPO_EVAL_RUNPOD_INSTANCE_TYPES = QUANT_EVAL_RUNPOD_INSTANCE_TYPES
 QUANT_VLLM_MAX_NUM_SEQS = 1
 QUANT_VLLM_LOGPROBS_MODE = "raw_logprobs"
 QUANT_VLLM_SEED = 0
@@ -98,7 +210,11 @@ QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
     QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
     QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G64: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
+    QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
 }
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
@@ -189,4 +305,7 @@ EVAL_ORPHAN_GRACE_SECONDS = 7200
 EVAL_GHOST_GRACE_SECONDS = 240
 
 EVAL_RUNPOD_ORPHAN_GRACE_SECONDS = 2100
-EVAL_RUNPOD_MAX_DURATION_SECONDS = 7200
+# Runpod's hard limit on one eval pod's life (its max_duration): a pod whose evaluator hangs is stopped and billed no
+# further. 4 h covers the longest evaluation, a GRPO absolute one (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, its kill grace and its
+# margin, checked by a test).
+EVAL_RUNPOD_MAX_DURATION_SECONDS = 14400

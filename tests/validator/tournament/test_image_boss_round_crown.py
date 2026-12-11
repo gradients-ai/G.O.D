@@ -79,6 +79,7 @@ class Cup:
         self.tasks: dict[str, SimpleNamespace] = {}
         self.losses: dict[str, dict[str, float | None]] = {}
         self.failed: set[tuple[str, str]] = set()  # (task id, hotkey) whose training failed
+        self.failed_evaluations: set[tuple[str, str]] = set()  # (task id, hotkey) scored as a failed evaluation
         self.ordering = [CONTENDER, RUNNER_UP, OTHER]  # the standings after round 3
         self.persisted: list[dict] = []
         self.status_updates: list[tuple[str, RoundStatus]] = []
@@ -175,6 +176,10 @@ class Cup:
         async def results(task_id, _db):
             return [_result(hotkey, loss) for hotkey, loss in self.losses[str(task_id)].items() if loss is not None]
 
+        async def verdicts(task_id, _db):
+            scored = {hotkey for hotkey, loss in self.losses.get(str(task_id), {}).items() if loss is not None}
+            return scored | {hotkey for tid, hotkey in self.failed_evaluations if tid == str(task_id)}
+
         async def training_status(task_id, hotkeys, _db):
             return {
                 hotkey: TrainingStatus.FAILURE if (str(task_id), hotkey) in self.failed else TrainingStatus.SUCCESS
@@ -216,7 +221,11 @@ class Cup:
 
         for name, fake in [
             ("get_task_results_for_ranking", results),
+            ("get_hotkeys_with_stored_verdict", verdicts),
             ("get_training_status_for_task_and_hotkeys", training_status),
+            # Every task was played (round_results.boss_round_task_played).
+            ("get_training_status_for_task", AsyncMock(return_value={BOSS: "success", CONTENDER: "success"})),
+            ("get_seed_task_by_task_id", AsyncMock(return_value=None)),
             ("get_task", get_task),
             ("get_tournament_rounds", rounds),
             ("get_tournament_tasks", tasks_of_round),
@@ -350,6 +359,22 @@ class TestBossRoundVerdict:
         assert len(boss_ids) == 3 and outcome.winners == [BOSS]
         assert len(cup.persisted) == 3
 
+    async def test_a_task_closed_unplayed_is_neither_a_win_nor_a_loss_and_the_boss_retains(self, cup, caplog):
+        _, boss_ids = cup.play([CLEAR_WIN] * 3 + [BEYOND] + [CLEAR_WIN] * 3)
+        unplayed = set(boss_ids[1:])  # the round stopped after its first task: the rest were closed before anyone started
+
+        async def statuses(task_id, _db):
+            state = TrainingStatus.PENDING if str(task_id) in unplayed else TrainingStatus.SUCCESS
+            return {BOSS: state.value, CONTENDER: state.value}
+
+        cup.mp.setattr(rr, "get_training_status_for_task", statuses)
+        with caplog.at_level("ERROR"):
+            outcome = await cup.knockout()
+
+        assert outcome.winners == [BOSS]
+        assert [str(call["task_id"]) for call in cup.persisted] == boss_ids[:1]
+        assert "expected" not in caplog.text
+
     def test_the_boss_round_holds_four_tasks(self):
         assert t_cst.IMAGE_BOSS_ROUND_TASKS == BOSS_ROUND_TASKS
 
@@ -401,6 +426,16 @@ class TestEvaluationFault:
 
         assert outcome.evaluation_fault_task_ids == [round_ids[1], boss_ids[3]]
         assert outcome.winners == [] and cup.persisted == []
+
+    async def test_both_sides_scored_as_failed_evaluations_is_still_a_fault(self, cup):
+        # Main's stricter rule: the round is held for a human, even when both evaluations finished.
+        _, boss_ids = cup.play([CLEAR_WIN] * 7)
+        cup.losses[boss_ids[0]] = {BOSS: None, CONTENDER: None}
+        cup.failed_evaluations |= {(boss_ids[0], BOSS), (boss_ids[0], CONTENDER)}
+
+        outcome = await cup.knockout()
+
+        assert outcome.is_deferred and outcome.evaluation_fault_task_ids == [boss_ids[0]]
 
     async def test_a_failed_training_is_a_decided_task_not_a_fault(self, cup):
         _, boss_ids = cup.play([CLEAR_WIN] * 7)

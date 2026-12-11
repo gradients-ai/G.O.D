@@ -87,13 +87,43 @@ def model_is_a_finetune(
                     time.sleep(delay)
                 else:
                     raise e
-    finetuned_config = finetuned_model.config
+    return config_is_a_finetune(original_config, finetuned_model.config)
 
+
+def language_model_config(config):
+    """The language model's part of a config: its text config for a multimodal config, the config itself otherwise."""
+    get_text_config = getattr(config, "get_text_config", None)
+    if callable(get_text_config):
+        return get_text_config()
+    text_config = getattr(config, "text_config", None)
+    return text_config if text_config is not None else config
+
+
+def _is_language_model_of(finetuned_config, original_config) -> bool:
+    """Whether finetuned_config is a text-only config of the original's own language model: the original wraps a text
+    config, the submission has none of its own, and its model_type is that text config's. A text-only save of the
+    same weights (a ForCausalLM checkpoint of a ForConditionalGeneration model, as a LoRA merge into the language model
+    writes) is still a fine-tune of the original; the language model's shape is then compared like any other."""
+    original_text = language_model_config(original_config)
+    if original_text is original_config or language_model_config(finetuned_config) is not finetuned_config:
+        return False
+    model_type = getattr(original_text, "model_type", None)
+    return model_type is not None and getattr(finetuned_config, "model_type", None) == model_type
+
+
+def config_is_a_finetune(original_config, finetuned_config) -> bool:
+    """Whether a submission's config is a fine-tune of the original's: the same architecture classes, or a text-only
+    config of the original's language model (_is_language_model_of); the same language-model shape; and no smaller
+    context window. The shape is compared on the language model's config on both sides."""
     try:
-        architecture_classes_match = finetuned_config.architectures == original_config.architectures
+        architecture_classes_match = finetuned_config.architectures == original_config.architectures or (
+            _is_language_model_of(finetuned_config, original_config)
+        )
     except Exception as e:
         logger.debug(f"There is an issue with checking the architecture classes {e}")
         architecture_classes_match = False
+    original_config = language_model_config(original_config)
+    finetuned_config = language_model_config(finetuned_config)
 
     attrs_to_compare = [
         "architectures",

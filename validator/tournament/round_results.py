@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from core.logging import get_logger
 from core.models.task_models import QUANT_TASK_TYPES
+from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from core.models.task_models import higher_is_better
 from validator.app.config import Config
@@ -20,9 +21,11 @@ from validator.db.database import PSQLDB
 from validator.db.sql.submissions_and_scoring import get_eligible_hotkeys_for_task
 from validator.db.sql.submissions_and_scoring import get_per_example_losses
 from validator.db.sql.submissions_and_scoring import get_task_winner
+from validator.db.sql.task_failure_reviews import get_task_failure_review
 from validator.db.sql.tasks import count_hotkeys_assigned_to_task
 from validator.db.sql.tasks import get_nodes_assigned_to_task
 from validator.db.sql.tasks import get_task
+from validator.db.sql.tournament_seeds import boss_compression_entry_failed
 from validator.db.sql.tournament_seeds import boss_side_seed_failure
 from validator.db.sql.tournament_seeds import get_seed_task_by_task_id
 from validator.db.sql.tournament_seeds import is_seeded_text_tournament
@@ -31,6 +34,7 @@ from validator.db.sql.tournaments import get_tournament_group_members
 from validator.db.sql.tournaments import get_tournament_pairs
 from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
+from validator.db.sql.tournaments import get_training_status_for_task
 from validator.db.sql.tournaments import get_training_status_for_task_and_hotkeys
 from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
@@ -38,31 +42,43 @@ from validator.scoring.models import MinerResults
 from validator.scoring.models import MinerResultsText
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.models import AnyTypeTask
+from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tournament import constants as t_cst
+from validator.tournament.boss_round_order import BossRoundTask
+from validator.tournament.boss_round_order import BossRoundTurn
+from validator.tournament.crown import CrownVerdict
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
 from validator.tournament.crown import crown_verdict
 from validator.tournament.crown import fixed_head_to_head
 from validator.tournament.crown import freeform_head_to_head
+from validator.tournament.crown import grpo_head_to_head
 from validator.tournament.crown import image_head_to_head
-from validator.tournament.crown import is_text_big_task
 from validator.tournament.crown import is_unpairable
 from validator.tournament.crown import is_valid_score
 from validator.tournament.crown import text_head_to_head
 from validator.tournament.crown import text_needs_paired_test
+from validator.tournament.gpu_requirements import get_task_gpu_requirement
+from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
+from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import BossComparison
 from validator.tournament.models import BossRoundDrawResolution
 from validator.tournament.models import BossRoundTaskVerdict
 from validator.tournament.models import ContinuousSftLineageOutcome
 from validator.tournament.models import EmptyScoreGroup
 from validator.tournament.models import FirstTwoRoundRanks
+from validator.tournament.models import GpuRequirement
 from validator.tournament.models import GroupMatchStanding
+from validator.tournament.models import ImageRoundSpec
 from validator.tournament.models import MatchRanking
 from validator.tournament.models import PairedLossComparison
 from validator.tournament.models import Round3ViabilityVerdict
 from validator.tournament.models import RoundOutcome
 from validator.tournament.models import RoundRanks
 from validator.tournament.models import RoundType
+from validator.tournament.models import TaskFailureReviewStatus
+from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentResultsWithWinners
 from validator.tournament.models import TournamentRoundData
@@ -70,13 +86,17 @@ from validator.tournament.models import TournamentRoundRanks
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainingStatus
+from validator.tournament.task_creator import is_text_big_task
 from validator.tournament.task_reads import TaskReads
 from validator.tournament.task_reads import load_task_reads
+from validator.tournament.task_results import get_hotkeys_with_stored_verdict
 from validator.tournament.task_results import get_task_results_for_ranking
+from validator.tournament.thresholds import PASS_RATE_RULE
 from validator.tournament.thresholds import challenger_beats_boss
 from validator.tournament.thresholds import challenger_takes_paired_task
 from validator.tournament.thresholds import challenger_within_paired_allowed_loss
 from validator.tournament.thresholds import compare_paired_losses
+from validator.tournament.thresholds import compare_paired_losses_swapped
 from validator.tournament.thresholds import paired_head_to_head_winner
 from validator.tournament.thresholds import quant_challenger_beats_boss
 from validator.tournament.thresholds import quant_challenger_takes_fixed_boss_task
@@ -248,7 +268,7 @@ async def _resolve_boss_round_task_winner(
 
 def _log_paired_comparison(task_id, task_type: TaskType, comparison: PairedLossComparison) -> None:
     logger.info(
-        f"BOSS_ROUND_PAIRED task={task_id} type={task_type} "
+        f"BOSS_ROUND_PAIRED task={task_id} type={task_type} unit={comparison.unit} "
         f"challenger_won={comparison.challenger_won} draw={comparison.is_draw} "
         f"win_rate={comparison.win_rate:.4f} win_rate_lb={comparison.win_rate_lower_bound:.4f} "
         f"mean_gap_nats={comparison.mean_gap_nats:.6f} mean_gap_lb={comparison.mean_gap_lower_bound:.6f} "
@@ -733,8 +753,8 @@ async def _get_quant_boss_round_outcome(
 
     Each boss-round task is decided by quant_task_head_to_head; a task whose boss-side seed entry never ran
     (boss_side_seed_failure) is the challenger's. A task that was never attached is not decided, and the verdict needs all
-    CROWN_TASKS decided to crown. The persisted per-task winners cover the boss-round tasks only: rounds 1-3 keep the
-    scores their own rankings stored.
+    CROWN_TASKS decided to crown. A task the round closed unplayed when it stopped early is left out, so the boss retains.
+    The persisted per-task winners cover the boss-round tasks only: rounds 1-3 keep the scores their own rankings stored.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
     challenger = await _boss_round_challenger(completed_round, round_tasks, psql_db)
@@ -750,9 +770,10 @@ async def _get_quant_boss_round_outcome(
     _log_head_to_heads("Quant crown", decided)
     crowned = verdict.crowned
     expected_rounds, expected_boss_round = len(t_cst.QUANT_ROUND_PLAN), t_cst.FINAL_ROUND_QUANT_TASKS
-    if len(earlier_rounds) != expected_rounds or len(boss_round) != expected_boss_round:
+    if verdict.crowned_if_complete and (len(earlier_rounds) != expected_rounds or len(boss_round) != expected_boss_round):
         # A boss round of another layout (more or fewer tasks, or a boss round in place of round 3) is not the task set the
-        # crown rule is defined on: the boss retains rather than a verdict over the wrong tasks.
+        # crown rule is defined on: the boss retains rather than a verdict over the wrong tasks. A round that stopped early,
+        # its unplayed tasks left out, is not one: the crown was already out of reach.
         logger.error(
             f"Quant crown, boss round {completed_round.round_id}: {len(earlier_rounds)} round task(s) of rounds 1-3 and "
             f"{len(boss_round)} boss-round task(s) decided, the crown rule needs exactly {expected_rounds} and "
@@ -832,10 +853,16 @@ async def _stored_losses(
 
 
 async def _pairable_losses(
-    task_id: str, boss_hotkey: str, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
+    task_id: str,
+    boss_hotkey: str,
+    challenger_hotkey: str,
+    psql_db: PSQLDB,
+    reads: TaskReads | None = None,
+    strict_fingerprint: bool = False,
 ) -> tuple[list[float], list[float]] | None:
     """The two stored per-example vectors of a task when they pair (both present, same length, same eval-set fingerprint
-    when both carry one), else None with the reason logged."""
+    when both carry one), else None with the reason logged. ``strict_fingerprint`` (a GRPO task) also needs both
+    fingerprints present."""
     boss_losses, boss_fingerprint = await _stored_losses(task_id, boss_hotkey, psql_db, reads)
     challenger_losses, challenger_fingerprint = await _stored_losses(task_id, challenger_hotkey, psql_db, reads)
     if boss_losses is None or challenger_losses is None:
@@ -845,7 +872,8 @@ async def _pairable_losses(
     fingerprints_disagree = (
         boss_fingerprint is not None and challenger_fingerprint is not None and boss_fingerprint != challenger_fingerprint
     )
-    if fingerprints_disagree or len(boss_losses) != len(challenger_losses):
+    fingerprint_missing = strict_fingerprint and (boss_fingerprint is None or challenger_fingerprint is None)
+    if fingerprints_disagree or fingerprint_missing or len(boss_losses) != len(challenger_losses):
         logger.error(
             f"Task {task_id}: per-example vectors present but not pairable (boss_fingerprint={boss_fingerprint} "
             f"challenger_fingerprint={challenger_fingerprint} boss_n={len(boss_losses)} "
@@ -957,21 +985,33 @@ async def quant_round_head_to_heads(tournament_id: str, challenger_hotkey: str, 
 
 class TaskScores(BaseModel):
     """The two sides of a head-to-head against the boss on one task: each side's adjusted loss (None for no valid result or a
-    failed training) and whether its training failed."""
+    failed training), whether its training failed, and whether its evaluation stored a verdict (a valid result or a scored
+    failed evaluation)."""
 
     boss: float | None
     challenger: float | None
     boss_failed: bool
     challenger_failed: bool
+    boss_has_verdict: bool = False
+    challenger_has_verdict: bool = False
 
 
 class CrownEvaluationFault(Exception):
-    """Crown tasks on which both sides trained and neither has a valid result: the evaluation data is missing, so the tasks
-    cannot be decided. ``task_ids`` names every such task."""
+    """Crown tasks on which both sides trained and neither has a valid result: the evaluation data is missing or unusable,
+    so the tasks cannot be decided. ``task_ids`` names every such task."""
 
     def __init__(self, task_ids: list[str]):
         super().__init__(f"both sides trained and neither has a valid result on task(s) {', '.join(task_ids)}")
         self.task_ids = task_ids
+
+
+def _is_evaluation_fault(scores: TaskScores) -> bool:
+    """Both sides trained and neither has a valid result: the evaluation data is missing or unusable, so the task cannot be
+    decided. This holds even when both evaluations finished (for example both scored as failed): the round is held for a
+    human rather than decided on two invalid results (validator/tournament/README.md, "Missing scores")."""
+    return not (
+        scores.boss_failed or scores.challenger_failed or is_valid_score(scores.boss) or is_valid_score(scores.challenger)
+    )
 
 
 async def _task_scores(
@@ -989,20 +1029,58 @@ async def _task_scores(
     )
     boss_failed = statuses.get(boss_hotkey) == TrainingStatus.FAILURE
     challenger_failed = statuses.get(challenger_hotkey) == TrainingStatus.FAILURE
+    boss = None if boss_failed else scores.get(boss_hotkey)
+    challenger = None if challenger_failed else scores.get(challenger_hotkey)
+    # The stored verdicts are informational: the fault rule (_is_evaluation_fault) does not use them.
+    undecided = not (boss_failed or challenger_failed or is_valid_score(boss) or is_valid_score(challenger))
+    verdicts = set(scores)
+    if undecided:
+        verdicts |= reads.verdicts if reads is not None else await get_hotkeys_with_stored_verdict(task_id, psql_db)
     return TaskScores(
-        boss=None if boss_failed else scores.get(boss_hotkey),
-        challenger=None if challenger_failed else scores.get(challenger_hotkey),
+        boss=boss,
+        challenger=challenger,
         boss_failed=boss_failed,
         challenger_failed=challenger_failed,
+        boss_has_verdict=boss_hotkey in verdicts,
+        challenger_has_verdict=challenger_hotkey in verdicts,
     )
 
 
-async def text_task_head_to_head(
-    task_id: str, label: str, task_type: TaskType, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
+async def _grpo_task_head_to_head(
+    task_id: str, label: str, scores: TaskScores, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None
 ) -> HeadToHead:
-    """The challenger against the boss on one text task (text_head_to_head), from stored results. For a type with per-example
-    losses, the two stored vectors are compared with the paired test when both sides have a valid score and they pair."""
+    """An absolutely scored GRPO task (grpo_head_to_head): the per-prompt vectors, paired strictly (both present, same
+    length, both fingerprints present and equal), under PASS_RATE_RULE, and with the sides swapped when the challenger did
+    not win."""
+    paired = None
+    boss_takes = False
+    if is_valid_score(scores.boss) and is_valid_score(scores.challenger):
+        pair = await _pairable_losses(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads, strict_fingerprint=True)
+        if pair is not None:
+            paired = await asyncio.to_thread(compare_paired_losses, *pair, rule=PASS_RATE_RULE)
+            _log_paired_comparison(task_id, TaskType.GRPOTASK, paired)
+            if not paired.challenger_won and not paired.is_draw:
+                swapped = await asyncio.to_thread(compare_paired_losses_swapped, *pair, rule=PASS_RATE_RULE)
+                boss_takes = swapped.challenger_won
+    return grpo_head_to_head(task_id, label, scores.boss, scores.challenger, paired, boss_takes)
+
+
+async def text_task_head_to_head(
+    task_id: str, label: str, task_object, challenger_hotkey: str, psql_db: PSQLDB, reads: TaskReads | None = None
+) -> HeadToHead:
+    """The challenger against the boss on one text task, from stored results. An absolutely scored GRPO task is decided by
+    grpo_head_to_head; every other one by text_head_to_head, where for a type with per-example losses the two stored vectors
+    are compared with the paired test when both sides have a valid score and they pair.
+
+    For an absolutely scored GRPO task, raises CrownEvaluationFault when neither training failed and neither side has a
+    valid result, even if both evaluations finished: the round is held for a human, not decided (as image_task_head_to_head).
+    """
+    task_type = task_object.task_type
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
+    if is_absolutely_scored_grpo(task_object):
+        if _is_evaluation_fault(scores):
+            raise CrownEvaluationFault([str(task_id)])
+        return await _grpo_task_head_to_head(task_id, label, scores, challenger_hotkey, psql_db, reads)
     paired = None
     if text_needs_paired_test(task_type) and is_valid_score(scores.boss) and is_valid_score(scores.challenger):
         pair = await _pairable_losses(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
@@ -1017,12 +1095,13 @@ async def image_task_head_to_head(
 ) -> HeadToHead:
     """The challenger against the boss on one image task (image_head_to_head), from stored results.
 
-    Raises CrownEvaluationFault when both sides trained and neither has a valid result: that is missing evaluation data, not
-    a loss. When either training failed the head-to-head is decided as usual (no challenger result is beyond; a failed boss
+    Raises CrownEvaluationFault when both sides trained and neither has a valid result (even if both evaluations finished):
+    that is missing or unusable evaluation data, not a loss. When either training failed
+    the head-to-head is decided as usual (no challenger result is beyond; a failed boss
     entry against a valid challenger is a win).
     """
     scores = await _task_scores(task_id, EMISSION_BURN_HOTKEY, challenger_hotkey, psql_db, reads)
-    if not (scores.boss_failed or scores.challenger_failed or is_valid_score(scores.boss) or is_valid_score(scores.challenger)):
+    if _is_evaluation_fault(scores):
         raise CrownEvaluationFault([str(task_id)])
     return image_head_to_head(task_id, label, scores.boss, scores.challenger)
 
@@ -1031,7 +1110,7 @@ async def _task_head_to_head(
     tournament_type: TournamentType,
     task_id: str,
     label: str,
-    task_type: TaskType,
+    task_object,
     challenger_hotkey: str,
     psql_db: PSQLDB,
     reads: TaskReads | None = None,
@@ -1039,7 +1118,7 @@ async def _task_head_to_head(
     """The challenger against the boss on one task of a text or an image tournament."""
     if tournament_type == TournamentType.IMAGE:
         return await image_task_head_to_head(task_id, label, challenger_hotkey, psql_db, reads)
-    return await text_task_head_to_head(task_id, label, task_type, challenger_hotkey, psql_db, reads)
+    return await text_task_head_to_head(task_id, label, task_object, challenger_hotkey, psql_db, reads)
 
 
 async def round_task_boss_comparisons(
@@ -1051,8 +1130,8 @@ async def round_task_boss_comparisons(
     so the database cost is a fixed handful of queries however many miners there are.
 
     The same functions the crown reads for the last contender (quant_task_head_to_head, text_task_head_to_head,
-    image_task_head_to_head), run for every given miner. A miner whose task cannot be decided (an image task with missing
-    evaluation data) is left out.
+    image_task_head_to_head), run for every given miner. A miner whose task cannot be decided (an image or an absolutely
+    scored GRPO task with missing evaluation data) is left out.
     """
 
     reads = await load_task_reads(task_id, task_object.task_type, psql_db)
@@ -1066,7 +1145,7 @@ async def round_task_boss_comparisons(
                 head_to_head = await quant_task_head_to_head(task_id, label, task_object, hotkey, psql_db, reads)
             else:
                 head_to_head = await _task_head_to_head(
-                    tournament.tournament_type, task_id, label, task_object.task_type, hotkey, psql_db, reads
+                    tournament.tournament_type, task_id, label, task_object, hotkey, psql_db, reads
                 )
         except CrownEvaluationFault:
             continue
@@ -1082,8 +1161,8 @@ async def round_task_boss_comparisons(
 async def _round_head_to_heads(
     tournament: TournamentData, challenger_hotkey: str, psql_db: PSQLDB
 ) -> tuple[list[HeadToHead], list[str]]:
-    """The head-to-heads of round_head_to_heads and the ids of the tasks with an evaluation fault, which are left out of
-    them. Raises ValueError when a round or its task is missing."""
+    """The head-to-heads of round_head_to_heads and the ids of the tasks with an evaluation fault (an image or an absolutely
+    scored GRPO task), which are left out of them. Raises ValueError when a round or its task is missing."""
     rounds = await get_tournament_rounds(tournament.tournament_id, psql_db)
     results: list[HeadToHead] = []
     faulted: list[str] = []
@@ -1104,7 +1183,7 @@ async def _round_head_to_heads(
                     tournament.tournament_type,
                     tasks[0].task_id,
                     f"round {spec.round_number}",
-                    task_object.task_type,
+                    task_object,
                     challenger_hotkey,
                     psql_db,
                 )
@@ -1117,8 +1196,8 @@ async def _round_head_to_heads(
 async def round_head_to_heads(tournament: TournamentData, challenger_hotkey: str, psql_db: PSQLDB) -> list[HeadToHead]:
     """The challenger's head-to-heads against the boss on the tasks of rounds 1-3 of a seeded text or a planned image
     tournament (the one task each round played, on which both players have an entry). Raises ValueError when a round or its
-    task is missing: that is a data fault, never a loss. An image round with an evaluation fault raises
-    CrownEvaluationFault after every round has been read, naming all faulted tasks."""
+    task is missing: that is a data fault, never a loss. A round with an evaluation fault (an image or an absolutely scored
+    GRPO task) raises CrownEvaluationFault after every round has been read, naming all faulted tasks."""
     results, faulted = await _round_head_to_heads(tournament, challenger_hotkey, psql_db)
     if faulted:
         raise CrownEvaluationFault(faulted)
@@ -1126,14 +1205,17 @@ async def round_head_to_heads(tournament: TournamentData, challenger_hotkey: str
 
 
 async def get_planned_runner_up(tournament: TournamentData, challenger_hotkey: str, psql_db: PSQLDB) -> str | None:
-    """Third place of a seeded text or planned image tournament: the next miner after the challenger in the cumulative
-    standings after round 3, the order that picked the round's winner. None when round 3 or another ranked miner is missing."""
+    """Third place of a seeded text or planned image tournament: the next miner after the challenger in the order that picked
+    round 3's winner (planned_round_ordered_hotkeys: the cumulative standings after round 3, with a text round 3's top
+    TEXT_ROUND_THREE_TASK_TOP on the GRPO task first). None when round 3 or another ranked miner is missing."""
     final_miner_round = t_cst.round_plan(tournament.tournament_type)[-1].round_number
     rounds = await get_tournament_rounds(tournament.tournament_id, psql_db)
     played = next((round_data for round_data in rounds if round_data.round_number == final_miner_round), None)
     if played is None:
         return None
-    ordered = await planned_round_ordered_hotkeys(played, await get_tournament_tasks(played.round_id, psql_db), psql_db)
+    ordered = await planned_round_ordered_hotkeys(
+        played, await get_tournament_tasks(played.round_id, psql_db), tournament.tournament_type, psql_db
+    )
     return next((hotkey for hotkey in ordered if hotkey not in (challenger_hotkey, EMISSION_BURN_HOTKEY)), None)
 
 
@@ -1174,7 +1256,7 @@ async def _boss_round_head_to_heads(
                 tournament.tournament_type,
                 task.task_id,
                 boss_round_label(task_object),
-                task_object.task_type,
+                task_object,
                 challenger,
                 psql_db,
             )
@@ -1215,7 +1297,10 @@ async def challenger_head_to_heads(
     bonuses are stored from it (boss_head_to_heads.py), so both see the same outcomes. Pass no boss-round tasks for a miner
     that played none. Compression leaves out a round that holds no single task. Text and image raise ValueError when a
     round or its task is missing; a task with an evaluation fault is named in ``faulted_task_ids`` instead of decided.
+    A boss-round task nobody played (boss_round_task_played) is left out: a round that stopped early closed it as SUCCESS
+    unplayed, and it is neither a win nor a loss.
     """
+    boss_round_tasks = [task for task in boss_round_tasks if await boss_round_task_played(str(task.task_id), psql_db)]
     if tournament.tournament_type == TournamentType.QUANT:
         return ChallengerHeadToHeads(
             rounds=await quant_round_head_to_heads(tournament.tournament_id, challenger_hotkey, psql_db),
@@ -1240,6 +1325,171 @@ async def boss_round_tasks_played_by(tournament_id: str, hotkey: str, psql_db: P
     return round_tasks if challenger == hotkey else []
 
 
+# Task statuses at which a task's prep is done and its training hours are measured.
+_HOURS_KNOWN_STATUSES = frozenset(
+    {
+        TaskStatus.LOOKING_FOR_NODES,
+        TaskStatus.DELAYED,
+        TaskStatus.READY,
+        TaskStatus.TRAINING,
+        TaskStatus.PREEVALUATION,
+        TaskStatus.EVALUATING,
+        TaskStatus.SUCCESS,
+        TaskStatus.FAILURE,
+    }
+)
+# A prepped task's GPU requirement, by task id and model: it can need a hub lookup of the model's size, and it does not change
+# once the task is prepped.
+_GPU_REQUIREMENTS: dict[tuple[str, str | None], GpuRequirement] = {}
+# The crown verdict on a boss round's scored tasks, by round, challenger and the set of scored tasks: a scored task's result
+# is final, so the verdict on the same set never changes.
+_CROWN_VERDICTS: dict[tuple[str, str, frozenset[str]], CrownVerdict] = {}
+
+
+def exceeds_failure_threshold(trainings: dict[str, str]) -> bool:
+    """Return True if the fraction of failed trainings exceeds the allowed threshold."""
+    total = len(trainings)
+    if total == 0:
+        return False
+
+    failures = sum(1 for status in trainings.values() if status in {TaskStatus.FAILURE.value, TaskStatus.PREP_TASK_FAILURE.value})
+    return (failures / total) > t_cst.PERCENTAGE_OF_TASKS_SHOULD_BE_SUCCESS
+
+
+async def boss_round_task_scored(task_object: AnyTypeTask, psql_db: PSQLDB) -> bool:
+    """Whether a boss-round task is fully scored: every player's training is over and every evaluation is finalised.
+
+    The reads that make the round's completion check (tournament_manager.is_tourn_task_completed) count a task as complete,
+    without its side effects. Any task: SUCCESS, set once every entry whose training succeeded has a finalised evaluation
+    (compression: its quality scores written against the bf16 references), and not held for review of a majority of failed
+    trainings, or that review approved. A compression boss-round seed also when the boss's side alone died
+    (boss_side_seed_failure), it failed prep after attach, or it ended with the boss's compression entry failed.
+    """
+    task_id = str(task_object.task_id)
+    status = TaskStatus(task_object.status)
+    if task_object.task_type in QUANT_TASK_TYPES:
+        if await boss_side_seed_failure(task_id, status, psql_db) is not None:
+            return True
+        if status == TaskStatus.PREP_TASK_FAILURE:
+            seed = await get_seed_task_by_task_id(task_id, psql_db)
+            return seed is not None and seed.role in ANY_BOSS_ROUND_SEED_ROLES
+        if status in (TaskStatus.SUCCESS, TaskStatus.FAILURE) and await boss_compression_entry_failed(task_id, psql_db):
+            return True
+    if status != TaskStatus.SUCCESS:
+        return False
+    if not exceeds_failure_threshold(await get_training_status_for_task(task_id, psql_db)):
+        return True
+    review = await get_task_failure_review(task_id, psql_db)
+    return review is not None and review.status == TaskFailureReviewStatus.APPROVED
+
+
+async def boss_run_made_upfront(task_id: str, psql_db: PSQLDB) -> bool:
+    """Whether the boss trained this task at tournament start: a text seed."""
+    seed = await get_seed_task_by_task_id(task_id, psql_db)
+    return seed is not None and seed.role in TEXT_SEED_ROLES
+
+
+async def _boss_round_runs(task_id: str, psql_db: PSQLDB) -> dict[str, str]:
+    """A boss-round task's training rows by hotkey, the boss's run on a text seed (made at tournament start) left out."""
+    statuses = await get_training_status_for_task(task_id, psql_db)
+    if await boss_run_made_upfront(task_id, psql_db):
+        statuses.pop(EMISSION_BURN_HOTKEY, None)
+    return statuses
+
+
+async def boss_round_task_played(task_id: str, psql_db: PSQLDB) -> bool:
+    """Whether a player's run on a boss-round task has begun: a training row past pending. The boss's run on a text seed,
+    made at tournament start, does not count. A task a boss round closed before anyone started it is never played."""
+    return _played(await _boss_round_runs(task_id, psql_db))
+
+
+def _played(runs: dict[str, str]) -> bool:
+    return any(status != TrainingStatus.PENDING.value for status in runs.values())
+
+
+def _known_gpu_cost(task_object: AnyTypeTask) -> tuple[GpuRequirement | None, float | None]:
+    """A task's GPU requirement and training hours once its prep is done (get_task_gpu_requirement, as the scheduler
+    dispatches it); None for both before."""
+    if TaskStatus(task_object.status) not in _HOURS_KNOWN_STATUSES or not task_object.hours_to_complete:
+        return None, None
+    key = (str(task_object.task_id), task_object.model_id)
+    if key not in _GPU_REQUIREMENTS:
+        _GPU_REQUIREMENTS[key] = get_task_gpu_requirement(task_object)
+    return _GPU_REQUIREMENTS[key], float(task_object.hours_to_complete)
+
+
+async def _boss_round_crown_verdict(
+    tournament: TournamentData, challenger: str, round_id: str, scored: list[TournamentTask], psql_db: PSQLDB
+) -> CrownVerdict:
+    """The crown rule on rounds 1-3 and the scored boss-round tasks (challenger_head_to_heads), every undecided task counted
+    as a win. Raises CrownEvaluationFault on an image task whose evaluation data is missing."""
+    key = (round_id, challenger, frozenset(str(task.task_id) for task in scored))
+    if key not in _CROWN_VERDICTS:
+        head_to_heads = await challenger_head_to_heads(tournament, challenger, scored, psql_db)
+        head_to_heads.raise_on_fault()
+        _CROWN_VERDICTS[key] = crown_verdict(head_to_heads.decided)
+    return _CROWN_VERDICTS[key]
+
+
+async def boss_round_turn(
+    tournament: TournamentData, boss_round: TournamentRoundData, psql_db: PSQLDB
+) -> BossRoundTurn | None:
+    """Where a boss round stands (boss_round_order.BossRoundTurn); None when it has no challenger.
+
+    A task is scored as boss_round_task_scored reads it and started as boss_round_task_played does. Its GPU cost is known
+    once its prep is done. The crown verdict is read only while a task is unstarted: that is when the round decides whether
+    to play on.
+    """
+    round_tasks = await get_tournament_tasks(boss_round.round_id, psql_db)
+    challenger = await _boss_round_challenger(boss_round, round_tasks, psql_db)
+    if challenger is None:
+        logger.error(f"Boss round {boss_round.round_id}: no challenger found; its task order is not applied")
+        return None
+
+    tasks: list[BossRoundTask] = []
+    scored: list[TournamentTask] = []
+    for round_task in round_tasks:
+        task_object = await get_task(round_task.task_id, psql_db)
+        if task_object is None:
+            continue
+        task_id = str(round_task.task_id)
+        is_scored = await boss_round_task_scored(task_object, psql_db)
+        if is_scored:
+            scored.append(round_task)
+        gpu_requirement, hours = _known_gpu_cost(task_object)
+        runs = await _boss_round_runs(task_id, psql_db)
+        tasks.append(
+            BossRoundTask(
+                task_id=task_id,
+                task_type=task_object.task_type,
+                status=TaskStatus(task_object.status),
+                scored=is_scored,
+                started=not is_scored and _played(runs),
+                runs=max(len(runs), 1),
+                gpu_requirement=gpu_requirement,
+                hours_to_complete=hours,
+            )
+        )
+    turn = BossRoundTurn(round_id=boss_round.round_id, tasks=tasks)
+    if not turn.unstarted:
+        return turn
+    verdict = await _boss_round_crown_verdict(tournament, challenger, boss_round.round_id, scored, psql_db)
+    return turn.model_copy(update={"can_still_be_crowned": verdict.can_still_be_crowned, "crown_reason": verdict.reason})
+
+
+async def boss_round_turn_of(tournament_id: str, round_id: str, psql_db: PSQLDB) -> BossRoundTurn | None:
+    """boss_round_turn for a round known by its id; None unless it is the boss round of a tournament that plays the round
+    plan (compression, seeded text, planned image), the boss rounds decided on the crown rule."""
+    tournament = await get_tournament(tournament_id, psql_db)
+    if tournament is None or not await plays_round_plan(tournament, psql_db):
+        return None
+    rounds = await get_tournament_rounds(tournament_id, psql_db)
+    boss_round = next((round_data for round_data in rounds if round_data.round_id == round_id), None)
+    if boss_round is None or not boss_round.is_final_round:
+        return None
+    return await boss_round_turn(tournament, boss_round, psql_db)
+
+
 async def _persist_boss_round_winners(
     boss_round: list[HeadToHead], challenger: str, win_margin: float, rule: str, psql_db: PSQLDB
 ) -> None:
@@ -1257,10 +1507,14 @@ async def _persist_boss_round_winners(
 
 
 def _text_boss_round_label(task_object) -> str:
+    """continuous, big task, instruct (text_r3 or the task drawn in its place), else the task type (DPO; GRPO when the boss
+    round plays it)."""
     if t_cst.is_continuous_sft_task(task_object):
         return "boss round continuous"
-    if is_text_big_task(task_object.task_type):
+    if is_text_big_task(task_object):
         return "boss round big task"
+    if task_object.task_type == TaskType.INSTRUCTTEXTTASK:
+        return "boss round instruct"
     return f"boss round {task_object.task_type.value}"
 
 
@@ -1274,9 +1528,11 @@ async def _get_seeded_text_boss_round_outcome(
 
     The head-to-heads are rounds 1-3 plus every boss-round task present. While the big task is not in the round the
     verdict is "can the challenger still be crowned": if so the outcome is deferred with needs_text_big_task so the caller
-    adds the big task, otherwise the boss is retained and the big task is never created. Once the big task is in, all seven
-    are decided and the verdict is final. The persisted per-task winners cover the boss-round tasks only: rounds 1-3 keep
-    the scores their own rankings stored.
+    adds the big task, otherwise the boss is retained and the big task is never created. A task the round closed unplayed
+    when it stopped early is left out of the head-to-heads, so the boss is retained the same way. Once the big task is in,
+    all seven are decided and the verdict is final. An evaluation fault (an absolutely scored GRPO task where both sides
+    trained and neither has a valid result) defers the round with the faulted task ids and persists nothing. The persisted
+    per-task winners cover the boss-round tasks only: rounds 1-3 keep the scores their own rankings stored.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
     challenger = await _boss_round_challenger(completed_round, round_tasks, psql_db)
@@ -1285,31 +1541,40 @@ async def _get_seeded_text_boss_round_outcome(
         return RoundOutcome(winners=[boss_hotkey])
 
     head_to_heads = await challenger_head_to_heads(tournament, challenger, round_tasks, psql_db)
-    head_to_heads.raise_on_fault()
+    if head_to_heads.faulted_task_ids:
+        faulted = head_to_heads.faulted_task_ids
+        reason = f"evaluation fault: both sides trained and neither has a valid result on task(s) {', '.join(faulted)}"
+        logger.error(f"Text crown, boss round {completed_round.round_id}: {reason}; the round is held")
+        return RoundOutcome(deferred_reason=reason, evaluation_fault_task_ids=faulted)
     boss_round = head_to_heads.boss_round
 
     decided = head_to_heads.decided
     verdict = crown_verdict(decided)
     _log_head_to_heads("Text crown", decided)
 
-    big_task_present = any(is_text_big_task(head_to_head.task_type) for head_to_head in boss_round)
-    stage_one_tasks = sum(1 for head_to_head in boss_round if not is_text_big_task(head_to_head.task_type))
-    stage_one_expected = 1 + len(t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES)
+    big_task_ids = set()
+    for task in round_tasks:
+        task_object = await get_task(task.task_id, psql_db)
+        if task_object is not None and is_text_big_task(task_object):
+            big_task_ids.add(str(task.task_id))
+    big_task_present = any(head_to_head.task_id in big_task_ids for head_to_head in boss_round)
+    stage_one_tasks = sum(1 for head_to_head in boss_round if head_to_head.task_id not in big_task_ids)
+    stage_one_expected = t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASKS
 
     if not big_task_present:
-        if verdict.crowned_if_complete and stage_one_tasks == stage_one_expected:
+        if not verdict.crowned_if_complete:
+            logger.info(
+                f"Text crown, boss round {completed_round.round_id}: the challenger cannot be crowned ({verdict.reason}) on "
+                f"the {len(boss_round)} boss-round task(s) played; the boss retains and the big task is never created"
+            )
+        elif stage_one_tasks == stage_one_expected:
             reason = f"stage 1 scored, the challenger can still be crowned ({verdict.reason}); the big task is needed"
             logger.info(f"Text crown, boss round {completed_round.round_id}: {reason}")
             return RoundOutcome(deferred_reason=reason, needs_text_big_task=True)
-        if stage_one_tasks != stage_one_expected:
+        else:
             logger.error(
                 f"Text crown, boss round {completed_round.round_id}: holds {stage_one_tasks} stage-1 task(s), expected "
                 f"{stage_one_expected}; the boss retains"
-            )
-        else:
-            logger.info(
-                f"Text crown, boss round {completed_round.round_id}: the challenger cannot be crowned ({verdict.reason}); "
-                f"the boss retains and the big task is never created"
             )
         winners = [boss_hotkey]
     else:
@@ -1335,7 +1600,8 @@ async def _get_image_boss_round_outcome(
     """Resolve the boss round of a planned image tournament on the crown rule (see crown.py).
 
     The head-to-heads are rounds 1-3 plus the boss-round tasks, all created together. A round that does not hold exactly the
-    IMAGE_BOSS_ROUND_TASKS tasks leaves the verdict incomplete, so the boss retains. An evaluation fault (a task
+    IMAGE_BOSS_ROUND_TASKS tasks leaves the verdict incomplete, so the boss retains; so does one that stopped early (its
+    unplayed tasks are left out). An evaluation fault (a task
     where both sides trained and neither has a result) defers the round with the faulted task ids and persists nothing. The
     persisted per-task winners cover the boss-round tasks only.
     """
@@ -1353,15 +1619,15 @@ async def _get_image_boss_round_outcome(
         return RoundOutcome(deferred_reason=reason, evaluation_fault_task_ids=faulted)
     boss_round = head_to_heads.boss_round
 
+    decided = head_to_heads.decided
+    verdict = crown_verdict(decided)
     expected = t_cst.IMAGE_BOSS_ROUND_TASKS
-    if len(boss_round) != expected:
+    if len(boss_round) != expected and verdict.crowned_if_complete:
+        # A round that stopped early, its unplayed tasks left out, had the crown out of reach already.
         logger.error(
             f"Image crown, boss round {completed_round.round_id}: holds {len(boss_round)} decided task(s), expected "
             f"{expected}; the boss retains"
         )
-
-    decided = head_to_heads.decided
-    verdict = crown_verdict(decided)
     _log_head_to_heads("Image crown", decided)
     outcome = "challenger crowned" if verdict.crowned else "boss retains"
     incomplete = "" if verdict.complete else f" ({verdict.decided} of the {t_cst.CROWN_TASKS} tasks decided)"
@@ -1785,7 +2051,7 @@ async def select_round2_entrants(
         )
         return selected
     if tournament.tournament_type != TournamentType.QUANT and await plays_round_plan(tournament, psql_db):
-        ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, psql_db)
+        ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament.tournament_type, psql_db)
         selected = take_standings_slots(ordered, exclude, t_cst.round_plan(tournament.tournament_type)[0].advance)
         logger.info(
             f"R2 backfill for {tournament.tournament_id}: excluded={sorted(exclude_hotkeys)}, selected={selected}"
@@ -2210,28 +2476,60 @@ async def _group_members_of_round(round_tasks: list[TournamentTask], psql_db: PS
     return members
 
 
+def _planned_round_spec(tournament_type: TournamentType, round_number: int) -> TextRoundSpec | ImageRoundSpec:
+    return next(spec for spec in t_cst.round_plan(tournament_type) if spec.round_number == round_number)
+
+
+async def round_task_eligible(
+    completed_round: TournamentRoundData, round_tasks: list[TournamentTask], tournament_type: TournamentType, psql_db: PSQLDB
+) -> set[str] | None:
+    """The miners a planned round may advance under its spec's round_task_top: the top round_task_top of the group's members
+    on the round's own task, among those with a valid result on it. None when the round has no such limit."""
+    spec = _planned_round_spec(tournament_type, completed_round.round_number)
+    top = spec.round_task_top if isinstance(spec, TextRoundSpec) else None
+    if top is None:
+        return None
+    cohort = await _group_members_of_round(round_tasks, psql_db)
+    standings = await _small_tournament_standings(round_tasks, psql_db, cohort)
+    eligible = [standing.hotkey for standing in standings if not standing.has_error][:top]
+    logger.info(
+        f"Round {completed_round.round_number} of {completed_round.tournament_id}: only the top {top} on the round's task "
+        f"may advance: {eligible}"
+    )
+    return set(eligible)
+
+
 async def planned_round_ordered_hotkeys(
-    completed_round: TournamentRoundData, round_tasks: list[TournamentTask], psql_db: PSQLDB
+    completed_round: TournamentRoundData,
+    round_tasks: list[TournamentTask],
+    tournament_type: TournamentType,
+    psql_db: PSQLDB,
 ) -> list[str]:
     """Advancement order of a seeded text or planned image round: round 1 by its own task, rounds 2 and 3 by average rank
     over every round played so far (_quant_cumulative_ordered_hotkeys, as in compression). Ranked among the group's members,
-    so the boss's result on the round's task never takes a slot (its rank in the round is round_ranks_with_boss)."""
+    so the boss's result on the round's task never takes a slot (its rank in the round is round_ranks_with_boss).
+
+    A round limited by round_task_top puts the miners it may advance first, each part in average-rank order."""
     if completed_round.round_number == 1:
         cohort = await _group_members_of_round(round_tasks, psql_db)
         return await _quant_ordered_hotkeys(round_tasks, psql_db, cohort=cohort)
-    return await _quant_cumulative_ordered_hotkeys(completed_round.tournament_id, completed_round, psql_db)
+    ordered = await _quant_cumulative_ordered_hotkeys(completed_round.tournament_id, completed_round, psql_db)
+    eligible = await round_task_eligible(completed_round, round_tasks, tournament_type, psql_db)
+    if eligible is None:
+        return ordered
+    return [hotkey for hotkey in ordered if hotkey in eligible] + [hotkey for hotkey in ordered if hotkey not in eligible]
 
 
 async def get_planned_group_winners(
     completed_round: TournamentRoundData, round_tasks: list[TournamentTask], tournament_type: TournamentType, psql_db: PSQLDB
 ) -> list[str]:
     """Winners of a seeded text or planned image tournament's single-group round: the top advance of the tournament's round
-    plan among its members by planned_round_ordered_hotkeys."""
-    advance = next(
-        spec.advance for spec in t_cst.round_plan(tournament_type) if spec.round_number == completed_round.round_number
-    )
-    ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, psql_db)
-    winners = [hotkey for hotkey in ordered if hotkey != EMISSION_BURN_HOTKEY][:advance]
+    plan among its members by planned_round_ordered_hotkeys, taken only from the miners round_task_eligible allows."""
+    advance = _planned_round_spec(tournament_type, completed_round.round_number).advance
+    ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament_type, psql_db)
+    eligible = await round_task_eligible(completed_round, round_tasks, tournament_type, psql_db)
+    winners = [hotkey for hotkey in ordered if hotkey != EMISSION_BURN_HOTKEY and (eligible is None or hotkey in eligible)]
+    winners = winners[:advance]
     logger.info(
         f"advancing top {len(winners)} of {tournament_type.value} round {completed_round.round_number}: {winners}"
     )

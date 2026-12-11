@@ -1,10 +1,12 @@
 """The shared crown rule (crown.py) and each task kind's win and allowances, as pure functions.
 
-Win: text is the paired per-example test plus a 1% better score on instruct, chat and DPO, GRPO the score alone; freeform
-is 3% fewer effective bytes; fixed is the paired test plus a 1% better scalar. Every other result is banded on the value
-alone, the same for every kind: strictly better than the boss is within the smaller allowance, level or at most 1%
-worse is within the larger allowance, more than 1% worse is beyond. Image is the weighted loss alone (lower is better) with
-a 1% win margin and no paired test.
+Win: text is the paired per-example test plus a 1% better score on instruct, chat and DPO, and on a GRPO task scored
+within its batch the score alone; freeform is 3% fewer effective bytes; fixed is the paired test plus a 1% better scalar.
+Every other result is banded on the value alone, the same for every kind: strictly better than the boss is within the
+smaller allowance, level or at most 1% worse is within the larger allowance, more than 1% worse is beyond. Image is the
+weighted loss alone (lower is better) with a 1% win margin and no paired test. An absolutely scored GRPO task is a win on
+the paired per-prompt rule (a mean gap of at least one point with a 99% lower bound above zero); a non-win is beyond when the
+boss passes that rule against the challenger, or, unpaired, when the challenger trails by more than two points.
 """
 
 import math
@@ -20,10 +22,14 @@ from validator.tournament.crown import HeadToHeadOutcome
 from validator.tournament.crown import crown_verdict
 from validator.tournament.crown import fixed_head_to_head
 from validator.tournament.crown import freeform_head_to_head
+from validator.tournament.crown import grpo_head_to_head
 from validator.tournament.crown import image_head_to_head
 from validator.tournament.crown import text_head_to_head
 from validator.tournament.crown import text_needs_paired_test
 from validator.tournament.models import PairedLossComparison
+from validator.tournament.thresholds import PASS_RATE_RULE
+from validator.tournament.thresholds import compare_paired_losses
+from validator.tournament.thresholds import compare_paired_losses_swapped
 
 
 WIN, SMALLER, LARGER, BEYOND = (
@@ -136,7 +142,7 @@ class TestTextAgainstTheBoss:
     def test_a_boss_without_a_valid_score_loses_to_a_valid_challenger_without_vectors(self, boss):
         assert text_head_to_head("t", "x", TaskType.INSTRUCTTEXTTASK, boss, 1.0, None).is_win
 
-    def test_grpo_is_the_score_alone(self):
+    def test_a_grpo_task_scored_within_its_batch_is_the_score_alone(self):
         assert text_head_to_head("t", "g", TaskType.GRPOTASK, 1.0, 1.01, None).is_win
         assert text_head_to_head("t", "g", TaskType.GRPOTASK, 1.0, 1.01, FAILED).is_win
         assert not text_head_to_head("t", "g", TaskType.GRPOTASK, 1.0, 1.0099, None).is_win
@@ -159,7 +165,7 @@ class TestTextAgainstTheBoss:
         "challenger, outcome",
         [(1.005, SMALLER), (1.0, LARGER), (0.99, LARGER), (0.99 * (1 - 1e-6), BEYOND)],
     )
-    def test_grpo_bands_run_the_other_way(self, challenger, outcome):
+    def test_a_grpo_task_scored_within_its_batch_bands_the_other_way(self, challenger, outcome):
         # Higher is better: a slightly higher score is within the smaller allowance, exactly 1% lower is within the
         # larger allowance, more than that is beyond.
         assert text_head_to_head("t", "g", TaskType.GRPOTASK, 1.0, challenger, None).outcome == outcome
@@ -375,3 +381,113 @@ class TestFixedAgainstTheBoss:
     @pytest.mark.parametrize("challenger", [None, math.inf, math.nan])
     def test_an_invalid_challenger_is_beyond(self, challenger):
         assert fixed_head_to_head("t", "x", 1.0, challenger, PASSED, False).outcome == BEYOND
+
+
+def _pass_rate(challenger_won: bool, is_draw: bool = False) -> PairedLossComparison:
+    return _paired(challenger_won, is_draw).model_copy(
+        update={"unit": "pass_rate", "deadzone_nats": 0.0, "required_win_rate": 0.0, "required_mean_gap_nats": 0.01}
+    )
+
+
+GRPO_PASSED, GRPO_FAILED, GRPO_DRAWN = _pass_rate(True), _pass_rate(False), _pass_rate(False, is_draw=True)
+
+
+class TestGrpoAgainstTheBoss:
+    """An absolutely scored GRPO task: the score is the mean reward in [0, 1], gaps are absolute points of score."""
+
+    def test_the_constants(self):
+        assert t_cst.GRPO_PAIRED_TASK_TYPES == (TaskType.GRPOTASK,)
+        assert TaskType.GRPOTASK not in t_cst.PAIRED_BOSS_ROUND_TASK_TYPES
+        assert (t_cst.GRPO_CROWN_MIN_MEAN_GAP, t_cst.GRPO_CROWN_BOOTSTRAP_CONFIDENCE) == (0.01, 0.99)
+        assert t_cst.GRPO_CROWN_UNPAIRABLE_ALLOWANCE == 0.02
+
+    def test_a_won_paired_test_is_a_win(self):
+        result = grpo_head_to_head("t", "r3", 0.50, 0.53, GRPO_PASSED, False)
+
+        assert result.is_win and result.task_type == TaskType.GRPOTASK and result.paired is GRPO_PASSED
+        assert result.deficit == 0.0 and result.improvement == pytest.approx(0.03)
+
+    def test_a_paired_win_does_not_also_need_a_relative_margin_on_the_score(self):
+        # 0.5 points higher on a 0.9 boss is far below 1% of the boss's score; the paired rule alone decides.
+        assert grpo_head_to_head("t", "r3", 0.90, 0.905, GRPO_PASSED, False).is_win
+
+    @pytest.mark.parametrize(
+        "challenger, outcome",
+        [(0.505, SMALLER), (0.50, LARGER), (0.40, LARGER)],  # narrowly lost: banded on the score, the boss did not take it
+    )
+    def test_narrowly_lost(self, challenger, outcome):
+        for paired in (GRPO_FAILED, GRPO_DRAWN):
+            result = grpo_head_to_head("t", "r3", 0.50, challenger, paired, False)
+            assert result.outcome == outcome and "either side" in result.reason
+
+    def test_beyond_only_when_the_boss_takes_the_swapped_test(self):
+        result = grpo_head_to_head("t", "r3", 0.50, 0.495, GRPO_FAILED, True)
+
+        assert result.outcome == BEYOND and "the boss takes it" in result.reason
+        assert result.deficit == pytest.approx(0.005)
+
+    @pytest.mark.parametrize(
+        "challenger, outcome",
+        [
+            (0.90, SMALLER),  # far ahead, but never a win unpaired
+            (0.5000001, SMALLER),
+            (0.50, LARGER),
+            (0.48, LARGER),  # trails by exactly the two-point allowance
+            (0.48 - 1e-6, BEYOND),
+            (0.40, BEYOND),
+        ],
+    )
+    def test_unpairable_is_banded_with_the_two_point_allowance(self, challenger, outcome):
+        for paired in (None, NOTHING_COMPARABLE):
+            result = grpo_head_to_head("t", "r3", 0.50, challenger, paired, False)
+            assert result.outcome == outcome and "no pairable" in result.reason
+
+    @pytest.mark.parametrize("boss", [0.02, 0.37, 0.5, 0.71, 0.83, 1.0])
+    def test_float_awkward_two_points_behind_unpaired_is_larger(self, boss):
+        assert grpo_head_to_head("t", "r3", boss, boss - 0.02, None, False).outcome == LARGER
+
+    @pytest.mark.parametrize("boss", [None, math.nan, math.inf])
+    def test_a_boss_without_a_valid_score_loses_to_a_valid_challenger(self, boss):
+        assert grpo_head_to_head("t", "r3", boss, 0.1, None, False).is_win
+
+    @pytest.mark.parametrize("challenger", [None, math.nan])
+    def test_no_valid_challenger_is_beyond(self, challenger):
+        result = grpo_head_to_head("t", "r3", 0.5, challenger, GRPO_PASSED, False)
+
+        assert result.outcome == BEYOND and math.isinf(result.deficit)
+
+    def test_deficit_and_improvement_are_absolute_points_and_described_as_such(self):
+        result = grpo_head_to_head("t", "r3", 0.25, 0.235, GRPO_FAILED, False)
+
+        assert result.deficit_unit == "points"
+        assert result.deficit == pytest.approx(0.015) and result.improvement == pytest.approx(-0.015)
+        assert result.describe().startswith("within_larger, deficit 1.50 points, challenger -1.50 points vs the boss")
+
+    def test_on_real_vectors(self):
+        weaker, stronger = [1 - 0.5] * 500, [1 - 0.53] * 500  # per-prompt vectors are 1 - the prompt's mean score
+
+        forward = compare_paired_losses(weaker, stronger, rule=PASS_RATE_RULE)
+        assert grpo_head_to_head("t", "r3", 0.5, 0.53, forward, False).is_win
+
+        lost = compare_paired_losses(stronger, weaker, rule=PASS_RATE_RULE)
+        boss_takes = compare_paired_losses_swapped(stronger, weaker, rule=PASS_RATE_RULE).challenger_won
+        assert not lost.challenger_won and boss_takes
+        assert grpo_head_to_head("t", "r3", 0.53, 0.5, lost, boss_takes).outcome == BEYOND
+
+    @pytest.mark.parametrize(
+        "name, grpo, crowned",
+        [
+            ("a GRPO win among six other wins", (0.50, 0.53, GRPO_PASSED, False), True),
+            ("a GRPO narrow loss as the one non-win", (0.50, 0.495, GRPO_FAILED, False), True),
+            ("the boss takes GRPO on the swapped test", (0.50, 0.495, GRPO_FAILED, True), False),
+            ("GRPO unpaired, two points behind", (0.50, 0.48, None, False), True),
+            ("GRPO unpaired, three points behind", (0.50, 0.47, None, False), False),
+        ],
+    )
+    def test_the_crown_over_seven_tasks_with_a_grpo_round_three(self, name, grpo, crowned):
+        text = [text_head_to_head(f"t{i}", f"task {i}", TaskType.INSTRUCTTEXTTASK, 1.0, 0.98, PASSED) for i in range(6)]
+        results = text[:2] + [grpo_head_to_head("g", "round 3", *grpo)] + text[2:]
+
+        verdict = crown_verdict(results)
+
+        assert verdict.complete and verdict.crowned is crowned, (name, verdict.reason)

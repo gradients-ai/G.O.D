@@ -17,9 +17,11 @@ the lifecycle with a boss row trained before the attach, the state a seed traine
 """
 
 import math
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -46,6 +48,7 @@ from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import EvalHotkeyResults
 from validator.scoring.models import MinerResultsText
 from validator.scoring.models import QuantSkuReference
+from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import freeform_penalty_policy
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
@@ -643,3 +646,83 @@ class TestVectorsAreKeptForUnattachedSeeds:
         assert set(params[2]) == {role.value for role in ATTACHED_SEED_ROLES}
         assert {role.value for role in ANY_BOSS_ROUND_SEED_ROLES} <= set(params[2])
         assert not set(params[2]) & {role.value for role in INPUT_SEED_ROLES}
+        # A round's GRPO task counts with no seed row: the boss trains it with the round and its vector is stored then.
+        assert db_cst.TASKS_TABLE in query and params[3] == TaskType.GRPOTASK.value
+
+
+def _grpo_task(**fields) -> GrpoRawTask:
+    defaults = dict(
+        task_id=uuid4(),
+        model_id=t_cst.AFFINE_GRPO_MODEL_ID,
+        ds="affine-grpo-build",
+        field_prompt="prompt",
+        reward_functions=[],
+        status=TaskStatus.TRAINING.value,
+        is_organic=False,
+        account_id=uuid4(),
+        hours_to_complete=4.0,
+        created_at=datetime(2026, 1, 1),
+    )
+    defaults.update(fields)
+    return GrpoRawTask(**defaults)
+
+
+class TestGrpoRoundTaskEvaluation:
+    """Round 3's GRPO task is scored per model: each row, the boss's included, is evaluated as soon as it trains and is never
+    held until the task's other rows are done. A GRPO task scored within its batch still waits for every row."""
+
+    @pytest.fixture
+    def rows(self, monkeypatch):
+        state = SimpleNamespace(training={}, pending=[], evaluating=[], launched=[])
+
+        async def training_status(task_id, _db):
+            return dict(state.training)
+
+        async def by_status(task_id, status, _db):
+            hotkeys = state.pending if status == "pending" else state.evaluating if status == "evaluating" else []
+            return [{"hotkey": hotkey} for hotkey in hotkeys]
+
+        async def evaluate(task, hotkeys, num_gpus, config):
+            state.launched.append(list(hotkeys))
+
+        monkeypatch.setattr(lifecycle_tasks.tournament_sql, "get_training_status_for_task", training_status)
+        monkeypatch.setattr(lifecycle_tasks.tasks_sql, "get_task_evaluations_by_status", by_status)
+        monkeypatch.setattr(lifecycle_tasks.tasks_sql, "update_task_evaluations_status", AsyncMock())
+        monkeypatch.setattr(lifecycle_tasks, "requeue_backing_off", lambda *_: False)
+        monkeypatch.setattr(lifecycle_tasks, "_evaluate_and_update_hotkeys", evaluate)
+        monkeypatch.setattr(lifecycle_tasks, "_finalize_task_status_from_evaluations", AsyncMock(return_value=False))
+        return state
+
+    async def test_the_bosss_row_is_evaluated_as_soon_as_it_trains_while_the_miners_still_train(self, rows):
+        rows.training = {EMISSION_BURN_HOTKEY: TrainingStatus.SUCCESS.value, "m1": TrainingStatus.TRAINING.value}
+        rows.pending = [EMISSION_BURN_HOTKEY]
+
+        await lifecycle_tasks._evaluate_pending_pairs_for_task(_grpo_task(field_rollouts="rollouts", field_sft="sft"), 1, CONFIG)
+
+        assert rows.launched == [[EMISSION_BURN_HOTKEY]]
+
+    async def test_each_miner_is_evaluated_when_it_trains_and_the_boss_is_not_evaluated_again(self, rows):
+        # the boss's row is already evaluated (not pending); one miner has trained, another is still training
+        rows.training = {
+            EMISSION_BURN_HOTKEY: TrainingStatus.SUCCESS.value,
+            "m1": TrainingStatus.SUCCESS.value,
+            "m2": TrainingStatus.TRAINING.value,
+        }
+        rows.pending = ["m1"]
+
+        await lifecycle_tasks._evaluate_pending_pairs_for_task(_grpo_task(field_rollouts="rollouts", field_sft="sft"), 1, CONFIG)
+
+        assert rows.launched == [["m1"]]
+
+    async def test_a_within_batch_grpo_task_still_waits_for_every_row_and_evaluates_them_together(self, rows):
+        rows.training = {"m1": TrainingStatus.SUCCESS.value, "m2": TrainingStatus.TRAINING.value}
+        rows.pending = ["m1"]
+        task = _grpo_task(model_id="org/grpo-model")
+
+        await lifecycle_tasks._evaluate_pending_pairs_for_task(task, 1, CONFIG)
+        assert rows.launched == []
+
+        rows.training["m2"] = TrainingStatus.SUCCESS.value
+        rows.pending = ["m1", "m2"]
+        await lifecycle_tasks._evaluate_pending_pairs_for_task(task, 1, CONFIG)
+        assert rows.launched == [["m1", "m2"]]

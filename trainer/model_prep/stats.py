@@ -5,7 +5,6 @@ Per-type stats for instruct, DPO, GRPO, and chat tasks.
 
 import math
 import random
-import re
 import time
 from collections import defaultdict
 from typing import Callable
@@ -39,6 +38,9 @@ from core.near_duplicate import LENGTH_SAMPLE_SEED
 from core.near_duplicate import LENGTH_SAMPLE_SIZE
 from core.near_duplicate import compute_near_duplicate_rate as _compute_near_duplicate_rate
 from trainer.model_prep.device_probes import run_quant_device_probes
+from trainer.model_prep.layer_groups import classify_layer
+from trainer.model_prep.reward_probe import baseline_reward_scores
+from trainer.model_prep.reward_probe import row_extra_data
 
 
 BPB_REFERENCE_MODEL = "gpt2"
@@ -56,6 +58,7 @@ CHAT_MESSAGES_COLUMN = "conversations"
 # Bits-per-byte runs a GPT-2 forward pass per text; 64 is plenty for a stable
 # byte-normalised cross-entropy estimate and keeps the probe cheap.
 BPB_SAMPLE_SIZE = 64
+REWARD_PROBE_SAMPLES = 10  # GRPO prompts the baseline reward probe completes and scores
 # Cap per-text length for the CPU-bound content stats so a handful of
 # pathologically long records (e.g. long-document datasets) can't blow up
 # model-prep time. Forward passes are separately capped at max_length=512.
@@ -249,49 +252,6 @@ def _count_unique_tokens(texts: list[str], tokenizer) -> int:
     for t in texts:
         unique.update(tokenizer(t, truncation=True, max_length=CONTENT_MAX_TOKENS)["input_ids"])
     return len(unique)
-
-
-# --- Layer type classification ---
-
-LAYER_TYPE_PATTERNS = {
-    "attention_qkv": [
-        r"\.q_proj\.", r"\.k_proj\.", r"\.v_proj\.", r"\.c_attn\.",
-        r"\.query\.", r"\.key\.", r"\.value\.", r"\.qkv\.", r"\.Wqkv\.",
-        r"\.query_key_value\.",
-    ],
-    "attention_output": [
-        r"\.o_proj\.", r"\.out_proj\.", r"\.attn\.c_proj\.",
-        r"self_attn.*\.dense\.", r"self_attention.*\.dense\.",
-    ],
-    "ffn_up": [
-        r"\.up_proj\.", r"\.gate_proj\.", r"\.c_fc\.", r"\.fc1\.",
-        r"\.wi\.", r"\.dense_h_to_4h\.", r"\.gate\.",
-        r"\.w1\.", r"\.w3\.",
-    ],
-    "ffn_down": [
-        r"\.down_proj\.", r"\.mlp\.c_proj\.", r"\.fc2\.",
-        r"\.wo\.", r"\.dense_4h_to_h\.", r"\.w2\.",
-    ],
-    "embedding": [
-        r"embed_tokens\.", r"\.wte\.", r"word_embeddings\.", r"embed_in\.",
-    ],
-    "unembedding": [
-        r"lm_head\.", r"embed_out\.",
-    ],
-    "layer_norm": [
-        r"layernorm", r"layer_norm", r"\.ln_", r"\.norm\.", r"rmsnorm",
-        r"\.ln_f\.", r"final_layer_norm",
-    ],
-}
-
-
-def classify_layer(name: str) -> str:
-    name_lower = name.lower()
-    for group, patterns in LAYER_TYPE_PATTERNS.items():
-        for pattern in patterns:
-            if re.search(pattern, name_lower):
-                return group
-    return "other"
 
 
 # --- Shared computations ---
@@ -655,35 +615,13 @@ def _compute_grpo_stats(
 
     base_dynamics = _compute_base_training_dynamics(model, tokenizer, prompts, device)
 
-    # Compute baseline reward scores
+    # Baseline reward scores on a few short completions; functions that take extra_data get each row's.
     reward_scores: dict[str, float] = {}
     if reward_functions:
-        completions = _generate_completions(model, tokenizer, prompts[:10], device)
-        for rf in reward_functions:
-            if isinstance(rf, dict):
-                func_code = rf.get("reward_func")
-            else:
-                func_code = rf.reward_func if hasattr(rf, "reward_func") else str(rf)
-            # Extract function name from source for clean keys
-            name_match = re.match(r"def\s+(\w+)", func_code.strip()) if func_code else None
-            fallback_name = name_match.group(1) if name_match else func_code[:30]
-            try:
-                namespace: dict = {}
-                exec(func_code, namespace)  # noqa: S102
-                callables = [
-                    (k, v) for k, v in namespace.items()
-                    if callable(v) and k != "__builtins__"
-                ]
-                if not callables:
-                    print(f"Warning: reward function code defined no callables: {func_code[:80]}", flush=True)
-                    reward_scores[fallback_name] = 0.0
-                    continue
-                func_name, func = callables[0]
-                scores = func(completions)
-                reward_scores[func_name] = float(np.mean(scores))
-            except Exception as exc:
-                print(f"Warning: reward function {fallback_name} failed: {exc}", flush=True)
-                reward_scores[fallback_name] = 0.0
+        completions = _generate_completions(model, tokenizer, prompts[:REWARD_PROBE_SAMPLES], device)
+        # prompts[i] is length_records[i]'s prompt, so the rows line up with the completions.
+        extra_data = [row_extra_data(record) for record in length_records[: len(completions)]]
+        reward_scores = baseline_reward_scores(reward_functions, completions, extra_data)
 
     training = GrpoTrainingDynamics(**base_dynamics, baseline_reward_scores=reward_scores)
 

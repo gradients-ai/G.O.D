@@ -1,6 +1,7 @@
 import hashlib
 import math
 from datetime import datetime
+from datetime import timezone
 from enum import Enum
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from core.constants.environments import TrainingStartPoint
 from core.constants.training import YARN_VALID_FACTORS
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import FileFormat
+from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import ImageTextPair
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.image_models import ImageModelType
@@ -25,11 +27,13 @@ from core.models.model_prep_models import BaselineStats
 from core.models.quant_artifact_models import QuantDecodedFile
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFreeformPenalty
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.scoring.constants import QUANT_BAR_CAP
+from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
 from validator.scoring.models import EnvironmentWeight
@@ -129,6 +133,9 @@ class GrpoRawTask(RawTask):
     file_format: FileFormat = FileFormat.HF
     task_type: TaskType = TaskType.GRPOTASK
     extra_column: str | None = None
+    field_rollouts: str | None = None
+    field_sft: str | None = None
+    system_prompt: str | None = None
     synthetic_data: str | None = None
 
     @model_validator(mode="after")
@@ -137,6 +144,47 @@ class GrpoRawTask(RawTask):
             if reward_function.func_hash is None:
                 reward_function.func_hash = hashlib.sha256(reward_function.reward_func.encode()).hexdigest()
         return self
+
+
+def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
+    """Whether a GRPO task can only be scored per model (evaluators/grpo_absolute.py), never by the within-batch evaluator.
+
+    True for a task whose train file carries rollouts or reference traces (the Affine GRPO task): it is built for the
+    per-model evaluator's image and settings, and cross-repo normalisation on the text image would score it wrongly.
+    Every GRPO dispatch entry point routes such a task to the absolute path whatever its caller asked for, and the
+    within-batch functions refuse it.
+    """
+    return bool(dataset_type.field_rollouts or dataset_type.field_sft)
+
+
+def is_absolutely_scored_grpo(task: RawTask) -> bool:
+    """Whether a task is a GRPO task scored per model (grpo_requires_absolute_scoring): its score is the mean reward in
+    [0, 1] and it stores a per-prompt vector with an eval-set fingerprint for every model."""
+    return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
+        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
+    )
+
+
+def evaluation_errors_are_never_the_miners(task: RawTask) -> bool:
+    """Whether an evaluation error on this task (anything but the evaluator's own RepoEvaluationFailed about a repo) is
+    always ours: re-queued, counted and finally held (validator/lifecycle/eval_infra_errors.py), never scored as the
+    miner's failure.
+
+    True for quant tasks and for GRPO tasks that require absolute scoring, whose evaluators report every task-level and
+    infrastructure problem as an evaluation error. Other evaluators can still report a miner's fault as an exception.
+    """
+    if task.task_type in QUANT_TASK_TYPES:
+        return True
+    return is_absolutely_scored_grpo(task)
+
+
+def refuse_within_batch_grpo(dataset_type: GrpoDatasetType) -> None:
+    """Raise when the within-batch GRPO evaluator is handed a task that requires absolute scoring."""
+    if grpo_requires_absolute_scoring(dataset_type):
+        raise ValueError(
+            "This GRPO task has rollout or SFT columns and requires absolute scoring "
+            "(evaluators/grpo_absolute.py on the GRPO evaluator image); the within-batch evaluator refuses it"
+        )
 
 
 class EnvRawTask(RawTask):
@@ -234,6 +282,69 @@ class ContinuousChunk(BaseModel):
     label: str
 
 
+class AffineGrpoBuildReport(BaseModel):
+    """The content service's report on one Affine GRPO build, by the names the service gives its counts. Task creation checks
+    the two required counts against floors; the rest are logged. Fields the service adds later are ignored, not refused."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    test_rows: int = Field(
+        ge=0, description="Eligible test pool: Affine's active pool prompts with answers, minus every prompt in the train file"
+    )
+    prompts_mixed_rewards: int = Field(ge=0, description="Train prompts whose rollouts have both passing and failing rewards")
+    batches_by_format: dict[str, int] = Field(default_factory=dict, description="Crowned Affine batches read, by format")
+    groups: int | None = None
+    groups_dropped: int | None = None
+    train_rows: int | None = None
+    train_rollouts: int | None = None
+    train_sft: int | None = None
+    test_candidates: int | None = None
+    test_excluded_withdrawn: int | None = None
+    test_excluded_in_train: int | None = None
+    builder_version: str | None = None
+
+
+class AffineGrpoBuild(BaseModel):
+    """One Affine GRPO build as GET_AFFINE_GRPO_DATA_ENDPOINT returns it.
+
+    The two urls are presigned and are kept out of the model's repr, so they never reach a log line by accident.
+    """
+
+    build_id: int
+    built_at: datetime = Field(description="When the service built this data; informational, a current build can be old")
+    checked_at: datetime = Field(
+        description="When the service's worker last confirmed this is still the newest build possible; built_at when fresh"
+    )
+    ds: str = Field(description="Label for the task's ds field, e.g. affine-grpo:r000200:b95:build17; never a url")
+    affine_round: str
+    n_batches: int = Field(ge=0)
+    train_s3_url: str = Field(min_length=1, repr=False)
+    test_s3_url: str = Field(min_length=1, repr=False)
+    train_sha256: str
+    test_sha256: str
+    report: AffineGrpoBuildReport
+
+    @field_validator("ds")
+    @classmethod
+    def ds_is_a_label(cls, v: str) -> str:
+        if not v or "://" in v:
+            raise ValueError("ds must be a non-empty label, not a url")
+        return v
+
+
+class AffineGrpoTaskBuild(BaseModel):
+    """The Affine GRPO build one task was created from, and whether it was stale (checked over
+    AFFINE_GRPO_MAX_CHECK_AGE_HOURS before creation). Recorded once per task; the urls are not kept."""
+
+    task_id: UUID
+    build_id: int
+    ds: str
+    built_at: datetime
+    checked_at: datetime
+    check_age_hours: float = Field(ge=0, description="Hours from checked_at to the task's creation")
+    stale: bool
+
+
 class QuantPreppedSplit(BaseModel):
     """An already-prepped instruct task's uploaded train and test JSON, in the standard column names.
 
@@ -252,21 +363,36 @@ class QuantFixedRawTask(QuantRawTask):
 
 
 class QuantFreeformRawTask(QuantRawTask):
-    # The penalty's three constants, as the excess over the reference (0.04, 0.08), pinned per task at
-    # creation so re-tuning the constants never moves an old task. bar_cap is the hard cap. NULL penalty_knee /
-    # penalty_curvature mean the cliff at bar_cap.
+    # The penalty's three constants, as the excess over the reference in the task's penalty_unit (0.04, 0.08: a fraction
+    # of the reference loss for ratio, nats per token for nats), pinned per task at creation so re-tuning the constants
+    # never moves an old task. bar_cap is the hard cap. NULL penalty_knee / penalty_curvature mean the cliff at bar_cap.
     bar_cap: float = QUANT_BAR_CAP
     penalty_knee: float | None = QUANT_PENALTY_KNEE
     penalty_curvature: float | None = QUANT_PENALTY_CURVATURE
+    penalty_unit: QuantPenaltyUnit = QuantPenaltyUnit.RATIO
     task_type: TaskType = TaskType.QUANTFREEFORMTASK
 
 
+def quant_penalty_unit_for(tournament_created_at: datetime) -> QuantPenaltyUnit:
+    """The unit a tournament's freeform tasks are set in: nats when the tournament was created on or after
+    QUANT_NATS_BUDGET_EFFECTIVE_FROM, ratio before. A naive timestamp is UTC."""
+    if tournament_created_at.tzinfo is None:
+        tournament_created_at = tournament_created_at.replace(tzinfo=timezone.utc)
+    return QuantPenaltyUnit.NATS if tournament_created_at >= QUANT_NATS_BUDGET_EFFECTIVE_FROM else QuantPenaltyUnit.RATIO
+
+
 def freeform_penalty_policy(task: QuantFreeformRawTask) -> QuantFreeformPenalty:
-    """The task's pinned penalty in ratio units; the cliff at bar_cap when the task carries no curvature."""
-    cap = 1 + task.bar_cap
+    """The task's pinned penalty in its own unit; the cliff at bar_cap when the task carries no curvature.
+
+    A ratio task's knee and cap are 1 + the pinned excess; a nats task's are the pinned excess itself.
+    """
+    base = 0.0 if task.penalty_unit == QuantPenaltyUnit.NATS else 1.0
+    cap = base + task.bar_cap
     if task.penalty_curvature is None or task.penalty_knee is None:
-        return QuantFreeformPenalty.cliff(cap)
-    return QuantFreeformPenalty(knee=1 + task.penalty_knee, curvature=task.penalty_curvature, cap=cap)
+        return QuantFreeformPenalty.cliff(cap, unit=task.penalty_unit)
+    return QuantFreeformPenalty(
+        knee=base + task.penalty_knee, curvature=task.penalty_curvature, cap=cap, unit=task.penalty_unit
+    )
 
 
 # The statuses of a task that has left data prep and can still be handed to miners. A compression task in one of them always has
@@ -395,15 +521,17 @@ class ScorecardBytes(BaseModel):
 
 
 class ScorecardQuality(BaseModel):
-    """Non-finite floats are null; a scored fail carries test_loss null and quant_failure set."""
+    """Non-finite floats are null; a scored fail carries test_loss null and quant_failure set.
+    excess_nats is test_loss - reference_loss, the extra loss in nats per token."""
 
     test_loss: float | None = None
     reference_loss: float | None = None
     ratio: float | None = None
+    excess_nats: float | None = None
     passed_bar: bool | None = None
     quant_failure: str | None = None
 
-    @field_validator("test_loss", "reference_loss", "ratio", mode="after")
+    @field_validator("test_loss", "reference_loss", "ratio", "excess_nats", mode="after")
     @classmethod
     def _non_finite_is_null(cls, value: float | None) -> float | None:
         return _finite_or_none(value)

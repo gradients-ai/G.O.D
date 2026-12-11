@@ -29,6 +29,8 @@ from core.models.image_models import FLUX_T5_ARTIFACT
 from core.models.image_models import FLUX_VAE_ARTIFACT
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
+from core.models.model_prep_models import AUGMENTATION_VERSION_SINGLE
+from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import BaselineStats
 from core.models.payload_models import ModelPrepResponse
 from core.models.payload_models import TrainerProxyRequest
@@ -496,12 +498,27 @@ def run_downloader_container(
                 logger.warning(f"Failed to remove container {container_name}: {cleanup_err}", extra=log_labels)
 
 
+def _augmentation_command(config: AugmentationConfig) -> list[str]:
+    """Model-prep arguments for an augmentation config: separate flags for version 1, JSON for later versions.
+
+    Every model-prep image accepts the version 1 flags.
+    """
+    if config.version == AUGMENTATION_VERSION_SINGLE:
+        return [
+            "--aug-type", config.aug_type.value,
+            "--scope", config.scope.value,
+            "--seed", str(config.seed),
+            "--intensity", str(config.intensity),
+        ]
+    return ["--augmentation-config", config.model_dump_json()]
+
+
 def run_model_prep_container(
     task_id: str,
     model_id: str,
     training_data_url: str,
     task_type: TaskType = TaskType.INSTRUCTTEXTTASK,
-    augmentation_config=None,
+    augmentation_config: AugmentationConfig | None = None,
     gpu_ids: list[int] = [0],
     reward_functions=None,
     log_labels: dict[str, str] | None = None,
@@ -537,12 +554,7 @@ def run_model_prep_container(
     ]
 
     if augmentation_config is not None:
-        command += [
-            "--aug-type", augmentation_config.aug_type.value,
-            "--scope", augmentation_config.scope.value,
-            "--seed", str(augmentation_config.seed),
-            "--intensity", str(augmentation_config.intensity),
-        ]
+        command += _augmentation_command(augmentation_config)
 
     if reward_functions:
         reward_functions_payload = [

@@ -30,6 +30,11 @@ class GrpoDatasetType(BaseModel):
     field_prompt: str | None = None
     reward_functions: list[RewardFunction] | None = Field(default_factory=list)
     extra_column: str | None = None
+    field_rollouts: str | None = Field(
+        default=None, description="Train column of pre-generated rollouts: a list of {output, reward, ...} per row"
+    )
+    field_sft: str | None = Field(default=None, description="Train column of reference traces: a list of {output, ...} per row")
+    system_prompt: str | None = Field(default=None, description="System message placed before each prompt at generation")
 
 
 class EnvironmentDatasetType(BaseModel):

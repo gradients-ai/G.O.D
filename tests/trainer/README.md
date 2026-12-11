@@ -13,6 +13,7 @@ Tests for the trainer service: job runtime, containers, cleanup, model prep and 
 | `test_dataset_and_anonymizer_flow.py` | Requested-dataset whitelist validation, field propagation and model anonymisation. |
 | `test_downloader_image_cache.py` | Image-model cache classification, validation and atomic replacement, without network. |
 | `test_gpu_blacklist.py` | Withdrawn GPUs stay out of availability and job starts for the life of the process. |
+| `test_model_prep_augmentation_args.py` | Model-prep container arguments for version 1 and version 2 augmentation configs. |
 | `test_gpu_dcgm.py` | Parsing of `dcgmi health` output. |
 | `test_gpu_health.py` | NVML fallback checks: ECC, NVLink and Xid. |
 | `test_gpu_monitor_startup.py` | The GPU monitor starts with the trainer app. |
@@ -36,7 +37,7 @@ Tests for the trainer service: job runtime, containers, cleanup, model prep and 
 | `test_telemetry_vector_handler.py` | The Vector log handler never raises when its sink is absent. |
 | `test_trainer_cleanup_scope.py` | Stale-container cleanup removes only the trainer's prefixed containers. |
 | `test_trainer_env_load_order.py` | `.trainer.env` is loaded before settings are read, and the process environment wins. |
-| `test_trainer_get_task_type.py` | Task-type routing for text, image and compression requests. |
+| `test_trainer_get_task_type.py` | Task-type routing for text, image and compression requests, including a GRPO dataset type with rollout fields. |
 | `test_uploader_tokenizer_sanitize.py` | The uploader pushes outputs with a loadable tokenizer config. |
 | `test_uploader_verbatim.py` | `UPLOAD_VERBATIM=1` uploads the root unpatched. Without it, subfolder detection and patching run. |
 
