@@ -81,7 +81,7 @@ The image tournament has no seed tasks: the boss trains each round's task in the
 
 1. **Binding.** The compression tournament binds to one text tournament ([Sources](#sources)). Until one qualifies it waits.
 2. **Seeds.** When the first round is created, the seven compression seeds are created. Each is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
-3. **Round 1.** A freeform task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
+3. **Round 1.** A fixed mixed-precision task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
 4. **Entry gates.** As in the text flow, before round 2 is built.
 5. **Round 2.** A fixed task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
 6. **Round 3.** A freeform task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
@@ -304,7 +304,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- Each fixed-track slot of a compression tournament (round 2 and the two fixed boss-round tasks, `QUANT_FIXED_FORMAT_SLOTS`) takes the format at its position in a sequence seeded by the tournament: `LAUNCH_QUANT_FORMATS` shuffled, reshuffled once every format has been used. No format repeats within a tournament until all have been drawn, the three slots together hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit), and a redraw of a slot gets the same format.
+- Each fixed-track slot of a compression tournament takes its format from draws seeded by the tournament (`quant_slot_format`), so a redraw of a slot gets the same format. Round 1 is mixed precision with the first budget of `QuantMixedFormat` shuffled. Round 2 and the boss round's round-3 fixed task (the first two of `QUANT_FIXED_FORMAT_SLOTS`) take the first two formats of `LAUNCH_QUANT_FORMATS` shuffled, which hold one 2-bit and one 3-bit format. The boss round's continuous-model fixed task is mixed precision on the second budget with probability `QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY`, else the third format. No format or budget repeats within a tournament.
 
 </details>
 
