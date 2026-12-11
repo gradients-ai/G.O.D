@@ -19,11 +19,22 @@ rewrites a v4 config on save (rope_theta and rope_scaling into rope_parameters, 
 null pad_token_id), so a raw diff would fail honest saves. Resolved, a faithful save
 equals its input except for CONFIG_KEYS_FREE_TO_DIFFER.
 
+Mixed precision (QuantMixedSpec) relaxes the one-group rule: any number of groups, each in one of the spec's layer
+formats with bf16 activations. Every group targets "Linear" (at most one group: the default), exact module names or
+"re:" patterns (re.match, as vLLM matches them). A layer takes the one group whose name or pattern matches it, else
+the "Linear" group; a layer two groups name, or none and no "Linear" group, fails (mixed_layer_formats). The
+validator checks the resolved formats against the shard headers before any GPU is spent.
+
 Pure Python so it runs on CPU against parsed config dicts.
 """
 
+import re
+from collections.abc import Iterable
+
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import QuantMixedSpec
+from core.models.quant_models import QuantTaskSpec
 
 
 COMPRESSED_TENSORS_METHOD = "compressed-tensors"
@@ -42,6 +53,9 @@ ACCEPTED_SCALE_DTYPES = (None, "torch.bfloat16")
 #   in-memory dtype.
 CONFIG_KEYS_FREE_TO_DIFFER = frozenset({"quantization_config", "transformers_version", "_name_or_path", "dtype", "torch_dtype"})
 DRIFT_VALUE_MAX_CHARS = 80
+LINEAR_TARGET = "Linear"
+REGEX_TARGET_PREFIX = "re:"
+MAX_REPORTED_LAYERS = 3
 
 
 def _mismatch(where: str, actual: dict, expected: dict) -> str | None:
@@ -99,13 +113,13 @@ def _config_group_failure(name: str, group: dict, spec: QuantFixedSpec) -> str |
     )
 
 
-def quant_config_failure(config: object, spec: QuantFixedSpec) -> str | None:
-    """Why parsed config.json does not describe a spec checkpoint, or None when it does."""
+def _top_level_failure(config: object) -> tuple[str | None, dict]:
+    """Why the parts shared by every fixed-track config are wrong (None when right), and its config_groups."""
     if not isinstance(config, dict):
-        return "config.json is not a JSON object"
+        return "config.json is not a JSON object", {}
     quant_config = config.get("quantization_config")
     if not isinstance(quant_config, dict):
-        return "config.json has no quantization_config"
+        return "config.json has no quantization_config", {}
     expected = {
         "quant_method": COMPRESSED_TENSORS_METHOD,
         "format": PACK_QUANTIZED_FORMAT,
@@ -114,17 +128,137 @@ def quant_config_failure(config: object, spec: QuantFixedSpec) -> str | None:
     }
     failure = _mismatch("quantization_config", quant_config, expected)
     if failure is not None:
-        return failure
+        return failure, {}
     for extra in ("sparsity_config", "transform_config"):
         if quant_config.get(extra):
-            return f"quantization_config.{extra} must be empty"
+            return f"quantization_config.{extra} must be empty", {}
     groups = quant_config.get("config_groups")
-    if not isinstance(groups, dict) or len(groups) != 1:
+    if not isinstance(groups, dict) or not groups:
+        return "quantization_config.config_groups must hold at least one group", {}
+    for name, group in groups.items():
+        if not isinstance(group, dict):
+            return f"config_groups.{name} is not an object", {}
+    return None, groups
+
+
+def quant_config_failure(config: object, spec: QuantTaskSpec) -> str | None:
+    """Why parsed config.json does not describe a spec checkpoint, or None when it does. For mixed precision this checks
+    every group but not which layers they cover (mixed_layer_formats)."""
+    failure, groups = _top_level_failure(config)
+    if failure is not None:
+        return failure
+    if isinstance(spec, QuantMixedSpec):
+        failure, _ = _mixed_groups(groups, spec)
+        return failure
+    if len(groups) != 1:
         return "quantization_config.config_groups must hold exactly one group"
     ((name, group),) = groups.items()
-    if not isinstance(group, dict):
-        return f"config_groups.{name} is not an object"
     return _config_group_failure(name, group, spec)
+
+
+def _group_format(where: str, group: dict, spec: QuantMixedSpec) -> tuple[str | None, QuantFixedSpec | None]:
+    """The layer format a mixed-precision group states, or why it states none the spec allows."""
+    weights = group.get("weights")
+    if not isinstance(weights, dict):
+        return f"{where}.weights is missing", None
+    try:
+        layer_format = QuantFixedSpec(
+            weight_bits=weights.get("num_bits"),
+            activation=spec.activation,
+            group_size=weights.get("group_size"),
+            symmetric=weights.get("symmetric"),
+        )
+    except ValueError:
+        return f"{where}.weights is not an int format with num_bits, group_size and symmetric", None
+    if not spec.allows(layer_format):
+        return f"{where}.weights is {layer_format.name}, not a {spec.name} layer format", None
+    return _config_group_failure(where.removeprefix("config_groups."), group, layer_format), layer_format
+
+
+def _target_failure(where: str, targets: object) -> str | None:
+    if not isinstance(targets, list) or not targets or not all(isinstance(target, str) and target for target in targets):
+        return f"{where}.targets must be a non-empty list of strings"
+    for target in targets:
+        if target.startswith(REGEX_TARGET_PREFIX):
+            try:
+                re.compile(target[len(REGEX_TARGET_PREFIX) :])
+            except re.error as e:
+                return f"{where}.targets pattern {target!r} does not compile: {e}"
+    return None
+
+
+def _mixed_groups(groups: dict, spec: QuantMixedSpec) -> tuple[str | None, list[tuple[list[str], QuantFixedSpec]]]:
+    """Each group's targets and layer format, or why a group is not allowed."""
+    resolved: list[tuple[list[str], QuantFixedSpec]] = []
+    for name, group in groups.items():
+        where = f"config_groups.{name}"
+        targets = group.get("targets")
+        failure = _target_failure(where, targets)
+        if failure is not None:
+            return failure, []
+        # A group's own check holds its targets to ["Linear"]; mixed precision checks them here instead.
+        failure, layer_format = _group_format(where, {**group, "targets": QUANTISED_TARGETS}, spec)
+        if failure is not None:
+            return failure, []
+        resolved.append((targets, layer_format))
+    if sum(LINEAR_TARGET in targets for targets, _ in resolved) > 1:
+        return f"only one config group may target {LINEAR_TARGET!r}", []
+    return None, resolved
+
+
+def _names(target: str, module: str) -> bool:
+    if target.startswith(REGEX_TARGET_PREFIX):
+        return re.match(target[len(REGEX_TARGET_PREFIX) :], module) is not None
+    return target == module
+
+
+def mixed_layer_formats(
+    config: object, spec: QuantMixedSpec, modules: Iterable[str]
+) -> tuple[str | None, dict[str, QuantFixedSpec]]:
+    """The layer format config.json gives each of modules (quantised Linear prefixes, unfused), or why it cannot."""
+    failure, groups = _top_level_failure(config)
+    if failure is not None:
+        return failure, {}
+    failure, resolved = _mixed_groups(groups, spec)
+    if failure is not None:
+        return failure, {}
+    modules = list(modules)
+    known = set(modules)
+    for targets, _ in resolved:
+        for target in targets:
+            if target != LINEAR_TARGET and not target.startswith(REGEX_TARGET_PREFIX) and target not in known:
+                return f"target {target!r} is not {LINEAR_TARGET!r}, a 're:' pattern or a quantised layer name", {}
+    default = next((layer_format for targets, layer_format in resolved if LINEAR_TARGET in targets), None)
+    formats: dict[str, QuantFixedSpec] = {}
+    uncovered: list[str] = []
+    for module in modules:
+        named = [
+            layer_format
+            for targets, layer_format in resolved
+            if any(_names(target, module) for target in targets if target != LINEAR_TARGET)
+        ]
+        if len(named) > 1:
+            return f"{module} is named by {len(named)} config groups; name each layer in at most one", {}
+        layer_format = named[0] if named else default
+        if layer_format is None:
+            uncovered.append(module)
+        else:
+            formats[module] = layer_format
+    if uncovered:
+        return f"{len(uncovered)} layers are in no config group, e.g. {uncovered[:MAX_REPORTED_LAYERS]}", {}
+    return None, formats
+
+
+def mixed_config_mismatch(config_formats: dict[str, QuantFixedSpec], stored_formats: dict[str, QuantFixedSpec]) -> str | None:
+    """Where the formats config.json states differ from the formats the weights are stored in, or None."""
+    differing = sorted(name for name in stored_formats if config_formats.get(name) != stored_formats[name])
+    if not differing:
+        return None
+    shown = ", ".join(
+        f"{name} config {config_formats[name].name if name in config_formats else None} weights {stored_formats[name].name}"
+        for name in differing[:MAX_REPORTED_LAYERS]
+    )
+    return f"config does not match the weights in {len(differing)} layers: {shown}"
 
 
 def _shown(value: object) -> str:

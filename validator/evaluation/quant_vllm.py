@@ -14,6 +14,7 @@ safetensors only, and the repo's generation_config.json supplies no sampling def
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import validator.evaluation.constants as vcst
@@ -32,6 +33,9 @@ from vllm.transformers_utils.config import get_config
 
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantMixedSpec
+from core.models.quant_models import QuantTaskSpec
+from validator.evaluation.quant_config_check import mixed_layer_formats
 from validator.evaluation.quant_loss import QuantKernelMismatch
 from validator.evaluation.quant_loss import assert_expected_kernels
 
@@ -181,16 +185,62 @@ def assert_layers_match(layers: dict[str, QuantLinearLayer], spec: QuantFixedSpe
     assert_expected_kernels(kernel_classes(layers), expected_kernels)
 
 
-def checked_kernel_classes(llm: LLM, spec: QuantFixedSpec | None, expected_kernels: frozenset[str] | None) -> dict[str, str]:
+def unfused_names(name: str) -> list[str]:
+    """The checkpoint layers vLLM loaded into module name: its shards for a fused layer (qkv_proj, gate_up_proj)."""
+    parent, _, leaf = name.rpartition(".")
+    shards = vcst.QUANT_FUSED_LINEAR_SHARDS.get(leaf)
+    return [name] if shards is None else [f"{parent}.{shard}" for shard in shards]
+
+
+def assert_mixed_layers_match(layers: dict[str, QuantLinearLayer], spec: QuantMixedSpec, config: object) -> None:
+    """Every linear layer must be loaded in the format config.json gives it (shared by all shards of a fused layer), that
+    format must be one of the spec's, and its kernel one of QUANT_MIXED_EXPECTED_KERNEL_CLASSES for its bit-width. The
+    bits budget is checked on the shard headers before the eval (quant_structure.check_mixed_submission)."""
+    failure, config_formats = mixed_layer_formats(config, spec, [shard for name in layers for shard in unfused_names(name)])
+    if failure is not None:
+        raise QuantKernelMismatch(f"quantization_config: {failure}")
+    offenders = []
+    for name, layer in layers.items():
+        expected = {config_formats[shard] for shard in unfused_names(name)}
+        if len(expected) != 1:
+            offenders.append((name, f"shards configured as {sorted(f.name for f in expected)}"))
+            continue
+        (layer_format,) = expected
+        reason = _layer_mismatch(layer, layer_format)
+        if reason is None and layer.kernel not in vcst.QUANT_MIXED_EXPECTED_KERNEL_CLASSES[layer_format.weight_bits]:
+            reason = f"{layer_format.name} ran kernel {layer.kernel}"
+        if reason is not None:
+            offenders.append((name, reason))
+    if offenders:
+        raise QuantKernelMismatch(
+            f"{len(offenders)} of {len(layers)} linear layers are not as configured for {spec.name}: "
+            f"{offenders[:_MAX_REPORTED_OFFENDERS]}"
+        )
+
+
+def checked_kernel_classes(
+    llm: LLM,
+    spec: QuantTaskSpec | None,
+    expected_kernels: frozenset[str] | None,
+    config_loader: Callable[[], object] | None = None,
+) -> dict[str, str]:
     """Kernel class per quantised layer. On the fixed track (spec given) raises QuantKernelMismatch
-    unless every linear layer matches spec and expected_kernels; the freeform track only reports."""
+    unless every linear layer matches spec and expected_kernels, or, in mixed precision, the format config_loader's
+    config.json gives it; the freeform track only reports."""
     layers = collect_linear_layers(llm)
-    if spec is not None:
+    if isinstance(spec, QuantMixedSpec):
+        if config_loader is None:
+            raise ValueError("the mixed-precision layer check needs the submission's config.json")
+        assert_mixed_layers_match(layers, spec, config_loader())
+    elif spec is not None:
         assert_layers_match(layers, spec, expected_kernels)
     return kernel_classes(layers)
 
 
-def expected_kernels_for(spec: QuantFixedSpec) -> frozenset[str]:
+def expected_kernels_for(spec: QuantTaskSpec) -> frozenset[str]:
+    """The kernels a spec's layers may run; for mixed precision, those of every allowed bit-width."""
+    if isinstance(spec, QuantMixedSpec):
+        return frozenset().union(*(vcst.QUANT_MIXED_EXPECTED_KERNEL_CLASSES[bits] for bits in spec.weight_bits))
     for quant_format in QuantFormat:
         if quant_format.spec() == spec:
             return vcst.QUANT_EXPECTED_KERNEL_CLASSES[quant_format]
