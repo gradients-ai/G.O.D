@@ -128,6 +128,8 @@ from validator.tournament.participants import get_pre_boss_knockout_loser
 from validator.tournament.quant_sources import bind_quant_source_tournament
 from validator.tournament.registration_lint import RegistrationLintFailed
 from validator.tournament.registration_lint import check_registration_lint
+from validator.tournament.repo_uploader import backup_participant_repository_privately
+from validator.tournament.repo_uploader import publish_participant_repository
 from validator.tournament.repo_uploader import upload_tournament_participant_repository
 from validator.tournament.reports import generate_diff_report_and_notify_tournament_completed
 from validator.tournament.round_results import CrownEvaluationFault
@@ -1074,8 +1076,8 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
                 except Exception as e:
                     logger.error(f"Error creating benchmark tasks for tournament winner {winner}: {str(e)}")
 
-            # The winner's repository is uploaded only once the tournament is marked completed
-            # (upload_completed_tournament_winner).
+            # The winner's repository is copied privately now (backup_decided_tournament_winner, from the scheduler
+            # loop) and made public only once the tournament is marked completed (upload_completed_tournament_winner).
             await _publish_boss_round_decoded(tournament, config, psql_db)
 
             challenger_repo = diff_candidate.training_repo if diff_candidate else None
@@ -2639,6 +2641,7 @@ async def check_and_start_tournament(tournament_type: TournamentType, psql_db: P
     with LogContext(tournament_type=tournament_type.value):
         # Before anything else, so the next tournament's boss is seeded from the uploaded repository.
         await upload_completed_tournament_winner(tournament_type, psql_db, config)
+        await backup_decided_tournament_winner(tournament_type, psql_db, config)
 
         # Check if there's already an active tournament of this type
         active_tournament = await get_active_tournament(psql_db, tournament_type)
@@ -2810,13 +2813,58 @@ def _calculate_next_tournament_start_time(last_created_at: datetime, tournament_
 
 
 _winner_upload_attempted_at: dict[str, datetime] = {}
+_winner_backup_attempted_at: dict[str, datetime] = {}
+_winner_backed_up: set[str] = set()
+
+
+async def backup_decided_tournament_winner(tournament_type: TournamentType, psql_db: PSQLDB, config: Config) -> None:
+    """Copy the winner's repository of the active tournament privately as soon as the winner is decided.
+
+    The tournament stays active until a human completes it; a miner can delete their repo in the meantime. The private
+    copy is made public on completion (upload_completed_tournament_winner). The boss keeping its crown needs no copy:
+    its repo is already ours. A failed copy is retried at most every WINNER_UPLOAD_RETRY_INTERVAL seconds. Never raises.
+    """
+    try:
+        tournament = await get_active_tournament(psql_db, tournament_type)
+        if not tournament or not tournament.winner_hotkey or tournament.winner_hotkey == EMISSION_BURN_HOTKEY:
+            return
+        key = f"{tournament.tournament_id}:{tournament.winner_hotkey}"
+        if key in _winner_backed_up:
+            return
+        now = datetime.now(timezone.utc)
+        last_attempt = _winner_backup_attempted_at.get(key)
+        if last_attempt and (now - last_attempt).total_seconds() < t_cst.WINNER_UPLOAD_RETRY_INTERVAL:
+            return
+        winner = await get_tournament_participant(tournament.tournament_id, tournament.winner_hotkey, psql_db)
+        if not winner or winner.backup_repo or not winner.training_repo:
+            return
+        _winner_backup_attempted_at[key] = now
+        logger.info(f"Winner of {tournament.tournament_id} is decided; backing up {winner.hotkey}'s repository privately")
+        url = await backup_participant_repository_privately(
+            tournament_id=tournament.tournament_id,
+            tournament_type=tournament.tournament_type,
+            participant_hotkey=winner.hotkey,
+            training_repo=winner.training_repo,
+            commit_hash=winner.training_commit_hash or "",
+            config=config,
+            position=1,
+            participant_github_token=winner.github_token,
+        )
+        if url:
+            _winner_backed_up.add(key)
+        else:
+            logger.warning(f"Private backup of the winner of {tournament.tournament_id} failed; will retry")
+    except Exception as e:
+        logger.error(f"Private winner backup for {tournament_type.value} failed: {type(e).__name__}: {e}", exc_info=True)
 
 
 async def upload_completed_tournament_winner(tournament_type: TournamentType, psql_db: PSQLDB, config: Config) -> None:
     """Upload the winner's repository of the latest completed tournament of a type, once it is marked completed.
 
-    Completion is a manual step, so the winner's code stays private until then. Idempotent: a winner whose backup_repo is
-    set is skipped. A failed upload is retried at most every WINNER_UPLOAD_RETRY_INTERVAL seconds. Never raises.
+    Completion is a manual step, so the winner's code stays private until then: the private copy made by
+    backup_decided_tournament_winner is made public, or the repository is uploaded now if there is none.
+    Idempotent: a winner whose backup_repo is set is skipped. A failed upload is retried at most every
+    WINNER_UPLOAD_RETRY_INTERVAL seconds. Never raises.
     """
     try:
         tournament = await get_latest_completed_tournament(psql_db, tournament_type)
@@ -2849,7 +2897,14 @@ async def upload_participant_repository(
         logger.warning(f"No training repository found for participant {hotkey}")
         return None
 
-    backup_repo_url = await upload_tournament_participant_repository(
+    # The private copy made when the winner was decided, if any; otherwise upload from the miner's repo now.
+    backup_repo_url = await publish_participant_repository(
+        tournament_id=tournament_id,
+        tournament_type=tournament_type,
+        participant_hotkey=hotkey,
+        config=config,
+        position=position,
+    ) or await upload_tournament_participant_repository(
         tournament_id=tournament_id,
         tournament_type=tournament_type,
         participant_hotkey=hotkey,

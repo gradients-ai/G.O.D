@@ -38,7 +38,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
 | `repo_diff_report.py` | Repository diff report for a completed tournament. |
 | `repo_diff_report_config.json` | Diff report configuration. |
-| `repo_uploader.py` | Publishes the winning repository. |
+| `repo_uploader.py` | Copies the winning repository into a private repo in our org once the winner is decided, and makes it public when the tournament is marked completed. |
 | `reports.py` | Tournament report generation. |
 | `round_results.py` | Round standings, advancement, head-to-heads against the boss, third place. |
 | `runner.py` | Tournament loop runner. |

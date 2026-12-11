@@ -88,3 +88,31 @@ async def test_the_scheduler_uploads_before_deciding_on_a_new_tournament(seams, 
     await tm.check_and_start_tournament(TournamentType.TEXT, None, None)
 
     seams.assert_awaited_once()
+
+
+async def test_completion_publishes_the_private_backup_instead_of_uploading(monkeypatch):
+    publish = AsyncMock(return_value="https://github.com/org/backup.git")
+    upload = AsyncMock(return_value="https://github.com/org/other.git")
+    store = AsyncMock()
+    monkeypatch.setattr(tm, "get_tournament_participant", AsyncMock(return_value=_winner()))
+    monkeypatch.setattr(tm, "publish_participant_repository", publish)
+    monkeypatch.setattr(tm, "upload_tournament_participant_repository", upload)
+    monkeypatch.setattr(tm, "update_tournament_participant_backup_repo", store)
+
+    url = await tm.upload_participant_repository(TID, TournamentType.TEXT, EMISSION_BURN_HOTKEY, 1, None, None)
+
+    assert url == "https://github.com/org/backup.git"
+    upload.assert_not_awaited()
+    store.assert_awaited_once_with(TID, EMISSION_BURN_HOTKEY, "https://github.com/org/backup.git", None)
+
+
+async def test_completion_without_a_private_backup_uploads_from_the_miner(monkeypatch):
+    upload = AsyncMock(return_value="https://github.com/org/backup.git")
+    monkeypatch.setattr(tm, "get_tournament_participant", AsyncMock(return_value=_winner()))
+    monkeypatch.setattr(tm, "publish_participant_repository", AsyncMock(return_value=None))
+    monkeypatch.setattr(tm, "upload_tournament_participant_repository", upload)
+    monkeypatch.setattr(tm, "update_tournament_participant_backup_repo", AsyncMock())
+
+    assert await tm.upload_participant_repository(TID, TournamentType.TEXT, EMISSION_BURN_HOTKEY, 1, None, None)
+
+    upload.assert_awaited_once()

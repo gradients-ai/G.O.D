@@ -313,6 +313,7 @@ class TestHooks:
         state = SimpleNamespace(schedule=MagicMock(), backup=AsyncMock(return_value="https://github.com/o/backup"))
         monkeypatch.setattr(tm, "schedule_freeform_release", state.schedule)
         monkeypatch.setattr(tm, "upload_tournament_participant_repository", state.backup)
+        monkeypatch.setattr(tm, "publish_participant_repository", AsyncMock(return_value=None))
         monkeypatch.setattr(tm, "get_tournament_participant", AsyncMock(return_value=_participant()))
         monkeypatch.setattr(tm, "update_tournament_participant_backup_repo", AsyncMock())
         return state
@@ -322,6 +323,16 @@ class TestHooks:
         result = await tm.upload_participant_repository(TOURNAMENT_ID, TournamentType.QUANT, HOTKEY, 1, config, "db")
 
         assert result == "https://github.com/o/backup"
+        hooks.schedule.assert_called_once_with(TOURNAMENT_ID, HOTKEY, config, "db")
+
+    async def test_release_is_scheduled_after_the_private_copy_is_made_public(self, hooks, monkeypatch) -> None:
+        monkeypatch.setattr(tm, "publish_participant_repository", AsyncMock(return_value="https://github.com/o/private"))
+        config = SimpleNamespace()
+
+        result = await tm.upload_participant_repository(TOURNAMENT_ID, TournamentType.QUANT, HOTKEY, 1, config, "db")
+
+        assert result == "https://github.com/o/private"
+        hooks.backup.assert_not_awaited()
         hooks.schedule.assert_called_once_with(TOURNAMENT_ID, HOTKEY, config, "db")
 
     async def test_no_release_when_the_push_fails(self, hooks) -> None:
@@ -385,6 +396,7 @@ class TestBackgroundExecution:
     def hooks(self, monkeypatch):
         state = SimpleNamespace(backup=AsyncMock(return_value="https://github.com/o/backup"))
         monkeypatch.setattr(tm, "upload_tournament_participant_repository", state.backup)
+        monkeypatch.setattr(tm, "publish_participant_repository", AsyncMock(return_value=None))
         monkeypatch.setattr(tm, "get_tournament_participant", AsyncMock(return_value=_participant()))
         monkeypatch.setattr(tm, "update_tournament_participant_backup_repo", AsyncMock())
         return state
