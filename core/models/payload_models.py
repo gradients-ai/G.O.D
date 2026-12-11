@@ -34,10 +34,10 @@ from core.models.quant_artifact_models import QuantDecodeResult
 from core.models.quant_models import QuantCalibrationReference
 from core.models.quant_models import QuantCalibrationRequest
 from core.models.quant_models import QuantEvalGpu
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFreeformRule
 from core.models.quant_models import QuantReferenceScore
 from core.models.quant_models import QuantTarget
+from core.models.quant_models import QuantTaskSpec
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import MinerTaskResult
@@ -85,7 +85,9 @@ class TrainRequestQuant(TrainRequest):
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType
     file_format: FileFormat
     task_type: TaskType
-    quant_spec: QuantFixedSpec | None = Field(None, description="Required format for fixed-track tasks; None for freeform")
+    quant_spec: QuantTaskSpec | None = Field(
+        None, description="Fixed track only: one format for all layers, or mixed precision under a bits budget; None for freeform"
+    )
     decode: QuantDecodeRequest | None = Field(
         None, description="Freeform only: decode the uploaded artifact on the trainer; None skips the decode"
     )
@@ -746,7 +748,7 @@ class QuantFixedTaskDetails(TaskDetails):
 
     task_type: TaskType = TaskType.QUANTFIXEDTASK
     base_model_repository: str
-    quant_spec: QuantFixedSpec
+    quant_spec: QuantTaskSpec
 
     model_config = ConfigDict(protected_namespaces=())
 

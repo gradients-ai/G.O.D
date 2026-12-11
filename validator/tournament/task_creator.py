@@ -11,7 +11,7 @@ from core.logging import get_logger
 from core.logging import redact_url_queries
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
-from core.models.quant_models import QuantFormat
+from core.models.quant_models import AnyQuantFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -48,6 +48,7 @@ from validator.tasks.synthetics.scheduler import create_synthetic_dpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_grpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_instruct_text_task
 from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
+from validator.tasks.synthetics.scheduler import draw_quant_mixed_format_without_replacement
 from validator.tasks.synthetics.scheduler import recreate_chained_quant_task
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import constants as t_cst
@@ -1634,14 +1635,27 @@ async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: s
     return [task]
 
 
-def quant_slot_format(tournament_id: str, slot: QuantSourceSlot) -> QuantFormat:
-    """The fixed format of a fixed-track slot of a quant tournament: its position in QUANT_FIXED_FORMAT_SLOTS picks the
-    format from the tournament's draw sequence, so formats do not repeat within a tournament until all have been used, and
-    those slots together hold every weight bit-width on the list."""
+def boss_continuous_fixed_is_mixed(tournament_id: str) -> bool:
+    """Whether the boss round's continuous-model fixed task of a quant tournament is mixed precision: a coin seeded by the
+    tournament, so every validator, restart and replacement agrees."""
+    coin = random.Random(f"{tournament_id}:boss_continuous_fixed_mixed").random()
+    return coin < t_cst.QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY
+
+
+def quant_slot_format(tournament_id: str, slot: QuantSourceSlot) -> AnyQuantFormat:
+    """The format of a fixed-track slot of a quant tournament.
+
+    Round 1 is mixed precision with the first budget of the tournament's budget draw; the boss round's continuous-model task
+    is mixed with the second budget when boss_continuous_fixed_is_mixed. Every other fixed slot (and the continuous-model one
+    when it is not mixed) takes the format at its position in QUANT_FIXED_FORMAT_SLOTS from the tournament's format draw, so
+    formats do not repeat within a tournament until all have been used, and round 2 and the boss round's round-3 task hold
+    one 2-bit and one 3-bit format."""
+    if slot == QuantSourceSlot.R1:
+        return draw_quant_mixed_format_without_replacement(tournament_id, 0)
+    if slot == QuantSourceSlot.BOSS_CONTINUOUS_FIXED and boss_continuous_fixed_is_mixed(tournament_id):
+        return draw_quant_mixed_format_without_replacement(tournament_id, 1)
     slots = t_cst.QUANT_FIXED_FORMAT_SLOTS + t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS
-    return draw_quant_format_without_replacement(
-        tournament_id, slots.index(slot), covering=len(t_cst.QUANT_FIXED_FORMAT_SLOTS)
-    )
+    return draw_quant_format_without_replacement(tournament_id, slots.index(slot), covering=t_cst.QUANT_FORMAT_COVERING_SLOTS)
 
 
 async def _create_round_task_without_boss(round_data: GroupRound, tournament_id: str, config: Config) -> RawTask:

@@ -22,6 +22,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import c
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantMixedFormat
 from validator.evaluation.quant_structure import TensorSpec
 from validator.evaluation.quant_structure import packed_layout
 
@@ -29,7 +30,7 @@ from validator.evaluation.quant_structure import packed_layout
 COMPRESSED_TENSORS = "compressed-tensors"
 # (out_features, in_features): Qwen2.5-0.5B's MLP shapes, plus an out dim whose 3-bit zero points need a partial
 # word (1000 * 3 / 32 = 93.75), where the dense and the padded (10 per word) layouts disagree. 384 and 4864 divide
-# by 64, so the g64 format is covered too (1000 * 2 / 32 = 62.5 is a partial word for its zero points).
+# by 128, so every group size is covered too (1000 * 2 / 32 = 62.5 is a partial word for its zero points).
 SHAPES = ((896, 4864), (4864, 896), (1000, 384))
 SAFETENSORS_DTYPES = {torch.int32: "I32", torch.int64: "I64", torch.bfloat16: "BF16"}
 
@@ -84,9 +85,16 @@ def vllm_layout(spec: QuantFixedSpec, out_features: int, in_features: int) -> di
     }
 
 
+def checked_specs() -> list[QuantFixedSpec]:
+    """Every QuantFormat (old tasks included) and every layer format of every mixed-precision budget."""
+    specs = [quant_format.spec() for quant_format in QuantFormat]
+    for mixed_format in QuantMixedFormat:
+        specs += [spec for spec in mixed_format.spec().layer_formats() if spec not in specs]
+    return specs
+
+
 def check_packed_layouts() -> None:
-    for quant_format in tuple(QuantFormat):
-        spec = quant_format.spec()
+    for spec in checked_specs():
         for out_features, in_features in SHAPES:
             expected = packed_layout(out_features, in_features, spec)
             actual = vllm_layout(spec, out_features, in_features)
@@ -100,5 +108,5 @@ if __name__ == "__main__":
     check_packed_layouts()
     print(
         f"packed layout ok: vllm {version('vllm')}, {COMPRESSED_TENSORS} {ct_version}, "
-        f"{len(QuantFormat)} formats (every QuantFormat, old tasks included)"
+        f"{len(checked_specs())} formats (every QuantFormat, old tasks included, and every mixed-precision layer format)"
     )

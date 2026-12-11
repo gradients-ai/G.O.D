@@ -8,6 +8,7 @@ import pytest
 import validator.evaluation.constants as vcst
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantMixedFormat
 from tests.validator.evaluation import fake_vllm
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.evaluators import quant
@@ -207,6 +208,84 @@ def test_honest_w2a16_layers_pass(quant_vllm):
     modules = _model(**{name: w2 for name in _model() if name != "lm_head"})
 
     assert quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), W2A16, HUMMING)
+
+
+MIXED = QuantMixedFormat.MIXED_3_0.spec()
+
+
+def _layer(bits, group_size=128, symmetric=True, kernel=None):
+    kernel = kernel or ("MacheteLinearKernel" if bits == 4 else "HummingLinearKernel")
+    return fake_vllm.quantised(
+        name="CompressedTensorsWNA16", kernel=kernel, bits=bits, group_size=group_size, symmetric=symmetric
+    )
+
+
+def _mixed_config(*groups) -> dict:
+    def group(targets, bits):
+        weights = dict(type="int", strategy="group", num_bits=bits, group_size=128, symmetric=True, actorder=None)
+        return {"targets": targets, "weights": weights, "input_activations": None, "output_activations": None}
+
+    return {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "ignore": ["lm_head"],
+            "kv_cache_scheme": None,
+            "config_groups": {f"group_{i}": group(*g) for i, g in enumerate(groups)},
+        }
+    }
+
+
+DOWN_IN_4 = _mixed_config((["re:.*down_proj$"], 4), (["Linear"], 2))
+
+
+def _mixed_model(**overrides):
+    modules = _model(**{name: _layer(4 if name.endswith("down_proj") else 2) for name in _model() if name != "lm_head"})
+    modules.update(overrides)
+    return modules
+
+
+def test_mixed_layers_loaded_as_configured_pass(quant_vllm):
+    kernels = quant_vllm.checked_kernel_classes(
+        fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: DOWN_IN_4
+    )
+
+    assert kernels["model.layers.0.mlp.down_proj"] == "MacheteLinearKernel"
+    assert kernels["model.layers.0.self_attn.qkv_proj"] == "HummingLinearKernel"
+
+
+def test_a_mixed_layer_loaded_in_another_format_than_configured_fails(quant_vllm):
+    modules = _mixed_model(**{"model.layers.1.mlp.gate_up_proj": _layer(3)})
+
+    with pytest.raises(QuantKernelMismatch, match="1 of 8 linear layers are not as configured for mixed-3.0bpw"):
+        quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: DOWN_IN_4)
+
+
+def test_a_fused_layer_whose_shards_are_configured_apart_fails(quant_vllm):
+    config = _mixed_config((["re:.*k_proj$"], 3), (["Linear"], 2))
+
+    with pytest.raises(QuantKernelMismatch, match="shards configured as"):
+        quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: config)
+
+
+def test_a_mixed_layer_on_an_unexpected_kernel_fails(quant_vllm):
+    modules = _mixed_model(**{"model.layers.0.mlp.down_proj": _layer(4, kernel="MarlinLinearKernel")})
+
+    with pytest.raises(QuantKernelMismatch, match="ran kernel MarlinLinearKernel"):
+        quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: DOWN_IN_4)
+
+
+def test_an_unquantised_mixed_layer_fails(quant_vllm):
+    modules = _mixed_model(**{"model.layers.0.mlp.down_proj": fake_vllm.unquantised()})
+
+    with pytest.raises(QuantKernelMismatch, match="unquantised"):
+        quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: DOWN_IN_4)
+
+
+def test_mixed_precision_expects_the_kernels_of_every_allowed_width(quant_vllm):
+    assert quant_vllm.expected_kernels_for(MIXED) == frozenset({"HummingLinearKernel", "MacheteLinearKernel"})
+    assert quant_vllm.unfused_names("a.self_attn.qkv_proj") == ["a.self_attn.q_proj", "a.self_attn.k_proj", "a.self_attn.v_proj"]
+    assert quant_vllm.unfused_names("a.mlp.down_proj") == ["a.mlp.down_proj"]
 
 
 def test_stream_k_patch_forces_stream_k_off(quant_vllm):

@@ -442,13 +442,21 @@ FINAL_ROUND_QUANT_TASKS = sum(FINAL_ROUND_QUANT_TASK_DISTRIBUTION.values())
 # mapped type. After its first completed tournament the mapping is never consulted again.
 BOSS_SEED_TOURNAMENT_TYPE: dict[TournamentType, TournamentType] = {TournamentType.QUANT: TournamentType.TEXT}
 
-# The fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the tournament's draw
-# sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats within a
-# tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same format.
-# Between them these slots hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit).
+# The single-format fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the
+# tournament's draw sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats
+# within a tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same
+# format. The first QUANT_FORMAT_COVERING_SLOTS of them (round 2 and the boss round's round-3 task) hold one format of each
+# weight bit-width on the list: one 2-bit and one 3-bit. The boss round's continuous-model task takes the next one when it is
+# not mixed precision (QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY).
 QUANT_FIXED_FORMAT_SLOTS = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+QUANT_FORMAT_COVERING_SLOTS = 2
 # The fixed slot nothing creates. It draws after the slots above, so that a row of it can still be replaced.
 QUANT_UNCREATED_FIXED_FORMAT_SLOTS = (QuantSourceSlot.BOSS_R2_FIXED,)
+# Mixed precision (QuantMixedFormat: a bits-per-weight budget). Round 1 is always mixed and takes the first budget of the
+# tournament's budget draw (scheduler.draw_quant_mixed_format_without_replacement). The boss round's continuous-model fixed
+# task is mixed with this probability, seeded by the tournament, and then takes the second budget (one round 1 did not get).
+QUANT_MIXED_FORMAT_SLOTS = (QuantSourceSlot.R1, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY = 0.5
 
 # quant_failure for every player of a chained task when no upstream instruct output is usable.
 UPSTREAM_FAILURE_REASON = "upstream instruct run failed"

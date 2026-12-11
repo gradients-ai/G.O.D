@@ -25,9 +25,9 @@ from core.models.image_models import supports_image_training_mode
 from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import BaselineStats
 from core.models.quant_artifact_models import QuantDecodedFile
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFreeformPenalty
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantTaskSpec
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
@@ -358,7 +358,7 @@ class QuantPreppedSplit(BaseModel):
 
 
 class QuantFixedRawTask(QuantRawTask):
-    quant_spec: QuantFixedSpec
+    quant_spec: QuantTaskSpec
     task_type: TaskType = TaskType.QUANTFIXEDTASK
 
 

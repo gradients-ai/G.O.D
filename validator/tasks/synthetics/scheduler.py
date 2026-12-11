@@ -27,9 +27,11 @@ from core.models.payload_models import ImageModelInfo
 from core.models.payload_models import ImageModelsResponse
 from core.models.payload_models import InstructTextDatasetColumnsResponse
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
+from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantWorkload
 from core.models.reward_models import RewardFunction
@@ -1097,13 +1099,23 @@ def draw_quant_format_without_replacement(seed: str, position: int, covering: in
     return (head + rest[fill:])[index]
 
 
+def draw_quant_mixed_format_without_replacement(seed: str, position: int) -> QuantMixedFormat:
+    """The mixed-precision budget at position in seed's draw sequence: QuantMixedFormat shuffled, then shuffled afresh
+    each time every budget has been used. Positions in one pass never repeat a budget; the same seed and position always
+    give the same budget."""
+    draw_pass, index = divmod(position, len(QuantMixedFormat))
+    pool = list(QuantMixedFormat)
+    random.Random(f"{seed}:quant_mixed_format_pass:{draw_pass}").shuffle(pool)
+    return pool[index]
+
+
 async def create_synthetic_quant_task(
     config: Config,
     task_type: TaskType,
     models: AsyncGenerator[str, None] | None,
     datasets: AsyncGenerator[Dataset, None] | None,
     *,
-    quant_format: QuantFormat | None = None,
+    quant_format: AnyQuantFormat | None = None,
     model_id_override: str | None = None,
     ds_override: tuple[str, InstructTextDatasetType, int] | None = None,
     prepped_split: QuantPreppedSplit | None = None,
@@ -1145,7 +1157,7 @@ async def _create_synthetic_quant_task_pinned(
     models: AsyncGenerator[str, None] | None,
     datasets: AsyncGenerator[Dataset, None] | None,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     model_id_override: str | None,
     ds_override: tuple[str, InstructTextDatasetType, int] | None,
     prepped_split: QuantPreppedSplit | None = None,
@@ -1225,7 +1237,7 @@ async def create_chained_quant_task(
     task_type: TaskType,
     upstream: InstructTextRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     boss: bool = True,
     tournament_id: str | None = None,
 ) -> RawTask:
@@ -1270,7 +1282,7 @@ async def create_own_upstream_quant_task(
     task_type: TaskType,
     upstream: InstructTextRawTask | ChatRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     train_index: int | None = None,
     tournament_id: str | None = None,
 ) -> RawTask:
@@ -1329,7 +1341,7 @@ async def create_chained_continuous_quant_task(
     task_type: TaskType,
     upstream: ChatRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     train_index: int,
     tournament_id: str,
 ) -> RawTask:

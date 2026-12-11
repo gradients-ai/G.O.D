@@ -12,8 +12,10 @@ from core.models.dataset_models import InstructTextDatasetType
 from core.models.payload_models import DockerEvaluationResults
 from core.models.payload_models import EvaluationResultText
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantMixedFormat
 from tests.hub_errors import repo_not_found
 from validator.evaluation.basilica import EvaluationRetryableError
+from validator.evaluation.quant_structure import MixedBase
 from validator.evaluation.quant_structure import StructuralCheckUnavailable
 from validator.evaluation.quant_structure import TensorSet
 from validator.scoring import constants as scoring_cst
@@ -93,6 +95,33 @@ async def _evaluate(task, repos):
     return await scoring_tasks._evaluate_quant_submissions(
         task, repos, {}, num_gpus=1, config=None, decoded_model_urls=None, repo_to_hotkey={}
     )
+
+
+class TestMixedPrecheck:
+    async def test_a_mixed_task_is_held_to_the_mixed_check_and_sent_with_its_budget(self, monkeypatch) -> None:
+        base = MixedBase(unquantised=TensorSet(tensors={}), linear={})
+        spec = QuantMixedFormat.MIXED_2_5.spec()
+        sent: list[dict] = []
+
+        async def fake_run(**kwargs):
+            sent.append(kwargs)
+            results = {repo: EvaluationResultText(is_finetune=True, eval_loss=1.5) for repo in kwargs["models"]}
+            return DockerEvaluationResults(results=results, base_model_params_count=1)
+
+        async def fake_mixed_failure(repo, expected, quant_spec):
+            assert expected is base and quant_spec == spec
+            return "structural: 2.6000 bits per weight, over the 2.5 budget" if repo == "org/fat" else None
+
+        monkeypatch.setattr(scoring_tasks, "run_evaluation_basilica_quant", fake_run)
+        monkeypatch.setattr(scoring_tasks, "expected_tensor_set_for", AsyncMock(return_value=base))
+        monkeypatch.setattr(scoring_tasks, "mixed_submission_failure", fake_mixed_failure)
+        monkeypatch.setattr(scoring_tasks, "fixed_submission_failure", AsyncMock(side_effect=AssertionError("fixed check")))
+
+        results = await _evaluate(_fixed_task(quant_spec=spec), ["org/lean", "org/fat"])
+
+        assert results["org/fat"].quant_failure == "structural: 2.6000 bits per weight, over the 2.5 budget"
+        assert [call["models"] for call in sent] == [["org/lean"]]
+        assert sent[0]["quant_spec"] == spec and sent[0]["quant_format"] == QuantMixedFormat.MIXED_2_5
 
 
 class TestFixedPrecheck:
