@@ -28,6 +28,7 @@ validator checks the resolved formats against the shard headers before any GPU i
 Pure Python so it runs on CPU against parsed config dicts.
 """
 
+import multiprocessing
 import re
 from collections.abc import Iterable
 
@@ -56,6 +57,10 @@ DRIFT_VALUE_MAX_CHARS = 80
 LINEAR_TARGET = "Linear"
 REGEX_TARGET_PREFIX = "re:"
 MAX_REPORTED_LAYERS = 3
+# Miner-written "re:" targets: caps on count and length. Matching time is bounded separately
+# (mixed_layer_formats_bounded), since a short pattern can still backtrack for hours.
+MAX_TARGETS_PER_GROUP = 512
+MAX_REGEX_TARGET_CHARS = 512
 
 
 def _mismatch(where: str, actual: dict, expected: dict) -> str | None:
@@ -178,12 +183,16 @@ def _group_format(where: str, group: dict, spec: QuantMixedSpec) -> tuple[str | 
 def _target_failure(where: str, targets: object) -> str | None:
     if not isinstance(targets, list) or not targets or not all(isinstance(target, str) and target for target in targets):
         return f"{where}.targets must be a non-empty list of strings"
+    if len(targets) > MAX_TARGETS_PER_GROUP:
+        return f"{where}.targets has over {MAX_TARGETS_PER_GROUP} entries"
     for target in targets:
         if target.startswith(REGEX_TARGET_PREFIX):
+            if len(target) > MAX_REGEX_TARGET_CHARS:
+                return f"{where}.targets pattern is over {MAX_REGEX_TARGET_CHARS} characters"
             try:
                 re.compile(target[len(REGEX_TARGET_PREFIX) :])
-            except re.error as e:
-                return f"{where}.targets pattern {target!r} does not compile: {e}"
+            except Exception as e:  # re.error, but also RecursionError / OverflowError on hostile patterns
+                return f"{where}.targets pattern {target[:MAX_REGEX_TARGET_CHARS]!r} does not compile: {type(e).__name__}"
     return None
 
 
@@ -247,6 +256,38 @@ def mixed_layer_formats(
     if uncovered:
         return f"{len(uncovered)} layers are in no config group, e.g. {uncovered[:MAX_REPORTED_LAYERS]}", {}
     return None, formats
+
+
+def _resolve_in_child(conn, config: object, spec: QuantMixedSpec, modules: list[str]) -> None:
+    try:
+        conn.send(mixed_layer_formats(config, spec, modules))
+    except Exception as e:  # a hostile pattern can raise while matching too: a scored fail, not a crash
+        conn.send((f"config targets could not be resolved: {type(e).__name__}", {}))
+    finally:
+        conn.close()
+
+
+def mixed_layer_formats_bounded(
+    config: object, spec: QuantMixedSpec, modules: Iterable[str], timeout_s: float
+) -> tuple[str | None, dict[str, QuantFixedSpec]]:
+    """mixed_layer_formats in a forked child killed after timeout_s: miner "re:" targets run on the validator, and a
+    catastrophically backtracking pattern must fail that repo, not hang the scoring loop. Blocking; call it in a thread."""
+    context = multiprocessing.get_context("fork")
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(target=_resolve_in_child, args=(sender, config, spec, list(modules)), daemon=True)
+    child.start()
+    sender.close()
+    try:
+        if receiver.poll(timeout_s):
+            return receiver.recv()
+        return f"config targets took over {timeout_s:g}s to resolve", {}
+    except EOFError:
+        return "config targets could not be resolved", {}
+    finally:
+        receiver.close()
+        if child.is_alive():
+            child.kill()
+        child.join()
 
 
 def mixed_config_mismatch(config_formats: dict[str, QuantFixedSpec], stored_formats: dict[str, QuantFixedSpec]) -> str | None:

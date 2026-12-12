@@ -16,6 +16,7 @@ from core.models.quant_models import quant_format_of
 from validator.evaluation import quant_structure
 from validator.evaluation.quant_config_check import mixed_config_mismatch
 from validator.evaluation.quant_config_check import mixed_layer_formats
+from validator.evaluation.quant_config_check import mixed_layer_formats_bounded
 from validator.evaluation.quant_config_check import quant_config_failure
 from validator.evaluation.quant_structure import TensorSet
 from validator.evaluation.quant_structure import TensorSpec
@@ -286,6 +287,12 @@ def test_two_linear_defaults_fail():
         (_group(["Linear"], 4, actorder="group"), "config_groups.group_0.weights.actorder is 'group', expected None"),
         (_group([], 4), "config_groups.group_0.targets must be a non-empty list of strings"),
         (_group(["re:("], 4), "config_groups.group_0.targets pattern 're:(' does not compile"),
+        (_group(["re:" + "(" * 3000 + ")" * 3000], 4), "config_groups.group_0.targets pattern is over 512 characters"),
+        (
+            _group(["re:a{99999999999999999999}"], 4),
+            "config_groups.group_0.targets pattern 're:a{99999999999999999999}' does not compile",
+        ),
+        (_group(["Linear"] * 513, 4), "config_groups.group_0.targets has over 512 entries"),
         (
             {**_group(["Linear"], 4), "input_activations": {"num_bits": 8}},
             "config_groups.group_0.input_activations must be null for W4A16-sym-g128",
@@ -313,6 +320,34 @@ def test_a_config_that_disagrees_with_the_weights_is_named():
     assert mixed_config_mismatch({"a.q_proj": W2_SYM_G128, "a.down_proj": W2_SYM_G128}, stored) == (
         "config does not match the weights in 1 layers: a.down_proj config W2A16-sym-g128 weights W4A16-sym-g128"
     )
+
+
+def test_the_bounded_resolution_matches_the_direct_one():
+    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
+    assert mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 10) == mixed_layer_formats(config, MIXED_3_0, MODULES)
+
+
+def test_a_backtracking_pattern_times_out_as_a_fail():
+    config = _config(_group(["re:([a-z_.0-9]+)+!"], 4), _group(["Linear"], 2))
+    failure, formats = mixed_layer_formats_bounded(config, MIXED_3_0, [m * 3 for m in MODULES], 0.5)
+    assert failure == "config targets took over 0.5s to resolve" and formats == {}
+
+
+def test_an_oversized_config_is_a_scored_fail(monkeypatch, tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(" " * (quant_structure.vcst.QUANT_CONFIG_MAX_BYTES + 1) + "{}")
+    monkeypatch.setattr(quant_structure, "hf_hub_download", lambda repo, name, token=None: str(path))
+    with pytest.raises(quant_structure.StructuralMismatch, match="over the"):
+        quant_structure.fetch_model_config("org/repo")
+
+
+def test_a_deeply_nested_config_is_a_scored_fail(monkeypatch, tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text("[" * 200_000 + "]" * 200_000)
+    monkeypatch.setattr(quant_structure, "hf_hub_download", lambda repo, name, token=None: str(path))
+    monkeypatch.setattr(quant_structure.vcst, "QUANT_CONFIG_MAX_BYTES", 1 << 30)
+    with pytest.raises(quant_structure.StructuralMismatch, match="not JSON"):
+        quant_structure.fetch_model_config("org/repo")
 
 
 # --------------------------------------------------------------------------------------------------- the hub wrapper
