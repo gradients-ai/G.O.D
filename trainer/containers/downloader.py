@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 import re
@@ -9,10 +10,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from pathlib import PurePosixPath
+from urllib.parse import urlsplit
+from urllib.parse import urlunsplit
 
 from huggingface_hub import HfApi
 from huggingface_hub import hf_hub_download
 from huggingface_hub import snapshot_download
+from pydantic import BaseModel
+from pydantic import ValidationError
 
 import trainer.training_paths as train_paths
 from core.downloads import download_s3_file
@@ -64,17 +69,61 @@ class RepoFileMetadata:
     size: int | None
 
 
+class CachedFileSource(BaseModel):
+    """Where a cached file was downloaded from: its URL without the query, so a re-signed URL of the same object matches."""
+
+    source: str
+
+    @classmethod
+    def from_url(cls, url: str) -> "CachedFileSource":
+        parsed = urlsplit(url)
+        return cls(source=urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")))
+
+
+def _recorded_source(record_text: str) -> CachedFileSource | None:
+    try:
+        return CachedFileSource.model_validate_json(record_text)
+    except ValidationError:
+        return None
+
+
+async def _cache_url_file(url: str, dest: Path, source_record: Path) -> None:
+    """Make dest a copy of the file at url, reusing the cached copy only when source_record says it came from url.
+
+    The record is written after dest is in place and is locked for the whole check and download, so jobs of one task
+    starting together download once, and an interrupted download leaves a record that no longer matches.
+    """
+    expected = CachedFileSource.from_url(url)
+    source_record.parent.mkdir(parents=True, exist_ok=True)
+    with open(source_record, "a+", encoding="utf-8") as record:
+        fcntl.flock(record, fcntl.LOCK_EX)
+        record.seek(0)
+        if dest.is_file() and _recorded_source(record.read()) == expected:
+            # cache cleanup keeps recently written files, so a reuse counts as a write
+            os.utime(dest)
+            os.utime(source_record)
+            print(f"Dataset is already cached at {dest}. Skipping download.", flush=True)
+            return
+
+        if dest.exists():
+            print(f"Cached dataset at {dest} came from another source. Downloading it again.", flush=True)
+        local_path = await download_s3_file(url)
+        _copy_file_into_place(Path(local_path), dest)
+        record.seek(0)
+        record.truncate()
+        record.write(expected.model_dump_json())
+        record.flush()
+        os.fsync(record.fileno())
+
+
 async def download_text_dataset(task_id, dataset_url, file_format, dataset_dir):
     os.makedirs(dataset_dir, exist_ok=True)
 
     if file_format == FileFormat.S3.value:
         input_data_path = train_paths.get_text_dataset_path(task_id)
-
-        try:
-            os.utime(input_data_path)  # cache cleanup keeps recently written files, so a reuse counts as a write
-        except FileNotFoundError:
-            local_path = await download_s3_file(dataset_url)
-            _copy_file_into_place(Path(local_path), Path(input_data_path))
+        await _cache_url_file(
+            dataset_url, Path(input_data_path), Path(train_paths.get_text_dataset_source_path(task_id))
+        )
 
     elif file_format == FileFormat.HF.value:
         repo_name = dataset_url.replace("/", "--")
