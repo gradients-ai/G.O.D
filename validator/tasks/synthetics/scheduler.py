@@ -28,11 +28,11 @@ from core.models.payload_models import ImageModelsResponse
 from core.models.payload_models import InstructTextDatasetColumnsResponse
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import AnyQuantFormat
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
 from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import QuantWorkload
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
@@ -1557,7 +1557,7 @@ def _new_quant_task(
     ds: str,
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
     hours_to_complete: float,
-    quant_spec: QuantFixedSpec | None = None,
+    quant_spec: QuantTaskSpec | None = None,
     bar_cap: float = QUANT_BAR_CAP,
     penalty_knee: float | None = QUANT_PENALTY_KNEE,
     penalty_curvature: float | None = QUANT_PENALTY_CURVATURE,

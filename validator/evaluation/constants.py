@@ -205,6 +205,8 @@ QUANT_FAILURE_REASON_MAX_CHARS = 350
 # A repo's config.json over this size is not parsed (an honest one is a few KB; a huge one is a memory and disk
 # attack on the shared eval container, so it is a scored fail before json.loads sees it).
 QUANT_CONFIG_MAX_BYTES = 1 << 20
+# Wall-clock cap for resolving a mixed-precision config's layer targets on the validator (an honest config takes ms).
+QUANT_CONFIG_RESOLVE_TIMEOUT_S = 20.0
 # vLLM 0.31.0 kernel classes each fixed-track format must load through on H100.
 QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
