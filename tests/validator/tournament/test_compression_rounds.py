@@ -27,6 +27,7 @@ import pytest
 import validator.tournament.round_results as rr
 from core.constants.environments import TrainingStartPoint
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import QuantMixedSpec
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from tests.validator.tournament.quant_source_fakes import FakeQuantSourceStore
@@ -71,12 +72,12 @@ CALIBRATION = "https://minio/seed_calibration.json"
 # --------------------------------------------------------------------------------------------- the round plan
 
 
-def test_the_plan_is_freeform_on_text_r1_then_fixed_on_text_r2_then_freeform_on_text_r3_with_cuts_8_4_1():
+def test_the_plan_is_fixed_on_text_r1_then_fixed_on_text_r2_then_freeform_on_text_r3_with_cuts_8_4_1():
     assert t_cst.QUANT_ROUND_PLAN == (
         QuantRoundSpec(
             round_number=1,
             slot=QuantSourceSlot.R1,
-            task_type=TaskType.QUANTFREEFORMTASK,
+            task_type=TaskType.QUANTFIXEDTASK,
             input_role=SeedRole.TEXT_R1,
             advance=8,
         ),
@@ -225,7 +226,7 @@ async def _create(round_number: int) -> None:
 @pytest.mark.parametrize(
     ("round_number", "task_type", "input_role"),
     [
-        (1, TaskType.QUANTFREEFORMTASK, SeedRole.TEXT_R1),
+        (1, TaskType.QUANTFIXEDTASK, SeedRole.TEXT_R1),
         (2, TaskType.QUANTFIXEDTASK, SeedRole.TEXT_R2),
         (3, TaskType.QUANTFREEFORMTASK, SeedRole.TEXT_R3),
     ],
@@ -277,7 +278,16 @@ async def test_round_two_is_not_pinned_to_one_format(creation):
     assert drawn == {quant_format.spec() for quant_format in LAUNCH_QUANT_FORMATS}
 
 
-@pytest.mark.parametrize("round_number", [1, 3])
+async def test_round_one_is_mixed_precision_on_the_tournaments_first_budget(creation):
+    await _create(1)
+
+    task = creation.register.call_args.args[0]
+    assert task.task_type == TaskType.QUANTFIXEDTASK
+    assert isinstance(task.quant_spec, QuantMixedSpec)
+    assert task.quant_spec == scheduler.draw_quant_mixed_format_without_replacement(TID, 0).spec()
+
+
+@pytest.mark.parametrize("round_number", [3])
 async def test_freeform_rounds_have_no_spec(creation, round_number):
     await _create(round_number)
 

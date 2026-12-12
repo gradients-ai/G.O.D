@@ -1391,7 +1391,7 @@ class QuantSlotSpec(BaseModel):
 
 QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
     QuantSourceSlot.R1: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.QUANT_R1
+        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R1
     ),
     QuantSourceSlot.R2: QuantSlotSpec(
         text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R2

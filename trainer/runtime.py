@@ -39,8 +39,8 @@ from core.models.payload_models import TrainRequestQuant
 from core.models.payload_models import TrainRequestText
 from core.models.quant_artifact_models import QuantDecodeResult
 from core.models.quant_models import QuantCalibrationRequest
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantTarget
+from core.models.quant_models import QuantTaskSpec
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskType
 from trainer import constants as cst
@@ -287,7 +287,7 @@ async def run_trainer_container_text(
     miner_datasets: list[str] | None = None,
     use_kl: bool = False,
     kl_coef: float | None = None,
-    quant_spec: QuantFixedSpec | None = None,
+    quant_spec: QuantTaskSpec | None = None,
     quant_target: QuantTarget | None = None,
     extra_environment: dict[str, str] | None = None,
 ) -> Container:

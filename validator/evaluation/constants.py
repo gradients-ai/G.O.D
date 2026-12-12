@@ -205,6 +205,8 @@ QUANT_FAILURE_REASON_MAX_CHARS = 350
 # A repo's config.json over this size is not parsed (an honest one is a few KB; a huge one is a memory and disk
 # attack on the shared eval container, so it is a scored fail before json.loads sees it).
 QUANT_CONFIG_MAX_BYTES = 1 << 20
+# Wall-clock cap for resolving a mixed-precision config's layer targets on the validator (an honest config takes ms).
+QUANT_CONFIG_RESOLVE_TIMEOUT_S = 20.0
 # vLLM 0.31.0 kernel classes each fixed-track format must load through on H100.
 QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
@@ -215,6 +217,19 @@ QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W2A16_ASYM_G64: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
+}
+# Mixed precision: the kernels a layer of each weight bit-width may run (int weights, bf16 activations, any group size
+# and symmetry). Measured on H100 with vLLM 0.31.0 for all 18 layer formats: 2- and 3-bit run Humming; 4-bit runs
+# Machete at g64/g128 (sym and asym) and Marlin at g32.
+QUANT_MIXED_EXPECTED_KERNEL_CLASSES: dict[int, frozenset[str]] = {
+    2: frozenset({"HummingLinearKernel"}),
+    3: frozenset({"HummingLinearKernel"}),
+    4: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
+}
+# vLLM's fused Linear layers and the checkpoint layers each one loads.
+QUANT_FUSED_LINEAR_SHARDS: dict[str, tuple[str, ...]] = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
 }
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.

@@ -4,8 +4,8 @@ See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_
 text_r2 and text_r3 and the continuous-SFT task. Rounds 1 and 2 play text_r1 and text_r2; the boss round plays text_r3 and
 the continuous task. The text boss trains them upfront: their models are what the compression tournament compresses.
 Round 3's GRPO task is not a seed (the round creates it and the boss trains it there with the miners: task_creator). A
-quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (R1 freeform, R2 fixed, R3 freeform
-on the text boss's text_r1, text_r2 and text_r3 models) and the four boss-round
+quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (R1 fixed mixed precision, R2 fixed,
+R3 freeform on the text boss's text_r1, text_r2 and text_r3 models) and the four boss-round
 compressions (the R2 model freeform, the R3 model fixed, the continuous model freeform and fixed). A quant seed is a new
 chained quant task on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has
 landed, then prepped. It is not trained until its round attaches it (the orchestrator holds it while
