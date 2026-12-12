@@ -268,10 +268,23 @@ def test_a_fused_layer_whose_shards_are_configured_apart_fails(quant_vllm):
         quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: config)
 
 
-def test_a_mixed_layer_on_an_unexpected_kernel_fails(quant_vllm):
-    modules = _mixed_model(**{"model.layers.0.mlp.down_proj": _layer(4, kernel="MarlinLinearKernel")})
+def test_a_mixed_4_bit_g32_layer_on_marlin_passes(quant_vllm):
+    # vLLM 0.31.0 on H100 runs 4-bit g32 on Marlin (g64/g128 on Machete).
+    marlin = _layer(4, group_size=32, kernel="MarlinLinearKernel")
+    modules = _mixed_model(**{name: marlin for name in _mixed_model() if name.endswith("down_proj")})
+    config = DOWN_IN_4["quantization_config"]["config_groups"]
+    g32 = {**config, "group_0": {**config["group_0"], "weights": {**config["group_0"]["weights"], "group_size": 32}}}
+    config_g32 = {"quantization_config": {**DOWN_IN_4["quantization_config"], "config_groups": g32}}
 
-    with pytest.raises(QuantKernelMismatch, match="ran kernel MarlinLinearKernel"):
+    kernels = quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: config_g32)
+
+    assert kernels["model.layers.0.mlp.down_proj"] == "MarlinLinearKernel"
+
+
+def test_a_mixed_layer_on_an_unexpected_kernel_fails(quant_vllm):
+    modules = _mixed_model(**{"model.layers.0.mlp.down_proj": _layer(4, kernel="ExllamaLinearKernel")})
+
+    with pytest.raises(QuantKernelMismatch, match="ran kernel ExllamaLinearKernel"):
         quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: DOWN_IN_4)
 
 
@@ -283,7 +296,9 @@ def test_an_unquantised_mixed_layer_fails(quant_vllm):
 
 
 def test_mixed_precision_expects_the_kernels_of_every_allowed_width(quant_vllm):
-    assert quant_vllm.expected_kernels_for(MIXED) == frozenset({"HummingLinearKernel", "MacheteLinearKernel"})
+    assert quant_vllm.expected_kernels_for(MIXED) == frozenset(
+        {"HummingLinearKernel", "MacheteLinearKernel", "MarlinLinearKernel"}
+    )
     assert quant_vllm.unfused_names("a.self_attn.qkv_proj") == ["a.self_attn.q_proj", "a.self_attn.k_proj", "a.self_attn.v_proj"]
     assert quant_vllm.unfused_names("a.mlp.down_proj") == ["a.mlp.down_proj"]
 

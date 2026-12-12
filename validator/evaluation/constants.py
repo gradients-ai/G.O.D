@@ -217,11 +217,12 @@ QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
 }
 # Mixed precision: the kernels a layer of each weight bit-width may run (int weights, bf16 activations, any group size
-# and symmetry). To be confirmed on the eval image for every layer format (asymmetric 4-bit in particular).
+# and symmetry). Measured on H100 with vLLM 0.31.0 for all 18 layer formats: 2- and 3-bit run Humming; 4-bit runs
+# Machete at g64/g128 (sym and asym) and Marlin at g32.
 QUANT_MIXED_EXPECTED_KERNEL_CLASSES: dict[int, frozenset[str]] = {
     2: frozenset({"HummingLinearKernel"}),
     3: frozenset({"HummingLinearKernel"}),
-    4: frozenset({"MacheteLinearKernel", "HummingLinearKernel"}),
+    4: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
 }
 # vLLM's fused Linear layers and the checkpoint layers each one loads.
 QUANT_FUSED_LINEAR_SHARDS: dict[str, tuple[str, ...]] = {
