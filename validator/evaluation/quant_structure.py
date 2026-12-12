@@ -12,6 +12,7 @@ Stdlib + huggingface_hub + pydantic only; no torch.
 import asyncio
 import json
 import math
+import os
 from fractions import Fraction
 
 from huggingface_hub import HfApi
@@ -27,7 +28,7 @@ from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantMixedSpec
 from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.quant_config_check import mixed_config_mismatch
-from validator.evaluation.quant_config_check import mixed_layer_formats
+from validator.evaluation.quant_config_check import mixed_layer_formats_bounded
 
 
 QUANT_EMBEDDING_MARKERS = ("embed_tokens",)
@@ -88,10 +89,13 @@ def fetch_model_config(repo: str, token: str | None = HUGGINGFACE_TOKEN) -> dict
         raise StructuralMismatch(f"no {CONFIG_FILENAME}") from e
     except Exception as e:
         raise StructuralCheckUnavailable(f"could not download {CONFIG_FILENAME} for {repo}: {e}") from e
+    size = os.path.getsize(path)
+    if size > vcst.QUANT_CONFIG_MAX_BYTES:
+        raise StructuralMismatch(f"{CONFIG_FILENAME} is {size} bytes, over the {vcst.QUANT_CONFIG_MAX_BYTES} byte cap")
     with open(path) as f:
         try:
             return json.load(f)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise StructuralMismatch(f"{CONFIG_FILENAME} is not JSON") from e
 
 
@@ -364,7 +368,9 @@ async def mixed_submission_failure(
     failure, layout = check_mixed_submission(actual, base, spec)
     if failure is not None:
         return failure
-    failure, config_formats = mixed_layer_formats(config, spec, base.linear)
+    failure, config_formats = await asyncio.to_thread(
+        mixed_layer_formats_bounded, config, spec, list(base.linear), vcst.QUANT_CONFIG_RESOLVE_TIMEOUT_S
+    )
     if failure is None:
         failure = mixed_config_mismatch(config_formats, layout.layer_formats)
     return None if failure is None else f"structural: quantization_config: {failure}"[:STRUCTURAL_FAILURE_MAX_CHARS]
