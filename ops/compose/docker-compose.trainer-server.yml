@@ -32,7 +32,7 @@ services:
     networks:
       - trainer-network
     healthcheck:
-      test: ["CMD", "vector", "health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8686/health"]
       interval: 30s
       timeout: 10s
       retries: 3

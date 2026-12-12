@@ -29,13 +29,15 @@ tasks:
       - ENV=DEV uvicorn miner.asgi:app --reload --host 0.0.0.0 --port 7999 --env-file .1.env --log-level debug
 
   trainer:
-    desc: "Start the trainer API. Needs TRAINER_API_KEY and ORCHESTRATOR_IPS in .trainer.env. Installs DCGM when missing. The GPU throttle monitor starts inside that process."
+    desc: "Start the trainer API. Needs TRAINER_API_KEY and ORCHESTRATOR_IPS in .trainer.env. Installs DCGM when missing. The GPU throttle monitor starts inside that process. Port: TRAINER_PORT (default 8001)."
+    vars:
+      TRAINER_PORT: '{{.TRAINER_PORT | default "8001"}}'
     cmds:
       - bash ops/trainer_ops/install_dcgm.sh || echo "DCGM install failed; the trainer will use NVML health checks"
       - pm2 delete trainer || true
       # Drop a monitor left over from the standalone task so it cannot alert twice.
       - pm2 delete trainer-gpu-monitor || true
-      - pm2 start bash --name trainer -- -c 'ENV=DEV uvicorn trainer.asgi:app --host 0.0.0.0 --port 8001 --env-file .trainer.env --log-level debug'
+      - pm2 start bash --name trainer -- -c 'ENV=DEV uvicorn trainer.asgi:app --host 0.0.0.0 --port {{.TRAINER_PORT}} --env-file .trainer.env --log-level debug'
 
   dbdown:
     cmds:
@@ -225,7 +227,7 @@ tasks:
         if [ -z "$LOKI_ENDPOINT" ] || [ -z "$LOKI_PASSWORD" ]; then
           echo "ERROR: Missing required variables in .trainer.env:"
           echo "  LOKI_ENDPOINT=${LOKI_ENDPOINT:-<not set>}"
-          echo "  LOKI_PASSWORD=${LOKI_PASSWORD:-<not set>}"
+          if [ -n "$LOKI_PASSWORD" ]; then echo "  LOKI_PASSWORD=<set>"; else echo "  LOKI_PASSWORD=<not set>"; fi
           exit 1
         fi
 
@@ -238,7 +240,12 @@ tasks:
         EOF
       - |
         docker rm -f god-node-exporter god-vector-log-shipper 2>/dev/null || true
-        docker compose -p god -f ops/compose/docker-compose.trainer-server.yml --env-file .env.trainer-logs up -d --remove-orphans
+        # Inside a sysbox container (Lium pods) bind mounts under Docker's root need rslave and node-exporter cannot run.
+        COMPOSE_FILES="-f ops/compose/docker-compose.trainer-server.yml"
+        if grep -q sysboxfs /proc/mounts; then
+          COMPOSE_FILES="$COMPOSE_FILES -f ops/compose/docker-compose.trainer-server.sysbox.yml"
+        fi
+        docker compose -p god $COMPOSE_FILES --env-file .env.trainer-logs up -d --remove-orphans
       - echo "Log shipping started to ${LOKI_ENDPOINT}"
 
   stop-trainer-logs:

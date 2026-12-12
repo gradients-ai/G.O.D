@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import datetime
 
 import docker
@@ -114,4 +115,4 @@ app = factory()
 
 if __name__ == "__main__":
     logger.info("Starting trainer")
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("TRAINER_PORT", "8001")))
