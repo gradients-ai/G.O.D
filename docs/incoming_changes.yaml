@@ -258,29 +258,32 @@ changes:
   - id: fixed-mixed-precision
     title: Mixed precision per layer in the fixed track
     summary: >-
-      Compression round 1 becomes a mixed-precision fixed task (it was freeform), with a budget drawn from 2.5, 3.0
-      or 3.5 average bits per weight. You choose each layer's format from the 2-, 3- and 4-bit integer formats vLLM
-      serves (symmetric or asymmetric, group size 32, 64 or 128, bf16 activations), keeping the average within the
-      budget, counting scales and zero points. Embedding and output layers are not counted. Fused layers (query, key
-      and value; gate and up) share one format. The validator reads the bits from your weight files and rejects
-      over-budget models or ones whose config does not match the weights. Round 2 and the boss round's round-3
-      fixed task stay plain formats, one 2-bit and one 3-bit. The boss round's continuous fixed task is mixed half
-      the time, with a budget round 1 did not use.
+      Compression round 1 becomes a fixed task scored on loss (it was freeform), in mixed precision: you pick each
+      layer's format from the 2-, 3- and 4-bit integer formats (symmetric or asymmetric, group size 32, 64 or 128,
+      bf16 activations) and keep the average within a budget drawn from 2.5, 3.0 or 3.5 bits per weight. Scales and
+      zero points count; embedding and output layers do not. Query, key and value share one format, as do gate and
+      up. The validator reads the bits from your weight files and rejects over-budget models or configs that do not
+      match the weights. Round 2 and the boss round's round-3 fixed task are plain formats, one 2-bit and one 3-bit;
+      the boss round's continuous fixed task is mixed half the time. Details: PR #1519
+      (https://github.com/gradients-ai/G.O.D/pull/1519), merging Friday 25 December.
     why: >-
       Not every layer is equally sensitive to quantisation. Letting the bit budget go where it matters most gives
       better models at the same size, and every layer still runs on vLLM's optimised kernels.
     areas: [compression]
-    status: in_progress
+    status: testing
     date: 2026-12-28
     miner_action: >-
-      Build per-layer format selection into your fixed-track pipeline: choose 2-, 3- or 4-bit integer weights
-      (symmetric or asymmetric, group size 32, 64 or 128) for each layer so the average bits per weight, counting
-      scales and zero points and leaving out embedding and output layers, stays within the task's budget (2.5, 3.0
-      or 3.5). Give fused layers one format, make sure your quant config matches the weights you upload, and check
-      the result loads and runs in vLLM. Each task's published spec says whether it is mixed and its budget. Note
-      that round 1 is now a fixed task scored on loss, not a freeform task scored on size.
-    prs: []
-    docs: []
+      Handle a mixed spec: QUANT_SPEC / --quant-spec can now be {"kind": "mixed", "max_bits_per_weight": ...} with
+      the allowed weight_bits, group_sizes and symmetric values, instead of one format. Choose each layer's format so
+      the average stored bits per weight (packed weights and zero points at 32 bits per word, bf16 scales at 16,
+      embedding and lm_head left out) is at or under max_bits_per_weight. Give q/k/v one format and gate/up one
+      format, and quantise every linear layer. Write a compressed-tensors pack-quantized config with one config
+      group per format: targets are "Linear" (one default group at most), exact layer names or "re:" patterns, and
+      no layer may be named by two groups. The config must match the weights you upload. Check the result loads in
+      vLLM. Round 1 is now ranked on loss, not size. Full rules: the Mixed precision section of
+      docs/miner_compression.md in PR #1519, merging Friday 25 December.
+    prs: [1519]
+    docs: [docs/miner_compression.md]
     shipped_on: null
 
   - id: mac-mlx-formats
