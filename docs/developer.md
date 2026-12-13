@@ -464,7 +464,7 @@ Add an entry in a PR:
 
 Statuses: `planned`, `in_progress`, `testing`, `shipped`, `postponed`. A `shipped` entry must have `shipped_on`; other statuses keep it `null`. Move `date` and set `postponed` when a change slips.
 
-Validate locally with `python -m ops.tools.incoming_changes.validate`. CI runs the same check on PRs that touch the file.
+Validate locally with `python -m ops.tools.incoming_changes.validate`. CI runs the same check on PRs that touch the file. For entries that are not shipped it also fails on a `summary` over 900 characters, on placeholder phrases in `summary` or `miner_action` (for example "TBD" or "to be confirmed"; the list is `PLACEHOLDER_PHRASES` in `ops/tools/incoming_changes/validate.py`), and on `status: testing` with an empty `prs`.
 
 To ship an entry, add the label `incoming:<id>` to the PR that delivers it (create the label once with `gh label create "incoming:<id>"`). When the PR merges, the `Incoming Changes Ship` workflow sets `status: shipped`, `shipped_on` to the merge date (UTC) and adds the PR number to `prs`. Because `main` requires reviewed PRs, the workflow pushes the update to `incoming-changes/ship-pr-<N>` and opens a PR for it; approve and merge that PR. If the repo does not allow Actions to open PRs and no `INCOMING_CHANGES_TOKEN` secret is set, the workflow comments a compare link on the merged PR instead.
 

@@ -13,7 +13,9 @@ from ops.tools.incoming_changes.ship import ShipError
 from ops.tools.incoming_changes.ship import change_ids_from_labels
 from ops.tools.incoming_changes.ship import merge_date_utc
 from ops.tools.incoming_changes.ship import ship
+from ops.tools.incoming_changes.validate import MAX_SUMMARY_CHARS
 from ops.tools.incoming_changes.validate import validate
+from ops.tools.incoming_changes.validate import wording_problems
 
 
 SAMPLE = textwrap.dedent(
@@ -119,6 +121,53 @@ def test_missing_doc_reported(tmp_path):
     path = tmp_path / "incoming.yaml"
     path.write_text(SAMPLE.replace("docs: []", "docs: [docs/does-not-exist.md]"))
     assert validate(path, repo_root=tmp_path) == ["doc path not found: first-change: docs/does-not-exist.md"]
+
+
+def test_clean_entries_have_no_wording_problems():
+    entries = _validate_entries(
+        _entry(summary="x" * MAX_SUMMARY_CHARS),
+        _entry(id="in-testing", status="testing", prs=[1], summary="The format list is confirmed."),
+    )
+    assert wording_problems(entries) == []
+
+
+def test_long_summary_reported():
+    entries = _validate_entries(_entry(summary="x" * (MAX_SUMMARY_CHARS + 1)))
+    assert wording_problems(entries) == [f"some-change: summary is {MAX_SUMMARY_CHARS + 1} characters (max {MAX_SUMMARY_CHARS})"]
+
+
+@pytest.mark.parametrize(
+    ("field", "text", "phrase"),
+    [
+        ("summary", "The split is TBD.", "TBD"),
+        ("summary", "Exact value to be\nconfirmed.", "to be confirmed"),
+        ("summary", "The value is confirmed here before the merge.", "confirmed here"),
+        ("summary", "Formats are set once testing completes.", "once testing completes"),
+        ("miner_action", "Nothing yet; numbers to follow.", "numbers to follow"),
+    ],
+)
+def test_placeholder_reported(field, text, phrase):
+    entries = _validate_entries(_entry(**{field: text}))
+    assert wording_problems(entries) == [f"some-change: {field} contains placeholder {phrase!r}"]
+
+
+def test_testing_needs_prs():
+    entries = _validate_entries(_entry(status="testing"), _entry(id="other-change", status="testing", prs=[]))
+    assert wording_problems(entries) == [
+        "some-change: status testing needs at least one PR in prs",
+        "other-change: status testing needs at least one PR in prs",
+    ]
+
+
+def test_shipped_entries_skip_wording_checks():
+    entries = _validate_entries(_entry(status="shipped", shipped_on="2026-12-09", summary="TBD " + "x" * MAX_SUMMARY_CHARS))
+    assert wording_problems(entries) == []
+
+
+def test_wording_problems_fail_validation(tmp_path):
+    path = tmp_path / "incoming.yaml"
+    path.write_text(SAMPLE.replace("Second summary.", "Details TBC."))
+    assert validate(path, repo_root=tmp_path) == ["second-change: summary contains placeholder 'TBC'"]
 
 
 def test_labels_and_merge_date():
