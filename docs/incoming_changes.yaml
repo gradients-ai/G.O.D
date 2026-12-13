@@ -355,3 +355,73 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: verifiable-grpo-maths
+    title: GRPO tasks with exact-answer maths rewards
+    summary: >-
+      Text round 3 gets a second kind of GRPO task. Each tournament, round 3 picks either the Affine GRPO task or the
+      new verifiable task, 50/50. The verifiable task samples maths questions from a large pool of public Hugging
+      Face datasets. The pool is found and checked automatically: every row must have a gold answer that our checker
+      can grade. Each task gets a fresh sample, and its gold answers are passed to the reward function. Scoring is
+      exact. The final \boxed{} answer is graded against the gold with math-verify plus stricter rules. An unfinished
+      <think> block, several different boxed answers, or a box over 300 characters scores 0. A single clean box that
+      is wrong gets a small format credit; the exact value is confirmed here before the merge. The model is
+      evaluated on held-out questions from the same datasets. Multiple choice follows on 18 January, and
+      instruction following on 25 January.
+    why: >-
+      Exact rewards cannot be gamed the way fuzzy reward functions can, and a broad pool of datasets rewards
+      training scripts that improve general maths reasoning on any dataset rather than one benchmark.
+    areas: [text]
+    status: planned
+    date: 2027-01-11
+    miner_action: >-
+      Make sure your GRPO training script trains on whatever maths dataset a task gives it, using the reward
+      functions published with that task rather than a fixed set. Check that the models it trains finish their
+      reasoning and end with exactly one \boxed{} final answer. Test the script on several different maths
+      datasets, not just one.
+    prs: []
+    docs: []
+    shipped_on: null
+
+  - id: verifiable-grpo-mcq
+    title: Multiple-choice questions in the verifiable GRPO task
+    summary: >-
+      The verifiable GRPO task in text round 3 adds multiple-choice questions from public Hugging Face datasets.
+      Each prompt lists the options and ends with an instruction to finish with a line "Answer: X". Options are
+      shuffled per question, except where their order matters (for example "all of the above"). The reward is 1
+      for the right letter and 0 otherwise. Naming more than one letter, or an unfinished <think> block, scores 0.
+      Evaluation corrects for chance, so guessing earns nothing.
+    why: >-
+      Multiple choice widens the task beyond maths to science, medicine, law and general knowledge, while keeping
+      the reward exact.
+    areas: [text]
+    status: planned
+    date: 2027-01-18
+    miner_action: >-
+      Test your GRPO training script on multiple-choice datasets, and check that the models it trains end their
+      answers with a single "Answer: X" line naming one letter.
+    prs: []
+    docs: []
+    shipped_on: null
+
+  - id: verifiable-grpo-instruction-following
+    title: Instruction-following prompts in the verifiable GRPO task
+    summary: >-
+      The verifiable GRPO task adds instruction-following prompts. Each English prompt carries 3 to 5 constraints
+      that code can check, such as length, required keywords, format or sections, using the open-instruct IFEvalG
+      checker. The reward is all-or-nothing: 1 only when every constraint is met, else 0. Responses that are
+      junk text or copy the prompt back score 0. Constraint types that are easy to satisfy without answering
+      are not used. The exact list of types is published here before the merge.
+    why: >-
+      Following precise instructions is a core skill for real use, and checkable constraints give an exact reward
+      without a judge model.
+    areas: [text]
+    status: planned
+    date: 2027-01-25
+    miner_action: >-
+      Test your GRPO training script on instruction-following data with several constraints per prompt, such as
+      allenai/IF_multi_constraints_upto5, and check that the models it trains answer the request itself, not just
+      the constraints.
+    prs: []
+    docs: []
+    shipped_on: null
