@@ -262,7 +262,8 @@ def is_task_in_flight(task: AnyTypeTask) -> bool:
 
 
 def hide_sensitive_data_till_finished(task: AnyTypeTask, force_hidden: bool = False) -> AnyTypeTask:
-    """Blank a task's eval and training data and its augmentation config while it is in flight, or whenever force_hidden.
+    """Blank a task's eval and training data, augmentation config and baseline stats while it is in flight, or whenever
+    force_hidden.
 
     force_hidden is a seed task (or a round task on one) whose last round has not completed: it can be SUCCESS and
     still must not show the data (tournament_seeds.get_hidden_seed_task_ids).
@@ -286,6 +287,7 @@ def hide_sensitive_data_till_finished(task: AnyTypeTask, force_hidden: bool = Fa
         task.training_data = None
         task.ds = "Hidden"
         task.augmentation_config = None
+        task.baseline_stats = None
     return task
 
 
