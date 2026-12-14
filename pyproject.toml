@@ -64,7 +64,9 @@ validator = [
     "rich>=13.7.0",
     "scalar-fastapi==1.0.3",
     "setuptools<81",
-    # Quant prep loads the base model's tokenizer (validator/tasks/quant_tokenizer.py); same pin as the `gpu` extra.
+    # Quant prep loads the base model's tokenizer and renders its chat template (validator/tasks/quant_tokenizer.py);
+    # transformers has the same pin as the `gpu` extra.
+    "jinja2",
     "transformers==5.17.0",
     "uvicorn>=0.30.5,<0.32.0",
 ]

@@ -216,6 +216,7 @@ def missing_prep_dependency() -> str | None:
     """
     try:
         _default_tokenizer_loader()
+        import jinja2  # noqa: F401  (chat templates: HfQuantTokenizer.chat_labeller)
     except ImportError as e:
         return str(e)
     return None
