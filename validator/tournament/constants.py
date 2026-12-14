@@ -148,7 +148,7 @@ TEXT_TASKS_PER_GROUP = 1
 IMAGE_TASKS_PER_GROUP = 1
 
 # The smaller text-to-image slots: image round 2 of a planned tournament (round 1 of the older three-task format). Thirty
-# source pairs map to at most three test images and at most 0.75 competition hours.
+# source pairs map to at most 0.75 competition hours.
 SMALL_IMAGE_MODEL_TYPES = (
     ImageModelType.Z_IMAGE,
     ImageModelType.FLUX2_KLEIN_4B,

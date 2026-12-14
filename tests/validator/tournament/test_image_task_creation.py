@@ -394,9 +394,10 @@ async def test_boss_round_replacement_keeps_the_slot_with_the_default_size(monke
 async def test_the_size_is_drawn_up_to_the_cap(monkeypatch):
     requested: list[int] = []
 
-    async def generate(_config, num_prompts, _category):
+    async def generate(_config, num_prompts, _category, num_test=0):
         requested.append(num_prompts)
-        return [SimpleNamespace(image_url=f"i{n}", text_url=f"t{n}") for n in range(num_prompts)], "prefix", None
+        pairs = [SimpleNamespace(image_url=f"i{n}", text_url=f"t{n}") for n in range(num_prompts + num_test)]
+        return pairs, "prefix", None
 
     async def pool():
         yield SimpleNamespace(model_id="repo/z", model_type=ImageModelType.Z_IMAGE)
