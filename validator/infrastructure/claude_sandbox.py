@@ -31,6 +31,7 @@ AGENT_ENV_KEEP = frozenset(
         "TERM",
         "TMPDIR",
         "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -49,6 +50,12 @@ _SDK_OWNED_ENV = frozenset({"CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"
 READ_ONLY_TOOLS = ("Read", "Glob", "Grep")
 _PATH_KEYS = ("file_path", "path", "notebook_path")
 _GLOB_KEYS = {"Glob": ("pattern",), "Grep": ("glob",)}
+
+
+def llm_credentials_set(environ: dict[str, str] | None = None) -> bool:
+    """True when the CLI can authenticate: an `x-api-key` key or a Bearer token (Anthropic-compatible providers)."""
+    source = os.environ if environ is None else environ
+    return bool(source.get("ANTHROPIC_API_KEY") or source.get("ANTHROPIC_AUTH_TOKEN"))
 
 
 def agent_env(environ: dict[str, str] | None = None) -> dict[str, str]:

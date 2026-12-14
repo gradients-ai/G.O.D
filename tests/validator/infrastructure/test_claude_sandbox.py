@@ -5,6 +5,7 @@ import pytest
 
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import tool_call_denial
 
 
@@ -85,3 +86,14 @@ def test_agent_env_keeps_only_what_the_cli_needs():
     for secret in ("FRONTEND_API_KEY", "ADMIN_API_KEY", "POSTGRES_PASSWORD", "S3_COMPATIBLE_SECRET_KEY"):
         assert env[secret] == ""
     assert "PWD" not in env
+
+
+def test_agent_env_keeps_provider_settings():
+    env = agent_env({"ANTHROPIC_BASE_URL": "https://llm.example/", "ANTHROPIC_AUTH_TOKEN": "tok"})
+    assert env["ANTHROPIC_BASE_URL"] == "https://llm.example/" and env["ANTHROPIC_AUTH_TOKEN"] == "tok"
+
+
+def test_llm_credentials_set_accepts_key_or_token():
+    assert llm_credentials_set({"ANTHROPIC_API_KEY": "k"})
+    assert llm_credentials_set({"ANTHROPIC_AUTH_TOKEN": "t"})
+    assert not llm_credentials_set({"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""})

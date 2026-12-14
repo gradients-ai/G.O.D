@@ -115,7 +115,10 @@ Added by hand:
 | `EVAL_BACKEND` | `validator/evaluation/remote.py` | Remote evaluation backend: `basilica` (default) or `runpod`. |
 | `EVAL_RUNPOD_*` | `validator/evaluation/runpod.py` | Runpod backend settings. See [the evaluation runbook](../ops/runbooks/evaluation_flow_debugging.md). |
 | `NINETEEN_API_KEY` | `validator/tasks/synthetics/constants.py` | Key for the content service. |
-| `ANTHROPIC_API_KEY` | `validator/infrastructure/`, `validator/tournament/repo_diff_report.py` | Key for code review, duplicate-submission review and repository diff reports. |
+| `ANTHROPIC_API_KEY` | `validator/infrastructure/`, `validator/tournament/repo_diff_report.py` | Key for code review, duplicate-submission review and repository diff reports (sent as `x-api-key`). |
+| `ANTHROPIC_BASE_URL` | same | Optional. Base URL of an Anthropic-compatible API to use instead of Anthropic's. |
+| `ANTHROPIC_AUTH_TOKEN` | same | Optional. Bearer token for providers that want one instead of `ANTHROPIC_API_KEY`; set either. |
+| `TOURN_DEDUP_CLAUDE_MODEL`, `CLAUDE_REPO_DIFF_MODEL` | `validator/tournament/constants.py` | Optional. Model names for code review and dedup, and for repo diff reports, when the provider names models differently. Defaults `claude-opus-4-8` and `claude-sonnet-4-5`. |
 | `S3_SECURE` | `validator/infrastructure/minio_client.py` | Default `true` (HTTPS). Set `false` only for a plain-HTTP store. |
 | `SUBNET_API_PORT` | `ops/validator_ops/start_validator.sh` | Starts the public API. See [subnet_api/README.md](../subnet_api/README.md). |
 | `GRAFANA_PASSWORD` | `ops/compose/docker-compose.observability.yml` | Validator Grafana admin password. Required: compose refuses to start without it. `task validator` (`ops/validator_ops/setup_grafana.sh`) generates one when it is missing. |

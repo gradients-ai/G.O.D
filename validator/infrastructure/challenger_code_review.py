@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -17,6 +16,7 @@ from core.models.tournament_models import TournamentType
 from validator.infrastructure.challenger_dependency_review import materialize_dependencies
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.repo_dedup import _sanitize_reason
 from validator.infrastructure.repo_dedup import _snapshot_god_source
 from validator.tournament.models import IntegrityVerdict
@@ -230,8 +230,8 @@ async def review_challenger_code(
         )
         await asyncio.to_thread(shutil.rmtree, repo / ".git", ignore_errors=True)
 
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
+        if not llm_credentials_set():
+            raise RuntimeError("neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set")
         if not await asyncio.to_thread(_snapshot_god_source, temp_root / "_god_source"):
             raise RuntimeError("could not snapshot validator source for the code review")
 

@@ -15,7 +15,6 @@ import asyncio
 import hashlib
 import itertools
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -32,6 +31,7 @@ from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.tournament.models import DedupCluster
 from validator.tournament.models import DedupResult
 from validator.tournament.models import DedupTier
@@ -527,8 +527,8 @@ async def run_pairwise_dedup(
     ``tournament_type`` scopes the T2 judge to the live training path: a differentiator that only fires
     under another tournament type's tasks (e.g. env-only code in a TEXT tournament) is dead code here.
     """
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise RuntimeError("ANTHROPIC_API_KEY is not set; cannot run pairwise dedup")
+    if not llm_credentials_set():
+        raise RuntimeError("neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set; cannot run pairwise dedup")
 
     temp_root = Path(tempfile.mkdtemp(prefix="dedup-pair-"))
     try:

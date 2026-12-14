@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -18,6 +17,7 @@ from core.git import sanitize_git_text
 from core.logging import get_logger
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.tasks.details import upload_file_to_minio
 
 
@@ -229,8 +229,8 @@ async def generate_and_upload_repo_diff_report(
     previous_boss_commit_hash: str | None = None,
     previous_boss_github_token: str | None = None,
 ) -> str | None:
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        logger.warning("ANTHROPIC_API_KEY is not set; skipping repo diff report")
+    if not llm_credentials_set():
+        logger.warning("neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set; skipping repo diff report")
         return None
     if not BUCKET_NAME:
         logger.warning("S3_BUCKET_NAME is not set; skipping repo diff report upload")
