@@ -504,6 +504,87 @@ class TestModelPrep:
         model_prep.set_stats.assert_awaited_once()
 
 
+class TestModelPrepGpuConflict:
+    """A trainer that refuses the GPUs as busy ran nothing: the attempt is not a failed prep and the GPUs stay reserved."""
+
+    async def test_task_prep_refused_is_not_counted_and_keeps_the_reservation(self, model_prep, monkeypatch):
+        monkeypatch.setattr(orchestrator, "_recover_model_prep_from_trainer", AsyncMock(return_value=False))
+        discard = AsyncMock()
+        monkeypatch.setattr(orchestrator, "_discard_prep_cost_run", discard)
+        model_prep.dispatch.side_effect = orchestrator.TrainerGpuConflictError("busy")
+        task = QuantFreeformRawTask(
+            **_base_fields(status=TaskStatus.AWAITING_MODEL_PREP, model_id="org/r1-base"),
+            dataset_type=InstructTextDatasetType(field_instruction="instruction"),
+            training_start_point=TrainingStartPoint.OWN_R1_MODEL,
+        )
+
+        await _run_model_prep_pass(model_prep, task)
+
+        discard.assert_awaited_once()
+        orchestrator._finish_prep_cost_run.assert_not_awaited()
+        release_calls = [c for c in orchestrator.tournament_sql.update_gpu_availability.await_args_list if c.args[2] == 0]
+        assert release_calls == []
+        assert task.status == TaskStatus.AWAITING_MODEL_PREP
+
+    async def test_task_prep_failure_is_still_counted_and_releases(self, model_prep, monkeypatch):
+        monkeypatch.setattr(orchestrator, "_recover_model_prep_from_trainer", AsyncMock(return_value=False))
+        discard = AsyncMock()
+        monkeypatch.setattr(orchestrator, "_discard_prep_cost_run", discard)
+        model_prep.dispatch.return_value = None
+        task = QuantFreeformRawTask(
+            **_base_fields(status=TaskStatus.AWAITING_MODEL_PREP, model_id="org/r1-base"),
+            dataset_type=InstructTextDatasetType(field_instruction="instruction"),
+            training_start_point=TrainingStartPoint.OWN_R1_MODEL,
+        )
+
+        await _run_model_prep_pass(model_prep, task)
+
+        discard.assert_not_awaited()
+        assert orchestrator._finish_prep_cost_run.await_args.args[1] is False
+        release_calls = [c for c in orchestrator.tournament_sql.update_gpu_availability.await_args_list if c.args[2] == 0]
+        assert len(release_calls) == 1
+
+    async def test_miner_prep_refused_is_not_counted_and_keeps_the_reservation(self, model_prep, monkeypatch):
+        discard = AsyncMock()
+        monkeypatch.setattr(orchestrator, "_discard_prep_cost_run", discard)
+        model_prep.dispatch.side_effect = orchestrator.TrainerGpuConflictError("busy")
+
+        await _run_model_prep_pass(model_prep, _env_task())
+
+        discard.assert_awaited_once()
+        orchestrator._finish_prep_cost_run.assert_not_awaited()
+        model_prep.set_stats.assert_not_awaited()
+        release_calls = [c for c in orchestrator.tournament_sql.update_gpu_availability.await_args_list if c.args[2] == 0]
+        assert release_calls == []
+
+
+class TestDispatchGpuConflict:
+    async def _dispatch(self, monkeypatch, status_code):
+        import httpx
+
+        from validator.tasks.prep import model as prep_model
+
+        transport = httpx.MockTransport(lambda request: httpx.Response(status_code, json={"detail": "x"}))
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            prep_model.httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs)
+        )
+        monkeypatch.setattr(prep_model, "trainer_auth_headers", lambda: {})
+        return await prep_model.dispatch_augmentation_and_stats(
+            task_id="t", model_id="m", training_data_url="u", augmentation_config=None,
+            task_type=TaskType.INSTRUCTTEXTTASK, trainer_ip="10.0.0.1", gpu_ids=[0],
+        )
+
+    async def test_409_raises_gpu_conflict(self, monkeypatch):
+        from validator.tasks.prep.model import TrainerGpuConflictError
+
+        with pytest.raises(TrainerGpuConflictError):
+            await self._dispatch(monkeypatch, 409)
+
+    async def test_other_http_errors_still_return_none(self, monkeypatch):
+        assert await self._dispatch(monkeypatch, 500) is None
+
+
 def _stats_with_near_duplicates(rate: float) -> SimpleNamespace:
     return SimpleNamespace(dataset=SimpleNamespace(near_duplicate_rate=rate))
 

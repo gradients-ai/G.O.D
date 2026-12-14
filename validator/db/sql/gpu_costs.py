@@ -134,6 +134,15 @@ async def _finish_active_run(
     )
 
 
+async def discard_cost_run(*, run_key: str, psql_db: PSQLDB) -> None:
+    """Drop the currently active run for a logical work identity: the work never started, so it used no GPU time."""
+    async with await psql_db.connection() as connection:
+        await connection.execute(
+            "DELETE FROM gpu_usage_runs WHERE source_key = $1 AND ended_at IS NULL",
+            run_key,
+        )
+
+
 async def finish_cost_run(
     *,
     run_key: str,

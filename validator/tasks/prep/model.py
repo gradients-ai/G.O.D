@@ -23,6 +23,10 @@ logger = get_logger(__name__)
 MODEL_PREP_TIMEOUT_SECONDS = 5400
 
 
+class TrainerGpuConflictError(Exception):
+    """The trainer refused the job because the requested GPUs are still busy there (HTTP 409): nothing ran."""
+
+
 def _build_env_configs(
     environment_names: list[EnvironmentName] | None = None,
 ) -> dict[EnvironmentName, EnvConfig]:
@@ -59,7 +63,7 @@ async def dispatch_augmentation_and_stats(
 
     The caller is responsible for GPU allocation and reservation.
     Returns ModelPrepResponse with augmented_model_id and baseline_stats,
-    or None on failure.
+    or None on failure. Raises TrainerGpuConflictError when the trainer refuses the GPUs as busy.
     """
     if ":" not in trainer_ip:
         trainer_ip_with_port = f"{trainer_ip}:8001"
@@ -94,6 +98,9 @@ async def dispatch_augmentation_and_stats(
             return result
     except httpx.HTTPStatusError as e:
         body = e.response.text[:500] if e.response else "no response body"
+        if e.response is not None and e.response.status_code == 409:
+            logger.warning(f"Model prep dispatch refused, GPUs {gpu_ids} busy on {trainer_ip_with_port}: {body}")
+            raise TrainerGpuConflictError(body) from e
         logger.error(f"Model prep dispatch failed (HTTP {e.response.status_code}): {body}")
         return None
     except Exception as e:
