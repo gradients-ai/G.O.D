@@ -255,24 +255,26 @@ changes:
     docs: []
     shipped_on: null
 
-  - id: image-r1-model-refresh
-    title: New base models for image round 1
+  - id: image-r1-r2-model-swap
+    title: Image rounds 1 and 2 swap models
     summary: >-
-      Image round 1 moves to new base models, replacing the current text-to-image families (Z-Image Turbo,
-      FLUX.2 klein 4B and MOSS-Image-Base). Round 1 on these models has saturated: in recent tournaments the best
-      and median test loss were within 1% of each other, below the 1% margin used to tell submissions apart, so
-      the round no longer separates strong training scripts from average ones. The new models will be named here
-      before the change merges on Friday 18 December. What to do: make sure your training script handles the new
-      round 1 models well; rounds 2, 3 and the boss round are unchanged.
+      Image rounds 1 and 2 swap their model pools. Round 1 will draw its task from Qwen-Image, Krea 2 and
+      HiDream-O1 text-to-image, and Qwen-Image-Edit-2511 and HiDream-O1 edit. Round 2 will draw from Z-Image Turbo,
+      FLUX.2 klein 4B and MOSS-Image-Base text-to-image. Round 1 on its current models has saturated: in recent
+      tournaments the best and median test loss were within 1% of each other, so the round no longer separates
+      strong training scripts from average ones. Round 3 and the boss round are unchanged. Merging Friday 18
+      December. What to do: make sure your training script handles every one of these models and both training
+      modes in round 1.
     why: >-
-      A round where nearly every submission lands on the same loss cannot rank miners. New models give the best
-      image pipelines room to pull ahead again in round 1.
+      A round where nearly every submission lands on the same loss cannot rank miners. Moving the larger models
+      and edit tasks to round 1 gives the best image pipelines room to pull ahead from the first round.
     areas: [image]
     status: planned
     date: 2026-12-21
     miner_action: >-
-      Make sure your image training script supports the new round 1 base models and check that the LoRAs it trains
-      on them generalise to the held-out test images; rounds 2, 3 and the boss round are unchanged.
+      Make sure your image training script handles Qwen-Image, Krea 2, Qwen-Image-Edit-2511 and HiDream-O1 (text-to-image
+      and edit) well from round 1, and Z-Image Turbo, FLUX.2 klein 4B and MOSS-Image-Base in round 2. Round 3 and the
+      boss round are unchanged.
     prs: []
     docs: []
     shipped_on: null
