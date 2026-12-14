@@ -146,14 +146,25 @@ async def test_planned_round_creates_one_task_drawn_from_its_slots(monkeypatch, 
     ]
 
 
-async def test_round_one_is_a_capped_text_to_image_task(monkeypatch):
+@pytest.mark.parametrize("slot", t_cst.LARGE_IMAGE_TASK_SPECS)
+async def test_round_one_draws_a_large_slot_at_the_default_size(monkeypatch, slot):
     world = World(monkeypatch, planned=True)
+    monkeypatch.setattr(task_creator.random, "choice", lambda choices: slot if slot in choices else choices[0])
 
     await task_creator.create_image_tournament_tasks(_round(1), TID, _config())
 
+    assert world.slots() == [slot]
+    assert world.draws[0]["max_num_prompts"] is None
+
+
+async def test_round_two_is_a_capped_small_text_to_image_task(monkeypatch):
+    world = World(monkeypatch, planned=True)
+
+    await task_creator.create_image_tournament_tasks(_round(2), TID, _config())
+
     model_type, mode = world.slots()[0]
-    assert model_type in t_cst.ROUND_ONE_IMAGE_MODEL_TYPES and mode == t_cst.ROUND_ONE_IMAGE_TRAINING_MODE == T2I
-    assert world.draws[0]["max_num_prompts"] == t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS == 30
+    assert model_type in t_cst.SMALL_IMAGE_MODEL_TYPES and mode == t_cst.SMALL_IMAGE_TRAINING_MODE == T2I
+    assert world.draws[0]["max_num_prompts"] == t_cst.SMALL_IMAGE_PAIR_CAP == 30
 
 
 @pytest.mark.parametrize("slot", t_cst.FINAL_ROUND_IMAGE_TASK_SPECS)
@@ -288,8 +299,8 @@ async def test_three_task_round_one_structure_round_one_has_three_capped_text_to
     created = await task_creator.create_image_tournament_tasks(_round(1), TID, _config())
 
     assert len(created) == t_cst.SMALL_TOURNAMENT_GROUP_TASKS == 3
-    assert world.slots() == [(model_type, T2I) for model_type in t_cst.ROUND_ONE_IMAGE_MODEL_TYPES]
-    assert {draw["max_num_prompts"] for draw in world.draws} == {t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS}
+    assert world.slots() == [(model_type, T2I) for model_type in t_cst.SMALL_IMAGE_MODEL_TYPES]
+    assert {draw["max_num_prompts"] for draw in world.draws} == {t_cst.SMALL_IMAGE_PAIR_CAP}
 
 
 async def test_three_task_round_one_structure_knockout_round_two_creates_one_task_per_pair(monkeypatch):
@@ -300,7 +311,7 @@ async def test_three_task_round_one_structure_knockout_round_two_creates_one_tas
     )
 
     assert len(created) == 1
-    assert world.slots()[0] in t_cst.ROUND_TWO_IMAGE_TASK_SPECS
+    assert world.slots()[0] in t_cst.LARGE_IMAGE_TASK_SPECS
     assert [(row.group_id, row.pair_id) for row in world.registered] == [(None, "tourn_round_002_pair_001")]
 
 
@@ -347,16 +358,25 @@ async def test_planned_round_replacement_keeps_the_slot_and_the_boss(monkeypatch
     assert task_creator.task_sql.detach_task_from_tournament.await_args.args[:2] == (original.task_id, TID)
 
 
-@pytest.mark.parametrize("planned", [True, False])
-async def test_round_one_replacement_keeps_the_round_one_pair_cap(monkeypatch, planned):
+@pytest.mark.parametrize(
+    ("planned", "round_number", "cap"),
+    [
+        (True, 1, None),
+        (True, 2, t_cst.SMALL_IMAGE_PAIR_CAP),
+        (False, 1, t_cst.SMALL_IMAGE_PAIR_CAP),
+        (False, 2, None),
+    ],
+)
+async def test_replacement_keeps_its_rounds_pair_cap(monkeypatch, planned, round_number, cap):
     nodes = [SimpleNamespace(hotkey="miner-1")]
-    world, original = _replacement_world(monkeypatch, planned=planned, original_nodes=nodes, round_number=1)
+    world, original = _replacement_world(monkeypatch, planned=planned, original_nodes=nodes, round_number=round_number)
     original.model_type, original.training_mode = ImageModelType.Z_IMAGE, T2I
+    round_id = f"tourn_round_{round_number:03d}"
 
-    await task_creator.replace_tournament_task(original.task_id, TID, "tourn_round_001", "tourn_round_001_group_001", None, _config())
+    await task_creator.replace_tournament_task(original.task_id, TID, round_id, f"{round_id}_group_001", None, _config())
 
     assert world.slots() == [(ImageModelType.Z_IMAGE, T2I)]
-    assert world.draws[0]["max_num_prompts"] == t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS
+    assert world.draws[0]["max_num_prompts"] == cap
 
 
 async def test_boss_round_replacement_keeps_the_slot_with_the_default_size(monkeypatch):

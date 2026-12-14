@@ -35,11 +35,11 @@ Each round is one task. Every miner in the round, and the boss, trains the same 
 
 | Round | Slots | Pairs | Advance |
 | --- | --- | --- | --- |
-| R1 | text-to-image: Z-Image, FLUX.2 Klein 4B, MOSS-Image-Base | at most 30 | top 8 |
-| R2 | text-to-image: Qwen-Image, Krea 2, HiDream-O1. Edit: Qwen-Image-Edit-2511, HiDream-O1 | at most 50 | top 4 |
+| R1 | text-to-image: Qwen-Image, Krea 2, HiDream-O1. Edit: Qwen-Image-Edit-2511, HiDream-O1 | at most 50 | top 8 |
+| R2 | text-to-image: Z-Image, FLUX.2 Klein 4B, MOSS-Image-Base | at most 30 | top 4 |
 | R3 | the six [final slots](#the-boss-round) | at most 50 | top 1 |
 
-Source: [`IMAGE_ROUND_PLAN`, `ROUND_ONE_IMAGE_MODEL_TYPES`, `ROUND_TWO_IMAGE_TASK_SPECS`, `FINAL_ROUND_IMAGE_TASK_SPECS`](../validator/tournament/constants.py).
+Source: [`IMAGE_ROUND_PLAN`, `SMALL_IMAGE_MODEL_TYPES`, `LARGE_IMAGE_TASK_SPECS`, `FINAL_ROUND_IMAGE_TASK_SPECS`](../validator/tournament/constants.py).
 
 - Round 1 advances on its task, ordered by [task score](#scoring). Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners.
 - With fewer miners than slots, all advance.
@@ -93,7 +93,7 @@ An edit manifest has one JSON object per line: `sample_id`, `instruction` (the e
 
 | Property | Value |
 | --- | --- |
-| Task size | 10 to 50 pairs, drawn at random; at most 30 in round 1 |
+| Task size | 10 to 50 pairs, drawn at random; at most 30 in round 2 |
 | Held out | a tenth of the pairs, rounded up |
 | Time budget | 0.5 to 1 hour, rising with the task size in 15-minute steps. Qwen-Image tasks, Qwen-Image-Edit-2511 tasks and MOSS-Image-Base edit tasks get 0.5 hours more, for 1 to 1.5 hours |
 

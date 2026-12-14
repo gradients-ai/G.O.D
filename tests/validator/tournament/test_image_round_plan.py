@@ -30,14 +30,24 @@ class TestThePlan:
             ImageRoundSpec(
                 round_number=1,
                 task_specs=(
+                    (ImageModelType.QWEN_IMAGE, ImageTrainingMode.TEXT_TO_IMAGE),
+                    (ImageModelType.KREA2, ImageTrainingMode.TEXT_TO_IMAGE),
+                    (ImageModelType.QWEN_IMAGE_EDIT_2511, ImageTrainingMode.EDIT),
+                    (ImageModelType.HIDREAM_O1, ImageTrainingMode.EDIT),
+                    (ImageModelType.HIDREAM_O1, ImageTrainingMode.TEXT_TO_IMAGE),
+                ),
+                advance=8,
+            ),
+            ImageRoundSpec(
+                round_number=2,
+                task_specs=(
                     (ImageModelType.Z_IMAGE, ImageTrainingMode.TEXT_TO_IMAGE),
                     (ImageModelType.FLUX2_KLEIN_4B, ImageTrainingMode.TEXT_TO_IMAGE),
                     (ImageModelType.MOSS_IMAGE_BASE, ImageTrainingMode.TEXT_TO_IMAGE),
                 ),
-                max_num_prompts=t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS,
-                advance=8,
+                max_num_prompts=30,
+                advance=4,
             ),
-            ImageRoundSpec(round_number=2, task_specs=t_cst.ROUND_TWO_IMAGE_TASK_SPECS, advance=4),
             ImageRoundSpec(round_number=3, task_specs=t_cst.FINAL_ROUND_IMAGE_TASK_SPECS, advance=1),
         )
 
