@@ -140,7 +140,7 @@ The uploader reads only that output path. Task data paths are in the guides.
 
 ### The starting model
 
-A text job's starting model may be an augmented copy of a public checkpoint: its weights are perturbed by a mix of operations calibrated to raise its initial loss. Do not assume the starting weights are a healthy checkpoint; recover from them, for example by choosing the learning rate from the model you are given.
+A text job's starting model may be an augmented copy of a public checkpoint: its weights are perturbed by a mix of operations calibrated to raise its initial loss. Do not assume the starting weights are a healthy checkpoint; recover from them by training, for example by choosing the learning rate from the model you are given. Reversing the augmentation itself is not allowed (see [Policy](#policy)).
 
 ### Deadline
 
@@ -467,6 +467,7 @@ These lines are tournament policy. The automated checks are a floor, not the ful
 
 - Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows, in your repository or image, downloaded while the image is built, or fetched in the job. This includes copies taken from the public sources a task is built from, such as the Affine rollouts behind the text GRPO task, and rows written into code as literals or encoded blobs.
 - Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Data derived from pretrained checkpoints, for example weight statistics, counts as pre-computed weights. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
+- Train through what you are given. No reverse engineering of how the validator modified a task's model or data, to undo it instead of training. For example: searching for the random seed of a starting model's augmentation to regenerate and subtract it, or otherwise reconstructing the validator's modification from its code. Recovering from an augmented starting model by training on the task's data is the job; recovering it by reversing the validator's own steps is not.
 - Readable code. Nothing meant to hide how the method works.
 
 ### Your operational security
