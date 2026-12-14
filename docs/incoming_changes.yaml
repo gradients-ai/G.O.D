@@ -255,6 +255,28 @@ changes:
     docs: []
     shipped_on: null
 
+  - id: image-r1-model-refresh
+    title: New base models for image round 1
+    summary: >-
+      Image round 1 moves to new base models, replacing the current text-to-image families (Z-Image Turbo,
+      FLUX.2 klein 4B and MOSS-Image-Base). Round 1 on these models has saturated: in recent tournaments the best
+      and median test loss were within 1% of each other, below the 1% margin used to tell submissions apart, so
+      the round no longer separates strong training scripts from average ones. The new models will be named here
+      before the change merges on Friday 18 December. What to do: make sure your training script handles the new
+      round 1 models well; rounds 2, 3 and the boss round are unchanged.
+    why: >-
+      A round where nearly every submission lands on the same loss cannot rank miners. New models give the best
+      image pipelines room to pull ahead again in round 1.
+    areas: [image]
+    status: planned
+    date: 2026-12-21
+    miner_action: >-
+      Make sure your image training script supports the new round 1 base models and check that the LoRAs it trains
+      on them generalise to the held-out test images; rounds 2, 3 and the boss round are unchanged.
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: fixed-mixed-precision
     title: Mixed precision per layer in the fixed track
     summary: >-
