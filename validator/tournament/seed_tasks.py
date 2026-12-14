@@ -1026,7 +1026,16 @@ async def _retry_missing_boss_round_seeds(tournament_id: str, config: Config) ->
             await _alert_role_out_of_replacements(tournament_id, role, detail, config)
             continue
         try:
-            seed = await _create_seed(role, tournament_id, previous.attempt + 1 if previous else 1, live, config)
+            # The previous attempt's task may still hold the role's slot (quant_task_sources): replacing it frees the slot,
+            # else _acquire_compression_task finds the slot taken by that dead task and never draws the new one.
+            seed = await _create_seed(
+                role,
+                tournament_id,
+                previous.attempt + 1 if previous else 1,
+                live,
+                config,
+                replacing_task_id=previous.task_id if previous else None,
+            )
         except Exception as e:
             logger.error(f"Tournament {tournament_id}: error re-creating seed {role.value}: {e}", exc_info=True)
             continue
