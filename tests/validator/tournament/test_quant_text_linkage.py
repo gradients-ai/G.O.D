@@ -1431,6 +1431,21 @@ class TestCompressionSeedLifecycle:
             SeedStatus.TRAINING,
         ]
 
+    async def test_a_replaced_role_whose_dead_task_still_holds_the_slot_is_redrawn_on_retry(self, qw):
+        await qw.create_seeds()
+        role = SeedRole.BOSS_R2_FREEFORM
+        old = qw.quant_seed(role)
+        qw.env.tasks[old.task_id].status = TaskStatus.PREP_TASK_FAILURE
+        old.status = SeedStatus.REPLACED  # retired with no live attempt; its source row still holds the slot
+        assert _source(qw, QuantSourceSlot.BOSS_R2_FREEFORM).quant_task_id == old.task_id
+
+        await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
+
+        new = qw.quant_seed(role)
+        assert new.attempt == old.attempt + 1 and new.task_id != old.task_id
+        assert _source(qw, QuantSourceSlot.BOSS_R2_FREEFORM).quant_task_id == new.task_id
+        assert next(s for s in qw.sources.sources if s.quant_task_id == old.task_id).superseded
+
     async def test_a_role_out_of_replacements_fails_without_halting_and_alerts_once(self, qw):
         await qw.create_seeds()
         role = SeedRole.BOSS_R2_FREEFORM
