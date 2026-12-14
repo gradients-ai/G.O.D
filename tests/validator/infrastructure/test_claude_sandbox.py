@@ -6,6 +6,7 @@ import pytest
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import llm_credentials_set
+from validator.infrastructure.claude_sandbox import model_from_env
 from validator.infrastructure.claude_sandbox import tool_call_denial
 
 
@@ -88,12 +89,39 @@ def test_agent_env_keeps_only_what_the_cli_needs():
     assert "PWD" not in env
 
 
-def test_agent_env_keeps_provider_settings():
-    env = agent_env({"ANTHROPIC_BASE_URL": "https://llm.example/", "ANTHROPIC_AUTH_TOKEN": "tok"})
-    assert env["ANTHROPIC_BASE_URL"] == "https://llm.example/" and env["ANTHROPIC_AUTH_TOKEN"] == "tok"
+def test_agent_env_maps_llm_settings_to_cli_names():
+    env = agent_env(
+        {"LLM_API_URL": "https://llm.example", "LLM_API_KEY": "k", "LLM_SMALL_MODEL": "small", "ANTHROPIC_API_KEY": "old"}
+    )
+    assert env["ANTHROPIC_BASE_URL"] == "https://llm.example" and env["ANTHROPIC_API_KEY"] == "k"
+    assert env["ANTHROPIC_SMALL_FAST_MODEL"] == "small" and env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "small"
+    assert env["LLM_API_KEY"] == ""
 
 
-def test_llm_credentials_set_accepts_key_or_token():
-    assert llm_credentials_set({"ANTHROPIC_API_KEY": "k"})
-    assert llm_credentials_set({"ANTHROPIC_AUTH_TOKEN": "t"})
-    assert not llm_credentials_set({"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""})
+def test_agent_env_never_sends_anthropic_key_to_another_provider():
+    env = agent_env({"LLM_API_URL": "https://llm.example", "ANTHROPIC_API_KEY": "old"})
+    assert env["ANTHROPIC_API_KEY"] == ""
+    assert not llm_credentials_set({"LLM_API_URL": "https://llm.example", "ANTHROPIC_API_KEY": "old"})
+
+
+def test_agent_env_keeps_anthropic_fallback():
+    env = agent_env({"ANTHROPIC_API_KEY": "old"})
+    assert env["ANTHROPIC_API_KEY"] == "old"
+    assert llm_credentials_set({"ANTHROPIC_API_KEY": "old"})
+    assert not llm_credentials_set({"ANTHROPIC_API_KEY": "", "LLM_API_KEY": ""})
+
+
+def test_model_from_env_reads_override_per_call(monkeypatch):
+    monkeypatch.delenv("LLM_REVIEW_MODEL", raising=False)
+    assert model_from_env("LLM_REVIEW_MODEL", "claude-opus-4-8") == "claude-opus-4-8"
+    monkeypatch.setenv("LLM_REVIEW_MODEL", "")
+    assert model_from_env("LLM_REVIEW_MODEL", "claude-opus-4-8") == "claude-opus-4-8"
+    monkeypatch.setenv("LLM_REVIEW_MODEL", "claude-opus-5-5")
+    assert model_from_env("LLM_REVIEW_MODEL", "claude-opus-4-8") == "claude-opus-5-5"
+
+
+def test_llm_credentials_set_reads_process_env(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_URL", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    assert llm_credentials_set()

@@ -5,7 +5,7 @@ normalized source, T2 Claude pairwise judgement) on exactly two repositories and
 the verdict. Nothing is written to a DB and nothing is uploaded — pure local self-service
 so a miner can check whether their submission would be flagged as a duplicate of another.
 
-The Claude step needs ANTHROPIC_API_KEY in the environment. Run it from a checkout of the
+The Claude step needs LLM_API_KEY (or ANTHROPIC_API_KEY) in the environment. Run it from a checkout of the
 G.O.D repo: the T2 agent is given that source so it can verify whether any claimed
 differentiators are real training-time inputs rather than dead code.
 
