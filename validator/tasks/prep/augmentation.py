@@ -5,6 +5,7 @@ No heavy dependencies — only stdlib, core models, and validator constants.
 
 import math
 import random
+import secrets
 from typing import TypeVar
 
 import validator.tasks.prep.constants as vcst
@@ -21,6 +22,15 @@ from core.models.task_models import TaskType
 
 
 T = TypeVar("T", AugmentationType, AugmentationScope, AugmentationOpType, ShuffleSelector)
+
+# OS randomness: the process-wide Mersenne Twister is predictable from its other outputs.
+_SYSTEM_RANDOM = random.SystemRandom()
+AUGMENTATION_SEED_BITS = 63
+
+
+def draw_augmentation_seed() -> int:
+    """Unguessable seed for one task's augmentation; 63 bits fit a signed bigint and are far too many to search."""
+    return secrets.randbits(AUGMENTATION_SEED_BITS)
 
 
 def weighted_choice(weights: dict[T, float], rng: random.Random) -> T:
@@ -123,10 +133,10 @@ def maybe_get_augmentation_config(task_type: TaskType) -> AugmentationConfig | N
     elif task_type not in (TaskType.IMAGETASK, TaskType.ENVIRONMENTTASK) and not vcst.AUGMENTATION_ENABLED_TEXT:
         return None
 
-    if random.random() >= vcst.AUGMENTATION_PROBABILITY:
+    if _SYSTEM_RANDOM.random() >= vcst.AUGMENTATION_PROBABILITY:
         return None
 
-    seed = random.randint(0, 2**32 - 1)
+    seed = draw_augmentation_seed()
     if vcst.AUGMENTATION_MIXED_ENABLED and task_type not in (TaskType.IMAGETASK, TaskType.ENVIRONMENTTASK):
         return draw_mixed_config(seed)
     rng = random.Random(seed)
