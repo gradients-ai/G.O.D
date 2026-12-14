@@ -72,9 +72,9 @@ class HfQuantTokenizer:
 
     def chat_labeller(self, chat_template: str | None) -> ChatTokenizer:
         # Without jinja2, apply_chat_template raises NameError on every row, which tokenize_chat would
-        # count as unrenderable rows: fail prep on the environment instead of blaming the data.
+        # count as unrenderable rows: hold prep on the environment (an ImportError) instead of blaming the data.
         if not is_jinja_available():
-            raise RuntimeError("jinja2 is not installed: transformers cannot render chat templates")
+            raise ImportError("jinja2 is not installed: transformers cannot render chat templates")
         return HfChatTokenizer(self._tokenizer, resolve_chat_template(chat_template, self._tokenizer))
 
 

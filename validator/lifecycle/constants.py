@@ -27,6 +27,9 @@ SEED_TIME_BOSS_EVAL_BACKOFF_SECONDS = 10 * 60
 PREP_FETCH_RETRY_BASE_SECONDS = 60
 PREP_FETCH_RETRY_MAX_SECONDS = 30 * 60
 PREP_FETCH_FAILURES_BEFORE_ALERT = 3
+# A prep that fails on an ImportError (a package missing from the validator's install) is held the same way, with the
+# same backoff, but alerts on its first failure: it is a setup fault that a redraw cannot fix and a human must install.
+PREP_SETUP_FAULT_FAILURES_BEFORE_ALERT = 1
 
 # Evaluation rows whose evaluation keeps failing for reasons that are not the miner's (infrastructure, or our own
 # evaluation error: validator.evaluation.errors.EvaluationInfraError). Each such failure re-queues the row and counts

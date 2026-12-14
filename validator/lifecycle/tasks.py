@@ -53,7 +53,7 @@ _TOURNAMENT_GROUP_EVAL_TYPES = frozenset({core_cst.EvalType.PVP, core_cst.EvalTy
 
 
 class PrepFetchBackoff(BaseModel):
-    """Consecutive DataFetchError prep failures of one task, and when (time.monotonic) it may be prepped again."""
+    """Consecutive held prep failures of one task (_hold_prep), and when (time.monotonic) it may be prepped again."""
 
     failures: int
     retry_at: float
@@ -141,9 +141,7 @@ def _attempt_delay_task(task: AnyTypeRawTask):
         task.status = TaskStatus.FAILURE_FINDING_NODES
         add_context_tag("status", task.status.value)
     else:
-        logger.info(
-            f"Adding in a delay of {lifecycle_cst.TASK_TIME_DELAY} minutes for now since no miners accepted the task"
-        )
+        logger.info(f"Adding in a delay of {lifecycle_cst.TASK_TIME_DELAY} minutes for now since no miners accepted the task")
         task.next_delay_at = task.next_delay_at + datetime.timedelta(minutes=lifecycle_cst.TASK_TIME_DELAY)
         task.status = TaskStatus.DELAYED
         add_context_tag("status", task.status.value)
@@ -163,13 +161,22 @@ async def _find_miners_for_task(config: Config):
     )
 
 
-async def _hold_prep_after_fetch_failure(original: AnyTypeRawTask, error: DataFetchError, config: Config) -> None:
-    """Put a task whose prep could not fetch its data back to PENDING exactly as it was before prep, and back off.
+def _is_prep_setup_fault(error: Exception) -> bool:
+    """A prep failure caused by the validator's own install (a missing or broken package), not by the task's data."""
+    return isinstance(error, ImportError)
 
-    It is neither failed nor replaced: a redraw would fetch from the same service. The failure that reaches
-    PREP_FETCH_FAILURES_BEFORE_ALERT alerts once; the retries go on at the capped backoff for as long as the outage lasts.
+
+async def _hold_prep(original: AnyTypeRawTask, error: Exception, config: Config) -> None:
+    """Put a task whose prep failed for a reason outside the task back to PENDING exactly as it was before prep, and back off.
+
+    The reason is a data fetch that did not go through (DataFetchError) or a setup fault of the validator itself
+    (_is_prep_setup_fault). It is neither failed nor replaced: a redraw would hit the same service or the same install, and
+    for a tournament seed it would spend a replacement on our own fault. The failure that reaches the alert count
+    (PREP_FETCH_FAILURES_BEFORE_ALERT, or PREP_SETUP_FAULT_FAILURES_BEFORE_ALERT for a setup fault) alerts once; the retries
+    go on at the capped backoff for as long as the failure lasts.
     """
     task_id = str(original.task_id)
+    setup_fault = _is_prep_setup_fault(error)
     previous = _PREP_FETCH_BACKOFF.get(task_id)
     failures = previous.failures + 1 if previous else 1
     delay = prep_fetch_retry_delay_seconds(failures)
@@ -177,22 +184,31 @@ async def _hold_prep_after_fetch_failure(original: AnyTypeRawTask, error: DataFe
     original.status = TaskStatus.PENDING
     add_context_tag("status", original.status.value)
     await tasks_sql.update_task(original, config.psql_db)
-    logger.warning(
-        f"Task {task_id}: data prep could not fetch its data ({failures} consecutive failures): {error}; "
+    what = "hit a setup fault of the validator (a missing package)" if setup_fault else "could not fetch its data"
+    log = logger.error if setup_fault else logger.warning
+    log(
+        f"Task {task_id}: data prep {what} ({failures} consecutive failures): {error}; "
         f"left {TaskStatus.PENDING.value}, prepped again in {int(delay)} s"
     )
-    if failures == lifecycle_cst.PREP_FETCH_FAILURES_BEFORE_ALERT:
-        await notify_evaluation_exception(
-            config,
-            task_id=task_id,
-            task_type=original.task_type,
-            context=(
-                f"Data prep could not fetch the task's data {failures} times in a row. The task is not failed or replaced: "
-                f"it stays pending and prep is retried with backoff (at most every "
-                f"{lifecycle_cst.PREP_FETCH_RETRY_MAX_SECONDS // 60} min) until the data can be fetched."
-            ),
-            error=error,
+    alert_at = (
+        lifecycle_cst.PREP_SETUP_FAULT_FAILURES_BEFORE_ALERT if setup_fault else lifecycle_cst.PREP_FETCH_FAILURES_BEFORE_ALERT
+    )
+    if failures != alert_at:
+        return
+    retry_note = (
+        f"The task is not failed or replaced: it stays pending and prep is retried with backoff (at most every "
+        f"{lifecycle_cst.PREP_FETCH_RETRY_MAX_SECONDS // 60} min)"
+    )
+    if setup_fault:
+        context = (
+            f"Data prep failed on a package missing from the validator's install. {retry_note} until the package is "
+            f"installed in the validator's environment (see pyproject.toml, the `validator` extra) and validator_cycle restarted."
         )
+    else:
+        context = (
+            f"Data prep could not fetch the task's data {failures} times in a row. {retry_note} until the data can be fetched."
+        )
+    await notify_evaluation_exception(config, task_id=task_id, task_type=original.task_type, context=context, error=error)
 
 
 async def _prep_task(task: AnyTypeRawTask, config: Config):
@@ -217,8 +233,8 @@ async def _prep_task(task: AnyTypeRawTask, config: Config):
             add_context_tag("status", task.status.value)
             await tasks_sql.update_task(task, config.psql_db)
             _PREP_FETCH_BACKOFF.pop(str(task.task_id), None)
-        except DataFetchError as e:
-            await _hold_prep_after_fetch_failure(original, e, config)
+        except (DataFetchError, ImportError) as e:  # ImportError: _is_prep_setup_fault
+            await _hold_prep(original, e, config)
         except Exception as e:
             _PREP_FETCH_BACKOFF.pop(str(task.task_id), None)
             logger.error(f"Error during task prep: {e}", exc_info=True)
@@ -344,9 +360,7 @@ async def _finalize_task_status_from_evaluations(task: AnyTypeRawTask, config: C
 
     rows = await tasks_sql.get_task_evaluation_rows(task.task_id, config.psql_db)
     if is_tournament_task:
-        successful_training_hotkeys = {
-            hotkey for hotkey, status in training_statuses.items() if status == "success"
-        }
+        successful_training_hotkeys = {hotkey for hotkey, status in training_statuses.items() if status == "success"}
         expected_rows = [row for row in rows if row["hotkey"] in successful_training_hotkeys]
         evaluation_hotkeys = {row["hotkey"] for row in expected_rows}
 
@@ -461,12 +475,8 @@ async def _evaluate_and_update_hotkeys(task: AnyTypeRawTask, hotkeys: list[str],
                 f"Evaluation deferred for task {task.task_id} hotkeys={sorted(deferred_set)} — "
                 "resetting to pending for next-cycle retry"
             )
-            await tasks_sql.update_task_evaluations_status(
-                task.task_id, list(deferred_set), "pending", config.psql_db
-            )
-            await tasks_sql.clear_task_evaluation_deployments(
-                task.task_id, list(deferred_set), config.psql_db
-            )
+            await tasks_sql.update_task_evaluations_status(task.task_id, list(deferred_set), "pending", config.psql_db)
+            await tasks_sql.clear_task_evaluation_deployments(task.task_id, list(deferred_set), config.psql_db)
     except PvPIncompleteError as e:
         # Tournament work may still be running in the background for pairs/miners
         # that already got GPUs. Only mark rows pending so the next cycle can

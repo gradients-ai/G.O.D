@@ -1,5 +1,5 @@
-"""_prep_task: a prep that cannot fetch its data (DataFetchError) leaves the task PENDING as it was, backs off and alerts once;
-any other prep failure still ends PREP_TASK_FAILURE."""
+"""_prep_task: a prep that cannot fetch its data (DataFetchError) or hits a missing package (ImportError) leaves the task
+PENDING as it was, backs off and alerts once; any other prep failure still ends PREP_TASK_FAILURE."""
 
 import uuid
 from datetime import datetime
@@ -126,6 +126,34 @@ async def test_a_deterministic_rejection_still_ends_prep_task_failure(seams):
 
 async def test_a_successful_prep_clears_the_backoff(seams):
     task = _task()
+    await lifecycle_tasks._prep_task(task, CONFIG)
+    seams.prep.side_effect = lambda prepped, *args: prepped
+
+    await lifecycle_tasks._prep_task(_task().model_copy(update={"task_id": task.task_id}), CONFIG)
+
+    assert seams.stored[-1].status in (TaskStatus.LOOKING_FOR_NODES, TaskStatus.AWAITING_MODEL_PREP)
+    assert str(task.task_id) not in lifecycle_tasks._PREP_FETCH_BACKOFF
+
+
+async def test_a_missing_package_holds_the_task_pending_and_alerts_on_the_first_failure(seams):
+    task = _task()
+    seams.error = ModuleNotFoundError("No module named 'transformers'")
+
+    for _ in range(3):
+        await lifecycle_tasks._prep_task(_task().model_copy(update={"task_id": task.task_id}), CONFIG)
+
+    assert all(row.status != TaskStatus.PREP_TASK_FAILURE for row in seams.stored)
+    assert seams.stored[-1].status == TaskStatus.PENDING and seams.stored[-1].model_id == "org/base"
+    assert lifecycle_tasks._PREP_FETCH_BACKOFF[str(task.task_id)].failures == 3
+    seams.notify.assert_awaited_once()
+    kwargs = seams.notify.await_args.kwargs
+    assert isinstance(kwargs["error"], ImportError)
+    assert "missing from the validator's install" in kwargs["context"]
+
+
+async def test_a_missing_package_then_a_fix_preps_the_same_task(seams):
+    task = _task()
+    seams.error = ModuleNotFoundError("No module named 'transformers'")
     await lifecycle_tasks._prep_task(task, CONFIG)
     seams.prep.side_effect = lambda prepped, *args: prepped
 
