@@ -12,6 +12,7 @@ from core.models.dataset_models import InstructTextDatasetType
 from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import AugmentationOp
 from core.models.model_prep_models import AugmentationOpType
+from core.models.model_prep_models import InstructBaselineStats
 from core.models.quant_models import QuantFormat
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -150,3 +151,22 @@ async def test_the_copy_path_regenerates_the_calibration_presigned_url(monkeypat
 
     assert copied.calibration_data == CAL_URL + "?fresh"
     assert {call.args[0] for call in regenerate.await_args_list} == {"https://t", "https://tr", CAL_URL}
+
+
+def _task_with_baseline_stats(status: TaskStatus) -> InstructTextRawTask:
+    task = _instruct_task(status)
+    task.baseline_stats = InstructBaselineStats.model_construct(task_type="instruct")
+    return task
+
+
+def test_baseline_stats_are_withheld_while_the_task_is_in_flight():
+    assert hide_sensitive_data_till_finished(_task_with_baseline_stats(TaskStatus.TRAINING)).baseline_stats is None
+
+
+def test_baseline_stats_are_withheld_for_a_hidden_seed_task_even_once_finished():
+    task = _task_with_baseline_stats(TaskStatus.SUCCESS)
+    assert hide_sensitive_data_till_finished(task, force_hidden=True).baseline_stats is None
+
+
+def test_baseline_stats_are_shown_once_the_task_is_finished():
+    assert hide_sensitive_data_till_finished(_task_with_baseline_stats(TaskStatus.SUCCESS)).baseline_stats is not None
