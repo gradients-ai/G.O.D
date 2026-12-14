@@ -65,19 +65,23 @@ _LLM_TO_CLI_ENV = (
 )
 
 
+def _setting(source, key: str) -> str:
+    return (source.get(key) or "").strip()
+
+
 def llm_credentials_set(environ: dict[str, str] | None = None) -> bool:
     """True when the reviews can authenticate. With `LLM_API_URL` set only `LLM_API_KEY` counts, so a leftover
     Anthropic key is never sent to another provider."""
     source = os.environ if environ is None else environ
-    if source.get(LLM_API_URL):
-        return bool(source.get(LLM_API_KEY))
-    return bool(source.get(LLM_API_KEY) or source.get("ANTHROPIC_API_KEY"))
+    if _setting(source, LLM_API_URL):
+        return bool(_setting(source, LLM_API_KEY))
+    return bool(_setting(source, LLM_API_KEY) or _setting(source, "ANTHROPIC_API_KEY"))
 
 
 def model_from_env(var: str, default: str) -> str:
     """Model name for a review: `var` from the environment when set, else `default`. Read per call, so a changed
     `.vali.env` applies after a restart whatever order the process loads it in."""
-    return os.environ.get(var) or default
+    return _setting(os.environ, var) or default
 
 
 def agent_env(environ: dict[str, str] | None = None) -> dict[str, str]:
@@ -87,9 +91,9 @@ def agent_env(environ: dict[str, str] | None = None) -> dict[str, str]:
     env = {key: "" for key in source if key not in AGENT_ENV_KEEP and key not in _SDK_OWNED_ENV}
     env.update({key: value for key, value in source.items() if key in AGENT_ENV_KEEP})
     for llm_key, cli_keys in _LLM_TO_CLI_ENV:
-        if source.get(llm_key):
-            env.update({cli_key: source[llm_key] for cli_key in cli_keys})
-    if source.get(LLM_API_URL) and not source.get(LLM_API_KEY):
+        if value := _setting(source, llm_key):
+            env.update({cli_key: value for cli_key in cli_keys})
+    if _setting(source, LLM_API_URL) and not _setting(source, LLM_API_KEY):
         env["ANTHROPIC_API_KEY"] = ""
     return env
 

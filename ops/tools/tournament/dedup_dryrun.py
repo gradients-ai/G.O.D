@@ -3,7 +3,7 @@
 Loads a tournament's participants (repo + commit + token) and runs the dedup pipeline
 WITHOUT writing anything or eliminating anyone. Prints the markdown report.
 
-Usage (on the validator, with .vali.env sourced for DATABASE_URL + ANTHROPIC_API_KEY):
+Usage (on the validator, with .vali.env sourced for DATABASE_URL + LLM_API_KEY or ANTHROPIC_API_KEY):
     python -m ops.tools.tournament.dedup_dryrun <tournament_id>            # T0+T1 only (no Claude)
     python -m ops.tools.tournament.dedup_dryrun <tournament_id> --full     # + T2 Claude pairwise
 """

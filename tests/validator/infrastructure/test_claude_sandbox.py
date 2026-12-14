@@ -125,3 +125,13 @@ def test_llm_credentials_set_reads_process_env(monkeypatch):
     monkeypatch.delenv("LLM_API_URL", raising=False)
     monkeypatch.setenv("LLM_API_KEY", "k")
     assert llm_credentials_set()
+
+
+def test_agent_env_ignores_blank_llm_settings():
+    env = agent_env({"LLM_API_URL": " ", "LLM_API_KEY": "", "ANTHROPIC_API_KEY": "old"})
+    assert env["ANTHROPIC_API_KEY"] == "old" and "ANTHROPIC_BASE_URL" not in env
+    assert llm_credentials_set({"LLM_API_URL": " ", "ANTHROPIC_API_KEY": "old"})
+
+
+def test_llm_api_key_alone_replaces_anthropic_key():
+    assert agent_env({"LLM_API_KEY": "new", "ANTHROPIC_API_KEY": "old"})["ANTHROPIC_API_KEY"] == "new"
