@@ -262,8 +262,8 @@ changes:
       HiDream-O1 text-to-image, and Qwen-Image-Edit-2511 and HiDream-O1 edit. Round 2 will draw from Z-Image Turbo,
       FLUX.2 klein 4B and MOSS-Image-Base text-to-image. Round 1 on its current models has saturated: in recent
       tournaments the best and median test loss were within 1% of each other, so the round no longer separates
-      strong training scripts from average ones. Round 3 and the boss round are unchanged. Merging Friday 18
-      December. What to do: make sure your training script handles every one of these models and both training
+      strong training scripts from average ones. We are also looking at new models for round 2 and will update this
+      entry once they are chosen. Round 3 and the boss round are unchanged. Merging Friday 18 December. What to do: make sure your training script handles every one of these models and both training
       modes in round 1.
     why: >-
       A round where nearly every submission lands on the same loss cannot rank miners. Moving the larger models
@@ -273,8 +273,8 @@ changes:
     date: 2026-12-21
     miner_action: >-
       Make sure your image training script handles Qwen-Image, Krea 2, Qwen-Image-Edit-2511 and HiDream-O1 (text-to-image
-      and edit) well from round 1, and Z-Image Turbo, FLUX.2 klein 4B and MOSS-Image-Base in round 2. Round 3 and the
-      boss round are unchanged.
+      and edit) well from round 1, and Z-Image Turbo, FLUX.2 klein 4B and MOSS-Image-Base in round 2 (round 2 may move
+      to new models; this entry will say so). Round 3 and the boss round are unchanged.
     prs: []
     docs: []
     shipped_on: null
