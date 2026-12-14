@@ -286,6 +286,26 @@ changes:
     docs: [docs/miner_compression.md]
     shipped_on: null
 
+  - id: base-emission-rebalance
+    title: Rebalanced base emissions between tracks
+    summary: >-
+      We will adjust the guaranteed base share of emissions for the text, image and compression tracks, which
+      today is text 0.25, compression 0.15 and image 0.15, with 0.45 floating by participation. Our product is
+      changing, and the base shares will move to reflect where our customers are. The new values will be
+      published here once the change moves into building, ahead of the Monday 28 December tournament.
+    why: >-
+      Base emissions should follow the work our customers rely on most. As the product changes, the fixed
+      shares are rebalanced so that each track is rewarded in line with its value to customers.
+    areas: [text, image, compression]
+    status: planned
+    date: 2026-12-28
+    miner_action: >-
+      Nothing yet. Check this entry for the new base shares before the 28 December tournament and plan which
+      tracks your training scripts compete in.
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: mac-mlx-formats
     title: Mac quantisation formats (MLX)
     summary: >-
