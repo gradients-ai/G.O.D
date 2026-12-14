@@ -117,3 +117,8 @@ class TestSkippedChunks:
         monkeypatch.setattr(t_cst, "CONTINUOUS_SFT_SKIPPED_CHUNKS", frozenset(range(t_cst.CONTINUOUS_SFT_NUM_CHUNKS)))
         with pytest.raises(ValueError):
             t_cst.continuous_sft_usable_train_index(0)
+
+    def test_out_of_range_skipped_chunk_raises(self, monkeypatch):
+        monkeypatch.setattr(t_cst, "CONTINUOUS_SFT_SKIPPED_CHUNKS", frozenset({t_cst.CONTINUOUS_SFT_NUM_CHUNKS + 13}))
+        with pytest.raises(ValueError):
+            t_cst.continuous_sft_usable_train_index(0)

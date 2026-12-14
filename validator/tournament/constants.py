@@ -280,6 +280,8 @@ CONTINUOUS_SFT_SKIPPED_CHUNKS: frozenset[int] = frozenset({13})
 
 def continuous_sft_usable_train_index(train_index: int) -> int:
     """The first train_index at or after train_index whose chunk is not skipped."""
+    if any(not 0 <= chunk < CONTINUOUS_SFT_NUM_CHUNKS for chunk in CONTINUOUS_SFT_SKIPPED_CHUNKS):
+        raise ValueError(f"skipped continuous-SFT chunks must be in 0..{CONTINUOUS_SFT_NUM_CHUNKS - 1}")
     if len(CONTINUOUS_SFT_SKIPPED_CHUNKS) >= CONTINUOUS_SFT_NUM_CHUNKS:
         raise ValueError("every continuous-SFT chunk is skipped")
     while train_index % CONTINUOUS_SFT_NUM_CHUNKS in CONTINUOUS_SFT_SKIPPED_CHUNKS:
