@@ -393,6 +393,7 @@ class TestTaskInFlightAcrossTheSwitch:
         assert db.state[LINEAGE]["train_index"] == 11
 
     async def test_cursor_walks_past_both_chunks_after_the_switch(self, monkeypatch):
+        monkeypatch.setattr(t_cst, "CONTINUOUS_SFT_SKIPPED_CHUNKS", frozenset())  # scheme arithmetic only
         db = FakeContinuousDb()
         db.seed(LINEAGE, 5, "v1")
         config, served = _wire_creation(monkeypatch, db)

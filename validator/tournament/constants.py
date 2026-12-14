@@ -271,6 +271,24 @@ CONTINUOUS_SFT_TRAINING_HOURS = 3.0
 # The chunk scheme of every continuous-SFT task this code creates; its train_index counts chunks of that scheme.
 CONTINUOUS_SFT_CHUNK_SCHEME = ChunkScheme.V2
 
+# The content service serves chunk train_index % CONTINUOUS_SFT_NUM_CHUNKS (its CONTINUOUS_SFT_NUM_CHUNKS; keep the two
+# equal). Chunks in CONTINUOUS_SFT_SKIPPED_CHUNKS are never trained on: a task whose cursor lands on one takes the next
+# chunk that is not skipped. Chunk 13 holds conversations of over 110k tokens that a 2xH100 run cannot fit.
+CONTINUOUS_SFT_NUM_CHUNKS = 16
+CONTINUOUS_SFT_SKIPPED_CHUNKS: frozenset[int] = frozenset({13})
+
+
+def continuous_sft_usable_train_index(train_index: int) -> int:
+    """The first train_index at or after train_index whose chunk is not skipped."""
+    if any(not 0 <= chunk < CONTINUOUS_SFT_NUM_CHUNKS for chunk in CONTINUOUS_SFT_SKIPPED_CHUNKS):
+        raise ValueError(f"skipped continuous-SFT chunks must be in 0..{CONTINUOUS_SFT_NUM_CHUNKS - 1}")
+    if len(CONTINUOUS_SFT_SKIPPED_CHUNKS) >= CONTINUOUS_SFT_NUM_CHUNKS:
+        raise ValueError("every continuous-SFT chunk is skipped")
+    while train_index % CONTINUOUS_SFT_NUM_CHUNKS in CONTINUOUS_SFT_SKIPPED_CHUNKS:
+        train_index += 1
+    return train_index
+
+
 # Knockout round task counts
 KNOCKOUT_PAIR_TASKS = 1
 

@@ -1624,22 +1624,26 @@ async def create_continuous_sft_task(config: Config, lineage: str, seed_model: s
             f"chunks; apply migration 20261113160000_continuous_sft_chunk_scheme.sql before creating this task"
         )
     base_model = state.last_winner_repo or seed_model
+    train_index = t_cst.continuous_sft_usable_train_index(state.train_index)
+    if train_index != state.train_index:
+        logger.warning(
+            f"CONTINUOUS_SFT_TASK: lineage={lineage} cursor {state.train_index} is on a skipped chunk; "
+            f"using train_index={train_index}"
+        )
 
     response = await call_content_service(
         service_cst.GET_CONTINUOUS_SFT_DATA_ENDPOINT,
         config.keypair,
-        {"train_index": state.train_index},
+        {"train_index": train_index},
     )
-    logger.info(
-        f"Retrieved continuous-SFT chunk data for lineage={lineage} train_index={state.train_index}: {response}"
-    )
+    logger.info(f"Retrieved continuous-SFT chunk data for lineage={lineage} train_index={train_index}: {response}")
     if not isinstance(response, dict):
         raise ValueError("Expected dict response from continuous-SFT data endpoint")
     train_url = response.get("train_s3_url")
     test_url = response.get("test_s3_url")
     if not train_url or not test_url:
         raise ValueError(f"continuous-SFT data response missing train/test url: {response}")
-    label = response.get("ds") or f"train-index-{state.train_index}"
+    label = response.get("ds") or f"train-index-{train_index}"
     ds_label = t_cst.continuous_sft_ds(lineage, label)
 
     number_of_hours = t_cst.CONTINUOUS_SFT_TRAINING_HOURS
@@ -1665,7 +1669,7 @@ async def create_continuous_sft_task(config: Config, lineage: str, seed_model: s
         # other chat_* fields keep ChatRawTask ShareGPT defaults; augmentation_config stays None.
     )
     logger.info(
-        f"CONTINUOUS_SFT_TASK: lineage={lineage} train_index={state.train_index} "
+        f"CONTINUOUS_SFT_TASK: lineage={lineage} train_index={train_index} "
         f"base_model={base_model} hours={number_of_hours} ds={ds_label}"
     )
     task = await add_task(task, config.psql_db)
@@ -1674,7 +1678,7 @@ async def create_continuous_sft_task(config: Config, lineage: str, seed_model: s
             ContinuousSftTaskChunk(
                 task_id=task.task_id,
                 lineage=lineage,
-                train_index=state.train_index,
+                train_index=train_index,
                 chunk_scheme=t_cst.CONTINUOUS_SFT_CHUNK_SCHEME,
             ),
             config.psql_db,
