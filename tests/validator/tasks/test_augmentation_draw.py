@@ -90,8 +90,8 @@ def test_mixed_config_round_trips() -> None:
 
 @pytest.fixture
 def coin_passes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(aug.random, "random", lambda: 0.0)
-    monkeypatch.setattr(aug.random, "randint", lambda low, high: 1234)
+    monkeypatch.setattr(aug._SYSTEM_RANDOM, "random", lambda: 0.0)
+    monkeypatch.setattr(aug, "draw_augmentation_seed", lambda: 1234)
 
 
 @pytest.mark.parametrize("task_type", TEXT_TASK_TYPES)
@@ -123,7 +123,7 @@ def test_mixed_augmentation_is_enabled_by_default() -> None:
 
 
 def test_coin_flip_can_skip(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(aug.random, "random", lambda: 0.99)
+    monkeypatch.setattr(aug._SYSTEM_RANDOM, "random", lambda: 0.99)
     assert aug.maybe_get_augmentation_config(TaskType.INSTRUCTTEXTTASK) is None
 
 
@@ -140,10 +140,35 @@ def test_version_1_draw_is_pinned(
     monkeypatch: pytest.MonkeyPatch, seed: int, aug_type: AugmentationType, scope: AugmentationScope, intensity: float
 ) -> None:
     monkeypatch.setattr(vcst, "AUGMENTATION_MIXED_ENABLED", False)
-    monkeypatch.setattr(aug.random, "random", lambda: 0.0)
-    monkeypatch.setattr(aug.random, "randint", lambda low, high: seed)
+    monkeypatch.setattr(aug._SYSTEM_RANDOM, "random", lambda: 0.0)
+    monkeypatch.setattr(aug, "draw_augmentation_seed", lambda: seed)
     config = aug.maybe_get_augmentation_config(TaskType.INSTRUCTTEXTTASK)
     assert config == AugmentationConfig(aug_type=aug_type, scope=scope, seed=seed, intensity=intensity)
+
+
+def test_augmentation_seed_is_wide_and_fresh() -> None:
+    seeds = [aug.draw_augmentation_seed() for _ in range(64)]
+    assert all(0 <= seed < 2**aug.AUGMENTATION_SEED_BITS for seed in seeds)
+    assert any(seed >= 2**32 for seed in seeds)
+    assert len(set(seeds)) == len(seeds)
+
+
+def test_global_random_state_does_not_fix_the_seed() -> None:
+    random.seed(0)
+    first = aug.draw_augmentation_seed()
+    random.seed(0)
+    assert aug.draw_augmentation_seed() != first
+
+
+def test_wide_seed_drives_both_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    seed = 2**63 - 1
+    assert aug.draw_mixed_config(seed) == aug.draw_mixed_config(seed)
+    monkeypatch.setattr(vcst, "AUGMENTATION_MIXED_ENABLED", False)
+    monkeypatch.setattr(aug._SYSTEM_RANDOM, "random", lambda: 0.0)
+    monkeypatch.setattr(aug, "draw_augmentation_seed", lambda: seed)
+    config = aug.maybe_get_augmentation_config(TaskType.INSTRUCTTEXTTASK)
+    assert config is not None and config.seed == seed
+    assert AugmentationConfig.model_validate(config.model_dump()).seed == seed
 
 
 def test_weighted_choice_covers_all_members() -> None:
