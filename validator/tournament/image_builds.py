@@ -68,6 +68,9 @@ SNAPSHOT_BRANCH_PREFIX = "t/"
 _SNAPSHOT_BRANCH_PATTERN = re.compile(r"t/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 REGISTRY_REPOSITORY = "god/trainers"
 WOODPECKER_CONFIG_PATHS = (".woodpecker.yml", ".woodpecker.yaml", ".woodpecker")
+# CI config never copied into the snapshot repo: it would run submission code in our org (GitHub Actions), and
+# pushing it needs a token with the GitHub `workflow` permission.
+SNAPSHOT_EXCLUDED_PATHS = (*WOODPECKER_CONFIG_PATHS, ".github/workflows")
 
 DOCKERFILE_PATHS: dict[TrainerImageVariant, tuple[str, ...]] = {
     TrainerImageVariant.TEXT: TEXT_DOCKERFILE_PATHS,
@@ -215,9 +218,10 @@ def snapshot_submission(
             work,
             *secrets,
         )
-        # Drop any Woodpecker config: the snapshot repo runs only our recipe, never one from a submission.
+        # Drop any CI config (Woodpecker, GitHub Actions): the snapshot repo runs only our recipe, never one from a
+        # submission.
         _git(["read-tree", "FETCH_HEAD"], work)
-        _git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *WOODPECKER_CONFIG_PATHS], work)
+        _git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *SNAPSHOT_EXCLUDED_PATHS], work)
         tree = _git(["write-tree"], work).strip()
         files = set(_git(["ls-tree", "-r", "--name-only", tree], work).splitlines())
         identity = ["-c", "user.name=god-validator", "-c", "user.email=validator@localhost"]

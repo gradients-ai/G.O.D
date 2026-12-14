@@ -1,5 +1,8 @@
+import subprocess
+
 import pytest
 
+from validator.tournament import image_builds
 from validator.tournament.image_builds import ImageBuildSettings
 from validator.tournament.image_builds import SnapshotError
 from validator.tournament.image_builds import snapshot_submission
@@ -54,3 +57,30 @@ def test_snapshot_rejects_before_running_git(monkeypatch, repo, commit, branch):
     monkeypatch.setattr("validator.tournament.image_builds._git", boom)
     with pytest.raises(SnapshotError):
         snapshot_submission(repo, commit, None, branch, SETTINGS)
+
+
+def _run(*args, cwd):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def test_snapshot_drops_ci_config(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    for path in ("Dockerfile", ".woodpecker.yml", ".github/workflows/ci.yml", ".github/CODEOWNERS", "src/train.py"):
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text("x\n")
+    _run("init", "-q", cwd=source)
+    _run("add", "-A", cwd=source)
+    _run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=source)
+    target = tmp_path / "snapshot.git"
+    _run("init", "-q", "--bare", str(target), cwd=tmp_path)
+
+    urls = {REPO: str(source), SETTINGS.snapshot_repo: str(target)}
+    real_env = image_builds._git_env
+    monkeypatch.setattr(image_builds, "_git_env", lambda: {**real_env(), "GIT_ALLOW_PROTOCOL": "file"})
+    monkeypatch.setattr("validator.tournament.image_builds.build_authenticated_git_url", lambda url, token: urls[url])
+    snapshot_submission(REPO, None, None, BRANCH, SETTINGS)
+
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", BRANCH], cwd=target, check=True, capture_output=True, text=True
+    ).stdout.split()
+    assert sorted(listed) == [".github/CODEOWNERS", "Dockerfile", "src/train.py"]
