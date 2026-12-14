@@ -286,6 +286,7 @@ def continuous_sft_usable_train_index(train_index: int) -> int:
         train_index += 1
     return train_index
 
+
 # Knockout round task counts
 KNOCKOUT_PAIR_TASKS = 1
 
