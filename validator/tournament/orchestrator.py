@@ -83,6 +83,7 @@ from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import has_published_calibration
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tasks.prep.model import TrainerGpuConflictError
 from validator.tasks.prep.model import dispatch_augmentation_and_stats
 from validator.tasks.quant_input_repo import delete_merged_repo
 from validator.tasks.quant_input_repo import full_model_rejection
@@ -313,6 +314,15 @@ async def _finish_prep_cost_run(
         )
     if result is not None and not success:
         await _give_up_on_failing_seed_prep(result, config)
+
+
+async def _discard_prep_cost_run(run_key: str, config: Config) -> None:
+    """A prep the trainer refused (its GPUs were still busy) never ran: drop its cost run so it is not counted as a
+    failed prep attempt."""
+    try:
+        await gpu_cost_sql.discard_cost_run(run_key=run_key, psql_db=config.psql_db)
+    except Exception as e:
+        logger.error(f"Failed to discard GPU cost run {run_key}: {e}", exc_info=True)
 
 
 async def _give_up_on_failing_seed_prep(run: dict, config: Config) -> None:
@@ -2818,6 +2828,7 @@ async def process_awaiting_model_prep_tasks(config: Config):
         prep_key = f"{task_id_str}:{hotkey}"
         cost_run_key = _prep_cost_run_key(task_id_str, hotkey)
         prep_success = False
+        gpu_conflict = False
         try:
             logger.info(
                 f"Running per-miner model prep for task {task.task_id} "
@@ -2857,18 +2868,30 @@ async def process_awaiting_model_prep_tasks(config: Config):
                     f"Model prep returned no baseline_stats for task {task.task_id} "
                     f"hotkey={hotkey[:8]}..., will retry next cycle"
                 )
+        except TrainerGpuConflictError:
+            gpu_conflict = True
+            logger.warning(
+                f"Trainer {trainer_ip} still uses GPUs {gpu_ids}; per-miner model prep for task {task.task_id} "
+                f"hotkey={hotkey[:8]}... will retry next cycle"
+            )
         except Exception as e:
             logger.error(
                 f"Per-miner model prep failed for task {task.task_id} hotkey={hotkey[:8]}...: {e}",
                 exc_info=True,
             )
         finally:
-            await _finish_prep_cost_run(cost_run_key, prep_success, config)
+            if gpu_conflict:
+                await _discard_prep_cost_run(cost_run_key, config)
+            else:
+                await _finish_prep_cost_run(cost_run_key, prep_success, config)
             _miner_prep_in_progress.discard(prep_key)
             try:
-                await tournament_sql.update_gpu_availability(
-                    trainer_ip, gpu_ids, 0, config.psql_db
-                )
+                # A refused dispatch keeps its reservation: the GPUs are busy, and the trainer sync frees the
+                # reservation once the trainer reports them free (after the grace period).
+                if not gpu_conflict:
+                    await tournament_sql.update_gpu_availability(
+                        trainer_ip, gpu_ids, 0, config.psql_db
+                    )
             except Exception:
                 pass
 
@@ -2894,6 +2917,7 @@ async def process_awaiting_model_prep_tasks(config: Config):
         task_id_str = str(task.task_id)
         cost_run_key = _prep_cost_run_key(task_id_str)
         prep_success = False
+        gpu_conflict = False
         try:
             await _start_prep_cost_run(
                 cost_run_key,
@@ -2932,18 +2956,29 @@ async def process_awaiting_model_prep_tasks(config: Config):
                     f"Model prep dispatch returned None for task {task.task_id}, "
                     f"will retry next cycle"
                 )
+        except TrainerGpuConflictError:
+            gpu_conflict = True
+            logger.warning(
+                f"Trainer {trainer_ip} still uses GPUs {gpu_ids}; model prep for task {task.task_id} "
+                f"will retry next cycle"
+            )
         except Exception as e:
             logger.error(
                 f"Model prep failed for task {task.task_id}: {e}",
                 exc_info=True,
             )
         finally:
-            await _finish_prep_cost_run(cost_run_key, prep_success, config)
+            if gpu_conflict:
+                await _discard_prep_cost_run(cost_run_key, config)
+            else:
+                await _finish_prep_cost_run(cost_run_key, prep_success, config)
             _model_prep_in_progress.discard(task_id_str)
             try:
-                await tournament_sql.update_gpu_availability(
-                    trainer_ip, gpu_ids, 0, config.psql_db
-                )
+                # See _run_miner_prep: a refused dispatch keeps its reservation.
+                if not gpu_conflict:
+                    await tournament_sql.update_gpu_availability(
+                        trainer_ip, gpu_ids, 0, config.psql_db
+                    )
             except Exception:
                 pass
 
