@@ -209,6 +209,18 @@ def _default_tokenizer_loader() -> Callable[[str], QuantTokenizer]:
     return load_quant_tokenizer
 
 
+def missing_prep_dependency() -> str | None:
+    """Why quant prep cannot run in this install (an import of its optional dependencies fails), or None.
+
+    Checked once when validator_cycle starts, so a validator installed without them is reported before a task is prepped.
+    """
+    try:
+        _default_tokenizer_loader()
+    except ImportError as e:
+        return str(e)
+    return None
+
+
 def _check_quant_eval_set(build: QuantEvalSetBuild) -> None:
     logger.info(
         f"Quant eval set: {len(build.examples)}/{build.n_rows} rows kept "
