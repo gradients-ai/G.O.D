@@ -124,6 +124,18 @@ async def test_records_the_task_chunk_after_add_task(monkeypatch):
     )
 
 
+async def test_skipped_chunk_takes_the_next_chunk(monkeypatch):
+    state = ContinuousSftState(lineage="qwen", train_index=13, last_winner_repo=None)
+    ccs, _ = _patch(monkeypatch, state=state, response=_good_response())
+    config = MagicMock()
+    task = await scheduler.create_continuous_sft_task(config, "qwen", SEED)
+    assert ccs.call_args[0][2] == {"train_index": 14}
+    scheduler.record_continuous_sft_task_chunk.assert_awaited_once_with(
+        ContinuousSftTaskChunk(task_id=task.task_id, lineage="qwen", train_index=14, chunk_scheme=ChunkScheme.V2),
+        config.psql_db,
+    )
+
+
 async def test_failed_chunk_record_deletes_the_task_and_reraises(monkeypatch):
     state = ContinuousSftState(lineage="qwen", train_index=7, last_winner_repo=None)
     _, add_task = _patch(monkeypatch, state=state, response=_good_response())

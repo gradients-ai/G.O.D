@@ -8,6 +8,8 @@ these are cheap, high-value regression guards.
 
 from types import SimpleNamespace
 
+import pytest
+
 from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
 from validator.tournament import constants as t_cst
@@ -90,3 +92,28 @@ class TestSeedRouting:
     def test_seed_repo_none_for_non_continuous_ds(self):
         assert t_cst.continuous_sft_seed_repo_for_ds("tatsu-lab/alpaca") is None
         assert t_cst.continuous_sft_seed_repo(None) is None
+
+
+class TestSkippedChunks:
+    def test_chunk_13_is_skipped(self):
+        assert 13 in t_cst.CONTINUOUS_SFT_SKIPPED_CHUNKS
+
+    def test_usable_index_unchanged_off_a_skipped_chunk(self):
+        for index in (0, 12, 14, 15, 16, 28, 30):
+            assert t_cst.continuous_sft_usable_train_index(index) == index
+
+    def test_skipped_chunk_moves_to_the_next_one(self):
+        assert t_cst.continuous_sft_usable_train_index(13) == 14
+
+    def test_skipped_chunk_after_wrapping(self):
+        n = t_cst.CONTINUOUS_SFT_NUM_CHUNKS
+        assert t_cst.continuous_sft_usable_train_index(13 + n) == 14 + n
+
+    def test_consecutive_skipped_chunks(self, monkeypatch):
+        monkeypatch.setattr(t_cst, "CONTINUOUS_SFT_SKIPPED_CHUNKS", frozenset({13, 14}))
+        assert t_cst.continuous_sft_usable_train_index(13) == 15
+
+    def test_all_chunks_skipped_raises(self, monkeypatch):
+        monkeypatch.setattr(t_cst, "CONTINUOUS_SFT_SKIPPED_CHUNKS", frozenset(range(t_cst.CONTINUOUS_SFT_NUM_CHUNKS)))
+        with pytest.raises(ValueError):
+            t_cst.continuous_sft_usable_train_index(0)
