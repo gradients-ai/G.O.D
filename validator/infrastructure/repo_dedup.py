@@ -15,7 +15,6 @@ import asyncio
 import hashlib
 import itertools
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -30,8 +29,11 @@ import validator.tournament.constants as t_cst
 from core.git import sanitize_git_text
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
+from validator.infrastructure.claude_sandbox import LLM_REVIEW_MODEL
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
+from validator.infrastructure.claude_sandbox import model_from_env
 from validator.tournament.models import DedupCluster
 from validator.tournament.models import DedupResult
 from validator.tournament.models import DedupTier
@@ -456,7 +458,7 @@ async def _judge_pair(cwd: Path, dir_a: str, dir_b: str, file_summary: str, runt
     )
     options = ClaudeAgentOptions(
         cwd=str(cwd),
-        model=t_cst.TOURN_DEDUP_CLAUDE_MODEL,
+        model=model_from_env(LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL),
         max_turns=t_cst.TOURN_DEDUP_CLAUDE_MAX_TURNS,
         max_budget_usd=t_cst.TOURN_DEDUP_CLAUDE_MAX_BUDGET_USD,
         permission_mode="dontAsk",
@@ -473,6 +475,8 @@ async def _judge_pair(cwd: Path, dir_a: str, dir_b: str, file_summary: str, runt
         result_text = ""
         async for message in query(prompt=prompt, options=options):
             if isinstance(message, ResultMessage):
+                if message.is_error:
+                    logger.warning(f"dedup: Claude returned an error: {(message.result or '')[:300]}")
                 result_text = message.result or ""
         try:
             relationship, confidence, reason = _parse_verdict(result_text)
@@ -527,8 +531,8 @@ async def run_pairwise_dedup(
     ``tournament_type`` scopes the T2 judge to the live training path: a differentiator that only fires
     under another tournament type's tasks (e.g. env-only code in a TEXT tournament) is dead code here.
     """
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise RuntimeError("ANTHROPIC_API_KEY is not set; cannot run pairwise dedup")
+    if not llm_credentials_set():
+        raise RuntimeError("no LLM API key set (see LLM_API_KEY in docs/developer.md); cannot run pairwise dedup")
 
     temp_root = Path(tempfile.mkdtemp(prefix="dedup-pair-"))
     try:

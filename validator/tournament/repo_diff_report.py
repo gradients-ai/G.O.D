@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -16,8 +15,11 @@ from core.git import build_authenticated_git_url
 from core.git import git_subprocess_env
 from core.git import sanitize_git_text
 from core.logging import get_logger
+from validator.infrastructure.claude_sandbox import LLM_DIFF_REPORT_MODEL
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
+from validator.infrastructure.claude_sandbox import model_from_env
 from validator.tasks.details import upload_file_to_minio
 
 
@@ -196,7 +198,7 @@ async def _run_claude_report(prompt: str, cwd: Path) -> str:
     ClaudeAgentOptions, ResultMessage, query = _import_claude_sdk()
     options = ClaudeAgentOptions(
         cwd=cwd,
-        model=t_cst.CLAUDE_REPO_DIFF_MODEL,
+        model=model_from_env(LLM_DIFF_REPORT_MODEL, t_cst.CLAUDE_REPO_DIFF_MODEL),
         max_turns=t_cst.CLAUDE_REPO_DIFF_MAX_TURNS,
         max_budget_usd=t_cst.CLAUDE_REPO_DIFF_MAX_BUDGET_USD,
         permission_mode="dontAsk",
@@ -211,6 +213,8 @@ async def _run_claude_report(prompt: str, cwd: Path) -> str:
     final_result = ""
     async for message in query(prompt=prompt, options=options):
         if isinstance(message, ResultMessage):
+            if message.is_error:
+                raise RuntimeError(f"Claude Agent SDK returned an error for the repo diff report: {(message.result or '')[:300]}")
             final_result = message.result or ""
 
     if not final_result:
@@ -229,8 +233,8 @@ async def generate_and_upload_repo_diff_report(
     previous_boss_commit_hash: str | None = None,
     previous_boss_github_token: str | None = None,
 ) -> str | None:
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        logger.warning("ANTHROPIC_API_KEY is not set; skipping repo diff report")
+    if not llm_credentials_set():
+        logger.warning("no LLM API key set (see LLM_API_KEY in docs/developer.md); skipping repo diff report")
         return None
     if not BUCKET_NAME:
         logger.warning("S3_BUCKET_NAME is not set; skipping repo diff report upload")

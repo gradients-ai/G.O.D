@@ -51,11 +51,50 @@ _PATH_KEYS = ("file_path", "path", "notebook_path")
 _GLOB_KEYS = {"Glob": ("pattern",), "Grep": ("glob",)}
 
 
+# Provider-neutral settings in `.vali.env`, and the Claude Code CLI variable each one is passed to the agent as. The
+# provider must speak the Anthropic Messages API (`x-api-key` auth). The ANTHROPIC_* names still work as a fallback.
+LLM_API_URL = "LLM_API_URL"
+LLM_API_KEY = "LLM_API_KEY"
+LLM_SMALL_MODEL = "LLM_SMALL_MODEL"
+LLM_REVIEW_MODEL = "LLM_REVIEW_MODEL"
+LLM_DIFF_REPORT_MODEL = "LLM_DIFF_REPORT_MODEL"
+_LLM_TO_CLI_ENV = (
+    (LLM_API_URL, ("ANTHROPIC_BASE_URL",)),
+    (LLM_API_KEY, ("ANTHROPIC_API_KEY",)),
+    (LLM_SMALL_MODEL, ("ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL")),
+)
+
+
+def _setting(source, key: str) -> str:
+    return (source.get(key) or "").strip()
+
+
+def llm_credentials_set(environ: dict[str, str] | None = None) -> bool:
+    """True when the reviews can authenticate. With `LLM_API_URL` set only `LLM_API_KEY` counts, so a leftover
+    Anthropic key is never sent to another provider."""
+    source = os.environ if environ is None else environ
+    if _setting(source, LLM_API_URL):
+        return bool(_setting(source, LLM_API_KEY))
+    return bool(_setting(source, LLM_API_KEY) or _setting(source, "ANTHROPIC_API_KEY"))
+
+
+def model_from_env(var: str, default: str) -> str:
+    """Model name for a review: `var` from the environment when set, else `default`. Read per call, so a changed
+    `.vali.env` applies after a restart whatever order the process loads it in."""
+    return _setting(os.environ, var) or default
+
+
 def agent_env(environ: dict[str, str] | None = None) -> dict[str, str]:
-    """`ClaudeAgentOptions.env` for a review agent: the kept variables as they are, every other one emptied."""
+    """`ClaudeAgentOptions.env` for a review agent: the kept variables as they are, every other one emptied, and the
+    LLM_* settings passed on under the CLI's own names."""
     source = dict(os.environ if environ is None else environ)
     env = {key: "" for key in source if key not in AGENT_ENV_KEEP and key not in _SDK_OWNED_ENV}
     env.update({key: value for key, value in source.items() if key in AGENT_ENV_KEEP})
+    for llm_key, cli_keys in _LLM_TO_CLI_ENV:
+        if value := _setting(source, llm_key):
+            env.update({cli_key: value for cli_key in cli_keys})
+    if _setting(source, LLM_API_URL) and not _setting(source, LLM_API_KEY):
+        env["ANTHROPIC_API_KEY"] = ""
     return env
 
 

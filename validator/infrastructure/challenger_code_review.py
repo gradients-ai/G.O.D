@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -15,8 +14,11 @@ from core.logging import get_logger
 from core.models.image_models import IMAGE_SIBLING_CHECKPOINTS
 from core.models.tournament_models import TournamentType
 from validator.infrastructure.challenger_dependency_review import materialize_dependencies
+from validator.infrastructure.claude_sandbox import LLM_REVIEW_MODEL
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import llm_credentials_set
+from validator.infrastructure.claude_sandbox import model_from_env
 from validator.infrastructure.repo_dedup import _sanitize_reason
 from validator.infrastructure.repo_dedup import _snapshot_god_source
 from validator.tournament.models import IntegrityVerdict
@@ -99,7 +101,7 @@ async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[
     )
     options = ClaudeAgentOptions(
         cwd=str(cwd),
-        model=t_cst.TOURN_DEDUP_CLAUDE_MODEL,
+        model=model_from_env(LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL),
         max_turns=t_cst.TOURN_DEDUP_CLAUDE_MAX_TURNS,
         max_budget_usd=t_cst.TOURN_DEDUP_CLAUDE_MAX_BUDGET_USD,
         permission_mode="dontAsk",
@@ -113,6 +115,8 @@ async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[
     result_text = ""
     async for message in query(prompt=prompt, options=options):
         if isinstance(message, ResultMessage):
+            if message.is_error:
+                logger.warning(f"Claude returned an error for the code review: {(message.result or '')[:300]}")
             result_text = message.result or ""
     return _parse_verdict(result_text)
 
@@ -230,8 +234,8 @@ async def review_challenger_code(
         )
         await asyncio.to_thread(shutil.rmtree, repo / ".git", ignore_errors=True)
 
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
+        if not llm_credentials_set():
+            raise RuntimeError("no LLM API key set (see LLM_API_KEY in docs/developer.md)")
         if not await asyncio.to_thread(_snapshot_god_source, temp_root / "_god_source"):
             raise RuntimeError("could not snapshot validator source for the code review")
 

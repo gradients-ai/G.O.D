@@ -115,7 +115,10 @@ Added by hand:
 | `EVAL_BACKEND` | `validator/evaluation/remote.py` | Remote evaluation backend: `basilica` (default) or `runpod`. |
 | `EVAL_RUNPOD_*` | `validator/evaluation/runpod.py` | Runpod backend settings. See [the evaluation runbook](../ops/runbooks/evaluation_flow_debugging.md). |
 | `NINETEEN_API_KEY` | `validator/tasks/synthetics/constants.py` | Key for the content service. |
-| `ANTHROPIC_API_KEY` | `validator/infrastructure/`, `validator/tournament/repo_diff_report.py` | Key for code review, duplicate-submission review and repository diff reports. |
+| `LLM_API_KEY` | `validator/infrastructure/claude_sandbox.py` | Key for code review, duplicate-submission review and repository diff reports. The provider must speak the Anthropic Messages API (`x-api-key` auth). `ANTHROPIC_API_KEY` still works when `LLM_API_URL` is unset. |
+| `LLM_API_URL` | same | Optional. Base URL of the provider (e.g. `https://api.saygm.com`). Origin only, no `/v1`. Unset: Anthropic. When set, only `LLM_API_KEY` is used, never `ANTHROPIC_API_KEY`. Set URL, key and any model overrides together: `LLM_API_KEY` alone replaces the Anthropic key. |
+| `LLM_REVIEW_MODEL`, `LLM_DIFF_REPORT_MODEL` | same, `validator/tournament/constants.py` | Optional. Model for code review and dedup (default `claude-opus-4-8`), and for repo diff reports (default `claude-sonnet-4-5`). Set them when the provider lacks a default. Read per call. |
+| `LLM_SMALL_MODEL` | same | Optional. Small model the Claude Code CLI uses for its own background calls, when the provider names it differently. |
 | `S3_SECURE` | `validator/infrastructure/minio_client.py` | Default `true` (HTTPS). Set `false` only for a plain-HTTP store. |
 | `SUBNET_API_PORT` | `ops/validator_ops/start_validator.sh` | Starts the public API. See [subnet_api/README.md](../subnet_api/README.md). |
 | `GRAFANA_PASSWORD` | `ops/compose/docker-compose.observability.yml` | Validator Grafana admin password. Required: compose refuses to start without it. `task validator` (`ops/validator_ops/setup_grafana.sh`) generates one when it is missing. |
