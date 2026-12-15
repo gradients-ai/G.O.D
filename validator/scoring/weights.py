@@ -329,7 +329,7 @@ async def get_node_weights_from_tournament_audit_data(
     # With no burn node, the unpaid participation weights have nowhere to go and the vector is short by exactly them.
     expected_weight_sum = 1.0 - unpaid_participation
     if burn_node_id is not None:
-        all_node_weights[burn_node_id] = scaled_burn_weight + undistributed_weight + unpaid_participation
+        all_node_weights[burn_node_id] = max(0.0, scaled_burn_weight + undistributed_weight + unpaid_participation)
         expected_weight_sum = 1.0
         logger.info(
             f"Burn weight: base={scaled_burn_weight:.10f} + undistributed={undistributed_weight:.10f} "
