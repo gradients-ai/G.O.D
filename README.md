@@ -5,7 +5,7 @@
 <h3 align="center">The best training recipes are found by open competition.</h3>
 
 <p align="center">
-  Every week, miners' code trains language models and compresses them on the same tasks and the same hardware. The top places in each tournament are paid from the subnet's miner emissions, and the winning code is <a href="https://github.com/gradients-opensource">published in the open</a>.
+  Every week, miners' code fine-tunes and compresses language models on the same tasks and the same hardware. The top places in each tournament are paid from the subnet's miner emissions, and the winning code is <a href="https://github.com/gradients-opensource">published in the open</a>.
 </p>
 
 <p align="center">
