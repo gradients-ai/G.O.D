@@ -98,7 +98,7 @@ Created before it (`LEGACY_PLACE_SHARES`): 1st place is paid 0.85 with no bonuse
 
 `get_tournament_burn_details` raises on a non-finite pool, on a negative one, and on pools and burn that do not sum to 1.0, so weights are never set from `inf`, `nan` or an overfilled pie.
 
-`get_node_weights_from_tournament_audit_data` raises when the payload has a burn weight and the burn hotkey is not registered, and when the node weights are further than `WEIGHT_SUM_TOLERANCE` (0.001) from 1.0. Submitted short, a vector is normalised by the chain and the missing weight is paid to every node pro rata.
+`get_node_weights_from_tournament_audit_data` raises when the payload has a burn weight and the burn hotkey is not registered, and when the node weights are further than `WEIGHT_SUM_TOLERANCE` (1e-6) from 1.0. The participation weight of a participant that cannot be paid (an unregistered hotkey, or the burn hotkey itself) goes to the burn node, so those do not shorten the vector; with no burn node registered the vector may be short by exactly those weights. Submitted short otherwise, a vector is normalised by the chain and the missing weight is paid to every node pro rata.
 
 In each case nothing is submitted or uploaded. The weight setter logs the error and tries again 25 blocks later.
 

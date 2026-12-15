@@ -227,7 +227,8 @@ async def get_node_weights_from_tournament_audit_data(
 ) -> NodeWeightsResult:
     """The node weights of an audit payload. Raises ValueError, so no vector is returned to submit, when the payload has
     a burn weight and the burn hotkey is not registered, or when the weights do not sum to 1.0 within
-    cts.WEIGHT_SUM_TOLERANCE."""
+    cts.WEIGHT_SUM_TOLERANCE. The participation weight of a participant that cannot be paid goes to the burn node; only
+    with no burn node registered is the vector allowed to be short, by exactly those weights."""
     all_nodes: list[Node] = fetch_nodes._get_nodes_for_uid(substrate, netuid)
     hotkey_to_node_id: dict[str, int] = {node.hotkey: node.node_id for node in all_nodes}
 
@@ -304,10 +305,15 @@ async def get_node_weights_from_tournament_audit_data(
     weight_sum_after_tournament = sum(all_node_weights)
     logger.info(f"Weight sum after tournament weights applied: {weight_sum_after_tournament:.10f}")
 
+    # A participant that cannot be paid (its hotkey is not registered, or it is the burn hotkey, whose node weight is set
+    # below) leaves its participation weight to the burn node, so the vector still sums to 1.0.
+    unpaid_participation = 0.0
     for hotkey in participants:
-        node_id = hotkey_to_node_id.get(hotkey)
+        node_id = _paid_node_id(hotkey, hotkey_to_node_id)
         if node_id is not None:
             all_node_weights[node_id] += cts.TOURNAMENT_PARTICIPATION_WEIGHT
+        else:
+            unpaid_participation += cts.TOURNAMENT_PARTICIPATION_WEIGHT
 
     # Check sum after participation weights added
     weight_sum_after_participation = sum(all_node_weights)
@@ -320,30 +326,29 @@ async def get_node_weights_from_tournament_audit_data(
         # Submitted without it, the chain would normalise the vector and hand the burn share to the miners.
         logger.error(f"Burn hotkey {cts.EMISSION_BURN_HOTKEY} is not registered; refusing burn weight {scaled_burn_weight}")
         raise ValueError(f"Burn hotkey is not registered and the burn weight is {scaled_burn_weight:.6f}")
+    # With no burn node, the unpaid participation weights have nowhere to go and the vector is short by exactly them.
+    expected_weight_sum = 1.0 - unpaid_participation
     if burn_node_id is not None:
-        all_node_weights[burn_node_id] = scaled_burn_weight + undistributed_weight
+        all_node_weights[burn_node_id] = scaled_burn_weight + undistributed_weight + unpaid_participation
+        expected_weight_sum = 1.0
         logger.info(
             f"Burn weight: base={scaled_burn_weight:.10f} + undistributed={undistributed_weight:.10f} "
-            f"= total={all_node_weights[burn_node_id]:.10f}"
+            f"+ unpaid participation={unpaid_participation:.10f} = total={all_node_weights[burn_node_id]:.10f}"
         )
 
     # Final weight sum check
     final_weight_sum = sum(all_node_weights)
     logger.info("=== FINAL WEIGHT SUM CHECK ===")
     logger.info(f"Total weight sum (before normalization): {final_weight_sum:.10f}")
-    logger.info("Expected: 1.0")
-    logger.info(f"Difference from 1.0: {abs(final_weight_sum - 1.0):.10f}")
-    logger.info(f"Weights sum to 1.0? {abs(final_weight_sum - 1.0) < 0.0001}")
+    logger.info(f"Expected: {expected_weight_sum:.10f}")
+    logger.info(f"Difference: {abs(final_weight_sum - expected_weight_sum):.10f}")
     logger.info(f"Number of non zero node weights: {sum(1 for weight in all_node_weights if weight != 0)}")
 
-    if abs(final_weight_sum - 1.0) > cts.WEIGHT_SUM_TOLERANCE:
+    if abs(final_weight_sum - expected_weight_sum) > cts.WEIGHT_SUM_TOLERANCE:
         # A short vector is normalised by the chain, which pays the missing weight to every node pro rata.
-        logger.error(f"Weights sum to {final_weight_sum:.10f}, not 1.0; refusing the vector")
-        raise ValueError(f"Node weights sum to {final_weight_sum:.10f}, not 1.0")
-    if abs(final_weight_sum - 1.0) >= 0.0001:
-        logger.warning(f"⚠️  WARNING: Weights DO NOT sum to 1.0! Sum is {final_weight_sum:.10f}")
-    else:
-        logger.info("✅ Weights correctly sum to 1.0")
+        logger.error(f"Weights sum to {final_weight_sum:.10f}, not {expected_weight_sum:.10f}; refusing the vector")
+        raise ValueError(f"Node weights sum to {final_weight_sum:.10f}, not {expected_weight_sum:.10f}")
+    logger.info(f"✅ Weights correctly sum to {expected_weight_sum:.10f}")
 
     return NodeWeightsResult(node_ids=all_node_ids, node_weights=all_node_weights)
 

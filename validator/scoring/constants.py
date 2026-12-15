@@ -46,10 +46,10 @@ PVP_PERF_DIFF_AT_THRESHOLD = 0.10
 
 # Tournament score and weight distribution
 TOURNAMENT_PARTICIPATION_WEIGHT = 0.0001
-# A node weight vector further than this from 1.0 is refused (weights.get_node_weights_from_tournament_audit_data). It is
-# wider than one participation weight: the burn node's weight is set, not added to, so the burn hotkey's own
-# participation weight is dropped while it is an active participant and the vector then sums to 0.9999.
-WEIGHT_SUM_TOLERANCE = 0.001
+# A node weight vector further than this from the sum it must have is refused
+# (weights.get_node_weights_from_tournament_audit_data). It only absorbs float rounding: it is far below one participation
+# weight, and unpaid participation weights are accounted for exactly.
+WEIGHT_SUM_TOLERANCE = 1e-6
 # Emission split and place shares from this instant on (2026-12-21 00:00 UTC, the Monday the first tournaments under them
 # open). Nothing switches on the deploy date:
 # - Pools: the fixed split below is paid once BOTH the latest completed text tournament and the latest completed

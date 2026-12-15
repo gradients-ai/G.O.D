@@ -19,6 +19,7 @@ import pytest
 
 import validator.scoring.constants as cts
 from core.models.tournament_models import TournamentType
+from validator.scoring import emission_balance
 from validator.scoring import weights as weights_module
 from validator.scoring.emission_balance import burn_share
 from validator.scoring.emission_balance import compute_dynamic_base_weights
@@ -605,24 +606,53 @@ class TestAVectorThatWouldLoseTheBurnIsRefused:
         """Before the switch, with no burn hotkey to take an unregistered winner's share."""
         audit = await _audit(ALL_OLD)
 
-        with pytest.raises(ValueError, match="not 1.0"):
+        with pytest.raises(ValueError, match="Node weights sum to"):
             await _node_weights(audit, [hotkey for hotkey in HOTKEYS if hotkey not in (BURN, "q1")])
 
     async def test_pools_that_overfill_the_vector_raise(self):
         audit = await _audit(ALL_SWITCHED)
         audit.text_tournament_weight = 0.5
 
-        with pytest.raises(ValueError, match="not 1.0"):
+        with pytest.raises(ValueError, match="Node weights sum to"):
             await _node_weights(audit)
 
-    async def test_the_burn_hotkeys_own_participation_weight_is_within_the_tolerance(self):
-        """The burn node's weight is set, not added to, so the vector sums to 0.9999 while the boss is a participant."""
-        audit = await _audit(ALL_SWITCHED, participants=["champ", BURN])
+    @pytest.mark.parametrize("created", [ALL_OLD, ALL_SWITCHED], ids=["old", "new"])
+    @pytest.mark.parametrize("unpaid", [1, 9, 30])
+    async def test_unpaid_participants_leave_their_participation_weight_to_the_burn_node(self, created, unpaid):
+        """Deregistered participants and the burn hotkey itself: each would shorten the vector by one participation
+        weight. With nine or more of them the vector still sums to 1.0 and is not refused."""
+        gone = [BURN] + [f"deregistered_{index}" for index in range(unpaid - 1)]
+        audit = await _audit(created, participants=["champ", "t2"] + gone)
+        without = await _audit(created, participants=["champ", "t2"])
+        without.participants = audit.participants
 
         weights = await _node_weights(audit)
 
-        assert sum(weights.values()) == pytest.approx(1.0 - cts.TOURNAMENT_PARTICIPATION_WEIGHT, abs=1e-9)
-        assert cts.TOURNAMENT_PARTICIPATION_WEIGHT < cts.WEIGHT_SUM_TOLERANCE < 0.05 * cts.EMISSION_QUANT_SHARE
+        slice_ = cts.TOURNAMENT_PARTICIPATION_WEIGHT
+        scale = 1.0 - (2 + unpaid) * slice_
+        assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
+        assert weights[BURN] == pytest.approx(audit.burn_weight * scale + unpaid * slice_, abs=1e-12)
+        # Every other node is paid exactly what it was paid before the slices moved to the burn node.
+        pool = audit.text_tournament_weight * scale
+        first = 0.95 if created is ALL_SWITCHED else 0.85
+        assert weights["champ"] == pytest.approx(first * pool + slice_)
+        assert weights["t2"] == pytest.approx((1.0 - first - (0.0 if created is ALL_SWITCHED else 0.05)) * pool + slice_)
+        assert weights["q1"] == pytest.approx(first * audit.quant_tournament_weight * scale)
+
+    async def test_with_no_burn_node_the_vector_is_short_by_the_unpaid_participation_weights_only(self):
+        """Before the switch, with the burn hotkey unregistered: nine deregistered participants are not a refusal."""
+        gone = [f"deregistered_{index}" for index in range(9)]
+        audit = await _audit(ALL_OLD, participants=["champ"] + gone)
+        registered = [hotkey for hotkey in HOTKEYS if hotkey != BURN]
+
+        weights = await _node_weights(audit, registered)
+
+        assert sum(weights.values()) == pytest.approx(1.0 - 9 * cts.TOURNAMENT_PARTICIPATION_WEIGHT, abs=1e-12)
+        with pytest.raises(ValueError, match="Node weights sum to"):
+            await _node_weights(audit, [hotkey for hotkey in registered if hotkey != "q1"])
+
+    def test_the_tolerance_is_far_below_one_participation_weight(self):
+        assert cts.WEIGHT_SUM_TOLERANCE <= cts.TOURNAMENT_PARTICIPATION_WEIGHT / 10
 
     async def test_the_weight_setter_submits_nothing_when_the_vector_is_refused(self):
         submit = AsyncMock(return_value=True)
@@ -643,6 +673,24 @@ class TestAVectorThatWouldLoseTheBurnIsRefused:
 
 
 class TestTheMixedStateIsLogged:
+    @pytest.fixture(autouse=True)
+    def no_warning_logged_yet(self, monkeypatch):
+        monkeypatch.setattr(emission_balance, "_mixed_state_warned_at", None)
+
+    async def test_it_is_logged_once_an_hour_not_on_every_cycle(self, caplog, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(emission_balance.time, "monotonic", lambda: clock[0])
+
+        first = await self._warnings(ONLY_TEXT_NEW, caplog)
+        caplog.clear()
+        clock[0] += 300.0
+        five_minutes_later = await self._warnings(ONLY_TEXT_NEW, caplog)
+        caplog.clear()
+        clock[0] += emission_balance._MIXED_STATE_WARNING_INTERVAL_SECONDS
+        an_hour_later = await self._warnings(ONLY_TEXT_NEW, caplog)
+
+        assert (len(first), len(five_minutes_later), len(an_hour_later)) == (1, 0, 1)
+
     async def _warnings(self, created, caplog) -> list[str]:
         latest = _latest(created)
 

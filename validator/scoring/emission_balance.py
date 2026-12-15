@@ -27,6 +27,7 @@ round 1 (round_results.count_round_one_above_boss). When the round-1 ranking can
 tournament falls back to the hotkeys that completed a round-1 task.
 """
 
+import time
 from statistics import mean
 
 import validator.scoring.constants as cts
@@ -91,18 +92,28 @@ def burn_share(base_weights: dict[TournamentType, float]) -> float:
 _SWITCH_TYPES: tuple[TournamentType, ...] = (TournamentType.TEXT, TournamentType.QUANT)
 
 
+# The mixed-state warning of fixed_split_active is logged at most this often per process; it is evaluated on every weight
+# set and by the endpoints.
+_MIXED_STATE_WARNING_INTERVAL_SECONDS = 3600.0
+_mixed_state_warned_at: float | None = None
+
+
 async def fixed_split_active(psql_db) -> bool:
     """Whether the fixed split is paid: the latest completed tournament of BOTH text and compression was created at or
     after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A type with no completed tournament, or one whose latest completed tournament
     is older, keeps the participation-driven split for every type. It depends on the tournaments only, never on the
-    clock or the deploy date. Warns while one of the two is past the gate and the other is not."""
+    clock or the deploy date. Warns, at most once an hour, while one of the two is past the gate and the other is not."""
+    global _mixed_state_warned_at
     past_gate: dict[TournamentType, bool] = {}
     for tournament_type in _SWITCH_TYPES:
         latest = await get_latest_completed_tournament(psql_db, tournament_type)
         past_gate[tournament_type] = latest is not None and created_under_fixed_split(latest.created_at)
     if all(past_gate.values()):
         return True
-    if any(past_gate.values()):
+    now = time.monotonic()
+    warning_due = _mixed_state_warned_at is None or now - _mixed_state_warned_at >= _MIXED_STATE_WARNING_INTERVAL_SECONDS
+    if any(past_gate.values()) and warning_due:
+        _mixed_state_warned_at = now
         waiting = ", ".join(t.value for t in _SWITCH_TYPES if not past_gate[t])
         done = ", ".join(t.value for t in _SWITCH_TYPES if past_gate[t])
         logger.warning(
