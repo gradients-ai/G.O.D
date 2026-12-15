@@ -286,8 +286,8 @@ changes:
       compression, and part of emissions will be burned again. The new fees and how the burn works will be
       published here before the Monday 21 December tournament.
     why: >-
-      Lower fees make it cheaper to enter every tournament. Details of the burn and the reasons for it will
-      follow with the final numbers.
+      Bittensor is changing how the chain handles subnet emissions. Lower entry fees and a returning burn are
+      our response to those mechanism changes; the details will follow with the final numbers.
     areas: [text, image, compression]
     status: planned
     date: 2026-12-21
