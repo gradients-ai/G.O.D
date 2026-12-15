@@ -284,8 +284,8 @@ changes:
     summary: >-
       In response to changes in how Bittensor handles subnet emissions, entry fees are halved from the Monday
       21 December tournaments: text 0.3 TAO (was 0.6) and compression 0.25 TAO (was 0.5). Once the 21 December
-      tournaments are signed off (about Friday 25 December), half of all miner emissions is burned and the rest is
-      split in fixed shares, 27.5% to text and 22.5% to compression, with no more shifting by number of entries. Within
+      tournaments are signed off (about Friday 25 December), miner emissions are split in fixed shares: 37.5% to
+      text, 32.5% to compression and the remaining 30% burned, with no more shifting by number of entries. Within
       each tournament from 21 December, 2nd place starts at 5% of its pool and gains 5 points for each task it
       beats the boss on, up to 25%; 3rd place is no longer paid; 1st takes the rest. Until the switch, payouts stay
       as they are today. Details: PR #1543 (https://github.com/gradients-ai/G.O.D/pull/1543), merging Friday
@@ -306,14 +306,14 @@ changes:
   - id: image-paused
     title: Image tournament paused
     summary: >-
-      There is no image tournament from Monday 21 December. We are reworking the image tournament and will bring
-      it back; its return will be announced here. Until the 21 December text and compression tournaments are
+      There is no image tournament from Monday 21 December. The image tournament is being revamped around what the
+      market wants: watch this space. Until the 21 December text and compression tournaments are
       signed off (about Friday 25 December), the current image champion is paid as today; after that the image
       share goes to the burn. Text and compression run every week as usual. Details: PR #1543
       (https://github.com/gradients-ai/G.O.D/pull/1543), merging Friday 18 December.
     why: >-
       Part of the response to Bittensor's changes in how subnets handle emissions: emissions go to text and
-      compression and the burn while the image tournament is reworked.
+      compression and the burn while the image tournament is revamped.
     areas: [image]
     status: testing
     date: 2026-12-21
