@@ -288,8 +288,7 @@ changes:
       text, 32.5% to compression and the remaining 30% burned, with no more shifting by number of entries. Within
       each tournament from 21 December, 2nd place starts at 5% of its pool and gains 5 points for each task it
       beats the boss on, up to 25%; 3rd place is no longer paid; 1st takes the rest. Until the switch, payouts stay
-      as they are today. Details: PR #1543 (https://github.com/gradients-ai/G.O.D/pull/1543), merging Friday
-      18 December.
+      as they are today. Details: PR #1543 (https://github.com/gradients-ai/G.O.D/pull/1543).
     why: >-
       Bittensor is changing how the chain handles subnet emissions. Lower entry fees and a returning burn are
       our response to those mechanism changes.
@@ -310,7 +309,7 @@ changes:
       market wants: watch this space. Until the 21 December text and compression tournaments are
       signed off (about Friday 25 December), the current image champion is paid as today; after that the image
       share goes to the burn. Text and compression run every week as usual. Details: PR #1543
-      (https://github.com/gradients-ai/G.O.D/pull/1543), merging Friday 18 December.
+      (https://github.com/gradients-ai/G.O.D/pull/1543).
     why: >-
       Part of the response to Bittensor's changes in how subnets handle emissions: emissions go to text and
       compression and the burn while the image tournament is revamped.
