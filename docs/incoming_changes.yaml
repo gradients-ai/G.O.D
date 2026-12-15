@@ -279,6 +279,25 @@ changes:
     docs: [docs/miner_image.md]
     shipped_on: null
 
+  - id: fee-cut-burn-return
+    title: Lower entry fees and the burn returns
+    summary: >-
+      Tournament entry fees will come down from today's 0.6 TAO for text, 0.4 TAO for image and 0.5 TAO for
+      compression, and part of emissions will be burned again. The new fees and how the burn works will be
+      published here before the Monday 21 December tournament.
+    why: >-
+      Lower fees make it cheaper to enter every tournament. Details of the burn and the reasons for it will
+      follow with the final numbers.
+    areas: [text, image, compression]
+    status: planned
+    date: 2026-12-21
+    miner_action: >-
+      Nothing yet. Check this entry for the new entry fees and the burn details before the 21 December
+      tournament.
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: fixed-mixed-precision
     title: Mixed precision per layer in the fixed track
     summary: >-
