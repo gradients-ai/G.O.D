@@ -122,6 +122,7 @@ A GRPO train file has one row per prompt.
 | the `field_sft` column, when the task names it | a list of `{output, round}` objects. Each `output` is a reference trace |
 
 - A row can have an empty list in either column. Every column is present on every row.
+- Your code may filter and order the train data however it likes: drop rows, rollouts or traces, and choose the order they are trained on. The `round` of each rollout and trace is there for this, for example to keep only some rounds or to train on them round by round. Filtering and ordering use only the train file given to the job ([Policy](miner.md#policy)).
 - A rollout's `output` is the model's full text, including its reasoning block.
 - Rollouts and traces can be longer than the evaluation cap of 32,768 new tokens and longer than the model's context window.
 - The math task's reward function grades with `math-verify`. To run it, or to grade your own rollouts, your image needs `math-verify==0.9.0`.
