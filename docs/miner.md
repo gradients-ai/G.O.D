@@ -52,11 +52,14 @@ Three tournaments run every week. Times are UTC. `quant` is the API value of the
 
 | Tournament | Endpoint on your miner | Weekly start | Entry fee | Guide |
 | --- | --- | --- | --- | --- |
-| Text | `GET /training_repo/text` | Monday 08:00 | `0.6 TAO` | [Text guide](miner_text.md) |
-| Image | `GET /training_repo/image` | Monday 12:00 | `0.4 TAO` | [Image guide](miner_image.md) |
-| Compression | `GET /training_repo/quant` | Monday 10:00 | `0.5 TAO` | [Compression guide](miner_compression.md) |
+| Text | `GET /training_repo/text` | Monday 08:00 | `0.3 TAO` | [Text guide](miner_text.md) |
+| Image | `GET /training_repo/image` | paused | `0.2 TAO` | [Image guide](miner_image.md) |
+| Compression | `GET /training_repo/quant` | Monday 10:00 | `0.25 TAO` | [Compression guide](miner_compression.md) |
 
 Each tournament is entered on its endpoint and charges one fee per entry. Entering two tournaments is two entries and two fees.
+
+> [!NOTE]
+> The image tournament is paused: no new image tournament is opened ([`PAUSED_TOURNAMENT_TYPES`](../validator/tournament/constants.py)). Answering the image endpoint enters nothing and charges nothing while it is paused.
 
 ### Advancing
 
@@ -344,44 +347,82 @@ A champion defends without doing anything. The boss is entered from the publishe
 
 ## Payouts
 
-The top three of a tournament are paid. The validator sets a weight on the hotkey that entered, and that weight is the hotkey's share of the subnet's miner emission. It is paid from the moment the tournament completes until the next tournament of its kind completes.
+The top two of a tournament are paid. The validator sets a weight on the hotkey that entered, and that weight is the hotkey's share of the subnet's miner emission. It is paid from the moment the tournament completes until the next tournament of its kind completes.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/payouts-dark.svg"><img src="assets/readme/payouts-light.svg" alt="Each tournament's share of the miner emission between its base minimum and its maximum, and the split over three paid places. The numbers are in the tables below." width="100%"></picture>
 </p>
 
+The figure shows tournaments created before 21 December 2026. The numbers for both are in the tables below.
+
 Keep that hotkey registered on the subnet. A share whose hotkey is not registered is burned.
+
+> [!IMPORTANT]
+> The shares and places below apply to tournaments created from Monday 21 December 2026, 00:00 UTC ([`EMISSION_SPLIT_EFFECTIVE_FROM`](../validator/scoring/constants.py)). Tournaments created before that date keep the earlier numbers for as long as they are paid: see [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026).
 
 ### Who holds each place
 
-| Result | 1st | 2nd | 3rd |
-| --- | --- | --- | --- |
-| The challenger takes the crown | challenger | boss | third-place miner |
-| The boss keeps the crown | boss | challenger | third-place miner |
+| Result | 1st | 2nd |
+| --- | --- | --- |
+| The challenger takes the crown | challenger | boss |
+| The boss keeps the crown | boss | challenger |
 
 - A place held by the boss is paid to the defending champion's hotkey.
-- Which miner is third in each tournament is in [Placements](../validator/tournament/README.md#placements).
-- When the boss keeps the crown, the miners in 2nd and 3rd are each compared with the boss on average rank over rounds 1-3. If the boss's average rank is strictly better than a miner's, that miner's share goes to the defending champion. On a tie the miner is paid.
+- 3rd place is not paid.
+- When the boss keeps the crown, the miner in 2nd is compared with the boss on average rank over rounds 1-3. If the boss's average rank is strictly better than the miner's, the miner's share goes to the defending champion. On a tie the miner is paid.
 
 Source: [`boss_rank_shares.py`](../validator/tournament/boss_rank_shares.py), [`get_boss_round_pair_weights`](../validator/scoring/tournaments.py), [`_paid_node_id`](../validator/scoring/weights.py).
 
 ### Share per tournament
 
-Shares are fractions of the subnet's miner emission.
+Shares are fractions of the subnet's miner emission. They are fixed: participation does not move them.
 
-| Tournament | Base minimum | Maximum |
-| --- | --- | --- |
-| Text | 0.225 | 0.67 |
-| Image | 0.155 | 0.60 |
-| Compression | 0.175 | 0.62 |
+| Tournament | Share |
+| --- | --- |
+| Text | 0.275 |
+| Image | 0 (paused) |
+| Compression | 0.225 |
+| Burned | 0.50 |
 
-The minimums sum to 0.555. The other 0.445 floats between the tournaments by participation: a tournament with fewer contenders gets more of it. A maximum is the minimum plus the whole 0.445.
+The burned half is set as weight on the burn hotkey, with every share that is not paid out.
 
-Participation counts contenders, not sign-ups. A contender is a miner that ranked above the boss in round 1. How the floating share is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
+**When these shares start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from 21 December 2026. Until both have completed, every tournament's share, the image champion's included, is the one in [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026), and nothing is burned. The date the validator code is deployed changes nothing.
+
+Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
 
 ### Split over the paid places
 
-Each paid place has a base share of its tournament's share. 2nd and 3rd add a bonus for each task they won head-to-head against the boss. The bonuses come out of 1st place's share, so the three places always add up to the whole.
+2nd place has a base share of its tournament's share and adds a bonus for each task it won head-to-head against the boss. The bonus comes out of 1st place's share, so the two places always add up to the whole.
+
+| Place | Base | Bonus per win against the boss | Tasks that count | Maximum |
+| --- | --- | --- | --- | --- |
+| 1st | 95% | | | |
+| 2nd | 5% | +5 points | Rounds 1-3 and the boss-round tasks it played | 25% |
+
+1st is paid what 2nd leaves: 95% with no bonus, never less than 75%. 2nd reaches its maximum at four wins.
+
+A win is the win of the [crown rule](../validator/tournament/README.md#seven-head-to-heads), with the same margin. A task that was close but not a win earns nothing. Only tasks that were played count: a tournament that ends after round 3 has no boss-round tasks, and a text boss round whose big task was not created has no big task to win.
+
+| Example | 1st | 2nd |
+| --- | --- | --- |
+| No wins against the boss | 95% | 5% |
+| 2nd won 2 tasks | 85% | 15% |
+| 2nd won 4 tasks or more | 75% | 25% |
+
+- When the challenger takes the crown, the old boss holds 2nd and is paid the base 5%.
+- A share that goes to the defending champion under the average-rank comparison above goes whole, bonus included.
+- A tournament with one paid place pays it the whole share.
+- A tournament that did not play rounds 1-3 against the boss pays the base shares.
+
+A tournament's place split is decided by the day it was created and stays with it for as long as it is paid.
+
+The head-to-head results are stored when the tournament completes, and the stored results set the shares for as long as the tournament is paid. `GET /tournament/{tournament_id}/details` returns them in `boss_head_to_heads`, with each place's share in `place_shares`.
+
+Source: [`place_share`](../validator/scoring/tournaments.py), [`place_share_rule`](../validator/scoring/tournaments.py), [`boss_head_to_heads.py`](../validator/tournament/boss_head_to_heads.py).
+
+### Tournaments created before 21 December 2026
+
+A tournament created before 21 December 2026, 00:00 UTC pays three places. Which miner is third is in [Placements](../validator/tournament/README.md#placements).
 
 | Place | Base | Bonus per win against the boss | Tasks that count | Maximum |
 | --- | --- | --- | --- | --- |
@@ -389,25 +430,17 @@ Each paid place has a base share of its tournament's share. 2nd and 3rd add a bo
 | 2nd | 10% | +5 points | Rounds 1-3 and the boss-round tasks it played | 40% |
 | 3rd | 5% | +2.5 points | Rounds 1-3 | 12.5% |
 
-1st is paid what 2nd and 3rd leave: 85% with no bonuses, never less than 47.5%. 2nd reaches its maximum at six wins.
+1st is paid what 2nd and 3rd leave, never less than 47.5%. 3rd is compared with the boss on average rank as 2nd is. With no third-place miner, 2nd is paid as above and 1st takes the rest.
 
-A win is the win of the [crown rule](../validator/tournament/README.md#seven-head-to-heads), with the same margin. A task that was close but not a win earns nothing. Only tasks that were played count: a tournament that ends after round 3 has no boss-round tasks, and a text boss round whose big task was not created has no big task to win.
+Until the fixed shares above start, each tournament's share is a base minimum plus a part of a floating 0.445:
 
-| Example | 1st | 2nd | 3rd |
-| --- | --- | --- | --- |
-| No wins against the boss | 85% | 10% | 5% |
-| 2nd won 3 tasks, 3rd won 1 | 67.5% | 25% | 7.5% |
-| 2nd won 5 tasks, 3rd won 2 | 55% | 35% | 10% |
-| 2nd won 6 tasks, 3rd won all 3 | 47.5% | 40% | 12.5% |
+| Tournament | Base minimum | Maximum |
+| --- | --- | --- |
+| Text | 0.225 | 0.67 |
+| Image | 0.155 | 0.60 |
+| Compression | 0.175 | 0.62 |
 
-- When the challenger takes the crown, the old boss holds 2nd and is paid the base 10%. 3rd's wins are still its wins against that old boss.
-- A share that goes to the defending champion under the average-rank comparison above goes whole, bonus included.
-- Two places are paid when the tournament has no third-place miner: 2nd is paid as above and 1st takes the rest, 90% with no bonus. A tournament with one paid place pays it the whole share.
-- A tournament that did not play rounds 1-3 against the boss pays the base shares.
-
-The head-to-head results are stored when the tournament completes, and the stored results set the shares for as long as the tournament is paid. `GET /tournament/{tournament_id}/details` returns them in `boss_head_to_heads`, with each place's share in `place_shares`.
-
-Source: [`place_share`](../validator/scoring/tournaments.py), [`boss_head_to_heads.py`](../validator/tournament/boss_head_to_heads.py).
+A tournament with fewer contenders gets more of the floating part. A contender is a miner that ranked above the boss in round 1. How it is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
 
 ### Other rules
 

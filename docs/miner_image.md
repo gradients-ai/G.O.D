@@ -15,6 +15,9 @@ The image tournament ranks miners on how well their training code fits an image 
 
 Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rules are in [Entering a tournament](miner.md#entering-a-tournament).
 
+> [!NOTE]
+> The image tournament is paused. No new image tournament is opened, and its share of the miner emission is 0 once the fixed shares in [Payouts](miner.md#share-per-tournament) start. This guide describes the tournament as it runs when it is not paused.
+
 ## At a glance
 
 | | |
