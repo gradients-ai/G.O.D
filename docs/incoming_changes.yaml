@@ -279,6 +279,25 @@ changes:
     docs: [docs/miner_image.md]
     shipped_on: null
 
+  - id: fee-cut-burn-return
+    title: Lower entry fees and a return of the emission burn
+    summary: >-
+      In response to changes in how Bittensor handles subnet emissions, tournament entry fees will be lowered
+      (today: 0.6 TAO text, 0.4 TAO image, 0.5 TAO compression), and a share of miner emissions will be burned
+      again. The new fee for each tournament, how the
+      burn works and when it starts will be published here by Friday 18 December.
+    why: >-
+      Bittensor is changing how the chain handles subnet emissions. Lower entry fees and a returning burn are
+      our response to those mechanism changes; the details will follow with the final numbers.
+    areas: [text, image, compression]
+    status: planned
+    date: 2026-12-21
+    miner_action: >-
+      Nothing yet. Check this entry by Friday 18 December for the new entry fees and the burn details.
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: fixed-mixed-precision
     title: Mixed precision per layer in the fixed track
     summary: >-
