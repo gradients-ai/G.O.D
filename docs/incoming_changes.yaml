@@ -268,7 +268,7 @@ changes:
     why: >-
       Image rounds 1 and 2 swap their model pools, with new round 2 models to follow.
     areas: [image]
-    status: postponed
+    status: testing
     date: 2026-12-21
     miner_action: >-
       Make sure your image training script handles Qwen-Image, Krea 2, Qwen-Image-Edit-2511 and HiDream-O1 (text-to-image
@@ -366,7 +366,7 @@ changes:
       Base emissions should follow the work our customers rely on most. As the product changes, the fixed
       shares are rebalanced so that each track is rewarded in line with its value to customers.
     areas: [text, image, compression]
-    status: postponed
+    status: planned
     date: 2026-12-28
     miner_action: >-
       Nothing yet. Check this entry for the new base shares before the 28 December tournament and plan which
