@@ -27,10 +27,10 @@ Two splits exist, and `get_emission_base_weights` in `emission_balance.py` retur
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `EMISSION_TEXT_SHARE` | 0.275 | Text's pool. |
-| `EMISSION_QUANT_SHARE` | 0.225 | Compression's pool. |
+| `EMISSION_TEXT_SHARE` | 0.375 | Text's pool. |
+| `EMISSION_QUANT_SHARE` | 0.325 | Compression's pool. |
 | `EMISSION_IMAGE_SHARE` | 0.0 | Image's pool; image tournaments are paused. |
-| `EMISSION_BURN_SHARE` | 0.50 | One minus the three pools. |
+| `EMISSION_BURN_SHARE` | 0.30 | One minus the three pools. |
 | `EMISSION_SPLIT_EFFECTIVE_FROM` | 2026-12-21 00:00 UTC | The creation time the switch and the place shares are decided on. |
 
 **The switch** (`fixed_split_active`). The fixed split is paid once the latest completed text tournament and the latest completed compression tournament were both created at or after `EMISSION_SPLIT_EFFECTIVE_FROM`. With either one older, or missing, the participation-driven split below is paid for every tournament, image included, with `burn_weight` 0.0. Image never decides the switch. The switch reads the tournaments only, so the deploy time does not matter, and the weight setter's audit payload carries the resulting pools and `burn_weight`.

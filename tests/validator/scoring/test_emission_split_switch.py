@@ -155,12 +155,12 @@ EVERY_STATE_IDS = ["old", "text", "quant", "new"]
 
 class TestTheConstants:
     def test_the_fixed_split(self):
-        assert cts.EMISSION_TEXT_SHARE == 0.275
-        assert cts.EMISSION_QUANT_SHARE == 0.225
+        assert cts.EMISSION_TEXT_SHARE == 0.375
+        assert cts.EMISSION_QUANT_SHARE == 0.325
         assert cts.EMISSION_IMAGE_SHARE == 0.0
-        assert cts.EMISSION_BURN_SHARE == pytest.approx(0.50, abs=1e-12)
-        assert fixed_split() == {TEXT: 0.275, QUANT: 0.225, IMAGE: 0.0}
-        assert burn_share(fixed_split()) == pytest.approx(0.50, abs=1e-12)
+        assert cts.EMISSION_BURN_SHARE == pytest.approx(0.30, abs=1e-12)
+        assert fixed_split() == {TEXT: 0.375, QUANT: 0.325, IMAGE: 0.0}
+        assert burn_share(fixed_split()) == pytest.approx(0.30, abs=1e-12)
         assert max_weight_by_type(fixed=True) == fixed_split()
 
     def test_the_effective_date_is_monday_21_december_2026_utc(self):
@@ -243,7 +243,7 @@ class TestTheSwitch:
 
         assert before.burn_weight == 0.0
         assert before.image_tournament_weight == pytest.approx(PARTICIPATION_SPLIT[IMAGE])
-        assert after.burn_weight == pytest.approx(0.50)
+        assert after.burn_weight == pytest.approx(0.30)
         assert after.image_tournament_weight == 0.0
 
 
@@ -351,13 +351,13 @@ class TestMixedState:
 
 
 class TestAfterTheSwitch:
-    async def test_the_pools_are_the_fixed_split_and_half_is_burned(self):
+    async def test_the_pools_are_the_fixed_split_and_the_rest_is_burned(self):
         audit = await _audit(ALL_SWITCHED)
 
-        assert audit.text_tournament_weight == 0.275
-        assert audit.quant_tournament_weight == 0.225
+        assert audit.text_tournament_weight == 0.375
+        assert audit.quant_tournament_weight == 0.325
         assert audit.image_tournament_weight == 0.0
-        assert audit.burn_weight == pytest.approx(0.50, abs=1e-12)
+        assert audit.burn_weight == pytest.approx(0.30, abs=1e-12)
 
     async def test_the_balancer_moves_nothing_and_is_not_read(self):
         contenders = AsyncMock(return_value=[1000])
@@ -365,23 +365,23 @@ class TestAfterTheSwitch:
         audit = await _audit(ALL_SWITCHED, contenders=contenders)
 
         contenders.assert_not_awaited()
-        assert (audit.text_tournament_weight, audit.quant_tournament_weight, audit.image_tournament_weight) == (0.275, 0.225, 0.0)
+        assert (audit.text_tournament_weight, audit.quant_tournament_weight, audit.image_tournament_weight) == (0.375, 0.325, 0.0)
 
-    async def test_two_places_are_paid_the_image_champion_nothing_and_the_burn_node_half(self):
+    async def test_two_places_are_paid_the_image_champion_nothing_and_the_burn_node_the_rest(self):
         audit = await _audit(ALL_SWITCHED)
         weights = await _node_weights(audit)
 
-        assert weights["champ"] == pytest.approx(0.95 * 0.275)
-        assert weights["t2"] == pytest.approx(0.05 * 0.275)
+        assert weights["champ"] == pytest.approx(0.95 * 0.375)
+        assert weights["t2"] == pytest.approx(0.05 * 0.375)
         assert weights["t3"] == 0.0
-        assert weights["q1"] == pytest.approx(0.95 * 0.225)
-        assert weights["q2"] == pytest.approx(0.05 * 0.225)
+        assert weights["q1"] == pytest.approx(0.95 * 0.325)
+        assert weights["q2"] == pytest.approx(0.05 * 0.325)
         assert weights["q3"] == 0.0
         # The last completed image tournament is still in the payload; its pool is 0.
         assert audit.image_tournament_data is not None
         assert weights["i1"] == 0.0
         assert weights["i2"] == 0.0
-        assert weights[BURN] == pytest.approx(0.50)
+        assert weights[BURN] == pytest.approx(0.30)
         assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
 
     async def test_participants_scale_the_pools_and_the_burn_alike(self):
@@ -390,16 +390,16 @@ class TestAfterTheSwitch:
         weights = await _node_weights(audit)
 
         scale = 1.0 - len(participants) * cts.TOURNAMENT_PARTICIPATION_WEIGHT
-        assert weights["champ"] == pytest.approx(0.95 * 0.275 * scale + cts.TOURNAMENT_PARTICIPATION_WEIGHT)
+        assert weights["champ"] == pytest.approx(0.95 * 0.375 * scale + cts.TOURNAMENT_PARTICIPATION_WEIGHT)
         assert weights["t3"] == pytest.approx(cts.TOURNAMENT_PARTICIPATION_WEIGHT)
-        assert weights[BURN] == pytest.approx(0.50 * scale)
+        assert weights[BURN] == pytest.approx(0.30 * scale)
         assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
 
     async def test_an_unregistered_winner_leaves_its_share_to_the_burn_node(self):
         audit = await _audit(ALL_SWITCHED)
         weights = await _node_weights(audit, [hotkey for hotkey in HOTKEYS if hotkey != "q1"])
 
-        assert weights[BURN] == pytest.approx(0.50 + 0.95 * 0.225)
+        assert weights[BURN] == pytest.approx(0.30 + 0.95 * 0.325)
         assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
 
     async def test_burn_details_report_no_unused_pool(self):
@@ -412,7 +412,7 @@ class TestAfterTheSwitch:
             for item in patches:
                 item.stop()
 
-        assert burn.burn_weight == pytest.approx(0.50, abs=1e-12)
+        assert burn.burn_weight == pytest.approx(0.30, abs=1e-12)
         assert (burn.text_burn_proportion, burn.quant_burn_proportion, burn.image_burn_proportion) == (0.0, 0.0, 0.0)
 
 
@@ -581,9 +581,9 @@ class TestTheAuditorRebuildsTheSameWeights:
         # No database is patched here: the rebuilt payload alone decides the pools, the burn and the place shares.
         weights = await _node_weights(rebuilt)
 
-        assert weights["champ"] == pytest.approx(0.95 * 0.275)
+        assert weights["champ"] == pytest.approx(0.95 * 0.375)
         assert weights["t3"] == 0.0
-        assert weights[BURN] == pytest.approx(0.50)
+        assert weights[BURN] == pytest.approx(0.30)
 
 
 class TestAVectorThatWouldLoseTheBurnIsRefused:

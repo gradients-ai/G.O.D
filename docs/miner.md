@@ -59,7 +59,7 @@ Three tournaments run every week. Times are UTC. `quant` is the API value of the
 Each tournament is entered on its endpoint and charges one fee per entry. Entering two tournaments is two entries and two fees.
 
 > [!NOTE]
-> The image tournament is paused: no new image tournament is opened ([`PAUSED_TOURNAMENT_TYPES`](../validator/tournament/constants.py)). Answering the image endpoint enters nothing and charges nothing while it is paused.
+> The image tournament is paused while it is revamped around what the market wants: watch this space. No new image tournament is opened ([`PAUSED_TOURNAMENT_TYPES`](../validator/tournament/constants.py)). Answering the image endpoint enters nothing and charges nothing while it is paused.
 
 ### Advancing
 
@@ -379,12 +379,12 @@ Shares are fractions of the subnet's miner emission. They are fixed: participati
 
 | Tournament | Share |
 | --- | --- |
-| Text | 0.275 |
+| Text | 0.375 |
 | Image | 0 (paused) |
-| Compression | 0.225 |
-| Burned | 0.50 |
+| Compression | 0.325 |
+| Burned | 0.30 |
 
-The burned half is set as weight on the burn hotkey, with every share that is not paid out.
+The burned share is set as weight on the burn hotkey, with every share that is not paid out.
 
 **When these shares start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from 21 December 2026. Until both have completed, every tournament's share, the image champion's included, is the one in [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026), and nothing is burned. The date the validator code is deployed changes nothing.
 

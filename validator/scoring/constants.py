@@ -62,10 +62,10 @@ EMISSION_SPLIT_EFFECTIVE_FROM = datetime(2026, 12, 21, tzinfo=timezone.utc)
 
 # Fixed share of miner emissions per tournament type once the switch above is on. Participation moves nothing. The rest,
 # EMISSION_BURN_SHARE, is burned: it is paid to EMISSION_BURN_HOTKEY with the undistributed weight.
-EMISSION_TEXT_SHARE = 0.275
-EMISSION_QUANT_SHARE = 0.225
+EMISSION_TEXT_SHARE = 0.375
+EMISSION_QUANT_SHARE = 0.325
 EMISSION_IMAGE_SHARE = 0.0  # image tournaments are paused (validator.tournament.constants.PAUSED_TOURNAMENT_TYPES)
-EMISSION_BURN_SHARE = 1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSION_IMAGE_SHARE)  # 0.50
+EMISSION_BURN_SHARE = 1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSION_IMAGE_SHARE)  # 0.30
 
 # Shares of a type's pool paid to its places, for a tournament created at or after EMISSION_SPLIT_EFFECTIVE_FROM. Two
 # places are paid. 2nd starts on its base share and gains a bonus for each task it won head-to-head against the boss
