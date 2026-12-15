@@ -27,7 +27,7 @@ MODEL_COPY_ENDPOINT = "https://huggingface.co/api/models/{source_repo}/duplicate
 AUGMENTATION_ENABLED_TEXT = True
 AUGMENTATION_ENABLED_IMAGE = False
 AUGMENTATION_ENABLED_ENV = False
-AUGMENTATION_PROBABILITY = 0.5
+AUGMENTATION_PROBABILITY = 0.2
 # Skip publishing an augmented copy once the base is this large: model-prep would
 # upload a full 35B–70B repo and regularly blow the 90-minute prep timeout.
 AUGMENTATION_SKIP_MIN_SIZE_B = 35.0
