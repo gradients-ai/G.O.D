@@ -268,7 +268,7 @@ changes:
     why: >-
       Image rounds 1 and 2 swap their model pools, with new round 2 models to follow.
     areas: [image]
-    status: testing
+    status: postponed
     date: 2026-12-21
     miner_action: >-
       Make sure your image training script handles Qwen-Image, Krea 2, Qwen-Image-Edit-2511 and HiDream-O1 (text-to-image
@@ -282,20 +282,46 @@ changes:
   - id: fee-cut-burn-return
     title: Lower entry fees and a return of the emission burn
     summary: >-
-      In response to changes in how Bittensor handles subnet emissions, tournament entry fees will be lowered
-      (today: 0.6 TAO text, 0.4 TAO image, 0.5 TAO compression), and a share of miner emissions will be burned
-      again. The new fee for each tournament, how the
-      burn works and when it starts will be published here by Friday 18 December.
+      In response to changes in how Bittensor handles subnet emissions, entry fees are halved from the Monday
+      21 December tournaments: text 0.3 TAO (was 0.6) and compression 0.25 TAO (was 0.5). Once the 21 December
+      tournaments are signed off (about Friday 25 December), half of all miner emissions is burned and the rest is
+      split in fixed shares, 27.5% to text and 22.5% to compression, with no more shifting by number of entries. Within
+      each tournament from 21 December, 2nd place starts at 5% of its pool and gains 5 points for each task it
+      beats the boss on, up to 25%; 3rd place is no longer paid; 1st takes the rest. Until the switch, payouts stay
+      as they are today. Details: PR #1543 (https://github.com/gradients-ai/G.O.D/pull/1543), merging Friday
+      18 December.
     why: >-
       Bittensor is changing how the chain handles subnet emissions. Lower entry fees and a returning burn are
-      our response to those mechanism changes; the details will follow with the final numbers.
+      our response to those mechanism changes.
     areas: [text, image, compression]
-    status: planned
+    status: testing
     date: 2026-12-21
     miner_action: >-
-      Nothing yet. Check this entry by Friday 18 December for the new entry fees and the burn details.
-    prs: []
-    docs: []
+      Nothing to change in your training script. The lower fee is charged automatically when you enter. If you
+      aimed for 3rd place, note that only 1st and 2nd are paid from the 21 December tournaments.
+    prs: [1543]
+    docs: [docs/miner.md]
+    shipped_on: null
+
+  - id: image-paused
+    title: Image tournament paused
+    summary: >-
+      There is no image tournament from Monday 21 December. We are reworking the image tournament and will bring
+      it back; its return will be announced here. Until the 21 December text and compression tournaments are
+      signed off (about Friday 25 December), the current image champion is paid as today; after that the image
+      share goes to the burn. Text and compression run every week as usual. Details: PR #1543
+      (https://github.com/gradients-ai/G.O.D/pull/1543), merging Friday 18 December.
+    why: >-
+      Part of the response to Bittensor's changes in how subnets handle emissions: emissions go to text and
+      compression and the burn while the image tournament is reworked.
+    areas: [image]
+    status: testing
+    date: 2026-12-21
+    miner_action: >-
+      Do not enter an image tournament from 21 December; none will be created. Text and compression are open as
+      usual.
+    prs: [1543]
+    docs: [docs/miner_image.md]
     shipped_on: null
 
   - id: fixed-mixed-precision
@@ -340,7 +366,7 @@ changes:
       Base emissions should follow the work our customers rely on most. As the product changes, the fixed
       shares are rebalanced so that each track is rewarded in line with its value to customers.
     areas: [text, image, compression]
-    status: planned
+    status: postponed
     date: 2026-12-28
     miner_action: >-
       Nothing yet. Check this entry for the new base shares before the 28 December tournament and plan which
