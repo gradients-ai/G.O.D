@@ -284,7 +284,7 @@ changes:
     summary: >-
       In response to changes in how Bittensor handles subnet emissions, tournament entry fees will be lowered
       (today: 0.6 TAO text, 0.4 TAO image, 0.5 TAO compression), and a share of miner emissions will be burned
-      again, on top of the undistributed shares that are burned today. The new fee for each tournament, how the
+      again. The new fee for each tournament, how the
       burn works and when it starts will be published here by Friday 18 December.
     why: >-
       Bittensor is changing how the chain handles subnet emissions. Lower entry fees and a returning burn are
