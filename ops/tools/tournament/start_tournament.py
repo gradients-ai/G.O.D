@@ -2,6 +2,9 @@
 
 Usage:
     python -m ops.tools.tournament.start_tournament <text|image|quant>
+
+The scheduler opens no tournament of a type in validator.tournament.constants.PAUSED_TOURNAMENT_TYPES. This tool does
+not check it: a tournament it creates of a paused type enrols, charges its fee and runs.
 """
 
 import argparse

@@ -1,6 +1,7 @@
 import validator.scoring.constants as cts
 from validator.db.sql.tournaments import get_active_tournament_participants
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.scoring.tournaments import PLACE_SHARES
 from validator.scoring.tournaments import place_share
 from validator.tournament import constants as t_cst
 from validator.tournament.models import MinerEmissionWeight
@@ -92,9 +93,10 @@ async def calculate_tournament_projection(
     A challenger only becomes champion if they exceed the dethrone threshold;
     below it the boss defends and the challenger projects as the 2nd-place
     runner-up (a base-pool share, earning only until the next tournament's results
-    replace the standings). Both are projected on three paid places with no bonus:
-    the champion on 1st place's base share, the runner-up on 2nd place's base share
-    (place_share). A champion's weight is constant over time.
+    replace the standings). Both are projected on the place shares of a tournament
+    created now (PLACE_SHARES) with no bonus: the champion on 1st place's base share,
+    the runner-up on 2nd place's base share (place_share). A champion's weight is
+    constant over time.
     """
     # Determine the challenger's performance diff and whether it dethrones the boss.
     performance_diff = percentage_improvement / 100.0
@@ -103,7 +105,7 @@ async def calculate_tournament_projection(
     dethrones = performance_diff > dethrone_threshold
 
     # Tournament-internal share by rank and the participation scale factor.
-    winner_share = place_share(cts.TOURNAMENT_PAID_RANKS, 1)
+    winner_share = place_share(PLACE_SHARES.paid_ranks, 1, rule=PLACE_SHARES)
 
     active_participants = await get_active_tournament_participants(psql_db)
     participation_total = len(active_participants) * cts.TOURNAMENT_PARTICIPATION_WEIGHT
@@ -130,7 +132,7 @@ async def calculate_tournament_projection(
         # Below the dethrone threshold the boss defends; the challenger places 2nd
         # and earns the runner-up share of the base pool only
         # until the next tournament's results replace the standings.
-        runner_up_share = place_share(cts.TOURNAMENT_PAID_RANKS, 2)
+        runner_up_share = place_share(PLACE_SHARES.paid_ranks, 2, rule=PLACE_SHARES)
         runner_up_weight = runner_up_share * base_weight * scale_factor
         initial_weight = runner_up_weight
 

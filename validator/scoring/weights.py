@@ -44,7 +44,8 @@ from core.logging import get_logger
 from validator.app.config import Config
 from validator.app.config import load_config
 from validator.db.sql.nodes import get_vali_node_id
-from validator.scoring.emission_balance import get_dynamic_base_weights
+from validator.scoring.emission_balance import burn_share
+from validator.scoring.emission_balance import get_emission_base_weights
 from validator.scoring.emission_balance import max_weight_by_type
 from validator.tasks.details import save_json_to_temp_file
 from validator.tasks.details import try_db_connections
@@ -81,32 +82,43 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
     """
     Build the per-type tournament pools.
 
-    Each type's pool is its participation-driven base share (guaranteed minimum plus flex). The bases sum to
-    exactly 1.0, so the pools fill the whole emission pie and nothing is renormalised. The burn proportion of a
-    type is the fraction of its cap (minimum plus the whole flex pool) its pool leaves unused.
+    Until the fixed split is on (emission_balance.fixed_split_active), each type's pool is its participation-driven base
+    share (guaranteed minimum plus flex); the bases sum to exactly 1.0 and nothing is burned. Once it is on, each pool is
+    its fixed share (cts.EMISSION_*_SHARE) and the rest is the burn weight. Either way the pools and the burn weight sum
+    to 1.0 and nothing is renormalised. The burn proportion of a type is the fraction of its cap (minimum plus the whole
+    flex pool, or its fixed share) its pool leaves unused.
 
     Returns:
-        TournamentBurnData with the pool of each type and the burn proportions
+        TournamentBurnData with the pool of each type, the burn weight and the burn proportions
     """
     logger.info("=== CALCULATING TOURNAMENT POOLS ===")
 
-    dynamic_base_weights = await get_dynamic_base_weights(psql_db)
-    max_weights = max_weight_by_type()
-    text_weight = dynamic_base_weights[TournamentType.TEXT]
-    quant_weight = dynamic_base_weights[TournamentType.QUANT]
-    image_weight = dynamic_base_weights[TournamentType.IMAGE]
+    base_weights, fixed = await get_emission_base_weights(psql_db)
+    max_weights = max_weight_by_type(fixed)
+    text_weight = base_weights[TournamentType.TEXT]
+    quant_weight = base_weights[TournamentType.QUANT]
+    image_weight = base_weights[TournamentType.IMAGE]
+    # Exactly 0.0 under the participation split, whose pools fill the pie by construction.
+    burn_weight = burn_share(base_weights) if fixed else 0.0
 
-    text_burn_proportion = (max_weights[TournamentType.TEXT] - text_weight) / max_weights[TournamentType.TEXT]
-    quant_max_weight = max_weights[TournamentType.QUANT]
-    quant_burn_proportion = (quant_max_weight - quant_weight) / quant_max_weight if quant_max_weight > 0 else 0.0
-    image_burn_proportion = (max_weights[TournamentType.IMAGE] - image_weight) / max_weights[TournamentType.IMAGE]
+    def unused_proportion(tournament_type: TournamentType) -> float:
+        cap = max_weights[tournament_type]
+        return (cap - base_weights[tournament_type]) / cap if cap > 0 else 0.0
 
-    logger.info(f"Pools (no burn) - Text: {text_weight}, Quant: {quant_weight}, Image: {image_weight}")
+    text_burn_proportion = unused_proportion(TournamentType.TEXT)
+    quant_burn_proportion = unused_proportion(TournamentType.QUANT)
+    image_burn_proportion = unused_proportion(TournamentType.IMAGE)
+
+    logger.info(
+        f"Pools ({'fixed split' if fixed else 'participation split'}) - Text: {text_weight}, Quant: {quant_weight}, "
+        f"Image: {image_weight}, Burn: {burn_weight}"
+    )
 
     pool_values = {
         "text_weight": text_weight,
         "quant_weight": quant_weight,
         "image_weight": image_weight,
+        "burn_weight": burn_weight,
         "text_burn_proportion": text_burn_proportion,
         "quant_burn_proportion": quant_burn_proportion,
         "image_burn_proportion": image_burn_proportion,
@@ -115,13 +127,18 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
     if non_finite:
         logger.error(f"Refusing to set weights from a non-finite pool: {pool_values}")
         raise ValueError(f"Non-finite tournament pool values: {non_finite}")
+    total = text_weight + quant_weight + image_weight + burn_weight
+    negative = [name for name, value in pool_values.items() if name.endswith("_weight") and value < 0]
+    if negative or abs(total - 1.0) > 1e-9:
+        logger.error(f"Refusing to set weights from pools that do not fill the emission pie exactly: {pool_values}")
+        raise ValueError(f"Tournament pools and burn sum to {total}, negative: {negative}")
 
     return TournamentBurnData(
         text_burn_proportion=text_burn_proportion,
         image_burn_proportion=image_burn_proportion,
         text_tournament_weight=text_weight,
         image_tournament_weight=image_weight,
-        burn_weight=0.0,
+        burn_weight=burn_weight,
         quant_burn_proportion=quant_burn_proportion,
         quant_tournament_weight=quant_weight,
     )
@@ -381,6 +398,7 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
             rounds=tournament_results.rounds,
             base_winner_hotkey=text_tournament.base_winner_hotkey,
             winner_hotkey=text_tournament.winner_hotkey,
+            created_at=text_tournament.created_at,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
             boss_rank_comparisons=await stored_boss_rank_comparisons(text_tournament.tournament_id, psql_db),
             boss_head_to_heads=await stored_boss_head_to_heads(text_tournament.tournament_id, psql_db),
@@ -396,6 +414,7 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
             rounds=tournament_results.rounds,
             base_winner_hotkey=quant_tournament.base_winner_hotkey,
             winner_hotkey=quant_tournament.winner_hotkey,
+            created_at=quant_tournament.created_at,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
             boss_rank_comparisons=await stored_boss_rank_comparisons(quant_tournament.tournament_id, psql_db),
             boss_head_to_heads=await stored_boss_head_to_heads(quant_tournament.tournament_id, psql_db),
@@ -411,6 +430,7 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
             rounds=tournament_results.rounds,
             base_winner_hotkey=image_tournament.base_winner_hotkey,
             winner_hotkey=image_tournament.winner_hotkey,
+            created_at=image_tournament.created_at,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
             boss_head_to_heads=await stored_boss_head_to_heads(image_tournament.tournament_id, psql_db),
         )

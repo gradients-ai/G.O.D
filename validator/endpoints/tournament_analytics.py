@@ -25,7 +25,7 @@ from validator.db.sql import gpu_costs
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournaments as tournament_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.scoring.emission_balance import get_dynamic_base_weights
+from validator.scoring.emission_balance import get_emission_base_weights
 from validator.scoring.tournaments import calculate_tournament_type_scores_from_data
 from validator.scoring.tournaments import paid_place_shares
 from validator.scoring.weights import get_tournament_burn_details
@@ -331,9 +331,9 @@ async def get_tournament_details(
         tournament_type = TournamentType(tournament.tournament_type)
         is_environment_tournament = tournament_type == TournamentType.ENVIRONMENT
 
-        # Participation-driven split, not the static anchors — these are the live weights the
-        # weight setter is using, so the reported figures match what actually gets set on chain.
-        base_weights = await get_dynamic_base_weights(config.psql_db)
+        # The live pools the weight setter is using (the participation-driven split, or the fixed split once it is on),
+        # so the reported figures match what actually gets set on chain.
+        base_weights, _ = await get_emission_base_weights(config.psql_db)
 
         detailed_rounds = []
         for round_data in rounds:
@@ -486,6 +486,8 @@ async def get_tournament_details(
             base_winner_hotkey=tournament.base_winner_hotkey,
             winner_hotkey=tournament.winner_hotkey,
             final_positions={p.hotkey: p.final_position for p in participants if p.final_position is not None},
+            # Decides the place shares, as in the weight setter's payload.
+            created_at=tournament.created_at,
             # The same stored comparisons the weight setter reads, so a redirected share shows as it is set.
             boss_rank_comparisons=await stored_boss_rank_comparisons(tournament.tournament_id, config.psql_db),
             # The same stored head-to-heads the weight setter reads, so the place shares show as they are set.
@@ -651,6 +653,10 @@ async def get_next_tournament_dates(
                     scheduled_hour=scheduled_hour,
                     scheduled_minute=0,
                 )
+
+            # A paused type opens no new tournament: no next start is advertised.
+            if tournament_type in tourn_cst.PAUSED_TOURNAMENT_TYPES:
+                return NextTournamentInfo(tournament_type=tournament_type, tournament_status="paused")
 
             # No active/pending tournament, calculate next start time using same logic as scheduler
             tournament, created_at = await tournament_sql.get_latest_tournament_with_created_at(config.psql_db, tournament_type)

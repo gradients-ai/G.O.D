@@ -292,12 +292,15 @@ def mock_tournament_scoring():
 
 @pytest.fixture
 def mock_constants():
-    with patch('validator.endpoints.tournament_analytics.get_dynamic_base_weights') as mock:
-        mock.return_value = {
-            TournamentType.TEXT: 1.0,
-            TournamentType.IMAGE: 0.5,
-            TournamentType.ENVIRONMENT: 0.25,
-        }
+    with patch('validator.endpoints.tournament_analytics.get_emission_base_weights') as mock:
+        mock.return_value = (
+            {
+                TournamentType.TEXT: 1.0,
+                TournamentType.IMAGE: 0.5,
+                TournamentType.ENVIRONMENT: 0.25,
+            },
+            False,
+        )
         yield mock
 
 
@@ -416,7 +419,7 @@ if __name__ == "__main__":
         with patch('validator.endpoints.tournament_analytics.tournament_sql') as mock_sql, \
              patch('validator.endpoints.tournament_analytics.task_sql') as mock_task_sql, \
              patch('validator.endpoints.tournament_analytics.calculate_tournament_type_scores_from_data') as mock_scoring, \
-             patch('validator.endpoints.tournament_analytics.get_dynamic_base_weights') as mock_base_weights:
+             patch('validator.endpoints.tournament_analytics.get_emission_base_weights') as mock_base_weights:
             
             # Setup mocks
             mock_sql.get_tournament = AsyncMock(return_value=MOCK_TOURNAMENT)

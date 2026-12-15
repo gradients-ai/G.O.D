@@ -89,6 +89,7 @@ async def test_burn_details_without_a_quant_tournament_still_reserve_quants_base
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
+        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
     ):
         burn = await get_tournament_burn_details(MagicMock())
@@ -106,6 +107,7 @@ async def test_audit_data_without_a_quant_tournament_keeps_quants_pool():
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
+        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.weights.get_active_tournament_participants", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_weekly_task_participation_data", AsyncMock(return_value=[])),
         patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
@@ -190,22 +192,22 @@ async def test_node_weights_pay_the_completed_quant_tournament_ranks():
 
 
 def test_participation_fees_by_type():
-    assert t_cst.TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO == 500_000_000
-    assert t_cst.TOURNAMENT_TEXT_PARTICIPATION_FEE_RAO == 600_000_000
-    assert t_cst.TOURNAMENT_IMAGE_PARTICIPATION_FEE_RAO == 400_000_000
+    assert t_cst.TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO == 250_000_000
+    assert t_cst.TOURNAMENT_TEXT_PARTICIPATION_FEE_RAO == 300_000_000
+    assert t_cst.TOURNAMENT_IMAGE_PARTICIPATION_FEE_RAO == 200_000_000
     by_type = cost_constants.TOURNAMENT_PARTICIPATION_FEE_RAO_BY_TYPE
-    assert by_type["quant"] == 500_000_000
-    assert by_type["text"] == 600_000_000
-    assert by_type["image"] == 400_000_000
+    assert by_type["quant"] == 250_000_000
+    assert by_type["text"] == 300_000_000
+    assert by_type["image"] == 200_000_000
 
 
 @pytest.mark.asyncio
 async def test_fee_endpoint_reports_the_quant_fee():
     response = await get_tournament_fees()
 
-    assert response.quant_tournament_fee_rao == 500_000_000
-    assert response.text_tournament_fee_rao == 600_000_000
-    assert response.image_tournament_fee_rao == 400_000_000
+    assert response.quant_tournament_fee_rao == 250_000_000
+    assert response.text_tournament_fee_rao == 300_000_000
+    assert response.image_tournament_fee_rao == 200_000_000
 
 
 def _completed(tournament_id: str, tournament_type: TournamentType, base_winner: str, winner: str) -> TournamentData:
@@ -246,6 +248,7 @@ async def _audit_with(completed: list[TournamentData]) -> TournamentAuditData:
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
+        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.weights.get_tournament_full_results", results),
         patch("validator.scoring.weights.get_tournament_participants", participants),
         patch("validator.scoring.weights.get_boss_rank_comparisons", AsyncMock(return_value=[])),

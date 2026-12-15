@@ -1,6 +1,9 @@
 
 import itertools
 from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from datetime import timezone
 
 import validator.scoring.constants as cts
 from core.constants.environments import EnvironmentName
@@ -295,31 +298,78 @@ def calculate_tournament_type_scores_from_data(
     )
 
 
-def place_share(paid_ranks: int, position: int, bonus_wins: PlaceBonusWins | None = None) -> float:
-    """Share of a type's pool paid to ``position`` when ``paid_ranks`` places are paid.
+@dataclass(frozen=True)
+class PlaceShareRule:
+    """How a type's pool is split over its paid places: how many places are paid, and the base share, the bonus per win
+    against the boss and the maximum share of 2nd and of 3rd place. 1st is paid the rest."""
 
-    2nd is paid TOURNAMENT_SECOND_PLACE_BASE_SHARE plus TOURNAMENT_SECOND_PLACE_WIN_BONUS for each of its wins against the
-    boss, at most TOURNAMENT_SECOND_PLACE_MAX_SHARE; 3rd the same on its own constants. 1st is paid the rest of the pool,
-    so the bonuses come out of 1st and the paid places always sum to 1.0. ``bonus_wins`` None pays the base shares.
+    paid_ranks: int
+    second_base: float
+    second_win_bonus: float
+    second_max: float
+    third_base: float = 0.0
+    third_win_bonus: float = 0.0
+    third_max: float = 0.0
+
+
+PLACE_SHARES = PlaceShareRule(
+    paid_ranks=cts.TOURNAMENT_PAID_RANKS,
+    second_base=cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE,
+    second_win_bonus=cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS,
+    second_max=cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
+)
+LEGACY_PLACE_SHARES = PlaceShareRule(
+    paid_ranks=cts.LEGACY_TOURNAMENT_PAID_RANKS,
+    second_base=cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE,
+    second_win_bonus=cts.LEGACY_TOURNAMENT_SECOND_PLACE_WIN_BONUS,
+    second_max=cts.LEGACY_TOURNAMENT_SECOND_PLACE_MAX_SHARE,
+    third_base=cts.LEGACY_TOURNAMENT_THIRD_PLACE_BASE_SHARE,
+    third_win_bonus=cts.LEGACY_TOURNAMENT_THIRD_PLACE_WIN_BONUS,
+    third_max=cts.LEGACY_TOURNAMENT_THIRD_PLACE_MAX_SHARE,
+)
+
+
+def created_under_fixed_split(created_at: datetime | None) -> bool:
+    """Whether a tournament created at ``created_at`` falls under the fixed emission split and its place shares: created at
+    or after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) does not."""
+    if created_at is None:
+        return False
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return created_at >= cts.EMISSION_SPLIT_EFFECTIVE_FROM
+
+
+def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
+    """The place shares a tournament is paid for as long as it is paid, decided by when it was created and nothing else:
+    PLACE_SHARES at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown."""
+    return PLACE_SHARES if created_under_fixed_split(created_at) else LEGACY_PLACE_SHARES
+
+
+def place_share(
+    paid_ranks: int, position: int, bonus_wins: PlaceBonusWins | None = None, rule: PlaceShareRule | None = None
+) -> float:
+    """Share of a type's pool paid to ``position`` when ``paid_ranks`` places are paid under ``rule``.
+
+    2nd is paid the rule's base share plus its bonus for each of its wins against the boss, at most its maximum; 3rd the
+    same on its own numbers, which are 0 in a rule that does not pay 3rd. 1st is paid the rest of the pool, so the bonuses
+    come out of 1st and the paid places always sum to 1.0. ``bonus_wins`` None pays the base shares. ``rule`` None is
+    LEGACY_PLACE_SHARES, what a tournament with no known creation time is paid (place_share_rule).
 
     With fewer paid places the pool is still paid in full: one place takes all of it, and with two 2nd is paid as above
-    and 1st takes the rest, the share a 3rd place would have had included. Positions outside the paid places get 0.
+    and 1st takes the rest, the share a 3rd place would have had included. Positions outside the paid places, or beyond
+    the places the rule pays, get 0.
     """
+    rule = rule or LEGACY_PLACE_SHARES
+    paid_ranks = min(paid_ranks, rule.paid_ranks)
     if position < 1 or position > paid_ranks:
         return 0.0
     if paid_ranks == 1:
         return 1.0
     wins = bonus_wins or PlaceBonusWins()
-    second = min(
-        cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE + wins.second * cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS,
-        cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
-    )
+    second = min(rule.second_base + wins.second * rule.second_win_bonus, rule.second_max)
     third = 0.0
     if paid_ranks > 2:
-        third = min(
-            cts.TOURNAMENT_THIRD_PLACE_BASE_SHARE + wins.third * cts.TOURNAMENT_THIRD_PLACE_WIN_BONUS,
-            cts.TOURNAMENT_THIRD_PLACE_MAX_SHARE,
-        )
+        third = min(rule.third_base + wins.third * rule.third_win_bonus, rule.third_max)
     if position == 2:
         return second
     if position == 3:
@@ -397,7 +447,7 @@ def tournament_scores_to_weights(
     sorted_scores = sorted(score_groups.keys(), reverse=True)
 
     # Calculate weights
-    paid_ranks = min(len(non_zero_scores), cts.TOURNAMENT_PAID_RANKS)
+    paid_ranks = min(len(non_zero_scores), LEGACY_PLACE_SHARES.paid_ranks)
     weights = {}
 
     current_rank = 1
@@ -427,14 +477,15 @@ def paid_place_shares(
         tournament_data = _apply_quant_placement_override(tournament_data)
     if not tournament_data or not tournament_data.final_positions:
         return []
-    paid_ranks = min(len(tournament_data.final_positions), cts.TOURNAMENT_PAID_RANKS)
+    rule = place_share_rule(tournament_data.created_at)
+    paid_ranks = min(len(tournament_data.final_positions), rule.paid_ranks)
     bonus_wins = place_bonus_wins(tournament_data)
     wins_by_position = {2: bonus_wins.second, 3: bonus_wins.third}
     places = [
         PaidPlaceShare(
             position=position,
             hotkey=hotkey,
-            share=place_share(paid_ranks, position, bonus_wins),
+            share=place_share(paid_ranks, position, bonus_wins, rule),
             bonus_wins=wins_by_position.get(position, 0),
         )
         for hotkey, position in tournament_data.final_positions.items()
@@ -504,6 +555,7 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
 
     base_winner = tournament_data.base_winner_hotkey
     champion = _resolve_burn_placeholder(tournament_data.winner_hotkey, base_winner)
+    rule = place_share_rule(tournament_data.created_at)
     if tournament_data.final_positions:
         # Sum by resolved hotkey rather than dedup-then-reindex: a hotkey occupying more than
         # one nominal position (e.g. the defending champion's hotkey is also the literal
@@ -512,17 +564,17 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
         # later rank's weight up, overpaying the next real entrant at the collapsed hotkey's
         # expense - invisible with 2 paid ranks (a lone rank-1-of-1 happens to equal rank1+rank2),
         # but a real distortion once a 3rd rank is added.
-        paid_ranks = min(len(tournament_data.final_positions), cts.TOURNAMENT_PAID_RANKS)
+        paid_ranks = min(len(tournament_data.final_positions), rule.paid_ranks)
         shares_to_boss = _positions_paid_to_boss(tournament_data)
         bonus_wins = place_bonus_wins(tournament_data)
         weights: dict[str, float] = {}
         for hotkey, position in tournament_data.final_positions.items():
-            if position > cts.TOURNAMENT_PAID_RANKS:
+            if position > rule.paid_ranks:
                 continue
             resolved = champion if position in shares_to_boss else _resolve_burn_placeholder(hotkey, base_winner)
             if not resolved:
                 continue
-            weights[resolved] = weights.get(resolved, 0.0) + place_share(paid_ranks, position, bonus_wins)
+            weights[resolved] = weights.get(resolved, 0.0) + place_share(paid_ranks, position, bonus_wins, rule)
         return weights
 
     final_round = next((round_result for round_result in tournament_data.rounds if round_result.is_final_round), None)
@@ -548,7 +600,7 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
         )
 
     total = min(len(paid), _NO_POSITIONS_FALLBACK_MAX_PAID_RANKS)
-    return {hotkey: place_share(total, rank) for rank, hotkey in enumerate(paid, start=1)}
+    return {hotkey: place_share(total, rank, rule=rule) for rank, hotkey in enumerate(paid, start=1)}
 
 
 def _compute_weights(tournament_type: TournamentType, data: TournamentResultsWithWinners | None) -> dict[str, float]:

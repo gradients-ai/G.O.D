@@ -155,7 +155,7 @@ class TestSeparatedBurnDynamics:
         """The pool of each type is its dynamic base share; no tournament lookup feeds it."""
         base = {TournamentType.TEXT: 0.3, TournamentType.QUANT: 0.4, TournamentType.IMAGE: 0.3}
 
-        with patch("validator.scoring.weights.get_dynamic_base_weights", AsyncMock(return_value=base)):
+        with patch("validator.scoring.weights.get_emission_base_weights", AsyncMock(return_value=(base, False))):
             result = await get_tournament_burn_details(mock_psql_db)
 
         assert result.text_tournament_weight == pytest.approx(0.3)
@@ -227,7 +227,10 @@ class TestSeparatedBurnDynamics:
     @pytest.mark.asyncio
     async def test_no_champions_falls_back_to_the_anchor_split(self, mock_psql_db):
         """With no tournament history anywhere, the pools sum to 1.0: each type gets its minimum plus a third of the flex."""
-        with patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])):
+        with (
+            patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
+            patch("validator.scoring.emission_balance.get_latest_completed_tournament", AsyncMock(return_value=None)),
+        ):
             result = await get_tournament_burn_details(mock_psql_db)
 
         total = result.text_tournament_weight + result.quant_tournament_weight + result.image_tournament_weight

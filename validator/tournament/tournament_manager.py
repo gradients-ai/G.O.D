@@ -2611,7 +2611,7 @@ async def _boss_upfront_run_settled(task_id: str, psql_db: PSQLDB) -> bool:
 async def process_tournament_scheduling(config: Config):
     """
     Process tournament scheduling to automatically start new tournaments when the previous ones finish.
-    Checks text, image and quant tournaments independently.
+    Checks text, image and quant tournaments independently. A type in PAUSED_TOURNAMENT_TYPES opens no new tournament.
     Environment tournaments are retired and no longer scheduled.
 
     Tournaments open only at their designated UTC day and hour. A start up to
@@ -2644,6 +2644,11 @@ async def check_and_start_tournament(tournament_type: TournamentType, psql_db: P
         active_tournament = await get_active_tournament(psql_db, tournament_type)
         if active_tournament:
             logger.info(f"Active {tournament_type.value} tournament exists: {active_tournament.tournament_id}")
+            return
+
+        # A paused type opens no new tournament; the winner upload above and a tournament already running still go on.
+        if tournament_type in t_cst.PAUSED_TOURNAMENT_TYPES:
+            logger.info(f"{tournament_type.value} tournaments are paused - not opening a new one")
             return
 
         # Check if there's a pending tournament of this type

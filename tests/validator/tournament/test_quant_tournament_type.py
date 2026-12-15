@@ -90,8 +90,9 @@ class TestFirstTournamentTiming:
             (TournamentType.QUANT, _monday(10, 0), True),
             (TournamentType.QUANT, _monday(10, 59), True),
             (TournamentType.QUANT, _monday(11, 0), False),
-            (TournamentType.IMAGE, _monday(12, 0), True),
-            (TournamentType.IMAGE, _monday(12, 59), True),
+            # Image is paused (PAUSED_TOURNAMENT_TYPES): its designated hour opens nothing.
+            (TournamentType.IMAGE, _monday(12, 0), False),
+            (TournamentType.IMAGE, _monday(12, 59), False),
             (TournamentType.IMAGE, _monday(13, 0), False),
             (TournamentType.QUANT, OUT_OF_SLOT, False),
             (TournamentType.TEXT, IN_SLOT, False),
@@ -110,6 +111,29 @@ class TestFirstTournamentTiming:
             assert scheduling.create.await_args.args[0] == tournament_type
         else:
             scheduling.create.assert_not_awaited()
+
+    @pytest.mark.parametrize("now", [_monday(12, 0), _monday(12, 59)])
+    async def test_a_paused_type_opens_again_once_it_is_no_longer_paused(self, scheduling, monkeypatch, now):
+        monkeypatch.setattr(t_cst, "PAUSED_TOURNAMENT_TYPES", frozenset())
+        _freeze(monkeypatch, now)
+
+        await tm.check_and_start_tournament(TournamentType.IMAGE, None, SimpleNamespace())
+
+        scheduling.create.assert_awaited_once()
+        assert scheduling.create.await_args.args[0] == TournamentType.IMAGE
+
+    def test_image_is_the_only_paused_type(self):
+        assert t_cst.PAUSED_TOURNAMENT_TYPES == frozenset({TournamentType.IMAGE})
+
+    async def test_a_paused_type_still_uploads_the_winner_of_its_last_tournament(self, scheduling, monkeypatch):
+        upload = AsyncMock()
+        monkeypatch.setattr(tm, "upload_completed_tournament_winner", upload)
+        _freeze(monkeypatch, _monday(12, 0))
+
+        await tm.check_and_start_tournament(TournamentType.IMAGE, None, SimpleNamespace())
+
+        upload.assert_awaited_once()
+        scheduling.create.assert_not_awaited()
 
     async def test_a_tournament_opened_in_this_window_waits_until_next_week(self, scheduling, monkeypatch):
         previous = TournamentData(
@@ -336,9 +360,9 @@ class TestEnrolmentFee:
     @pytest.mark.parametrize(
         ("tournament_type", "fee_rao"),
         [
-            (TournamentType.QUANT, 500_000_000),
-            (TournamentType.TEXT, 600_000_000),
-            (TournamentType.IMAGE, 400_000_000),
+            (TournamentType.QUANT, 250_000_000),
+            (TournamentType.TEXT, 300_000_000),
+            (TournamentType.IMAGE, 200_000_000),
         ],
     )
     async def test_fee_per_type(self, enrolment, tournament_type, fee_rao):
@@ -349,8 +373,8 @@ class TestEnrolmentFee:
         assert enrolment.enroll.await_args.args[2] == fee_rao
         assert enrolment.pinged_types == [tournament_type]
 
-    def test_quant_fee_constant_is_point_five_tao(self):
-        assert t_cst.TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO == 500_000_000
+    def test_quant_fee_constant_is_a_quarter_tao(self):
+        assert t_cst.TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO == 250_000_000
 
     @pytest.mark.parametrize(
         ("tournament_type", "pinned_commit"),

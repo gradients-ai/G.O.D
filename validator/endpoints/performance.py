@@ -7,7 +7,7 @@ import validator.scoring.constants as cts
 from validator.app.config import Config
 from validator.app.dependencies import get_config
 from validator.db.sql.tournaments import get_latest_completed_tournament
-from validator.scoring.emission_balance import get_dynamic_base_weights
+from validator.scoring.emission_balance import fixed_split
 from validator.scoring.tournaments import get_quant_tournament_weights_from_data
 from validator.scoring.tournaments import get_tournament_weights_from_data
 from validator.scoring.weights import build_tournament_audit_data
@@ -142,9 +142,8 @@ async def get_weight_projection(
     percentage_improvement: float,
     config: Config = Depends(get_config),
 ) -> WeightProjectionResponse:
-    # Project against the live participation-driven split rather than the static anchors, so a
-    # miner choosing a track sees the base they would actually compete for.
-    base_weights = await get_dynamic_base_weights(config.psql_db)
+    # A projection is for a tournament entered from now on, which is paid from the fixed split.
+    base_weights = fixed_split()
 
     text_projection = await calculate_tournament_projection(
         config.psql_db,
@@ -181,8 +180,8 @@ async def get_weight_projection_static(
 ) -> MultiWeightProjectionResponse:
     percentage_improvements = [5.0, 10.0, 15.0, 20.0]
 
-    # Resolved once: the split is the same for every projected improvement level.
-    base_weights = await get_dynamic_base_weights(config.psql_db)
+    # A projection is for a tournament entered from now on, which is paid from the fixed split.
+    base_weights = fixed_split()
 
     projections = []
     for percentage_improvement in percentage_improvements:
