@@ -225,6 +225,9 @@ async def get_node_weights_from_tournament_audit_data(
     netuid: int,
     tournament_audit_data: TournamentAuditData,
 ) -> NodeWeightsResult:
+    """The node weights of an audit payload. Raises ValueError, so no vector is returned to submit, when the payload has
+    a burn weight and the burn hotkey is not registered, or when the weights do not sum to 1.0 within
+    cts.WEIGHT_SUM_TOLERANCE."""
     all_nodes: list[Node] = fetch_nodes._get_nodes_for_uid(substrate, netuid)
     hotkey_to_node_id: dict[str, int] = {node.hotkey: node.node_id for node in all_nodes}
 
@@ -313,6 +316,10 @@ async def get_node_weights_from_tournament_audit_data(
     # Add undistributed tournament weight to burn: the part of each pool the paid places do not
     # take (unfilled places, the burn hotkey's share). This ensures total weights sum to exactly 1.0.
     burn_node_id: int | None = hotkey_to_node_id.get(cts.EMISSION_BURN_HOTKEY)
+    if burn_node_id is None and scaled_burn_weight > 0:
+        # Submitted without it, the chain would normalise the vector and hand the burn share to the miners.
+        logger.error(f"Burn hotkey {cts.EMISSION_BURN_HOTKEY} is not registered; refusing burn weight {scaled_burn_weight}")
+        raise ValueError(f"Burn hotkey is not registered and the burn weight is {scaled_burn_weight:.6f}")
     if burn_node_id is not None:
         all_node_weights[burn_node_id] = scaled_burn_weight + undistributed_weight
         logger.info(
@@ -329,6 +336,10 @@ async def get_node_weights_from_tournament_audit_data(
     logger.info(f"Weights sum to 1.0? {abs(final_weight_sum - 1.0) < 0.0001}")
     logger.info(f"Number of non zero node weights: {sum(1 for weight in all_node_weights if weight != 0)}")
 
+    if abs(final_weight_sum - 1.0) > cts.WEIGHT_SUM_TOLERANCE:
+        # A short vector is normalised by the chain, which pays the missing weight to every node pro rata.
+        logger.error(f"Weights sum to {final_weight_sum:.10f}, not 1.0; refusing the vector")
+        raise ValueError(f"Node weights sum to {final_weight_sum:.10f}, not 1.0")
     if abs(final_weight_sum - 1.0) >= 0.0001:
         logger.warning(f"⚠️  WARNING: Weights DO NOT sum to 1.0! Sum is {final_weight_sum:.10f}")
     else:

@@ -363,6 +363,17 @@ async def get_weekly_cost_rows(
                 tournament_ids,
                 EMISSION_BURN_HOTKEY,
             )
+            # What each tournament was actually charged, net of refunds: fees are stored as negative amounts.
+            fee_rows = await connection.fetch(
+                """
+                SELECT tournament_id, -SUM(amount_rao) AS fee_collected_rao
+                FROM balance_events
+                WHERE tournament_id = ANY($1::text[])
+                  AND event_type IN ('participation_fee', 'refund')
+                GROUP BY tournament_id
+                """,
+                tournament_ids,
+            )
             run_rows = await connection.fetch(
                 """
                 SELECT *
@@ -390,6 +401,7 @@ async def get_weekly_cost_rows(
             run_rows = []
             hotkey_rows = []
             participant_rows = []
+            fee_rows = []
 
         capacity_rows = await connection.fetch(
             """
@@ -407,5 +419,6 @@ async def get_weekly_cost_rows(
         "runs": [dict(row) for row in run_rows],
         "hotkeys": [dict(row) for row in hotkey_rows],
         "participants": [dict(row) for row in participant_rows],
+        "fees": [dict(row) for row in fee_rows],
         "capacity": [dict(row) for row in capacity_rows],
     }

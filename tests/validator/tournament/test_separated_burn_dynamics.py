@@ -207,7 +207,7 @@ class TestSeparatedBurnDynamics:
             mock_substrate = MagicMock()
             mock_fetch_nodes._get_nodes_for_uid.return_value = [
                 MagicMock(hotkey="hotkey1", node_id=0),
-                MagicMock(hotkey="hotkey2", node_id=1),
+                MagicMock(hotkey=cts.EMISSION_BURN_HOTKEY, node_id=1),
             ]
 
             # Build tournament audit data

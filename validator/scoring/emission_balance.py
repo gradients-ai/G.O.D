@@ -95,12 +95,22 @@ async def fixed_split_active(psql_db) -> bool:
     """Whether the fixed split is paid: the latest completed tournament of BOTH text and compression was created at or
     after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A type with no completed tournament, or one whose latest completed tournament
     is older, keeps the participation-driven split for every type. It depends on the tournaments only, never on the
-    clock or the deploy date."""
+    clock or the deploy date. Warns while one of the two is past the gate and the other is not."""
+    past_gate: dict[TournamentType, bool] = {}
     for tournament_type in _SWITCH_TYPES:
         latest = await get_latest_completed_tournament(psql_db, tournament_type)
-        if latest is None or not created_under_fixed_split(latest.created_at):
-            return False
-    return True
+        past_gate[tournament_type] = latest is not None and created_under_fixed_split(latest.created_at)
+    if all(past_gate.values()):
+        return True
+    if any(past_gate.values()):
+        waiting = ", ".join(t.value for t in _SWITCH_TYPES if not past_gate[t])
+        done = ", ".join(t.value for t in _SWITCH_TYPES if past_gate[t])
+        logger.warning(
+            f"Fixed emission split not on yet: the latest completed {done} tournament was created from "
+            f"{cts.EMISSION_SPLIT_EFFECTIVE_FROM.isoformat()}, the latest completed {waiting} tournament was not. "
+            f"The participation split is still paid, the image pool included, and nothing is burned."
+        )
+    return False
 
 
 def max_weight_by_type(fixed: bool = False) -> dict[TournamentType, float]:

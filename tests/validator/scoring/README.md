@@ -15,7 +15,7 @@ pytest tests/validator/scoring
 | Path | Covers |
 | --- | --- |
 | `test_emission_balance.py` | The participation-driven allocator of the floating share. |
-| `test_emission_split_switch.py` | The switch to the fixed split with a burn: before, mixed and after, sums never above 1.0, place shares by creation date, and the auditor's rebuild from the uploaded payload. |
+| `test_emission_split_switch.py` | The switch to the fixed split with a burn: before, mixed and after, sums never above 1.0, vectors refused for a lost burn or a wrong sum, the mixed-state warning, place shares by creation date, and the auditor's rebuild from the uploaded payload. |
 | `test_quant_emission_split.py` | The three-way split: minimums, caps, a tournament with no completed run, compression payouts to nodes, and the entry fees. |
 | `test_tournament_pools.py` | Each type's pool is its dynamic base share, a burn-hotkey win adds nothing, and the pools and what they pay add up to 1.0. |
 | `test_boss_rank_shares.py` | Paid places when the boss keeps the crown, through rank weights and node weights. |

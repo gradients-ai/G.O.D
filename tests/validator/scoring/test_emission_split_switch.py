@@ -6,6 +6,7 @@ and the balancer are as before. A tournament's place shares follow its own creat
 """
 
 import json
+import logging
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -18,6 +19,7 @@ import pytest
 
 import validator.scoring.constants as cts
 from core.models.tournament_models import TournamentType
+from validator.scoring import weights as weights_module
 from validator.scoring.emission_balance import burn_share
 from validator.scoring.emission_balance import compute_dynamic_base_weights
 from validator.scoring.emission_balance import fixed_split
@@ -581,3 +583,89 @@ class TestTheAuditorRebuildsTheSameWeights:
         assert weights["champ"] == pytest.approx(0.95 * 0.275)
         assert weights["t3"] == 0.0
         assert weights[BURN] == pytest.approx(0.50)
+
+
+class TestAVectorThatWouldLoseTheBurnIsRefused:
+    """Submitted short, a vector is normalised by the chain and the missing weight is paid to every node pro rata."""
+
+    async def test_a_burn_weight_with_no_registered_burn_hotkey_raises(self):
+        audit = await _audit(ALL_SWITCHED)
+
+        with pytest.raises(ValueError, match="Burn hotkey is not registered"):
+            await _node_weights(audit, [hotkey for hotkey in HOTKEYS if hotkey != BURN])
+
+    async def test_no_burn_weight_and_no_burn_hotkey_is_fine_while_every_share_is_paid(self):
+        audit = await _audit(ALL_OLD)
+
+        weights = await _node_weights(audit, [hotkey for hotkey in HOTKEYS if hotkey != BURN])
+
+        assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
+
+    async def test_a_vector_that_does_not_sum_to_one_raises(self):
+        """Before the switch, with no burn hotkey to take an unregistered winner's share."""
+        audit = await _audit(ALL_OLD)
+
+        with pytest.raises(ValueError, match="not 1.0"):
+            await _node_weights(audit, [hotkey for hotkey in HOTKEYS if hotkey not in (BURN, "q1")])
+
+    async def test_pools_that_overfill_the_vector_raise(self):
+        audit = await _audit(ALL_SWITCHED)
+        audit.text_tournament_weight = 0.5
+
+        with pytest.raises(ValueError, match="not 1.0"):
+            await _node_weights(audit)
+
+    async def test_the_burn_hotkeys_own_participation_weight_is_within_the_tolerance(self):
+        """The burn node's weight is set, not added to, so the vector sums to 0.9999 while the boss is a participant."""
+        audit = await _audit(ALL_SWITCHED, participants=["champ", BURN])
+
+        weights = await _node_weights(audit)
+
+        assert sum(weights.values()) == pytest.approx(1.0 - cts.TOURNAMENT_PARTICIPATION_WEIGHT, abs=1e-9)
+        assert cts.TOURNAMENT_PARTICIPATION_WEIGHT < cts.WEIGHT_SUM_TOLERANCE < 0.05 * cts.EMISSION_QUANT_SHARE
+
+    async def test_the_weight_setter_submits_nothing_when_the_vector_is_refused(self):
+        submit = AsyncMock(return_value=True)
+        upload = AsyncMock()
+        with (
+            patch.object(weights_module, "build_tournament_audit_data", AsyncMock(return_value=TournamentAuditData())),
+            patch.object(
+                weights_module, "get_node_weights_from_tournament_audit_data", AsyncMock(side_effect=ValueError("refused"))
+            ),
+            patch.object(weights_module, "set_weights", submit),
+            patch.object(weights_module, "_upload_results_to_s3", upload),
+        ):
+            with pytest.raises(ValueError):
+                await weights_module._get_and_set_weights(MagicMock(), 1)
+
+        submit.assert_not_awaited()
+        upload.assert_not_awaited()
+
+
+class TestTheMixedStateIsLogged:
+    async def _warnings(self, created, caplog) -> list[str]:
+        latest = _latest(created)
+
+        async def latest_completed(psql_db, tournament_type, exclude_tournament_id=None):
+            return latest.get(tournament_type)
+
+        with (
+            caplog.at_level(logging.WARNING),
+            patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest_completed),
+        ):
+            await fixed_split_active(MagicMock())
+        return [record.getMessage() for record in caplog.records if "Fixed emission split not on yet" in record.getMessage()]
+
+    @pytest.mark.parametrize(
+        ("created", "done", "waiting"),
+        [(ONLY_TEXT_NEW, "text", "quant"), (ONLY_QUANT_NEW, "quant", "text"), ({TEXT: NEW, IMAGE: OLD}, "text", "quant")],
+    )
+    async def test_one_past_the_gate_and_the_other_not_warns(self, caplog, created, done, waiting):
+        (message,) = await self._warnings(created, caplog)
+
+        assert f"latest completed {done} tournament was created from" in message
+        assert f"latest completed {waiting} tournament was not" in message
+
+    @pytest.mark.parametrize("created", [ALL_OLD, ALL_SWITCHED, {}, {TEXT: OLD, QUANT: OLD, IMAGE: NEW}])
+    async def test_neither_or_both_past_the_gate_does_not_warn(self, caplog, created):
+        assert await self._warnings(created, caplog) == []
