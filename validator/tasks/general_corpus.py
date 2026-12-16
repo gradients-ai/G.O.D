@@ -128,8 +128,27 @@ GENERAL_HELD_OUT_MIN_CHARS = 12_000
 GENERAL_HELD_OUT_OVERDRAW = 1.25
 GENERAL_NGRAM_WORDS = 13
 GENERAL_TEXT_COLUMN = "text"
-# What a general task hands the trainer: raw text in one column, no output column (the completion convention).
+# How the validator reads a document when it cuts test and calibration windows: raw text in one column, no output
+# column (the completion convention). Never handed to a miner.
 GENERAL_DATASET_TYPE = InstructTextDatasetType(field_instruction=GENERAL_TEXT_COLUMN, field_output=None)
+# What a general task hands the trainer: instruct rows that every instruct-reading script can train on (WanderingWeights,
+# 2026-12-16: a script that needs an output column read no raw-text rows). The instruction is the document's first word
+# and the output the rest, so instruction + output is the document's text exactly.
+GENERAL_TRAIN_INSTRUCTION_COLUMN = "instruction"
+GENERAL_TRAIN_OUTPUT_COLUMN = "output"
+GENERAL_TRAIN_DATASET_TYPE = InstructTextDatasetType(
+    field_instruction=GENERAL_TRAIN_INSTRUCTION_COLUMN, field_output=GENERAL_TRAIN_OUTPUT_COLUMN
+)
+_FIRST_WORD = re.compile(r"\S+")
+
+
+def general_train_row(text: str) -> dict[str, str] | None:
+    """The train row of one document: its first word as the instruction, everything after it (leading whitespace
+    included) as the output. None when the text has no word, or nothing after its first word."""
+    match = _FIRST_WORD.search(text)
+    if match is None or not text[match.end() :].strip():
+        return None
+    return {GENERAL_TRAIN_INSTRUCTION_COLUMN: text[: match.end()], GENERAL_TRAIN_OUTPUT_COLUMN: text[match.end() :]}
 
 
 class GeneralCorpusError(Exception):
