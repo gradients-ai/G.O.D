@@ -44,6 +44,7 @@ from validator.tasks.synthetics.scheduler import draw_quant_format
 from validator.tasks.synthetics.scheduler import quant_training_hours
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
+from validator.tournament import quant_kind_draw
 from validator.tournament import task_creator
 from validator.tournament.boss_rank_shares import compare_with_boss
 from validator.tournament.models import INPUT_SEED_ROLES
@@ -260,7 +261,7 @@ async def test_round_two_takes_its_slot_format_from_the_tournament_draw(creation
     await _create(2)
 
     task = creation.register.call_args.args[0]
-    assert task.quant_spec == task_creator.quant_slot_format(TID, QuantSourceSlot.R2).spec()
+    assert task.quant_spec == quant_kind_draw.legacy_slot_format(TID, QuantSourceSlot.R2).spec()
     expected = quant_training_hours(TaskType.QUANTFIXEDTASK, PARAMS, boss=False)
     assert task.hours_to_complete == expected
 
@@ -476,7 +477,7 @@ async def test_replacing_a_round_task_is_an_identical_held_copy_on_the_same_seed
     assert new_task.status == TaskStatus.AWAITING_UPSTREAM
     assert new_task.upstream_task_id == original.upstream_task_id
     assert (new_task.task_type, new_task.quant_spec, new_task.ds) == (original.task_type, original.quant_spec, original.ds)
-    assert new_task.quant_spec == task_creator.quant_slot_format(TID, QuantSourceSlot.R2).spec()  # R2 keeps its format
+    assert new_task.quant_spec == quant_kind_draw.legacy_slot_format(TID, QuantSourceSlot.R2).spec()  # R2 keeps its format
     assert new_task.hours_to_complete == original.hours_to_complete  # still the non-boss budget
     assert register.call_args.kwargs["group_id"] == f"{TID}_round_002_group_001"
     # The slot's link moves to the replacement and the replaced task's row is superseded.

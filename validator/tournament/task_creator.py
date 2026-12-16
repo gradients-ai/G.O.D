@@ -11,7 +11,6 @@ from core.logging import get_logger
 from core.logging import redact_url_queries
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
-from core.models.quant_models import AnyQuantFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -47,8 +46,6 @@ from validator.tasks.synthetics.scheduler import create_continuous_sft_task
 from validator.tasks.synthetics.scheduler import create_synthetic_dpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_grpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_instruct_text_task
-from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
-from validator.tasks.synthetics.scheduler import draw_quant_mixed_format_without_replacement
 from validator.tasks.synthetics.scheduler import recreate_chained_quant_task
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import constants as t_cst
@@ -65,14 +62,13 @@ from validator.tournament.models import ImageRoundSpec
 from validator.tournament.models import ImageTaskSpec
 from validator.tournament.models import KnockoutRound
 from validator.tournament.models import QuantRoundSpec
-from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import Round
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
-from validator.tournament.quant_nats_budget import slot_nats_budget
+from validator.tournament.quant_kind_draw import tournament_slot_draw
 from validator.tournament.task_results import get_task_results_for_ranking
 
 
@@ -1636,36 +1632,13 @@ async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: s
     return [task]
 
 
-def boss_continuous_fixed_is_mixed(tournament_id: str) -> bool:
-    """Whether the boss round's continuous-model fixed task of a quant tournament is mixed precision: a coin seeded by the
-    tournament, so every validator, restart and replacement agrees."""
-    coin = random.Random(f"{tournament_id}:boss_continuous_fixed_mixed").random()
-    return coin < t_cst.QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY
-
-
-def quant_slot_format(tournament_id: str, slot: QuantSourceSlot) -> AnyQuantFormat:
-    """The format of a fixed-track slot of a quant tournament.
-
-    Round 1 is mixed precision with the first budget of the tournament's budget draw; the boss round's continuous-model task
-    is mixed with the second budget when boss_continuous_fixed_is_mixed. Every other fixed slot (and the continuous-model one
-    when it is not mixed) takes the format at its position in QUANT_FIXED_FORMAT_SLOTS from the tournament's format draw, so
-    formats do not repeat within a tournament until all have been used, and round 2 and the boss round's round-3 task hold
-    one 2-bit and one 3-bit format."""
-    if slot == QuantSourceSlot.R1:
-        return draw_quant_mixed_format_without_replacement(tournament_id, 0)
-    if slot == QuantSourceSlot.BOSS_CONTINUOUS_FIXED and boss_continuous_fixed_is_mixed(tournament_id):
-        return draw_quant_mixed_format_without_replacement(tournament_id, 1)
-    slots = t_cst.QUANT_FIXED_FORMAT_SLOTS + t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS
-    return draw_quant_format_without_replacement(tournament_id, slots.index(slot), covering=t_cst.QUANT_FORMAT_COVERING_SLOTS)
-
-
 async def _create_round_task_without_boss(round_data: GroupRound, tournament_id: str, config: Config) -> RawTask:
     """The task of a quant round whose seed role is `failed`: a new held quant task on the round's text seed, with no seed
     row and no boss assignment, so the boss has no entry on it. It supersedes the failed seed's source row for the slot.
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
-    registered instead of creating another task. A fixed round takes its slot's format (quant_slot_format), the one its
-    seed had.
+    registered instead of creating another task. The task takes its slot's kind, format and nats budget
+    (quant_kind_draw.tournament_slot_draw), the ones its seed had.
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
@@ -1691,15 +1664,15 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             raise ValueError(
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
-        quant_format = quant_slot_format(tournament_id, spec.slot) if spec.task_type == TaskType.QUANTFIXEDTASK else None
+        draw = await tournament_slot_draw(tournament_id, spec.slot, config)
         created = await create_chained_quant_task(
             config,
-            spec.task_type,
+            draw.task_type,
             upstream,
-            quant_format=quant_format,
+            quant_format=draw.quant_format,
             boss=False,
             tournament_id=tournament_id,
-            nats_budget=slot_nats_budget(tournament_id, spec.slot),
+            nats_budget=draw.nats_budget,
         )
         source = await quant_sources.record_new_quant_task(
             quant_sources.new_task_source(UUID(str(created.task_id)), binding, spec.slot, text_seed), config, replacing_task_id
