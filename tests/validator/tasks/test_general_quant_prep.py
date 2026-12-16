@@ -1,6 +1,7 @@
 """run_quant_task_prep on a general compression task: a keyed corpus draw, raw-text train rows, fixed-length windows."""
 
 import json
+import os
 import shutil
 import uuid
 from datetime import datetime
@@ -148,12 +149,20 @@ async def test_first_half_is_the_primary_corpus_and_second_half_the_secondary(se
     assert [corpus(e) for e in calibration] == ["edu"] * (N_CAL // 2) + ["c4s"] * (N_CAL // 2)
 
 
-async def test_a_retry_of_the_same_attempt_rebuilds_the_same_sets_and_a_new_attempt_does_not(seams):
+async def test_with_a_pinned_key_the_draw_depends_on_the_attempt(seams):
     await _run(_task())
     first = open(seams.uploaded["quant_eval_set.jsonl"]).read()
     await _run(_task())
     assert open(seams.uploaded["quant_eval_set.jsonl"]).read() == first
     await _run(_task(DS[:-1] + "1"))
+    assert open(seams.uploaded["quant_eval_set.jsonl"]).read() != first
+
+
+async def test_two_preps_of_one_task_draw_different_sets_with_the_real_random_key(seams, monkeypatch):
+    monkeypatch.setattr(general_corpus, "new_draw_key", lambda: os.urandom(32))
+    await _run(_task())
+    first = open(seams.uploaded["quant_eval_set.jsonl"]).read()
+    await _run(_task())
     assert open(seams.uploaded["quant_eval_set.jsonl"]).read() != first
 
 
