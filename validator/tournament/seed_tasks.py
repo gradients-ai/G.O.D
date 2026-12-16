@@ -70,6 +70,7 @@ from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import affine_quant
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
+from validator.tournament import quant_general
 from validator.tournament import quant_sources
 from validator.tournament.models import ANY_BOSS_COMPRESSION_SEED_ROLES
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
@@ -602,13 +603,15 @@ async def _acquire_compression_task(
     source row is superseded together with the insert of the new one. Nothing is created while the quant tournament is not
     bound to a text tournament or the text role's replacement is pending. The slot that is the tournament's Affine task
     (affine_slot_drawn) needs neither: it draws a self-contained Affine task (draw_affine_compression_task), or its normal
-    task when that cannot be had (draw_affine_or_fall_back).
+    task when that cannot be had (draw_affine_or_fall_back). A general slot (quant_general.py) has no text seed either: its
+    task is created at once, PENDING, on the slot's base model, whether or not the tournament is bound.
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
     is_affine = await affine_slot_drawn(slot, tournament_id, live, config.psql_db)
+    is_general = not is_affine and await quant_general.tournament_slot_is_general(tournament_id, slot, config)
     binding = None
-    if not is_affine:
+    if not is_affine and not is_general:
         binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
         if binding is None:
             return None
@@ -638,6 +641,11 @@ async def _acquire_compression_task(
         binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
         if binding is None:
             return None
+    if is_general:
+        task, source = await quant_general.create_recorded_general_task(
+            tournament_id, slot, config, boss=role not in QUANT_ROUND_SEED_ROLES, replacing_task_id=replacing_task_id
+        )
+        return task if source.quant_task_id == UUID(str(task.task_id)) else None
     text_seed = await quant_sources.slot_text_seed(binding, slot, config)
     if text_seed is None:
         logger.warning(

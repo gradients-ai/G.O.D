@@ -4,6 +4,7 @@ import pytest
 
 from validator.tournament import boss_head_to_heads
 from validator.tournament import orchestrator
+from validator.tournament import quant_general
 from validator.tournament import seed_tasks
 from validator.tournament.image_builds import ImageGate
 
@@ -36,3 +37,12 @@ def no_affine_slot(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
     if "affine_slot_on" in request.fixturenames:
         return
     monkeypatch.setattr(seed_tasks, "affine_slot_in_play", lambda slot, tournament_id, live: False)
+
+
+@pytest.fixture(autouse=True)
+def no_general_slots(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Compression tests that are not about general tasks run without them: no slot is a general slot
+    (validator/tournament/quant_general.py). The general test files keep the real rule."""
+    if "general" in request.node.path.name:
+        return
+    monkeypatch.setattr(quant_general, "tournament_slot_is_general", AsyncMock(return_value=False))

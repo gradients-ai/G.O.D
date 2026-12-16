@@ -49,6 +49,7 @@ Each task's kind is free (the freeform track), fixed, mixed precision or MLX, dr
 - With fewer miners than slots, all advance.
 - Viability cut: the miners that advance from round 2 are checked against every possible round-3 ranking. A miner that no ranking could place first or joint first on average rank is dropped. Round 3 can therefore have fewer miners than advanced from round 2.
 - The miner that advances from round 3 is the challenger.
+- From 11 January 2027 round 2 is a [general task](#general-tasks): a public base model on general web text takes the place of the text boss's round-2 model.
 
 <details>
 <summary>Ranking details</summary>
@@ -76,6 +77,7 @@ Source: [`QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`seed_
 - The boss trains its four entries in the boss round, alongside the challenger.
 - Both players get the same kind and format on a task. See [How kinds are drawn](#how-kinds-are-drawn).
 - A task drawn free is the freeform track (the format is yours); every other kind is a fixed-track task.
+- From 11 January 2027 task 1 is a [general task](#general-tasks) on a 4-8.25B base model.
 
 **The Affine task.** One of the four tasks in every tournament is the Affine task instead: task 2, 3 or 4, picked per tournament, never task 1 (`AFFINE_QUANT_SLOT_CHOICES`). Its kind and format are drawn as for any other task. The input model is Affine's Affine-I-9B (a text-only copy, `AFFINE_QUANT_MODEL_REPO`), the train split is the Affine maths rollouts (`--dataset-type` is `GrpoTask` columns, see [Dataset type](miner_text.md#dataset-type)), and the calibration rows are maths questions with short answers, without reference losses (see [The calibration set](#the-calibration-set)). Your model is graded on held-out maths questions by its pass rate, sampled and graded like the text GRPO task, except that generation has 4 hours on 2 H100s (`AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS`); an answer unfinished at the limit scores 0. Stored as a loss, `1 - pass rate`. Free: your model is compared with the uncompressed model question by question. It is out only when that paired test is 99% sure (one-sided, `pass_rate_test_confidence`) that your pass rate is more than the task's drawn budget below the uncompressed model's, in pass-rate points (`allowed_pass_rate_drop`). Otherwise it qualifies, and among qualifying entries fewest bytes wins; the nats penalty curve is not used. With a budget of 0 you are out only when the test is sure you are worse than the uncompressed model; a result a little below it by chance still qualifies. Fixed, mixed and MLX: the fixed rule, on `1 - pass rate`. If the Affine task cannot be created or its data prep keeps failing, that task is a normal compression task for the rest of the tournament (`AFFINE_QUANT_FALLBACK_*`), with its usual model and data. A win on the Affine task can earn the Affine task prize ([Share per tournament](miner.md#share-per-tournament)).
 
@@ -161,6 +163,43 @@ The file is one JSON document ([`QuantCalibrationSet`](../core/models/quant_mode
 At least 250 rows are carved, at most 1,000 and at most 10% of train, aiming at about 50,000 supervised tokens. Over-long rows and rows equal to a scored example are then dropped ([`validator/tasks/datasets/constants.py`](../validator/tasks/datasets/constants.py), [`validator/tasks/requests.py`](../validator/tasks/requests.py)).
 
 </details>
+
+### General tasks
+
+From the tournament of 11 January 2027, two of the seven tasks are general tasks: round 2 and boss task 1. A general task compresses a public base model on general web text. It does not use a model or data from the text tournament.
+
+| | Round 2 | Boss task 1 |
+| --- | --- | --- |
+| Input model | one of the 1.5-4B models below | one of the 4-8.25B models below |
+| Kind | drawn, like every task | drawn, like every task |
+| Train rows | 8,192 rows of raw text | 8,192 rows of raw text |
+| Calibration | 128 rows of 2,048 tokens | 128 rows of 2,048 tokens |
+| Eval set | 512 rows of 2,048 tokens | 512 rows of 2,048 tokens |
+
+Source: [`quant_general.py`](../validator/tournament/quant_general.py), [`general_corpus.py`](../validator/tasks/general_corpus.py), [`GENERAL_QUANT_MODELS`](../validator/tournament/constants.py).
+
+**What your code receives.**
+
+- `--model` is the base model itself, for example `Qwen/Qwen2.5-7B`. Nobody has fine-tuned it.
+- `--dataset-type` names one column: `"field_instruction": "text"`, with `"field_output": null` and no input or system column. Each train row is `{"text": "..."}`: up to 10,000 characters of one document. There is no instruction and no answer, so treat the whole text as the sequence to model. A script that requires `field_output` fails the task.
+- Calibration rows are windows of exactly 2,048 tokens: the BOS token, when the tokenizer has one, then 2,047 tokens of one document. `labels` equal `input_ids`, and the first position is never scored. These rows are longer than on other tasks, so size your batches for them.
+- `--quant-spec`, `QUANT_TARGET`, the time budget and the output contract are those of the task's kind. Nothing else changes.
+
+**The data.**
+
+- The train rows come from one web corpus, FineWeb-Edu or FineWeb. The task's `ds` label names it.
+- The eval set is half held-out documents of that corpus and half documents of a second corpus you get no train rows from, C4 or Wikipedia. Calibration is split the same way, the train corpus first.
+- Train, calibration and eval rows are different documents, and near-copies between them are removed. Documents that overlap the usual WikiText-2 and C4 perplexity test sets are left out.
+- Which documents a task draws is keyed by a secret, and each task and each replacement draws new ones. The eval set is never a public benchmark.
+
+**How it is scored.** As every task of its kind: the mean per-token loss over the eval rows, and on a free task the bytes with the loss penalty. The loss is the natural-log perplexity the compression papers report, on a hidden set.
+
+**The models.** A task's model is drawn per tournament and stays the same if the task is replaced.
+
+- Round 2: `Qwen/Qwen2.5-1.5B`, `Qwen/Qwen2.5-1.5B-Instruct`, `Qwen/Qwen3-1.7B-Base`, `ibm-granite/granite-3.3-2b-base`, `ibm-granite/granite-3.3-2b-instruct`, `google/gemma-2-2b`, `google/gemma-2-2b-it`, `HuggingFaceTB/SmolLM3-3B-Base`, `HuggingFaceTB/SmolLM3-3B`, `Qwen/Qwen2.5-3B`, `Qwen/Qwen2.5-3B-Instruct`, `meta-llama/Llama-3.2-3B`, `meta-llama/Llama-3.2-3B-Instruct`, `tiiuae/Falcon3-3B-Base`.
+- Boss task 1: `Qwen/Qwen3-4B-Base`, `Qwen/Qwen3-4B`, `mistralai/Mistral-7B-v0.3`, `mistralai/Mistral-7B-Instruct-v0.3`, `allenai/OLMo-2-1124-7B`, `allenai/OLMo-2-1124-7B-Instruct`, `tiiuae/Falcon3-7B-Base`, `Qwen/Qwen2.5-7B`, `Qwen/Qwen2.5-7B-Instruct`, `meta-llama/Llama-3.1-8B`, `meta-llama/Llama-3.1-8B-Instruct`, `ibm-granite/granite-3.3-8b-base`, `ibm-granite/granite-3.3-8b-instruct`, `Qwen/Qwen3-8B-Base`, `Qwen/Qwen3-8B`.
+
+**Rules that matter more here.** The models are public, so the [fair-play rules](miner.md#fair-play-and-review) on pre-computed weights apply with full force: no weights, deltas or per-model tables computed ahead of time, whatever their size, and no dataset shipped in the repository. The build lint in [Enrolment checks](#enrolment-checks) excludes an entry whose build could fetch anything that is not pinned.
 
 ### GPUs
 
@@ -452,11 +491,11 @@ Enrolment adds a decoder check to the shared checks in [Entering a tournament](m
 - `decoder/decode.py` exists as a regular file.
 - `decoder/` holds no symlinks or hardlinks.
 - The decoder is inside the two size limits above.
+- Immutable dependencies ([`registration_lint.py`](../validator/tournament/registration_lint.py)): hash-pinned pip installs and git pinned to a full SHA. Downloads from untrusted URLs carry a checksum. Base images are pinned by digest unless they come from a trusted publisher namespace. A build that fails any of these is not enrolled.
 
 <details>
 <summary>Checks that log and do not exclude</summary>
 
-- Immutable dependencies ([`registration_lint.py`](../validator/tournament/registration_lint.py)): hash-pinned pip installs and git pinned to a full SHA. Downloads from untrusted URLs carry a checksum. Base images are pinned by digest unless they come from a trusted publisher namespace. `QUANT_REGISTRATION_LINT_ENFORCE` is `False`, so a violation is logged and the miner is enrolled.
 - Files over 1,000,000 bytes in your repository are listed for manual review, at enrolment and before every job.
 
 </details>
@@ -599,5 +638,7 @@ Then check two things by hand:
 - [ ] Fixed: the input model's `config.json` with `quantization_config` added, and the exact tensor set for the format in `--quant-spec`.
 - [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"` and `"kind": "mlx"`. Any round can draw any kind.
 - [ ] MLX: an MLX checkpoint in the task's bits and group size, with `quantization: {group_size, bits}` in `config.json`.
+- [ ] General tasks: raw-text rows (`field_output` is `null`, the text is in the `text` column), a base model as `--model`, and 2,048-token calibration rows are handled.
+- [ ] The build passes the lint: hash-pinned pip, git pinned to a full SHA, checksummed downloads, pinned base images.
 - [ ] Freeform: `decode.py` writes only top-level bf16 `*.safetensors` with the input model's names and shapes, inside the sandbox limits.
 - [ ] The repository meets the shared rules in [Training repository](miner.md#training-repository) and [Fair play and review](miner.md#fair-play-and-review).
