@@ -69,11 +69,15 @@ assert vllm.__version__ == '0.31.0', vllm.__version__; \
 assert hasattr(humming.tune, '_get_heuristics_config'), 'stream-K patch target missing'; \
 import validator.evaluation.quant_vllm, validator.evaluation.evaluators.single_quant; \
 import validator.evaluation.quant_mlx_decode"
-# llama.cpp is the pinned release, loads its CUDA libraries without a GPU and was built to offload to one.
-RUN python -c "import llama_cpp, validator.evaluation.constants as vcst; \
+# llama.cpp is the pinned release, was built with its CUDA backend and loads. Its CUDA backend links the driver library
+# (libcuda.so.1), which the NVIDIA runtime mounts only when a container starts on a GPU; this check borrows the CUDA
+# toolkit's stub for that and deletes it after. Whether it can offload to the GPU is checked at run time
+# (quant_llamacpp.require_gpu_offload), before any file is loaded.
+COPY --from=llama-cpp-build /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1
+RUN LD_LIBRARY_PATH=/tmp/cuda-stubs:$LD_LIBRARY_PATH python -c "import glob, os, llama_cpp, validator.evaluation.constants as vcst; \
 assert llama_cpp.__version__ == vcst.QUANT_LLAMA_CPP_PYTHON_VERSION, llama_cpp.__version__; \
-assert llama_cpp.llama_supports_gpu_offload(), 'llama.cpp was built without CUDA'; \
-import validator.evaluation.quant_llamacpp"
+assert glob.glob(os.path.join(os.path.dirname(llama_cpp.__file__), 'lib', 'libggml-cuda*')), 'llama.cpp was built without CUDA'; \
+import validator.evaluation.quant_llamacpp" && rm -rf /tmp/cuda-stubs
 # compressed-tensors is exactly vLLM's pin, and vLLM allocates the dense packed layout the structural
 # pre-check (quant_structure.packed_layout) accepts, for every launch format. CPU only.
 RUN python ops/docker/scripts/check_quant_packed_layout.py
