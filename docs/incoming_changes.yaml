@@ -370,45 +370,81 @@ changes:
     shipped_on: null
 
   - id: mac-mlx-formats
-    title: Mac quantisation formats (MLX)
+    title: Mac quantisation formats (MLX) and drawn task kinds
     summary: >-
-      Compression tasks will add quantisation formats for Apple Silicon Macs, in the format used by MLX, Apple's
-      machine learning framework: integer weights at 2, 3 and 4 bits with a scale and offset for each group of
-      weights, including mixed bit widths across layers. Submissions must be valid MLX checkpoints that load in
-      mlx-lm. The validator checks each checkpoint's layout exactly and scores the model on the task's test data.
-      The formats, group sizes and the rounds these tasks appear in are confirmed here once testing completes.
+      Compression adds an MLX kind for Apple Silicon Macs: one named MLX format per task, 2, 3 or 4 bit integer
+      weights with a scale and offset per group of 32, 64 or 128 weights, judged on loss like a fixed task. Every
+      compression slot (rounds 1 to 3 and the boss round) now draws its kind at random from free, fixed, mixed and
+      MLX, without repeats until every kind is used, then without repeating a bit width already drawn in that
+      tournament. The validator checks the MLX layout exactly, decodes the weights and scores them on the task's
+      test data. Details: PR #1547 (https://github.com/gradients-ai/G.O.D/pull/1547), merging Friday 1 January.
     why: >-
-      Many people run models locally on Apple Silicon Macs, where MLX is the native runtime. Supporting its formats
-      makes the compression track produce models optimised to run on Macs.
+      Many people run models locally on Apple Silicon Macs, where MLX is the native runtime. Drawing every slot's
+      kind keeps pipelines good at every format, not tuned to one round.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2027-01-04
     miner_action: >-
-      Add MLX output to your pipeline: produce MLX checkpoints with integer weights at 2, 3 and 4 bits, including
-      mixed bit widths across layers, and check that they load and run in mlx-lm. Each task's published spec will
-      list the requested format.
-    prs: []
-    docs: []
+      Handle an MLX spec: QUANT_SPEC / --quant-spec can be {"kind": "mlx", "bits": 2|3|4, "group_size": 32|64|128}.
+      Output an MLX checkpoint (as mlx_lm.convert writes it) with every Linear layer in that one format; embeddings
+      and the output layer may stay in float. Read each task's kind from its spec: any round can be free, fixed,
+      mixed or MLX. See docs/miner_compression.md.
+    prs: [1547]
+    docs: [docs/miner_compression.md]
     shipped_on: null
 
   - id: gguf-formats
     title: GGUF quantisation format
     summary: >-
-      Compression tournaments will add a task in GGUF, the format used by llama.cpp, LM Studio and Ollama. It
-      replaces one of the freeform compression tasks in round 1 or round 3. Submissions must be valid GGUF files in
-      the requested quantisation type, and they are scored through a new GGUF scoring path rather than vLLM. The
-      quantisation types and the scoring path are confirmed here once testing completes.
+      Compression adds GGUF, the format used by llama.cpp, LM Studio and Ollama, as a fifth kind of task next to
+      free, fixed, mixed precision and MLX. Each GGUF task asks for one named llama.cpp file type: Q2_K, Q3_K_M,
+      Q4_K_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_XS, IQ3_S, IQ3_M or IQ4_XS. It is judged on loss like a
+      fixed task. You upload one .gguf file in which every tensor has the type llama-quantize gives it for that
+      file type; you choose the values, not the format. Files are scored in llama.cpp on the same test data as
+      every other task. Any round can draw it. Details: PR #1551
+      (https://github.com/gradients-ai/G.O.D/pull/1551), merging Friday 8 January.
     why: >-
       GGUF is the most widely used format for running models locally on laptops, desktops and Macs. A GGUF task
       makes the compression track reward models that people can run directly on their own machines.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2027-01-11
     miner_action: >-
-      Add GGUF output to your pipeline: produce GGUF files in llama.cpp's quantisation types and check that they
-      load and run in llama.cpp. Each task's published spec will list the requested quantisation type.
-    prs: []
-    docs: []
+      Handle a GGUF spec: QUANT_SPEC / --quant-spec can be {"kind": "gguf", "file_type": "Q4_K_M"} with any of the
+      listed file types. Convert the input model with llama.cpp's convert_hf_to_gguf.py, quantise it with
+      llama-quantize and an importance matrix, without type overrides, and check that the single .gguf file loads
+      and runs in llama.cpp. See the GGUF section of docs/miner_compression.md in PR #1551.
+    prs: [1551]
+    docs: [docs/miner_compression.md]
+    shipped_on: null
+
+  - id: compression-general-tasks
+    title: General-text compression tasks on base models
+    summary: >-
+      Two of the seven compression tasks become general tasks: round 2 and the first boss-round task, each with
+      whatever kind (free, fixed, mixed precision, MLX or GGUF) the tournament draws for it. They use a public base model
+      from a published list (1.5-4B in round 2, 4-8.25B in the boss round) and raw general web text: 8,192 train
+      rows with the text in a `text` column and no output column. Calibration and the hidden test set are
+      2,048-token rows, half from the training corpus and half from a second, unseen corpus. Scoring and budgets
+      are unchanged. Training scripts must handle raw-text rows and a base model. From the same tournament the
+      build check is enforced: an entry whose Docker build installs unpinned packages or fetches unpinned files is
+      excluded. Code: https://github.com/gradients-ai/G.O.D/pull/1548, merging Friday 8 January.
+    why: >-
+      Today's compression tasks use fine-tuned models and task data, so training scripts are tuned for that case.
+      Compression papers measure methods on base models with general web text. General tasks make scripts good at
+      general-purpose compression too, in a setting that can be compared with published methods.
+    areas: [compression]
+    status: testing
+    date: 2027-01-11
+    miner_action: >-
+      Make sure your training script handles a dataset whose `--dataset-type` has `field_instruction: text` and
+      `field_output: null` (raw text rows, no output column), a base model rather than a fine-tuned one, and
+      calibration rows of 2,048 tokens, for every kind of task (free, fixed, mixed precision, MLX, GGUF). The model list
+      and the row format are in docs/miner_compression.md under "General tasks". Check that your Docker build
+      passes the build check: hash-pinned pip installs, git installs pinned to a commit SHA, no curl, wget or ADD
+      of unpinned URLs, and digest-pinned base images. A build that fails is not enrolled.
+    prs: [1548]
+    docs: [docs/miner_compression.md]
     shipped_on: null
 
   - id: preference-distillation-tasks
