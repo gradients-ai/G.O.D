@@ -7,7 +7,6 @@ from datetime import datetime
 
 import pytest
 
-from core.constants import credentials
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.dataset_models import is_raw_text
 from core.models.quant_models import QuantFormat
@@ -77,7 +76,7 @@ def seams(monkeypatch, tmp_path):
     monkeypatch.setattr(requests, "upload_file_to_minio", upload)
     monkeypatch.setattr(requests.general_draws_sql, "get_used_document_hashes", get_used)
     monkeypatch.setattr(requests.general_draws_sql, "record_general_draw", record)
-    monkeypatch.setattr(credentials, "GENERAL_QUANT_CORPUS_SECRET", "secret")
+    monkeypatch.setattr(general_corpus, "new_draw_key", lambda: b"fixed-test-key")
     monkeypatch.setattr(general_corpus, "CORPUS_SOURCES", SOURCES)
     monkeypatch.setattr(general_corpus, "GENERAL_WINDOW_TOKENS", WINDOW)
     monkeypatch.setattr(general_corpus, "GENERAL_TRAIN_ROWS", N_TRAIN)
@@ -179,13 +178,6 @@ async def test_documents_that_tokenise_short_fail_prep_and_leave_the_task_unchan
         await _run(task, tokenizer=SparseTokenizer())
     assert task.status == TaskStatus.PREPARING_DATA and task.test_data is None
     assert seams.recorded == []
-
-
-async def test_a_missing_secret_holds_the_task_for_a_retry(seams, monkeypatch):
-    """A validator setup fault: DataFetchError keeps the task PENDING (a ValueError would have it replaced, every time)."""
-    monkeypatch.setattr(credentials, "GENERAL_QUANT_CORPUS_SECRET", None)
-    with pytest.raises(DataFetchError, match="GENERAL_QUANT_CORPUS_SECRET"):
-        await _run(_task())
 
 
 async def test_an_unreadable_corpus_is_a_fetch_error_and_a_short_shard_a_prep_failure(seams):
