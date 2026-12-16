@@ -546,6 +546,53 @@ QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
     ),
 )
 
+# ---- General compression tasks (quant_general.py) ----
+# A quant tournament created at or after this instant plays QUANT_GENERAL_SLOTS as general tasks: a base model from
+# GENERAL_QUANT_MODELS on general web text (validator/tasks/general_corpus.py) instead of the text boss's model on the text
+# task's data. The slot keeps the kind, format and nats budget the kind draw gives it. An earlier tournament is unchanged.
+QUANT_GENERAL_EFFECTIVE_FROM = datetime(2027, 1, 9, tzinfo=timezone.utc)
+QUANT_GENERAL_SLOTS: tuple[QuantSourceSlot, ...] = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R2_FREEFORM)
+# The size band in B params each general slot draws its model from: lower bound included, upper bound excluded for the
+# round and included for the boss round.
+QUANT_GENERAL_MODEL_BANDS_B: dict[QuantSourceSlot, tuple[float, float]] = {
+    QuantSourceSlot.R2: (1.5, 4.0),
+    QuantSourceSlot.BOSS_R2_FREEFORM: (4.0, 8.25),
+}
+# The models a general task is drawn from, with their size in B params (hub safetensors totals). Public base and general
+# instruct models with standard architectures; each draw still passes the quant shape check, so a model that stops passing
+# (or a gated one the validator's token cannot read) is skipped. Published in docs/miner_compression.md.
+GENERAL_QUANT_MODELS: dict[str, float] = {
+    "Qwen/Qwen2.5-1.5B": 1.54,
+    "Qwen/Qwen2.5-1.5B-Instruct": 1.54,
+    "Qwen/Qwen3-1.7B-Base": 1.72,
+    "ibm-granite/granite-3.3-2b-base": 2.53,
+    "ibm-granite/granite-3.3-2b-instruct": 2.53,
+    "google/gemma-2-2b": 2.61,
+    "google/gemma-2-2b-it": 2.61,
+    "HuggingFaceTB/SmolLM3-3B-Base": 3.08,
+    "HuggingFaceTB/SmolLM3-3B": 3.08,
+    "Qwen/Qwen2.5-3B": 3.09,
+    "Qwen/Qwen2.5-3B-Instruct": 3.09,
+    "meta-llama/Llama-3.2-3B": 3.21,
+    "meta-llama/Llama-3.2-3B-Instruct": 3.21,
+    "tiiuae/Falcon3-3B-Base": 3.23,
+    "Qwen/Qwen3-4B-Base": 4.02,
+    "Qwen/Qwen3-4B": 4.02,
+    "mistralai/Mistral-7B-v0.3": 7.25,
+    "mistralai/Mistral-7B-Instruct-v0.3": 7.25,
+    "allenai/OLMo-2-1124-7B": 7.30,
+    "allenai/OLMo-2-1124-7B-Instruct": 7.30,
+    "tiiuae/Falcon3-7B-Base": 7.46,
+    "Qwen/Qwen2.5-7B": 7.62,
+    "Qwen/Qwen2.5-7B-Instruct": 7.62,
+    "meta-llama/Llama-3.1-8B": 8.03,
+    "meta-llama/Llama-3.1-8B-Instruct": 8.03,
+    "ibm-granite/granite-3.3-8b-base": 8.17,
+    "ibm-granite/granite-3.3-8b-instruct": 8.17,
+    "Qwen/Qwen3-8B-Base": 8.19,
+    "Qwen/Qwen3-8B": 8.19,
+}
+
 # quant_failure for every player of a chained task when no upstream instruct output is usable.
 UPSTREAM_FAILURE_REASON = "upstream instruct run failed"
 # quant_failure for a player of an own-model quant round (OWN_R1_MODEL) whose round-1 repo is missing or not a full model.
@@ -596,8 +643,9 @@ QUANT_REFERENCE_PREPASS_FAILURES_BEFORE_ALERT = 3
 # --- Quant registration build lint (validator/tournament/registration_lint.py) -------------------------------
 # Immutable-dependency rule: hash-pinned pip, SHA-pinned git, no fetch of miner-controlled URLs.
 # True excludes a violating entrant from the quant tournament; False is warn-only (violations are logged with
-# their reasons and the entrant is enrolled).
-QUANT_REGISTRATION_LINT_ENFORCE = False
+# their reasons and the entrant is enrolled). Enforced: general tasks run on public base models, so a build that could
+# fetch anything at build time could fetch pre-computed weights.
+QUANT_REGISTRATION_LINT_ENFORCE = True
 # Base images a quant Dockerfile may name by tag. These namespaces belong to their publishers, so a miner cannot
 # move the tag; any other image must be digest-pinned (image@sha256:...). A bare name ("python") is a Docker
 # official image and always trusted.

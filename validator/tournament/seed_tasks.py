@@ -63,6 +63,7 @@ from validator.tasks.synthetics.scheduler import draw_quant_format
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
+from validator.tournament import quant_general
 from validator.tournament import quant_sources
 from validator.tournament.models import ANY_BOSS_COMPRESSION_SEED_ROLES
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
@@ -434,12 +435,15 @@ async def _acquire_compression_task(
     two inserts), or whose seed row is this very attempt (the old attempt was not marked replaced), is reused instead of
     drawing another task. replacing_task_id is the task of the attempt being replaced: its
     source row is superseded together with the insert of the new one. Nothing is created while the quant tournament is not
-    bound to a text tournament or the text role's replacement is pending.
+    bound to a text tournament or the text role's replacement is pending. A general slot (quant_general.py) has no text seed:
+    its task is created at once, PENDING, on the slot's base model, whether or not the tournament is bound.
     """
-    binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
-    if binding is None:
-        return None
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
+    # A general slot has no text seed: it needs no bound text tournament and never waits for one.
+    is_general = await quant_general.tournament_slot_is_general(tournament_id, slot, config)
+    binding = None if is_general else await quant_sources.bind_quant_source_tournament(tournament_id, config)
+    if binding is None and not is_general:
+        return None
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
     if live is not None and live.quant_task_id != replacing_task_id:
         recorded = await seeds_sql.get_seed_task_by_task_id(live.quant_task_id, config.psql_db)
@@ -455,6 +459,11 @@ async def _acquire_compression_task(
                 f"Tournament {tournament_id}: reusing task {held.task_id} of slot {slot.value} for {role.value} attempt {attempt}"
             )
             return held
+    if is_general:
+        task, source = await quant_general.create_recorded_general_task(
+            tournament_id, slot, config, boss=role not in QUANT_ROUND_SEED_ROLES, replacing_task_id=replacing_task_id
+        )
+        return task if source.quant_task_id == UUID(str(task.task_id)) else None
     text_seed = await quant_sources.slot_text_seed(binding, slot, config)
     if text_seed is None:
         logger.warning(

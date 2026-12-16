@@ -636,6 +636,11 @@ class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):
     pvp_individual_scores: list[PvPIndividualEnvScore] | None = None
     paired_example_wins: PairedExampleWins | None = None
     boss_comparisons: list[BossComparison] | None = None
+    # A general compression task only (a base model on general web text): the corpus the train rows and half the eval
+    # rows come from, the second corpus of the other half, and each scored entry's perplexity, exp(test loss), by hotkey.
+    general_primary_corpus: str | None = None
+    general_secondary_corpus: str | None = None
+    perplexities: dict[str, float] | None = None
 
 
 class DetailedTournamentRoundResult(TournamentRoundResult):
@@ -1492,22 +1497,32 @@ class QuantTournamentSource(BaseModel):
     created_at: datetime | None = None
 
 
-class QuantTaskSource(BaseModel):
-    """Where one quant task came from (table quant_task_sources): the slot it fills in its quant tournament and the text
-    seed task whose boss model it compresses.
+class QuantSourceKind(str, Enum):
+    """What a quant task compresses: the text boss's model on a text seed task, or a public base model on general web text
+    (a general task, which has no text seed)."""
 
-    source_task_id is the text seed task (it follows a replaced text seed); source_model_repo is the exact hub repo handed
-    to the quant task as its model when it was released (None while it is held); source_is_fallback is True when that repo is
-    the text task's base model because the text boss produced no usable model; superseded is True for a quant task that was
-    replaced by another task for the same slot.
+    TEXT_SEED = "text_seed"
+    GENERAL = "general"
+
+
+class QuantTaskSource(BaseModel):
+    """Where one quant task came from (table quant_task_sources): the slot it fills in its quant tournament and what it
+    compresses (source_kind).
+
+    A text_seed row names the text seed task whose boss model the task compresses: source_task_id is that task (it follows a
+    replaced text seed); source_model_repo is the exact hub repo handed to the quant task as its model when it was released
+    (None while it is held); source_is_fallback is True when that repo is the text task's base model because the text boss
+    produced no usable model. A general row has no text tournament, role or task: source_model_repo is the base model it
+    was created on. superseded is True for a quant task that was replaced by another task for the same slot.
     """
 
     quant_task_id: UUID
     quant_tournament_id: str
     slot: QuantSourceSlot
-    source_tournament_id: str
-    source_role: SeedRole
-    source_task_id: UUID
+    source_kind: QuantSourceKind = QuantSourceKind.TEXT_SEED
+    source_tournament_id: str | None = None
+    source_role: SeedRole | None = None
+    source_task_id: UUID | None = None
     source_model_repo: str | None = None
     source_is_fallback: bool = False
     superseded: bool = False

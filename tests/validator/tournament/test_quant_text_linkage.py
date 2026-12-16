@@ -652,6 +652,7 @@ class TestSql:
             None,
             False,
             False,
+            "text_seed",
         )
         assert result.inserted is True and result.source.quant_task_id == source.quant_task_id
 
