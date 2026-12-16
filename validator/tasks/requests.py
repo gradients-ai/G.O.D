@@ -421,8 +421,7 @@ async def run_general_quant_task_prep(
         )
 
         train_path, _ = await save_json_to_temp_file(
-            [row for doc in draw.train if (row := general_corpus.general_train_row(doc.text)) is not None],
-            prefix="general_train_",
+            [{general_corpus.GENERAL_TEXT_COLUMN: doc.text} for doc in draw.train], prefix="general_train_"
         )
         try:
             train_url = await upload_file_to_minio(train_path, BUCKET_NAME, f"{os.urandom(8).hex()}_train_data.json")
@@ -435,7 +434,7 @@ async def run_general_quant_task_prep(
         if psql_db is not None:
             await general_draws_sql.record_general_draw(task.task_id, task.ds, draw.document_hashes(), psql_db)
 
-    task.dataset_type = general_corpus.GENERAL_TRAIN_DATASET_TYPE.model_copy()
+    task.dataset_type = general_corpus.GENERAL_DATASET_TYPE.model_copy()
     task.training_data = train_url.strip('"')
     task.test_data = test_url
     task.calibration_data = calibration_url
