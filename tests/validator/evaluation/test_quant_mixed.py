@@ -304,7 +304,20 @@ def test_two_linear_defaults_fail():
         ),
         (_group(["re:(?<!x)q_proj"], 4), "config_groups.group_0.targets pattern 're:(?<!x)q_proj' uses assert_not"),
         (_group(["re:(?P<a>q)(?P=a)"], 4), "config_groups.group_0.targets pattern 're:(?P<a>q)(?P=a)' uses groupref"),
-        (_group(["re:.*.*.*.*q"], 4), "config_groups.group_0.targets pattern 're:.*.*.*.*q' has 4 repeats (at most 3)"),
+        (
+            _group(["re:.*.*.*.*q"], 4),
+            "config_groups.group_0.targets pattern 're:.*.*.*.*q' has 4 repeats and alternations (at most 3)",
+        ),
+        (
+            _group(["re:(ab|cd)(ab|cd)(ab|cd)(ab|cd)"], 4),
+            "config_groups.group_0.targets pattern 're:(ab|cd)(ab|cd)(ab|cd)(ab|cd)' has 4 repeats and alternations",
+        ),
+        (_group(["re:" + "(|)" * 40 + "!"], 4), "config_groups.group_0.targets pattern 're:(|)(|)"),
+        (_group(["re:" + "(a|a)" * 40 + "!"], 4), "config_groups.group_0.targets pattern 're:(a|a)(a|a)"),
+        (_group(["re:abc(?i)"], 4), "config_groups.group_0.targets pattern 're:abc(?i)' has inline flags '(?i)'"),
+        (_group(["re:^(?!.*lm_head).*$"], 4), "config_groups.group_0.targets pattern 're:^(?!.*lm_head).*$' uses assert_not"),
+        (_group(["re:.*(q_proj|k_proj)?$"], 4), "config_groups.group_0.targets pattern 're:.*(q_proj|k_proj)?$' repeats a group"),
+        (_group([f"re:.*layers\\.{i}\\..*" for i in range(33)], 4), "config has 33 're:' targets (at most 32)"),
         (
             {**_group(["Linear"], 4), "input_activations": {"num_bits": 8}},
             "config_groups.group_0.input_activations must be null for W4A16-sym-g128",
@@ -324,10 +337,27 @@ def test_a_bad_group_fails(group, expected):
         "re:.*\\.(q|k|v)_proj$",
         "re:[^.]+\\.layers\\.\\d+\\.self_attn\\..*?",
         "re:(?i)model.*",
+        "re:(model\\.)?layers\\..*",
+        "re:(?:model\\.)?layers\\.\\d+\\..*",
+        "re:.*\\.(gate|up|down)_proj$",
     ],
 )
 def test_ordinary_patterns_are_allowed(pattern):
     assert quant_config_failure(_config(_group([pattern], 4), _group(["Linear"], 2)), MIXED_3_0) is None
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["re:" + "(|)" * 40 + "!", "re:" + "(a|a)" * 40 + "!", "re:.*?.*?.*?[!]$", "re:(.*?|x)(.*?|y)(.*?|z)[!]$"],
+)
+def test_no_allowed_or_rejected_pattern_is_slow_on_long_names(pattern):
+    """Rejected patterns never reach a matcher; allowed ones stay fast on fused and class names, which only vLLM sees."""
+    config = _config(_group([pattern] * 32, 4), _group(["Linear"], 2))
+    names = MODULES + ["model.layers.10.self_attn.qkv_proj" * 3, "MergedColumnParallelLinear" * 3]
+    start = time.monotonic()
+    if quant_config_failure(config, MIXED_3_0) is None:
+        mixed_layer_formats(config, MIXED_3_0, names)
+    assert time.monotonic() - start < 2
 
 
 def test_an_unknown_bare_target_fails():
@@ -374,7 +404,12 @@ def test_a_failed_fork_is_raised_not_scored(monkeypatch):
 def _hub_lists_config(monkeypatch, size):
     """quant_structure.HfApi listing config.json at size bytes (no listing when size is None)."""
     listed = [] if size is None else [SimpleNamespace(size=size)]
-    monkeypatch.setattr(quant_structure, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=lambda repo, paths: listed))
+
+    def get_paths_info(repo, paths):
+        assert (repo, paths) == ("org/repo", ["config.json"])
+        return listed
+
+    monkeypatch.setattr(quant_structure, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=get_paths_info))
 
 
 def test_an_oversized_config_fails_before_the_download(monkeypatch):
@@ -385,6 +420,22 @@ def test_an_oversized_config_fails_before_the_download(monkeypatch):
 
     monkeypatch.setattr(quant_structure, "hf_hub_download", download)
     with pytest.raises(quant_structure.StructuralMismatch, match="over the"):
+        quant_structure.fetch_model_config("org/repo")
+
+
+def test_a_config_json_folder_is_a_scored_fail(monkeypatch):
+    folder = [SimpleNamespace(path="config.json")]
+    monkeypatch.setattr(quant_structure, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=lambda repo, paths: folder))
+    with pytest.raises(quant_structure.StructuralMismatch, match="not a file"):
+        quant_structure.fetch_model_config("org/repo")
+
+
+def test_a_hub_error_reading_the_size_is_retried_not_scored(monkeypatch):
+    def down(repo, paths):
+        raise OSError("503 Service Unavailable")
+
+    monkeypatch.setattr(quant_structure, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=down))
+    with pytest.raises(quant_structure.StructuralCheckUnavailable):
         quant_structure.fetch_model_config("org/repo")
 
 
@@ -454,3 +505,13 @@ async def test_a_missing_config_is_a_scored_fail(hub, monkeypatch):
 
     monkeypatch.setattr(quant_structure, "fetch_model_config", no_config)
     assert await mixed_submission_failure("org/repo", _base(), MIXED_3_0) == "structural: no config.json"
+
+
+async def test_a_failed_fork_is_retried_not_scored(hub, monkeypatch):
+    def no_fork(*args):
+        raise OSError("Resource temporarily unavailable")
+
+    hub.config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
+    monkeypatch.setattr(quant_structure, "mixed_layer_formats_bounded", no_fork)
+    with pytest.raises(quant_structure.StructuralCheckUnavailable):
+        await mixed_submission_failure("org/repo", _base(), MIXED_3_0)
