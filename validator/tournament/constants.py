@@ -560,21 +560,21 @@ QUANT_GENERAL_MODEL_BANDS_B: dict[QuantSourceSlot, tuple[float, float]] = {
 }
 # The models a general task is drawn from, with their size in B params (hub safetensors totals). Public base and general
 # instruct models with standard architectures; each draw still passes the quant shape check, so a model that stops passing
-# (or a gated one the validator's token cannot read) is skipped. Published in docs/miner_compression.md.
+# is skipped. No gated repos: Llama and Gemma come from their ungated unsloth copies. Published in docs/miner_compression.md.
 GENERAL_QUANT_MODELS: dict[str, float] = {
     "Qwen/Qwen2.5-1.5B": 1.54,
     "Qwen/Qwen2.5-1.5B-Instruct": 1.54,
     "Qwen/Qwen3-1.7B-Base": 1.72,
     "ibm-granite/granite-3.3-2b-base": 2.53,
     "ibm-granite/granite-3.3-2b-instruct": 2.53,
-    "google/gemma-2-2b": 2.61,
-    "google/gemma-2-2b-it": 2.61,
+    "unsloth/gemma-2-2b": 2.61,
+    "unsloth/gemma-2-2b-it": 2.61,
     "HuggingFaceTB/SmolLM3-3B-Base": 3.08,
     "HuggingFaceTB/SmolLM3-3B": 3.08,
     "Qwen/Qwen2.5-3B": 3.09,
     "Qwen/Qwen2.5-3B-Instruct": 3.09,
-    "meta-llama/Llama-3.2-3B": 3.21,
-    "meta-llama/Llama-3.2-3B-Instruct": 3.21,
+    "unsloth/Llama-3.2-3B": 3.21,
+    "unsloth/Llama-3.2-3B-Instruct": 3.21,
     "tiiuae/Falcon3-3B-Base": 3.23,
     "Qwen/Qwen3-4B-Base": 4.02,
     "Qwen/Qwen3-4B": 4.02,
@@ -585,8 +585,8 @@ GENERAL_QUANT_MODELS: dict[str, float] = {
     "tiiuae/Falcon3-7B-Base": 7.46,
     "Qwen/Qwen2.5-7B": 7.62,
     "Qwen/Qwen2.5-7B-Instruct": 7.62,
-    "meta-llama/Llama-3.1-8B": 8.03,
-    "meta-llama/Llama-3.1-8B-Instruct": 8.03,
+    "unsloth/Llama-3.1-8B": 8.03,
+    "unsloth/Llama-3.1-8B-Instruct": 8.03,
     "ibm-granite/granite-3.3-8b-base": 8.17,
     "ibm-granite/granite-3.3-8b-instruct": 8.17,
     "Qwen/Qwen3-8B-Base": 8.19,

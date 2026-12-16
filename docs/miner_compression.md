@@ -183,14 +183,14 @@ Source: [`quant_general.py`](../validator/tournament/quant_general.py), [`genera
 - The train rows come from one web corpus, FineWeb-Edu or FineWeb. The task's `ds` label names it.
 - The eval set is half held-out documents of that corpus and half documents of a second corpus you get no train rows from, C4 or Wikipedia. Calibration is split the same way, the train corpus first.
 - Train, calibration and eval rows are different documents, and near-copies between them are removed. Documents that overlap the usual WikiText-2 and C4 perplexity test sets are left out.
-- Which documents a task draws is keyed by a secret, and each task and each replacement draws new ones. The eval set is never a public benchmark.
+- Which documents a task draws is random, and each task and each replacement draws new ones. The eval set is never a public benchmark.
 
 **How it is scored.** As every task of its kind: the mean per-token loss over the eval rows, and on a free task the bytes with the loss penalty. The loss is the natural-log perplexity the compression papers report, on a hidden set.
 
 **The models.** A task's model is drawn per tournament and stays the same if the task is replaced.
 
-- Round 2: `Qwen/Qwen2.5-1.5B`, `Qwen/Qwen2.5-1.5B-Instruct`, `Qwen/Qwen3-1.7B-Base`, `ibm-granite/granite-3.3-2b-base`, `ibm-granite/granite-3.3-2b-instruct`, `google/gemma-2-2b`, `google/gemma-2-2b-it`, `HuggingFaceTB/SmolLM3-3B-Base`, `HuggingFaceTB/SmolLM3-3B`, `Qwen/Qwen2.5-3B`, `Qwen/Qwen2.5-3B-Instruct`, `meta-llama/Llama-3.2-3B`, `meta-llama/Llama-3.2-3B-Instruct`, `tiiuae/Falcon3-3B-Base`.
-- Boss task 1: `Qwen/Qwen3-4B-Base`, `Qwen/Qwen3-4B`, `mistralai/Mistral-7B-v0.3`, `mistralai/Mistral-7B-Instruct-v0.3`, `allenai/OLMo-2-1124-7B`, `allenai/OLMo-2-1124-7B-Instruct`, `tiiuae/Falcon3-7B-Base`, `Qwen/Qwen2.5-7B`, `Qwen/Qwen2.5-7B-Instruct`, `meta-llama/Llama-3.1-8B`, `meta-llama/Llama-3.1-8B-Instruct`, `ibm-granite/granite-3.3-8b-base`, `ibm-granite/granite-3.3-8b-instruct`, `Qwen/Qwen3-8B-Base`, `Qwen/Qwen3-8B`.
+- Round 2: `Qwen/Qwen2.5-1.5B`, `Qwen/Qwen2.5-1.5B-Instruct`, `Qwen/Qwen3-1.7B-Base`, `ibm-granite/granite-3.3-2b-base`, `ibm-granite/granite-3.3-2b-instruct`, `unsloth/gemma-2-2b`, `unsloth/gemma-2-2b-it`, `HuggingFaceTB/SmolLM3-3B-Base`, `HuggingFaceTB/SmolLM3-3B`, `Qwen/Qwen2.5-3B`, `Qwen/Qwen2.5-3B-Instruct`, `unsloth/Llama-3.2-3B`, `unsloth/Llama-3.2-3B-Instruct`, `tiiuae/Falcon3-3B-Base`.
+- Boss task 1: `Qwen/Qwen3-4B-Base`, `Qwen/Qwen3-4B`, `mistralai/Mistral-7B-v0.3`, `mistralai/Mistral-7B-Instruct-v0.3`, `allenai/OLMo-2-1124-7B`, `allenai/OLMo-2-1124-7B-Instruct`, `tiiuae/Falcon3-7B-Base`, `Qwen/Qwen2.5-7B`, `Qwen/Qwen2.5-7B-Instruct`, `unsloth/Llama-3.1-8B`, `unsloth/Llama-3.1-8B-Instruct`, `ibm-granite/granite-3.3-8b-base`, `ibm-granite/granite-3.3-8b-instruct`, `Qwen/Qwen3-8B-Base`, `Qwen/Qwen3-8B`.
 
 **Rules that matter more here.** The models are public, so the [fair-play rules](miner.md#fair-play-and-review) on pre-computed weights apply with full force: no weights, deltas or per-model tables computed ahead of time, whatever their size, and no dataset shipped in the repository. The build lint in [Enrolment checks](#enrolment-checks) excludes an entry whose build could fetch anything that is not pinned.
 

@@ -13,7 +13,6 @@ from pydantic import BaseModel
 import validator.tasks.datasets.constants as cst
 import validator.tasks.prep.constants as prep_cst
 import validator.tasks.synthetics.constants as synth_cst
-from core.constants import credentials
 from core.constants.credentials import BUCKET_NAME
 from core.downloads import download_s3_file
 from core.interfaces import KeypairLike
@@ -383,10 +382,7 @@ async def run_general_quant_task_prep(
     (the task is replaced with the next attempt). The task is left unchanged on any failure.
     """
     ds = general_corpus.parse_general_quant_ds(task.ds)
-    secret = (credentials.GENERAL_QUANT_CORPUS_SECRET or "").encode()
-    if not secret:
-        # A validator setup fault, not a bad task: hold the task for a retry, never replace it.
-        raise DataFetchError("General compression task: GENERAL_QUANT_CORPUS_SECRET is not set on the validator")
+    secret = general_corpus.new_draw_key()
     tokenizer = (tokenizer_loader or _default_tokenizer_loader())(task.model_id)
     max_sequence_len = quant_eval_max_sequence_len(tokenizer.context_len, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN)
     # One general prep at a time: a draw skips the documents of every recorded draw, and two tasks prepped together
