@@ -462,7 +462,9 @@ R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 # The quant boss round is four compression tasks: the text boss's round-2 model freeform, its round-3 model fixed, and its
 # continuous model freeform and fixed. The quant boss trains its four entries as soon as each source model has landed (they
 # are seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
-# over these four and rounds 1-3 (crown.py).
+# over these four and rounds 1-3 (crown.py). The freeform / fixed split below is the layout of a tournament created before
+# the kind draw; from QUANT_KIND_DRAW_EFFECTIVE_FROM each of the four draws its kind, so the split varies by tournament
+# (the count stays four, and the crown rule decides each task by its own type).
 FINAL_ROUND_QUANT_TASK_DISTRIBUTION: dict[TaskType, int] = {
     TaskType.QUANTFREEFORMTASK: 2,
     TaskType.QUANTFIXEDTASK: 2,

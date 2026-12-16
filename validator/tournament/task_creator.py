@@ -1571,10 +1571,7 @@ async def create_quant_tournament_tasks(
         logger.info(f"Creating quant tournament round {round_data.round_number}: one quant task on a seed's output")
         tasks = await _create_seed_input_round_task(round_data, tournament_id, config)
     elif is_final_round:
-        logger.info(
-            f"Attaching the final quant tournament boss round: {t_cst.FINAL_ROUND_QUANT_TASKS} seed tasks "
-            f"({t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION})"
-        )
+        logger.info(f"Attaching the final quant tournament boss round: {t_cst.FINAL_ROUND_QUANT_TASKS} seed tasks")
         tasks = await _create_quant_boss_round_tasks(tournament_id, round_id, config)
     else:
         raise ValueError(f"Quant tournament round {round_id} is neither a group round nor the boss round")
