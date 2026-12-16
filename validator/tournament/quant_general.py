@@ -6,9 +6,10 @@ property of the slot, laid over whatever kind the draw gives it. This module dec
 slot's model and creates its task with its source row (source_kind general), so the slot never has two live tasks and the
 task never exists without its row.
 
-The model is seeded by the tournament and the slot, so a restart and a replacement keep it. The data is a keyed draw named
-by the task's `ds` label (validator/tasks/general_corpus.py); every new task of a slot takes the next attempt, so a
-replacement gets new rows and a new test set.
+The model is seeded by the tournament and the slot, so a restart and a replacement keep it. The data is drawn at prep with a
+fresh random key (validator/tasks/general_corpus.py); the task's `ds` label names the corpora, and its attempt is a label
+that every new task of a slot increments. Documents of earlier draws are never drawn again, so a replacement gets new rows
+and a new test set.
 """
 
 import random
@@ -121,11 +122,17 @@ async def create_general_slot_task(tournament_id: str, slot: QuantSourceSlot, co
         attempt=await next_general_attempt(tournament_id, slot, config),
     )
     model_id = await general_slot_model(tournament_id, slot, config)
+    listed_size = t_cst.GENERAL_QUANT_MODELS.get(model_id)
+    if listed_size is None:
+        # A slot whose stored model has since left the list: its size is looked up on the hub at creation instead.
+        logger.warning(
+            f"General slot {slot.value} of {tournament_id}: {model_id} is not in GENERAL_QUANT_MODELS; hub lookup for its size"
+        )
     return await create_general_quant_task(
         config,
         draw.task_type,
         model_id=model_id,
-        model_params_count=round(t_cst.GENERAL_QUANT_MODELS.get(model_id, 0) * 1e9),
+        model_params_count=round(listed_size * 1e9) if listed_size is not None else 0,
         ds=ds.label(),
         quant_format=draw.quant_format,
         boss=boss,
