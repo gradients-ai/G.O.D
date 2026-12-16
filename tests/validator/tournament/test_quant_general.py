@@ -46,7 +46,6 @@ from validator.tournament.models import SeedStatus
 AFTER = t_cst.QUANT_GENERAL_EFFECTIVE_FROM + timedelta(days=1)
 BEFORE = t_cst.QUANT_GENERAL_EFFECTIVE_FROM - timedelta(seconds=1)
 GENERAL_ROLES = {SeedRole.QUANT_R2, SeedRole.BOSS_R2_FREEFORM}
-SECRET = "test-secret"
 
 
 def _general_task(task_type, *, model_id, ds, quant_format, boss, nats_budget, model_params_count=0):
@@ -80,7 +79,6 @@ class GeneralWorld(QuantWorld):
         created_at = AsyncMock(return_value=AFTER)
         monkeypatch.setattr(quant_general, "_tournament_created_at", created_at)
         monkeypatch.setattr(quant_kind_draw, "_tournament_created_at", created_at)
-        monkeypatch.setattr(quant_general.credentials, "GENERAL_QUANT_CORPUS_SECRET", SECRET)
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
 
@@ -238,7 +236,7 @@ class TestSeeds:
             slot = QUANT_SLOT_BY_SEED_ROLE[role]
             label = general_corpus.parse_general_quant_ds(gw.env.tasks[seeds[role].task_id].ds)
             assert (label.tournament_id, label.slot, label.attempt) == (QUANT_TID, slot.value, 1)
-            assert (label.primary, label.secondary) == general_corpus.pick_corpora(SECRET.encode(), QUANT_TID, slot.value)
+            assert (label.primary, label.secondary) == general_corpus.pick_corpora(QUANT_TID, slot.value)
 
     async def test_general_seeds_are_created_while_the_tournament_has_no_text_tournament(self, gw):
         gw.unbind()
@@ -247,14 +245,6 @@ class TestSeeds:
 
         assert set(seeds) == GENERAL_ROLES
         assert {source.slot for source in gw.sources.sources} == set(t_cst.QUANT_GENERAL_SLOTS)
-
-    async def test_without_the_corpus_secret_nothing_is_created_and_the_role_is_retried(self, gw, monkeypatch):
-        monkeypatch.setattr(quant_general.credentials, "GENERAL_QUANT_CORPUS_SECRET", None)
-
-        seeds = await gw.create_seeds()
-
-        assert not GENERAL_ROLES & set(seeds) and not gw.general
-        assert any("GENERAL_QUANT_CORPUS_SECRET" in call.kwargs["message"] for call in gw.alerts.await_args_list)
 
     async def test_a_second_pass_creates_no_second_task(self, gw):
         await gw.create_seeds()
