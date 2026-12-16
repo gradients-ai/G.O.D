@@ -1,6 +1,7 @@
 """SQL for quant_tournament_sources and quant_task_sources: which text tournament feeds a quant tournament, and which text
-seed task and boss model each quant task came from, or that it is an Affine task with no text seed (see
-validator/tournament/quant_sources.py); and quant_affine_fallbacks: the Affine slots that fell back to their normal task."""
+seed task and boss model each quant task came from, or that it is a task with no text seed (an Affine or a general task;
+see validator/tournament/quant_sources.py); and quant_affine_fallbacks: the Affine slots that fell back to their normal
+task."""
 
 from uuid import UUID
 
