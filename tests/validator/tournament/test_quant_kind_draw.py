@@ -25,9 +25,14 @@ from validator.tournament import constants as t_cst
 from validator.tournament import quant_kind_draw
 from validator.tournament import seed_tasks
 from validator.tournament import task_creator
+from validator.tournament.crown import HeadToHead
+from validator.tournament.crown import crown_verdict
+from validator.tournament.crown import fixed_head_to_head
+from validator.tournament.crown import freeform_head_to_head
 from validator.tournament.models import BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QUANT_SLOT_SPECS
+from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import QuantDrawKind
 from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSourceSlot
@@ -398,3 +403,40 @@ class TestSlotWiring:
 
         with pytest.raises(ValueError):
             await quant_kind_draw.tournament_slot_draw("tourn_gone", QuantSourceSlot.R1, MagicMock())
+
+
+class TestTheCrownOverAnyMixOfKinds:
+    """The crown rule counts wins and non-wins task by task, each decided by its own type, so any drawn mix is decided."""
+
+    def _head_to_heads(self, tournament_id: str, outcome: HeadToHeadOutcome) -> list[HeadToHead]:
+        return [
+            HeadToHead(
+                task_id=str(uuid.uuid4()),
+                label=slot.value,
+                task_type=draw.task_type,
+                boss_score=1.0,
+                challenger_score=0.9,
+                outcome=outcome,
+                deficit=0.0,
+                reason="test",
+            )
+            for slot, draw in draw_quant_kinds(tournament_id).items()
+        ]
+
+    def test_the_decided_task_count_is_the_same_for_every_mix(self) -> None:
+        mixes = set()
+        for tournament_id in TOURNAMENT_IDS[:200]:
+            results = self._head_to_heads(tournament_id, HeadToHeadOutcome.WIN)
+            mixes.add(sum(result.task_type == TaskType.QUANTFREEFORMTASK for result in results))
+            assert len(results) == len(t_cst.QUANT_ROUND_PLAN) + t_cst.FINAL_ROUND_QUANT_TASKS
+            assert crown_verdict(results).crowned_if_complete
+
+        assert mixes == {1, 2}
+
+    def test_a_challenger_beyond_on_every_task_never_takes_the_crown(self) -> None:
+        for tournament_id in TOURNAMENT_IDS[:50]:
+            assert not crown_verdict(self._head_to_heads(tournament_id, HeadToHeadOutcome.BEYOND)).crowned_if_complete
+
+    def test_a_missing_challenger_entry_is_beyond_on_either_track(self) -> None:
+        assert fixed_head_to_head("t", "fixed", 1.0, None, None, False).outcome == HeadToHeadOutcome.BEYOND
+        assert freeform_head_to_head("t", "free", None, None).outcome == HeadToHeadOutcome.BEYOND

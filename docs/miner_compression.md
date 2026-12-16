@@ -382,7 +382,7 @@ This is `--quant-spec` for `mlx-4bit-g64`:
 - Every linear layer (2-D weight) other than the token embedding and `lm_head` must be quantised in the task's format.
 - The token embedding and `lm_head` may be quantised in the task's format, as `mlx_lm.convert` does by default, or left float. Nothing may be quantised at another bit width or group size.
 - Every other tensor of the input model (norms, biases) is stored float16 or bfloat16 with its own name and shape. Nothing else is stored. On an input model with tied embeddings, `lm_head` may be left out; a stored one is not used.
-- The safetensors files sit at the top level of the repository. File names use only letters, digits, `.`, `_` and `-`.
+- The weights are `model.safetensors`, or shards listed in `model.safetensors.index.json`, as mlx_lm saves them. Every safetensors file sits at the top level of the repository, and all of them are read. File names use only letters, digits, `.`, `_` and `-`.
 
 **Config.** `config.json` must hold `"quantization": {"group_size": <group size>, "bits": <bits>}`. `"mode": "affine"` may be added. No per-layer entries. If `quantization_config` is present (mlx_lm writes it), it must be the same block. The model is scored under the input model's own config and tokenizer, so nothing else in your `config.json` is read.
 
