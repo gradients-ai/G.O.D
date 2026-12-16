@@ -71,7 +71,12 @@ MAX_REPORTED_LAYERS = 3
 # (mixed_layer_formats_bounded) as a second guard.
 MAX_TARGETS_PER_GROUP = 512
 MAX_REGEX_TARGET_CHARS = 512
-MAX_REGEX_TARGET_REPEATS = 3
+# Choice points (repeats and alternations) per pattern, alternatives per alternation, and "re:" targets per config: with
+# these, the worst pattern backtracks polynomially on a short name and the whole config resolves in well under a second.
+MAX_REGEX_TARGET_CHOICES = 3
+MAX_REGEX_ALTERNATIVES = 8
+MAX_REGEX_TARGETS = 32
+_INLINE_FLAGS = re.compile(r"(?<!\\)\(\?[aiLmsux]+\)")
 _REPEAT_OPS = (_sre_constants.MAX_REPEAT, _sre_constants.MIN_REPEAT)
 _SINGLE_CHARACTER_OPS = (_sre_constants.LITERAL, _sre_constants.NOT_LITERAL, _sre_constants.ANY, _sre_constants.IN)
 _ALLOWED_REGEX_OPS = (*_REPEAT_OPS, *_SINGLE_CHARACTER_OPS, _sre_constants.AT, _sre_constants.SUBPATTERN, _sre_constants.BRANCH)
@@ -211,23 +216,41 @@ def _regex_items(parsed) -> Iterable[tuple]:
                 yield from _regex_items(branch)
 
 
+def _has_choices(parsed) -> bool:
+    return any(op in _REPEAT_OPS or op is _sre_constants.BRANCH for op, _ in _regex_items(parsed))
+
+
 def _regex_target_failure(pattern: str) -> str | None:
-    """Why a "re:" pattern is outside the allowed subset, or None. Allowed: literals, character classes, anchors, groups
-    and alternation, plus at most MAX_REGEX_TARGET_REPEATS repeats (*, +, ?, {m,n}) that each repeat one character or
-    character class. No lookaround, backreferences or repeated groups. Matching such a pattern takes at most
-    polynomial time in the name's length, so no layer or class name can make it backtrack for long."""
+    """Why a "re:" pattern is outside the allowed subset, or None. Allowed: literals, character classes, anchors, groups,
+    inline flags at the start, and at most MAX_REGEX_TARGET_CHOICES choice points. A choice point is a repeat (*, +, ?,
+    {m,n}) of one character or character class, an optional group without choices inside ("(model\\.)?"), or an
+    alternation of up to MAX_REGEX_ALTERNATIVES non-empty alternatives. No lookaround, backreferences or other repeated
+    groups. Matching such a pattern takes at most polynomial time in the name's length, so no layer, fused-layer or
+    class name can make it backtrack for long."""
+    flags = next((m for m in _INLINE_FLAGS.finditer(pattern) if m.start() > 0), None)
+    if flags is not None:
+        return f"has inline flags {flags.group()!r} after the start"
     parsed = _sre_parse.parse(pattern)
-    repeats = 0
+    choices = 0
     for op, argument in _regex_items(parsed):
         if op in _REPEAT_OPS:
-            body = list(argument[2])
-            if len(body) != 1 or not _single_character(body[0]):
-                return "repeats a group (repeat one character or character class only)"
-            repeats += 1
+            _, most, body = argument
+            body = list(body)
+            single = len(body) == 1 and _single_character(body[0])
+            if not single and not (most == 1 and not _has_choices(body)):
+                return "repeats a group (repeat one character or character class, or make a fixed group optional)"
+            choices += 1
+        elif op is _sre_constants.BRANCH:
+            alternatives = argument[1]
+            if any(not alternative for alternative in alternatives):
+                return "has an empty alternative"
+            if len(alternatives) > MAX_REGEX_ALTERNATIVES:
+                return f"has an alternation of {len(alternatives)} (at most {MAX_REGEX_ALTERNATIVES})"
+            choices += 1
         elif op not in _ALLOWED_REGEX_OPS:
             return f"uses {str(op).lower()} (lookaround, backreferences and conditionals are not allowed)"
-    if repeats > MAX_REGEX_TARGET_REPEATS:
-        return f"has {repeats} repeats (at most {MAX_REGEX_TARGET_REPEATS})"
+    if choices > MAX_REGEX_TARGET_CHOICES:
+        return f"has {choices} repeats and alternations (at most {MAX_REGEX_TARGET_CHOICES})"
     return None
 
 
@@ -265,6 +288,9 @@ def _mixed_groups(groups: dict, spec: QuantMixedSpec) -> tuple[str | None, list[
         if failure is not None:
             return failure, []
         resolved.append((targets, layer_format))
+    regex_targets = sum(target.startswith(REGEX_TARGET_PREFIX) for targets, _ in resolved for target in targets)
+    if regex_targets > MAX_REGEX_TARGETS:
+        return f"config has {regex_targets} 're:' targets (at most {MAX_REGEX_TARGETS})", []
     if sum(LINEAR_TARGET in targets for targets, _ in resolved) > 1:
         return f"only one config group may target {LINEAR_TARGET!r}", []
     return None, resolved
