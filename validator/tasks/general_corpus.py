@@ -141,7 +141,8 @@ class GeneralCorpusReadError(GeneralCorpusError):
 
 
 class GeneralQuantDs(BaseModel):
-    """What a general task's `ds` label names: the corpora and the public part of the draw key."""
+    """What a general task's `ds` label names: the corpora, the tournament and slot, and the attempt (a label only; the
+    draw itself is keyed by a fresh random key per prep)."""
 
     primary: GeneralCorpus
     secondary: GeneralCorpus

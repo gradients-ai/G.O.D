@@ -9,7 +9,7 @@ from validator.db.database import PSQLDB
 
 
 async def get_used_document_hashes(psql_db: PSQLDB, exclude_task_id: UUID | None = None) -> set[str]:
-    """Every document hash an earlier draw took. A task's own row is left out, so a prep retry rebuilds the same rows."""
+    """Every document hash an earlier draw took. A task's own row is left out, so a prep retry may draw its documents again."""
     async with await psql_db.connection() as connection:
         connection: Connection
         rows = await connection.fetch(
