@@ -86,7 +86,11 @@ class TrainRequestQuant(TrainRequest):
     file_format: FileFormat
     task_type: TaskType
     quant_spec: QuantTaskSpec | None = Field(
-        None, description="Fixed track only: one format for all layers, or mixed precision under a bits budget; None for freeform"
+        None,
+        description=(
+            "Fixed track only: one format for all layers, mixed precision under a bits budget (kind=mixed) or one MLX "
+            "format (kind=mlx); None for freeform"
+        ),
     )
     decode: QuantDecodeRequest | None = Field(
         None, description="Freeform only: decode the uploaded artifact on the trainer; None skips the decode"

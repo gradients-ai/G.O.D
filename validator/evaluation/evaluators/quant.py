@@ -57,9 +57,8 @@ import validator.evaluation.constants as vcst
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantEvalSku
-from core.models.quant_models import QuantFormat
-from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantTaskSpec
+from core.models.quant_models import parse_quant_format
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.errors import is_infra_error
 from validator.evaluation.quant_artifacts import DecodedModelCorrupt
@@ -81,14 +80,6 @@ logger = logging.getLogger(__name__)
 MODEL_PARAMS_COUNT_KEY = "model_params_count"
 _CACHED_REFERENCES = TypeAdapter(dict[str, float])
 _QUANT_TASK_SPEC = TypeAdapter(QuantTaskSpec)
-
-
-def parse_quant_format(value: str) -> AnyQuantFormat:
-    """A QUANT_FORMAT value: a single format or a mixed-precision budget."""
-    try:
-        return QuantFormat(value)
-    except ValueError:
-        return QuantMixedFormat(value)
 
 
 class QuantEvaluationArgs(BaseModel):
