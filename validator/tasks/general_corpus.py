@@ -30,6 +30,8 @@ from typing import Protocol
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+from core.models.dataset_models import InstructTextDatasetType
+
 
 class GeneralCorpus(str, Enum):
     FINEWEB_EDU = "fineweb-edu"
@@ -126,10 +128,16 @@ GENERAL_HELD_OUT_MIN_CHARS = 12_000
 GENERAL_HELD_OUT_OVERDRAW = 1.25
 GENERAL_NGRAM_WORDS = 13
 GENERAL_TEXT_COLUMN = "text"
+# What a general task hands the trainer: raw text in one column, no output column (the completion convention).
+GENERAL_DATASET_TYPE = InstructTextDatasetType(field_instruction=GENERAL_TEXT_COLUMN, field_output=None)
 
 
 class GeneralCorpusError(Exception):
     """The draw could not be built (a shard ran out of usable documents, or the corpus could not be read)."""
+
+
+class GeneralCorpusReadError(GeneralCorpusError):
+    """The corpus could not be fetched or parsed: worth a retry, unlike a shard that ran out of documents."""
 
 
 class GeneralQuantDs(BaseModel):
@@ -320,9 +328,7 @@ def build_general_draw(
     test_primary = held_out(ds.primary, test_shard, "test", n_test // 2)
     test_secondary = held_out(ds.secondary, secondary_test_shard, "test", n_test - n_test // 2)
     calibration_primary = held_out(ds.primary, calibration_shard, "calibration", n_calibration // 2)
-    calibration_secondary = held_out(
-        ds.secondary, secondary_calibration_shard, "calibration", n_calibration - n_calibration // 2
-    )
+    calibration_secondary = held_out(ds.secondary, secondary_calibration_shard, "calibration", n_calibration - n_calibration // 2)
     train = _collect(
         reader.documents(sources[ds.primary], train_shard, start_fraction(secret, ds.draw_key, ds.primary, "train")),
         n_train,
@@ -391,7 +397,7 @@ class HfCorpusReader:
         except GeneralCorpusError:
             raise
         except Exception as e:  # noqa: BLE001 - hub and parse errors all mean the corpus could not be read
-            raise GeneralCorpusError(
+            raise GeneralCorpusReadError(
                 f"general corpus draw: could not read {source.repo} shard {shard}: {type(e).__name__}: {e}"
             ) from e
 
