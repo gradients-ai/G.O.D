@@ -2,7 +2,7 @@
 
 The same clone runs the build lint first (registration_lint), passed to snapshot_decoder as repo_check. A symlink
 in decoder/ excludes the entrant like a missing decoder; so does an enforced lint failure. The lint is warn-only
-by default (QUANT_REGISTRATION_LINT_ENFORCE False): a failing entrant is enrolled and its violations logged.
+when QUANT_REGISTRATION_LINT_ENFORCE is False: a failing entrant is enrolled and its violations logged.
 
 The snapshot taken here is what the trainer later decodes with, so its MinIO object, counted bytes
 and sha land on the participant row. Text, image and environment registration never snapshot. The boss is
@@ -240,10 +240,18 @@ def _linting_tagged_unhashed_for_first_node(repo_url, *_, repo_check=None, **__)
 
 
 class TestRegistrationLintDefault:
-    def test_lint_is_warn_only_by_default(self):
-        assert tm.t_cst.QUANT_REGISTRATION_LINT_ENFORCE is False
+    def test_lint_is_enforced_by_default(self):
+        assert tm.t_cst.QUANT_REGISTRATION_LINT_ENFORCE is True
+
+    async def test_the_default_excludes_a_failing_entrant(self, registration, monkeypatch):
+        registration.snapshot.side_effect = _linting_tagged_unhashed_for_first_node
+
+        await _populate()
+
+        assert set(_enrolled(registration)) == {"5Miner2"}
 
     async def test_warn_only_enrols_a_failing_entrant_and_logs_its_violations(self, registration, monkeypatch):
+        monkeypatch.setattr(tm.t_cst, "QUANT_REGISTRATION_LINT_ENFORCE", False)
         warnings: list[str] = []
         monkeypatch.setattr(registration_lint.logger, "warning", warnings.append)
         registration.snapshot.side_effect = _linting_tagged_unhashed_for_first_node

@@ -113,6 +113,7 @@ Added by hand:
 | --- | --- | --- |
 | `HF_READ_ONLY_TOKEN` | `validator/evaluation/constants.py` | Hugging Face token passed to evaluation containers. |
 | `TOURNAMENT_HF_USERNAME` | `core/constants/credentials.py` | Organisation the validator reads tournament uploads from. Default `gradients-io-tournaments`. |
+| `GENERAL_QUANT_CORPUS_SECRET` | `validator/tasks/general_corpus.py`, `validator/tournament/quant_general.py` | Required for general compression tasks. A long random string that keys which documents each task draws as train, calibration and test rows. Set it once and never change it: a prep retry must rebuild the same draw. Without it a general task cannot be created. |
 | `EVAL_BACKEND` | `validator/evaluation/remote.py` | Remote evaluation backend: `basilica` (default) or `runpod`. |
 | `EVAL_RUNPOD_*` | `validator/evaluation/runpod.py` | Runpod backend settings. See [the evaluation runbook](../ops/runbooks/evaluation_flow_debugging.md). |
 | `NINETEEN_API_KEY` | `validator/tasks/synthetics/constants.py` | Key for the content service. |
