@@ -9,6 +9,8 @@ ALTER TABLE quant_task_sources ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NUL
 ALTER TABLE quant_task_sources ALTER COLUMN source_tournament_id DROP NOT NULL;
 ALTER TABLE quant_task_sources ALTER COLUMN source_role DROP NOT NULL;
 ALTER TABLE quant_task_sources ALTER COLUMN source_task_id DROP NOT NULL;
+-- A re-apply after a down: the rows of general tasks came back as the default kind. A row with no text task is general.
+UPDATE quant_task_sources SET source_kind = 'general' WHERE source_task_id IS NULL AND source_kind = 'text_seed';
 ALTER TABLE quant_task_sources DROP CONSTRAINT IF EXISTS quant_task_sources_text_seed_has_source;
 ALTER TABLE quant_task_sources ADD CONSTRAINT quant_task_sources_text_seed_has_source CHECK (
     source_kind <> 'text_seed'
