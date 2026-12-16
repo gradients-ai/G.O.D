@@ -13,6 +13,7 @@ from pydantic import BaseModel
 import validator.tasks.datasets.constants as cst
 import validator.tasks.prep.constants as prep_cst
 import validator.tasks.synthetics.constants as synth_cst
+from core.constants import credentials
 from core.constants.credentials import BUCKET_NAME
 from core.downloads import download_s3_file
 from core.interfaces import KeypairLike
@@ -27,9 +28,11 @@ from core.models.payload_models import TrainRequestImage
 from core.models.payload_models import TrainRequestQuant
 from core.models.payload_models import TrainRequestText
 from core.models.task_models import TaskStatus
+from validator.db.sql import quant_general_draws as general_draws_sql
 from validator.evaluation.quant_loss import IGNORE_INDEX
 from validator.evaluation.quant_loss import QuantEvalExample
 from validator.evaluation.quant_loss import quant_eval_set_fingerprint
+from validator.tasks import general_corpus
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.calibration import shared_split_seed
 from validator.tasks.datasets.fetch import DataFetchError
@@ -321,6 +324,121 @@ async def _publish_quant_calibration_set(
     )
 
 
+def _general_windows(
+    docs: list[general_corpus.GeneralDoc], n: int, tokenizer: QuantTokenizer, max_sequence_len: int, what: str
+) -> list[QuantEvalExample]:
+    """The first `n` documents that tokenise to a full window. Fewer fail prep: the two halves must stay equal."""
+    rows = [{general_corpus.GENERAL_TEXT_COLUMN: doc.text} for doc in docs]
+    build = build_quant_eval_set(
+        rows,
+        general_corpus.GENERAL_DATASET_TYPE,
+        tokenizer,
+        max_sequence_len,
+        raw_text_window=general_corpus.GENERAL_WINDOW_TOKENS,
+    )
+    if len(build.examples) < n:
+        raise ValueError(
+            f"General compression task: only {len(build.examples)} of {n} {what} windows "
+            f"({build.n_skipped_short} of {build.n_rows} documents tokenise short)"
+        )
+    return build.examples[:n]
+
+
+def _default_corpus_reader() -> general_corpus.CorpusReader:
+    return general_corpus.HfCorpusReader()
+
+
+def _build_general_draw(ds: general_corpus.GeneralQuantDs, secret: bytes, reader, used_hashes: set[str]):
+    """Blocking (hub reads): run in a worker thread."""
+    benchmark_texts = reader.benchmark_texts() if hasattr(reader, "benchmark_texts") else []
+    return general_corpus.build_general_draw(
+        ds,
+        secret,
+        reader,
+        used_hashes=used_hashes,
+        benchmark_texts=benchmark_texts,
+        n_train=general_corpus.GENERAL_TRAIN_ROWS,
+        n_test=general_corpus.GENERAL_TEST_WINDOWS,
+        n_calibration=general_corpus.GENERAL_CALIBRATION_WINDOWS,
+    )
+
+
+async def run_general_quant_task_prep(
+    task: AnyQuantRawTask,
+    psql_db=None,
+    tokenizer_loader: Callable[[str], QuantTokenizer] | None = None,
+    corpus_reader: general_corpus.CorpusReader | None = None,
+) -> AnyQuantRawTask:
+    """Prep of a general compression task: its `ds` label names a keyed draw of general web text, not a dataset.
+
+    Train rows are raw text from the primary corpus. Test and calibration are windows of exactly GENERAL_WINDOW_TOKENS
+    ids, the first half from held-out primary documents and the second half from the secondary corpus, in that order.
+    A corpus that cannot be read raises DataFetchError (prep is retried); a draw that comes up short raises ValueError
+    (the task is replaced with the next attempt). The task is left unchanged on any failure.
+    """
+    ds = general_corpus.parse_general_quant_ds(task.ds)
+    secret = (credentials.GENERAL_QUANT_CORPUS_SECRET or "").encode()
+    if not secret:
+        raise ValueError("General compression task: GENERAL_QUANT_CORPUS_SECRET is not set on the validator")
+    tokenizer = (tokenizer_loader or _default_tokenizer_loader())(task.model_id)
+    max_sequence_len = quant_eval_max_sequence_len(tokenizer.context_len, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN)
+    used_hashes = (
+        await general_draws_sql.get_used_document_hashes(psql_db, exclude_task_id=task.task_id) if psql_db is not None else set()
+    )
+    try:
+        draw = await asyncio.to_thread(_build_general_draw, ds, secret, corpus_reader or _default_corpus_reader(), used_hashes)
+    except general_corpus.GeneralCorpusReadError as e:
+        raise DataFetchError(str(e)) from e
+    except general_corpus.GeneralCorpusError as e:
+        raise ValueError(str(e)) from e
+
+    n_test, n_calibration = general_corpus.GENERAL_TEST_WINDOWS, general_corpus.GENERAL_CALIBRATION_WINDOWS
+    test_examples = _general_windows(
+        draw.test_primary, n_test // 2, tokenizer, max_sequence_len, f"{ds.primary.value} test"
+    ) + _general_windows(draw.test_secondary, n_test - n_test // 2, tokenizer, max_sequence_len, f"{ds.secondary.value} test")
+    calibration_examples = _general_windows(
+        draw.calibration_primary, n_calibration // 2, tokenizer, max_sequence_len, f"{ds.primary.value} calibration"
+    ) + _general_windows(
+        draw.calibration_secondary,
+        n_calibration - n_calibration // 2,
+        tokenizer,
+        max_sequence_len,
+        f"{ds.secondary.value} calibration",
+    )
+    calibration_fingerprint = quant_eval_set_fingerprint(calibration_examples)
+    logger.info(
+        f"General compression task {task.task_id}: {len(draw.train)} train rows from {ds.primary.value}, "
+        f"{len(test_examples)} test and {len(calibration_examples)} calibration windows of "
+        f"{general_corpus.GENERAL_WINDOW_TOKENS} tokens (half {ds.primary.value}, half {ds.secondary.value}), "
+        f"calibration fingerprint {calibration_fingerprint}"
+    )
+
+    train_path, _ = await save_json_to_temp_file(
+        [{general_corpus.GENERAL_TEXT_COLUMN: doc.text} for doc in draw.train], prefix="general_train_"
+    )
+    try:
+        train_url = await upload_file_to_minio(train_path, BUCKET_NAME, f"{os.urandom(8).hex()}_train_data.json")
+    finally:
+        os.remove(train_path)
+    if not train_url:
+        raise DataFetchError("Failed to upload the general train rows to MinIO storage")
+    calibration_url = await _upload_quant_jsonl(calibration_examples, "quant_calibration_set.jsonl", "quant calibration set")
+    test_url = await _upload_quant_jsonl(test_examples, "quant_eval_set.jsonl", "quant eval set")
+    if psql_db is not None:
+        await general_draws_sql.record_general_draw(task.task_id, task.ds, draw.document_hashes(), psql_db)
+
+    task.dataset_type = general_corpus.GENERAL_DATASET_TYPE.model_copy()
+    task.training_data = train_url.strip('"')
+    task.test_data = test_url
+    task.calibration_data = calibration_url
+    task.calibration_fingerprint = calibration_fingerprint
+    task.calibration_n_examples = len(calibration_examples)
+    task.synthetic_data = None
+    task.status = TaskStatus.LOOKING_FOR_NODES
+    logger.info("General quant data creation is complete - now time to find some miners")
+    return task
+
+
 async def run_quant_task_prep(
     task: AnyQuantRawTask,
     keypair: KeypairLike | None = None,
@@ -335,10 +453,13 @@ async def run_quant_task_prep(
     The raw JSON test split is dropped: nothing reads it, and the rows are reproducible from ds + seed.
     Raises CalibrationUnavailableError when no calibration set can be published; the task is then left unchanged
     (every field is set only after the last step that can fail). An Affine compression task takes its own path
-    (_run_affine_quant_task_prep).
+    (_run_affine_quant_task_prep), and so does a general one
+    (run_general_quant_task_prep).
     """
     if is_affine_quant_task(task):
         return await _run_affine_quant_task_prep(task, keypair, psql_db, tokenizer_loader)
+    if general_corpus.is_general_quant_ds(task.ds):
+        return await run_general_quant_task_prep(task, psql_db=psql_db, tokenizer_loader=tokenizer_loader)
     split = await prepare_text_task(task, keypair=keypair, psql_db=psql_db)
     if not split.calibration_url:
         raise CalibrationUnavailableError(f"Compression task {task.task_id} on {task.ds} has no calibration rows after data prep")
