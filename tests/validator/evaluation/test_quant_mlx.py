@@ -502,10 +502,12 @@ class _Hub:
         sizes = upload_files or {path.name: path.stat().st_size for path in upload.glob("*.safetensors")}
         monkeypatch.setattr(quant_mlx_decode, "fetch_tensor_set", lambda repo, token: _base_set())
         monkeypatch.setattr(quant_mlx_decode, "fetch_model_config", lambda repo, token: BASE_CONFIG)
-        monkeypatch.setattr(quant_mlx_decode, "_upload_files", lambda repo, token: sizes)
+        monkeypatch.setattr(
+            quant_mlx_decode, "_upload_files", lambda repo, token: quant_mlx_decode.UploadListing(sizes, "abc123")
+        )
 
-        def snapshot_download(repo, local_dir, token, allow_patterns=None, ignore_patterns=None):
-            self.downloads.append({"repo": repo, "allow": allow_patterns, "ignore": ignore_patterns})
+        def snapshot_download(repo, local_dir, token, allow_patterns=None, ignore_patterns=None, revision=None):
+            self.downloads.append({"repo": repo, "allow": allow_patterns, "ignore": ignore_patterns, "revision": revision})
             if repo == "org/base":
                 (Path(local_dir) / "config.json").write_text(json.dumps({"model_type": "qwen2", **BASE_CONFIG}))
                 (Path(local_dir) / "tokenizer.json").write_text("{}")
@@ -537,7 +539,12 @@ class TestMaterialise:
         decoded = _load_dir(dest)
         assert set(decoded) == set(BASE_SHAPES)
         assert torch.equal(decoded[f"{Q_PROJ}.weight"], torch.from_numpy(expected[f"{Q_PROJ}.weight"]).to(torch.bfloat16))
-        assert hub.downloads[0] == {"repo": "miner/repo", "allow": ["model-00000.safetensors", "config.json"], "ignore": None}
+        assert hub.downloads[0] == {
+            "repo": "miner/repo",
+            "allow": ["model-00000.safetensors", "config.json"],
+            "ignore": None,
+            "revision": "abc123",
+        }
         assert hub.downloads[1]["repo"] == "org/base" and "*.safetensors" in hub.downloads[1]["ignore"]
 
     def test_an_upload_in_another_format_is_invalid_and_nothing_is_decoded(self, tmp_path, monkeypatch) -> None:
@@ -598,7 +605,7 @@ class TestUploadFiles:
 
             def model_info(self, repo, files_metadata):
                 assert files_metadata
-                return type("Info", (), {"siblings": siblings})()
+                return type("Info", (), {"siblings": siblings, "sha": "abc123"})()
 
         monkeypatch.setattr(quant_mlx_decode, "HfApi", FakeHfApi)
 
@@ -614,10 +621,18 @@ class TestUploadFiles:
             ],
         )
 
-        assert quant_mlx_decode._upload_files("miner/repo", None) == {
-            "model-00001-of-00002.safetensors": 10,
-            "model-00002-of-00002.safetensors": 5,
-        }
+        assert quant_mlx_decode._upload_files("miner/repo", None) == quant_mlx_decode.UploadListing(
+            {"model-00001-of-00002.safetensors": 10, "model-00002-of-00002.safetensors": 5}, "abc123"
+        )
+
+    def test_an_oversized_config_is_invalid_before_download(self, monkeypatch) -> None:
+        self._hub(
+            monkeypatch,
+            [_FakeSibling("model.safetensors", 10), _FakeSibling("config.json", vcst.QUANT_CONFIG_MAX_BYTES + 1)],
+        )
+
+        with pytest.raises(MlxSubmissionInvalid, match="config.json"):
+            quant_mlx_decode._upload_files("miner/repo", None)
 
     @pytest.mark.parametrize("name", ["*.safetensors", "model[0].safetensors", "a b.safetensors", "mod?l.safetensors"])
     def test_a_shard_name_that_reads_as_a_pattern_is_invalid(self, monkeypatch, name) -> None:

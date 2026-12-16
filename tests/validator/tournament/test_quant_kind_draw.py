@@ -487,3 +487,33 @@ class TestTheCrownOverAnyMixOfKinds:
     def test_a_missing_challenger_entry_is_beyond_on_either_track(self) -> None:
         assert fixed_head_to_head("t", "fixed", 1.0, None, None, False).outcome == HeadToHeadOutcome.BEYOND
         assert freeform_head_to_head("t", "free", None, None).outcome == HeadToHeadOutcome.BEYOND
+
+
+def test_draw_option_lists_are_pinned() -> None:
+    """The draw is recomputed from these lists, so changing one changes running tournaments' draws and replacements.
+
+    Change a kind's options only between tournaments (and update this list in the same commit).
+    """
+    options = {
+        draw_kind.kind.value: [
+            option.quant_format.value if option.quant_format is not None else None for option in draw_kind.options
+        ]
+        for draw_kind in t_cst.QUANT_DRAW_KINDS
+    }
+
+    assert options == {
+        "free": [None],
+        "fixed": ["W3A16-asym-g128", "W3A16-sym-g128", "W2A16-asym-g128", "W2A16-asym-g64", "W2A16-sym-g64", "W2A16-asym-g32"],
+        "mixed": ["mixed-2.5bpw", "mixed-3.0bpw", "mixed-3.5bpw"],
+        "mlx": [
+            "mlx-2bit-g32",
+            "mlx-2bit-g64",
+            "mlx-2bit-g128",
+            "mlx-3bit-g32",
+            "mlx-3bit-g64",
+            "mlx-3bit-g128",
+            "mlx-4bit-g32",
+            "mlx-4bit-g64",
+            "mlx-4bit-g128",
+        ],
+    }
