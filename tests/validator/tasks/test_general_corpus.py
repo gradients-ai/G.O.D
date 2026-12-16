@@ -12,6 +12,7 @@ from validator.tasks.general_corpus import GeneralCorpusError
 from validator.tasks.general_corpus import GeneralQuantDs
 from validator.tasks.general_corpus import ShardKind
 from validator.tasks.general_corpus import build_general_draw
+from validator.tasks.general_corpus import general_train_row
 from validator.tasks.general_corpus import held_out_docs_needed
 from validator.tasks.general_corpus import is_general_quant_ds
 from validator.tasks.general_corpus import ngram_keys
@@ -205,3 +206,20 @@ def test_each_draw_gets_a_fresh_random_key():
 
     keys = {new_draw_key() for _ in range(20)}
     assert len(keys) == 20 and all(len(key) == 32 for key in keys)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Hello world, again.", {"instruction": "Hello", "output": " world, again."}),
+        ("  Lead\n\nbody text", {"instruction": "  Lead", "output": "\n\nbody text"}),
+        ("single", None),
+        ("trailing   ", None),
+        ("   ", None),
+    ],
+)
+def test_general_train_row_splits_off_the_first_word_and_keeps_the_text_whole(text, expected):
+    row = general_train_row(text)
+    assert row == expected
+    if row is not None:
+        assert row["instruction"] + row["output"] == text

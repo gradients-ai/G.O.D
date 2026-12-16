@@ -112,19 +112,22 @@ async def test_run_quant_task_prep_routes_a_general_ds_to_the_general_prep(seams
     assert seen == [DS]
 
 
-async def test_prep_publishes_raw_train_rows_and_exact_windows(seams):
+async def test_prep_publishes_split_instruct_train_rows_and_exact_windows(seams):
     task = await _run(_task())
 
     assert task.status == TaskStatus.LOOKING_FOR_NODES
-    assert is_raw_text(task.dataset_type)
-    assert task.dataset_type == InstructTextDatasetType(field_instruction="text", field_output=None)
+    assert not is_raw_text(task.dataset_type)
+    assert task.dataset_type == InstructTextDatasetType(field_instruction="instruction", field_output="output")
     assert task.training_data == "https://minio/train_data.json"
     assert task.test_data == "https://minio/quant_eval_set.jsonl"
     assert task.calibration_data == "https://minio/quant_calibration_set.jsonl"
 
     train = json.load(open(seams.uploaded["train_data.json"]))
     assert len(train) == N_TRAIN
-    assert all(set(row) == {"text"} and row["text"].startswith("edu") for row in train)
+    for row in train:
+        assert set(row) == {"instruction", "output"}
+        assert row["instruction"].startswith("edu") and " " not in row["instruction"]
+        assert row["output"].startswith(" ") and row["output"].strip()
 
     test = load_examples(seams.uploaded["quant_eval_set.jsonl"])
     calibration = load_examples(seams.uploaded["quant_calibration_set.jsonl"])

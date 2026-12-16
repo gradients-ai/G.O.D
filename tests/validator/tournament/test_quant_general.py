@@ -395,7 +395,7 @@ class TestTaskCreation:
         assert task.status == TaskStatus.PENDING and task.upstream_task_id is None
         assert (task.model_id, task.ds) == ("Qwen/Qwen2.5-3B", _label())
         assert task.quant_spec == QuantFormat.W2A16_ASYM_G64.spec()
-        assert task.dataset_type == general_corpus.GENERAL_DATASET_TYPE and task.dataset_type.field_output is None
+        assert task.dataset_type == general_corpus.GENERAL_TRAIN_DATASET_TYPE and task.dataset_type.field_output == "output"
         assert (task.training_data, task.test_data, task.calibration_data) == (None, None, None)
         assert task.augmentation_config is None and task.yarn_factor is None
 
