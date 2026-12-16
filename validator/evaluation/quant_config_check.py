@@ -56,6 +56,8 @@ DRIFT_VALUE_MAX_CHARS = 80
 LINEAR_TARGET = "Linear"
 REGEX_TARGET_PREFIX = "re:"
 MAX_REPORTED_LAYERS = 3
+# Mixed precision: config groups per config (18 layer formats exist; more groups only cost the validator time).
+MAX_MIXED_CONFIG_GROUPS = 64
 
 
 def _mismatch(where: str, actual: dict, expected: dict) -> str | None:
@@ -187,6 +189,8 @@ def _target_failure(where: str, targets: object) -> str | None:
 
 def _mixed_groups(groups: dict, spec: QuantMixedSpec) -> tuple[str | None, list[tuple[list[str], QuantFixedSpec]]]:
     """Each group's targets and layer format, or why a group is not allowed."""
+    if len(groups) > MAX_MIXED_CONFIG_GROUPS:
+        return f"config has {len(groups)} config groups (at most {MAX_MIXED_CONFIG_GROUPS})", []
     resolved: list[tuple[list[str], QuantFixedSpec]] = []
     for name, group in groups.items():
         where = f"config_groups.{name}"
@@ -202,6 +206,16 @@ def _mixed_groups(groups: dict, spec: QuantMixedSpec) -> tuple[str | None, list[
     if sum(LINEAR_TARGET in targets for targets, _ in resolved) > 1:
         return f"only one config group may target {LINEAR_TARGET!r}", []
     return None, resolved
+
+
+def named_targets(config: object) -> set[str]:
+    """Every string target in config.json's config_groups (empty when the config is malformed: mixed_layer_formats
+    reports that)."""
+    try:
+        groups = config["quantization_config"]["config_groups"].values()
+        return {target for group in groups for target in group["targets"] if isinstance(target, str)}
+    except (KeyError, TypeError, AttributeError):
+        return set()
 
 
 def mixed_layer_formats(

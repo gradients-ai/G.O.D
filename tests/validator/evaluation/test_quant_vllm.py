@@ -296,6 +296,22 @@ def test_an_unquantised_mixed_layer_fails(quant_vllm):
         quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: DOWN_IN_4)
 
 
+def test_a_base_that_stores_fused_layers_is_named_by_them(quant_vllm):
+    """Phi-3 checkpoints store qkv_proj and gate_up_proj fused: a config naming those (which the precheck allows only
+    for such a base) is checked against them, not against q/k/v shards the checkpoint never had."""
+    fused = [name for name in _model() if name.endswith(("qkv_proj", "gate_up_proj"))]
+    modules = _mixed_model(**{name: _layer(3) for name in fused})
+    config = _mixed_config((fused, 3), (["Linear"], 2))
+    config["quantization_config"]["config_groups"]["group_2"] = _mixed_config(
+        ([name for name in _model() if name.endswith("down_proj")], 4)
+    )["quantization_config"]["config_groups"]["group_0"]
+
+    kernels = quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), MIXED, None, config_loader=lambda: config)
+
+    assert kernels["model.layers.0.self_attn.qkv_proj"] == "HummingLinearKernel"
+    assert quant_vllm.unfused_names("a.qkv_proj", frozenset({"a.qkv_proj"})) == ["a.qkv_proj"]
+
+
 def test_mixed_precision_expects_the_kernels_of_every_allowed_width(quant_vllm):
     assert quant_vllm.expected_kernels_for(MIXED) == frozenset(
         {"HummingLinearKernel", "MacheteLinearKernel", "MarlinLinearKernel"}

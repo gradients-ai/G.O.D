@@ -36,6 +36,7 @@ from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantMixedSpec
 from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.quant_config_check import mixed_layer_formats
+from validator.evaluation.quant_config_check import named_targets
 from validator.evaluation.quant_loss import QuantKernelMismatch
 from validator.evaluation.quant_loss import assert_expected_kernels
 
@@ -185,23 +186,29 @@ def assert_layers_match(layers: dict[str, QuantLinearLayer], spec: QuantFixedSpe
     assert_expected_kernels(kernel_classes(layers), expected_kernels)
 
 
-def unfused_names(name: str) -> list[str]:
-    """The checkpoint layers vLLM loaded into module name: its shards for a fused layer (qkv_proj, gate_up_proj)."""
+def unfused_names(name: str, stored_fused: frozenset[str] = frozenset()) -> list[str]:
+    """The checkpoint layers vLLM loaded into module name: its shards for a fused layer (qkv_proj, gate_up_proj), unless
+    the checkpoint stores that layer fused already (Phi-3) and the config names it so (stored_fused)."""
     parent, _, leaf = name.rpartition(".")
     shards = vcst.QUANT_FUSED_LINEAR_SHARDS.get(leaf)
-    return [name] if shards is None else [f"{parent}.{shard}" for shard in shards]
+    return [name] if shards is None or name in stored_fused else [f"{parent}.{shard}" for shard in shards]
 
 
 def assert_mixed_layers_match(layers: dict[str, QuantLinearLayer], spec: QuantMixedSpec, config: object) -> None:
     """Every linear layer must be loaded in the format config.json gives it (shared by all shards of a fused layer), that
     format must be one of the spec's, and its kernel one of QUANT_MIXED_EXPECTED_KERNEL_CLASSES for its bit-width. The
     bits budget is checked on the shard headers before the eval (quant_structure.check_mixed_submission)."""
-    failure, config_formats = mixed_layer_formats(config, spec, [shard for name in layers for shard in unfused_names(name)])
+    # A config naming a fused layer itself passed the precheck only if the base stores it fused (quant_structure).
+    targets = named_targets(config)
+    stored_fused = frozenset(name for name in layers if name in targets)
+    failure, config_formats = mixed_layer_formats(
+        config, spec, [shard for name in layers for shard in unfused_names(name, stored_fused)]
+    )
     if failure is not None:
         raise QuantKernelMismatch(f"quantization_config: {failure}")
     offenders = []
     for name, layer in layers.items():
-        expected = {config_formats[shard] for shard in unfused_names(name)}
+        expected = {config_formats[shard] for shard in unfused_names(name, stored_fused)}
         if len(expected) != 1:
             offenders.append((name, f"shards configured as {sorted(f.name for f in expected)}"))
             continue
