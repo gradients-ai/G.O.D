@@ -344,6 +344,14 @@ def _general_windows(
     return build.examples[:n]
 
 
+_GENERAL_PREP_LOCKS: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+
+
+def _general_prep_lock() -> asyncio.Lock:
+    """The lock of the running event loop (one per loop, so a lock is never used across loops)."""
+    return _GENERAL_PREP_LOCKS.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
 def _default_corpus_reader() -> general_corpus.CorpusReader:
     return general_corpus.HfCorpusReader()
 
@@ -379,53 +387,58 @@ async def run_general_quant_task_prep(
     ds = general_corpus.parse_general_quant_ds(task.ds)
     secret = (credentials.GENERAL_QUANT_CORPUS_SECRET or "").encode()
     if not secret:
-        raise ValueError("General compression task: GENERAL_QUANT_CORPUS_SECRET is not set on the validator")
+        # A validator setup fault, not a bad task: hold the task for a retry, never replace it.
+        raise DataFetchError("General compression task: GENERAL_QUANT_CORPUS_SECRET is not set on the validator")
     tokenizer = (tokenizer_loader or _default_tokenizer_loader())(task.model_id)
     max_sequence_len = quant_eval_max_sequence_len(tokenizer.context_len, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN)
-    used_hashes = (
-        await general_draws_sql.get_used_document_hashes(psql_db, exclude_task_id=task.task_id) if psql_db is not None else set()
-    )
-    try:
-        draw = await asyncio.to_thread(_build_general_draw, ds, secret, corpus_reader or _default_corpus_reader(), used_hashes)
-    except general_corpus.GeneralCorpusReadError as e:
-        raise DataFetchError(str(e)) from e
-    except general_corpus.GeneralCorpusError as e:
-        raise ValueError(str(e)) from e
+    # One general prep at a time: a draw skips the documents of every recorded draw, and two tasks prepped together
+    # (the two general seeds of one tournament) would each read the used set before the other records its own.
+    async with _general_prep_lock():
+        used_hashes = set()
+        if psql_db is not None:
+            used_hashes = await general_draws_sql.get_used_document_hashes(psql_db, exclude_task_id=task.task_id)
+        reader = corpus_reader or _default_corpus_reader()
+        try:
+            draw = await asyncio.to_thread(_build_general_draw, ds, secret, reader, used_hashes)
+        except general_corpus.GeneralCorpusReadError as e:
+            raise DataFetchError(str(e)) from e
+        except general_corpus.GeneralCorpusError as e:
+            raise ValueError(str(e)) from e
 
-    n_test, n_calibration = general_corpus.GENERAL_TEST_WINDOWS, general_corpus.GENERAL_CALIBRATION_WINDOWS
-    test_examples = _general_windows(
-        draw.test_primary, n_test // 2, tokenizer, max_sequence_len, f"{ds.primary.value} test"
-    ) + _general_windows(draw.test_secondary, n_test - n_test // 2, tokenizer, max_sequence_len, f"{ds.secondary.value} test")
-    calibration_examples = _general_windows(
-        draw.calibration_primary, n_calibration // 2, tokenizer, max_sequence_len, f"{ds.primary.value} calibration"
-    ) + _general_windows(
-        draw.calibration_secondary,
-        n_calibration - n_calibration // 2,
-        tokenizer,
-        max_sequence_len,
-        f"{ds.secondary.value} calibration",
-    )
-    calibration_fingerprint = quant_eval_set_fingerprint(calibration_examples)
-    logger.info(
-        f"General compression task {task.task_id}: {len(draw.train)} train rows from {ds.primary.value}, "
-        f"{len(test_examples)} test and {len(calibration_examples)} calibration windows of "
-        f"{general_corpus.GENERAL_WINDOW_TOKENS} tokens (half {ds.primary.value}, half {ds.secondary.value}), "
-        f"calibration fingerprint {calibration_fingerprint}"
-    )
+        n_test, n_calibration = general_corpus.GENERAL_TEST_WINDOWS, general_corpus.GENERAL_CALIBRATION_WINDOWS
+        test_examples = _general_windows(
+            draw.test_primary, n_test // 2, tokenizer, max_sequence_len, f"{ds.primary.value} test"
+        ) + _general_windows(draw.test_secondary, n_test - n_test // 2, tokenizer, max_sequence_len, f"{ds.secondary.value} test")
+        calibration_examples = _general_windows(
+            draw.calibration_primary, n_calibration // 2, tokenizer, max_sequence_len, f"{ds.primary.value} calibration"
+        ) + _general_windows(
+            draw.calibration_secondary,
+            n_calibration - n_calibration // 2,
+            tokenizer,
+            max_sequence_len,
+            f"{ds.secondary.value} calibration",
+        )
+        calibration_fingerprint = quant_eval_set_fingerprint(calibration_examples)
+        logger.info(
+            f"General compression task {task.task_id}: {len(draw.train)} train rows from {ds.primary.value}, "
+            f"{len(test_examples)} test and {len(calibration_examples)} calibration windows of "
+            f"{general_corpus.GENERAL_WINDOW_TOKENS} tokens (half {ds.primary.value}, half {ds.secondary.value}), "
+            f"calibration fingerprint {calibration_fingerprint}"
+        )
 
-    train_path, _ = await save_json_to_temp_file(
-        [{general_corpus.GENERAL_TEXT_COLUMN: doc.text} for doc in draw.train], prefix="general_train_"
-    )
-    try:
-        train_url = await upload_file_to_minio(train_path, BUCKET_NAME, f"{os.urandom(8).hex()}_train_data.json")
-    finally:
-        os.remove(train_path)
-    if not train_url:
-        raise DataFetchError("Failed to upload the general train rows to MinIO storage")
-    calibration_url = await _upload_quant_jsonl(calibration_examples, "quant_calibration_set.jsonl", "quant calibration set")
-    test_url = await _upload_quant_jsonl(test_examples, "quant_eval_set.jsonl", "quant eval set")
-    if psql_db is not None:
-        await general_draws_sql.record_general_draw(task.task_id, task.ds, draw.document_hashes(), psql_db)
+        train_path, _ = await save_json_to_temp_file(
+            [{general_corpus.GENERAL_TEXT_COLUMN: doc.text} for doc in draw.train], prefix="general_train_"
+        )
+        try:
+            train_url = await upload_file_to_minio(train_path, BUCKET_NAME, f"{os.urandom(8).hex()}_train_data.json")
+        finally:
+            os.remove(train_path)
+        if not train_url:
+            raise DataFetchError("Failed to upload the general train rows to MinIO storage")
+        calibration_url = await _upload_quant_jsonl(calibration_examples, "quant_calibration_set.jsonl", "quant calibration set")
+        test_url = await _upload_quant_jsonl(test_examples, "quant_eval_set.jsonl", "quant eval set")
+        if psql_db is not None:
+            await general_draws_sql.record_general_draw(task.task_id, task.ds, draw.document_hashes(), psql_db)
 
     task.dataset_type = general_corpus.GENERAL_DATASET_TYPE.model_copy()
     task.training_data = train_url.strip('"')

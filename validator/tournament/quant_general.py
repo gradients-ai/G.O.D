@@ -95,10 +95,24 @@ def _corpus_secret() -> bytes:
     return secret
 
 
+async def _general_slot_rows(tournament_id: str, slot: QuantSourceSlot, config: Config) -> list[QuantTaskSource]:
+    """The general source rows the slot has had (superseded ones included)."""
+    rows = await sources_sql.list_quant_task_sources(tournament_id, config.psql_db)
+    return [row for row in rows if row.slot == slot and row.source_kind == QuantSourceKind.GENERAL]
+
+
 async def next_general_attempt(tournament_id: str, slot: QuantSourceSlot, config: Config) -> int:
     """The attempt of the slot's next task: one more than the tasks the slot has had (superseded ones included)."""
-    rows = await sources_sql.list_quant_task_sources(tournament_id, config.psql_db)
-    return sum(1 for row in rows if row.slot == slot) + 1
+    return len(await _general_slot_rows(tournament_id, slot, config)) + 1
+
+
+async def general_slot_model(tournament_id: str, slot: QuantSourceSlot, config: Config) -> str:
+    """The slot's model: the one its earlier tasks were created on when it has had any (a replacement keeps the model even
+    when the hub cannot be read now), else a fresh draw."""
+    for row in await _general_slot_rows(tournament_id, slot, config):
+        if row.source_model_repo:
+            return row.source_model_repo
+    return await draw_general_model(tournament_id, slot)
 
 
 async def create_general_slot_task(tournament_id: str, slot: QuantSourceSlot, config: Config, *, boss: bool) -> RawTask:
@@ -114,10 +128,12 @@ async def create_general_slot_task(tournament_id: str, slot: QuantSourceSlot, co
         slot=slot.value,
         attempt=await next_general_attempt(tournament_id, slot, config),
     )
+    model_id = await general_slot_model(tournament_id, slot, config)
     return await create_general_quant_task(
         config,
         draw.task_type,
-        model_id=await draw_general_model(tournament_id, slot),
+        model_id=model_id,
+        model_params_count=round(t_cst.GENERAL_QUANT_MODELS.get(model_id, 0) * 1e9),
         ds=ds.label(),
         quant_format=draw.quant_format,
         boss=boss,

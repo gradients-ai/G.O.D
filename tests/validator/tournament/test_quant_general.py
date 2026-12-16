@@ -49,7 +49,7 @@ GENERAL_ROLES = {SeedRole.QUANT_R2, SeedRole.BOSS_R2_FREEFORM}
 SECRET = "test-secret"
 
 
-def _general_task(task_type, *, model_id, ds, quant_format, boss, nats_budget):
+def _general_task(task_type, *, model_id, ds, quant_format, boss, nats_budget, model_params_count=0):
     return SimpleNamespace(
         task_id=uuid4(),
         task_type=task_type,
@@ -65,7 +65,7 @@ def _general_task(task_type, *, model_id, ds, quant_format, boss, nats_budget):
         test_data=None,
         calibration_data=None,
         hours_to_complete=2.0 if boss else 1.0,
-        model_params_count=0,
+        model_params_count=model_params_count,
         baseline_stats=None,
     )
 
@@ -84,8 +84,18 @@ class GeneralWorld(QuantWorld):
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
 
-    async def _general(self, config, task_type, *, model_id, ds, quant_format, boss, tournament_id, nats_budget=None):
-        task = _general_task(task_type, model_id=model_id, ds=ds, quant_format=quant_format, boss=boss, nats_budget=nats_budget)
+    async def _general(
+        self, config, task_type, *, model_id, ds, quant_format, boss, tournament_id, nats_budget=None, model_params_count=0
+    ):
+        task = _general_task(
+            task_type,
+            model_id=model_id,
+            ds=ds,
+            quant_format=quant_format,
+            boss=boss,
+            nats_budget=nats_budget,
+            model_params_count=model_params_count,
+        )
         self.general.append(task)
         self.env.tasks[task.task_id] = task
         return task
@@ -287,6 +297,24 @@ class TestReplacement:
         assert next(s for s in gw.sources.sources if s.quant_task_id == old.task_id).superseded
         assert [r.status for r in gw.env.store.rows if r.role == role] == [SeedStatus.REPLACED, SeedStatus.TRAINING]
 
+    async def test_a_replacement_keeps_the_model_when_the_hub_cannot_read_it_any_more(self, gw):
+        """The slot's model comes from its earlier source row, not from a new draw that a hub error could shift."""
+        await gw.create_seeds()
+        old = gw.quant_seed(SeedRole.QUANT_R2)
+        old_task = gw.env.tasks[old.task_id]
+        old_task.status = TaskStatus.PREP_TASK_FAILURE
+        gw.incompatible.add(old_task.model_id)
+
+        new = await seed_tasks.replace_seed(old, "prep failed", gw.config)
+
+        assert gw.env.tasks[new.task_id].model_id == old_task.model_id
+
+    async def test_a_general_task_is_created_with_the_listed_size_of_its_model(self, gw):
+        await gw.create_seeds()
+
+        for task in gw.general:
+            assert task.model_params_count == round(t_cst.GENERAL_QUANT_MODELS[task.model_id] * 1e9) > 0
+
     async def test_a_round_whose_general_seed_failed_plays_its_own_general_task(self, gw):
         await gw.create_seeds()
         seed = gw.quant_seed(SeedRole.QUANT_R2)
@@ -479,14 +507,17 @@ def test_the_source_row_of_a_general_task_needs_no_text_seed_and_a_text_seed_row
 
     assert general.quant_task_id == UUID(str(task.task_id)) and general.source_kind == QuantSourceKind.GENERAL
     assert general.source_task_id is None and general.source_model_repo == "Qwen/Qwen2.5-3B"
-    assert quant_general.QuantTaskSource(
-        quant_task_id=uuid4(),
-        quant_tournament_id=QUANT_TID,
-        slot=QuantSourceSlot.R1,
-        source_tournament_id="text",
-        source_role=SeedRole.TEXT_R1,
-        source_task_id=uuid4(),
-    ).source_kind == QuantSourceKind.TEXT_SEED
+    assert (
+        quant_general.QuantTaskSource(
+            quant_task_id=uuid4(),
+            quant_tournament_id=QUANT_TID,
+            slot=QuantSourceSlot.R1,
+            source_tournament_id="text",
+            source_role=SeedRole.TEXT_R1,
+            source_task_id=uuid4(),
+        ).source_kind
+        == QuantSourceKind.TEXT_SEED
+    )
 
 
 def test_the_effective_date_is_before_the_launch_tournament_and_after_the_one_before_it():
