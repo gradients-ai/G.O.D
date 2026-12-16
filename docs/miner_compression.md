@@ -185,7 +185,7 @@ Source: [`quant_general.py`](../validator/tournament/quant_general.py), [`genera
 - Train, calibration and eval rows are different documents, and near-copies between them are removed. Documents that overlap the usual WikiText-2 and C4 perplexity test sets are left out.
 - Which documents a task draws is random, and each task and each replacement draws new ones. The eval set is never a public benchmark.
 
-**How it is scored.** As every task of its kind: the mean per-token loss over the eval rows, and on a free task the bytes with the loss penalty. The loss is the natural-log perplexity the compression papers report, on a hidden set.
+**How it is scored.** As every task of its kind: the mean per-token loss over the eval rows, and on a free task the bytes with the loss penalty. The loss is the natural-log perplexity the compression papers report, on a hidden set. `GET /tournament/{tournament_id}/details` shows a general task's two corpora in `general_primary_corpus` and `general_secondary_corpus`, and each scored entry's perplexity, `exp(test loss)`, by hotkey in `perplexities`; these fields are null on other tasks.
 
 **The models.** A task's model is drawn per tournament and stays the same if the task is replaced.
 
