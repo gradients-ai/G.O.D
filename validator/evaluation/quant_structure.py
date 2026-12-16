@@ -382,7 +382,10 @@ async def mixed_submission_failure(
     failure, layout = check_mixed_submission(actual, base, spec)
     if failure is not None:
         return failure
-    failure, config_formats = mixed_layer_formats(config, spec, base.linear)
-    if failure is None:
-        failure = mixed_config_mismatch(config_formats, layout.layer_formats)
+    try:
+        failure, config_formats = mixed_layer_formats(config, spec, base.linear)
+        if failure is None:
+            failure = mixed_config_mismatch(config_formats, layout.layer_formats)
+    except RecursionError:  # a deeply nested value parses on a worker thread but overflows repr() here: the miner's
+        failure = "config holds a value nested too deeply to check"
     return None if failure is None else f"structural: quantization_config: {failure}"[:STRUCTURAL_FAILURE_MAX_CHARS]

@@ -17,6 +17,7 @@ from core.models.quant_models import quant_format_of
 from validator.evaluation import quant_structure
 from validator.evaluation.quant_config_check import mixed_config_mismatch
 from validator.evaluation.quant_config_check import mixed_layer_formats
+from validator.evaluation.quant_config_check import named_targets
 from validator.evaluation.quant_config_check import quant_config_failure
 from validator.evaluation.quant_structure import TensorSet
 from validator.evaluation.quant_structure import TensorSpec
@@ -454,3 +455,30 @@ async def test_a_missing_config_is_a_scored_fail(hub, monkeypatch):
 
     monkeypatch.setattr(quant_structure, "fetch_model_config", no_config)
     assert await mixed_submission_failure("org/repo", _base(), MIXED_3_0) == "structural: no config.json"
+
+
+async def test_a_deeply_nested_config_value_is_a_scored_fail_not_an_escape(hub, monkeypatch):
+    """json.loads on a worker thread accepts nesting that repr() then overflows on in the scoring loop (a stand-in
+    raises here, as the real depth depends on the stack): a scored fail, never an exception that holds the task."""
+
+    def deep_repr(*args):
+        raise RecursionError("maximum recursion depth exceeded while getting the repr of an object")
+
+    hub.config = _config(_group(["Linear"], 2))
+    monkeypatch.setattr(quant_structure, "mixed_layer_formats", deep_repr)
+
+    failure = await mixed_submission_failure("org/repo", _base(), MIXED_3_0)
+
+    assert failure == "structural: quantization_config: config holds a value nested too deeply to check"
+
+
+def test_too_many_config_groups_fail():
+    groups = [_group([module], 2) for module in MODULES] * 5
+    failure, _ = mixed_layer_formats(_config(*groups), MIXED_3_0, MODULES)
+    assert failure == "config has 70 config groups (at most 64)"
+
+
+def test_named_targets_tolerates_a_malformed_config():
+    assert named_targets({"quantization_config": {"config_groups": {"g": {"targets": ["a", 3]}}}}) == {"a"}
+    assert named_targets({"quantization_config": []}) == set()
+    assert named_targets(None) == set()
