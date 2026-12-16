@@ -40,7 +40,10 @@ from validator.tournament.quant_nats_budget import slot_nats_budget
 
 TOURNAMENT_IDS = [f"tourn_{i:04d}" for i in range(600)]
 SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
-KINDS = [draw_kind.kind for draw_kind in t_cst.QUANT_DRAW_KINDS]
+# The kinds of a tournament created when the kind draw starts. A kind that joins later (GGUF) changes the draw from its
+# own date on and is tested with its own (test_quant_gguf_draw.py), so the draws pinned here stay those tournaments'.
+DRAW_KINDS = quant_kind_draw.tournament_draw_kinds(t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM)
+KINDS = [draw_kind.kind for draw_kind in DRAW_KINDS]
 # The first tournaments whose two free slots drew the same budget, and the budgets they end up with.
 PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
 WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in t_cst.QUANT_DRAW_KINDS for option in draw_kind.options}
@@ -81,7 +84,7 @@ class TestTheData:
         ]
 
     def test_the_kinds_and_their_options(self) -> None:
-        options = {draw_kind.kind: [option.quant_format for option in draw_kind.options] for draw_kind in t_cst.QUANT_DRAW_KINDS}
+        options = {draw_kind.kind: [option.quant_format for option in draw_kind.options] for draw_kind in DRAW_KINDS}
 
         assert options == {
             QuantKind.FREE: [None],
@@ -101,7 +104,7 @@ class TestTheData:
         assert len(mixed) == 3 and not mixed & {"2", "3", "4"}
 
     def test_an_option_states_its_bit_width(self) -> None:
-        widths = {option.quant_format: option.bit_width for kind in t_cst.QUANT_DRAW_KINDS for option in kind.options}
+        widths = {option.quant_format: option.bit_width for kind in DRAW_KINDS for option in kind.options}
 
         assert widths[None] is None
         assert widths[QuantMixedFormat.MIXED_2_5] == 2.5
@@ -199,7 +202,7 @@ class TestTheDraw:
             assert kinds_drawn[2:] == [QuantKind.FREE] * 5
 
     def test_a_draw_without_a_widthless_kind_is_refused(self) -> None:
-        kinds = tuple(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind != QuantKind.FREE)
+        kinds = tuple(draw_kind for draw_kind in DRAW_KINDS if draw_kind.kind != QuantKind.FREE)
 
         with pytest.raises(ValueError):
             draw_quant_kinds("tourn_1", kinds)
@@ -442,5 +445,19 @@ def test_draw_option_lists_are_pinned() -> None:
             "mlx-4bit-g32",
             "mlx-4bit-g64",
             "mlx-4bit-g128",
+        ],
+        "gguf": [
+            "gguf-Q2_K",
+            "gguf-IQ2_XXS",
+            "gguf-IQ2_XS",
+            "gguf-IQ2_S",
+            "gguf-IQ2_M",
+            "gguf-Q3_K_M",
+            "gguf-IQ3_XXS",
+            "gguf-IQ3_XS",
+            "gguf-IQ3_S",
+            "gguf-IQ3_M",
+            "gguf-Q4_K_M",
+            "gguf-IQ4_XS",
         ],
     }

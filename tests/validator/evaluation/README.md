@@ -32,6 +32,8 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 | `test_quant_eval_dispatch.py` | Compression evaluator dispatch, per-repo scoring, scored fails and the same-deployment bf16 reference. |
 | `test_quant_image_imports.py` | The scorer imports without torch, axolotl, peft or fiber. |
 | `test_quant_loss.py` | Per-example loss from prompt logprobs and the flat mean over examples. |
+| `gguf_files.py` | Builds GGUF headers and files for the GGUF tests. |
+| `test_quant_gguf.py` | GGUF tasks: the header reader, the port of llama.cpp's tensor type rule against llama.cpp's own snapshots (`gguf_snapshots/`), the layout check on files built by `gguf_files.py`, the llama.cpp engine against a fake `llama_cpp`, and the evaluator's dispatch by kind. |
 | `test_quant_mlx.py` | MLX tasks: the layout check, unpacking and dequantising against a numpy reimplementation of MLX's quantize (`mlx_reference.py`) and, where installed, mlx itself, and the evaluator's dispatch by kind. |
 | `test_quant_runpod_backend.py` | GPU models and instance types passed to the Runpod backend, and transient dstack errors. |
 | `test_quant_structure.py` | The expected fixed-track tensor set, and submissions that deviate from it. |

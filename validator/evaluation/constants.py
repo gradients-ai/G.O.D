@@ -263,6 +263,36 @@ QUANT_MLX_DECODED_SHARD_BYTES = 4 << 30
 # format is smaller, so more is padding the evaluator would download for nothing.
 QUANT_MLX_UPLOAD_BYTES_HEADROOM = 1.05
 QUANT_MLX_UPLOAD_BYTES_SLACK = 64 << 20
+# ---- GGUF (quant_gguf.py, quant_llamacpp.py) ----
+# Kinds scored from the upload itself in llama.cpp, not vLLM: the evaluator downloads the file, holds it to its layout
+# check and loads it with LlamaCppPromptLogprobEngine. The bf16 reference of such a task is still scored in vLLM.
+QUANT_LLAMACPP_KINDS: frozenset[QuantKind] = frozenset({QuantKind.GGUF})
+# The llama.cpp build GGUF tasks are scored with and held to: the commit llama-cpp-python QUANT_LLAMA_CPP_PYTHON_VERSION
+# vendors (ops/docker/requirements/quant-evaluator-llama-cpp.txt pins that release by hash). quant_gguf's tensor type
+# rule is this commit's llama-quantize; bump the three together, between tournaments, and re-run the rule's tests against
+# the new commit's tests/snapshots.
+QUANT_LLAMA_CPP_COMMIT = "f5e6915c28f10330885fcb9243a93ae98d3115ab"
+QUANT_LLAMA_CPP_PYTHON_VERSION = "0.3.38"
+# Tokens per llama_decode call, logical and physical. Fixed: ggml-cuda picks its matmul kernel by batch size, so the batch
+# is part of what decides the loss.
+QUANT_LLAMACPP_N_BATCH = 512
+QUANT_LLAMACPP_SEED = 0
+# Rows of logits turned into logprobs per step (float64 working memory: this many rows x the vocabulary).
+QUANT_LLAMACPP_LOGPROB_ROWS = 64
+# GGUF header caps. A header holds the tokenizer (megabytes for a 256k vocabulary) and one entry per tensor.
+QUANT_GGUF_MAX_HEADER_BYTES = 64 << 20
+QUANT_GGUF_MAX_STRING_BYTES = 1 << 20
+QUANT_GGUF_MAX_TENSORS = 1 << 16
+QUANT_GGUF_MAX_METADATA_KEYS = 1 << 12
+QUANT_GGUF_MAX_DIM = 1 << 32
+# The header is read from the hub in ranges of this many bytes.
+QUANT_GGUF_HEADER_CHUNK_BYTES = 8 << 20
+QUANT_GGUF_HEADER_READ_TIMEOUT_SECONDS = 30
+# A GGUF upload may hold at most the base stored bf16 times this, plus the slack (header, tokenizer): every file type is
+# smaller. Bytes allowed after the last tensor's data (the writer's alignment padding).
+QUANT_GGUF_UPLOAD_BYTES_HEADROOM = 1.05
+QUANT_GGUF_UPLOAD_BYTES_SLACK = 64 << 20
+QUANT_GGUF_TRAILING_BYTES = 4096
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
 QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {

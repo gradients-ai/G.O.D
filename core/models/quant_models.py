@@ -158,8 +158,56 @@ class QuantMlxSpec(BaseModel):
         return f"mlx-{self.bits}bit-g{self.group_size}"
 
 
-# What a fixed-track task requires: one format for every layer, a per-layer choice under a bits budget, or one MLX format.
-QuantTaskSpec = QuantFixedSpec | QuantMixedSpec | QuantMlxSpec
+# GGUF (llama.cpp): the named file types a task is set with (see QuantGgufSpec) and each one's width class, the whole
+# bits of its main tensor type. A file type is a fixed mixture: e.g. Q4_K_M stores most tensors Q4_K and some Q6_K.
+QUANT_GGUF_FILE_TYPE_BITS: dict[str, int] = {
+    "Q2_K": 2,
+    "IQ2_XXS": 2,
+    "IQ2_XS": 2,
+    "IQ2_S": 2,
+    "IQ2_M": 2,
+    "Q3_K_M": 3,
+    "IQ3_XXS": 3,
+    "IQ3_XS": 3,
+    "IQ3_S": 3,
+    "IQ3_M": 3,
+    "Q4_K_M": 4,
+    "IQ4_XS": 4,
+}
+
+
+class QuantGgufSpec(BaseModel):
+    """A fixed-track task in one GGUF file type: the upload is a single .gguf file of the input model in which every
+    tensor has the type llama.cpp's llama-quantize gives it for this file type when run with an importance matrix and no
+    type overrides (validator/evaluation/quant_gguf.py). The validator scores the file itself in llama.cpp.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["gguf"] = "gguf"
+    file_type: str
+
+    @field_validator("file_type")
+    @classmethod
+    def validate_file_type(cls, v: str) -> str:
+        if v not in QUANT_GGUF_FILE_TYPE_BITS:
+            raise ValueError(f"file_type must be one of {list(QUANT_GGUF_FILE_TYPE_BITS)}")
+        return v
+
+    @property
+    def name(self) -> str:
+        """Short label, e.g. gguf-Q4_K_M."""
+        return f"gguf-{self.file_type}"
+
+    @property
+    def bits(self) -> int:
+        """The width class: the whole bits of the file type's main tensor type."""
+        return QUANT_GGUF_FILE_TYPE_BITS[self.file_type]
+
+
+# What a fixed-track task requires: one format for every layer, a per-layer choice under a bits budget, one MLX format or
+# one GGUF file type.
+QuantTaskSpec = QuantFixedSpec | QuantMixedSpec | QuantMlxSpec | QuantGgufSpec
 
 
 class QuantEvalSku(BaseModel):
@@ -579,6 +627,31 @@ _QUANT_MLX_FORMAT_SPECS: dict[QuantMlxFormat, QuantMlxSpec] = {
 }
 
 
+class QuantGgufFormat(str, Enum):
+    """The GGUF file types a fixed-track task is drawn with."""
+
+    GGUF_Q2_K = "gguf-Q2_K"
+    GGUF_IQ2_XXS = "gguf-IQ2_XXS"
+    GGUF_IQ2_XS = "gguf-IQ2_XS"
+    GGUF_IQ2_S = "gguf-IQ2_S"
+    GGUF_IQ2_M = "gguf-IQ2_M"
+    GGUF_Q3_K_M = "gguf-Q3_K_M"
+    GGUF_IQ3_XXS = "gguf-IQ3_XXS"
+    GGUF_IQ3_XS = "gguf-IQ3_XS"
+    GGUF_IQ3_S = "gguf-IQ3_S"
+    GGUF_IQ3_M = "gguf-IQ3_M"
+    GGUF_Q4_K_M = "gguf-Q4_K_M"
+    GGUF_IQ4_XS = "gguf-IQ4_XS"
+
+    def spec(self) -> QuantGgufSpec:
+        return _QUANT_GGUF_FORMAT_SPECS[self]
+
+
+_QUANT_GGUF_FORMAT_SPECS: dict[QuantGgufFormat, QuantGgufSpec] = {
+    QuantGgufFormat(f"gguf-{file_type}"): QuantGgufSpec(file_type=file_type) for file_type in QUANT_GGUF_FILE_TYPE_BITS
+}
+
+
 class QuantKind(str, Enum):
     """The kinds of compression task. free is the freeform track (no spec); every other kind is a fixed-track task with
     a spec of its own type, judged on loss."""
@@ -587,6 +660,7 @@ class QuantKind(str, Enum):
     FIXED = "fixed"
     MIXED = "mixed"
     MLX = "mlx"
+    GGUF = "gguf"
 
 
 # Each fixed-track kind's spec type and named formats. A new kind adds its entry here (and its member above).
@@ -594,15 +668,17 @@ QUANT_KIND_SPEC_TYPES: dict[QuantKind, type[BaseModel]] = {
     QuantKind.FIXED: QuantFixedSpec,
     QuantKind.MIXED: QuantMixedSpec,
     QuantKind.MLX: QuantMlxSpec,
+    QuantKind.GGUF: QuantGgufSpec,
 }
 QUANT_KIND_FORMATS: dict[QuantKind, type[Enum]] = {
     QuantKind.FIXED: QuantFormat,
     QuantKind.MIXED: QuantMixedFormat,
     QuantKind.MLX: QuantMlxFormat,
+    QuantKind.GGUF: QuantGgufFormat,
 }
 
 # Any format a fixed-track task can be set with.
-AnyQuantFormat = QuantFormat | QuantMixedFormat | QuantMlxFormat
+AnyQuantFormat = QuantFormat | QuantMixedFormat | QuantMlxFormat | QuantGgufFormat
 
 
 def quant_kind_of(spec: QuantTaskSpec | None) -> QuantKind:

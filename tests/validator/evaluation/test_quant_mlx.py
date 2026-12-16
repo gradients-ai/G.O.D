@@ -660,7 +660,7 @@ def results_file(monkeypatch, tmp_path):
 class TestEvaluatorDispatch:
     def test_mlx_is_the_decoded_kind_and_has_a_decoder(self) -> None:
         assert vcst.QUANT_DECODED_KINDS == {QuantKind.MLX}
-        assert set(quant.LOCAL_DECODERS) == set(vcst.QUANT_DECODED_KINDS)
+        assert set(vcst.QUANT_DECODED_KINDS) <= set(quant.LOCAL_DECODERS)
 
     def test_a_decoded_upload_gives_its_model_dir(self, monkeypatch, results_file) -> None:
         seen = []

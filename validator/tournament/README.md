@@ -38,7 +38,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `quant_reference.py` | Which bf16 model a compression result is normalised by. |
 | `quant_reference_prepass.py` | Measures each task's bf16 reference before miners train. |
 | `affine_quant.py` | The Affine compression task: which boss-round slot it takes and the Affine model it compresses (`AFFINE_QUANT_MODEL_REPO`). |
-| `quant_kind_draw.py` | The kind (free, fixed, mixed precision or MLX), format and budget each compression slot draws per tournament. |
+| `quant_kind_draw.py` | The kind (free, fixed, mixed precision, MLX or GGUF), format and budget each compression slot draws per tournament. |
 | `quant_sources.py` | The link between a compression tournament and its text tournament. |
 | `quant_general.py` | General compression tasks: which slots are general, the slot's base model, task creation with its source row. |
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
@@ -87,7 +87,7 @@ The image tournament has no seed tasks: the boss trains each round's task in the
 
 1. **Binding.** The compression tournament binds to one text tournament ([Sources](#sources)). Until one qualifies it waits.
 2. **Seeds.** When the first round is created, the seven compression seeds are created. Each is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
-3. **Round 1.** A task of the kind the tournament drew for it (`quant_kind_draw.py`: free, fixed, mixed precision or MLX; the same holds for every round and boss-round task) on the text boss's `text_r1` model. All enrolled miners and the boss train it.
+3. **Round 1.** A task of the kind the tournament drew for it (`quant_kind_draw.py`: free, fixed, mixed precision, MLX or GGUF; the same holds for every round and boss-round task) on the text boss's `text_r1` model. All enrolled miners and the boss train it.
 4. **Entry gates.** As in the text flow, before round 2 is built.
 5. **Round 2.** A task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
 6. **Round 3.** A task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
@@ -320,7 +320,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- Every slot of every compression tournament draws its kind (free, fixed, mixed precision or MLX), named format and, when free, nats budget from one draw seeded by the tournament (`quant_kind_draw.py`): the seven slots in `QUANT_KIND_DRAW_SLOTS` order, kinds without replacement until each has been used, then again without repeating a bit width already picked (`QUANT_DRAW_KINDS` holds each kind's options). The slot's task type follows the kind, so a slot named `*_freeform` can hold a fixed-track task. A redraw of a slot gets the same result.
+- Every slot of every compression tournament draws its kind (free, fixed, mixed precision, MLX or GGUF), named format and, when free, nats budget from one draw seeded by the tournament (`quant_kind_draw.py`): the seven slots in `QUANT_KIND_DRAW_SLOTS` order, kinds without replacement until each has been used, then again without repeating a bit width already picked (`QUANT_DRAW_KINDS` holds each kind's options). The slot's task type follows the kind, so a slot named `*_freeform` can hold a fixed-track task. A redraw of a slot gets the same result.
 - One boss-round slot of each compression tournament, picked from `AFFINE_QUANT_SLOT_CHOICES` (never `boss_r2_freeform`) by a draw seeded by the tournament (`affine_quant.affine_slot`), is the Affine task: a self-contained task (created `pending`, no text seed, `quant_task_sources.source_kind` `affine`) on Affine's Affine-I-9B as a text-only copy in the team org (`AFFINE_QUANT_MODEL_REPO`, refused at any commit but `AFFINE_QUANT_MODEL_REVISION`), with the slot's kind, format and budget. Its train data is the Affine rollouts file; prep draws 500 test prompts from the Affine test pool (graded by generation) and the calibration prompts from the rest of the pool. A replacement keeps the replaced task's model. The slot takes its normal compression task instead, for the rest of the tournament and with a Discord alert, once `AFFINE_QUANT_FALLBACK_PREP_FAILURES` of its Affine tasks failed prep, or once the Affine task keeps failing to be created well into the tournament (`AFFINE_QUANT_FALLBACK_*` in `constants.py`); a seed replacement and a round-task replacement both apply this. The fallback is recorded in `quant_affine_fallbacks`.
 
 </details>

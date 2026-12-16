@@ -6,6 +6,7 @@ from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import AnyQuantFormat
+from core.models.quant_models import QuantGgufFormat
 from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantMlxFormat
@@ -471,7 +472,7 @@ FINAL_ROUND_QUANT_TASKS = len(BOSS_ROUND_SEED_ROLES)
 BOSS_SEED_TOURNAMENT_TYPE: dict[TournamentType, TournamentType] = {TournamentType.QUANT: TournamentType.TEXT}
 
 # ---- Kind draw (quant_kind_draw.py) ----
-# Every compression tournament draws the kind of every compression slot (free, fixed, mixed or MLX) per tournament.
+# Every compression tournament draws the kind of every compression slot (free, fixed, mixed, MLX or GGUF) per tournament.
 # The slots that draw a kind: every slot a quant tournament creates a task for, in draw order (rounds 1-3, then the boss
 # round). Written out, never derived: the draw goes slot by slot, so reordering would change the tasks of running
 # tournaments. Add new slots at the end. There are at least as many slots as kinds, so the first pass of the draw gives
@@ -549,6 +550,10 @@ QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
     QuantDrawKind(
         kind=QuantKind.MLX,
         options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantMlxFormat),
+    ),
+    QuantDrawKind(
+        kind=QuantKind.GGUF,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantGgufFormat),
     ),
 )
 
