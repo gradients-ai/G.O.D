@@ -377,3 +377,8 @@ SHARE_TO_BOSS = "share_to_boss"
 # (see validator/tournament/boss_head_to_heads.py)
 TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE = "tournament_boss_head_to_heads"
 HEAD_TO_HEAD_OUTCOME = "outcome"
+
+# quant_general_draws: the corpus documents each general compression task drew (validator/tasks/general_corpus.py)
+QUANT_GENERAL_DRAWS_TABLE = "quant_general_draws"
+QUANT_GENERAL_DRAW_DS = "ds"
+QUANT_GENERAL_DRAW_DOCUMENT_HASHES = "document_hashes"

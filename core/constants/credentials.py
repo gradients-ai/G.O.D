@@ -13,3 +13,6 @@ RAYONLABS_HF_USERNAME = os.getenv("TOURNAMENT_HF_USERNAME", "gradients-io-tourna
 
 YARN_HUGGINGFACE_USERNAME = os.getenv("YARN_HUGGINGFACE_USERNAME", "gradients-io")
 YARN_HUGGINGFACE_TOKEN = os.getenv("YARN_HUGGINGFACE_TOKEN")
+
+# Keys the document draw of general compression tasks (validator/tasks/general_corpus.py). Validator only; never logged.
+GENERAL_QUANT_CORPUS_SECRET = os.getenv("GENERAL_QUANT_CORPUS_SECRET")
