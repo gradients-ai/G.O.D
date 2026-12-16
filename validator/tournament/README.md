@@ -40,6 +40,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `affine_quant.py` | The Affine compression task: which boss-round slot it takes and the Affine model it compresses (`AFFINE_QUANT_MODEL_REPO`). |
 | `quant_kind_draw.py` | The kind (free, fixed, mixed precision or MLX), format and budget each compression slot draws per tournament. |
 | `quant_sources.py` | The link between a compression tournament and its text tournament. |
+| `quant_general.py` | General compression tasks: which slots are general, the slot's base model, task creation with its source row. |
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
 | `repo_diff_report.py` | Repository diff report for a completed tournament. |
 | `repo_diff_report_config.json` | Diff report configuration. |
@@ -360,6 +361,7 @@ The 20th prep-stage rejection marks the role `failed`.
 | Queue buckets | Tournament tasks reach training through three buckets: image, compression, and everything else. Each is fed while it has fewer than 8 pending assignments (`PENDING_QUEUE_THRESHOLD_PER_TYPE`). |
 | Reference pre-pass | Each compression task's bf16 reference is measured once before miners train, or copied from a task with the same model and a byte-identical eval set. Training waits for it. |
 | Chained release | A compression task is held in `AWAITING_UPSTREAM` until the text boss's model has landed and its nodes are assigned. That repo becomes its `model_id`. |
+| General tasks | From `QUANT_GENERAL_EFFECTIVE_FROM`, the slots in `QUANT_GENERAL_SLOTS` (round 2 and boss task 1) compress a public base model from `GENERAL_QUANT_MODELS` on general web text (`quant_general.py`). The task has no upstream: it is `PENDING` from creation and its source row has `source_kind = general`. Kind, format and nats budget still come from the kind draw. A replacement keeps the model and takes the next corpus draw. |
 | Round hold | A prepped compression seed waits in `LOOKING_FOR_NODES` until its round attaches it. The boss's training row is then created with the miners'. |
 | Seed hold | A seed is not finalised until its round has attached it and every assigned miner has finished. |
 | Adapter merge | A boss output that is a LoRA adapter is merged into a full model by a trainer model-prep job, and the merged repo becomes the seed's output. |
@@ -388,7 +390,7 @@ Checks shared by every tournament are in [Entering a tournament](../../docs/mine
 
 | Step | Module | Rule |
 | --- | --- | --- |
-| Build lint | `registration_lint.py` | Checks the build for hash-pinned pip, SHA-pinned git, checksummed fetches and pinned base images. `QUANT_REGISTRATION_LINT_ENFORCE` is `False`: violations are logged and the miner is enrolled. |
+| Build lint | `registration_lint.py` | Checks the build for hash-pinned pip, SHA-pinned git, checksummed fetches and pinned base images. `QUANT_REGISTRATION_LINT_ENFORCE` is `True`: a miner whose build fails it is excluded. |
 | Decoder snapshot | `decoder_snapshot.py` | Archives `decoder/` with `git archive`, compresses it with single-threaded `xz`, and uploads it to MinIO. A miner without a usable snapshot is excluded. |
 
 <details>
