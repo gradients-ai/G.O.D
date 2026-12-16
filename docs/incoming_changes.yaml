@@ -417,6 +417,33 @@ changes:
     docs: []
     shipped_on: null
 
+  - id: compression-general-tasks
+    title: General-text compression tasks on base models
+    summary: >-
+      Two of the seven compression tasks become general tasks: the fixed-format task in round 2 and the freeform
+      task in the boss round. They use a base model (1.5-4B in round 2, 4-8B in the boss round) and raw general web
+      text instead of instruction data: training and calibration rows come from a general corpus, with the text in
+      the instruction column and no output column. The hidden test set is 2,048-token windows, half from the
+      training corpus and half from a second, unseen corpus, so scores reward keeping the model's general ability,
+      not fitting one corpus. Scoring and budgets are unchanged. From the same tournament, the compression build
+      check is enforced: an entry whose Docker build installs unpinned packages or fetches unpinned files is
+      excluded instead of warned.
+    why: >-
+      Today's compression tasks use fine-tuned models and task data, so training scripts are tuned for that case.
+      On a base model with general web text, the setting compression papers use, the current boss trails the best
+      published method. General tasks make scripts good at general-purpose compression too.
+    areas: [compression]
+    status: planned
+    date: 2027-01-11
+    miner_action: >-
+      Make sure your training script handles a dataset with only an instruction column (raw text, no output
+      column), expects a base model rather than an instruct model, and calibrates on 2,048-token rows. Check that
+      your Docker build passes the build check with enforcement on: hash-pinned pip installs, git installs pinned
+      to a commit, no curl, wget or ADD of unpinned URLs, and digest-pinned base images.
+    prs: []
+    docs: [docs/miner_compression.md]
+    shipped_on: null
+
   - id: preference-distillation-tasks
     title: Preference and distillation tasks replace DPO
     summary: >-
