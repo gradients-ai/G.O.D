@@ -46,6 +46,8 @@ from validator.tournament.quant_nats_budget import slot_nats_budget
 TOURNAMENT_IDS = [f"tourn_{i:04d}" for i in range(600)]
 SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
 KINDS = [draw_kind.kind for draw_kind in t_cst.QUANT_DRAW_KINDS]
+# The first tournaments whose two free slots drew the same budget, and the budgets they end up with.
+PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
 AFTER = t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM
 BEFORE = AFTER - timedelta(seconds=1)
 WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in t_cst.QUANT_DRAW_KINDS for option in draw_kind.options}
@@ -238,12 +240,57 @@ class TestFreeSlotBudgets:
             budgets = [draw.nats_budget for draw in draw_quant_kinds(tournament_id).values() if draw.kind == QuantKind.FREE]
             assert 0.0 in budgets
 
-    def test_the_budget_is_the_budget_draws_over_the_free_slots(self) -> None:
-        for tournament_id in TOURNAMENT_IDS[:100]:
+    def test_a_budget_is_the_budget_draw_over_the_free_slots_unless_that_repeats_one(self) -> None:
+        redrawn = 0
+        for tournament_id in TOURNAMENT_IDS:
             draws = draw_quant_kinds(tournament_id)
             free_slots = tuple(slot for slot in SLOTS if draws[slot].kind == QuantKind.FREE)
-            for slot in free_slots:
-                assert draws[slot].nats_budget == slot_nats_budget(tournament_id, slot, free_slots)
+            plain = [slot_nats_budget(tournament_id, slot, free_slots) for slot in free_slots]
+            drawn = [draws[slot].nats_budget for slot in free_slots]
+            if len(set(plain)) == len(plain):
+                assert drawn == plain
+            else:
+                redrawn += 1
+                assert sorted(drawn)[0] == 0.0 and drawn != plain
+                # The budget-0 slot keeps 0 and only one slot moves.
+                assert sum(a != b for a, b in zip(drawn, plain)) == 1
+
+        assert redrawn > 0
+
+    def test_two_free_slots_never_share_a_budget(self) -> None:
+        pairs = 0
+        for tournament_id in TOURNAMENT_IDS:
+            budgets = [draw.nats_budget for draw in draw_quant_kinds(tournament_id).values() if draw.kind == QuantKind.FREE]
+            assert len(set(budgets)) == len(budgets)
+            pairs += len(budgets) == 2
+
+        assert pairs > 100
+
+    def test_distinct_budgets_for_any_number_of_free_slots(self) -> None:
+        for count in range(1, len(SLOTS) + 1):
+            for tournament_id in TOURNAMENT_IDS[:100]:
+                budgets = quant_kind_draw.free_slot_budgets(tournament_id, SLOTS[:count])
+                values = list(budgets.values())
+                assert list(budgets) and set(budgets) == set(SLOTS[:count])
+                assert values.count(0.0) >= 1 and set(values) <= set(QUANT_NATS_BUDGET_CHOICES)
+                # Six budgets: up to six free slots are all different; a seventh has to repeat one.
+                assert len(set(values)) == min(count, len(QUANT_NATS_BUDGET_CHOICES))
+                assert budgets == quant_kind_draw.free_slot_budgets(tournament_id, SLOTS[:count])
+
+    def test_no_free_slots_no_budgets(self) -> None:
+        assert quant_kind_draw.free_slot_budgets("tourn_1", ()) == {}
+
+    def test_a_known_repeat_is_redrawn_the_same_way_every_time(self) -> None:
+        # Pinned: a change here moves the budget of tasks in running tournaments.
+        repeats = []
+        for tournament_id in TOURNAMENT_IDS:
+            draws = draw_quant_kinds(tournament_id)
+            free_slots = tuple(slot for slot in SLOTS if draws[slot].kind == QuantKind.FREE)
+            plain = [slot_nats_budget(tournament_id, slot, free_slots) for slot in free_slots]
+            if len(set(plain)) != len(plain):
+                repeats.append((tournament_id, [draws[slot].nats_budget for slot in free_slots]))
+
+        assert repeats[:3] == PINNED_REPEATS
 
     def test_a_second_free_slot_draws_its_own_budget(self) -> None:
         second_budgets = set()

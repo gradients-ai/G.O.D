@@ -290,7 +290,7 @@ From the tournament of 4 January 2027 (tournaments created on or after `QUANT_KI
 - Kinds are drawn without replacement. The first four tasks (rounds 1-3 and boss task 1) are the four kinds, in a random order.
 - Then the kinds are drawn again for boss tasks 2-4. From here on a task never takes a bit width the tournament has already used: after a 3-bit fixed task, a later MLX task is 2-bit or 4-bit. A kind with no width left is skipped.
 - Whole bit widths are shared between fixed and MLX. Each mixed-precision budget is a width of its own: mixed at 3.0 does not use up 3-bit.
-- Free has no width and may come up twice. Each free task draws its own loss budget, and one free task of every tournament has a budget of 0.
+- Free has no width and may come up twice. Each free task draws its own loss budget: one free task of every tournament has a budget of 0, and two free tasks of a tournament never have the same budget.
 - The draw is seeded by the tournament, so a replaced task keeps the kind, format and budget of the task it replaces.
 - Read the kind from what your code receives: `--task-type` is `QuantFreeformTask` for free and `QuantFixedTask` for every other kind, and `--quant-spec` carries `"kind": "mixed"` or `"kind": "mlx"` (a fixed format has no `kind` key).
 - From 11 January 2027 the registration lint is enforced for every compression entry, whatever kinds its tasks draw: git dependencies pinned to a commit SHA and pip installs hash-pinned. A Dockerfile that installs `mlx` or `mlx_lm` must pin them the same way.
