@@ -88,8 +88,8 @@ class TrainRequestQuant(TrainRequest):
     quant_spec: QuantTaskSpec | None = Field(
         None,
         description=(
-            "Fixed track only: one format for all layers, mixed precision under a bits budget (kind=mixed) or one MLX "
-            "format (kind=mlx); None for freeform"
+            "Fixed track only: one format for all layers, mixed precision under a bits budget (kind=mixed), one MLX "
+            "format (kind=mlx) or one GGUF file type (kind=gguf); None for freeform"
         ),
     )
     decode: QuantDecodeRequest | None = Field(

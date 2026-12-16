@@ -16,7 +16,7 @@ EMIT_PER_EXAMPLE_LOSSES_ENV = "EMIT_PER_EXAMPLE_LOSSES"
 # not original_model (the carried winner).
 CONTINUOUS_SFT_TOKENIZER_REPO_ENV = "CONTINUOUS_SFT_TOKENIZER_REPO"
 
-# Quant evaluator inputs. QUANT_SPEC is the JSON of the task's spec (QuantTaskSpec: one format, mixed precision or MLX) and
+# Quant evaluator inputs. QUANT_SPEC is the JSON of the task's spec (QuantTaskSpec: one format, mixed precision, MLX or GGUF) and
 # is absent for the freeform track; QUANT_FORMAT is the named format's value and selects the expected kernel set.
 QUANT_SPEC_ENV = "QUANT_SPEC"
 # The JSON of the miner's QuantTarget (its bf16 reference loss, and for freeform the bar); set on every compression job.

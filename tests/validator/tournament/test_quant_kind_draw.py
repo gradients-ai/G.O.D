@@ -36,7 +36,6 @@ from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import QuantDrawKind
 from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSourceSlot
-from validator.tournament.quant_kind_draw import draw_quant_kinds
 from validator.tournament.quant_kind_draw import legacy_slot_draw
 from validator.tournament.quant_kind_draw import quant_slot_draw
 from validator.tournament.quant_nats_budget import FREEFORM_BUDGET_SLOTS
@@ -45,12 +44,19 @@ from validator.tournament.quant_nats_budget import slot_nats_budget
 
 TOURNAMENT_IDS = [f"tourn_{i:04d}" for i in range(600)]
 SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
-KINDS = [draw_kind.kind for draw_kind in t_cst.QUANT_DRAW_KINDS]
+# The kinds of a tournament created when the kind draw starts. A kind that joins later (GGUF) changes the draw from its
+# own date on and is tested with its own (test_quant_gguf_draw.py), so the draws pinned here stay those tournaments'.
+DRAW_KINDS = quant_kind_draw.tournament_draw_kinds(t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM)
+KINDS = [draw_kind.kind for draw_kind in DRAW_KINDS]
 # The first tournaments whose two free slots drew the same budget, and the budgets they end up with.
 PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
 AFTER = t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM
 BEFORE = AFTER - timedelta(seconds=1)
-WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in t_cst.QUANT_DRAW_KINDS for option in draw_kind.options}
+WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in DRAW_KINDS for option in draw_kind.options}
+
+
+def draw_quant_kinds(tournament_id: str, kinds=DRAW_KINDS):
+    return quant_kind_draw.draw_quant_kinds(tournament_id, kinds)
 
 
 def _passes(tournament_id: str) -> list[list]:
@@ -88,7 +94,7 @@ class TestTheData:
         ]
 
     def test_the_kinds_and_their_options(self) -> None:
-        options = {draw_kind.kind: [option.quant_format for option in draw_kind.options] for draw_kind in t_cst.QUANT_DRAW_KINDS}
+        options = {draw_kind.kind: [option.quant_format for option in draw_kind.options] for draw_kind in DRAW_KINDS}
 
         assert options == {
             QuantKind.FREE: [None],
@@ -108,7 +114,7 @@ class TestTheData:
         assert len(mixed) == 3 and not mixed & {"2", "3", "4"}
 
     def test_an_option_states_its_bit_width(self) -> None:
-        widths = {option.quant_format: option.bit_width for kind in t_cst.QUANT_DRAW_KINDS for option in kind.options}
+        widths = {option.quant_format: option.bit_width for kind in DRAW_KINDS for option in kind.options}
 
         assert widths[None] is None
         assert widths[QuantMixedFormat.MIXED_2_5] == 2.5
@@ -206,7 +212,7 @@ class TestTheDraw:
             assert kinds_drawn[2:] == [QuantKind.FREE] * 5
 
     def test_a_draw_without_a_widthless_kind_is_refused(self) -> None:
-        kinds = tuple(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind != QuantKind.FREE)
+        kinds = tuple(draw_kind for draw_kind in DRAW_KINDS if draw_kind.kind != QuantKind.FREE)
 
         with pytest.raises(ValueError):
             draw_quant_kinds("tourn_1", kinds)
@@ -216,7 +222,7 @@ class TestTheDraw:
         later = AFTER + timedelta(days=7)
         mlx_only_later = tuple(
             draw_kind if draw_kind.kind != QuantKind.MLX else draw_kind.model_copy(update={"effective_from": later})
-            for draw_kind in t_cst.QUANT_DRAW_KINDS
+            for draw_kind in DRAW_KINDS
         )
 
         for tournament_id in TOURNAMENT_IDS[:50]:
@@ -330,7 +336,8 @@ class TestTheDateGate:
 
         assert kinds == [QuantKind.MIXED, QuantKind.FIXED, QuantKind.FREE]
 
-    @pytest.mark.parametrize("created_at", [AFTER, AFTER.replace(tzinfo=None), AFTER + timedelta(days=30)])
+    # Up to the day before the next kind (GGUF) joins the draw.
+    @pytest.mark.parametrize("created_at", [AFTER, AFTER.replace(tzinfo=None), AFTER + timedelta(days=6)])
     def test_a_tournament_from_the_gate_on_draws(self, created_at) -> None:
         for slot in SLOTS:
             assert quant_slot_draw("tourn_1", slot, created_at) == draw_quant_kinds("tourn_1")[slot]
@@ -347,7 +354,7 @@ class TestTheDateGate:
     def test_a_kind_not_yet_in_effect_is_not_drawn(self) -> None:
         kinds = quant_kind_draw.tournament_draw_kinds(AFTER)
 
-        assert kinds == t_cst.QUANT_DRAW_KINDS
+        assert kinds == DRAW_KINDS == t_cst.QUANT_DRAW_KINDS[: len(DRAW_KINDS)]
         assert quant_kind_draw.tournament_draw_kinds(BEFORE) == ()
 
 
@@ -523,5 +530,19 @@ def test_draw_option_lists_are_pinned() -> None:
             "mlx-4bit-g32",
             "mlx-4bit-g64",
             "mlx-4bit-g128",
+        ],
+        "gguf": [
+            "gguf-Q2_K",
+            "gguf-IQ2_XXS",
+            "gguf-IQ2_XS",
+            "gguf-IQ2_S",
+            "gguf-IQ2_M",
+            "gguf-Q3_K_M",
+            "gguf-IQ3_XXS",
+            "gguf-IQ3_XS",
+            "gguf-IQ3_S",
+            "gguf-IQ3_M",
+            "gguf-Q4_K_M",
+            "gguf-IQ4_XS",
         ],
     }

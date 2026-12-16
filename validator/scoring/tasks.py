@@ -68,6 +68,9 @@ from validator.evaluation.notifications import task_deployment_ids_for_hotkeys
 from validator.evaluation.quant_artifacts import HubArtifactListing
 from validator.evaluation.quant_artifacts import artifact_bytes_from_hub
 from validator.evaluation.quant_artifacts import artifact_listing_from_hub
+from validator.evaluation.quant_gguf import GgufBase
+from validator.evaluation.quant_gguf import expected_gguf_base_for
+from validator.evaluation.quant_gguf import gguf_submission_failure
 from validator.evaluation.quant_mlx import MlxBase
 from validator.evaluation.quant_mlx import expected_mlx_base_for
 from validator.evaluation.quant_mlx import mlx_submission_failure
@@ -643,7 +646,7 @@ async def _read_hub_with_retries(read: Callable[[], Awaitable[T]], what: str) ->
 class _StructuralCheck(NamedTuple):
     """A fixed-track kind's pre-check: what a base model holds its entrants to, and why a repo fails it (None: passes)."""
 
-    expected: Callable[[str, QuantTaskSpec], Awaitable[TensorSet | MixedBase | MlxBase]]
+    expected: Callable[[str, QuantTaskSpec], Awaitable[TensorSet | MixedBase | MlxBase | GgufBase]]
     failure: Callable[[str, Any, QuantTaskSpec], Awaitable[str | None]]
 
 
@@ -662,6 +665,10 @@ _STRUCTURAL_CHECKS: dict[QuantKind, _StructuralCheck] = {
         expected=lambda model, spec: expected_mlx_base_for(model, spec),
         failure=lambda repo, expected, spec: mlx_submission_failure(repo, expected, spec),
     ),
+    QuantKind.GGUF: _StructuralCheck(
+        expected=lambda model, spec: expected_gguf_base_for(model),
+        failure=lambda repo, expected, spec: gguf_submission_failure(repo, expected, spec),
+    ),
 }
 
 
@@ -679,7 +686,7 @@ async def _structurally_checked_repos(
     model on an own-model task), else the entrants' common input.
     """
     check = _STRUCTURAL_CHECKS[quant_kind_of(task.quant_spec)]
-    expected_by_model: dict[str, TensorSet | MixedBase | MlxBase] = {}
+    expected_by_model: dict[str, TensorSet | MixedBase | MlxBase | GgufBase] = {}
     unsupported: dict[str, str] = {}
     passing = []
     for repo in repos:

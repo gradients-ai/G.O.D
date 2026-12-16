@@ -8,6 +8,7 @@ from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import AnyQuantFormat
+from core.models.quant_models import QuantGgufFormat
 from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantMlxFormat
@@ -492,7 +493,7 @@ QUANT_MIXED_FORMAT_SLOTS = (QuantSourceSlot.R1, QuantSourceSlot.BOSS_CONTINUOUS_
 QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY = 0.5
 
 # ---- Kind draw (quant_kind_draw.py) ----
-# A quant tournament created at or after this instant draws the kind of every compression slot (free, fixed, mixed or MLX)
+# A quant tournament created at or after this instant draws the kind of every compression slot (free, fixed, mixed, MLX or GGUF)
 # per tournament; an earlier one keeps the layout above (QUANT_SLOT_SPECS types, QUANT_FIXED_FORMAT_SLOTS,
 # QUANT_MIXED_FORMAT_SLOTS, FREEFORM_BUDGET_SLOTS), so a tournament running when the draw is deployed never changes its
 # tasks. Remove the gate, and that layout, once those tournaments have completed.
@@ -510,6 +511,11 @@ QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
 )
+
+
+# A quant tournament created at or after this instant also draws the GGUF kind. A new kind changes the draw of every
+# tournament created after its date, so it has its own; an earlier tournament draws the kinds it was created with.
+QUANT_GGUF_EFFECTIVE_FROM = datetime(2027, 1, 9, tzinfo=timezone.utc)
 
 
 def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:
@@ -543,6 +549,11 @@ QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
         kind=QuantKind.MLX,
         options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantMlxFormat),
         effective_from=QUANT_KIND_DRAW_EFFECTIVE_FROM,
+    ),
+    QuantDrawKind(
+        kind=QuantKind.GGUF,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantGgufFormat),
+        effective_from=QUANT_GGUF_EFFECTIVE_FROM,
     ),
 )
 

@@ -23,8 +23,8 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 | You submit | a training repository. Its container writes one compressed model per task. The repository must also contain a `decoder/` directory, which is required to enter and is used on freeform tasks only |
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository. It is the same file name the text tournament uses |
 | Enrolment | the shared checks, made at your pinned commit, plus a [decoder check](#enrolment-checks) |
-| Tracks | fixed: a checkpoint in a prescribed format (one format for every layer, [mixed precision](#mixed-precision) under a bits budget, or an [MLX](#mlx) format), loaded as it is. Freeform: any bytes, which your `decoder/` expands to bf16 |
-| Rounds | three, one task each. Each task's kind (free, fixed, mixed precision or MLX) is [drawn per tournament](#how-kinds-are-drawn) |
+| Tracks | fixed: a checkpoint in a prescribed format (one format for every layer, [mixed precision](#mixed-precision) under a bits budget, an [MLX](#mlx) format, or a [GGUF](#gguf) file type), scored as it is. Freeform: any bytes, which your `decoder/` expands to bf16 |
+| Rounds | three, one task each. Each task's kind (free, fixed, mixed precision, MLX or GGUF) is [drawn per tournament](#how-kinds-are-drawn) |
 | Boss round | four tasks, each with a drawn kind |
 | Task score | fixed: loss, lower is better. Freeform: total bytes with a penalty on loss, lower is better |
 
@@ -42,7 +42,7 @@ Each round is one task. Every miner in the round, and the boss, compresses the s
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
-Each task's kind is free (the freeform track), fixed, mixed precision or MLX, drawn per tournament: see [How kinds are drawn](#how-kinds-are-drawn). The three rounds of a tournament are three different kinds.
+Each task's kind is free (the freeform track), fixed, mixed precision, MLX or GGUF, drawn per tournament: see [How kinds are drawn](#how-kinds-are-drawn). The three rounds of a tournament are three different kinds.
 
 - The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
@@ -325,14 +325,16 @@ From the tournament of 4 January 2027 (tournaments created on or after `QUANT_KI
 | fixed | fixed | one of the [fixed formats](#fixed-formats) | 2 or 3 |
 | mixed | fixed | a [mixed-precision](#mixed-precision) budget | 2.5, 3.0 or 3.5 bits per weight |
 | MLX | fixed | one of the [MLX formats](#mlx) | 2, 3 or 4 |
+| GGUF | fixed | one of the [GGUF file types](#gguf) | 2, 3 or 4 |
 
 - Kinds are drawn without replacement. The first four tasks (rounds 1-3 and boss task 1) are the four kinds, in a random order.
 - Then the kinds are drawn again for boss tasks 2-4. From here on a task never takes a bit width the tournament has already used: after a 3-bit fixed task, a later MLX task is 2-bit or 4-bit. A kind with no width left is skipped.
-- From the second draw on, whole bit widths are shared between fixed and MLX (in the first four tasks a fixed and an MLX task can have the same width). Each mixed-precision budget is a width of its own: mixed at 3.0 does not use up 3-bit.
+- GGUF is a fifth kind from the tournament of 11 January 2027 (tournaments created on or after `QUANT_GGUF_EFFECTIVE_FROM`). From then the first five tasks (rounds 1-3 and boss tasks 1-2) are the five kinds in a random order, and the kinds are drawn again for boss tasks 3-4.
+- From the second draw on, whole bit widths are shared between fixed, MLX and GGUF (in the first draw two of them can have the same width). A GGUF file type counts as the whole width in its name: `Q3_K_M` and `IQ3_XXS` are both 3-bit. Each mixed-precision budget is a width of its own: mixed at 3.0 does not use up 3-bit.
 - Free has no width and may come up twice. Each free task draws its own loss budget: one free task of every tournament has a budget of 0, and two free tasks of a tournament never have the same budget.
 - The draw is seeded by the tournament, so a replaced task keeps the kind, format and budget of the task it replaces.
-- Read the kind from what your code receives: `--task-type` is `QuantFreeformTask` for free and `QuantFixedTask` for every other kind, and `--quant-spec` carries `"kind": "mixed"` or `"kind": "mlx"` (a fixed format has no `kind` key).
-- From 11 January 2027 the registration lint is enforced for every compression entry, whatever kinds its tasks draw: git dependencies pinned to a commit SHA and pip installs hash-pinned. A Dockerfile that installs `mlx` or `mlx_lm` must pin them the same way.
+- Read the kind from what your code receives: `--task-type` is `QuantFreeformTask` for free and `QuantFixedTask` for every other kind, and `--quant-spec` carries `"kind": "mixed"`, `"kind": "mlx"` or `"kind": "gguf"` (a fixed format has no `kind` key).
+- From 11 January 2027 the registration lint is enforced for every compression entry, whatever kinds its tasks draw: git dependencies pinned to a commit SHA and pip installs hash-pinned. A Dockerfile that installs `mlx` or `mlx_lm`, or clones and builds llama.cpp, must pin them the same way.
 
 Source: [`QUANT_DRAW_KINDS`, `QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`draw_quant_kinds`](../validator/tournament/quant_kind_draw.py).
 
@@ -429,6 +431,47 @@ This is `--quant-spec` for `mlx-4bit-g64`:
 
 - You do not need MLX to write the format. Any code that writes these tensors passes; `mlx.core.quantize` and `mlx_lm.convert` are the reference.
 - The scales and biases are yours to choose: the check is on the layout, the score is on the loss.
+
+#### GGUF
+
+A GGUF task (`QUANT_SPEC` with `"kind": "gguf"`, [`QuantGgufSpec`](../core/models/quant_models.py)) asks for the model as one [llama.cpp](https://github.com/ggml-org/llama.cpp) GGUF file in one named file type. You are ranked on loss, as on every fixed task. The `quantization_config`, tensor and kernel rules above are for the other fixed kinds; a GGUF upload follows this section instead.
+
+| Format | Width | | Format | Width | | Format | Width |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `gguf-Q2_K` | 2 | | `gguf-Q3_K_M` | 3 | | `gguf-Q4_K_M` | 4 |
+| `gguf-IQ2_XXS` | 2 | | `gguf-IQ3_XXS` | 3 | | `gguf-IQ4_XS` | 4 |
+| `gguf-IQ2_XS` | 2 | | `gguf-IQ3_XS` | 3 | | | |
+| `gguf-IQ2_S` | 2 | | `gguf-IQ3_S` | 3 | | | |
+| `gguf-IQ2_M` | 2 | | `gguf-IQ3_M` | 3 | | | |
+
+This is `--quant-spec` for `gguf-Q4_K_M`:
+
+```json
+{"kind": "gguf", "file_type": "Q4_K_M"}
+```
+
+**What you upload.** One `.gguf` file at the top level of the repository, as `llama-quantize --imatrix <file> <f32 or f16 gguf> <out> <file type>` writes it. Listed in the manifest with `"track": "fixed"`. No `config.json` is needed: the file carries its own. The file name uses only letters, digits, `.`, `_` and `-`.
+
+**The file type fixes every tensor's type.** llama.cpp does not store a file type at one width: `Q4_K_M` keeps most weights `Q4_K` and gives some attention and feed-forward tensors `Q6_K`, and each file type has its own such rule. The task holds every tensor to the type `llama-quantize` gives it for the task's file type:
+
+- at the llama.cpp commit in [`QUANT_LLAMA_CPP_COMMIT`](../validator/evaluation/constants.py), which is also the build that scores you;
+- run with an importance matrix. This matters for `IQ3_XXS` and `IQ4_XS` only, where the layout without one spends more bits on some tensors;
+- with no `--tensor-type`, `--output-tensor-type`, `--token-embedding-type`, `--pure` or `--keep-split` options.
+
+A tensor with more bits than that, fewer bits, or left float is a [scored fail](#scored-fail-or-infrastructure-error), whatever `general.file_type` says. Tensors `llama-quantize` leaves float (norms, biases, one-dimensional tensors) stay F32, F16 or BF16.
+
+**The rest of the file.**
+
+- GGUF version 3, little-endian, one file (not split), `general.file_type` set to the task's file type.
+- The model's sizes in the metadata are the input model's: block count, embedding length, feed-forward length, head counts, and a token list as long as its vocabulary. `token_embd.weight` has the input model's shape.
+- Nothing after the last tensor, and no larger than a file of this type can need.
+- A header of at most 64 MiB.
+
+**How it is scored.** The check above is made first from the file's header, before any GPU is used, and again on the downloaded file ([`quant_gguf.py`](../validator/evaluation/quant_gguf.py)). The file is then loaded in llama.cpp with every layer on the GPU and scored on the same test rows, as the same token ids, with the same loss as every other task ([`quant_llamacpp.py`](../validator/evaluation/quant_llamacpp.py)). The tokenizer inside your file is not used: the rows are tokenised by the validator with the input model's tokenizer. The chat template and other metadata are not read.
+
+- The values are yours to choose: the check is on the layout, the score is on the loss. Any code that writes the block formats passes; `llama-quantize` is the reference for which tensor gets which type.
+- Convert from the input model with llama.cpp's `convert_hf_to_gguf.py` at the pinned commit, so tensor names and metadata are what llama.cpp expects. A file llama.cpp cannot load is a scored fail.
+- The bf16 reference of the task is scored in vLLM, as on every task. Every submission of a GGUF task is scored in llama.cpp, so you are compared with the other entries on one engine.
 
 ### Freeform track: artifact and decoder
 
@@ -627,8 +670,9 @@ Then check two things by hand:
 - [ ] Your code reads `QUANT_TARGET` and `QUANT_CALIBRATION_PATH`, which every compression task sets.
 - [ ] A complete output and `quant_manifest.json` are in your output directory before the deadline.
 - [ ] Fixed: the input model's `config.json` with `quantization_config` added, and the exact tensor set for the format in `--quant-spec`.
-- [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"` and `"kind": "mlx"`. Any round can draw any kind.
+- [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"`, `"kind": "mlx"` and `"kind": "gguf"`. Any round can draw any kind.
 - [ ] MLX: an MLX checkpoint in the task's bits and group size, with `quantization: {group_size, bits}` in `config.json`.
+- [ ] GGUF: one `.gguf` file in the task's file type, every tensor in the type `llama-quantize` gives it.
 - [ ] General tasks: raw-text rows (`field_output` is `null`, the text is in the `text` column), a base model as `--model`, and 2,048-token calibration rows are handled.
 - [ ] The build passes the lint: hash-pinned pip, git pinned to a full SHA, checksummed downloads, pinned base images.
 - [ ] Freeform: `decode.py` writes only top-level bf16 `*.safetensors` with the input model's names and shapes, inside the sandbox limits.

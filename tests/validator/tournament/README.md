@@ -45,6 +45,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_prep_failed_seed_slots.py` | A slot nobody produced a result on never credits the challenger. |
 | `test_seed_adapter_merge.py` | A boss adapter output is merged, and the seed is never replaced for it. |
 | `test_quant_kind_draw.py` | The per-tournament draw of each compression slot's kind, format and budget, its date gate and the creation paths. |
+| `test_quant_gguf_draw.py` | GGUF as a fifth drawn kind: its date gate, its formats and widths, and a pinned draw. |
 | `test_quant_text_linkage.py` | Compression tasks are created from the text boss's tasks with a persisted link. |
 | `test_quant_source_failed_role.py` | A failed text seed role never stalls a compression tournament. The slot takes the fallback. |
 | `quant_source_fakes.py` | In-memory stand-in for the source tables, with their constraints. |

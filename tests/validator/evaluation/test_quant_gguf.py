@@ -1,0 +1,1184 @@
+"""GGUF compression tasks: the header reader, llama.cpp's tensor type rule, the layout check, the llama.cpp engine and the
+evaluator's dispatch by kind."""
+
+import importlib
+import io
+import json
+import re
+import struct
+import sys
+import types
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pytest
+
+import validator.evaluation.constants as vcst
+from core.models.quant_models import QUANT_GGUF_FILE_TYPE_BITS
+from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantGgufFormat
+from core.models.quant_models import QuantGgufSpec
+from core.models.quant_models import QuantKind
+from core.models.quant_models import QuantMixedFormat
+from tests.validator.evaluation import fake_vllm
+from tests.validator.evaluation.gguf_files import as_gguf_tensors
+from tests.validator.evaluation.gguf_files import decoder_tensors
+from tests.validator.evaluation.gguf_files import gguf_file_bytes
+from tests.validator.evaluation.gguf_files import gguf_header_bytes
+from tests.validator.evaluation.gguf_files import typed_tensors
+from validator.evaluation import quant_gguf
+from validator.evaluation import quant_llamacpp
+from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
+from validator.evaluation.evaluators import quant
+from validator.evaluation.quant_gguf import GGUF_DEFAULT_TENSOR_TYPES
+from validator.evaluation.quant_gguf import GGUF_FILE_TYPE_IDS
+from validator.evaluation.quant_gguf import GgufFormatError
+from validator.evaluation.quant_gguf import GgufModelShape
+from validator.evaluation.quant_gguf import GgufUpload
+from validator.evaluation.quant_gguf import expected_gguf_base
+from validator.evaluation.quant_gguf import expected_tensor_types
+from validator.evaluation.quant_gguf import gguf_layout_failure
+from validator.evaluation.quant_gguf import parse_gguf_header
+from validator.evaluation.quant_llamacpp import GgufSubmissionInvalid
+from validator.evaluation.quant_llamacpp import LlamaCppUnavailable
+from validator.evaluation.quant_llamacpp import logprobs_of_next_tokens
+from validator.evaluation.quant_loss import QuantEvalExample
+from validator.evaluation.quant_loss import QuantScoringError
+from validator.evaluation.quant_loss import score_examples
+from validator.evaluation.quant_structure import StructuralCheckUnavailable
+from validator.evaluation.quant_structure import StructuralMismatch
+
+
+ALL_SPECS = [quant_format.spec() for quant_format in QuantGgufFormat]
+SPEC = QuantGgufFormat.GGUF_Q4_K_M.spec()
+SNAPSHOTS = Path(__file__).parent / "gguf_snapshots"
+# A small decoder whose every row length is a whole number of 256-value blocks, so every file type applies as is.
+N_LAYER, N_EMBD, N_FF, N_VOCAB, N_HEAD, N_HEAD_KV = 8, 256, 512, 512, 4, 2
+ARCH = "llama"
+MODEL = GgufModelShape(architecture=ARCH, n_layer=N_LAYER, n_head=N_HEAD, n_head_kv=N_HEAD_KV)
+BASE_CONFIG = {
+    "num_hidden_layers": N_LAYER,
+    "hidden_size": N_EMBD,
+    "intermediate_size": N_FF,
+    "num_attention_heads": N_HEAD,
+    "num_key_value_heads": N_HEAD_KV,
+    "vocab_size": N_VOCAB,
+}
+BASE_BF16_BYTES = 2 * sum(np.prod(shape) for _, shape in decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB))
+BASE = expected_gguf_base(BASE_CONFIG, int(BASE_BF16_BYTES))
+
+
+def _metadata(spec: QuantGgufSpec = SPEC, **overrides) -> dict:
+    metadata = {
+        "general.architecture": ARCH,
+        "general.name": "a model",
+        "general.file_type": GGUF_FILE_TYPE_IDS[spec.file_type],
+        f"{ARCH}.block_count": N_LAYER,
+        f"{ARCH}.embedding_length": N_EMBD,
+        f"{ARCH}.feed_forward_length": N_FF,
+        f"{ARCH}.attention.head_count": N_HEAD,
+        f"{ARCH}.attention.head_count_kv": N_HEAD_KV,
+        f"{ARCH}.rope.freq_base": 10000.0,
+        "tokenizer.ggml.model": "gpt2",
+        "tokenizer.ggml.tokens": [f"t{i}" for i in range(N_VOCAB)],
+        "tokenizer.ggml.token_type": [1] * N_VOCAB,
+        "tokenizer.ggml.add_bos_token": True,
+    }
+    metadata.update(overrides)
+    return {key: value for key, value in metadata.items() if value is not None}
+
+
+def _honest_tensors(spec: QuantGgufSpec = SPEC, tied: bool = False) -> list[tuple[str, list[int], str]]:
+    return typed_tensors(spec.file_type, decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB, tied), MODEL)
+
+
+def _parse(data: bytes, **kwargs):
+    return parse_gguf_header(io.BytesIO(data).read, **kwargs)
+
+
+def _failure(metadata: dict, tensors: list, spec: QuantGgufSpec = SPEC, trailing: int = 0, base=BASE) -> str | None:
+    data = gguf_file_bytes(metadata, tensors, trailing)
+    return gguf_layout_failure(_parse(data), len(data), base, spec)
+
+
+def _retyped(tensors: list, name: str, tensor_type: str | int) -> list:
+    return [(n, shape, tensor_type if n == name else t) for n, shape, t in tensors]
+
+
+# ---- The header reader ----
+
+
+class TestHeader:
+    def test_metadata_tensors_and_the_data_start_are_read(self) -> None:
+        tensors = [("token_embd.weight", [256, 512], "Q4_K"), ("output_norm.weight", [256], "F32")]
+        data, data_bytes = gguf_header_bytes(_metadata(), tensors)
+
+        header = _parse(data)
+
+        assert header.version == 3 and header.data_start == len(data)
+        assert header.metadata["general.architecture"] == ARCH
+        assert header.metadata[f"{ARCH}.block_count"] == N_LAYER
+        assert header.metadata["tokenizer.ggml.add_bos_token"] is True
+        assert header.metadata[f"{ARCH}.rope.freq_base"] == pytest.approx(10000.0)
+        assert [(t.name, t.shape, t.type_id, t.offset) for t in header.tensors] == [
+            ("token_embd.weight", [256, 512], 12, 0),
+            ("output_norm.weight", [256], 0, 256 * 512 // 256 * 144),
+        ]
+        assert data_bytes == 256 * 512 // 256 * 144 + 256 * 4
+
+    def test_arrays_are_skipped_and_only_their_lengths_kept(self) -> None:
+        header = _parse(gguf_header_bytes(_metadata(), [])[0])
+
+        assert header.array_lengths == {"tokenizer.ggml.tokens": N_VOCAB, "tokenizer.ggml.token_type": N_VOCAB}
+        assert "tokenizer.ggml.tokens" not in header.metadata
+
+    def test_a_custom_alignment_moves_the_data_start(self) -> None:
+        data, _ = gguf_header_bytes({"general.alignment": 64, "general.name": "x"}, [], alignment=64)
+
+        assert _parse(data).data_start == len(data) and len(data) % 64 == 0
+
+    @pytest.mark.parametrize("alignment", [0, 12])
+    def test_a_bad_alignment_is_refused(self, alignment) -> None:
+        with pytest.raises(GgufFormatError, match="general.alignment"):
+            _parse(gguf_header_bytes({"general.alignment": alignment}, [])[0])
+
+    def test_trailing_ones_do_not_count_as_dimensions(self) -> None:
+        header = _parse(gguf_header_bytes({}, [("a.weight", [256, 1, 1], "F32"), ("b.weight", [256, 4, 1], "F32")])[0])
+
+        assert [tensor.n_dims for tensor in header.tensors] == [1, 2]
+
+    def test_not_gguf_is_refused(self) -> None:
+        with pytest.raises(GgufFormatError, match="bad magic"):
+            _parse(b"PK\x03\x04" + b"\x00" * 64)
+
+    @pytest.mark.parametrize("version", [1, 2, 4])
+    def test_another_version_is_refused(self, version) -> None:
+        with pytest.raises(GgufFormatError, match=f"version {version}"):
+            _parse(gguf_header_bytes({}, [], version=version)[0])
+
+    def test_a_big_endian_file_reads_as_another_version(self) -> None:
+        with pytest.raises(GgufFormatError, match="version"):
+            _parse(b"GGUF" + struct.pack(">IQQ", 3, 0, 0))
+
+    def test_a_truncated_header_is_refused(self) -> None:
+        data = gguf_header_bytes(_metadata(), _honest_tensors())[0]
+
+        with pytest.raises(GgufFormatError, match="ends inside the header"):
+            _parse(data[: len(data) // 2])
+
+    def test_a_header_over_the_cap_is_refused_without_reading_past_it(self) -> None:
+        data = gguf_header_bytes(_metadata(), _honest_tensors())[0]
+        read = []
+
+        def reader(n: int) -> bytes:
+            read.append(n)
+            return b"\x00" * n
+
+        with pytest.raises(GgufFormatError, match="byte cap"):
+            _parse(data, max_bytes=1000)
+        with pytest.raises(GgufFormatError):
+            parse_gguf_header(reader, max_bytes=3)
+        assert read == []
+
+    def test_a_key_or_tensor_stored_twice_is_refused(self) -> None:
+        body = b"GGUF" + struct.pack("<IQQ", 3, 0, 2)
+        entry = struct.pack("<Q", 1) + b"k" + struct.pack("<II", 4, 7)
+        with pytest.raises(GgufFormatError, match="stored twice"):
+            _parse(body + entry + entry)
+        with pytest.raises(GgufFormatError, match="stored twice"):
+            _parse(gguf_header_bytes({}, [("a.weight", [256], "F32"), ("a.weight", [256], "F32")])[0])
+
+    def test_counts_strings_and_shapes_over_the_caps_are_refused(self, monkeypatch) -> None:
+        with pytest.raises(GgufFormatError, match="over the caps"):
+            _parse(b"GGUF" + struct.pack("<IQQ", 3, vcst.QUANT_GGUF_MAX_TENSORS + 1, 0))
+        with pytest.raises(GgufFormatError, match="over the caps"):
+            _parse(b"GGUF" + struct.pack("<IQQ", 3, 0, vcst.QUANT_GGUF_MAX_METADATA_KEYS + 1))
+        with pytest.raises(GgufFormatError, match="string of"):
+            _parse(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", vcst.QUANT_GGUF_MAX_STRING_BYTES + 1))
+        with pytest.raises(GgufFormatError, match="dimensions"):
+            _parse(gguf_header_bytes({}, [("a.weight", [2, 2, 2, 2, 2], "F32")])[0])
+        with pytest.raises(GgufFormatError, match="has shape"):
+            _parse(gguf_header_bytes({}, [("a.weight", [0, 4], 0)])[0])
+
+    def test_an_unknown_value_type_is_refused(self) -> None:
+        body = b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 1) + b"k"
+        with pytest.raises(GgufFormatError, match="unsupported value type 99"):
+            _parse(body + struct.pack("<I", 99))
+        with pytest.raises(GgufFormatError, match="array of unsupported type"):
+            _parse(body + struct.pack("<IIQ", 9, 9, 1))
+
+
+# ---- llama.cpp's tensor type rule ----
+
+
+def _snapshot(name: str) -> tuple[dict[str, int], dict[str, tuple[str, dict[str, str]]]]:
+    """A llama.cpp tests/snapshots file: the model line and, per file type, the default type and the tensors that differ."""
+    lines = (SNAPSHOTS / f"{name}.schema").read_text().splitlines()
+    model = {key: int(value) for key, value in (pair.split("=") for pair in lines[1].lstrip("# ").split(", "))}
+    sections: dict[str, tuple[str, dict[str, str]]] = {}
+    current = ""
+    for line in lines[2:]:
+        if not line.strip():
+            continue
+        header = re.fullmatch(r"\[(\w+)\] (\w+)", line)
+        if header:
+            current = header.group(1)
+            sections[current] = (header.group(2).upper(), {})
+        else:
+            tensor, tensor_type = line.split()
+            sections[current][1][tensor] = tensor_type.upper()
+    return model, sections
+
+
+SNAPSHOT_MODELS = [
+    ("qwen3-0.6b", "qwen3", False),
+    ("gemma-3-4b-it", "gemma3", True),
+    ("meta-llama-3.1-70b-instruct", "llama", False),
+]
+
+
+class TestTypeRule:
+    @pytest.mark.parametrize("name,architecture,tied", SNAPSHOT_MODELS)
+    @pytest.mark.parametrize("file_type", list(QUANT_GGUF_FILE_TYPE_BITS))
+    def test_it_agrees_with_llama_cpps_own_snapshots(self, name, architecture, tied, file_type) -> None:
+        # llama.cpp's tests/test-quant-type-selection.cpp runs its rule without an importance matrix against these files.
+        model, sections = _snapshot(name)
+        tensors = as_gguf_tensors(decoder_tensors(model["n_layer"], model["n_embd"], model["n_ff"], model["n_vocab"], tied))
+        shape = GgufModelShape(
+            architecture=architecture, n_layer=model["n_layer"], n_head=model["n_head"], n_head_kv=model["n_head_kv"]
+        )
+        default, differing = sections[file_type]
+
+        types = expected_tensor_types(file_type, tensors, shape, has_imatrix=False)
+
+        assert default == GGUF_DEFAULT_TENSOR_TYPES[file_type].upper()
+        assert {
+            tensor: tensor_type.upper() for tensor, tensor_type in types.items() if tensor_type.upper() != default
+        } == differing
+
+    def test_every_file_type_has_an_id_a_default_type_and_a_width(self) -> None:
+        assert set(GGUF_FILE_TYPE_IDS) == set(GGUF_DEFAULT_TENSOR_TYPES) == set(QUANT_GGUF_FILE_TYPE_BITS)
+        assert {spec.file_type for spec in ALL_SPECS} == set(QUANT_GGUF_FILE_TYPE_BITS)
+
+    def test_only_weights_of_two_or_more_dimensions_are_typed(self) -> None:
+        types = expected_tensor_types("Q4_K_M", as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB)), MODEL)
+
+        assert "output_norm.weight" not in types and "blk.0.attn_norm.weight" not in types
+        assert len(types) == 2 + 7 * N_LAYER
+
+    def test_tensors_llama_quantize_never_touches_are_left_out(self) -> None:
+        tensors = as_gguf_tensors(
+            [
+                ("blk.0.attn_q.weight", [256, 256]),
+                ("blk.0.attn_q.bias", [256, 256]),
+                ("blk.0.layer_output_norm.weight", [256, 256]),
+                ("position_embd.weight", [256, 512]),
+                ("blk.0.ffn_gate_inp.weight", [256, 8]),
+                ("v.position_embd.weight", [256, 512]),
+            ]
+        )
+
+        assert list(expected_tensor_types("Q4_K_M", tensors, MODEL)) == ["blk.0.attn_q.weight"]
+
+    def test_layers_count_in_numeric_order_whatever_the_file_order(self) -> None:
+        # Q4_K_M gives more bits to the first and last eighth of the layers and every third one between: with 28 layers,
+        # 0-2, 5, 8, ... 23 and 24-27. Sorted as text (blk.10 before blk.2) the picks would differ.
+        tensors = decoder_tensors(28, 256, 512, 512)
+        shape = GgufModelShape(architecture=ARCH, n_layer=28, n_head=4, n_head_kv=4)
+
+        forwards = expected_tensor_types("Q4_K_M", as_gguf_tensors(tensors), shape)
+        backwards = expected_tensor_types("Q4_K_M", as_gguf_tensors(tensors[::-1]), shape)
+
+        more_bits = sorted(int(name.split(".")[1]) for name, t in forwards.items() if "ffn_down" in name and t == "Q6_K")
+        assert more_bits == [0, 1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27]
+        assert forwards == backwards
+
+    def test_an_importance_matrix_changes_only_iq3_xxs_and_iq4_xs(self) -> None:
+        tensors = as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB))
+        changed = {
+            file_type
+            for file_type in QUANT_GGUF_FILE_TYPE_BITS
+            if expected_tensor_types(file_type, tensors, MODEL, True) != expected_tensor_types(file_type, tensors, MODEL, False)
+        }
+
+        assert changed == {"IQ3_XXS", "IQ4_XS"}
+
+    def test_a_task_is_held_to_the_layout_with_an_importance_matrix(self) -> None:
+        tensors = as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB))
+
+        with_matrix = expected_tensor_types("IQ3_XXS", tensors, MODEL)
+
+        # n_gqa is 2 here: with a matrix attn_v stays IQ3_XXS and ffn_down keeps the default; without, both take more bits.
+        assert with_matrix["blk.0.attn_v.weight"] == "IQ3_XXS" and with_matrix["blk.0.ffn_down.weight"] == "IQ3_XXS"
+        without = expected_tensor_types("IQ3_XXS", tensors, MODEL, has_imatrix=False)
+        assert without["blk.0.attn_v.weight"] == "IQ3_S" and without["blk.0.ffn_down.weight"] == "Q4_K"
+
+    def test_grouped_query_attention_of_four_or_more_bumps_attn_v(self) -> None:
+        tensors = as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB))
+        gqa4 = GgufModelShape(architecture=ARCH, n_layer=N_LAYER, n_head=8, n_head_kv=2)
+
+        assert expected_tensor_types("Q2_K", tensors, MODEL)["blk.3.attn_v.weight"] == "Q3_K"
+        assert expected_tensor_types("Q2_K", tensors, gqa4)["blk.3.attn_v.weight"] == "Q4_K"
+        assert expected_tensor_types("IQ2_XS", tensors, gqa4)["blk.3.attn_v.weight"] == "Q4_K"
+
+    def test_a_tied_model_types_its_embedding_as_the_output(self) -> None:
+        tied = expected_tensor_types("Q4_K_M", as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB, tied=True)), MODEL)
+        untied = expected_tensor_types("Q4_K_M", as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB)), MODEL)
+
+        assert tied["token_embd.weight"] == "Q6_K"
+        assert untied["token_embd.weight"] == "Q4_K" and untied["output.weight"] == "Q6_K"
+
+    @pytest.mark.parametrize(
+        "file_type,row_length,expected",
+        [
+            ("Q4_K_M", 896, "Q5_0"),  # not a multiple of 256, a multiple of 32
+            ("Q2_K", 896, "Q4_0"),
+            ("IQ3_XS", 896, "IQ4_NL"),
+            ("IQ4_XS", 896, "IQ4_NL"),
+            ("Q4_K_M", 900, "F16"),  # not a multiple of 32 either
+        ],
+    )
+    def test_a_row_length_that_is_not_whole_blocks_falls_back(self, file_type, row_length, expected) -> None:
+        tensors = as_gguf_tensors([("blk.0.attn_q.weight", [row_length, 512])])
+
+        assert expected_tensor_types(file_type, tensors, MODEL) == {"blk.0.attn_q.weight": expected}
+
+    def test_an_output_whose_row_is_not_whole_blocks_is_q8_0(self) -> None:
+        tensors = as_gguf_tensors([("token_embd.weight", [896, 512]), ("output.weight", [896, 512])])
+
+        types = expected_tensor_types("Q4_K_M", tensors, MODEL)
+
+        assert types == {"output.weight": "Q8_0", "token_embd.weight": "Q5_0"}
+
+
+# ---- The layout check ----
+
+
+class TestLayoutCheck:
+    @pytest.mark.parametrize("spec", ALL_SPECS, ids=lambda spec: spec.name)
+    @pytest.mark.parametrize("tied", [False, True])
+    def test_what_llama_quantize_writes_passes(self, spec, tied) -> None:
+        assert _failure(_metadata(spec), _honest_tensors(spec, tied), spec) is None
+
+    def test_float_tensors_may_be_f32_f16_or_bf16(self) -> None:
+        tensors = _retyped(_retyped(_honest_tensors(), "output_norm.weight", "F16"), "blk.0.attn_norm.weight", "BF16")
+
+        assert _failure(_metadata(), tensors) is None
+
+    def test_a_tensor_with_more_bits_than_the_file_type_gives_it_fails(self) -> None:
+        failure = _failure(_metadata(), _retyped(_honest_tensors(), "blk.3.attn_q.weight", "Q6_K"))
+
+        assert failure == (
+            "structural: 1 tensors are not the gguf-Q4_K_M layout: blk.3.attn_q.weight is Q6_K, Q4_K_M stores it Q4_K"
+        )
+
+    def test_a_tensor_with_fewer_bits_fails_too(self) -> None:
+        assert "blk.0.attn_v.weight is Q4_K, Q4_K_M stores it Q6_K" in _failure(
+            _metadata(), _retyped(_honest_tensors(), "blk.0.attn_v.weight", "Q4_K")
+        )
+
+    def test_a_file_of_another_file_type_fails_on_its_tensors_even_if_it_claims_the_tasks(self) -> None:
+        other = QuantGgufFormat.GGUF_Q3_K_M.spec()
+
+        failure = _failure(_metadata(SPEC), _honest_tensors(other))
+
+        assert failure.startswith("structural: ") and "tensors are not the gguf-Q4_K_M layout" in failure
+        assert len(failure) <= quant_gguf.STRUCTURAL_FAILURE_MAX_CHARS
+
+    def test_a_weight_left_float_fails(self) -> None:
+        assert "blk.1.ffn_up.weight is F16, Q4_K_M stores it Q4_K" in _failure(
+            _metadata(), _retyped(_honest_tensors(), "blk.1.ffn_up.weight", "F16")
+        )
+
+    def test_a_quantised_norm_fails(self) -> None:
+        tensors = _retyped(_honest_tensors(), "output_norm.weight", "Q4_K")
+
+        assert "output_norm.weight is Q4_K, llama-quantize leaves it float" in _failure(_metadata(), tensors)
+
+    def test_a_tensor_type_no_upload_may_hold_fails(self) -> None:
+        assert "blk.0.attn_q.weight is type 39" in _failure(_metadata(), _retyped(_honest_tensors(), "blk.0.attn_q.weight", 39))
+
+    def test_the_stated_file_type_must_be_the_tasks(self) -> None:
+        failure = _failure(_metadata(QuantGgufFormat.GGUF_Q3_K_M.spec()), _honest_tensors())
+
+        assert failure == "structural: general.file_type is 12, Q4_K_M is 15"
+
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            (f"{ARCH}.block_count", N_LAYER + 1),
+            (f"{ARCH}.embedding_length", N_EMBD * 2),
+            (f"{ARCH}.feed_forward_length", N_FF * 2),
+            (f"{ARCH}.attention.head_count", N_HEAD * 2),
+            (f"{ARCH}.attention.head_count_kv", N_HEAD),
+            (f"{ARCH}.block_count", None),
+        ],
+    )
+    def test_the_models_sizes_must_be_the_input_models(self, key, value) -> None:
+        failure = _failure(_metadata(**{key: value}), _honest_tensors())
+
+        assert failure.startswith(f"structural: metadata {{'{key}': {value}}} differs from the input model's")
+
+    def test_a_base_without_an_intermediate_size_is_not_held_to_one(self) -> None:
+        config = {key: value for key, value in BASE_CONFIG.items() if key != "intermediate_size"}
+        base = expected_gguf_base(config, int(BASE_BF16_BYTES))
+
+        assert _failure(_metadata(**{f"{ARCH}.feed_forward_length": 7}), _honest_tensors(), base=base) is None
+
+    def test_the_token_embedding_must_have_the_input_models_shape(self) -> None:
+        tensors = [(n, [N_EMBD, N_VOCAB * 2] if n == "token_embd.weight" else s, t) for n, s, t in _honest_tensors()]
+
+        assert _failure(_metadata(), tensors) == ("structural: token_embd.weight is [256, 1024], the input model's is [256, 512]")
+        without = [tensor for tensor in _honest_tensors() if tensor[0] != "token_embd.weight"]
+        assert "token_embd.weight is missing" in _failure(_metadata(), without)
+
+    def test_the_token_list_must_be_the_input_models_vocabulary(self) -> None:
+        failure = _failure(_metadata(**{"tokenizer.ggml.tokens": ["a", "b"]}), _honest_tensors())
+
+        assert failure == "structural: tokenizer.ggml.tokens holds 2 tokens, the input model's vocabulary is 512"
+
+    def test_no_architecture_fails(self) -> None:
+        assert _failure(_metadata(**{"general.architecture": None}), _honest_tensors()) == "structural: no general.architecture"
+
+    @pytest.mark.parametrize("architecture", sorted(quant_gguf.SPECIAL_ARCHITECTURES))
+    def test_an_architecture_llama_quantize_treats_specially_is_not_supported(self, architecture) -> None:
+        metadata = {key.replace(f"{ARCH}.", f"{architecture}."): value for key, value in _metadata().items()}
+        metadata["general.architecture"] = architecture
+
+        assert (
+            _failure(metadata, _honest_tensors()) == f"structural: architecture '{architecture}' is not supported for GGUF tasks"
+        )
+
+    def test_experts_fail(self) -> None:
+        assert "expert_count is set" in _failure(_metadata(**{f"{ARCH}.expert_count": 8}), _honest_tensors())
+
+    def test_a_split_file_fails(self) -> None:
+        assert "split over several files" in _failure(_metadata(**{"split.count": 2}), _honest_tensors())
+        assert _failure(_metadata(**{"split.count": 1}), _honest_tensors()) is None
+
+    def test_bytes_after_the_last_tensor_fail(self) -> None:
+        assert _failure(_metadata(), _honest_tensors(), trailing=vcst.QUANT_GGUF_TRAILING_BYTES) is None
+        failure = _failure(_metadata(), _honest_tensors(), trailing=vcst.QUANT_GGUF_TRAILING_BYTES + 1)
+
+        assert re.fullmatch(r"structural: the file is \d+ bytes, its header describes \d+", failure)
+
+    def test_a_file_shorter_than_its_header_describes_fails(self) -> None:
+        data = gguf_file_bytes(_metadata(), _honest_tensors())
+
+        failure = gguf_layout_failure(_parse(data), len(data) - 64, BASE, SPEC)
+
+        assert "its header describes" in failure
+
+    def test_a_file_over_the_cap_fails(self) -> None:
+        small = BASE.model_copy(update={"max_file_bytes": 1000})
+
+        assert "over the 1000 a gguf-Q4_K_M file can need" in _failure(_metadata(), _honest_tensors(), base=small)
+
+    def test_many_problems_are_counted_and_the_reason_stays_short(self) -> None:
+        tensors = [(n, s, "Q6_K" if t == "Q4_K" else t) for n, s, t in _honest_tensors()]
+
+        failure = _failure(_metadata(), tensors)
+
+        # Every Q4_K tensor of the honest layout, and none of its Q6_K ones.
+        wrong = sum(tensor_type == "Q4_K" for _, _, tensor_type in _honest_tensors())
+        assert wrong > 40 and failure.startswith(f"structural: {wrong} tensors are not the gguf-Q4_K_M layout: ")
+        assert len(failure) <= quant_gguf.STRUCTURAL_FAILURE_MAX_CHARS
+
+
+class TestBase:
+    def test_the_base_is_the_configs_sizes_and_a_file_cap(self) -> None:
+        base = expected_gguf_base(BASE_CONFIG, 1000)
+
+        assert (base.n_layer, base.n_embd, base.n_head, base.n_head_kv, base.n_vocab, base.n_ff) == (8, 256, 4, 2, 512, 512)
+        assert base.max_file_bytes == int(1000 * vcst.QUANT_GGUF_UPLOAD_BYTES_HEADROOM) + vcst.QUANT_GGUF_UPLOAD_BYTES_SLACK
+
+    def test_no_kv_head_count_means_the_head_count(self) -> None:
+        config = {key: value for key, value in BASE_CONFIG.items() if key != "num_key_value_heads"}
+
+        assert expected_gguf_base(config, 1000).n_head_kv == N_HEAD
+
+    @pytest.mark.parametrize("key", ["num_hidden_layers", "hidden_size", "num_attention_heads", "vocab_size"])
+    def test_a_config_without_the_plain_decoder_fields_is_unsupported(self, key) -> None:
+        config = {k: value for k, value in BASE_CONFIG.items() if k != key}
+
+        with pytest.raises(ValueError, match=key):
+            expected_gguf_base(config, 1000)
+
+    @pytest.mark.parametrize("key", ["num_local_experts", "num_experts", "n_routed_experts"])
+    def test_a_base_with_experts_is_unsupported(self, key) -> None:
+        with pytest.raises(ValueError, match="experts"):
+            expected_gguf_base({**BASE_CONFIG, key: 8}, 1000)
+        assert expected_gguf_base({**BASE_CONFIG, key: 1}, 1000).n_layer == N_LAYER
+
+
+# ---- Reading from the hub ----
+
+
+class _FakeSibling:
+    def __init__(self, rfilename: str, size: int | None) -> None:
+        self.rfilename, self.size = rfilename, size
+
+
+def _fake_hub(monkeypatch, siblings: list[_FakeSibling], sha: str | None = "abc123") -> None:
+    class FakeHfApi:
+        def __init__(self, token=None) -> None:
+            pass
+
+        def model_info(self, repo, files_metadata):
+            assert files_metadata
+            return type("Info", (), {"siblings": siblings, "sha": sha})()
+
+    monkeypatch.setattr(quant_gguf, "HfApi", FakeHfApi)
+
+
+class _FakeResponse:
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+
+
+class _FakeSession:
+    """Serves byte ranges of one file and records them."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data, self.ranges = data, []
+
+    def get(self, url, headers, timeout):
+        first, last = (int(part) for part in headers["range"].removeprefix("bytes=").split("-"))
+        self.ranges.append((first, last))
+        return _FakeResponse(self.data[first : last + 1])
+
+
+class TestHubRead:
+    def test_the_upload_is_the_one_top_level_gguf_file_at_a_pinned_commit(self, monkeypatch) -> None:
+        _fake_hub(
+            monkeypatch, [_FakeSibling("model-Q4_K_M.gguf", 77), _FakeSibling("README.md", 3), _FakeSibling("config.json", 9)]
+        )
+
+        assert quant_gguf.find_gguf_upload("miner/repo", None) == GgufUpload(
+            filename="model-Q4_K_M.gguf", size=77, revision="abc123"
+        )
+
+    @pytest.mark.parametrize(
+        "names",
+        [[], ["a.gguf", "b.gguf"], ["sub/model.gguf"], ["model.gguf", "sub/other.gguf"]],
+    )
+    def test_none_several_or_a_nested_file_is_the_miners(self, monkeypatch, names) -> None:
+        _fake_hub(monkeypatch, [_FakeSibling(name, 1) for name in names] + [_FakeSibling("model.safetensors", 5)])
+
+        with pytest.raises(StructuralMismatch, match="expected one top-level .gguf file"):
+            quant_gguf.find_gguf_upload("miner/repo", None)
+
+    @pytest.mark.parametrize("name", ["mo*del.gguf", "mo del.gguf", "[m].gguf"])
+    def test_a_name_that_reads_as_a_pattern_is_the_miners(self, monkeypatch, name) -> None:
+        _fake_hub(monkeypatch, [_FakeSibling(name, 1)])
+
+        with pytest.raises(StructuralMismatch, match="characters outside"):
+            quant_gguf.find_gguf_upload("miner/repo", None)
+
+    def test_no_size_or_commit_is_the_hubs(self, monkeypatch) -> None:
+        _fake_hub(monkeypatch, [_FakeSibling("model.gguf", None)])
+        with pytest.raises(RuntimeError, match="no size or commit"):
+            quant_gguf.find_gguf_upload("miner/repo", None)
+        _fake_hub(monkeypatch, [_FakeSibling("model.gguf", 1)], sha=None)
+        with pytest.raises(RuntimeError, match="no size or commit"):
+            quant_gguf.find_gguf_upload("miner/repo", None)
+
+    def _serve(self, monkeypatch, data: bytes, chunk: int = 1 << 12) -> _FakeSession:
+        session = _FakeSession(data)
+        _fake_hub(monkeypatch, [_FakeSibling("model.gguf", len(data))])
+        monkeypatch.setattr(quant_gguf, "get_session", lambda: session)
+        monkeypatch.setattr(quant_gguf, "hf_raise_for_status", lambda response: None)
+        monkeypatch.setattr(vcst, "QUANT_GGUF_HEADER_CHUNK_BYTES", chunk)
+        return session
+
+    def test_the_header_is_read_by_range_and_never_the_weights(self, monkeypatch) -> None:
+        data = gguf_file_bytes(_metadata(), _honest_tensors())
+        session = self._serve(monkeypatch, data)
+
+        header, upload = quant_gguf.fetch_gguf_header("miner/repo", None)
+
+        assert header == _parse(data) and upload.size == len(data)
+        assert session.ranges[0] == (0, (1 << 12) - 1)
+        assert all(first == previous_last + 1 for (_, previous_last), (first, _) in zip(session.ranges, session.ranges[1:]))
+        # Whole chunks until the header ends: at most one chunk past it, and nowhere near the tensor data's end.
+        assert session.ranges[-1][1] < header.data_start + (1 << 12) < len(data)
+
+    def test_a_file_that_is_not_gguf_is_the_miners(self, monkeypatch) -> None:
+        self._serve(monkeypatch, b"not a gguf file at all" * 10)
+
+        with pytest.raises(StructuralMismatch, match="bad magic"):
+            quant_gguf.fetch_gguf_header("miner/repo", None)
+
+    def test_a_file_shorter_than_its_header_is_the_miners(self, monkeypatch) -> None:
+        self._serve(monkeypatch, gguf_header_bytes(_metadata(), _honest_tensors())[0][:500])
+
+        with pytest.raises(StructuralMismatch, match="ends inside the header"):
+            quant_gguf.fetch_gguf_header("miner/repo", None)
+
+    def test_a_hub_failure_is_not_the_miners(self, monkeypatch) -> None:
+        class DownHfApi:
+            def __init__(self, token=None) -> None:
+                pass
+
+            def model_info(self, repo, files_metadata):
+                raise OSError("hub down")
+
+        monkeypatch.setattr(quant_gguf, "HfApi", DownHfApi)
+
+        with pytest.raises(StructuralCheckUnavailable, match="hub down"):
+            quant_gguf.fetch_gguf_header("miner/repo", None)
+
+    async def test_the_precheck_gives_the_reason_or_none(self, monkeypatch) -> None:
+        self._serve(monkeypatch, gguf_file_bytes(_metadata(), _honest_tensors()))
+        assert await quant_gguf.gguf_submission_failure("miner/repo", BASE, SPEC, None) is None
+
+        self._serve(monkeypatch, gguf_file_bytes(_metadata(), _honest_tensors(QuantGgufFormat.GGUF_Q2_K.spec())))
+        assert "tensors are not the gguf-Q4_K_M layout" in await quant_gguf.gguf_submission_failure(
+            "miner/repo", BASE, SPEC, None
+        )
+
+        _fake_hub(monkeypatch, [_FakeSibling("model.safetensors", 5)])
+        failure = await quant_gguf.gguf_submission_failure("miner/repo", BASE, SPEC, None)
+        assert failure.startswith("structural: expected one top-level .gguf file, found 0")
+
+    async def test_the_expected_base_comes_from_the_input_models_config_and_size(self, monkeypatch) -> None:
+        monkeypatch.setattr(quant_gguf, "fetch_model_config", lambda repo, token: BASE_CONFIG)
+        monkeypatch.setattr(quant_gguf, "base_bf16_bytes", lambda repo, token: int(BASE_BF16_BYTES))
+
+        assert await quant_gguf.expected_gguf_base_for("org/base", None) == BASE
+
+    async def test_a_base_without_a_readable_config_is_unsupported(self, monkeypatch) -> None:
+        def no_config(repo, token):
+            raise StructuralMismatch("no config.json")
+
+        monkeypatch.setattr(quant_gguf, "fetch_model_config", no_config)
+
+        with pytest.raises(ValueError, match="unsupported base model org/base"):
+            await quant_gguf.expected_gguf_base_for("org/base", None)
+
+
+# ---- The evaluator's download ----
+
+
+class TestFetchFile:
+    def _hub(self, monkeypatch, data: bytes, name: str = "model.gguf") -> list:
+        downloads = []
+        monkeypatch.setattr(quant_llamacpp, "fetch_model_config", lambda repo, token: BASE_CONFIG)
+        monkeypatch.setattr(quant_llamacpp, "base_bf16_bytes", lambda repo, token: int(BASE_BF16_BYTES))
+        monkeypatch.setattr(
+            quant_llamacpp, "find_gguf_upload", lambda repo, token: GgufUpload(filename=name, size=len(data), revision="abc123")
+        )
+
+        def download(repo, filename, revision, local_dir, token):
+            downloads.append((repo, filename, revision))
+            path = Path(local_dir) / filename
+            path.write_bytes(data)
+            return str(path)
+
+        monkeypatch.setattr(quant_llamacpp, "hf_hub_download", download)
+        return downloads
+
+    def test_the_file_is_downloaded_at_the_listed_commit_and_checked(self, tmp_path, monkeypatch) -> None:
+        downloads = self._hub(monkeypatch, gguf_file_bytes(_metadata(), _honest_tensors()))
+
+        path = quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+
+        assert path == tmp_path / "model.gguf" and path.parent == tmp_path
+        assert downloads == [("miner/repo", "model.gguf", "abc123")]
+
+    def test_a_file_in_another_file_type_is_invalid(self, tmp_path, monkeypatch) -> None:
+        self._hub(monkeypatch, gguf_file_bytes(_metadata(), _honest_tensors(QuantGgufFormat.GGUF_IQ3_S.spec())))
+
+        with pytest.raises(GgufSubmissionInvalid, match="structural: .* tensors are not the gguf-Q4_K_M layout"):
+            quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+
+    def test_the_bytes_downloaded_are_what_is_checked(self, tmp_path, monkeypatch) -> None:
+        self._hub(monkeypatch, b"GGUF" + b"\x00" * 100)
+
+        with pytest.raises(GgufSubmissionInvalid, match="structural: GGUF version 0"):
+            quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+
+    def test_an_oversized_file_is_refused_before_the_download(self, tmp_path, monkeypatch) -> None:
+        downloads = self._hub(monkeypatch, b"x")
+        monkeypatch.setattr(
+            quant_llamacpp,
+            "find_gguf_upload",
+            lambda repo, token: GgufUpload(filename="model.gguf", size=BASE.max_file_bytes + 1, revision="abc123"),
+        )
+
+        with pytest.raises(GgufSubmissionInvalid, match="over the"):
+            quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+        assert downloads == []
+
+    def test_no_gguf_file_is_invalid(self, tmp_path, monkeypatch) -> None:
+        self._hub(monkeypatch, b"x")
+
+        def none(repo, token):
+            raise StructuralMismatch("expected one top-level .gguf file, found 0: []")
+
+        monkeypatch.setattr(quant_llamacpp, "find_gguf_upload", none)
+
+        with pytest.raises(GgufSubmissionInvalid, match="structural: expected one top-level"):
+            quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+
+    def test_a_hub_failure_or_an_unsupported_base_is_not_the_miners(self, tmp_path, monkeypatch) -> None:
+        self._hub(monkeypatch, gguf_file_bytes(_metadata(), _honest_tensors()))
+
+        def hub_down(repo, filename, revision, local_dir, token):
+            raise OSError("hub down")
+
+        monkeypatch.setattr(quant_llamacpp, "hf_hub_download", hub_down)
+        with pytest.raises(OSError, match="hub down"):
+            quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+
+        monkeypatch.setattr(quant_llamacpp, "fetch_model_config", lambda repo, token: {**BASE_CONFIG, "num_local_experts": 8})
+        with pytest.raises(ValueError, match="experts"):
+            quant_llamacpp.fetch_gguf_file("org/base", "miner/repo", SPEC, tmp_path, None)
+
+    def test_the_result_records_the_stored_type_of_every_quantised_tensor(self, tmp_path) -> None:
+        path = tmp_path / "model.gguf"
+        path.write_bytes(gguf_file_bytes(_metadata(), _honest_tensors()))
+
+        stored = quant_llamacpp.quantised_tensor_types(path)
+
+        assert stored == expected_tensor_types("Q4_K_M", as_gguf_tensors(decoder_tensors(N_LAYER, N_EMBD, N_FF, N_VOCAB)), MODEL)
+        assert "output_norm.weight" not in stored
+
+
+# ---- The llama.cpp engine ----
+
+
+def _log_softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits.astype(np.float64) - logits.max(axis=1, keepdims=True)
+    return shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+
+
+class _FakeLlama:
+    """Stands in for llama_cpp.Llama: eval fills scores with a fixed pattern per position."""
+
+    instances: list["_FakeLlama"] = []
+    N_VOCAB = 11
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        self.scores = np.zeros((kwargs["n_ctx"], self.N_VOCAB), dtype=np.float32)
+        self.evaluated: list[list[int]] = []
+        self.resets = 0
+        _FakeLlama.instances.append(self)
+
+    def n_vocab(self) -> int:
+        return self.N_VOCAB
+
+    def reset(self) -> None:
+        self.resets += 1
+        self.scores[:] = 0
+
+    def eval(self, tokens) -> None:
+        self.evaluated.append(list(tokens))
+        rng = np.random.default_rng(sum(tokens))
+        self.scores[: len(tokens)] = rng.normal(size=(len(tokens), self.N_VOCAB)).astype(np.float32)
+
+
+@pytest.fixture
+def fake_llama_cpp(monkeypatch):
+    module = types.ModuleType("llama_cpp")
+    module.Llama = _FakeLlama
+    module.llama_supports_gpu_offload = lambda: True
+    module.llama_print_system_info = lambda: b"CUDA : ARCHS = 900 | "
+    _FakeLlama.instances = []
+    monkeypatch.setitem(sys.modules, "llama_cpp", module)
+    return module
+
+
+class TestLogprobs:
+    def test_each_row_gives_the_logprob_of_the_next_token(self) -> None:
+        rng = np.random.default_rng(0)
+        logits = rng.normal(size=(6, 9)).astype(np.float32) * 5
+        tokens = [3, 1, 4, 1, 5, 8]
+
+        logprobs = logprobs_of_next_tokens(logits, tokens, rows_per_step=64)
+
+        reference = _log_softmax(logits)
+        assert logprobs == pytest.approx([reference[t, tokens[t + 1]] for t in range(5)], abs=1e-12)
+
+    @pytest.mark.parametrize("rows_per_step", [1, 2, 5, 100])
+    def test_the_step_size_does_not_change_the_result(self, rows_per_step) -> None:
+        rng = np.random.default_rng(1)
+        logits = rng.normal(size=(7, 13)).astype(np.float32)
+        tokens = [int(token) for token in rng.integers(0, 13, size=7)]
+
+        assert logprobs_of_next_tokens(logits, tokens, rows_per_step) == logprobs_of_next_tokens(logits, tokens, 64)
+
+    def test_huge_logits_do_not_overflow(self) -> None:
+        logits = np.array([[1e4, 0.0, -1e4], [0.0, 0.0, 0.0]], dtype=np.float32)
+
+        logprobs = logprobs_of_next_tokens(logits, [0, 0], rows_per_step=64)
+
+        assert logprobs == pytest.approx([0.0])
+
+    def test_a_single_token_row_has_nothing_to_score(self) -> None:
+        assert logprobs_of_next_tokens(np.zeros((1, 4), dtype=np.float32), [2], 64) == []
+
+
+class TestEngine:
+    def test_the_file_is_loaded_fully_on_the_gpu_with_the_pinned_batch(self, fake_llama_cpp) -> None:
+        quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=2048)
+
+        assert _FakeLlama.instances[0].kwargs == {
+            "model_path": "/tmp/model.gguf",
+            "n_gpu_layers": -1,
+            "n_ctx": 2048,
+            "n_batch": vcst.QUANT_LLAMACPP_N_BATCH,
+            "n_ubatch": vcst.QUANT_LLAMACPP_N_BATCH,
+            "seed": vcst.QUANT_LLAMACPP_SEED,
+            "logits_all": True,
+            "verbose": False,
+        }
+
+    def test_a_build_that_cannot_offload_is_not_the_miners(self, fake_llama_cpp) -> None:
+        quant_llamacpp.require_gpu_offload()
+        fake_llama_cpp.llama_supports_gpu_offload = lambda: False
+
+        with pytest.raises(LlamaCppUnavailable):
+            quant_llamacpp.require_gpu_offload()
+
+    def test_a_row_is_evaluated_alone_as_its_token_ids(self, fake_llama_cpp) -> None:
+        engine = quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        llama = _FakeLlama.instances[0]
+
+        first = engine.prompt_logprobs([1, 5, 6, 7])
+        second = engine.prompt_logprobs([1, 9])
+
+        assert llama.evaluated == [[1, 5, 6, 7], [1, 9]] and llama.resets == 2
+        assert first[0] is None and len(first) == 4 and second[0] is None and len(second) == 2
+        rng = np.random.default_rng(19)
+        reference = _log_softmax(rng.normal(size=(4, 11)).astype(np.float32))
+        assert first[1:] == pytest.approx([reference[0, 5], reference[1, 6], reference[2, 7]], abs=1e-12)
+
+    def test_it_scores_like_any_engine(self, fake_llama_cpp) -> None:
+        engine = quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        examples = [
+            QuantEvalExample(input_ids=[1, 5, 6, 7], labels=[-100, -100, 6, 7]),
+            QuantEvalExample(input_ids=[1, 9, 2], labels=[1, 9, 2]),
+        ]
+
+        score = score_examples(engine, examples)
+
+        assert score.n_examples == 2 and np.isfinite(score.eval_loss)
+        assert score.eval_loss == pytest.approx(sum(score.per_example_losses) / 2)
+
+    def test_a_token_outside_the_files_vocabulary_is_a_scored_fail(self, fake_llama_cpp) -> None:
+        engine = quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+
+        with pytest.raises(QuantScoringError, match="outside the file's vocabulary of 11"):
+            engine.prompt_logprobs([1, 11])
+        assert _FakeLlama.instances[0].evaluated == []
+
+
+# ---- The evaluator's dispatch ----
+
+
+@pytest.fixture
+def results_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(quant, "CONTAINER_EVAL_RESULTS_PATH", str(tmp_path / "evaluation_results.json"))
+
+
+class TestEvaluatorDispatch:
+    def test_gguf_is_scored_in_llama_cpp_and_prepared_by_the_evaluator(self) -> None:
+        assert vcst.QUANT_LLAMACPP_KINDS == {QuantKind.GGUF}
+        assert not vcst.QUANT_LLAMACPP_KINDS & vcst.QUANT_DECODED_KINDS
+        assert set(quant.LOCAL_DECODERS) == vcst.QUANT_DECODED_KINDS | vcst.QUANT_LLAMACPP_KINDS
+
+    def test_the_fetch_turns_an_invalid_upload_into_not_decodable(self, monkeypatch, tmp_path) -> None:
+        def fetch(original_model, repo, spec, dest, token):
+            assert (original_model, repo, spec, dest) == ("org/base", "miner/repo", SPEC, tmp_path)
+            raise GgufSubmissionInvalid("structural: no")
+
+        monkeypatch.setattr(quant_llamacpp, "fetch_gguf_file", fetch)
+
+        with pytest.raises(quant.SubmissionNotDecodable, match="structural: no"):
+            quant._fetch_gguf("org/base", "miner/repo", SPEC, tmp_path)
+
+    def test_any_other_failure_is_an_evaluation_error(self, monkeypatch, results_file) -> None:
+        def fetch(original_model, repo, spec, workdir):
+            raise StructuralCheckUnavailable("hub down")
+
+        monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, fetch)
+
+        assert quant._decode_for_repo("org/base", "miner/repo", SPEC, None) is None
+        assert EVALUATION_ERROR_RESULT_KEY in quant.load_results()["miner/repo"]
+
+    def test_main_fetches_each_gguf_repo_scores_the_file_and_frees_it(self, monkeypatch, results_file, tmp_path) -> None:
+        runs = []
+
+        def fetch(original_model, repo, spec, workdir):
+            if repo == "miner/bad":
+                raise quant.SubmissionNotDecodable("structural: bad")
+            (workdir / "model.gguf").write_bytes(b"GGUF")
+            return str(workdir / "model.gguf")
+
+        monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, fetch)
+        monkeypatch.setattr(quant, "_run_single", lambda args: runs.append((args, Path(args.model_path).exists())))
+        monkeypatch.setattr(quant, "_checked_gpu", lambda allowed: None)
+        monkeypatch.setenv("DATASET", str(tmp_path / "test.jsonl"))
+        monkeypatch.setenv("ORIGINAL_MODEL", "org/base")
+        monkeypatch.setenv("MODELS", "miner/good,miner/bad")
+        monkeypatch.setenv("QUANT_SPEC", SPEC.model_dump_json())
+        monkeypatch.setenv("QUANT_FORMAT", QuantGgufFormat.GGUF_Q4_K_M.value)
+
+        quant.main()
+
+        assert [(args.repo, args.quant_spec, args.quant_format, existed) for args, existed in runs] == [
+            ("miner/good", SPEC, QuantGgufFormat.GGUF_Q4_K_M, True)
+        ]
+        assert runs[0][0].model_path.endswith("/model.gguf") and not Path(runs[0][0].model_path).parent.exists()
+        assert quant.load_results()["miner/bad"]["quant_failure"] == "structural: bad"
+
+    def test_the_bf16_reference_of_a_gguf_task_is_scored_as_on_every_task(self, monkeypatch, results_file, tmp_path) -> None:
+        runs = []
+
+        def fetch(original_model, repo, spec, workdir):
+            return str(workdir / "model.gguf")
+
+        monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, fetch)
+        monkeypatch.setattr(quant, "_run_single", lambda args: runs.append(args))
+        monkeypatch.setattr(quant, "_checked_gpu", lambda allowed: type("Gpu", (), {"reference_key": "h100-sxm"})())
+        monkeypatch.setattr(quant, "QuantEvaluationArgs", lambda **kwargs: types.SimpleNamespace(**kwargs))
+        monkeypatch.setenv("DATASET", str(tmp_path / "test.jsonl"))
+        monkeypatch.setenv("ORIGINAL_MODEL", "org/base")
+        monkeypatch.setenv("MODELS", "miner/repo")
+        monkeypatch.setenv("QUANT_SPEC", SPEC.model_dump_json())
+        monkeypatch.setenv("QUANT_REFERENCE_MODEL", "org/base")
+
+        quant.main()
+
+        reference, submission = runs
+        assert reference.repo == "org/base" and reference.result_key == vcst.QUANT_REFERENCE_RESULT_KEY
+        # No spec and no path: the reference loads from the hub in vLLM.
+        assert not hasattr(reference, "quant_spec") and not hasattr(reference, "model_path")
+        assert submission.repo == "miner/repo" and submission.quant_spec == SPEC
+
+    @pytest.mark.parametrize("quant_format", [QuantFormat.W3A16_ASYM_G128, QuantMixedFormat.MIXED_3_0])
+    def test_main_fetches_nothing_for_the_kinds_vllm_loads(self, monkeypatch, results_file, tmp_path, quant_format) -> None:
+        runs = []
+        monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, lambda *args: pytest.fail("fetched"))
+        monkeypatch.setattr(quant, "_run_single", lambda args: runs.append(args))
+        monkeypatch.setattr(quant, "_checked_gpu", lambda allowed: None)
+        monkeypatch.setenv("DATASET", str(tmp_path / "test.jsonl"))
+        monkeypatch.setenv("ORIGINAL_MODEL", "org/base")
+        monkeypatch.setenv("MODELS", "miner/repo")
+        monkeypatch.setenv("QUANT_SPEC", quant_format.spec().model_dump_json())
+
+        quant.main()
+
+        assert [(args.repo, args.model_path) for args in runs] == [("miner/repo", None)]
+
+
+class _RecordingEngine:
+    def __init__(self) -> None:
+        self.prompts: list[list[int]] = []
+
+    def prompt_logprobs(self, token_ids: list[int]) -> list[float | None]:
+        self.prompts.append(list(token_ids))
+        return [None] + [-0.001 * token for token in token_ids[1:]]
+
+
+class TestScoringOfTheFile:
+    """A GGUF repo is scored by evaluate_repo on its file, with no spec: the rows and the loss of every other task."""
+
+    BOS = 1
+    GENERAL_ROW = QuantEvalExample(input_ids=[BOS, *range(100, 2147)], labels=[BOS, *range(100, 2147)])
+    INSTRUCT_ROW = QuantEvalExample(input_ids=[BOS, 5, 6, 7, 2], labels=[-100, -100, 6, 7, 2])
+
+    def _evaluate(self, engine_factory, **kwargs) -> dict:
+        return quant.evaluate_repo(
+            repo="miner/repo",
+            examples=[self.GENERAL_ROW, self.INSTRUCT_ROW],
+            engine_factory=engine_factory,
+            layer_check=lambda _engine: {"blk.0.attn_q.weight": "Q4_K"},
+            **kwargs,
+        )
+
+    def test_the_file_is_scored_on_the_same_rows_with_the_same_loss_as_any_model(self) -> None:
+        engine, loaded = _RecordingEngine(), []
+
+        def factory(path):
+            loaded.append(path)
+            return engine
+
+        result = self._evaluate(factory, model_path="/tmp/w/model.gguf", engine_name="llama.cpp")
+
+        assert loaded == ["/tmp/w/model.gguf"]
+        assert engine.prompts == [self.GENERAL_ROW.input_ids, self.INSTRUCT_ROW.input_ids]
+        expected = score_examples(_RecordingEngine(), [self.GENERAL_ROW, self.INSTRUCT_ROW])
+        assert result["eval_loss"] == expected.eval_loss and result["per_example_losses"] == expected.per_example_losses
+        assert result["eval_set_fingerprint"] == expected.eval_set_fingerprint
+        assert result["kernel_classes"] == {"blk.0.attn_q.weight": "Q4_K"}
+
+    def test_a_file_llama_cpp_refuses_is_a_scored_fail_naming_the_engine(self) -> None:
+        def factory(path):
+            raise ValueError("Failed to load model from file: /tmp/w/model.gguf")
+
+        result = self._evaluate(factory, model_path="/tmp/w/model.gguf", engine_name="llama.cpp")
+
+        assert result["eval_loss"] is None
+        assert result["quant_failure"].startswith("model failed to load in llama.cpp: Failed to load model")
+
+    def test_the_default_engine_name_is_unchanged(self) -> None:
+        def factory(path):
+            raise ValueError("no")
+
+        assert self._evaluate(factory)["quant_failure"] == "model failed to load in vLLM: no"
+
+
+class TestPrecheckDispatch:
+    async def test_a_gguf_task_is_held_to_the_gguf_check_before_any_gpu(self, monkeypatch) -> None:
+        from core.models.payload_models import DockerEvaluationResults
+        from core.models.payload_models import EvaluationResultText
+        from tests.validator.scoring.test_quant_structural_precheck import _evaluate
+        from tests.validator.scoring.test_quant_structural_precheck import _fixed_task
+        from validator.scoring import tasks as scoring_tasks
+
+        sent: list[dict] = []
+        bases: list[str] = []
+
+        async def fake_run(**kwargs):
+            sent.append(kwargs)
+            results = {repo: EvaluationResultText(is_finetune=True, eval_loss=1.5) for repo in kwargs["models"]}
+            return DockerEvaluationResults(results=results, base_model_params_count=1)
+
+        async def fake_base(model):
+            bases.append(model)
+            return BASE
+
+        async def fake_failure(repo, expected, spec):
+            assert expected is BASE and spec == SPEC
+            return "structural: 3 tensors are not the gguf-Q4_K_M layout" if repo == "org/wrong" else None
+
+        monkeypatch.setattr(scoring_tasks, "run_evaluation_basilica_quant", fake_run)
+        monkeypatch.setattr(scoring_tasks, "expected_gguf_base_for", fake_base)
+        monkeypatch.setattr(scoring_tasks, "gguf_submission_failure", fake_failure)
+        for other in (
+            "expected_tensor_set_for",
+            "fixed_submission_failure",
+            "mixed_submission_failure",
+            "mlx_submission_failure",
+        ):
+            monkeypatch.setattr(scoring_tasks, other, AsyncMock(side_effect=AssertionError(other)))
+
+        results = await _evaluate(_fixed_task(quant_spec=SPEC), ["org/right", "org/wrong"])
+
+        assert results["org/wrong"].quant_failure == "structural: 3 tensors are not the gguf-Q4_K_M layout"
+        assert len(bases) == 1
+        assert [call["models"] for call in sent] == [["org/right"]]
+        assert sent[0]["quant_spec"] == SPEC and sent[0]["quant_format"] == QuantGgufFormat.GGUF_Q4_K_M
+
+    def test_every_fixed_track_kind_has_a_precheck(self) -> None:
+        from validator.scoring import tasks as scoring_tasks
+
+        assert set(scoring_tasks._STRUCTURAL_CHECKS) == set(QuantKind) - {QuantKind.FREE}
+
+
+SCORER_MODULES = ("validator.evaluation.quant_vllm", "validator.evaluation.evaluators.single_quant")
+
+
+@pytest.fixture
+def single_quant(monkeypatch, tmp_path):
+    """single_quant imported fresh against the fake vLLM (as tests/validator/evaluation/test_quant_vllm.py does)."""
+    for name, module in fake_vllm.fake_modules(lambda *args, **kwargs: {}).items():
+        monkeypatch.setitem(sys.modules, name, module)
+    for name in SCORER_MODULES:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    for name in vcst.QUANT_VLLM_ENV:
+        monkeypatch.setenv(name, "1")
+    module = importlib.import_module("validator.evaluation.evaluators.single_quant")
+    monkeypatch.setattr(quant, "CONTAINER_EVAL_RESULTS_PATH", str(tmp_path / "evaluation_results.json"))
+    monkeypatch.setattr(module, "record_base_model_params", lambda _model: None)
+    dataset = tmp_path / "test.jsonl"
+    dataset.write_text(json.dumps({"input_ids": [1, 2, 3], "labels": [-100, 2, 3]}) + "\n")
+    yield module, str(dataset)
+    for name in SCORER_MODULES:
+        sys.modules.pop(name, None)
+
+
+class TestSingleRepoRun:
+    def _args(self, dataset: str, **overrides) -> quant.QuantEvaluationArgs:
+        fields = {
+            "dataset": dataset,
+            "original_model": "org/base",
+            "repo": "miner/repo",
+            "quant_spec": SPEC,
+            "quant_format": QuantGgufFormat.GGUF_Q4_K_M,
+            "model_path": "/tmp/w/model.gguf",
+        }
+        return quant.QuantEvaluationArgs(**{**fields, **overrides})
+
+    def test_a_gguf_repo_is_scored_from_its_file_in_llama_cpp(self, single_quant, monkeypatch, fake_llama_cpp, tmp_path) -> None:
+        module, dataset = single_quant
+        gguf = tmp_path / "model.gguf"
+        gguf.write_bytes(gguf_file_bytes(_metadata(), _honest_tensors()))
+        monkeypatch.setattr(module, "disable_humming_stream_k", lambda: pytest.fail("vLLM was prepared for a GGUF repo"))
+        monkeypatch.setattr(module, "expected_kernels_for", lambda spec: pytest.fail("no vLLM kernels are expected of a GGUF"))
+        monkeypatch.setattr(module, "VllmPromptLogprobEngine", lambda *args: pytest.fail("loaded in vLLM"))
+
+        module.run(self._args(dataset, model_path=str(gguf)))
+
+        result = quant.load_results()["miner/repo"]
+        llama = _FakeLlama.instances[0]
+        assert llama.kwargs["model_path"] == str(gguf) and llama.kwargs["n_ctx"] == 3
+        assert llama.evaluated == [[1, 2, 3]]
+        assert np.isfinite(result["eval_loss"]) and result["kernel_classes"]["blk.0.attn_v.weight"] == "Q6_K"
+
+    def test_no_config_or_kernel_check_is_made_and_the_engine_is_named(self, single_quant, monkeypatch, fake_llama_cpp) -> None:
+        module, dataset = single_quant
+        calls = []
+        monkeypatch.setattr(
+            module, "evaluate_repo", lambda **kwargs: calls.append(kwargs) or {"is_finetune": True, "eval_loss": 1.0}
+        )
+
+        module.run(self._args(dataset))
+
+        assert calls[0]["quant_spec"] is None and calls[0]["model_path"] == "/tmp/w/model.gguf"
+        assert calls[0]["engine_name"] == "llama.cpp"
+
+    def test_a_container_that_cannot_offload_is_an_evaluation_error(self, single_quant, monkeypatch, fake_llama_cpp) -> None:
+        module, dataset = single_quant
+        fake_llama_cpp.llama_supports_gpu_offload = lambda: False
+
+        module.run(self._args(dataset))
+
+        result = quant.load_results()["miner/repo"]
+        assert "quant_failure" not in result and EVALUATION_ERROR_RESULT_KEY in result
+
+    def test_a_gguf_repo_without_its_file_is_an_evaluation_error(self, single_quant, monkeypatch, fake_llama_cpp) -> None:
+        module, dataset = single_quant
+        monkeypatch.setattr(module, "evaluate_repo", lambda **kwargs: pytest.fail("scored without the checked file"))
+
+        module.run(self._args(dataset, model_path=None))
+
+        assert EVALUATION_ERROR_RESULT_KEY in quant.load_results()["miner/repo"]
+
+    def test_the_bf16_reference_of_a_gguf_task_is_scored_in_vllm(self, single_quant, monkeypatch) -> None:
+        module, dataset = single_quant
+        calls = []
+        monkeypatch.setattr(module, "disable_humming_stream_k", lambda: calls.append("vllm prepared"))
+        monkeypatch.setattr(module, "evaluate_repo", lambda **kwargs: calls.append(kwargs["engine_name"]) or {"eval_loss": 1.0})
+
+        module.run(quant.QuantEvaluationArgs(dataset=dataset, original_model="org/base", repo="org/base"))
+
+        assert calls == ["vllm prepared", "vLLM"]
+
+
+class TestPins:
+    REQUIREMENTS = Path(__file__).resolve().parents[3] / "ops" / "docker" / "requirements" / "quant-evaluator-llama-cpp.txt"
+
+    def test_the_image_builds_the_llama_cpp_release_the_type_rule_was_ported_from(self) -> None:
+        pin = r"^llama-cpp-python==(\S+) --hash=sha256:[0-9a-f]{64}$"
+        pins = re.findall(pin, self.REQUIREMENTS.read_text(), flags=re.MULTILINE)
+
+        assert pins == [vcst.QUANT_LLAMA_CPP_PYTHON_VERSION]
+        assert re.fullmatch(r"[0-9a-f]{40}", vcst.QUANT_LLAMA_CPP_COMMIT)
+
+    def test_the_snapshots_are_that_commits(self) -> None:
+        assert vcst.QUANT_LLAMA_CPP_COMMIT in (SNAPSHOTS / "README.md").read_text()

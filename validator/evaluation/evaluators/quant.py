@@ -1,8 +1,8 @@
 """Quant-task evaluator: scores each repo's test loss from vLLM prompt logprobs.
 
 Env: ORIGINAL_MODEL, MODELS (comma list), DATASET or DATASET_URL (tokenised JSONL, see quant_loss),
-QUANT_SPEC (QuantFixedSpec, QuantMixedSpec or QuantMlxSpec JSON, fixed track only), QUANT_FORMAT (the named format's
-value, optional) and
+QUANT_SPEC (QuantFixedSpec, QuantMixedSpec, QuantMlxSpec or QuantGgufSpec JSON, fixed track only), QUANT_FORMAT (the named
+format's value, optional) and
 DECODED_MODEL_URLS (freeform only: the decoded bf16 model per repo, scored instead of the HF artifact),
 QUANT_REFERENCE_MODEL (the task's bf16 reference) and QUANT_CACHED_REFERENCES (JSON {reference_key: loss}).
 
@@ -16,6 +16,10 @@ fails to download or does not match its index.
 A kind vLLM cannot load (QUANT_DECODED_KINDS: MLX) is decoded here first, by its entry in LOCAL_DECODERS: the upload is
 downloaded, held to its layout check and rebuilt as a bf16 model dir, which is then scored like any bf16 model, on the
 same rows. An upload that is not the task's format is a scored fail; a failed download is an evaluation error.
+
+A kind scored in llama.cpp (QUANT_LLAMACPP_KINDS: GGUF) also has an entry in LOCAL_DECODERS: its one .gguf file is
+downloaded and held to its layout check, and that file is what single_quant loads, in llama.cpp, on the same rows. The
+task's bf16 reference is scored in vLLM as on every other task.
 
 Before any model is loaded, the container reads its GPU (quant_gpu.py, in a subprocess) and exits
 non-zero unless its device name and SM count match one of QUANT_EVAL_ALLOWED_SKUS (H100 SXM or PCIe):
@@ -244,8 +248,10 @@ def evaluate_repo(
     model_path: str | None = None,
     eval_gpu: QuantEvalGpu | None = None,
     calibration_examples: list[QuantEvalExample] | None = None,
+    engine_name: str = "vLLM",
 ) -> dict:
-    """Score one repo, loading model_path when given; eval_gpu is recorded in the result.
+    """Score one repo, loading model_path when given; eval_gpu is recorded in the result. engine_name is the engine
+    engine_factory builds, for the log and the scored-fail reason.
 
     calibration_examples (a bare bf16 reference only) are scored with the same engine once the repo has scored on
     examples; that result rides in the returned dict under QUANT_CALIBRATION_REFERENCE_RESULT_KEY and never changes
@@ -274,11 +280,11 @@ def evaluate_repo(
     try:
         engine = engine_factory(model_path or repo)
     except Exception as e:
-        logger.error(f"vLLM failed to load {repo} from {model_path or repo}: {e}", exc_info=True)
+        logger.error(f"{engine_name} failed to load {repo} from {model_path or repo}: {e}", exc_info=True)
         if is_infra_error(e):
             # A hub drop, a failed tokenizer fetch or a transport timeout says nothing about the model: re-queue it.
             return evaluation_error_result(e)
-        return _scored_fail(repo, f"model failed to load in vLLM: {e}", eval_gpu)
+        return _scored_fail(repo, f"model failed to load in {engine_name}: {e}", eval_gpu)
 
     try:
         kernel_classes = layer_check(engine)
@@ -423,16 +429,31 @@ def _decode_mlx(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Pa
         shutil.rmtree(download_dir, ignore_errors=True)
 
 
-# How each decoded kind (QUANT_DECODED_KINDS) becomes a local bf16 model dir: (input model, repo, spec, empty work dir)
-# -> the model dir. Raises SubmissionNotDecodable for an upload that is not the task's format.
+def _fetch_gguf(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Path) -> str:
+    # Imported here: only a GGUF task needs it.
+    from validator.evaluation.quant_llamacpp import GgufSubmissionInvalid
+    from validator.evaluation.quant_llamacpp import fetch_gguf_file
+
+    try:
+        return str(fetch_gguf_file(original_model, repo, spec, workdir, os.environ.get("HUGGINGFACE_TOKEN")))
+    except GgufSubmissionInvalid as e:
+        raise SubmissionNotDecodable(str(e)) from e
+
+
+# How each kind prepared here becomes what single_quant loads: (input model, repo, spec, empty work dir) -> a path directly
+# inside the work dir. A decoded kind (QUANT_DECODED_KINDS) gives a local bf16 model dir; a kind scored in llama.cpp
+# (QUANT_LLAMACPP_KINDS) gives its checked .gguf file. Raises SubmissionNotDecodable for an upload that is not the task's
+# format.
 LOCAL_DECODERS: dict[QuantKind, Callable[[str, str, QuantTaskSpec, Path], str]] = {
     QuantKind.MLX: _decode_mlx,
+    QuantKind.GGUF: _fetch_gguf,
 }
 
 
 def _decode_for_repo(original_model: str, repo: str, spec: QuantTaskSpec, eval_gpu: QuantEvalGpu) -> str | None:
-    """Local bf16 model dir of a decoded-kind repo, or None after recording why it could not be built: a scored fail
-    when the upload is not the task's format, an evaluation error for anything else (the hub, the input model)."""
+    """What single_quant loads for a repo of a kind prepared here (LOCAL_DECODERS), or None after recording why it could
+    not be built: a scored fail when the upload is not the task's format, an evaluation error for anything else (the hub,
+    the input model)."""
     workdir = Path(tempfile.mkdtemp(prefix="quant-decode-"))
     try:
         return LOCAL_DECODERS[quant_kind_of(spec)](original_model, repo, spec, workdir)
@@ -575,7 +596,7 @@ def main():
             )
         )
 
-    decoded_here = quant_kind_of(quant_spec) in vcst.QUANT_DECODED_KINDS
+    decoded_here = quant_kind_of(quant_spec) in vcst.QUANT_DECODED_KINDS | vcst.QUANT_LLAMACPP_KINDS
     for repo in repos:
         model_path = None
         if repo in decoded_model_urls:
