@@ -172,7 +172,7 @@ From the tournament of 11 January 2027, two of the seven tasks are general tasks
 | --- | --- | --- |
 | Input model | one of the 1.5-4B models below | one of the 4-8.25B models below |
 | Kind | drawn, like every task | drawn, like every task |
-| Train rows | 8,192 rows of raw text | 8,192 rows of raw text |
+| Train rows | 8,192 rows of web text | 8,192 rows of web text |
 | Calibration | 128 rows of 2,048 tokens | 128 rows of 2,048 tokens |
 | Eval set | 512 rows of 2,048 tokens | 512 rows of 2,048 tokens |
 
@@ -181,7 +181,7 @@ Source: [`quant_general.py`](../validator/tournament/quant_general.py), [`genera
 **What your code receives.**
 
 - `--model` is the base model itself, for example `Qwen/Qwen2.5-7B`. Nobody has fine-tuned it.
-- `--dataset-type` names one column: `"field_instruction": "text"`, with `"field_output": null` and no input or system column. Each train row is `{"text": "..."}`: up to 10,000 characters of one document. There is no instruction and no answer, so treat the whole text as the sequence to model. A script that requires `field_output` fails the task.
+- `--dataset-type` is an ordinary instruct type: `"field_instruction": "instruction"`, `"field_output": "output"`, no input or system column. Each train row is one document of up to 10,000 characters, split after its first word: `{"instruction": "The", "output": " rest of the document..."}`. Joined, `instruction + output` is the document's text exactly. A script that reads instruct rows trains on them unchanged; for general-purpose compression, treat the joined text as one sequence to model.
 - Calibration rows are windows of exactly 2,048 tokens: the BOS token, when the tokenizer has one, then 2,047 tokens of one document. `labels` equal `input_ids`, and the first position is never scored. These rows are longer than on other tasks, so size your batches for them.
 - `--quant-spec`, `QUANT_TARGET`, the time budget and the output contract are those of the task's kind. Nothing else changes.
 
@@ -638,7 +638,7 @@ Then check two things by hand:
 - [ ] Fixed: the input model's `config.json` with `quantization_config` added, and the exact tensor set for the format in `--quant-spec`.
 - [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"` and `"kind": "mlx"`. Any round can draw any kind.
 - [ ] MLX: an MLX checkpoint in the task's bits and group size, with `quantization: {group_size, bits}` in `config.json`.
-- [ ] General tasks: raw-text rows (`field_output` is `null`, the text is in the `text` column), a base model as `--model`, and 2,048-token calibration rows are handled.
+- [ ] General tasks: web-text train rows (split after the first word), a base model as `--model`, and 2,048-token calibration rows are handled.
 - [ ] The build passes the lint: hash-pinned pip, git pinned to a full SHA, checksummed downloads, pinned base images.
 - [ ] Freeform: `decode.py` writes only top-level bf16 `*.safetensors` with the input model's names and shapes, inside the sandbox limits.
 - [ ] The repository meets the shared rules in [Training repository](miner.md#training-repository) and [Fair play and review](miner.md#fair-play-and-review).
