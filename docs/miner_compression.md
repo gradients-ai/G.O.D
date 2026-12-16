@@ -316,6 +316,7 @@ With llm-compressor:
 
 - `GPTQModifier` defaults to `actorder="static"`, which writes an `actorder` the config check rejects. Pass `actorder=None`.
 - Save with `model.save_pretrained(path, save_compressed=True, quantization_format="pack-quantized")`. An `int-quantized` checkpoint (unpacked weights) fails the tensor check.
+- If the input model ties its embeddings and stores no `lm_head.weight` (for example Gemma 2), llm-compressor still saves a separate `lm_head.weight`. Delete that tensor from your safetensors (and from `model.safetensors.index.json`) before uploading, or the tensor check fails it as an extra tensor.
 
 **Tensors.** The tensors must be exactly the set the input model implies under the spec ([`expected_fixed_tensor_set`](../validator/evaluation/quant_structure.py)). Every 2-D `*.weight` except `embed_tokens` and `lm_head.weight` is replaced by:
 
@@ -331,7 +332,10 @@ With llm-compressor:
 - Packing is dense: values form a contiguous bitstream across 32-bit words, with no padding bits.
 - A symmetric format has no `weight_zero_point`.
 - An extra tensor, a missing tensor or a different shape is a scored fail.
-- When the input model ties `lm_head.weight` to the embedding, a stored `lm_head.weight` is optional, as `BF16` at the embedding's shape.
+- `lm_head.weight` follows the input model:
+  - The input model stores one and is not tied: keep it, as `BF16` at its shape.
+  - The input model stores one and is tied: keeping it is optional, as `BF16` at the embedding's shape.
+  - The input model stores none (tied, for example Gemma 2): your checkpoint must not have one. It counts as an extra tensor, a scored fail.
 - After loading, every linear layer must be quantised with the spec's scheme (on a mixed-precision task, the format its config group gives it) and run the expected kernel ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)).
 
 ### Freeform track: artifact and decoder
