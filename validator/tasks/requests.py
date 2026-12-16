@@ -374,7 +374,8 @@ async def run_general_quant_task_prep(
     tokenizer_loader: Callable[[str], QuantTokenizer] | None = None,
     corpus_reader: general_corpus.CorpusReader | None = None,
 ) -> AnyQuantRawTask:
-    """Prep of a general compression task: its `ds` label names a keyed draw of general web text, not a dataset.
+    """Prep of a general compression task: its `ds` label names the corpora, not a dataset; the rows are drawn with a fresh
+    random key (general_corpus.new_draw_key), so two preps of one task give different rows.
 
     Train rows are raw text from the primary corpus. Test and calibration are windows of exactly GENERAL_WINDOW_TOKENS
     ids, the first half from held-out primary documents and the second half from the secondary corpus, in that order.

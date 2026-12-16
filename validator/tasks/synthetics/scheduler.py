@@ -499,9 +499,10 @@ def quant_hours_after_prep(task, baseline_stats, boss: bool) -> float:
     return quant_training_hours(task.task_type, int(params), boss, baseline_stats)
 
 
-def _quant_creation_hours(task_type: TaskType, model_id: str, boss: bool) -> float:
-    """Hours at creation: the flat role budget for the model's size (prep resizes from the task's own stats)."""
-    params = get_model_num_params(model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
+def _quant_creation_hours(task_type: TaskType, model_id: str, boss: bool, model_params_count: int | None = None) -> float:
+    """Hours at creation: the flat role budget for the model's size (prep resizes from the task's own stats). A known
+    size (model_params_count) is used as is; otherwise the hub is asked."""
+    params = model_params_count or get_model_num_params(model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
     return quant_flat_hours(task_type, int(params), boss)
 
 
@@ -1329,7 +1330,7 @@ async def create_general_quant_task(
         model_id=model_id,
         ds=ds,
         dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
-        hours_to_complete=_quant_creation_hours(task_type, model_id, boss),
+        hours_to_complete=_quant_creation_hours(task_type, model_id, boss, model_params_count),
         quant_spec=quant_spec,
         model_params_count=model_params_count,
         **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),

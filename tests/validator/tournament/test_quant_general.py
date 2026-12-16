@@ -513,3 +513,15 @@ def test_the_source_row_of_a_general_task_needs_no_text_seed_and_a_text_seed_row
 def test_the_effective_date_is_before_the_launch_tournament_and_after_the_one_before_it():
     assert datetime(2027, 1, 4, 12, tzinfo=timezone.utc) < t_cst.QUANT_GENERAL_EFFECTIVE_FROM
     assert t_cst.QUANT_GENERAL_EFFECTIVE_FROM < datetime(2027, 1, 11, tzinfo=timezone.utc)
+
+
+def test_creation_hours_use_the_listed_size_without_asking_the_hub(monkeypatch):
+    from core.models.task_models import TaskType
+    from validator.tasks.synthetics import scheduler
+
+    def no_hub(model_id):
+        raise AssertionError("the hub was asked")
+
+    monkeypatch.setattr(scheduler, "get_model_num_params", no_hub)
+    hours = scheduler._quant_creation_hours(TaskType.QUANTFIXEDTASK, "org/small", False, 3_000_000_000)
+    assert hours == scheduler.quant_flat_hours(TaskType.QUANTFIXEDTASK, 3_000_000_000, False)
