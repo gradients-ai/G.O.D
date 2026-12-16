@@ -236,7 +236,7 @@ def _mixed_config(*groups) -> dict:
     }
 
 
-DOWN_IN_4 = _mixed_config((["re:.*down_proj$"], 4), (["Linear"], 2))
+DOWN_IN_4 = _mixed_config(([name for name in _model() if name.endswith("down_proj")], 4), (["Linear"], 2))
 
 
 def _mixed_model(**overrides):
@@ -262,7 +262,8 @@ def test_a_mixed_layer_loaded_in_another_format_than_configured_fails(quant_vllm
 
 
 def test_a_fused_layer_whose_shards_are_configured_apart_fails(quant_vllm):
-    config = _mixed_config((["re:.*k_proj$"], 3), (["Linear"], 2))
+    k_proj = [name.replace("qkv_proj", "k_proj") for name in _model() if name.endswith("qkv_proj")]
+    config = _mixed_config((k_proj, 3), (["Linear"], 2))
 
     with pytest.raises(QuantKernelMismatch, match="shards configured as"):
         quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: config)

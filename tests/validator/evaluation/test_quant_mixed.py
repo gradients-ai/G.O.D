@@ -1,7 +1,6 @@
 """Mixed precision on the fixed track: the spec, the bits count, the shard-header check and the config.json resolution."""
 
 import json
-import multiprocessing
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,11 +14,9 @@ from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantMixedSpec
 from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import quant_format_of
-from validator.evaluation import quant_config_check
 from validator.evaluation import quant_structure
 from validator.evaluation.quant_config_check import mixed_config_mismatch
 from validator.evaluation.quant_config_check import mixed_layer_formats
-from validator.evaluation.quant_config_check import mixed_layer_formats_bounded
 from validator.evaluation.quant_config_check import quant_config_failure
 from validator.evaluation.quant_structure import TensorSet
 from validator.evaluation.quant_structure import TensorSpec
@@ -245,8 +242,11 @@ MODULES = [
 ]
 
 
-def test_a_regex_group_overrides_the_linear_default():
-    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
+DOWN = [module for module in MODULES if module.endswith("down_proj")]
+
+
+def test_named_layers_override_the_linear_default():
+    config = _config(_group(DOWN, 4), _group(["Linear"], 2))
 
     failure, formats = mixed_layer_formats(config, MIXED_3_0, MODULES)
 
@@ -266,14 +266,19 @@ def test_exact_names_resolve_without_a_default():
 
 
 def test_a_layer_named_by_two_groups_fails():
-    config = _config(_group(["re:.*down_proj"], 4), _group(["re:.*layers\\.0\\..*"], 3), _group(["Linear"], 2))
+    config = _config(_group(DOWN, 4), _group(MODULES[:7], 3), _group(["Linear"], 2))
 
     failure, _ = mixed_layer_formats(config, MIXED_3_0, MODULES)
-    assert failure == "model.layers.0.mlp.down_proj is named by 2 config groups; name each layer in at most one"
+    assert failure == "model.layers.0.mlp.down_proj is named more than once; name each layer once, in one config group"
+
+
+def test_a_layer_named_twice_in_one_group_fails():
+    failure, _ = mixed_layer_formats(_config(_group(DOWN + DOWN[:1], 4), _group(["Linear"], 2)), MIXED_3_0, MODULES)
+    assert failure == "model.layers.0.mlp.down_proj is named more than once; name each layer once, in one config group"
 
 
 def test_an_uncovered_layer_fails():
-    failure, _ = mixed_layer_formats(_config(_group(["re:.*proj$"], 3)), MIXED_3_0, MODULES + ["model.layers.0.mlp.fc"])
+    failure, _ = mixed_layer_formats(_config(_group(MODULES, 3)), MIXED_3_0, MODULES + ["model.layers.0.mlp.fc"])
     assert failure == "1 layers are in no config group, e.g. ['model.layers.0.mlp.fc']"
 
 
@@ -289,35 +294,15 @@ def test_two_linear_defaults_fail():
         (_group(["Linear"], 4, 16), "config_groups.group_0.weights is not an int format"),
         (_group(["Linear"], 4, actorder="group"), "config_groups.group_0.weights.actorder is 'group', expected None"),
         (_group([], 4), "config_groups.group_0.targets must be a non-empty list of strings"),
-        (_group(["re:("], 4), "config_groups.group_0.targets pattern 're:(' does not compile"),
-        (_group(["re:" + "(" * 3000 + ")" * 3000], 4), "config_groups.group_0.targets pattern is over 512 characters"),
+        (_group(["Linear", 3], 4), "config_groups.group_0.targets must be a non-empty list of strings"),
         (
-            _group(["re:a{99999999999999999999}"], 4),
-            "config_groups.group_0.targets pattern 're:a{99999999999999999999}' does not compile",
-        ),
-        (_group(["Linear"] * 513, 4), "config_groups.group_0.targets has over 512 entries"),
-        (_group(["re:(a|ab)*"], 4), "config_groups.group_0.targets pattern 're:(a|ab)*' repeats a group"),
-        (_group(["re:([a-z_.0-9]+)+!"], 4), "config_groups.group_0.targets pattern 're:([a-z_.0-9]+)+!' repeats a group"),
-        (
-            _group(["re:(?=.*qkv_proj)((([a-z_.0-9])+)+)+!"], 4),
-            "config_groups.group_0.targets pattern 're:(?=.*qkv_proj)((([a-z_.0-9])+)+)+!' uses assert",
-        ),
-        (_group(["re:(?<!x)q_proj"], 4), "config_groups.group_0.targets pattern 're:(?<!x)q_proj' uses assert_not"),
-        (_group(["re:(?P<a>q)(?P=a)"], 4), "config_groups.group_0.targets pattern 're:(?P<a>q)(?P=a)' uses groupref"),
-        (
-            _group(["re:.*.*.*.*q"], 4),
-            "config_groups.group_0.targets pattern 're:.*.*.*.*q' has 4 repeats and alternations (at most 3)",
+            _group(["re:.*mlp\\.down_proj$"], 4),
+            "config_groups.group_0.targets has 're:.*mlp\\\\.down_proj$': mixed precision takes exact layer names",
         ),
         (
-            _group(["re:(ab|cd)(ab|cd)(ab|cd)(ab|cd)"], 4),
-            "config_groups.group_0.targets pattern 're:(ab|cd)(ab|cd)(ab|cd)(ab|cd)' has 4 repeats and alternations",
+            _group(["re:" + "(" * 3000], 4),
+            "config_groups.group_0.targets has 're:" + "(" * 77 + "': mixed precision takes exact layer names",
         ),
-        (_group(["re:" + "(|)" * 40 + "!"], 4), "config_groups.group_0.targets pattern 're:(|)(|)"),
-        (_group(["re:" + "(a|a)" * 40 + "!"], 4), "config_groups.group_0.targets pattern 're:(a|a)(a|a)"),
-        (_group(["re:abc(?i)"], 4), "config_groups.group_0.targets pattern 're:abc(?i)' has inline flags '(?i)'"),
-        (_group(["re:^(?!.*lm_head).*$"], 4), "config_groups.group_0.targets pattern 're:^(?!.*lm_head).*$' uses assert_not"),
-        (_group(["re:.*(q_proj|k_proj)?$"], 4), "config_groups.group_0.targets pattern 're:.*(q_proj|k_proj)?$' repeats a group"),
-        (_group([f"re:.*layers\\.{i}\\..*" for i in range(33)], 4), "config has 33 're:' targets (at most 32)"),
         (
             {**_group(["Linear"], 4), "input_activations": {"num_bits": 8}},
             "config_groups.group_0.input_activations must be null for W4A16-sym-g128",
@@ -329,44 +314,31 @@ def test_a_bad_group_fails(group, expected):
     assert failure is not None and failure.startswith(expected)
 
 
-@pytest.mark.parametrize(
-    "pattern",
-    [
-        "re:.*mlp\\.down_proj$",
-        "re:model\\.layers\\.([0-9]|1[0-5])\\.mlp\\..*",
-        "re:.*\\.(q|k|v)_proj$",
-        "re:[^.]+\\.layers\\.\\d+\\.self_attn\\..*?",
-        "re:(?i)model.*",
-        "re:(model\\.)?layers\\..*",
-        "re:(?:model\\.)?layers\\.\\d+\\..*",
-        "re:.*\\.(gate|up|down)_proj$",
-    ],
-)
-def test_ordinary_patterns_are_allowed(pattern):
-    assert quant_config_failure(_config(_group([pattern], 4), _group(["Linear"], 2)), MIXED_3_0) is None
+@pytest.mark.parametrize("target", ["Attention", "model.layers.0.self_attn.qkv_proj", "model.layers.0.mlp.down_proj.weight"])
+def test_a_target_that_is_not_a_quantised_layer_fails(target):
+    failure, _ = mixed_layer_formats(_config(_group([target], 3), _group(["Linear"], 2)), MIXED_3_0, MODULES)
+    assert failure == f"target {target!r} is not 'Linear' or a quantised layer name"
 
 
-@pytest.mark.parametrize(
-    "pattern",
-    ["re:" + "(|)" * 40 + "!", "re:" + "(a|a)" * 40 + "!", "re:.*?.*?.*?[!]$", "re:(.*?|x)(.*?|y)(.*?|z)[!]$"],
-)
-def test_no_allowed_or_rejected_pattern_is_slow_on_long_names(pattern):
-    """Rejected patterns never reach a matcher; allowed ones stay fast on fused and class names, which only vLLM sees."""
-    config = _config(_group([pattern] * 32, 4), _group(["Linear"], 2))
-    names = MODULES + ["model.layers.10.self_attn.qkv_proj" * 3, "MergedColumnParallelLinear" * 3]
+def test_a_long_unknown_target_is_cut_in_the_reason():
+    failure, _ = mixed_layer_formats(_config(_group(["x" * 10_000], 3), _group(["Linear"], 2)), MIXED_3_0, MODULES)
+    assert failure == f"target {'x' * 80!r} is not 'Linear' or a quantised layer name"
+
+
+def test_naming_every_layer_of_a_large_model_is_fast():
+    """An 80-layer model (560 linear layers) plus 6144 expert layers, each named once: a lookup per layer, not a scan."""
+    projections = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj")
+    modules = [f"model.layers.{i}.{proj}" for i in range(80) for proj in (*projections, "mlp.down_proj")]
+    modules += [f"model.layers.{i}.mlp.experts.{e}.down_proj" for i in range(48) for e in range(128)]
+    config = _config(_group(modules[::2], 4), _group(modules[1::2], 2))
     start = time.monotonic()
-    if quant_config_failure(config, MIXED_3_0) is None:
-        mixed_layer_formats(config, MIXED_3_0, names)
+    failure, formats = mixed_layer_formats(config, MIXED_3_0, modules)
+    assert failure is None and len(formats) == len(modules)
     assert time.monotonic() - start < 2
 
 
-def test_an_unknown_bare_target_fails():
-    failure, _ = mixed_layer_formats(_config(_group(["Attention"], 3), _group(["Linear"], 2)), MIXED_3_0, MODULES)
-    assert failure == "target 'Attention' is not 'Linear', a 're:' pattern or a quantised layer name"
-
-
 def test_the_fixed_track_still_wants_exactly_one_group():
-    config = _config(_group(["Linear"], 3), _group(["re:.*down_proj"], 3))
+    config = _config(_group(["Linear"], 3), _group(DOWN, 3))
     assert quant_config_failure(config, W3_SYM_G128) == "quantization_config.config_groups must hold exactly one group"
 
 
@@ -376,29 +348,6 @@ def test_a_config_that_disagrees_with_the_weights_is_named():
     assert mixed_config_mismatch({"a.q_proj": W2_SYM_G128, "a.down_proj": W2_SYM_G128}, stored) == (
         "config does not match the weights in 1 layers: a.down_proj config W2A16-sym-g128 weights W4A16-sym-g128"
     )
-
-
-def test_the_bounded_resolution_matches_the_direct_one():
-    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
-    assert mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 10) == mixed_layer_formats(config, MIXED_3_0, MODULES)
-
-
-def test_a_slow_resolution_times_out_as_a_fail(monkeypatch):
-    """The allowed pattern subset cannot backtrack badly; the timeout is the second guard, tested with a stand-in."""
-    monkeypatch.setattr(quant_config_check, "mixed_layer_formats", lambda *args: time.sleep(30))
-    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
-    failure, formats = mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 0.5)
-    assert failure == "config targets took over 0.5s to resolve" and formats == {}
-
-
-def test_a_failed_fork_is_raised_not_scored(monkeypatch):
-    def no_fork(self):
-        raise OSError("Resource temporarily unavailable")
-
-    monkeypatch.setattr(multiprocessing.get_context("fork").Process, "start", no_fork)
-    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
-    with pytest.raises(OSError):
-        mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 5)
 
 
 def _hub_lists_config(monkeypatch, size):
@@ -480,7 +429,7 @@ def _all_modules() -> list[str]:
 
 
 async def test_a_submission_whose_config_matches_its_weights_passes(hub):
-    hub.config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
+    hub.config = _config(_group([module for module in _all_modules() if module.endswith("down_proj")], 4), _group(["Linear"], 2))
     assert await mixed_submission_failure("org/repo", _base(), MIXED_3_0) is None
 
 
@@ -505,13 +454,3 @@ async def test_a_missing_config_is_a_scored_fail(hub, monkeypatch):
 
     monkeypatch.setattr(quant_structure, "fetch_model_config", no_config)
     assert await mixed_submission_failure("org/repo", _base(), MIXED_3_0) == "structural: no config.json"
-
-
-async def test_a_failed_fork_is_retried_not_scored(hub, monkeypatch):
-    def no_fork(*args):
-        raise OSError("Resource temporarily unavailable")
-
-    hub.config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
-    monkeypatch.setattr(quant_structure, "mixed_layer_formats_bounded", no_fork)
-    with pytest.raises(quant_structure.StructuralCheckUnavailable):
-        await mixed_submission_failure("org/repo", _base(), MIXED_3_0)
