@@ -6,6 +6,9 @@ transformers and runs on CPU with a fake tokenizer. The real one is validator/ta
 Chat rows are labelled by validator/evaluation/chat_labels.label_chat, the same rule the standard text
 eval uses: every assistant turn is scored, through the template's own turn end.
 
+Raw-text rows (core.models.dataset_models.is_raw_text) become fixed-length windows: the row's text tokenised in one
+pass, cut to exactly `raw_text_window` ids with every position supervised (tokenize_raw_text).
+
 Token ids are fixed here, from the validator's own download of the task's base tokenizer, so the
 reference and every entrant are scored on byte-identical examples.
 """
@@ -19,6 +22,7 @@ from pydantic import BaseModel
 import validator.tasks.datasets.constants as cst
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import InstructTextDatasetType
+from core.models.dataset_models import is_raw_text
 from validator.evaluation.chat_labels import ChatLabelSkip
 from validator.evaluation.chat_labels import ChatTokenizer
 from validator.evaluation.chat_labels import chat_messages
@@ -53,6 +57,7 @@ class QuantEvalSetBuild(BaseModel):
     n_skipped_empty: int  # see SkipReason
     n_skipped_long: int
     n_skipped_render: int
+    n_skipped_short: int = 0
 
 
 class InstructFields(BaseModel):
@@ -127,10 +132,31 @@ def tokenize_instruct(tokenizer: QuantTokenizer, prompt: str, completion: str) -
     return _example(prompt_ids, completion_ids)
 
 
+def tokenize_raw_text(tokenizer: QuantTokenizer, text: str, window: int) -> "QuantEvalExample | SkipReason":
+    """One window of exactly `window` ids from the start of a raw-text row, every id its own label.
+
+    The text is tokenised in one pass without special tokens, so no token boundary is forced inside it. With a BOS
+    token the window is BOS plus the first `window - 1` text tokens; without one it is the first `window` text tokens.
+    Either way the scorer never scores position 0 (quant_loss.example_loss), so each window scores `window - 1`
+    tokens and the mean over equal windows is the per-token mean: exp(loss) is the perplexity at that context length.
+    No EOS is added: the cut falls mid-document. A row with too few tokens is skipped (SkipReason.SHORT), never padded.
+    """
+    if not text:
+        return SkipReason.EMPTY
+    text_ids = tokenizer.encode(text, add_special_tokens=False)
+    prefix = [] if tokenizer.bos_token_id is None else [tokenizer.bos_token_id]
+    n_text = window - len(prefix)
+    if len(text_ids) < n_text:
+        return SkipReason.SHORT
+    ids = prefix + text_ids[:n_text]
+    return QuantEvalExample(input_ids=ids, labels=list(ids))
+
+
 class SkipReason(str, Enum):
     EMPTY = "empty"  # nothing to supervise: empty output, no assistant turn, a malformed chat row, or no scored label
     LONG = "long"  # longer than max_sequence_len
     RENDER = "render"  # the chat template rejects the row, or label_chat cannot locate its turns
+    SHORT = "short"  # a raw-text row with fewer tokens than the window
 
 
 _CHAT_SKIP_REASON = {ChatLabelSkip.EMPTY: SkipReason.EMPTY, ChatLabelSkip.RENDER: SkipReason.RENDER}
@@ -195,9 +221,17 @@ def build_quant_eval_set(
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
     tokenizer: QuantTokenizer,
     max_sequence_len: int,
+    raw_text_window: int | None = None,
 ) -> QuantEvalSetBuild:
-    """Deterministic in row order."""
-    if isinstance(dataset_type, InstructTextDatasetType):
+    """Deterministic in row order. A raw-text dataset type needs `raw_text_window`, the exact length of every example."""
+    if is_raw_text(dataset_type):
+        if raw_text_window is None or not 2 <= raw_text_window <= max_sequence_len:
+            raise ValueError(f"raw-text rows need a window of 2..{max_sequence_len} tokens, got {raw_text_window}")
+
+        def tokenize_row(row: dict) -> QuantEvalExample | SkipReason:
+            return tokenize_raw_text(tokenizer, _text(row.get(dataset_type.field_instruction)), raw_text_window)
+
+    elif isinstance(dataset_type, InstructTextDatasetType):
 
         def tokenize_row(row: dict) -> QuantEvalExample | SkipReason:
             pair = instruct_prompt_and_completion(row, dataset_type)
@@ -226,6 +260,7 @@ def build_quant_eval_set(
         n_skipped_empty=skipped[SkipReason.EMPTY],
         n_skipped_long=skipped[SkipReason.LONG],
         n_skipped_render=skipped[SkipReason.RENDER],
+        n_skipped_short=skipped[SkipReason.SHORT],
     )
 
 
