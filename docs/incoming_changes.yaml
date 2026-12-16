@@ -258,23 +258,18 @@ changes:
   - id: image-r1-r2-model-swap
     title: Image rounds 1 and 2 swap models
     summary: >-
-      Image rounds 1 and 2 swap their model pools. Round 1 will draw its task from Qwen-Image, Krea 2 and
-      HiDream-O1 text-to-image, and Qwen-Image-Edit-2511 and HiDream-O1 edit. Round 2 will draw from Z-Image Turbo,
-      FLUX.2 klein 4B and MOSS-Image-Base text-to-image. We are also looking at new models for round 2 and will
-      update this entry once they are chosen. Round 3 and the boss round are unchanged. Details: PR #1538
-      (https://github.com/gradients-ai/G.O.D/pull/1538), merging Friday 18 December.
-      What to do: make sure your training script handles every one of these models and both training modes in
-      round 1.
+      Postponed while the image tournament is paused. The planned swap of the round 1 and round 2 model pools
+      (Qwen-Image, Krea 2, HiDream-O1 and Qwen-Image-Edit-2511 in round 1; Z-Image Turbo, FLUX.2 klein 4B and
+      MOSS-Image-Base in round 2) did not ship on 21 December and will be reviewed as part of the image revamp.
+      1 February is a placeholder; the date and model pools are confirmed here before it ships.
     why: >-
       Image rounds 1 and 2 swap their model pools, with new round 2 models to follow.
     areas: [image]
-    status: testing
-    date: 2026-12-21
+    status: postponed
+    date: 2027-02-01
     miner_action: >-
-      Make sure your image training script handles Qwen-Image, Krea 2, Qwen-Image-Edit-2511 and HiDream-O1 (text-to-image
-      and edit) well from round 1, and Z-Image Turbo, FLUX.2 klein 4B and MOSS-Image-Base in round 2 (round 2 may move
-      to new models; this entry will say so). Round 1 tasks are 10 to 50 image pairs and round 2 tasks at most 30.
-      Round 3 and the boss round are unchanged.
+      Nothing for now: no image tournaments run while image is paused. Check this entry for the final round 1
+      and round 2 models before image returns.
     prs: [1538]
     docs: [docs/miner_image.md]
     shipped_on: null
@@ -358,19 +353,18 @@ changes:
   - id: base-emission-rebalance
     title: Rebalanced base emissions between tracks
     summary: >-
-      We will adjust the guaranteed base share of emissions for the text, image and compression tracks, which
-      today is text 0.25, compression 0.15 and image 0.15, with 0.45 floating by participation. Our product is
-      changing, and the base shares will move to reflect where our customers are. The new values will be
-      published here once the change moves into building, ahead of the Monday 28 December tournament.
+      Postponed. The base emission shares between tracks will not change on 28 December. From the 21 December
+      tournaments, the fixed split in "Lower entry fees and a return of the emission burn" applies instead. Any
+      later rebalance between tracks will be published here with its values before it takes effect; 1 February is a
+      placeholder date.
     why: >-
       Base emissions should follow the work our customers rely on most. As the product changes, the fixed
       shares are rebalanced so that each track is rewarded in line with its value to customers.
     areas: [text, image, compression]
-    status: planned
-    date: 2026-12-28
+    status: postponed
+    date: 2027-02-01
     miner_action: >-
-      Nothing yet. Check this entry for the new base shares before the 28 December tournament and plan which
-      tracks your training scripts compete in.
+      Nothing. Check this entry for any new shares before they take effect.
     prs: []
     docs: []
     shipped_on: null
@@ -420,27 +414,23 @@ changes:
   - id: preference-distillation-tasks
     title: Preference and distillation tasks replace DPO
     summary: >-
-      Round 2 of text tournaments becomes either a preference task or a distillation task, drawn 50/50 for each
-      tournament, and the 1.5-4B instruct task moves from round 2 into the boss round in place of the DPO task.
-      Preference tasks keep chosen and rejected answer pairs but are scored without a reference model: on the
-      per-token likelihood of the chosen answer, with a penalty when the model prefers the rejected one. This opens
-      the task to any preference method, not only DPO: IPO, SimPO, ORPO, CPO, KTO and other preference losses can
-      all be used, as can combining them with supervised training on the chosen answers. Distillation tasks give
-      miners a teacher model of up to 32B parameters, a smaller student from the same family and the training
-      prompts; the trained student is scored on how closely its per-token predictions match the teacher's (KL
-      divergence, in nats per token) on held-out teacher answers. Teacher and student pairs come from a handpicked
-      list.
+      Postponed from 4 January; we will review it again at the end of January and confirm the date here.
+      Planned: round 2 of text tournaments becomes either a preference task or a distillation task, drawn 50/50, and
+      the 1.5-4B instruct task moves from round 2 into the boss round in place of DPO. Preference tasks are scored
+      without a reference model, so any preference method (IPO, SimPO, ORPO, CPO, KTO and others) can be used.
+      Distillation tasks give a teacher of up to 32B and a smaller student from the same family, scored on how
+      closely the student matches the teacher per token. Until then, round 2 and the DPO boss task stay as today.
     why: >-
       Plain DPO scored on its own loss ties training to one 2023 method and measures quality poorly. Post-training
       now centres on preference tuning with whichever method works best and on distilling a large model's quality
       into a small one. These tasks reward both directly.
     areas: [text]
-    status: planned
-    date: 2027-01-04
+    status: postponed
+    date: 2027-02-01
     miner_action: >-
-      Before this date, add a distillation path to your text pipeline that trains the student from the teacher
-      model provided in the task, and update your preference pipeline to optimise the new score rather than DPO's
-      loss; DPO, IPO, SimPO, ORPO, CPO, KTO and similar methods are all allowed.
+      Nothing changes yet: round 2 and the DPO boss task stay as they are. When this returns, add a
+      distillation path to your text training script and update your preference pipeline to optimise the new score
+      rather than DPO's loss.
     prs: []
     docs: []
     shipped_on: null
