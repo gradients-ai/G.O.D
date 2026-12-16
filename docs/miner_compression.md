@@ -239,10 +239,10 @@ A mixed-precision task (`QUANT_SPEC` with `"kind": "mixed"`, [`QuantMixedSpec`](
 - Every linear layer is quantised. A bf16 linear layer is a scored fail.
 - Over the budget, split fused layers, or a `config.json` that does not match the stored weights are scored fails, found from the shard headers before any GPU is used ([`check_mixed_submission`](../validator/evaluation/quant_structure.py), [`mixed_layer_formats`](../validator/evaluation/quant_config_check.py)).
 
-**Config.** Any number of `config_groups`, each with one of the 18 formats in `weights` (as in the fixed-format block below) and `input_activations: null`. `targets` holds `"Linear"` (the default group; at most one group may use it), exact layer names, or `"re:"` patterns, matched from the start of the layer name. A pattern may use literals, character classes, anchors, groups and inline flags at the start such as `(?i)`, with at most 3 choice points in all. A choice point is a repeat (`*`, `+`, `?`, `{m,n}`) of one character or character class (`.*`, `\d+`, `[^.]+`), an optional group with no choice inside (`(model\.)?`), or an alternation of up to 8 non-empty options (`(gate|up|down)`). A config may hold at most 32 `"re:"` patterns. Anything else is a scored fail, for example lookaround such as `(?!...)`, backreferences, repeated groups such as `(ab)*`, an optional group that holds a choice (`(q_proj|k_proj)?`) and empty options (`(a|)`). A layer takes the one group whose name or pattern matches it, else the `"Linear"` group. A layer matched by two groups' names or patterns, or by none with no `"Linear"` group, is a scored fail.
+**Config.** Any number of `config_groups`, each with one of the 18 formats in `weights` (as in the fixed-format block below) and `input_activations: null`. `targets` holds `"Linear"` (the default group; at most one group may use it) or exact layer names such as `model.layers.0.mlp.down_proj`, written without `.weight`, as the base model names them. `"re:"` patterns are not accepted. A layer takes the group that names it, else the `"Linear"` group. A name that is not a quantised linear layer, a layer named more than once, or a layer in no group with no `"Linear"` group is a scored fail. Name the unfused layers (`q_proj`, `k_proj`, `v_proj`, `gate_proj`, `up_proj`), never `qkv_proj` or `gate_up_proj`. If your llm-compressor recipe used `"re:"` targets, `config.json` keeps them: replace each group's `targets` with the layer names it matched before you upload.
 
 <details>
-<summary>A mixed-precision <code>quantization_config</code>: <code>down_proj</code> in 4-bit, the rest in 2-bit</summary>
+<summary>A mixed-precision <code>quantization_config</code>: every <code>down_proj</code> in 4-bit, the rest in 2-bit</summary>
 
 ```json
 "quantization_config": {
@@ -252,7 +252,7 @@ A mixed-precision task (`QUANT_SPEC` with `"kind": "mixed"`, [`QuantMixedSpec`](
   "kv_cache_scheme": null,
   "config_groups": {
     "group_0": {
-      "targets": ["re:.*mlp\\.down_proj$"],
+      "targets": ["model.layers.0.mlp.down_proj", "model.layers.1.mlp.down_proj", "..."],
       "format": "pack-quantized",
       "weights": {"type": "int", "strategy": "group", "num_bits": 4, "group_size": 128,
                   "symmetric": true, "actorder": null, "scale_dtype": "torch.bfloat16"},

@@ -28,7 +28,7 @@ from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantMixedSpec
 from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.quant_config_check import mixed_config_mismatch
-from validator.evaluation.quant_config_check import mixed_layer_formats_bounded
+from validator.evaluation.quant_config_check import mixed_layer_formats
 
 
 QUANT_EMBEDDING_MARKERS = ("embed_tokens",)
@@ -382,12 +382,7 @@ async def mixed_submission_failure(
     failure, layout = check_mixed_submission(actual, base, spec)
     if failure is not None:
         return failure
-    try:
-        failure, config_formats = await asyncio.to_thread(
-            mixed_layer_formats_bounded, config, spec, list(base.linear), vcst.QUANT_CONFIG_RESOLVE_TIMEOUT_S
-        )
-    except OSError as e:
-        raise StructuralCheckUnavailable(f"could not start the config target resolver for {repo}: {e}") from e
+    failure, config_formats = mixed_layer_formats(config, spec, base.linear)
     if failure is None:
         failure = mixed_config_mismatch(config_formats, layout.layer_formats)
     return None if failure is None else f"structural: quantization_config: {failure}"[:STRUCTURAL_FAILURE_MAX_CHARS]
