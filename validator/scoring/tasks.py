@@ -4,8 +4,10 @@ import asyncio
 import math
 from datetime import datetime
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Awaitable
 from typing import Callable
+from typing import NamedTuple
 from typing import TypeVar
 
 import numpy as np
@@ -30,8 +32,11 @@ from core.models.dataset_models import TextDatasetType
 from core.models.payload_models import DiffusionLosses
 from core.models.payload_models import EvaluationResultImage
 from core.models.payload_models import EvaluationResultText
+from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import quant_format_of
+from core.models.quant_models import quant_kind_of
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TEXT_TASK_TYPES
 from core.models.task_models import TaskType
@@ -63,6 +68,9 @@ from validator.evaluation.notifications import task_deployment_ids_for_hotkeys
 from validator.evaluation.quant_artifacts import HubArtifactListing
 from validator.evaluation.quant_artifacts import artifact_bytes_from_hub
 from validator.evaluation.quant_artifacts import artifact_listing_from_hub
+from validator.evaluation.quant_mlx import MlxBase
+from validator.evaluation.quant_mlx import expected_mlx_base_for
+from validator.evaluation.quant_mlx import mlx_submission_failure
 from validator.evaluation.quant_structure import MixedBase
 from validator.evaluation.quant_structure import StructuralCheckUnavailable
 from validator.evaluation.quant_structure import TensorSet
@@ -632,6 +640,31 @@ async def _read_hub_with_retries(read: Callable[[], Awaitable[T]], what: str) ->
     raise AssertionError("unreachable")
 
 
+class _StructuralCheck(NamedTuple):
+    """A fixed-track kind's pre-check: what a base model holds its entrants to, and why a repo fails it (None: passes)."""
+
+    expected: Callable[[str, QuantTaskSpec], Awaitable[TensorSet | MixedBase | MlxBase]]
+    failure: Callable[[str, Any, QuantTaskSpec], Awaitable[str | None]]
+
+
+# The structural pre-check of each fixed-track kind, run on hub metadata before any GPU is spent. A new kind adds its
+# entry. The functions are looked up when called, so each stays replaceable on this module.
+_STRUCTURAL_CHECKS: dict[QuantKind, _StructuralCheck] = {
+    QuantKind.FIXED: _StructuralCheck(
+        expected=lambda model, spec: expected_tensor_set_for(model, spec),
+        failure=lambda repo, expected, spec: fixed_submission_failure(repo, expected),
+    ),
+    QuantKind.MIXED: _StructuralCheck(
+        expected=lambda model, spec: expected_tensor_set_for(model, spec),
+        failure=lambda repo, expected, spec: mixed_submission_failure(repo, expected, spec),
+    ),
+    QuantKind.MLX: _StructuralCheck(
+        expected=lambda model, spec: expected_mlx_base_for(model, spec),
+        failure=lambda repo, expected, spec: mlx_submission_failure(repo, expected, spec),
+    ),
+}
+
+
 async def _structurally_checked_repos(
     task: AnyTypeRawTask,
     repos: list[str],
@@ -645,7 +678,8 @@ async def _structurally_checked_repos(
     been dispatched yet); it is never a scored fail. A repo's reference is its reference_models entry (its own
     model on an own-model task), else the entrants' common input.
     """
-    expected_by_model: dict[str, TensorSet | MixedBase] = {}
+    check = _STRUCTURAL_CHECKS[quant_kind_of(task.quant_spec)]
+    expected_by_model: dict[str, TensorSet | MixedBase | MlxBase] = {}
     unsupported: dict[str, str] = {}
     passing = []
     for repo in repos:
@@ -653,7 +687,7 @@ async def _structurally_checked_repos(
         if reference_model not in expected_by_model and reference_model not in unsupported:
             try:
                 expected_by_model[reference_model] = await _read_hub_with_retries(
-                    lambda: expected_tensor_set_for(reference_model, task.quant_spec),
+                    lambda: check.expected(reference_model, task.quant_spec),
                     f"base {reference_model} (task {task.task_id})",
                 )
             except ValueError as e:
@@ -665,10 +699,7 @@ async def _structurally_checked_repos(
             results[repo] = EvaluationInfraError(f"structural check cannot run: unsupported base {reference_model}: {reason}")
             continue
         expected = expected_by_model[reference_model]
-        if isinstance(expected, MixedBase):
-            failure = await _read_hub_with_retries(lambda: mixed_submission_failure(repo, expected, task.quant_spec), repo)
-        else:
-            failure = await _read_hub_with_retries(lambda: fixed_submission_failure(repo, expected), repo)
+        failure = await _read_hub_with_retries(lambda: check.failure(repo, expected, task.quant_spec), repo)
         if failure is None:
             passing.append(repo)
         else:
