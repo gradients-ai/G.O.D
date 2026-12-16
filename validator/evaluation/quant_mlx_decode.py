@@ -1,15 +1,16 @@
 """MLX decode: turn an MLX affine checkpoint into the bf16 model it stands for, so the fixed-task loss path can score it.
 
 The evaluator has no MLX runtime. It downloads the upload, repeats the layout check on the files it actually got
-(quant_mlx.mlx_layout_failure), and rebuilds every quantised weight exactly as MLX reads it:
+(quant_mlx.mlx_layout_failure), and rebuilds every quantised weight as MLX reads it:
 
     w[row, j] = scales[row, j // group_size] * q[row, j] + biases[row, j // group_size]
 
-q is unpacked from the uint32 `weight` as MLX packs it: each row is one little-endian bitstream, value j in bits
-[j * bits, (j + 1) * bits), so a 3-bit value can straddle two words. The product is taken in float32 and stored bf16, the
-dtype every compression task is scored in. Tensors stored float are cast to bf16. The result is a model directory under
-the input model's own config and tokenizer (as a decoded freeform model is), which vLLM scores like any bf16 model: the
-same rows, the same engine and the same loss as every other task, pre-tokenised general rows included.
+q is unpacked from the uint32 `weight` as MLX packs it: each row is one little-endian bitstream, value j in bits [j *
+bits, (j + 1) * bits), so a 3-bit value can straddle two words. The product is taken in float32 and stored bf16 (so it
+can differ from MLX's own dequantize by one rounding step), the dtype every compression task is scored in. Tensors
+stored float are cast to bf16. The result is a model directory under the input model's own config and tokenizer (as a
+decoded freeform model is), which vLLM scores like any bf16 model: the same rows, the same engine and the same loss as
+every other task, pre-tokenised general rows included.
 
 Runs in the quant evaluator image (torch, safetensors); imported only when an MLX repo is scored.
 """
@@ -18,6 +19,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from huggingface_hub import HfApi
@@ -80,7 +82,11 @@ def unpack_mlx_weight(packed: torch.Tensor, bits: int, in_features: int) -> torc
 
 
 def dequantise_mlx_weight(packed: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor, spec: QuantMlxSpec) -> torch.Tensor:
-    """The bf16 weight [out, in] an MLX layer stands for: scales * q + biases per group, computed in float32."""
+    """The bf16 weight [out, in] an MLX layer stands for: scales * q + biases per group.
+
+    Computed in float32 and rounded to bf16 once, so it can differ from MLX's own dequantize (in the stored dtype) by a
+    rounding step (1 bf16 ulp on the GPU test of all 9 formats).
+    """
     out_features, groups = scales.shape
     in_features = groups * spec.group_size
     scales, biases = scales.to(torch.float32), biases.to(torch.float32)
@@ -203,12 +209,24 @@ def _numel(shape: list[int]) -> int:
     return count
 
 
-def _upload_files(repo: str, token: str | None) -> dict[str, int]:
-    """The size of each top-level safetensors file of the repo. Only these (and config.json) are downloaded."""
+class UploadListing(NamedTuple):
+    """What the evaluator downloads of a miner repo: its top-level safetensors sizes, at one pinned commit."""
+
+    files: dict[str, int]
+    revision: str | None
+
+
+def _upload_files(repo: str, token: str | None) -> UploadListing:
+    """The size of each top-level safetensors file of the repo, and the commit they were read at.
+
+    Only these (and config.json) are downloaded, from that commit, so a push after this listing cannot add bytes.
+    """
     info = HfApi(token=token).model_info(repo, files_metadata=True)
     files: dict[str, int] = {}
     for sibling in info.siblings or []:
         name = sibling.rfilename
+        if name == CONFIG_FILENAME and sibling.size is not None and sibling.size > vcst.QUANT_CONFIG_MAX_BYTES:
+            raise MlxSubmissionInvalid(f"{CONFIG_FILENAME} is over the {vcst.QUANT_CONFIG_MAX_BYTES} byte cap")
         if "/" in name or not name.endswith(SAFETENSORS_SUFFIX):
             continue
         if not SHARD_NAME.fullmatch(name):
@@ -218,7 +236,7 @@ def _upload_files(repo: str, token: str | None) -> dict[str, int]:
         files[name] = sibling.size
     if not files:
         raise MlxSubmissionInvalid("no safetensors weights")
-    return files
+    return UploadListing(files=files, revision=getattr(info, "sha", None))
 
 
 def _load_local_config(directory: Path) -> object:
@@ -244,10 +262,12 @@ def materialise_mlx_model(
     base_tensors = fetch_tensor_set(original_model, token)
     base = expected_mlx_base(base_tensors, fetch_model_config(original_model, token), spec)
     upload, cap = _upload_files(repo, token), mlx_max_upload_bytes(base_tensors)
-    size = sum(upload.values())
+    size = sum(upload.files.values())
     if size > cap:
         raise MlxSubmissionInvalid(f"safetensors files hold {size} bytes, over the {cap} a {spec.name} checkpoint can need")
-    snapshot_download(repo, local_dir=download_dir, allow_patterns=[*upload, CONFIG_FILENAME], token=token)
+    snapshot_download(
+        repo, local_dir=download_dir, revision=upload.revision, allow_patterns=[*upload.files, CONFIG_FILENAME], token=token
+    )
     files = local_tensor_files(download_dir)
     failure = mlx_layout_failure(local_tensor_set(files), _load_local_config(download_dir), base, spec)
     if failure is not None:

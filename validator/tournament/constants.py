@@ -522,6 +522,8 @@ def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOptio
 
 # The kinds the draw picks from and what each can be drawn as: (named format, bit width). Plain data: a new kind is one
 # entry here (with the date its tournaments start), nothing else in the draw changes. free has one option with no width.
+# The draw is recomputed from these lists (replacements included), so adding, removing or reordering a kind's options
+# changes the draws of running tournaments: do it only between tournaments (a test pins the lists).
 # A mixed-precision budget is a width of its own (mixed 3.0 does not use up 3-bit).
 QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
     QuantDrawKind(kind=QuantKind.FREE, options=(QuantKindOption(),), effective_from=QUANT_KIND_DRAW_EFFECTIVE_FROM),

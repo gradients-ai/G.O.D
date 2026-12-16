@@ -165,7 +165,8 @@ def check_mlx_submission(actual: TensorSet, base: MlxBase, spec: QuantMlxSpec) -
         if failure is not None:
             problems.append(f"{prefix} {failure}")
     for prefix in base.unused:
-        # A tied base's head is never read, but what is stored must still be a float or a packed tensor of this format.
+        # A tied base's head is never read (the decode drops it; the upload byte cap bounds it). Only a partly packed
+        # head (scales or biases without the rest) is rejected; its shapes and dtypes are not checked.
         tensors = layers[prefix]
         if _is_stored_quantised(tensors) and set(tensors) != set(MLX_QUANTISED_SUFFIXES):
             problems.append(f"{prefix} is {_described(tensors)}")
