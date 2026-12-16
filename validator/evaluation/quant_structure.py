@@ -81,17 +81,31 @@ def fetch_tensor_set(repo: str, token: str | None = HUGGINGFACE_TOKEN) -> Tensor
     )
 
 
+def _check_config_size(size: int | None) -> None:
+    if size is None:
+        raise StructuralMismatch(f"{CONFIG_FILENAME} is not a file")
+    if size > vcst.QUANT_CONFIG_MAX_BYTES:
+        raise StructuralMismatch(f"{CONFIG_FILENAME} is {size} bytes, over the {vcst.QUANT_CONFIG_MAX_BYTES} byte cap")
+
+
 def fetch_model_config(repo: str, token: str | None = HUGGINGFACE_TOKEN) -> dict:
-    """The repo's parsed config.json. StructuralMismatch when the repo has none or it is not JSON."""
+    """The repo's parsed config.json. StructuralMismatch when the repo has none, it is over QUANT_CONFIG_MAX_BYTES or it
+    is not JSON. The size is read from the hub before downloading, so an oversized file never reaches the disk."""
+    try:
+        listed = HfApi(token=token).get_paths_info(repo, [CONFIG_FILENAME])
+    except Exception as e:
+        raise StructuralCheckUnavailable(f"could not read the {CONFIG_FILENAME} size for {repo}: {e}") from e
+    if not listed:
+        raise StructuralMismatch(f"no {CONFIG_FILENAME}")
+    _check_config_size(getattr(listed[0], "size", None))
     try:
         path = hf_hub_download(repo, CONFIG_FILENAME, token=token)
     except EntryNotFoundError as e:
         raise StructuralMismatch(f"no {CONFIG_FILENAME}") from e
     except Exception as e:
         raise StructuralCheckUnavailable(f"could not download {CONFIG_FILENAME} for {repo}: {e}") from e
-    size = os.path.getsize(path)
-    if size > vcst.QUANT_CONFIG_MAX_BYTES:
-        raise StructuralMismatch(f"{CONFIG_FILENAME} is {size} bytes, over the {vcst.QUANT_CONFIG_MAX_BYTES} byte cap")
+    # Checked again: the file can change between the size read and the download.
+    _check_config_size(os.path.getsize(path))
     with open(path) as f:
         try:
             return json.load(f)
@@ -368,9 +382,12 @@ async def mixed_submission_failure(
     failure, layout = check_mixed_submission(actual, base, spec)
     if failure is not None:
         return failure
-    failure, config_formats = await asyncio.to_thread(
-        mixed_layer_formats_bounded, config, spec, list(base.linear), vcst.QUANT_CONFIG_RESOLVE_TIMEOUT_S
-    )
+    try:
+        failure, config_formats = await asyncio.to_thread(
+            mixed_layer_formats_bounded, config, spec, list(base.linear), vcst.QUANT_CONFIG_RESOLVE_TIMEOUT_S
+        )
+    except OSError as e:
+        raise StructuralCheckUnavailable(f"could not start the config target resolver for {repo}: {e}") from e
     if failure is None:
         failure = mixed_config_mismatch(config_formats, layout.layer_formats)
     return None if failure is None else f"structural: quantization_config: {failure}"[:STRUCTURAL_FAILURE_MAX_CHARS]

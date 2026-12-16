@@ -12,7 +12,8 @@ from validator.tournament.models import QuantSourceSlot
 
 
 # The freeform slots a quant tournament creates a task for. Written out, never derived: the draw picks by position, so
-# adding or reordering a slot here would change the budget of tasks in running tournaments. Add new slots at the end.
+# adding, removing or reordering a slot here changes the budgets of every tournament id's draw, so ship such a change
+# only where no running tournament has drawn budgets under the old tuple. Add new slots at the end.
 FREEFORM_BUDGET_SLOTS: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.R3,
     QuantSourceSlot.BOSS_R2_FREEFORM,
