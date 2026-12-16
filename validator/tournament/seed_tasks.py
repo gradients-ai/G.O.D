@@ -4,9 +4,9 @@ See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_
 text_r2 and text_r3 and the continuous-SFT task. Rounds 1 and 2 play text_r1 and text_r2; the boss round plays text_r3 and
 the continuous task. The text boss trains them upfront: their models are what the compression tournament compresses.
 Round 3's GRPO task is not a seed (the round creates it and the boss trains it there with the miners: task_creator). A
-quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (R1 fixed mixed precision, R2 fixed,
-R3 freeform on the text boss's text_r1, text_r2 and text_r3 models) and the four boss-round
-compressions (the R2 model freeform, the R3 model fixed, the continuous model freeform and fixed). A quant seed is a new
+quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (on the text boss's text_r1, text_r2
+and text_r3 models) and the four boss-round compressions (one of the R2 model, one of the R3 model, two of the continuous
+model). Each one's kind (free, fixed, mixed precision or MLX) is drawn per tournament (quant_kind_draw.py). A quant seed is a new
 chained quant task on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has
 landed, then prepped. It is not trained until its round attaches it (the orchestrator holds it while
 seeds_sql.is_unattached_quant_seed), so the quant boss trains each entry with the round's miners, in round order. Each seed is an
@@ -85,8 +85,7 @@ from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
-from validator.tournament.quant_nats_budget import slot_nats_budget
-from validator.tournament.task_creator import quant_slot_format
+from validator.tournament.quant_kind_draw import tournament_slot_draw
 from validator.tournament.task_creator import swap_seed_task_registration
 
 
@@ -387,8 +386,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     The compressions of the round-1, round-2 and round-3 models copy the text task's data at release
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
     read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
-    boss budget. A fixed slot takes its format from the tournament's draw sequence (quant_slot_format). A freeform role takes its slot's budget
-    (slot_nats_budget).
+    boss budget. The slot's kind (and so the task type), format and nats budget come from the tournament's kind draw
+    (quant_kind_draw.tournament_slot_draw).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -396,7 +395,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     if upstream is None:
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
-    quant_format = quant_slot_format(tournament_id, slot) if spec.task_type == TaskType.QUANTFIXEDTASK else None
+    draw = await tournament_slot_draw(tournament_id, slot, config)
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")
@@ -405,23 +404,23 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} has no continuous chunk record")
         return await create_chained_continuous_quant_task(
             config,
-            spec.task_type,
+            draw.task_type,
             upstream,
-            quant_format=quant_format,
+            quant_format=draw.quant_format,
             train_index=chunk.train_index,
             tournament_id=tournament_id,
-            nats_budget=slot_nats_budget(tournament_id, slot),
+            nats_budget=draw.nats_budget,
         )
     if not isinstance(upstream, InstructTextRawTask):
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not an instruct task")
     return await create_chained_quant_task(
         config,
-        spec.task_type,
+        draw.task_type,
         upstream,
-        quant_format=quant_format,
+        quant_format=draw.quant_format,
         boss=not is_round_role,
         tournament_id=tournament_id,
-        nats_budget=slot_nats_budget(tournament_id, slot),
+        nats_budget=draw.nats_budget,
     )
 
 

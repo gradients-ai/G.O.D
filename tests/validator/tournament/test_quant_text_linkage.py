@@ -58,6 +58,7 @@ from validator.tasks.synthetics import scheduler
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
+from validator.tournament import quant_kind_draw
 from validator.tournament import quant_sources
 from validator.tournament import seed_tasks
 from validator.tournament import task_creator
@@ -479,11 +480,11 @@ class TestSlotTable:
             LAUNCH_QUANT_FORMATS
         )  # one pass covers a tournament
         for index in range(200):
-            formats = [task_creator.quant_slot_format(f"t{index}", slot) for slot in fixed]
+            formats = [quant_kind_draw.legacy_slot_format(f"t{index}", slot) for slot in fixed]
             assert len(set(formats)) == len(fixed)
 
     def test_round_one_is_always_mixed_and_draws_every_budget(self):
-        counts = Counter(task_creator.quant_slot_format(f"tourn_{index}", QuantSourceSlot.R1) for index in range(3000))
+        counts = Counter(quant_kind_draw.legacy_slot_format(f"tourn_{index}", QuantSourceSlot.R1) for index in range(3000))
         assert set(counts) == set(QuantMixedFormat)
         for count in counts.values():
             assert abs(count - 1000) < 100
@@ -493,7 +494,7 @@ class TestSlotTable:
         for index in range(2000):
             tournament_id = f"tourn_{index}"
             formats = [
-                task_creator.quant_slot_format(tournament_id, slot)
+                quant_kind_draw.legacy_slot_format(tournament_id, slot)
                 for slot in (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED)
             ]
             assert all(isinstance(quant_format, QuantFormat) for quant_format in formats)
@@ -508,14 +509,14 @@ class TestSlotTable:
         mixed = 0
         for index in range(2000):
             tournament_id = f"tourn_{index}"
-            quant_format = task_creator.quant_slot_format(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
-            assert quant_format == task_creator.quant_slot_format(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+            quant_format = quant_kind_draw.legacy_slot_format(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+            assert quant_format == quant_kind_draw.legacy_slot_format(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
             if isinstance(quant_format, QuantMixedFormat):
                 mixed += 1
-                assert quant_format != task_creator.quant_slot_format(tournament_id, QuantSourceSlot.R1)
+                assert quant_format != quant_kind_draw.legacy_slot_format(tournament_id, QuantSourceSlot.R1)
             else:
                 others = [
-                    task_creator.quant_slot_format(tournament_id, slot)
+                    quant_kind_draw.legacy_slot_format(tournament_id, slot)
                     for slot in (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED)
                 ]
                 assert quant_format not in others
@@ -1294,12 +1295,12 @@ class TestCompressionSeeds:
             assert boss is False and upstream.task_id == qw.text_task(spec.input_role).task_id  # the miner-round budget
             slot = QUANT_SLOT_BY_SEED_ROLE[role]
             fixed = role in (SeedRole.QUANT_R1, SeedRole.QUANT_R2)
-            assert fmt == (task_creator.quant_slot_format(QUANT_TID, slot) if fixed else None)
+            assert fmt == (quant_kind_draw.legacy_slot_format(QUANT_TID, slot) if fixed else None)
         for role in (SeedRole.BOSS_R2_FREEFORM, SeedRole.BOSS_R3_FIXED):
             upstream, fmt, boss = by_task[seeds[role].task_id]
             assert boss is True
             assert (fmt is not None) == (role == SeedRole.BOSS_R3_FIXED)
-            assert fmt is None or fmt == task_creator.quant_slot_format(QUANT_TID, QuantSourceSlot.BOSS_R3_FIXED)
+            assert fmt is None or fmt == quant_kind_draw.legacy_slot_format(QUANT_TID, QuantSourceSlot.BOSS_R3_FIXED)
         assert by_task[seeds[SeedRole.BOSS_R2_FREEFORM].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R2).task_id
         assert by_task[seeds[SeedRole.BOSS_R3_FIXED].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R3).task_id
 
