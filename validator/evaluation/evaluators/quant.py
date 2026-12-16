@@ -179,12 +179,22 @@ def check_gpu(
 
 def load_hub_config(repo: str) -> object:
     """The repo's parsed config.json. ValueError (a scored fail for a submission) when it is over QUANT_CONFIG_MAX_BYTES:
-    the size is checked before the file is read, so a huge one never reaches json.loads or the config resolver."""
-    path = Path(hf_hub_download(repo, "config.json", token=os.environ.get("HUGGINGFACE_TOKEN")))
-    size = path.stat().st_size
+    the size is read from the hub before downloading and checked again after, so a huge file never reaches the disk,
+    json.loads or the config resolver. A repo without config.json is left to the download, which raises for it."""
+    token = os.environ.get("HUGGINGFACE_TOKEN")
+    listed = HfApi(token=token).get_paths_info(repo, ["config.json"])
+    if listed:
+        _check_config_size(getattr(listed[0], "size", None))
+    path = Path(hf_hub_download(repo, "config.json", token=token))
+    _check_config_size(path.stat().st_size)
+    return json.loads(path.read_text())
+
+
+def _check_config_size(size: int | None) -> None:
+    if size is None:
+        raise ValueError("config.json is not a file")
     if size > vcst.QUANT_CONFIG_MAX_BYTES:
         raise ValueError(f"config.json is {size} bytes, over the {vcst.QUANT_CONFIG_MAX_BYTES} byte cap")
-    return json.loads(path.read_text())
 
 
 class FixedConfigCheck(BaseModel):
@@ -206,7 +216,7 @@ def _config_failure(
     except LocalEntryNotFoundError:
         # The hub was unreachable and nothing is cached: an outage, not the miner's fault.
         raise
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:  # RecursionError: JSON nested too deep to parse
         if is_infra_error(e):
             # A timeout, a transport drop, a 5xx or a 429 reading the file says nothing about the submission.
             raise

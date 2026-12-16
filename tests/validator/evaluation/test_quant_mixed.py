@@ -1,6 +1,8 @@
 """Mixed precision on the fixed track: the spec, the bits count, the shard-header check and the config.json resolution."""
 
 import json
+import multiprocessing
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +15,7 @@ from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantMixedSpec
 from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import quant_format_of
+from validator.evaluation import quant_config_check
 from validator.evaluation import quant_structure
 from validator.evaluation.quant_config_check import mixed_config_mismatch
 from validator.evaluation.quant_config_check import mixed_layer_formats
@@ -293,6 +296,15 @@ def test_two_linear_defaults_fail():
             "config_groups.group_0.targets pattern 're:a{99999999999999999999}' does not compile",
         ),
         (_group(["Linear"] * 513, 4), "config_groups.group_0.targets has over 512 entries"),
+        (_group(["re:(a|ab)*"], 4), "config_groups.group_0.targets pattern 're:(a|ab)*' repeats a group"),
+        (_group(["re:([a-z_.0-9]+)+!"], 4), "config_groups.group_0.targets pattern 're:([a-z_.0-9]+)+!' repeats a group"),
+        (
+            _group(["re:(?=.*qkv_proj)((([a-z_.0-9])+)+)+!"], 4),
+            "config_groups.group_0.targets pattern 're:(?=.*qkv_proj)((([a-z_.0-9])+)+)+!' uses assert",
+        ),
+        (_group(["re:(?<!x)q_proj"], 4), "config_groups.group_0.targets pattern 're:(?<!x)q_proj' uses assert_not"),
+        (_group(["re:(?P<a>q)(?P=a)"], 4), "config_groups.group_0.targets pattern 're:(?P<a>q)(?P=a)' uses groupref"),
+        (_group(["re:.*.*.*.*q"], 4), "config_groups.group_0.targets pattern 're:.*.*.*.*q' has 4 repeats (at most 3)"),
         (
             {**_group(["Linear"], 4), "input_activations": {"num_bits": 8}},
             "config_groups.group_0.input_activations must be null for W4A16-sym-g128",
@@ -302,6 +314,20 @@ def test_two_linear_defaults_fail():
 def test_a_bad_group_fails(group, expected):
     failure = quant_config_failure(_config(group), MIXED_3_0)
     assert failure is not None and failure.startswith(expected)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "re:.*mlp\\.down_proj$",
+        "re:model\\.layers\\.([0-9]|1[0-5])\\.mlp\\..*",
+        "re:.*\\.(q|k|v)_proj$",
+        "re:[^.]+\\.layers\\.\\d+\\.self_attn\\..*?",
+        "re:(?i)model.*",
+    ],
+)
+def test_ordinary_patterns_are_allowed(pattern):
+    assert quant_config_failure(_config(_group([pattern], 4), _group(["Linear"], 2)), MIXED_3_0) is None
 
 
 def test_an_unknown_bare_target_fails():
@@ -327,13 +353,49 @@ def test_the_bounded_resolution_matches_the_direct_one():
     assert mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 10) == mixed_layer_formats(config, MIXED_3_0, MODULES)
 
 
-def test_a_backtracking_pattern_times_out_as_a_fail():
-    config = _config(_group(["re:([a-z_.0-9]+)+!"], 4), _group(["Linear"], 2))
-    failure, formats = mixed_layer_formats_bounded(config, MIXED_3_0, [m * 3 for m in MODULES], 0.5)
+def test_a_slow_resolution_times_out_as_a_fail(monkeypatch):
+    """The allowed pattern subset cannot backtrack badly; the timeout is the second guard, tested with a stand-in."""
+    monkeypatch.setattr(quant_config_check, "mixed_layer_formats", lambda *args: time.sleep(30))
+    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
+    failure, formats = mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 0.5)
     assert failure == "config targets took over 0.5s to resolve" and formats == {}
 
 
-def test_an_oversized_config_is_a_scored_fail(monkeypatch, tmp_path):
+def test_a_failed_fork_is_raised_not_scored(monkeypatch):
+    def no_fork(self):
+        raise OSError("Resource temporarily unavailable")
+
+    monkeypatch.setattr(multiprocessing.get_context("fork").Process, "start", no_fork)
+    config = _config(_group(["re:.*mlp\\.down_proj$"], 4), _group(["Linear"], 2))
+    with pytest.raises(OSError):
+        mixed_layer_formats_bounded(config, MIXED_3_0, MODULES, 5)
+
+
+def _hub_lists_config(monkeypatch, size):
+    """quant_structure.HfApi listing config.json at size bytes (no listing when size is None)."""
+    listed = [] if size is None else [SimpleNamespace(size=size)]
+    monkeypatch.setattr(quant_structure, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=lambda repo, paths: listed))
+
+
+def test_an_oversized_config_fails_before_the_download(monkeypatch):
+    _hub_lists_config(monkeypatch, quant_structure.vcst.QUANT_CONFIG_MAX_BYTES + 1)
+
+    def download(*args, **kwargs):
+        raise AssertionError("downloaded an oversized config.json")
+
+    monkeypatch.setattr(quant_structure, "hf_hub_download", download)
+    with pytest.raises(quant_structure.StructuralMismatch, match="over the"):
+        quant_structure.fetch_model_config("org/repo")
+
+
+def test_a_repo_without_config_is_a_scored_fail(monkeypatch):
+    _hub_lists_config(monkeypatch, None)
+    with pytest.raises(quant_structure.StructuralMismatch, match="no config.json"):
+        quant_structure.fetch_model_config("org/repo")
+
+
+def test_a_config_that_grew_after_the_size_read_is_a_scored_fail(monkeypatch, tmp_path):
+    _hub_lists_config(monkeypatch, 2)
     path = tmp_path / "config.json"
     path.write_text(" " * (quant_structure.vcst.QUANT_CONFIG_MAX_BYTES + 1) + "{}")
     monkeypatch.setattr(quant_structure, "hf_hub_download", lambda repo, name, token=None: str(path))
@@ -342,6 +404,7 @@ def test_an_oversized_config_is_a_scored_fail(monkeypatch, tmp_path):
 
 
 def test_a_deeply_nested_config_is_a_scored_fail(monkeypatch, tmp_path):
+    _hub_lists_config(monkeypatch, 2)
     path = tmp_path / "config.json"
     path.write_text("[" * 200_000 + "]" * 200_000)
     monkeypatch.setattr(quant_structure, "hf_hub_download", lambda repo, name, token=None: str(path))
