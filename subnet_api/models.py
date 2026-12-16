@@ -292,6 +292,11 @@ class TournamentTaskScorePublic(PublicModel):
     penalty_curvature_nats: float | None = None
     allowed_pass_rate_drop: float | None = None
     pass_rate_test_confidence: float | None = None
+    # A general compression task only: the corpus of the train rows and half the eval rows, the second corpus of the
+    # other half, and each scored entry's perplexity, exp(test loss), by hotkey. None on other tasks.
+    general_primary_corpus: str | None = None
+    general_secondary_corpus: str | None = None
+    perplexities: dict[str, float] | None = None
 
 
 class TournamentRoundPublic(PublicModel):
