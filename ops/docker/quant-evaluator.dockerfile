@@ -11,7 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
     && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/build-venv
 COPY ops/docker/requirements/quant-evaluator-llama-cpp.txt /tmp/llama-cpp.txt
-RUN CMAKE_ARGS="-DGGML_CUDA=on -DGGML_NATIVE=off" /opt/build-venv/bin/pip wheel --no-cache-dir --no-deps --no-binary llama-cpp-python \
+# Only the GPU generations the evaluator can be scheduled on (A100, L40S, H100, B200): llama.cpp's default list compiles
+# every kernel for about ten architectures, mostly one file at a time, which is very slow. CMAKE_BUILD_PARALLEL_LEVEL uses every
+# core of the build host.
+RUN CMAKE_ARGS="-DGGML_CUDA=on -DGGML_NATIVE=off -DCMAKE_CUDA_ARCHITECTURES=80;89;90;100" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+    /opt/build-venv/bin/pip wheel --no-cache-dir --no-deps --no-binary llama-cpp-python \
         --require-hashes -r /tmp/llama-cpp.txt -w /wheels
 
 # CUDA 13.0 user space to match torch 2.13.0+cu130 and humming-kernels[cu13]. The base image is
