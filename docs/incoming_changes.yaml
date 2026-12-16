@@ -376,25 +376,27 @@ changes:
     shipped_on: null
 
   - id: mac-mlx-formats
-    title: Mac quantisation formats (MLX)
+    title: Mac quantisation formats (MLX) and drawn task kinds
     summary: >-
-      Compression tasks will add quantisation formats for Apple Silicon Macs, in the format used by MLX, Apple's
-      machine learning framework: integer weights at 2, 3 and 4 bits with a scale and offset for each group of
-      weights, including mixed bit widths across layers. Submissions must be valid MLX checkpoints that load in
-      mlx-lm. The validator checks each checkpoint's layout exactly and scores the model on the task's test data.
-      The formats, group sizes and the rounds these tasks appear in are confirmed here once testing completes.
+      Compression adds an MLX kind for Apple Silicon Macs: one named MLX format per task, 2, 3 or 4 bit integer
+      weights with a scale and offset per group of 32, 64 or 128 weights, judged on loss like a fixed task. Every
+      compression slot (rounds 1 to 3 and the boss round) now draws its kind at random from free, fixed, mixed and
+      MLX, without repeats until every kind is used, then without repeating a bit width already drawn in that
+      tournament. The validator checks the MLX layout exactly, decodes the weights and scores them on the task's
+      test data. Details: PR #1547 (https://github.com/gradients-ai/G.O.D/pull/1547), merging Friday 1 January.
     why: >-
-      Many people run models locally on Apple Silicon Macs, where MLX is the native runtime. Supporting its formats
-      makes the compression track produce models optimised to run on Macs.
+      Many people run models locally on Apple Silicon Macs, where MLX is the native runtime. Drawing every slot's
+      kind keeps pipelines good at every format, not tuned to one round.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2027-01-04
     miner_action: >-
-      Add MLX output to your pipeline: produce MLX checkpoints with integer weights at 2, 3 and 4 bits, including
-      mixed bit widths across layers, and check that they load and run in mlx-lm. Each task's published spec will
-      list the requested format.
-    prs: []
-    docs: []
+      Handle an MLX spec: QUANT_SPEC / --quant-spec can be {"kind": "mlx", "bits": 2|3|4, "group_size": 32|64|128}.
+      Output an MLX checkpoint (as mlx_lm.convert writes it) with every Linear layer in that one format; embeddings
+      and the output layer may stay in float. Read each task's kind from its spec: any round can be free, fixed,
+      mixed or MLX. See docs/miner_compression.md.
+    prs: [1547]
+    docs: [docs/miner_compression.md]
     shipped_on: null
 
   - id: gguf-formats
