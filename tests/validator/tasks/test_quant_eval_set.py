@@ -306,3 +306,69 @@ class TestQuantEvalMaxSequenceLen:
         assert len(build.examples) == 1
         assert build.n_skipped_long == 1
         assert all(len(example.input_ids) + 1 <= 12 for example in build.examples)
+
+
+# --- raw text (general compression tasks): fixed-length windows -----------------------------------------------------
+
+RAW = InstructTextDatasetType(field_instruction="text", field_output=None)
+WINDOW = 16
+
+
+def test_is_raw_text_only_for_an_instruct_type_with_a_text_column_and_no_output():
+    from core.models.dataset_models import is_raw_text
+
+    assert is_raw_text(RAW)
+    assert not is_raw_text(INSTRUCT)
+    assert not is_raw_text(InstructTextDatasetType())
+    assert not is_raw_text(CHAT)
+
+
+def test_raw_text_window_is_exact_bos_first_no_eos_and_fully_supervised():
+    text = "abcdefghijklmnopqrstuvwxyz"
+    build = build_quant_eval_set([{"text": text}], RAW, FakeTokenizer(), MAX_LEN, raw_text_window=WINDOW)
+    (example,) = build.examples
+    assert example.input_ids == [BOS] + _ids(text[: WINDOW - 1])
+    assert example.labels == example.input_ids
+    assert EOS not in example.input_ids
+
+
+def test_raw_text_without_a_bos_token_takes_window_text_tokens():
+    tokenizer = FakeTokenizer()
+    tokenizer.bos_token_id = None
+    text = "abcdefghijklmnopqrstuvwxyz"
+    (example,) = build_quant_eval_set([{"text": text}], RAW, tokenizer, MAX_LEN, raw_text_window=WINDOW).examples
+    assert example.input_ids == _ids(text[:WINDOW])
+
+
+def test_raw_text_short_and_empty_rows_are_skipped_never_padded():
+    rows = [{"text": "a" * (WINDOW - 2)}, {"text": ""}, {"other": "x" * 50}, {"text": "b" * (WINDOW - 1)}]
+    build = build_quant_eval_set(rows, RAW, FakeTokenizer(), MAX_LEN, raw_text_window=WINDOW)
+    assert [len(example.input_ids) for example in build.examples] == [WINDOW]
+    assert (build.n_skipped_short, build.n_skipped_empty, build.n_skipped_long) == (1, 2, 0)
+
+
+def test_raw_text_needs_a_window_within_the_sequence_limit():
+    for window in (None, 1, MAX_LEN + 1):
+        with pytest.raises(ValueError, match="window"):
+            build_quant_eval_set([{"text": "abc"}], RAW, FakeTokenizer(), MAX_LEN, raw_text_window=window)
+
+
+def test_raw_text_row_mean_equals_token_mean_so_exp_loss_is_perplexity():
+    from validator.evaluation.quant_loss import example_loss
+
+    rows = [{"text": chr(ord("a") + i) * 40} for i in range(5)]
+    examples = build_quant_eval_set(rows, RAW, FakeTokenizer(), MAX_LEN, raw_text_window=WINDOW).examples
+    logprobs = [[-0.1 * (i + 1) * (t % 3 + 1) for t in range(WINDOW)] for i in range(len(examples))]
+    losses = [example_loss(lp, example.labels) for lp, example in zip(logprobs, examples)]
+    assert {loss.n_tokens for loss in losses} == {WINDOW - 1}
+    row_mean = sum(loss.loss for loss in losses) / len(losses)
+    token_mean = -sum(sum(lp[1:]) for lp in logprobs) / (len(examples) * (WINDOW - 1))
+    assert row_mean == pytest.approx(token_mean)
+
+
+def test_an_instruct_type_with_an_output_column_is_not_windowed():
+    rows = [{"instruct": "hello", "output": "world"}]
+    plain = build_quant_eval_set(rows, INSTRUCT, FakeTokenizer(), MAX_LEN)
+    with_window = build_quant_eval_set(rows, INSTRUCT, FakeTokenizer(), MAX_LEN, raw_text_window=WINDOW)
+    assert plain == with_window
+    assert plain.examples[0].labels[0] == IGNORE_INDEX
