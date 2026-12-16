@@ -1333,8 +1333,9 @@ async def create_general_quant_task(
 
     ds is a general-quant label (general_corpus.GeneralQuantDs): prep draws the train rows and the test and calibration
     windows from it, so nothing is fetched or stored here. The task is PENDING from creation (it waits for no model) and
-    its rows are raw text (GENERAL_DATASET_TYPE). Hours are the flat budget for the model's size; prep resizes them from
-    the task's own stats. model_params_count is the listed size of the model, so hours and the GPU tier need no hub lookup.
+    its rows are web text split into instruct rows (GENERAL_TRAIN_DATASET_TYPE). Hours are the flat budget for the
+    model's size; prep resizes them from the task's own stats. model_params_count is the listed size of the model, so
+    hours and the GPU tier need no hub lookup.
     The format is drawn by the caller; a freeform task takes the tournament's unit and nats_budget
     like any other.
     """
@@ -1343,7 +1344,7 @@ async def create_general_quant_task(
         task_type,
         model_id=model_id,
         ds=ds,
-        dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
+        dataset_type=general_corpus.GENERAL_TRAIN_DATASET_TYPE.model_copy(),
         hours_to_complete=_quant_creation_hours(task_type, model_id, boss),
         quant_spec=quant_spec,
         model_params_count=model_params_count,
@@ -1363,7 +1364,7 @@ async def recreate_general_quant_task(config: Config, task: QuantFixedRawTask | 
         task.task_type,
         model_id=task.model_id,
         ds=ds,
-        dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
+        dataset_type=general_corpus.GENERAL_TRAIN_DATASET_TYPE.model_copy(),
         hours_to_complete=task.hours_to_complete,
         quant_spec=getattr(task, "quant_spec", None),
         bar_cap=getattr(task, "bar_cap", QUANT_BAR_CAP),
