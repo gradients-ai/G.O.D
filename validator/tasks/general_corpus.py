@@ -4,10 +4,9 @@ A general task trains on raw text from one general corpus (the primary) and is s
 from held-out documents of the primary and half from a second corpus (the secondary) the entrant gets no train rows
 from. Calibration rows are split the same way.
 
-Which shards and documents a task gets is decided by HMAC-SHA256 under a validator secret, keyed by tournament, slot
-and attempt. Everything else the key is made of is public (the task carries it), so without the secret a miner who
-holds the corpora could rebuild the test set; with it the draw is reproducible by the validator alone, and a prep
-retry of the same attempt rebuilds the same rows.
+Which shards and documents a task gets is decided by HMAC-SHA256 under a fresh random key drawn at each prep and never
+stored, so nobody can rebuild the test set from the public corpora. The corpus pair of a slot is not hidden (the task's
+ds label names it) and is a plain hash of tournament and slot, so a replacement keeps it.
 
 Pure Python: the corpus is read through CorpusReader, so tests inject a fake. The real reader (HfCorpusReader) streams
 pinned revisions from the Hugging Face hub and imports its dependencies lazily.
@@ -22,6 +21,7 @@ the head of C4 validation) is dropped, so offline benchmark numbers of a tournam
 import hashlib
 import hmac
 import re
+import secrets
 from collections.abc import Iterable
 from collections.abc import Iterator
 from enum import Enum
@@ -183,10 +183,16 @@ def _hmac_int(secret: bytes, message: str) -> int:
     return int.from_bytes(hmac.new(secret, message.encode(), hashlib.sha256).digest(), "big")
 
 
-def pick_corpora(secret: bytes, tournament_id: str, slot: str) -> tuple[GeneralCorpus, GeneralCorpus]:
-    """The (primary, secondary) pair of a slot: fixed for the tournament and slot, so a replacement keeps it."""
-    primary = PRIMARY_CORPORA[_hmac_int(secret, f"{tournament_id}:{slot}:primary") % len(PRIMARY_CORPORA)]
-    secondary = SECONDARY_CORPORA[_hmac_int(secret, f"{tournament_id}:{slot}:secondary") % len(SECONDARY_CORPORA)]
+def new_draw_key() -> bytes:
+    """A fresh random key for one draw. Never stored: the drawn rows are what is kept."""
+    return secrets.token_bytes(32)
+
+
+def pick_corpora(tournament_id: str, slot: str) -> tuple[GeneralCorpus, GeneralCorpus]:
+    """The (primary, secondary) pair of a slot: fixed for the tournament and slot, so a replacement keeps it. Not secret:
+    the task's ds label names the pair."""
+    primary = PRIMARY_CORPORA[_hmac_int(b"general-quant", f"{tournament_id}:{slot}:primary") % len(PRIMARY_CORPORA)]
+    secondary = SECONDARY_CORPORA[_hmac_int(b"general-quant", f"{tournament_id}:{slot}:secondary") % len(SECONDARY_CORPORA)]
     return primary, secondary
 
 
@@ -291,13 +297,13 @@ def build_general_draw(
     n_calibration: int = GENERAL_CALIBRATION_WINDOWS,
     sources: dict[GeneralCorpus, CorpusSource] | None = None,
 ) -> GeneralDraw:
-    """The task's rows: deterministic for one (secret, ds), different for another attempt.
+    """The task's rows: deterministic for one (key, ds); prep passes a fresh random key (new_draw_key) each time.
 
     Held-out documents are drawn first, so the train rows are the ones filtered against them. `used_hashes` are the
     documents of every earlier draw: none is drawn again, so a past train row is never a later test row.
     """
     if not secret:
-        raise GeneralCorpusError("general corpus draw: the corpus secret is not set")
+        raise GeneralCorpusError("general corpus draw: no draw key given")
     if ds.primary == ds.secondary:
         raise GeneralCorpusError(f"general corpus draw: primary and secondary are both {ds.primary.value}")
     sources = sources or CORPUS_SOURCES

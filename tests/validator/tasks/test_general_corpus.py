@@ -20,7 +20,7 @@ from validator.tasks.general_corpus import pick_corpora
 from validator.tasks.general_corpus import shard_order
 
 
-SECRET = b"test-secret"
+SECRET = b"test-key"
 DS = GeneralQuantDs(
     primary=GeneralCorpus.FINEWEB_EDU, secondary=GeneralCorpus.C4, tournament_id="tourn_abc", slot="R2", attempt=0
 )
@@ -130,11 +130,11 @@ def test_shard_order_is_a_keyed_permutation():
 
 
 def test_corpora_of_a_slot_are_stable_and_come_from_the_right_lists():
-    primary, secondary = pick_corpora(SECRET, "tourn_abc", "R2")
-    assert (primary, secondary) == pick_corpora(SECRET, "tourn_abc", "R2")
+    primary, secondary = pick_corpora("tourn_abc", "R2")
+    assert (primary, secondary) == pick_corpora("tourn_abc", "R2")
     assert primary in (GeneralCorpus.FINEWEB_EDU, GeneralCorpus.FINEWEB)
     assert secondary in (GeneralCorpus.C4, GeneralCorpus.WIKIPEDIA)
-    picked = {pick_corpora(SECRET, f"tourn_{i}", "R2") for i in range(40)}
+    picked = {pick_corpora(f"tourn_{i}", "R2") for i in range(40)}
     assert len(picked) == 4
 
 
@@ -185,8 +185,8 @@ def test_a_shard_without_enough_long_documents_fails_the_draw():
         _draw(reader=FakeReader(short_every=1))
 
 
-def test_missing_secret_and_equal_corpora_are_refused():
-    with pytest.raises(GeneralCorpusError, match="secret"):
+def test_missing_key_and_equal_corpora_are_refused():
+    with pytest.raises(GeneralCorpusError, match="draw key"):
         build_general_draw(DS, b"", FakeReader(), sources=SOURCES)
     same = DS.model_copy(update={"secondary": GeneralCorpus.FINEWEB_EDU})
     with pytest.raises(GeneralCorpusError, match="both"):
@@ -198,3 +198,10 @@ def test_ngram_keys_ignore_case_and_punctuation():
     random.Random(0).shuffle(words)
     assert ngram_keys(" ".join(words)) == ngram_keys(", ".join(word.upper() for word in words))
     assert ngram_keys("too short") == set()
+
+
+def test_each_draw_gets_a_fresh_random_key():
+    from validator.tasks.general_corpus import new_draw_key
+
+    keys = {new_draw_key() for _ in range(20)}
+    assert len(keys) == 20 and all(len(key) == 32 for key in keys)

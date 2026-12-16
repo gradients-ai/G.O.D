@@ -17,7 +17,6 @@ from datetime import datetime
 from datetime import timezone
 from uuid import UUID
 
-from core.constants import credentials
 from core.logging import get_logger
 from validator.app.config import Config
 from validator.db.sql import quant_sources as sources_sql
@@ -88,13 +87,6 @@ async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
     )
 
 
-def _corpus_secret() -> bytes:
-    secret = (credentials.GENERAL_QUANT_CORPUS_SECRET or "").encode()
-    if not secret:
-        raise ValueError("General compression task: GENERAL_QUANT_CORPUS_SECRET is not set on the validator")
-    return secret
-
-
 async def _general_slot_rows(tournament_id: str, slot: QuantSourceSlot, config: Config) -> list[QuantTaskSource]:
     """The general source rows the slot has had (superseded ones included)."""
     rows = await sources_sql.list_quant_task_sources(tournament_id, config.psql_db)
@@ -120,7 +112,7 @@ async def create_general_slot_task(tournament_id: str, slot: QuantSourceSlot, co
     and the next attempt of the slot's corpus draw. boss selects the boss-round hours budget."""
     created_at = await _tournament_created_at(tournament_id, config)
     draw = quant_slot_draw(tournament_id, slot, created_at)
-    primary, secondary = general_corpus.pick_corpora(_corpus_secret(), tournament_id, slot.value)
+    primary, secondary = general_corpus.pick_corpora(tournament_id, slot.value)
     ds = general_corpus.GeneralQuantDs(
         primary=primary,
         secondary=secondary,
