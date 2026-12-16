@@ -13,7 +13,8 @@ The draw (tournaments created from QUANT_KIND_DRAW_EFFECTIVE_FROM) goes through 
   left is skipped for that pass. free has no width, so it may repeat.
 - A mixed-precision budget is a width of its own; whole-bit widths are shared across kinds (fixed 3-bit uses up MLX 3-bit).
 - A slot drawn free takes its nats budget from quant_nats_budget.slot_nats_budget over the slots the draw made free: one of
-  them has budget 0, the others are drawn. The first pass holds every kind, so every tournament has a free slot.
+  them has budget 0, the others are drawn, and a free slot never repeats the budget of another one (free_slot_budgets).
+  The first pass holds every kind, so every tournament has a free slot.
 
 An earlier tournament keeps the layout it was created with (legacy_slot_draw): fixed types per slot, round 1 mixed, the
 boss round's continuous-model fixed task mixed on a seeded coin.
@@ -29,6 +30,7 @@ from core.models.quant_models import quant_kind_of
 from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.db.sql import tournaments as tournament_sql
+from validator.scoring.constants import QUANT_NATS_BUDGET_CHOICES
 from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
 from validator.tasks.synthetics.scheduler import draw_quant_mixed_format_without_replacement
 from validator.tournament import constants as t_cst
@@ -38,6 +40,7 @@ from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSlotDraw
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.quant_nats_budget import slot_nats_budget
+from validator.tournament.quant_nats_budget import zero_budget_slot
 
 
 def _aware(moment: datetime) -> datetime:
@@ -89,17 +92,37 @@ def draw_quant_kinds(
             picked[slot] = (draw_kind.kind, option)
             if option.width_key is not None:
                 used_widths.add(option.width_key)
-    free_slots = tuple(slot for slot in slots if picked[slot][0] == QuantKind.FREE)
+    budgets = free_slot_budgets(tournament_id, tuple(slot for slot in slots if picked[slot][0] == QuantKind.FREE))
     return {
         slot: QuantSlotDraw(
             slot=slot,
             kind=kind,
             quant_format=option.quant_format,
             bit_width=option.bit_width,
-            nats_budget=slot_nats_budget(tournament_id, slot, free_slots),
+            nats_budget=budgets.get(slot),
         )
         for slot, (kind, option) in picked.items()
     }
+
+
+def free_slot_budgets(tournament_id: str, free_slots: tuple[QuantSourceSlot, ...]) -> dict[QuantSourceSlot, float]:
+    """The nats budget of each slot the draw made free: no two free slots of a tournament share a budget.
+
+    Each slot starts from quant_nats_budget.slot_nats_budget over free_slots (one slot takes 0, the others draw). The
+    slot with budget 0 keeps it. Any other slot whose draw repeats a budget already given (0 included) draws again,
+    seeded by the tournament and slot, among the budgets not yet given; with every budget given, it keeps its draw.
+    """
+    zero_slot = zero_budget_slot(tournament_id, free_slots) if free_slots else None
+    budgets: dict[QuantSourceSlot, float] = {} if zero_slot is None else {zero_slot: 0.0}
+    for slot in free_slots:
+        if slot == zero_slot:
+            continue
+        budget = slot_nats_budget(tournament_id, slot, free_slots)
+        unused = [choice for choice in QUANT_NATS_BUDGET_CHOICES if choice not in budgets.values()]
+        if budget in budgets.values() and unused:
+            budget = random.Random(f"{tournament_id}:nats_budget:{slot.value}:distinct").choice(unused)
+        budgets[slot] = budget
+    return budgets
 
 
 def boss_continuous_fixed_is_mixed(tournament_id: str) -> bool:
