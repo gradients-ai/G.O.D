@@ -213,7 +213,7 @@ class UploadListing(NamedTuple):
     """What the evaluator downloads of a miner repo: its top-level safetensors sizes, at one pinned commit."""
 
     files: dict[str, int]
-    revision: str | None
+    revision: str
 
 
 def _upload_files(repo: str, token: str | None) -> UploadListing:
@@ -236,7 +236,10 @@ def _upload_files(repo: str, token: str | None) -> UploadListing:
         files[name] = sibling.size
     if not files:
         raise MlxSubmissionInvalid("no safetensors weights")
-    return UploadListing(files=files, revision=getattr(info, "sha", None))
+    revision = getattr(info, "sha", None)
+    if not revision:
+        raise RuntimeError(f"the hub reports no commit for {repo}")
+    return UploadListing(files=files, revision=revision)
 
 
 def _load_local_config(directory: Path) -> object:

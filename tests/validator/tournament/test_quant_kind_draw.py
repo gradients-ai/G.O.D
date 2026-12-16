@@ -489,6 +489,14 @@ class TestTheCrownOverAnyMixOfKinds:
         assert freeform_head_to_head("t", "free", None, None).outcome == HeadToHeadOutcome.BEYOND
 
 
+PINNED_NATS_BUDGET_CHOICES = (0.0, 0.01, 0.02, 0.03, 0.04, 0.05)
+
+
+def test_free_budget_choices_are_pinned() -> None:
+    """Free-slot budgets are recomputed from this list too: change it only between tournaments."""
+    assert tuple(QUANT_NATS_BUDGET_CHOICES) == PINNED_NATS_BUDGET_CHOICES
+
+
 def test_draw_option_lists_are_pinned() -> None:
     """The draw is recomputed from these lists, so changing one changes running tournaments' draws and replacements.
 
