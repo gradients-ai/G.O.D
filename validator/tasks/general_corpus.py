@@ -354,7 +354,11 @@ class HfCorpusReader:
     def _open(self, source: CorpusSource, shard: int):
         from huggingface_hub import HfFileSystem
 
-        return HfFileSystem().open(f"datasets/{source.repo}@{source.revision}/{source.shard_path(shard)}", "rb")
+        from core.constants.credentials import HUGGINGFACE_TOKEN
+
+        # The validator's token: anonymous reads share a much lower rate limit.
+        path = f"datasets/{source.repo}@{source.revision}/{source.shard_path(shard)}"
+        return HfFileSystem(token=HUGGINGFACE_TOKEN or None).open(path, "rb")
 
     def _parquet_documents(self, source: CorpusSource, shard: int, start: float) -> Iterator[str]:
         import pyarrow.parquet as pq

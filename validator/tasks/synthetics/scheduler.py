@@ -1327,13 +1327,15 @@ async def create_general_quant_task(
     boss: bool,
     tournament_id: str,
     nats_budget: float | None = None,
+    model_params_count: int = 0,
 ) -> RawTask:
     """Create a general compression task: a public base model on general web text, with no upstream task.
 
     ds is a general-quant label (general_corpus.GeneralQuantDs): prep draws the train rows and the test and calibration
     windows from it, so nothing is fetched or stored here. The task is PENDING from creation (it waits for no model) and
     its rows are raw text (GENERAL_DATASET_TYPE). Hours are the flat budget for the model's size; prep resizes them from
-    the task's own stats. The format is drawn by the caller; a freeform task takes the tournament's unit and nats_budget
+    the task's own stats. model_params_count is the listed size of the model, so hours and the GPU tier need no hub lookup.
+    The format is drawn by the caller; a freeform task takes the tournament's unit and nats_budget
     like any other.
     """
     quant_spec = quant_format.spec() if task_type == TaskType.QUANTFIXEDTASK else None
@@ -1344,6 +1346,7 @@ async def create_general_quant_task(
         dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
         hours_to_complete=_quant_creation_hours(task_type, model_id, boss),
         quant_spec=quant_spec,
+        model_params_count=model_params_count,
         **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
     )
     logger.info(f"QUANT_TASK: general {task_type.value} on {model_id} with {ds}, spec={quant_spec.name if quant_spec else None}")

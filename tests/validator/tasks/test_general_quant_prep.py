@@ -181,9 +181,10 @@ async def test_documents_that_tokenise_short_fail_prep_and_leave_the_task_unchan
     assert seams.recorded == []
 
 
-async def test_missing_secret_fails_prep(seams, monkeypatch):
+async def test_a_missing_secret_holds_the_task_for_a_retry(seams, monkeypatch):
+    """A validator setup fault: DataFetchError keeps the task PENDING (a ValueError would have it replaced, every time)."""
     monkeypatch.setattr(credentials, "GENERAL_QUANT_CORPUS_SECRET", None)
-    with pytest.raises(ValueError, match="GENERAL_QUANT_CORPUS_SECRET"):
+    with pytest.raises(DataFetchError, match="GENERAL_QUANT_CORPUS_SECRET"):
         await _run(_task())
 
 
