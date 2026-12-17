@@ -57,20 +57,49 @@ PVP_PERF_DIFF_AT_THRESHOLD = 0.10
 
 # Tournament score and weight distribution
 TOURNAMENT_PARTICIPATION_WEIGHT = 0.0001
-TOURNAMENT_PAID_RANKS = 3
-# Shares of a type's pool paid to its three places. 2nd and 3rd start on their base share and gain a bonus for each task
-# they won head-to-head against the boss (crown.HeadToHeadOutcome.WIN): 2nd over rounds 1-3 and the boss-round tasks it
-# played, 3rd over rounds 1-3. Each is capped at its maximum. 1st is paid the rest
-# of the pool, so the bonuses come out of 1st and the three shares always sum to 1.0.
+# A node weight vector further than this from the sum it must have is refused
+# (weights.get_node_weights_from_tournament_audit_data). It only absorbs float rounding: it is far below one participation
+# weight, and unpaid participation weights are accounted for exactly.
+WEIGHT_SUM_TOLERANCE = 1e-6
+# Emission split and place shares from this instant on (2026-12-21 00:00 UTC, the Monday the first tournaments under them
+# open). Nothing switches on the deploy date:
+# - Pools: the fixed split below is paid once BOTH the latest completed text tournament and the latest completed
+#   compression tournament were created at or after this instant (validator.scoring.emission_balance.fixed_split_active).
+#   Until then the minimums, the flex pool and the image pool are paid exactly as before.
+# - Place shares: a tournament created at or after this instant is paid the shares below, an earlier one the LEGACY_
+#   shares for as long as it is paid (validator.scoring.tournaments.place_share_rule).
+# Remove the gate, the LEGACY_ place shares and the balancer once no tournament created before it is paid.
+EMISSION_SPLIT_EFFECTIVE_FROM = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+# Fixed share of miner emissions per tournament type once the switch above is on. Participation moves nothing. The rest,
+# EMISSION_BURN_SHARE, is burned: it is paid to EMISSION_BURN_HOTKEY with the undistributed weight.
+EMISSION_TEXT_SHARE = 0.375
+EMISSION_QUANT_SHARE = 0.325
+EMISSION_IMAGE_SHARE = 0.0  # image tournaments are paused (validator.tournament.constants.PAUSED_TOURNAMENT_TYPES)
+EMISSION_BURN_SHARE = 1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSION_IMAGE_SHARE)  # 0.30
+
+# Shares of a type's pool paid to its places, for a tournament created at or after EMISSION_SPLIT_EFFECTIVE_FROM. Two
+# places are paid. 2nd starts on its base share and gains a bonus for each task it won head-to-head against the boss
+# (crown.HeadToHeadOutcome.WIN) over rounds 1-3 and the boss-round tasks it played, capped at its maximum. 1st is paid
+# the rest of the pool, so the bonus comes out of 1st and the shares always sum to 1.0. 3rd place is not paid.
 # See validator.scoring.tournaments.place_share.
-TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.10
-TOURNAMENT_THIRD_PLACE_BASE_SHARE = 0.05
+TOURNAMENT_PAID_RANKS = 2
+TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.05
 TOURNAMENT_SECOND_PLACE_WIN_BONUS = 0.05
-TOURNAMENT_THIRD_PLACE_WIN_BONUS = 0.025
-TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.40  # reached at 6 wins
-TOURNAMENT_THIRD_PLACE_MAX_SHARE = 0.125  # reached at 3 wins
-# Guaranteed minimum share per tournament type (text / quant / image). Each type always receives at
-# least this much of the emission pie; the remainder (EMISSION_FLEX_POOL) is split between the
+TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins
+
+# Place shares of a tournament created before EMISSION_SPLIT_EFFECTIVE_FROM: three places are paid, 3rd with its own base
+# share, bonus (wins over rounds 1-3) and maximum.
+LEGACY_TOURNAMENT_PAID_RANKS = 3
+LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.10
+LEGACY_TOURNAMENT_THIRD_PLACE_BASE_SHARE = 0.05
+LEGACY_TOURNAMENT_SECOND_PLACE_WIN_BONUS = 0.05
+LEGACY_TOURNAMENT_THIRD_PLACE_WIN_BONUS = 0.025
+LEGACY_TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.40  # reached at 6 wins
+LEGACY_TOURNAMENT_THIRD_PLACE_MAX_SHARE = 0.125  # reached at 3 wins
+
+# The split paid until the switch above. Guaranteed minimum share per tournament type (text / quant / image). Each type
+# always receives at least this much of the emission pie; the remainder (EMISSION_FLEX_POOL) is split between the
 # types by participation. Also the fallback split's floor when a type has no completed history.
 TOURNAMENT_TEXT_WEIGHT = 0.225
 TOURNAMENT_QUANT_WEIGHT = 0.175

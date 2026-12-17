@@ -88,20 +88,28 @@ def _second(wins: int) -> float:
 
 
 class TestTheConstants:
-    def test_the_numbers(self):
-        assert cts.TOURNAMENT_PAID_RANKS == 3
-        assert cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE == 0.10
-        assert cts.TOURNAMENT_THIRD_PLACE_BASE_SHARE == 0.05
-        assert cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS == 0.05
-        assert cts.TOURNAMENT_THIRD_PLACE_WIN_BONUS == 0.025
-        assert cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE == 0.40
-        assert cts.TOURNAMENT_THIRD_PLACE_MAX_SHARE == 0.125
+    def test_the_numbers_of_a_tournament_created_before_the_effective_date(self):
+        assert cts.LEGACY_TOURNAMENT_PAID_RANKS == 3
+        assert cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE == 0.10
+        assert cts.LEGACY_TOURNAMENT_THIRD_PLACE_BASE_SHARE == 0.05
+        assert cts.LEGACY_TOURNAMENT_SECOND_PLACE_WIN_BONUS == 0.05
+        assert cts.LEGACY_TOURNAMENT_THIRD_PLACE_WIN_BONUS == 0.025
+        assert cts.LEGACY_TOURNAMENT_SECOND_PLACE_MAX_SHARE == 0.40
+        assert cts.LEGACY_TOURNAMENT_THIRD_PLACE_MAX_SHARE == 0.125
 
-    def test_the_maximums_are_six_wins_for_second_and_three_for_third(self):
-        six = cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE + 6 * cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS
-        three = cts.TOURNAMENT_THIRD_PLACE_BASE_SHARE + 3 * cts.TOURNAMENT_THIRD_PLACE_WIN_BONUS
-        assert cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE == pytest.approx(six)
-        assert cts.TOURNAMENT_THIRD_PLACE_MAX_SHARE == pytest.approx(three)
+    def test_the_legacy_maximums_are_six_wins_for_second_and_three_for_third(self):
+        six = cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE + 6 * cts.LEGACY_TOURNAMENT_SECOND_PLACE_WIN_BONUS
+        three = cts.LEGACY_TOURNAMENT_THIRD_PLACE_BASE_SHARE + 3 * cts.LEGACY_TOURNAMENT_THIRD_PLACE_WIN_BONUS
+        assert cts.LEGACY_TOURNAMENT_SECOND_PLACE_MAX_SHARE == pytest.approx(six)
+        assert cts.LEGACY_TOURNAMENT_THIRD_PLACE_MAX_SHARE == pytest.approx(three)
+
+    def test_the_numbers_of_a_tournament_created_from_the_effective_date(self):
+        assert cts.TOURNAMENT_PAID_RANKS == 2
+        assert cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE == 0.05
+        assert cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS == 0.05
+        assert cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE == 0.25
+        four = cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE + 4 * cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS
+        assert cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE == pytest.approx(four)
 
 
 class TestPlaceShare:

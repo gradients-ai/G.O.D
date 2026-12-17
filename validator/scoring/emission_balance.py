@@ -1,4 +1,11 @@
 """
+The emission split between the tournament types.
+
+Two splits exist. The fixed split (cts.EMISSION_*_SHARE, the rest burned) is paid once both the latest completed text
+tournament and the latest completed compression tournament were created at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM
+(fixed_split_active); participation moves nothing in it. Until then the participation-driven split below is paid, the
+image pool included. get_emission_base_weights returns whichever applies.
+
 Participation-driven emission split: guaranteed minimums plus a balanced flex pool.
 
 Each type gets a fixed guaranteed minimum (cts.TOURNAMENT_*_WEIGHT). Only the remaining
@@ -20,13 +27,16 @@ round 1 (round_results.count_round_one_above_boss). When the round-1 ranking can
 tournament falls back to the hotkeys that completed a round-1 task.
 """
 
+import time
 from statistics import mean
 
 import validator.scoring.constants as cts
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.db.sql.tournaments import count_round_one_completers
+from validator.db.sql.tournaments import get_latest_completed_tournament
 from validator.db.sql.tournaments import get_recent_completed_tournament_ids
+from validator.scoring.tournaments import created_under_fixed_split
 from validator.tournament.round_results import count_round_one_above_boss
 
 
@@ -63,8 +73,61 @@ def compute_dynamic_base_weights(entrant_counts: dict[TournamentType, float | No
     return {t: minimum[t] + cts.EMISSION_FLEX_POOL * desirability[t] / total_desirability for t in _TYPES}
 
 
-def max_weight_by_type() -> dict[TournamentType, float]:
-    """Upper bound of each type's pool (its minimum plus the whole flex pool)."""
+def fixed_split() -> dict[TournamentType, float]:
+    """The fixed share of miner emissions of each type once the switch is on. The rest (cts.EMISSION_BURN_SHARE) is burned."""
+    return {
+        TournamentType.TEXT: cts.EMISSION_TEXT_SHARE,
+        TournamentType.QUANT: cts.EMISSION_QUANT_SHARE,
+        TournamentType.IMAGE: cts.EMISSION_IMAGE_SHARE,
+    }
+
+
+def burn_share(base_weights: dict[TournamentType, float]) -> float:
+    """The share of miner emissions the pools leave over, never negative."""
+    return max(0.0, 1.0 - sum(base_weights[t] for t in _TYPES))
+
+
+# The types whose latest completed tournament decides the switch. Image is not one: it opens no tournament under the fixed
+# split, so its last completed tournament stays an old one.
+_SWITCH_TYPES: tuple[TournamentType, ...] = (TournamentType.TEXT, TournamentType.QUANT)
+
+
+# The mixed-state warning of fixed_split_active is logged at most this often per process; it is evaluated on every weight
+# set and by the endpoints.
+_MIXED_STATE_WARNING_INTERVAL_SECONDS = 3600.0
+_mixed_state_warned_at: float | None = None
+
+
+async def fixed_split_active(psql_db) -> bool:
+    """Whether the fixed split is paid: the latest completed tournament of BOTH text and compression was created at or
+    after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A type with no completed tournament, or one whose latest completed tournament
+    is older, keeps the participation-driven split for every type. It depends on the tournaments only, never on the
+    clock or the deploy date. Warns, at most once an hour, while one of the two is past the gate and the other is not."""
+    global _mixed_state_warned_at
+    past_gate: dict[TournamentType, bool] = {}
+    for tournament_type in _SWITCH_TYPES:
+        latest = await get_latest_completed_tournament(psql_db, tournament_type)
+        past_gate[tournament_type] = latest is not None and created_under_fixed_split(latest.created_at)
+    if all(past_gate.values()):
+        return True
+    now = time.monotonic()
+    warning_due = _mixed_state_warned_at is None or now - _mixed_state_warned_at >= _MIXED_STATE_WARNING_INTERVAL_SECONDS
+    if any(past_gate.values()) and warning_due:
+        _mixed_state_warned_at = now
+        waiting = ", ".join(t.value for t in _SWITCH_TYPES if not past_gate[t])
+        done = ", ".join(t.value for t in _SWITCH_TYPES if past_gate[t])
+        logger.warning(
+            f"Fixed emission split not on yet: the latest completed {done} tournament was created from "
+            f"{cts.EMISSION_SPLIT_EFFECTIVE_FROM.isoformat()}, the latest completed {waiting} tournament was not. "
+            f"The participation split is still paid, the image pool included, and nothing is burned."
+        )
+    return False
+
+
+def max_weight_by_type(fixed: bool = False) -> dict[TournamentType, float]:
+    """Upper bound of each type's pool: its minimum plus the whole flex pool, or its fixed share under the fixed split."""
+    if fixed:
+        return fixed_split()
     return {
         TournamentType.TEXT: cts.MAX_TEXT_TOURNAMENT_WEIGHT,
         TournamentType.QUANT: cts.MAX_QUANT_TOURNAMENT_WEIGHT,
@@ -125,3 +188,19 @@ async def get_dynamic_base_weights(psql_db) -> dict[TournamentType, float]:
         weights[TournamentType.IMAGE],
     )
     return weights
+
+
+async def get_emission_base_weights(psql_db) -> tuple[dict[TournamentType, float], bool]:
+    """The pool of each type as it is paid now, and whether that is the fixed split (fixed_split_active). Under the fixed
+    split the contender counts are not read and the balancer moves nothing."""
+    if await fixed_split_active(psql_db):
+        weights = fixed_split()
+        logger.info(
+            "Fixed emission split: text=%.4f quant=%.4f image=%.4f burn=%.4f",
+            weights[TournamentType.TEXT],
+            weights[TournamentType.QUANT],
+            weights[TournamentType.IMAGE],
+            burn_share(weights),
+        )
+        return weights, True
+    return await get_dynamic_base_weights(psql_db), False

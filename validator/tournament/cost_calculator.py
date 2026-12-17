@@ -149,6 +149,12 @@ def calculate_weekly_costs(
         row["tournament_id"]: int(row["participant_count"]) for row in rows.get("participants", [])
     }
 
+    # The fees stored when they were charged (participation_fee balance events, net of refunds), so a tournament reports
+    # the fee of its own week whatever the fee constants are now. A tournament with no stored fee event reports 0.
+    fees_collected_rao = {
+        row["tournament_id"]: max(Decimal(0), Decimal(int(row["fee_collected_rao"] or 0))) for row in rows.get("fees", [])
+    }
+
     tournament_models = []
     for tournament_id, row in tournament_rows.items():
         categories = {
@@ -156,10 +162,7 @@ def calculate_weekly_costs(
             for category in _CATEGORIES
         }
         participant_count = participant_counts.get(tournament_id, 0)
-        fee_rao = cost_constants.TOURNAMENT_PARTICIPATION_FEE_RAO_BY_TYPE.get(
-            str(row["tournament_type"]), Decimal(0)
-        )
-        fee_collected_tao = float(fee_rao * Decimal(participant_count) / cost_constants.RAO_PER_TAO)
+        fee_collected_tao = float(fees_collected_rao.get(tournament_id, Decimal(0)) / cost_constants.RAO_PER_TAO)
         fee_collected_usd = fee_collected_tao * tao_price_usd if tao_price_usd else 0.0
         tournament_models.append(
             TournamentGpuCostBreakdown(
