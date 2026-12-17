@@ -85,6 +85,7 @@ from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
+from validator.tournament.quant_nats_budget import slot_nats_budget
 from validator.tournament.task_creator import quant_slot_format
 from validator.tournament.task_creator import swap_seed_task_registration
 
@@ -386,7 +387,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     The compressions of the round-1, round-2 and round-3 models copy the text task's data at release
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
     read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
-    boss budget. A fixed slot takes its format from the tournament's draw sequence (quant_slot_format).
+    boss budget. A fixed slot takes its format from the tournament's draw sequence (quant_slot_format). A freeform role takes its slot's budget
+    (slot_nats_budget).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -408,11 +410,18 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
             quant_format=quant_format,
             train_index=chunk.train_index,
             tournament_id=tournament_id,
+            nats_budget=slot_nats_budget(tournament_id, slot),
         )
     if not isinstance(upstream, InstructTextRawTask):
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not an instruct task")
     return await create_chained_quant_task(
-        config, spec.task_type, upstream, quant_format=quant_format, boss=not is_round_role, tournament_id=tournament_id
+        config,
+        spec.task_type,
+        upstream,
+        quant_format=quant_format,
+        boss=not is_round_role,
+        tournament_id=tournament_id,
+        nats_budget=slot_nats_budget(tournament_id, slot),
     )
 
 
