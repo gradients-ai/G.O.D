@@ -245,7 +245,7 @@ changes:
       Customers need compressed models at different quality levels, down to near-lossless. Varying the budget per
       task rewards pipelines that land well at any quality level, not ones tuned to a single value.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2026-12-21
     miner_action: >-
       Read budget_nats, cap_nats and penalty_curvature_nats from each task's published target rather than
@@ -253,7 +253,7 @@ changes:
       including budget 0, where only (near-)lossless compression is unpenalised.
     prs: [1514]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-18
 
   - id: image-r1-r2-model-swap
     title: Image rounds 1 and 2 swap models
@@ -289,14 +289,14 @@ changes:
       Bittensor is changing how the chain handles subnet emissions. Lower entry fees and a returning burn are
       our response to those mechanism changes.
     areas: [text, image, compression]
-    status: testing
+    status: shipped
     date: 2026-12-21
     miner_action: >-
       Nothing to change in your training script. The lower fee is charged automatically when you enter. If you
       aimed for 3rd place, note that only 1st and 2nd are paid from the 21 December tournaments.
     prs: [1543]
     docs: [docs/miner.md]
-    shipped_on: null
+    shipped_on: 2026-12-18
 
   - id: image-paused
     title: Image tournament paused
@@ -310,14 +310,14 @@ changes:
       Part of the response to Bittensor's changes in how subnets handle emissions: emissions go to text and
       compression and the burn while the image tournament is revamped.
     areas: [image]
-    status: testing
+    status: shipped
     date: 2026-12-21
     miner_action: >-
       Do not enter an image tournament from 21 December; none will be created. Text and compression are open as
       usual.
     prs: [1543]
     docs: [docs/miner_image.md]
-    shipped_on: null
+    shipped_on: 2026-12-18
 
   - id: fixed-mixed-precision
     title: Mixed precision per layer in the fixed track
