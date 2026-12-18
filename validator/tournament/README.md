@@ -201,7 +201,7 @@ How the paid places split a tournament's emission is in [Payouts](../../docs/min
 
 ### Place bonuses
 
-The miners in 2nd and 3rd place are paid a base share plus a bonus for each task they won head-to-head against the boss. The numbers are in [Payouts](../../docs/miner.md#split-over-the-paid-places).
+The miner in 2nd place is paid a base share plus a bonus for each task it won head-to-head against the boss; so is the miner in 3rd in a tournament that pays three places. The head-to-heads of both are stored either way. The numbers, and which tournaments pay 3rd, are in [Payouts](../../docs/miner.md#split-over-the-paid-places).
 
 | Place | Head-to-heads that count |
 | --- | --- |

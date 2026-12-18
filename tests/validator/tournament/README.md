@@ -126,6 +126,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_quant_prep_reuse.py` | One prep per model and dataset, shared between sibling tasks. |
 | `test_augmentation_calibration_persistence.py` | A prep result's calibrated damage scale is stored on the task's version 2 augmentation config, including on recovery from a trainer. |
 | `test_continuous_sft_gpu_hours.py` | Continuous task compute sizing. |
+| `test_cost_fees.py` | The weekly cost roll-up reports the fees stored when they were charged, not the current fee constants. |
 | `test_gpu_requirements.py` | The Affine GRPO task's fixed 2x H100 and the size rule other tasks keep. |
 | `test_multigpu_interconnect.py` | Multi-GPU tasks are placed on high-interconnect trainers. |
 

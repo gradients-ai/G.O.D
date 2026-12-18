@@ -374,10 +374,23 @@ S = total_bytes x exp(penalty_curvature_nats x max(0, extra - budget_nats)^2)
 
 Entries with `extra` at or under `cap_nats` rank first, by lowest effective size `S`, then by `extra`. Entries over the cap rank after all of them, by lower `extra`. Scored fails rank last.
 
-Each task carries its own `budget_nats`, `cap_nats` and `penalty_curvature_nats`, pinned at creation and published in `QUANT_TARGET`; read them from there. The defaults a task is created with are a budget of 0.04 nats per token, a cap of 0.08 and a curvature of 2500 ([`validator/scoring/constants.py`](../validator/scoring/constants.py)). A budget of 0.04 nats means the compressed model's perplexity is at most about 4% above the reference's. A budget of 0 is allowed: every nat of extra loss is then penalised.
+Each task carries its own `budget_nats`, `cap_nats` and `penalty_curvature_nats`, pinned at creation and published in `QUANT_TARGET`; read them from there, never hard-code them. A budget of 0.04 nats means the compressed model's perplexity is at most about 4% above the reference's.
+
+From the tournament of 21 December 2026 (tournaments created on or after `QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM`), every freeform task draws its budget from 0, 0.01, 0.02, 0.03, 0.04 and 0.05 nats per token ([`quant_nats_budget.py`](../validator/tournament/quant_nats_budget.py)). Every tournament has at least one task at 0, on any freeform slot including the boss round; the others are drawn at random, and a replacement task keeps the budget of the task it replaces. The cap is twice the budget (0.01 for a budget of 0), and the curvature is set so an entry right at the cap pays ln P = 4, a multiplier of x54.6, at every budget ([`nats_penalty_for_budget`](../validator/tasks/models.py)):
+
+| `budget_nats` | `cap_nats` | `penalty_curvature_nats` |
+| --- | --- | --- |
+| 0 | 0.01 | 40000 |
+| 0.01 | 0.02 | 40000 |
+| 0.02 | 0.04 | 10000 |
+| 0.03 | 0.06 | 4444.444444 |
+| 0.04 | 0.08 | 2500 |
+| 0.05 | 0.10 | 1600 |
+
+At a budget of 0 every bit of extra loss is penalised. Earlier nats tournaments use a budget of 0.04, a cap of 0.08 and a curvature of 2500 on every task ([`validator/scoring/constants.py`](../validator/scoring/constants.py)).
 
 <details>
-<summary>The multiplier at sample values of <code>extra - budget_nats</code>, at the default curvature</summary>
+<summary>The multiplier at sample values of <code>extra - budget_nats</code>, at a curvature of 2500 (budget 0.04)</summary>
 
 | `extra - budget_nats` | Multiplier on bytes |
 | --- | --- |
@@ -388,7 +401,7 @@ Each task carries its own `budget_nats`, `cap_nats` and `penalty_curvature_nats`
 | 0.040 | x54.6 |
 | above `cap_nats - budget_nats` | behind every entry at or under the cap |
 
-At the default budget and cap, `extra - budget_nats = 0.040` is the cap.
+At a budget of 0.04 and a cap of 0.08, `extra - budget_nats = 0.040` is the cap.
 
 </details>
 

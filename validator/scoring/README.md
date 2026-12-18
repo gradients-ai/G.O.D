@@ -9,7 +9,7 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 | Path | Purpose |
 | --- | --- |
 | `constants.py` | Scoring and emission constants. |
-| `emission_balance.py` | Splits the floating emission share over the three tournaments by participation. |
+| `emission_balance.py` | The emission split over the tournaments: the fixed split with its switch, and the participation-driven split paid until then. |
 | `models.py` | Scoring models for task and tournament results. |
 | `organic.py` | Database-free evaluation of a single organic training result. |
 | `quant_ranking.py` | Compression rank keys, the normalised loss and the freeform effective-size penalty. |
@@ -21,9 +21,23 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 
 ## Tournament emission split
 
-Each tournament's pool is its base share: a minimum plus a part of the share that floats by participation. The numbers and the split over paid places are in [Payouts](../../docs/miner.md#payouts). Who holds the paid places is in [Crown, early stop and placements](../tournament/README.md#crown-early-stop-and-placements).
+Two splits exist, and `get_emission_base_weights` in `emission_balance.py` returns the one that is paid. The numbers and the split over paid places are in [Payouts](../../docs/miner.md#payouts). Who holds the paid places is in [Crown, early stop and placements](../tournament/README.md#crown-early-stop-and-placements).
 
-**How the floating share is computed** (`emission_balance.py`):
+**The fixed split.** Each pool is a constant and the rest is burned: `get_tournament_burn_details` returns it as `burn_weight`, which is set on the burn node with the undistributed weight. Participation moves nothing and the contender counts are not read.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `EMISSION_TEXT_SHARE` | 0.375 | Text's pool. |
+| `EMISSION_QUANT_SHARE` | 0.325 | Compression's pool. |
+| `EMISSION_IMAGE_SHARE` | 0.0 | Image's pool; image tournaments are paused. |
+| `EMISSION_BURN_SHARE` | 0.30 | One minus the three pools. |
+| `EMISSION_SPLIT_EFFECTIVE_FROM` | 2026-12-21 00:00 UTC | The creation time the switch and the place shares are decided on. |
+
+**The switch** (`fixed_split_active`). The fixed split is paid once the latest completed text tournament and the latest completed compression tournament were both created at or after `EMISSION_SPLIT_EFFECTIVE_FROM`. With either one older, or missing, the participation-driven split below is paid for every tournament, image included, with `burn_weight` 0.0. Image never decides the switch. The switch reads the tournaments only, so the deploy time does not matter, and the weight setter's audit payload carries the resulting pools and `burn_weight`.
+
+**The participation-driven split**, paid until the switch. Each tournament's pool is its base share: a minimum plus a part of the share that floats by participation.
+
+How the floating share is computed:
 
 1. For each of text, image and compression, take the contender counts of its last four completed tournaments with at least three contenders, the latest included. A contender is a challenger ranked above the boss in round 1 (`count_round_one_above_boss` in `tournament/round_results.py`). If that ranking cannot be computed, the miners that completed a round-1 task count instead. Counts are cached per tournament. Pending, active and cancelled tournaments are not counted.
 2. Average the counts. A tournament with no usable history gets the average of the others.
@@ -31,7 +45,7 @@ Each tournament's pool is its base share: a minimum plus a part of the share tha
 
 A tournament with more contenders cedes floating share to one with fewer. Each base lies between its minimum and its minimum plus the whole floating share, and the three bases sum to 1.0.
 
-The pool of a tournament is exactly its base share. The three pools sum to 1.0, so the pools fill the whole emission pie and nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool.
+The pool of a tournament is exactly its base share. Under either split the three pools and `burn_weight` sum to 1.0, so nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool.
 
 Until the first compression tournament completes, its share follows the latest text tournament's placements (`get_latest_paying_tournament` in `weights.py`): the same hotkeys, the boss's places paid to text's defending champion, at compression's pool and place split.
 
@@ -44,34 +58,49 @@ Until the first compression tournament completes, its share follows the latest t
 
 **How a pool is split over its places** (`place_share` in `tournaments.py`):
 
-1. 2nd place is paid its base share plus a bonus for each task it won head-to-head against the boss, up to its maximum. 3rd place the same, on its own numbers.
-2. 1st place is paid the rest of the pool, so the three shares sum to 1.0.
+1. 2nd place is paid its base share plus a bonus for each task it won head-to-head against the boss, up to its maximum. Where 3rd place is paid, the same on its own numbers.
+2. 1st place is paid the rest of the pool, so the shares sum to 1.0.
 3. A place whose share goes to the boss under the [per-contender rule](../tournament/README.md#per-contender-rule) takes its whole share, bonus included, to the defending champion.
 
 The wins are read from the tournament's stored head-to-heads (`TournamentResultsWithWinners.boss_head_to_heads`, filled from `tournament_boss_head_to_heads`), so the split is computed from the audit data alone, with no database access. A stored head-to-head counts only for the miner that holds the place it was stored for. A tournament with no stored head-to-heads, or with an entry in `_QUANT_PLACEMENT_OVERRIDES`, pays the base shares. Which head-to-heads are stored is in [Place bonuses](../tournament/README.md#place-bonuses).
 
 With two paid places 2nd is paid the same way and 1st takes the rest. With one, it takes the whole pool. Miners tied on score in `tournament_scores_to_weights` share the base shares of the places they jointly occupy equally.
 
+Which numbers a tournament is paid on is decided by its creation time alone (`place_share_rule`), and stays with it for as long as it is paid. The audit payload carries it as `TournamentResultsWithWinners.created_at`. A payload without it is paid the `LEGACY_` numbers.
+
+Created at or after `EMISSION_SPLIT_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place is paid 0.95 with no bonus and never less than 0.75. 3rd place is not paid.
+
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `TOURNAMENT_PAID_RANKS` | 3 | Paid places per tournament. |
-| `TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.10 | 2nd place's share with no wins. |
+| `TOURNAMENT_PAID_RANKS` | 2 | Paid places per tournament. |
+| `TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.05 | 2nd place's share with no wins. |
 | `TOURNAMENT_SECOND_PLACE_WIN_BONUS` | 0.05 | Added to 2nd place's share per win against the boss. |
-| `TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.40 | Most 2nd place is paid, reached at six wins. |
-| `TOURNAMENT_THIRD_PLACE_BASE_SHARE` | 0.05 | 3rd place's share with no wins. |
-| `TOURNAMENT_THIRD_PLACE_WIN_BONUS` | 0.025 | Added to 3rd place's share per win against the boss. |
-| `TOURNAMENT_THIRD_PLACE_MAX_SHARE` | 0.125 | Most 3rd place is paid, reached at three wins. |
+| `TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.25 | Most 2nd place is paid, reached at four wins. |
 
-1st place is paid 0.85 with no bonuses and never less than 0.475.
+Created before it (`LEGACY_PLACE_SHARES`): 1st place is paid 0.85 with no bonuses and never less than 0.475.
 
-**Undistributed weight goes to the burn node.** That covers:
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `LEGACY_TOURNAMENT_PAID_RANKS` | 3 | Paid places per tournament. |
+| `LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.10 | 2nd place's share with no wins. |
+| `LEGACY_TOURNAMENT_SECOND_PLACE_WIN_BONUS` | 0.05 | Added to 2nd place's share per win against the boss. |
+| `LEGACY_TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.40 | Most 2nd place is paid, reached at six wins. |
+| `LEGACY_TOURNAMENT_THIRD_PLACE_BASE_SHARE` | 0.05 | 3rd place's share with no wins. |
+| `LEGACY_TOURNAMENT_THIRD_PLACE_WIN_BONUS` | 0.025 | Added to 3rd place's share per win against the boss. |
+| `LEGACY_TOURNAMENT_THIRD_PLACE_MAX_SHARE` | 0.125 | Most 3rd place is paid, reached at three wins. |
+
+**Undistributed weight goes to the burn node**, on top of `burn_weight`. That covers:
 
 - the pool of text or image when it has no completed tournament and winner, and compression's when neither it nor text has one
 - the part of a pool not paid out to its places
 - a share left on the burn hotkey because no defending champion is known
 - a share whose hotkey is not registered
 
-`get_tournament_burn_details` raises on a non-finite pool, so weights are never set from `inf` or `nan`. The weight setter logs it and retries.
+`get_tournament_burn_details` raises on a non-finite pool, on a negative one, and on pools and burn that do not sum to 1.0, so weights are never set from `inf`, `nan` or an overfilled pie.
+
+`get_node_weights_from_tournament_audit_data` raises when the payload has a burn weight and the burn hotkey is not registered, and when the node weights are further than `WEIGHT_SUM_TOLERANCE` (1e-6) from 1.0. The participation weight of a participant that cannot be paid (an unregistered hotkey, or the burn hotkey itself) goes to the burn node, so those do not shorten the vector; with no burn node registered the vector may be short by exactly those weights. Submitted short otherwise, a vector is normalised by the chain and the missing weight is paid to every node pro rata.
+
+In each case nothing is submitted or uploaded. The weight setter logs the error and tries again 25 blocks later.
 
 ## Compression scoring
 

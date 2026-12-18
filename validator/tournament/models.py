@@ -175,6 +175,11 @@ class TournamentData(BaseModel):
         description="Timestamp when the tournament was last updated (typically when it completed). "
         "Used for time-based decay calculations - represents when the champion won/defended.",
     )
+    created_at: datetime | None = Field(
+        default=None,
+        description="Timestamp when the tournament was created. Set by get_latest_completed_tournament; it decides the "
+        "emission split and the place shares (scoring.constants.EMISSION_SPLIT_EFFECTIVE_FROM).",
+    )
 
 
 class TournamentRoundData(BaseModel):
@@ -539,6 +544,10 @@ class TournamentResultsWithWinners(BaseModel):
     base_winner_hotkey: str | None = None
     winner_hotkey: str | None = None
     final_positions: dict[str, int] = Field(default_factory=dict)
+    # When the tournament was created: it decides which place shares it is paid (scoring.tournaments.place_share_rule).
+    # None, as in a payload written before the field existed, pays the shares of a tournament created before
+    # scoring.constants.EMISSION_SPLIT_EFFECTIVE_FROM.
+    created_at: datetime | None = None
     # Stored when the tournament completed with the boss kept (a tournament that plays the round plan); empty otherwise.
     boss_rank_comparisons: list[BossRankComparison] = Field(default_factory=list)
     # Stored when a tournament that plays the round plan completed; empty otherwise, and the places are paid their base

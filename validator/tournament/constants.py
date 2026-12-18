@@ -34,6 +34,10 @@ TOURNAMENT_SCHEDULE_IMAGE_HOUR = 12
 TOURNAMENT_SCHEDULE_QUANT_DAY_OF_WEEK = 0
 TOURNAMENT_SCHEDULE_QUANT_HOUR = 10
 TOURNAMENT_START_DELAY_TOLERANCE_HOURS = 1
+# Types the scheduler does not open a new tournament for. A tournament of a paused type that is already pending or
+# active runs to completion, and the last completed one stays the source of that type's champion. Image is paused; to
+# resume it, remove it from this set (and give it a pool again: validator.scoring.constants.EMISSION_IMAGE_SHARE).
+PAUSED_TOURNAMENT_TYPES: frozenset[TournamentType] = frozenset({TournamentType.IMAGE})
 
 # Every tournament (any type) is expected to be completed by this day/hour, independent of
 # training time, GPU availability, and round reverts during the week. Completion is a manual
@@ -393,9 +397,9 @@ OBFUSCATION_DETECTION_PATH = "./validator/tournament/obfuscation_detection/anti_
 PERCENTAGE_OF_TASKS_SHOULD_BE_SUCCESS = 0.5
 
 # Tournament participation fees (in RAO)
-TOURNAMENT_TEXT_PARTICIPATION_FEE_RAO = 600_000_000  # 0.6 TAO = 600,000,000 RAO
-TOURNAMENT_IMAGE_PARTICIPATION_FEE_RAO = 400_000_000  # 0.4 TAO = 400,000,000 RAO
-TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO = 500_000_000  # 0.5 TAO = 500,000,000 RAO
+TOURNAMENT_TEXT_PARTICIPATION_FEE_RAO = 300_000_000  # 0.3 TAO = 300,000,000 RAO
+TOURNAMENT_IMAGE_PARTICIPATION_FEE_RAO = 200_000_000  # 0.2 TAO = 200,000,000 RAO
+TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO = 250_000_000  # 0.25 TAO = 250,000,000 RAO
 
 # Multi-GPU (>1 GPU) tasks must land on high-interconnect trainers (SXM or NVLink):
 # split across PCIe GPUs the cross-device traffic bottlenecks and the run stalls/OOMs.

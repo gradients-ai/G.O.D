@@ -20,7 +20,7 @@ async def project(percentage_improvement: float = 10.0):
             psql_db=None,
             tournament_type=TournamentType.TEXT,
             percentage_improvement=percentage_improvement,
-            base_weight=cts.TOURNAMENT_TEXT_WEIGHT,
+            base_weight=cts.EMISSION_TEXT_SHARE,
         )
 
 
@@ -75,7 +75,7 @@ async def test_a_champion_projects_on_the_base_first_place_share():
     projection = await project()
 
     assert projection.placement == "champion"
-    assert projection.initial_weight == pytest.approx(0.85 * cts.TOURNAMENT_TEXT_WEIGHT)
+    assert projection.initial_weight == pytest.approx(0.95 * cts.EMISSION_TEXT_SHARE)
 
 
 @pytest.mark.asyncio
@@ -83,4 +83,4 @@ async def test_a_runner_up_projects_on_the_base_second_place_share():
     projection = await project(percentage_improvement=0.5)
 
     assert projection.placement == "runner_up"
-    assert projection.initial_weight == pytest.approx(0.10 * cts.TOURNAMENT_TEXT_WEIGHT)
+    assert projection.initial_weight == pytest.approx(0.05 * cts.EMISSION_TEXT_SHARE)

@@ -55,7 +55,7 @@ async def _audit(winner: str, base_winner: str | None, base: dict[TournamentType
         patch("validator.scoring.weights.get_weekly_task_participation_data", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_boss_rank_comparisons", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_boss_head_to_heads", AsyncMock(return_value=[])),
-        patch("validator.scoring.weights.get_dynamic_base_weights", AsyncMock(return_value=dict(base))),
+        patch("validator.scoring.weights.get_emission_base_weights", AsyncMock(return_value=(dict(base), False))),
     ):
         return await build_tournament_audit_data(MagicMock())
 

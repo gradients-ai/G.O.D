@@ -19,7 +19,6 @@ from validator.scoring.weights import build_tournament_audit_data
 from validator.scoring.weights import get_node_weights_from_tournament_audit_data
 from validator.scoring.weights import get_tournament_burn_details
 from validator.tournament import constants as t_cst
-from validator.tournament import cost_constants
 from validator.tournament.models import TournamentAuditData
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentParticipant
@@ -89,6 +88,7 @@ async def test_burn_details_without_a_quant_tournament_still_reserve_quants_base
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
+        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
     ):
         burn = await get_tournament_burn_details(MagicMock())
@@ -106,6 +106,7 @@ async def test_audit_data_without_a_quant_tournament_keeps_quants_pool():
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
+        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.weights.get_active_tournament_participants", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_weekly_task_participation_data", AsyncMock(return_value=[])),
         patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
@@ -127,16 +128,17 @@ def test_old_audit_payloads_without_quant_fields_still_validate():
 @pytest.mark.asyncio
 async def test_node_weights_without_a_quant_tournament_pay_no_quant_hotkey():
     audit = TournamentAuditData(text_tournament_weight=0.6, image_tournament_weight=0.4, burn_weight=0.0)
-    nodes = [MagicMock(hotkey="text_winner", node_id=0), MagicMock(hotkey="quant_winner", node_id=1)]
+    nodes = [MagicMock(hotkey="text_winner", node_id=0), MagicMock(hotkey="quant_winner", node_id=1), MagicMock(hotkey=BURN)]
+    nodes[2].node_id = 2
 
     with (
         patch("validator.scoring.weights.fetch_nodes") as fetch,
-        patch("validator.scoring.weights.cts.EMISSION_BURN_HOTKEY", "absent"),
+        patch("validator.scoring.weights.cts.EMISSION_BURN_HOTKEY", BURN),
     ):
         fetch._get_nodes_for_uid.return_value = nodes
         result = await get_node_weights_from_tournament_audit_data(MagicMock(), 1, audit)
 
-    assert result.node_weights == [0.0, 0.0]
+    assert result.node_weights == [0.0, 0.0, pytest.approx(1.0)]
 
 
 def test_quant_pool_pays_the_top_three_final_positions_once_completed():
@@ -190,22 +192,18 @@ async def test_node_weights_pay_the_completed_quant_tournament_ranks():
 
 
 def test_participation_fees_by_type():
-    assert t_cst.TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO == 500_000_000
-    assert t_cst.TOURNAMENT_TEXT_PARTICIPATION_FEE_RAO == 600_000_000
-    assert t_cst.TOURNAMENT_IMAGE_PARTICIPATION_FEE_RAO == 400_000_000
-    by_type = cost_constants.TOURNAMENT_PARTICIPATION_FEE_RAO_BY_TYPE
-    assert by_type["quant"] == 500_000_000
-    assert by_type["text"] == 600_000_000
-    assert by_type["image"] == 400_000_000
+    assert t_cst.TOURNAMENT_QUANT_PARTICIPATION_FEE_RAO == 250_000_000
+    assert t_cst.TOURNAMENT_TEXT_PARTICIPATION_FEE_RAO == 300_000_000
+    assert t_cst.TOURNAMENT_IMAGE_PARTICIPATION_FEE_RAO == 200_000_000
 
 
 @pytest.mark.asyncio
 async def test_fee_endpoint_reports_the_quant_fee():
     response = await get_tournament_fees()
 
-    assert response.quant_tournament_fee_rao == 500_000_000
-    assert response.text_tournament_fee_rao == 600_000_000
-    assert response.image_tournament_fee_rao == 400_000_000
+    assert response.quant_tournament_fee_rao == 250_000_000
+    assert response.text_tournament_fee_rao == 300_000_000
+    assert response.image_tournament_fee_rao == 200_000_000
 
 
 def _completed(tournament_id: str, tournament_type: TournamentType, base_winner: str, winner: str) -> TournamentData:
@@ -246,6 +244,7 @@ async def _audit_with(completed: list[TournamentData]) -> TournamentAuditData:
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
+        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.weights.get_tournament_full_results", results),
         patch("validator.scoring.weights.get_tournament_participants", participants),
         patch("validator.scoring.weights.get_boss_rank_comparisons", AsyncMock(return_value=[])),

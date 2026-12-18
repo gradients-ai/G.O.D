@@ -406,7 +406,7 @@ async def get_tournament(tournament_id: str, psql_db: PSQLDB) -> TournamentData 
         query = f"""
             SELECT {cst.TOURNAMENT_ID}, {cst.TOURNAMENT_TYPE}, {cst.TOURNAMENT_STATUS},
                    {cst.BASE_WINNER_HOTKEY}, {cst.WINNER_HOTKEY}, {cst.CODE_REVIEW},
-                   {cst.DIFF_REPORT}, {cst.WINNER_MODEL_REPO}, {cst.WINNER_MODEL_BASE}
+                   {cst.DIFF_REPORT}, {cst.WINNER_MODEL_REPO}, {cst.WINNER_MODEL_BASE}, {cst.CREATED_AT}
             FROM {cst.TOURNAMENTS_TABLE}
             WHERE {cst.TOURNAMENT_ID} = $1
         """
@@ -420,6 +420,7 @@ async def get_tournament(tournament_id: str, psql_db: PSQLDB) -> TournamentData 
                 winner_hotkey=result[cst.WINNER_HOTKEY],
                 code_review=result[cst.CODE_REVIEW],
                 diff_report=result[cst.DIFF_REPORT],
+                created_at=result[cst.CREATED_AT],
                 winner_model_repo=result[cst.WINNER_MODEL_REPO],
                 winner_model_base=result[cst.WINNER_MODEL_BASE],
             )
@@ -512,7 +513,7 @@ async def get_latest_completed_tournament(
         query = f"""
             SELECT {cst.TOURNAMENT_ID}, {cst.TOURNAMENT_TYPE}, {cst.TOURNAMENT_STATUS},
                    {cst.BASE_WINNER_HOTKEY}, {cst.WINNER_HOTKEY},
-                   {cst.DIFF_REPORT}, {cst.UPDATED_AT}, {cst.WINNER_MODEL_REPO}, {cst.WINNER_MODEL_BASE}
+                   {cst.DIFF_REPORT}, {cst.UPDATED_AT}, {cst.CREATED_AT}, {cst.WINNER_MODEL_REPO}, {cst.WINNER_MODEL_BASE}
             FROM {cst.TOURNAMENTS_TABLE}
             WHERE {cst.TOURNAMENT_TYPE} = $1 AND {cst.TOURNAMENT_STATUS} = 'completed'
             {exclude_clause}
@@ -533,6 +534,7 @@ async def get_latest_completed_tournament(
                 winner_hotkey=result[cst.WINNER_HOTKEY],
                 diff_report=result[cst.DIFF_REPORT],
                 updated_at=result[cst.UPDATED_AT],
+                created_at=result[cst.CREATED_AT],
                 winner_model_repo=result[cst.WINNER_MODEL_REPO],
                 winner_model_base=result[cst.WINNER_MODEL_BASE],
             )
