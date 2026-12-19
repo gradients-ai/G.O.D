@@ -330,7 +330,9 @@ class GroupMatchStanding(BaseModel):
     summed_loss: float
     # Sum over matches of the distance from that match's best metric, normalised by it; the tiebreak.
     summed_gap: float = 0.0
-    # Average rank on the most recent round's task(s) within the cohort; the tiebreak after average rank. 0 when not tracked.
+    # Matches this competitor ranked first on; in quant tournaments the tiebreak right after average rank.
+    first_places: int = 0
+    # Average rank on the most recent round's task(s) within the cohort (R3 viability; not a tiebreak). 0 when not tracked.
     recent_round_rank: float = 0.0
 
     @property
