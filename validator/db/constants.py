@@ -360,6 +360,7 @@ QUANT_SOURCE_TOURNAMENT_ID = "source_tournament_id"
 QUANT_SOURCE_SLOT = "slot"
 QUANT_SOURCE_ROLE = "source_role"
 QUANT_SOURCE_TASK_ID = "source_task_id"
+QUANT_SOURCE_KIND = "source_kind"
 QUANT_SOURCE_MODEL_REPO = "source_model_repo"
 QUANT_SOURCE_IS_FALLBACK = "source_is_fallback"
 QUANT_SOURCE_SUPERSEDED = "superseded"
@@ -377,3 +378,8 @@ SHARE_TO_BOSS = "share_to_boss"
 # (see validator/tournament/boss_head_to_heads.py)
 TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE = "tournament_boss_head_to_heads"
 HEAD_TO_HEAD_OUTCOME = "outcome"
+
+# quant_general_draws: the corpus documents each general compression task drew (validator/tasks/general_corpus.py)
+QUANT_GENERAL_DRAWS_TABLE = "quant_general_draws"
+QUANT_GENERAL_DRAW_DS = "ds"
+QUANT_GENERAL_DRAW_DOCUMENT_HASHES = "document_hashes"

@@ -403,6 +403,29 @@ async def test_tournament_details_pass_each_freeform_task_rule_through() -> None
 
 
 @pytest.mark.asyncio
+async def test_tournament_details_pass_a_general_task_corpora_and_perplexities_through() -> None:
+    general = {
+        "task_id": TASK_ID, "participant_scores": [], "task_type": "QuantFixedTask",
+        "general_primary_corpus": "fineweb-edu", "general_secondary_corpus": "c4", "perplexities": {HOTKEY: 10.63},
+    }  # fmt: skip
+    other = {"task_id": "other", "participant_scores": [], "task_type": "QuantFixedTask"}
+    round_ = {
+        "round_id": "r2", "round_number": 2, "round_type": "group", "is_final_round": False, "status": "completed",
+        "tasks": [general, other],
+    }  # fmt: skip
+    validator = FakeValidator()
+    validator.respond("/v1/tournaments/tourn_abc/details", json=DETAILS | {"rounds": [round_]})
+    async with client(validator) as api:
+        body = (await api.get("/tournament/tourn_abc/details")).json()
+
+    served, served_other = body["rounds"][0]["tasks"]
+    assert served["general_primary_corpus"] == "fineweb-edu"
+    assert served["general_secondary_corpus"] == "c4"
+    assert served["perplexities"] == {HOTKEY: 10.63}
+    assert (served_other["general_primary_corpus"], served_other["perplexities"]) == (None, None)
+
+
+@pytest.mark.asyncio
 async def test_tournament_details_pass_the_place_shares_and_boss_head_to_heads_through() -> None:
     details = DETAILS | {
         "place_shares": [

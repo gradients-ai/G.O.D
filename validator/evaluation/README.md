@@ -41,6 +41,8 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `quant_config_check.py` | Fixed-track check of a checkpoint's `config.json` against the spec and the input model. |
 | `quant_gpu.py` | Prints the evaluation GPU as `QuantEvalGpu` JSON. Runs as a subprocess in the scorer image. |
 | `quant_loss.py` | Test loss from prompt logprobs, the eval-set fingerprint and the kernel check. No torch or vLLM. |
+| `quant_mlx.py` | MLX tasks: the exact layout check of an MLX checkpoint (tensors and `config.json`), from headers. |
+| `quant_mlx_decode.py` | MLX tasks: unpacks and dequantises an MLX checkpoint to a bf16 model dir, which the evaluator scores in vLLM. |
 | `quant_structure.py` | Fixed-track structural pre-check from hub metadata, before any GPU is used. |
 | `quant_vllm.py` | vLLM prompt-logprob engine and the per-layer spec and kernel check. Imported only in the scorer image. |
 | `reconcile.py` | Reconciles live deployments with GPU reservations. |
@@ -110,6 +112,13 @@ A fixed-track submission passes three checks. Failing any is a scored fail.
 | Layers (`quant_vllm`) | After loading | Every linear layer is quantised to the spec and runs a kernel in `QUANT_EXPECTED_KERNEL_CLASSES`. |
 
 The contract a checkpoint must meet is in [Fixed track: the checkpoint](../../docs/miner_compression.md#fixed-track-the-checkpoint).
+
+An MLX task (`QuantMlxSpec`) is a fixed-track task vLLM cannot load, so it takes two steps of its own in place of those three. Both pre-check and evaluator are dispatched by the task's kind (`_STRUCTURAL_CHECKS` in `validator/scoring/tasks.py`, `LOCAL_DECODERS` in `evaluators/quant.py`).
+
+| Check | When | What it requires |
+| --- | --- | --- |
+| Layout (`quant_mlx`) | Before any GPU, and again on the downloaded files | The upload is the base model in the task's one MLX format: packed `weight`, `scales` and `biases` per quantised layer, and `quantization: {group_size, bits}` in `config.json`. |
+| Decode (`quant_mlx_decode`) | In the evaluator, before loading | Every quantised weight is rebuilt as `scales x q + biases` and stored bf16 under the input model's config. vLLM scores that model on the same rows as any bf16 model. |
 
 <details>
 <summary>Config check internals</summary>

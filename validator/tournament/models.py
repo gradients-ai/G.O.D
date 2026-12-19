@@ -15,7 +15,9 @@ from core.constants.environments import EnvironmentName as EnvironmentName
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import TrainingRepoResponse
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFreeformRule
+from core.models.quant_models import QuantKind
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from core.models.trainer_contract_models import GPUInfo
@@ -636,6 +638,11 @@ class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):
     pvp_individual_scores: list[PvPIndividualEnvScore] | None = None
     paired_example_wins: PairedExampleWins | None = None
     boss_comparisons: list[BossComparison] | None = None
+    # A general compression task only (a base model on general web text): the corpus the train rows and half the eval
+    # rows come from, the second corpus of the other half, and each scored entry's perplexity, exp(test loss), by hotkey.
+    general_primary_corpus: str | None = None
+    general_secondary_corpus: str | None = None
+    perplexities: dict[str, float] | None = None
 
 
 class DetailedTournamentRoundResult(TournamentRoundResult):
@@ -1393,7 +1400,11 @@ class QuantSourceSlot(str, Enum):
 
 class QuantSlotSpec(BaseModel):
     """What a slot is made of: the text seed role whose boss model it compresses, its quant task type and the quant seed role
-    that holds its task (the boss trains every slot's task as a seed)."""
+    that holds its task (the boss trains every slot's task as a seed).
+
+    task_type is the slot's type in a tournament created before the kind draw (QUANT_KIND_DRAW_EFFECTIVE_FROM). From then
+    on a slot's kind, and so its task type, is drawn per tournament (quant_kind_draw.quant_slot_draw): the slot names
+    keep their freeform / fixed suffix as stable identifiers only."""
 
     text_role: SeedRole
     task_type: TaskType
@@ -1402,7 +1413,7 @@ class QuantSlotSpec(BaseModel):
 
 QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
     QuantSourceSlot.R1: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.QUANT_R1
+        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R1
     ),
     QuantSourceSlot.R2: QuantSlotSpec(
         text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R2
@@ -1439,6 +1450,46 @@ QUANT_SLOT_BY_SEED_ROLE: dict[SeedRole, QuantSourceSlot] = {
 }
 
 
+class QuantKindOption(BaseModel):
+    """One thing a kind can be drawn as: a named format and its bit width. width_key is what the kind draw keeps from
+    repeating within a tournament (integer bit widths are shared across kinds; a mixed-precision budget is its own);
+    None for a kind with no width (free)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    quant_format: AnyQuantFormat | None = None
+    bit_width: float | None = None
+    width_key: str | None = None
+
+
+class QuantDrawKind(BaseModel):
+    """One kind in the kind draw: its options and the tournaments that draw it (created at or after effective_from)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: QuantKind
+    options: tuple[QuantKindOption, ...]
+    effective_from: datetime
+
+
+class QuantSlotDraw(BaseModel):
+    """What a slot of a quant tournament is: its kind, named format and bit width (None for free) and, for a free slot,
+    its nats budget (None where the tournament sets none)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    slot: QuantSourceSlot
+    kind: QuantKind
+    quant_format: AnyQuantFormat | None = None
+    bit_width: float | None = None
+    nats_budget: float | None = None
+
+    @property
+    def task_type(self) -> TaskType:
+        """free is the freeform track; every other kind is a fixed-track task judged on loss."""
+        return TaskType.QUANTFREEFORMTASK if self.kind == QuantKind.FREE else TaskType.QUANTFIXEDTASK
+
+
 class QuantTournamentSource(BaseModel):
     """The text tournament a quant tournament takes its tasks from (table quant_tournament_sources). One text tournament
     feeds at most one quant tournament."""
@@ -1448,22 +1499,32 @@ class QuantTournamentSource(BaseModel):
     created_at: datetime | None = None
 
 
-class QuantTaskSource(BaseModel):
-    """Where one quant task came from (table quant_task_sources): the slot it fills in its quant tournament and the text
-    seed task whose boss model it compresses.
+class QuantSourceKind(str, Enum):
+    """What a quant task compresses: the text boss's model on a text seed task, or a public base model on general web text
+    (a general task, which has no text seed)."""
 
-    source_task_id is the text seed task (it follows a replaced text seed); source_model_repo is the exact hub repo handed
-    to the quant task as its model when it was released (None while it is held); source_is_fallback is True when that repo is
-    the text task's base model because the text boss produced no usable model; superseded is True for a quant task that was
-    replaced by another task for the same slot.
+    TEXT_SEED = "text_seed"
+    GENERAL = "general"
+
+
+class QuantTaskSource(BaseModel):
+    """Where one quant task came from (table quant_task_sources): the slot it fills in its quant tournament and what it
+    compresses (source_kind).
+
+    A text_seed row names the text seed task whose boss model the task compresses: source_task_id is that task (it follows a
+    replaced text seed); source_model_repo is the exact hub repo handed to the quant task as its model when it was released
+    (None while it is held); source_is_fallback is True when that repo is the text task's base model because the text boss
+    produced no usable model. A general row has no text tournament, role or task: source_model_repo is the base model it
+    was created on. superseded is True for a quant task that was replaced by another task for the same slot.
     """
 
     quant_task_id: UUID
     quant_tournament_id: str
     slot: QuantSourceSlot
-    source_tournament_id: str
-    source_role: SeedRole
-    source_task_id: UUID
+    source_kind: QuantSourceKind = QuantSourceKind.TEXT_SEED
+    source_tournament_id: str | None = None
+    source_role: SeedRole | None = None
+    source_task_id: UUID | None = None
     source_model_repo: str | None = None
     source_is_fallback: bool = False
     superseded: bool = False

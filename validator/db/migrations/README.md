@@ -147,6 +147,8 @@ task dbup
 | `20261207120000_quant_freeform_nats_budget.sql` | Add `quant_tasks.penalty_unit` (`ratio` or `nats`), the unit a freeform task's penalty constants are set in. |
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
+| `20261216120000_quant_general_draws.sql` | Create `quant_general_draws`: the documents each general compression task drew. |
+| `20261216130000_quant_task_sources_general.sql` | Add `quant_task_sources.source_kind`; the text-source columns become nullable for general tasks. |
 
 ## See also
 
