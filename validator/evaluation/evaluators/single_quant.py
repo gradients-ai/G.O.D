@@ -3,11 +3,12 @@ import sys
 from pathlib import Path
 
 import validator.evaluation.constants as vcst
-from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.evaluators.quant import FixedConfigCheck
 from validator.evaluation.evaluators.quant import QuantEvaluationArgs
 from validator.evaluation.evaluators.quant import evaluate_repo
+from validator.evaluation.evaluators.quant import load_hub_config
 from validator.evaluation.evaluators.quant import load_results
 from validator.evaluation.evaluators.quant import record_base_model_params
 from validator.evaluation.evaluators.quant import save_results
@@ -23,7 +24,7 @@ from validator.evaluation.quant_vllm import resolved_model_config
 logger = logging.getLogger(__name__)
 
 
-def _fixed_spec(evaluation_args: QuantEvaluationArgs) -> QuantFixedSpec | None:
+def _fixed_spec(evaluation_args: QuantEvaluationArgs) -> QuantTaskSpec | None:
     """The spec every layer must match, or None on the freeform track."""
     spec, quant_format = evaluation_args.quant_spec, evaluation_args.quant_format
     if quant_format is None:
@@ -66,7 +67,9 @@ def run(evaluation_args: QuantEvaluationArgs) -> None:
             repo=repo,
             examples=examples,
             engine_factory=lambda path: VllmPromptLogprobEngine(path, max_prompt_len, evaluation_args.original_model),
-            layer_check=lambda engine: checked_kernel_classes(engine.llm, spec, expected_kernels),
+            layer_check=lambda engine: checked_kernel_classes(
+                engine.llm, spec, expected_kernels, config_loader=lambda: load_hub_config(repo)
+            ),
             quant_spec=spec,
             config_check=FixedConfigCheck(base_model=evaluation_args.original_model, resolve=resolved_model_config),
             model_path=evaluation_args.model_path,

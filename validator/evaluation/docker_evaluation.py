@@ -16,9 +16,9 @@ from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import DockerEvaluationResults
 from core.models.payload_models import EvaluationResultText
-from core.models.quant_models import QuantFixedSpec
-from core.models.quant_models import QuantFormat
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantReferenceScore
+from core.models.quant_models import QuantTaskSpec
 from validator.db.database import PSQLDB
 from validator.evaluation.basilica_deployments import create_basilica_eval_runner_source
 from validator.evaluation.db_utils import load_eval_pair_state_for_models
@@ -267,8 +267,8 @@ async def run_evaluation_basilica_quant(
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
     file_format: FileFormat,
     num_gpus: int,
-    quant_spec: QuantFixedSpec | None,
-    quant_format: QuantFormat | None,
+    quant_spec: QuantTaskSpec | None,
+    quant_format: AnyQuantFormat | None,
     task_id: UUID | None,
     psql_db: PSQLDB | None,
     local_logging: bool | None = False,

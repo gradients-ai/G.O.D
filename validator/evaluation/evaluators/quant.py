@@ -1,7 +1,8 @@
 """Quant-task evaluator: scores each repo's test loss from vLLM prompt logprobs.
 
 Env: ORIGINAL_MODEL, MODELS (comma list), DATASET or DATASET_URL (tokenised JSONL, see quant_loss),
-QUANT_SPEC (QuantFixedSpec JSON, fixed track only), QUANT_FORMAT (QuantFormat value, optional) and
+QUANT_SPEC (QuantFixedSpec or QuantMixedSpec JSON, fixed track only), QUANT_FORMAT (QuantFormat or QuantMixedFormat value,
+optional) and
 DECODED_MODEL_URLS (freeform only: the decoded bf16 model per repo, scored instead of the HF artifact),
 QUANT_REFERENCE_MODEL (the task's bf16 reference) and QUANT_CACHED_REFERENCES (JSON {reference_key: loss}).
 
@@ -53,10 +54,12 @@ from pydantic import TypeAdapter
 
 import core.constants as core_cst
 import validator.evaluation.constants as vcst
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantEvalSku
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantMixedFormat
+from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.errors import is_infra_error
 from validator.evaluation.quant_artifacts import DecodedModelCorrupt
@@ -77,6 +80,15 @@ logger = logging.getLogger(__name__)
 
 MODEL_PARAMS_COUNT_KEY = "model_params_count"
 _CACHED_REFERENCES = TypeAdapter(dict[str, float])
+_QUANT_TASK_SPEC = TypeAdapter(QuantTaskSpec)
+
+
+def parse_quant_format(value: str) -> AnyQuantFormat:
+    """A QUANT_FORMAT value: a single format or a mixed-precision budget."""
+    try:
+        return QuantFormat(value)
+    except ValueError:
+        return QuantMixedFormat(value)
 
 
 class QuantEvaluationArgs(BaseModel):
@@ -85,8 +97,8 @@ class QuantEvaluationArgs(BaseModel):
     dataset: str
     original_model: str
     repo: str
-    quant_spec: QuantFixedSpec | None = None
-    quant_format: QuantFormat | None = None
+    quant_spec: QuantTaskSpec | None = None
+    quant_format: AnyQuantFormat | None = None
     # Local decoded model dir (freeform); vLLM loads it instead of repo, results stay keyed by repo.
     model_path: str | None = None
     eval_gpu: QuantEvalGpu | None = None
@@ -167,12 +179,22 @@ def check_gpu(
 
 def load_hub_config(repo: str) -> object:
     """The repo's parsed config.json. ValueError (a scored fail for a submission) when it is over QUANT_CONFIG_MAX_BYTES:
-    the size is checked before the file is read, so a huge one never reaches json.loads or the config resolver."""
-    path = Path(hf_hub_download(repo, "config.json", token=os.environ.get("HUGGINGFACE_TOKEN")))
-    size = path.stat().st_size
+    the size is read from the hub before downloading and checked again after, so a huge file never reaches the disk,
+    json.loads or the config resolver. A repo without config.json is left to the download, which raises for it."""
+    token = os.environ.get("HUGGINGFACE_TOKEN")
+    listed = HfApi(token=token).get_paths_info(repo, ["config.json"])
+    if listed:
+        _check_config_size(getattr(listed[0], "size", None))
+    path = Path(hf_hub_download(repo, "config.json", token=token))
+    _check_config_size(path.stat().st_size)
+    return json.loads(path.read_text())
+
+
+def _check_config_size(size: int | None) -> None:
+    if size is None:
+        raise ValueError("config.json is not a file")
     if size > vcst.QUANT_CONFIG_MAX_BYTES:
         raise ValueError(f"config.json is {size} bytes, over the {vcst.QUANT_CONFIG_MAX_BYTES} byte cap")
-    return json.loads(path.read_text())
 
 
 class FixedConfigCheck(BaseModel):
@@ -187,14 +209,14 @@ class FixedConfigCheck(BaseModel):
 
 
 def _config_failure(
-    repo: str, spec: QuantFixedSpec, config_loader: Callable[[str], object], check: FixedConfigCheck
+    repo: str, spec: QuantTaskSpec, config_loader: Callable[[str], object], check: FixedConfigCheck
 ) -> str | None:
     try:
         config = config_loader(repo)
     except LocalEntryNotFoundError:
         # The hub was unreachable and nothing is cached: an outage, not the miner's fault.
         raise
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:  # RecursionError: JSON nested too deep to parse
         if is_infra_error(e):
             # A timeout, a transport drop, a 5xx or a 429 reading the file says nothing about the submission.
             raise
@@ -218,7 +240,7 @@ def evaluate_repo(
     examples: list[QuantEvalExample],
     engine_factory: Callable[[str], PromptLogprobEngine],
     layer_check: Callable[[PromptLogprobEngine], dict[str, str]],
-    quant_spec: QuantFixedSpec | None = None,
+    quant_spec: QuantTaskSpec | None = None,
     config_loader: Callable[[str], object] = load_hub_config,
     config_check: FixedConfigCheck | None = None,
     model_path: str | None = None,
@@ -397,7 +419,7 @@ def allowed_skus_for_run(
     reference_only: bool,
     repos: list[str],
     reference_model: str | None,
-    quant_spec: QuantFixedSpec | None,
+    quant_spec: QuantTaskSpec | None,
     decoded_model_urls: dict,
     calibration_dataset_url: str | None = None,
 ) -> tuple[QuantEvalSku, ...]:
@@ -481,8 +503,8 @@ def main():
         logger.error("Missing required environment variables.")
         exit(1)
 
-    quant_spec = QuantFixedSpec.model_validate_json(quant_spec_json) if quant_spec_json else None
-    quant_format = QuantFormat(quant_format_str) if quant_format_str else None
+    quant_spec = _QUANT_TASK_SPEC.validate_json(quant_spec_json) if quant_spec_json else None
+    quant_format = parse_quant_format(quant_format_str) if quant_format_str else None
     decoded_model_urls = parse_decoded_model_urls(os.environ.get(core_cst.DECODED_MODEL_URLS_ENV))
     reference_model = os.environ.get(core_cst.QUANT_REFERENCE_MODEL_ENV, "").strip() or None
     cached_references = parse_cached_references(os.environ.get(core_cst.QUANT_CACHED_REFERENCES_ENV))

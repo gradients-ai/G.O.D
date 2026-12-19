@@ -30,9 +30,8 @@ from core.models.dataset_models import TextDatasetType
 from core.models.payload_models import DiffusionLosses
 from core.models.payload_models import EvaluationResultImage
 from core.models.payload_models import EvaluationResultText
-from core.models.quant_models import QuantFixedSpec
-from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import quant_format_of
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TEXT_TASK_TYPES
 from core.models.task_models import TaskType
@@ -64,10 +63,12 @@ from validator.evaluation.notifications import task_deployment_ids_for_hotkeys
 from validator.evaluation.quant_artifacts import HubArtifactListing
 from validator.evaluation.quant_artifacts import artifact_bytes_from_hub
 from validator.evaluation.quant_artifacts import artifact_listing_from_hub
+from validator.evaluation.quant_structure import MixedBase
 from validator.evaluation.quant_structure import StructuralCheckUnavailable
 from validator.evaluation.quant_structure import TensorSet
 from validator.evaluation.quant_structure import expected_tensor_set_for
 from validator.evaluation.quant_structure import fixed_submission_failure
+from validator.evaluation.quant_structure import mixed_submission_failure
 from validator.infrastructure.minio_client import async_minio_client
 from validator.scoring.models import EvalHotkeyResults
 from validator.scoring.models import MinerResults
@@ -610,10 +611,6 @@ def _base_model_submission_result(task_type: TaskType) -> EvaluationResultText:
     return EvaluationResultText(is_finetune=False, eval_loss=0.0)
 
 
-def _quant_format_for(quant_spec: QuantFixedSpec | None) -> QuantFormat | None:
-    return next((quant_format for quant_format in QuantFormat if quant_format.spec() == quant_spec), None)
-
-
 T = TypeVar("T")
 
 
@@ -648,7 +645,7 @@ async def _structurally_checked_repos(
     been dispatched yet); it is never a scored fail. A repo's reference is its reference_models entry (its own
     model on an own-model task), else the entrants' common input.
     """
-    expected_by_model: dict[str, TensorSet] = {}
+    expected_by_model: dict[str, TensorSet | MixedBase] = {}
     unsupported: dict[str, str] = {}
     passing = []
     for repo in repos:
@@ -668,7 +665,10 @@ async def _structurally_checked_repos(
             results[repo] = EvaluationInfraError(f"structural check cannot run: unsupported base {reference_model}: {reason}")
             continue
         expected = expected_by_model[reference_model]
-        failure = await _read_hub_with_retries(lambda: fixed_submission_failure(repo, expected), repo)
+        if isinstance(expected, MixedBase):
+            failure = await _read_hub_with_retries(lambda: mixed_submission_failure(repo, expected, task.quant_spec), repo)
+        else:
+            failure = await _read_hub_with_retries(lambda: fixed_submission_failure(repo, expected), repo)
         if failure is None:
             passing.append(repo)
         else:
@@ -726,7 +726,7 @@ async def _evaluate_quant_submissions(
         file_format=FileFormat.JSON,
         num_gpus=num_gpus,
         quant_spec=quant_spec,
-        quant_format=_quant_format_for(quant_spec),
+        quant_format=quant_format_of(quant_spec),
         task_id=task.task_id,
         psql_db=config.psql_db if config is not None else None,
         decoded_model_urls=decoded_model_urls,
