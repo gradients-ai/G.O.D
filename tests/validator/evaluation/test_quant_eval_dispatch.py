@@ -410,6 +410,8 @@ def _hub_config_file(monkeypatch, tmp_path, text: str):
         return str(path)
 
     monkeypatch.setattr(quant, "hf_hub_download", hf_hub_download)
+    listed = [SimpleNamespace(size=len(text.encode()))]
+    monkeypatch.setattr(quant, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=lambda repo, paths: listed))
     return downloads
 
 
@@ -428,6 +430,34 @@ def test_load_hub_config_refuses_a_huge_file_before_parsing_it(monkeypatch, tmp_
 
     with pytest.raises(ValueError, match="over the"):
         quant.load_hub_config(REPO)
+
+
+def test_load_hub_config_refuses_a_huge_file_before_downloading_it(monkeypatch):
+    downloads = []
+    huge = [SimpleNamespace(size=vcst.QUANT_CONFIG_MAX_BYTES + 1)]
+    monkeypatch.setattr(quant, "HfApi", lambda token=None: SimpleNamespace(get_paths_info=lambda repo, paths: huge))
+    monkeypatch.setattr(quant, "hf_hub_download", lambda *args, **kwargs: downloads.append(args))
+
+    with pytest.raises(ValueError, match="over the"):
+        quant.load_hub_config(REPO)
+    assert downloads == []
+
+
+def test_a_too_deeply_nested_config_is_a_scored_fail():
+    def nested(repo):
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    result = quant.evaluate_repo(
+        repo=REPO,
+        examples=EXAMPLES,
+        engine_factory=lambda _repo: FakeEngine(),
+        layer_check=_layer_check(),
+        quant_spec=W4A16,
+        config_check=SAME_CONFIG,
+        config_loader=nested,
+    )
+
+    assert result["quant_failure"].startswith("config.json unreadable: maximum recursion depth")
 
 
 def test_a_huge_submitted_config_is_a_scored_fail(monkeypatch, tmp_path):

@@ -23,9 +23,9 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 | You submit | a training repository. Its container writes one compressed model per task. The repository must also contain a `decoder/` directory, which is required to enter and is used on freeform tasks only |
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository. It is the same file name the text tournament uses |
 | Enrolment | the shared checks, made at your pinned commit, plus a [decoder check](#enrolment-checks) |
-| Tracks | fixed: a checkpoint in a prescribed format, loaded as it is. Freeform: any bytes, which your `decoder/` expands to bf16 |
-| Rounds | three, one task each: freeform, fixed, freeform |
-| Boss round | four tasks: two freeform, two fixed |
+| Tracks | fixed: a checkpoint in a prescribed format (one format for every layer, [mixed precision](#mixed-precision) under a bits budget, or an [MLX](#mlx) format), loaded as it is. Freeform: any bytes, which your `decoder/` expands to bf16 |
+| Rounds | three, one task each. Each task's kind (free, fixed, mixed precision or MLX) is [drawn per tournament](#how-kinds-are-drawn) |
+| Boss round | four tasks, each with a drawn kind |
 | Task score | fixed: loss, lower is better. Freeform: total bytes with a penalty on loss, lower is better |
 
 ## Rounds
@@ -34,15 +34,15 @@ The models you compress come from a text tournament. They are the models its def
 
 Each round is one task. Every miner in the round, and the boss, compresses the same input model at the same time.
 
-| Round | Track | Input model | Advance |
+| Round | Kind | Input model | Advance |
 | --- | --- | --- | --- |
-| R1 | freeform | text boss's model on text round 1's instruct task | top 8 |
-| R2 | fixed | text boss's model on text round 2's instruct task | top 4, then the viability cut |
-| R3 | freeform | text boss's model on the medium instruct task | top 1 |
+| R1 | drawn | text boss's model on text round 1's instruct task | top 8 |
+| R2 | drawn | text boss's model on text round 2's instruct task | top 4, then the viability cut |
+| R3 | drawn | text boss's model on the medium instruct task | top 1 |
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
-A fixed task draws its format from the [fixed formats](#fixed-formats).
+Each task's kind is free (the freeform track), fixed, mixed precision or MLX, drawn per tournament: see [How kinds are drawn](#how-kinds-are-drawn). The three rounds of a tournament are three different kinds.
 
 - The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
@@ -64,17 +64,18 @@ A fixed task draws its format from the [fixed formats](#fixed-formats).
 
 The challenger and the boss meet on four tasks. Both compress the same input model on each. They are played one at a time, least compute first, and the round stops once the crown is out of reach ([Boss round order](../validator/tournament/README.md#boss-round-order)).
 
-| Task | Track | Input model | Format |
-| --- | --- | --- | --- |
-| 1 | freeform | text boss's model on text round 2's instruct task | yours |
-| 2 | fixed | text boss's model on the medium instruct task | drawn |
-| 3 | freeform | text boss's continuous model | yours |
-| 4 | fixed | text boss's continuous model | drawn |
+| Task | Kind | Input model |
+| --- | --- | --- |
+| 1 | drawn | text boss's model on text round 2's instruct task |
+| 2 | drawn | text boss's model on the medium instruct task |
+| 3 | drawn | text boss's continuous model |
+| 4 | drawn | text boss's continuous model |
 
-Source: [`FINAL_ROUND_QUANT_TASK_DISTRIBUTION`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
+Source: [`QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
 
 - The boss trains its four entries in the boss round, alongside the challenger.
-- Each fixed task draws one of the [fixed formats](#fixed-formats). Both players get the same format on a task. The two fixed tasks get different formats.
+- Both players get the same kind and format on a task. See [How kinds are drawn](#how-kinds-are-drawn).
+- A task drawn free is the freeform track (the format is yours); every other kind is a fixed-track task.
 
 ## What your code receives
 
@@ -228,13 +229,73 @@ Source: [`core/models/quant_models.py`](../core/models/quant_models.py), [`QUANT
 - The name reads `W<weight bits>A<activation bits>-<sym|asym>-g<group size>`. `A16` means bf16 activations.
 - All six have integer weights, bf16 scales and bf16 activations, and run on vLLM's `HummingLinearKernel`.
 
-#### How formats are drawn
+#### Mixed precision
 
-- Every fixed task, in every round and in the boss round, draws its format at random from the list above.
-- A tournament has three fixed tasks: round 2 and the two fixed boss-round tasks. They get three different formats, at least one 2-bit and at least one 3-bit. Which task gets which is random.
-- The draw is seeded by the tournament, so a replaced task keeps the format of the task it replaces.
+A mixed-precision task (`QUANT_SPEC` with `"kind": "mixed"`, [`QuantMixedSpec`](../core/models/quant_models.py)) lets you pick each linear layer's format, under a budget of average bits per weight.
 
-Source: [`QUANT_FIXED_FORMAT_SLOTS`](../validator/tournament/constants.py), [`quant_slot_format`](../validator/tournament/task_creator.py).
+- Each layer may take any integer format with 2, 3 or 4 weight bits, group size 32, 64 or 128, symmetric or asymmetric, and bf16 activations (18 formats). The budget is `max_bits_per_weight`: 2.5, 3.0 or 3.5.
+- Average bits per weight = the stored bits of every quantised linear layer (`weight_packed` and `weight_zero_point` at 32 bits per word, `weight_scale` at 16 bits per value) divided by those layers' weight count (`out x in`). `weight_shape` is not counted. Embeddings and `lm_head` stay bf16 and are not counted.
+- Example: 2-bit symmetric g128 is 2 + 16/128 = 2.125 bits per weight; 4-bit symmetric g128 is 4.125; 2-bit asymmetric g32 is 2.5625. On a 3.0 budget you could put about 44% of the weights in 4-bit symmetric g128 and the rest in 2-bit symmetric g128.
+- Layers vLLM fuses share one format: `q_proj`, `k_proj` and `v_proj` of a layer, and `gate_proj` and `up_proj`.
+- Every linear layer is quantised. A bf16 linear layer is a scored fail.
+- Over the budget, split fused layers, or a `config.json` that does not match the stored weights are scored fails, found from the shard headers before any GPU is used ([`check_mixed_submission`](../validator/evaluation/quant_structure.py), [`mixed_layer_formats`](../validator/evaluation/quant_config_check.py)).
+
+**Config.** Any number of `config_groups`, each with one of the 18 formats in `weights` (as in the fixed-format block below) and `input_activations: null`. `targets` holds `"Linear"` (the default group; at most one group may use it) or exact layer names such as `model.layers.0.mlp.down_proj`, written without `.weight`, as the base model names them. `"re:"` patterns are not accepted. A layer takes the group that names it, else the `"Linear"` group. A name that is not a quantised linear layer, a layer named more than once, or a layer in no group with no `"Linear"` group is a scored fail. Use the names the base checkpoint stores: on most bases that is `q_proj`, `k_proj`, `v_proj`, `gate_proj` and `up_proj`, not vLLM's fused `qkv_proj` or `gate_up_proj`; a base that stores those fused (Phi-3) is named by its fused layers. A config may hold at most 64 groups. If your llm-compressor recipe used `"re:"` targets, `config.json` keeps them: replace each group's `targets` with the layer names it matched before you upload.
+
+<details>
+<summary>A mixed-precision <code>quantization_config</code>: every <code>down_proj</code> in 4-bit, the rest in 2-bit</summary>
+
+```json
+"quantization_config": {
+  "quant_method": "compressed-tensors",
+  "format": "pack-quantized",
+  "ignore": ["lm_head"],
+  "kv_cache_scheme": null,
+  "config_groups": {
+    "group_0": {
+      "targets": ["model.layers.0.mlp.down_proj", "model.layers.1.mlp.down_proj", "..."],
+      "format": "pack-quantized",
+      "weights": {"type": "int", "strategy": "group", "num_bits": 4, "group_size": 128,
+                  "symmetric": true, "actorder": null, "scale_dtype": "torch.bfloat16"},
+      "input_activations": null,
+      "output_activations": null
+    },
+    "group_1": {
+      "targets": ["Linear"],
+      "format": "pack-quantized",
+      "weights": {"type": "int", "strategy": "group", "num_bits": 2, "group_size": 64,
+                  "symmetric": false, "actorder": null, "scale_dtype": "torch.bfloat16"},
+      "input_activations": null,
+      "output_activations": null
+    }
+  }
+}
+```
+
+</details>
+
+**Tensors.** Each linear layer has the tensors of its own format (table below). Everything else is as on a fixed-format task.
+
+#### How kinds are drawn
+
+From the tournament of 4 January 2027 (tournaments created on or after `QUANT_KIND_DRAW_EFFECTIVE_FROM`), every task of a compression tournament draws its kind: the three rounds, then the four boss-round tasks, in that order ([`quant_kind_draw.py`](../validator/tournament/quant_kind_draw.py)).
+
+| Kind | Track | What is drawn with it | Bit width |
+| --- | --- | --- | --- |
+| free | freeform | a [loss budget](#freeform) | none |
+| fixed | fixed | one of the [fixed formats](#fixed-formats) | 2 or 3 |
+| mixed | fixed | a [mixed-precision](#mixed-precision) budget | 2.5, 3.0 or 3.5 bits per weight |
+| MLX | fixed | one of the [MLX formats](#mlx) | 2, 3 or 4 |
+
+- Kinds are drawn without replacement. The first four tasks (rounds 1-3 and boss task 1) are the four kinds, in a random order.
+- Then the kinds are drawn again for boss tasks 2-4. From here on a task never takes a bit width the tournament has already used: after a 3-bit fixed task, a later MLX task is 2-bit or 4-bit. A kind with no width left is skipped.
+- From the second draw on, whole bit widths are shared between fixed and MLX (in the first four tasks a fixed and an MLX task can have the same width). Each mixed-precision budget is a width of its own: mixed at 3.0 does not use up 3-bit.
+- Free has no width and may come up twice. Each free task draws its own loss budget: one free task of every tournament has a budget of 0, and two free tasks of a tournament never have the same budget.
+- The draw is seeded by the tournament, so a replaced task keeps the kind, format and budget of the task it replaces.
+- Read the kind from what your code receives: `--task-type` is `QuantFreeformTask` for free and `QuantFixedTask` for every other kind, and `--quant-spec` carries `"kind": "mixed"` or `"kind": "mlx"` (a fixed format has no `kind` key).
+- From 11 January 2027 the registration lint is enforced for every compression entry, whatever kinds its tasks draw: git dependencies pinned to a commit SHA and pip installs hash-pinned. A Dockerfile that installs `mlx` or `mlx_lm` must pin them the same way.
+
+Source: [`QUANT_DRAW_KINDS`, `QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`draw_quant_kinds`](../validator/tournament/quant_kind_draw.py).
 
 **Config.** `config.json` is the input model's, with a `quantization_config` added that matches the spec. Configs are compared as the evaluator resolves them. Five keys may differ from the input model's: `quantization_config`, `transformers_version`, `_name_or_path`, `dtype` and `torch_dtype`. Any other changed, missing or added field is a scored fail ([`quant_config_check.py`](../validator/evaluation/quant_config_check.py)).
 
@@ -268,6 +329,7 @@ With llm-compressor:
 
 - `GPTQModifier` defaults to `actorder="static"`, which writes an `actorder` the config check rejects. Pass `actorder=None`.
 - Save with `model.save_pretrained(path, save_compressed=True, quantization_format="pack-quantized")`. An `int-quantized` checkpoint (unpacked weights) fails the tensor check.
+- If the input model ties its embeddings and stores no `lm_head.weight` (for example Gemma 2), llm-compressor still saves a separate `lm_head.weight`. Delete that tensor from your safetensors (and from `model.safetensors.index.json`) before uploading, or the tensor check fails it as an extra tensor.
 
 **Tensors.** The tensors must be exactly the set the input model implies under the spec ([`expected_fixed_tensor_set`](../validator/evaluation/quant_structure.py)). Every 2-D `*.weight` except `embed_tokens` and `lm_head.weight` is replaced by:
 
@@ -283,8 +345,51 @@ With llm-compressor:
 - Packing is dense: values form a contiguous bitstream across 32-bit words, with no padding bits.
 - A symmetric format has no `weight_zero_point`.
 - An extra tensor, a missing tensor or a different shape is a scored fail.
-- When the input model ties `lm_head.weight` to the embedding, a stored `lm_head.weight` is optional, as `BF16` at the embedding's shape.
-- After loading, every linear layer must be quantised with the spec's scheme and run the expected kernel ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)).
+- `lm_head.weight` follows the input model:
+  - The input model stores one and is not tied: keep it, as `BF16` at its shape.
+  - The input model stores one and is tied: keeping it is optional, as `BF16` at the embedding's shape.
+  - The input model stores none (tied, for example Gemma 2): your checkpoint must not have one. It counts as an extra tensor, a scored fail.
+- After loading, every linear layer must be quantised with the spec's scheme (on a mixed-precision task, the format its config group gives it) and run the expected kernel ([`quant_vllm.py`](../validator/evaluation/quant_vllm.py)).
+
+#### MLX
+
+An MLX task (`QUANT_SPEC` with `"kind": "mlx"`, [`QuantMlxSpec`](../core/models/quant_models.py)) asks for the model in one Apple Silicon [MLX](https://github.com/ml-explore/mlx) format: MLX affine quantisation at one bit width and one group size for every quantised layer. You are ranked on loss, as on every fixed task. The `quantization_config`, tensor and kernel rules above are for the other fixed kinds; an MLX upload follows this section instead.
+
+| Format | Bits | Group size | | Format | Bits | Group size | | Format | Bits | Group size |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `mlx-2bit-g32` | 2 | 32 | | `mlx-3bit-g32` | 3 | 32 | | `mlx-4bit-g32` | 4 | 32 |
+| `mlx-2bit-g64` | 2 | 64 | | `mlx-3bit-g64` | 3 | 64 | | `mlx-4bit-g64` | 4 | 64 |
+| `mlx-2bit-g128` | 2 | 128 | | `mlx-3bit-g128` | 3 | 128 | | `mlx-4bit-g128` | 4 | 128 |
+
+This is `--quant-spec` for `mlx-4bit-g64`:
+
+```json
+{"kind": "mlx", "bits": 4, "group_size": 64, "mode": "affine"}
+```
+
+**What you upload.** An MLX checkpoint, as `mlx_lm.convert -q --q-bits <bits> --q-group-size <group size>` saves it: safetensors weights under the input model's own tensor names, and a `config.json`. Listed in the manifest with `"track": "fixed"`.
+
+**Tensors.** A quantised layer stores three tensors in place of its `[out, in]` float `weight`, as `mlx.core.quantize` writes them:
+
+| Tensor | dtype | Shape | Content |
+| --- | --- | --- | --- |
+| `<layer>.weight` | uint32 | `[out, in x bits / 32]` | the quantised values, packed |
+| `<layer>.scales` | float16 or bfloat16 | `[out, in / group size]` | one scale per group |
+| `<layer>.biases` | same as `scales` | `[out, in / group size]` | one bias per group |
+
+- A group is `group size` consecutive weights of one row. The weights of a group are `scales x q + biases`, with `q` the stored value, 0 to `2^bits - 1`.
+- Packing is MLX's: each row is one little-endian bitstream, value `j` in bits `j x bits` to `(j + 1) x bits`. Bit 0 is the lowest bit of the row's first uint32. A 3-bit value can straddle two words.
+- Every linear layer (2-D weight) other than the token embedding and `lm_head` must be quantised in the task's format.
+- The token embedding and `lm_head` may be quantised in the task's format, as `mlx_lm.convert` does by default, or left float. Nothing may be quantised at another bit width or group size.
+- Every other tensor of the input model (norms, biases) is stored float16 or bfloat16 with its own name and shape. Nothing else is stored. On an input model with tied embeddings, `lm_head` may be left out; a stored one is not used.
+- The weights are `model.safetensors`, or shards listed in `model.safetensors.index.json`, as mlx_lm saves them. Every safetensors file sits at the top level of the repository, and all of them are read. File names use only letters, digits, `.`, `_` and `-`.
+
+**Config.** `config.json` must hold `"quantization": {"group_size": <group size>, "bits": <bits>}`. `"mode": "affine"` may be added. No per-layer entries. If `quantization_config` is present (mlx_lm writes it), it must be the same block. The model is scored under the input model's own config and tokenizer, so nothing else in your `config.json` is read.
+
+**How it is scored.** The evaluator has no Macs. It checks the layout above exactly, first from the file headers before any GPU is used and again on the downloaded files ([`quant_mlx.py`](../validator/evaluation/quant_mlx.py)). It then rebuilds every quantised weight as `scales x q + biases` in float32, stores the model bf16, and scores that model in vLLM on the same test rows and with the same loss as every other task ([`quant_mlx_decode.py`](../validator/evaluation/quant_mlx_decode.py)). Float tensors are cast to bf16, so store them bf16 if float16 rounding matters to you. A wrong layout, config or file is a [scored fail](#scored-fail-or-infrastructure-error).
+
+- You do not need MLX to write the format. Any code that writes these tensors passes; `mlx.core.quantize` and `mlx_lm.convert` are the reference.
+- The scales and biases are yours to choose: the check is on the layout, the score is on the loss.
 
 ### Freeform track: artifact and decoder
 
@@ -483,5 +588,7 @@ Then check two things by hand:
 - [ ] Your code reads `QUANT_TARGET` and `QUANT_CALIBRATION_PATH`, which every compression task sets.
 - [ ] A complete output and `quant_manifest.json` are in your output directory before the deadline.
 - [ ] Fixed: the input model's `config.json` with `quantization_config` added, and the exact tensor set for the format in `--quant-spec`.
+- [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"` and `"kind": "mlx"`. Any round can draw any kind.
+- [ ] MLX: an MLX checkpoint in the task's bits and group size, with `quantization: {group_size, bits}` in `config.json`.
 - [ ] Freeform: `decode.py` writes only top-level bf16 `*.safetensors` with the input model's names and shapes, inside the sandbox limits.
 - [ ] The repository meets the shared rules in [Training repository](miner.md#training-repository) and [Fair play and review](miner.md#fair-play-and-review).

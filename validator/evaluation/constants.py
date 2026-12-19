@@ -2,6 +2,7 @@ from core.constants.datasets import GRPO_DEFAULT_FIELD_PROMPT
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantEvalSku
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantKind
 
 
 DIFFUSION_TEXT_GUIDED_EVAL_WEIGHT = 0.5
@@ -216,6 +217,30 @@ QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
     QuantFormat.W2A16_SYM_G64: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G32: frozenset({"HummingLinearKernel"}),
 }
+# Mixed precision: the kernels a layer of each weight bit-width may run (int weights, bf16 activations, any group size
+# and symmetry). Measured on H100 with vLLM 0.31.0 for all 18 layer formats: 2- and 3-bit run Humming; 4-bit runs
+# Machete at g64/g128 (sym and asym) and Marlin at g32.
+QUANT_MIXED_EXPECTED_KERNEL_CLASSES: dict[int, frozenset[str]] = {
+    2: frozenset({"HummingLinearKernel"}),
+    3: frozenset({"HummingLinearKernel"}),
+    4: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
+}
+# vLLM's fused Linear layers and the checkpoint layers each one loads.
+QUANT_FUSED_LINEAR_SHARDS: dict[str, tuple[str, ...]] = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
+# ---- MLX (quant_mlx.py, quant_mlx_decode.py) ----
+# Kinds whose upload vLLM cannot load: the evaluator checks the upload's layout, decodes it to a bf16 model dir and scores
+# that like any bf16 model (no compressed-tensors config or kernel check). A new such kind adds itself here and its
+# decoder to evaluators/quant.py LOCAL_DECODERS.
+QUANT_DECODED_KINDS: frozenset[QuantKind] = frozenset({QuantKind.MLX})
+# The decoded bf16 model is written in shards of at most this many bytes.
+QUANT_MLX_DECODED_SHARD_BYTES = 4 << 30
+# An MLX upload's safetensors files may hold at most the base stored bf16 times this, plus the slack (headers): every
+# format is smaller, so more is padding the evaluator would download for nothing.
+QUANT_MLX_UPLOAD_BYTES_HEADROOM = 1.05
+QUANT_MLX_UPLOAD_BYTES_SLACK = 64 << 20
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
 QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {

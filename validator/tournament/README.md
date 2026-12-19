@@ -34,6 +34,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `performance_utils.py` | Shared performance helpers. |
 | `quant_reference.py` | Which bf16 model a compression result is normalised by. |
 | `quant_reference_prepass.py` | Measures each task's bf16 reference before miners train. |
+| `quant_kind_draw.py` | The kind (free, fixed, mixed precision or MLX), format and budget each compression slot draws per tournament. |
 | `quant_sources.py` | The link between a compression tournament and its text tournament. |
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
 | `repo_diff_report.py` | Repository diff report for a completed tournament. |
@@ -81,10 +82,10 @@ The image tournament has no seed tasks: the boss trains each round's task in the
 
 1. **Binding.** The compression tournament binds to one text tournament ([Sources](#sources)). Until one qualifies it waits.
 2. **Seeds.** When the first round is created, the seven compression seeds are created. Each is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
-3. **Round 1.** A freeform task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
+3. **Round 1.** A task of the kind the tournament drew for it (`quant_kind_draw.py`: free, fixed, mixed precision or MLX; the same holds for every round and boss-round task) on the text boss's `text_r1` model. All enrolled miners and the boss train it.
 4. **Entry gates.** As in the text flow, before round 2 is built.
-5. **Round 2.** A fixed task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
-6. **Round 3.** A freeform task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
+5. **Round 2.** A task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
+6. **Round 3.** A task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
 7. **Early stop.** The check after round 3 can end the tournament ([Early stop](#early-stop)).
 8. **Boss round.** The four boss-round seeds are attached, and the boss and the challenger train them ([Seeds](#seeds)). The tasks are in the [compression guide](../../docs/miner_compression.md#the-boss-round).
 9. **Crown and placements.** See [Crown, early stop and placements](#crown-early-stop-and-placements).
@@ -304,7 +305,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- Each fixed-track slot of a compression tournament (round 2 and the two fixed boss-round tasks, `QUANT_FIXED_FORMAT_SLOTS`) takes the format at its position in a sequence seeded by the tournament: `LAUNCH_QUANT_FORMATS` shuffled, reshuffled once every format has been used. No format repeats within a tournament until all have been drawn, the three slots together hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit), and a redraw of a slot gets the same format.
+- Every slot of a compression tournament draws its kind (free, fixed, mixed precision or MLX), named format and, when free, nats budget from one draw seeded by the tournament (`quant_kind_draw.py`): the seven slots in `QUANT_KIND_DRAW_SLOTS` order, kinds without replacement until each has been used, then again without repeating a bit width already picked (`QUANT_DRAW_KINDS` holds each kind's options). The slot's task type follows the kind, so a slot named `*_freeform` can hold a fixed-track task. A redraw of a slot gets the same result. A tournament created before `QUANT_KIND_DRAW_EFFECTIVE_FROM` keeps the static layout (`legacy_slot_draw`): `QUANT_SLOT_SPECS` types, round 1 mixed precision, and the boss round's continuous-model fixed task mixed with probability `QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY`.
 
 </details>
 

@@ -15,7 +15,9 @@ from core.constants.environments import EnvironmentName as EnvironmentName
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import TrainingRepoResponse
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFreeformRule
+from core.models.quant_models import QuantKind
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from core.models.trainer_contract_models import GPUInfo
@@ -1393,7 +1395,11 @@ class QuantSourceSlot(str, Enum):
 
 class QuantSlotSpec(BaseModel):
     """What a slot is made of: the text seed role whose boss model it compresses, its quant task type and the quant seed role
-    that holds its task (the boss trains every slot's task as a seed)."""
+    that holds its task (the boss trains every slot's task as a seed).
+
+    task_type is the slot's type in a tournament created before the kind draw (QUANT_KIND_DRAW_EFFECTIVE_FROM). From then
+    on a slot's kind, and so its task type, is drawn per tournament (quant_kind_draw.quant_slot_draw): the slot names
+    keep their freeform / fixed suffix as stable identifiers only."""
 
     text_role: SeedRole
     task_type: TaskType
@@ -1402,7 +1408,7 @@ class QuantSlotSpec(BaseModel):
 
 QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
     QuantSourceSlot.R1: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.QUANT_R1
+        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R1
     ),
     QuantSourceSlot.R2: QuantSlotSpec(
         text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R2
@@ -1437,6 +1443,46 @@ QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
 QUANT_SLOT_BY_SEED_ROLE: dict[SeedRole, QuantSourceSlot] = {
     spec.quant_seed_role: slot for slot, spec in QUANT_SLOT_SPECS.items() if spec.quant_seed_role is not None
 }
+
+
+class QuantKindOption(BaseModel):
+    """One thing a kind can be drawn as: a named format and its bit width. width_key is what the kind draw keeps from
+    repeating within a tournament (integer bit widths are shared across kinds; a mixed-precision budget is its own);
+    None for a kind with no width (free)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    quant_format: AnyQuantFormat | None = None
+    bit_width: float | None = None
+    width_key: str | None = None
+
+
+class QuantDrawKind(BaseModel):
+    """One kind in the kind draw: its options and the tournaments that draw it (created at or after effective_from)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: QuantKind
+    options: tuple[QuantKindOption, ...]
+    effective_from: datetime
+
+
+class QuantSlotDraw(BaseModel):
+    """What a slot of a quant tournament is: its kind, named format and bit width (None for free) and, for a free slot,
+    its nats budget (None where the tournament sets none)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    slot: QuantSourceSlot
+    kind: QuantKind
+    quant_format: AnyQuantFormat | None = None
+    bit_width: float | None = None
+    nats_budget: float | None = None
+
+    @property
+    def task_type(self) -> TaskType:
+        """free is the freeform track; every other kind is a fixed-track task judged on loss."""
+        return TaskType.QUANTFREEFORMTASK if self.kind == QuantKind.FREE else TaskType.QUANTFIXEDTASK
 
 
 class QuantTournamentSource(BaseModel):

@@ -1,15 +1,24 @@
 from datetime import date
+from datetime import datetime
+from datetime import timezone
 
 from core.constants.environments import TrainingStartPoint
 from core.models.image_models import IMAGE_MODEL_CAPABILITIES
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
+from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import AnyQuantFormat
+from core.models.quant_models import QuantKind
+from core.models.quant_models import QuantMixedFormat
+from core.models.quant_models import QuantMlxFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import ChunkScheme
 from validator.tournament.models import ImageRoundSpec
+from validator.tournament.models import QuantDrawKind
+from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantRoundSpec
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import SeedRole
@@ -453,7 +462,9 @@ R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 # The quant boss round is four compression tasks: the text boss's round-2 model freeform, its round-3 model fixed, and its
 # continuous model freeform and fixed. The quant boss trains its four entries as soon as each source model has landed (they
 # are seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
-# over these four and rounds 1-3 (crown.py).
+# over these four and rounds 1-3 (crown.py). The freeform / fixed split below is the layout of a tournament created before
+# the kind draw; from QUANT_KIND_DRAW_EFFECTIVE_FROM each of the four draws its kind, so the split varies by tournament
+# (the count stays four, and the crown rule decides each task by its own type).
 FINAL_ROUND_QUANT_TASK_DISTRIBUTION: dict[TaskType, int] = {
     TaskType.QUANTFREEFORMTASK: 2,
     TaskType.QUANTFIXEDTASK: 2,
@@ -464,13 +475,76 @@ FINAL_ROUND_QUANT_TASKS = sum(FINAL_ROUND_QUANT_TASK_DISTRIBUTION.values())
 # mapped type. After its first completed tournament the mapping is never consulted again.
 BOSS_SEED_TOURNAMENT_TYPE: dict[TournamentType, TournamentType] = {TournamentType.QUANT: TournamentType.TEXT}
 
-# The fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the tournament's draw
-# sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats within a
-# tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same format.
-# Between them these slots hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit).
+# The single-format fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the
+# tournament's draw sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats
+# within a tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same
+# format. The first QUANT_FORMAT_COVERING_SLOTS of them (round 2 and the boss round's round-3 task) hold one format of each
+# weight bit-width on the list: one 2-bit and one 3-bit. The boss round's continuous-model task takes the next one when it is
+# not mixed precision (QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY).
 QUANT_FIXED_FORMAT_SLOTS = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+QUANT_FORMAT_COVERING_SLOTS = 2
 # The fixed slot nothing creates. It draws after the slots above, so that a row of it can still be replaced.
 QUANT_UNCREATED_FIXED_FORMAT_SLOTS = (QuantSourceSlot.BOSS_R2_FIXED,)
+# Mixed precision (QuantMixedFormat: a bits-per-weight budget). Round 1 is always mixed and takes the first budget of the
+# tournament's budget draw (scheduler.draw_quant_mixed_format_without_replacement). The boss round's continuous-model fixed
+# task is mixed with this probability, seeded by the tournament, and then takes the second budget (one round 1 did not get).
+QUANT_MIXED_FORMAT_SLOTS = (QuantSourceSlot.R1, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY = 0.5
+
+# ---- Kind draw (quant_kind_draw.py) ----
+# A quant tournament created at or after this instant draws the kind of every compression slot (free, fixed, mixed or MLX)
+# per tournament; an earlier one keeps the layout above (QUANT_SLOT_SPECS types, QUANT_FIXED_FORMAT_SLOTS,
+# QUANT_MIXED_FORMAT_SLOTS, FREEFORM_BUDGET_SLOTS), so a tournament running when the draw is deployed never changes its
+# tasks. Remove the gate, and that layout, once those tournaments have completed.
+QUANT_KIND_DRAW_EFFECTIVE_FROM = datetime(2027, 1, 2, tzinfo=timezone.utc)
+# The slots that draw a kind: every slot a quant tournament creates a task for, in draw order (rounds 1-3, then the boss
+# round). Written out, never derived: the draw goes slot by slot, so reordering would change the tasks of running
+# tournaments. Add new slots at the end. There are at least as many slots as kinds, so the first pass of the draw gives
+# every tournament each kind once, and so at least one free task.
+QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
+    QuantSourceSlot.R1,
+    QuantSourceSlot.R2,
+    QuantSourceSlot.R3,
+    QuantSourceSlot.BOSS_R2_FREEFORM,
+    QuantSourceSlot.BOSS_R3_FIXED,
+    QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
+    QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
+)
+
+
+def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:
+    """An option of a whole-bit kind: its width is shared with every other whole-bit kind (2, 3 or 4)."""
+    return QuantKindOption(quant_format=quant_format, bit_width=bits, width_key=str(bits))
+
+
+# The kinds the draw picks from and what each can be drawn as: (named format, bit width). Plain data: a new kind is one
+# entry here (with the date its tournaments start), nothing else in the draw changes. free has one option with no width.
+# The draw is recomputed from these lists (replacements included), so adding, removing or reordering a kind's options
+# changes the draws of running tournaments: do it only between tournaments (a test pins the lists).
+# A mixed-precision budget is a width of its own (mixed 3.0 does not use up 3-bit).
+QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
+    QuantDrawKind(kind=QuantKind.FREE, options=(QuantKindOption(),), effective_from=QUANT_KIND_DRAW_EFFECTIVE_FROM),
+    QuantDrawKind(
+        kind=QuantKind.FIXED,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().weight_bits) for quant_format in LAUNCH_QUANT_FORMATS),
+        effective_from=QUANT_KIND_DRAW_EFFECTIVE_FROM,
+    ),
+    QuantDrawKind(
+        kind=QuantKind.MIXED,
+        options=tuple(
+            QuantKindOption(
+                quant_format=quant_format, bit_width=quant_format.spec().max_bits_per_weight, width_key=quant_format.value
+            )
+            for quant_format in QuantMixedFormat
+        ),
+        effective_from=QUANT_KIND_DRAW_EFFECTIVE_FROM,
+    ),
+    QuantDrawKind(
+        kind=QuantKind.MLX,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantMlxFormat),
+        effective_from=QUANT_KIND_DRAW_EFFECTIVE_FROM,
+    ),
+)
 
 # quant_failure for every player of a chained task when no upstream instruct output is usable.
 UPSTREAM_FAILURE_REASON = "upstream instruct run failed"

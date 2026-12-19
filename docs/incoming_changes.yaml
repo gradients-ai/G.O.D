@@ -342,8 +342,8 @@ changes:
       the average stored bits per weight (packed weights and zero points at 32 bits per word, bf16 scales at 16,
       embedding and lm_head left out) is at or under max_bits_per_weight. Give q/k/v one format and gate/up one
       format, and quantise every linear layer. Write a compressed-tensors pack-quantized config with one config
-      group per format: targets are "Linear" (one default group at most), exact layer names or "re:" patterns, and
-      no layer may be named by two groups. The config must match the weights you upload. Check the result loads in
+      group per format: targets are "Linear" (one default group at most) or exact layer names, not "re:" patterns,
+      and no layer may be named twice. The config must match the weights you upload. Check the result loads in
       vLLM. Round 1 is now ranked on loss, not size. Full rules: the Mixed precision section of
       docs/miner_compression.md in PR #1519, merging Friday 25 December.
     prs: [1519]
