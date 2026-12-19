@@ -2096,12 +2096,31 @@ def _normalised_gap(metric: float, best: float, is_higher_better: bool) -> float
     return gap / best if best > 0 else gap
 
 
-def _match_gaps(metrics: dict[str, float], is_higher_better: bool) -> dict[str, float]:
-    finite = [metric for metric in metrics.values() if math.isfinite(metric)]
-    if not finite:
-        return {hotkey: float("inf") for hotkey in metrics}
-    best = max(finite) if is_higher_better else min(finite)
-    return {hotkey: _normalised_gap(metric, best, is_higher_better) for hotkey, metric in metrics.items()}
+def _match_gaps(
+    metrics: dict[str, float], is_higher_better: bool, tiers: dict[str, int] | None = None
+) -> dict[str, float]:
+    """Each entry's normalised gap to the best metric of its own tier (one tier when ``tiers`` is None).
+
+    Tiers keep metrics in different units apart: a freeform match ranks under-cap entries on effective bytes and
+    over-cap entries on their level, so each is measured against the best of its own kind.
+    """
+    by_tier: dict[int, dict[str, float]] = {}
+    for hotkey, metric in metrics.items():
+        by_tier.setdefault((tiers or {}).get(hotkey, 0), {})[hotkey] = metric
+    gaps: dict[str, float] = {}
+    for tier_metrics in by_tier.values():
+        finite = [metric for metric in tier_metrics.values() if math.isfinite(metric)]
+        if not finite:
+            gaps.update({hotkey: float("inf") for hotkey in tier_metrics})
+            continue
+        best = max(finite) if is_higher_better else min(finite)
+        gaps.update({hotkey: _normalised_gap(metric, best, is_higher_better) for hotkey, metric in tier_metrics.items()})
+    return gaps
+
+
+def _gap_tier(result: MinerResults) -> int:
+    """1 for a freeform entry over the cap (ranked on its level), 0 for every other entry."""
+    return int(result.task_type == TaskType.QUANTFREEFORMTASK and result.passed_bar is False)
 
 
 def _shared_positions(ordered_hotkeys: list[str], metrics: dict[str, float]) -> dict[str, int]:
@@ -2189,7 +2208,9 @@ async def _small_tournament_standings(
             if share_tied_ranks
             else {result.hotkey: position for position, result in enumerate(ordered_results, start=1)}
         )
-        match_gaps.append(_match_gaps(metrics, is_higher_better))
+        match_gaps.append(
+            _match_gaps(metrics, is_higher_better, {result.hotkey: _gap_tier(result) for result in ordered_results})
+        )
         match_is_recent_round.append(task.round_id == recent_round_id)
 
     total_matches = len(match_rankings)

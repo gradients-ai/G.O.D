@@ -292,3 +292,108 @@ async def test_runner_up_is_none_for_a_knockout_pre_boss_round(tournament, monke
     final = _round(4, is_final=True)
 
     assert await rr.get_quant_pre_boss_runner_up(TOURNAMENT_ID, final, "A", None) is None
+
+
+def _freeform_over_cap(hotkey: str, level: float, total_bytes: int = 80_000_000) -> MinerResultsText:
+    return MinerResultsText(
+        hotkey=hotkey,
+        test_loss=level,
+        synth_loss=level,
+        is_finetune=True,
+        task_type=TaskType.QUANTFREEFORMTASK,
+        artifact_bytes=total_bytes,
+        decoder_bytes=0,
+        passed_bar=False,
+        reference_loss=1.0,
+    )
+
+
+UNDER_CAP_BYTES = 100_000_000
+
+
+def _gaps(standings) -> dict[str, float]:
+    return {standing.hotkey: standing.summed_gap for standing in standings}
+
+
+@pytest.mark.asyncio
+async def test_under_cap_freeform_winner_no_longer_carries_a_byte_scale_gap(tournament):
+    # R1 freeform A under cap 1, B over cap 2; R2 fixed B 1, C 2, A 3; R3 freeform A 1, B 2. A and B tie on rank sum.
+    # Each tier is measured against its own best, so A's freeform gaps are 0 (not ~1e8) and only R2's margin is left.
+    tournament(
+        {
+            ROUND1_TASK: [_freeform("A", UNDER_CAP_BYTES), _freeform_over_cap("B", 1.05), _freeform_over_cap("C", 1.20)],
+            ROUND2_TASK: [_fixed("B", 1.00), _fixed("C", 1.01), _fixed("A", 1.02)],
+            ROUND3_TASK: [_freeform("A", UNDER_CAP_BYTES), _freeform_over_cap("B", 1.05), _freeform_over_cap("C", 1.20)],
+        },
+        {1: ["A", "B", "C"], 2: ["A", "B", "C"], 3: ["A", "B", "C"]},
+    )
+    tasks = [_task(1, ROUND1_TASK), _task(2, ROUND2_TASK), _task(3, ROUND3_TASK)]
+
+    standings = await rr._small_tournament_standings(tasks, None, {"A", "B", "C"}, seed_round_id="r3")
+
+    by_hotkey = {s.hotkey: s for s in standings}
+    assert by_hotkey["A"].average_rank == by_hotkey["B"].average_rank
+    gaps = _gaps(standings)
+    assert gaps["A"] == pytest.approx(0.02)
+    assert gaps["B"] == pytest.approx(0.0)
+    assert gaps["C"] == pytest.approx(2 * 0.15 / 1.05 + 0.01)
+
+
+@pytest.mark.asyncio
+async def test_over_cap_entry_no_longer_wins_an_average_rank_tie_on_mixed_units(tournament):
+    # R1 freeform A under cap 1, C over cap 2, B over cap 3; R2 fixed B 1, C 2, A 3: all three average rank 2.
+    # Before, R1's best was C's level (~1), so A's R1 gap was ~1e8 and A finished last; per tier A's R1 gap is 0.
+    tournament(
+        {
+            ROUND1_TASK: [_freeform("A", UNDER_CAP_BYTES), _freeform_over_cap("C", 1.02), _freeform_over_cap("B", 1.10)],
+            ROUND2_TASK: [_fixed("B", 1.00), _fixed("C", 1.005), _fixed("A", 1.01)],
+        },
+        {1: ["A", "B", "C"], 2: ["A", "B", "C"]},
+    )
+    tasks = [_task(1, ROUND1_TASK), _task(2, ROUND2_TASK)]
+
+    standings = await rr._small_tournament_standings(tasks, None, {"A", "B", "C"}, seed_round_id="r2")
+
+    assert len({s.average_rank for s in standings}) == 1
+    assert [s.hotkey for s in standings] == ["C", "A", "B"]
+    assert _gaps(standings) == pytest.approx({"A": 0.01, "B": 0.08 / 1.02, "C": 0.005})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "match",
+    [
+        [_freeform("A", 100_000_000), _freeform("B", 110_000_000), _freeform("C", 150_000_000)],
+        [_freeform_over_cap("A", 1.05), _freeform_over_cap("B", 1.10), _freeform_over_cap("C", 1.30)],
+        [_fixed("A", 1.00), _fixed("B", 1.10), _fixed("C", 1.30)],
+    ],
+    ids=["all-under-cap", "all-over-cap", "fixed"],
+)
+async def test_single_tier_matches_keep_their_gaps(tournament, match):
+    tournament({ROUND1_TASK: match}, {1: ["A", "B", "C"]})
+    metrics = {}
+    for result in rr.calculate_miner_ranking_and_scores([r.model_copy() for r in match]):
+        metrics[result.hotkey] = result.rank_metric
+
+    standings = await rr._small_tournament_standings([_task(1, ROUND1_TASK)], None, {"A", "B", "C"}, seed_round_id="r1")
+
+    assert _gaps(standings) == rr._match_gaps(metrics, is_higher_better=False)
+    assert [s.hotkey for s in standings] == ["A", "B", "C"]
+
+
+@pytest.mark.asyncio
+async def test_scored_fail_keeps_an_infinite_gap_in_either_tier(tournament):
+    fail = _freeform_over_cap("C", math.inf).model_copy(update={"quant_failure": "did not load"})
+    tournament(
+        {ROUND1_TASK: [_freeform("A", UNDER_CAP_BYTES), _freeform_over_cap("B", 1.05), fail]},
+        {1: ["A", "B", "C"]},
+    )
+
+    standings = await rr._small_tournament_standings([_task(1, ROUND1_TASK)], None, {"A", "B", "C"}, seed_round_id="r1")
+
+    assert _gaps(standings) == {"A": 0.0, "B": 0.0, "C": math.inf}
+
+
+def test_match_gaps_measures_each_tier_against_its_own_best():
+    gaps = rr._match_gaps({"A": 1e8, "B": 1.05, "C": 1.2e8, "D": 1.10}, False, {"A": 0, "B": 1, "C": 0, "D": 1})
+    assert gaps == pytest.approx({"A": 0.0, "B": 0.0, "C": 0.2, "D": 0.05 / 1.05})
