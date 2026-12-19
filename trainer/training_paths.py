@@ -78,6 +78,10 @@ def get_image_training_zip_save_path(task_id: str) -> str:
 def get_text_dataset_path(task_id: str) -> str:
     return str(Path(train_cst.CACHE_DATASETS_DIR) / f"{task_id}_train_data.json")
 
+def get_text_dataset_source_path(task_id: str) -> str:
+    """Record of where the cached text dataset of task_id was downloaded from."""
+    return str(Path(train_cst.CACHE_DATASETS_DIR) / f"{task_id}_train_data.source.json")
+
 def get_axolotl_dataset_paths(dataset_filename: str) -> tuple[str, str]:
     data_path = str(Path(train_cst.AXOLOTL_DIRECTORIES["data"]) / dataset_filename)
     root_path = str(Path(train_cst.AXOLOTL_DIRECTORIES["root"]) / dataset_filename)

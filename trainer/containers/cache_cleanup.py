@@ -112,6 +112,7 @@ def clean_datasets(task_history: list[dict]):
             continue
         for dataset_file in (
             CACHE_DATASETS_DIR / f"{task_id}_train_data.json",
+            CACHE_DATASETS_DIR / f"{task_id}_train_data.source.json",
             CACHE_DATASETS_DIR / f"{task_id}_tourn.zip",
         ):
             try:
