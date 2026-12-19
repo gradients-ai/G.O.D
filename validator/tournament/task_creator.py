@@ -473,7 +473,7 @@ async def create_image_tournament_tasks(
     else:
         training_mode = None
         if round_data.round_number == 2:
-            round_two_model_type, training_mode = random.choice(t_cst.ROUND_TWO_IMAGE_TASK_SPECS)
+            round_two_model_type, training_mode = random.choice(t_cst.LARGE_IMAGE_TASK_SPECS)
             logger.info(
                 f"Round 2 image tournament model type: {round_two_model_type.value} "
                 f"({training_mode.value})"
@@ -540,9 +540,9 @@ async def _create_group_image_tasks(
             config,
             image_models,
             tasks_per_group,
-            image_model_types=t_cst.ROUND_ONE_IMAGE_MODEL_TYPES if is_round_one else None,
-            max_num_prompts=t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS if is_round_one else None,
-            training_mode=t_cst.ROUND_ONE_IMAGE_TRAINING_MODE if is_round_one else None,
+            image_model_types=t_cst.SMALL_IMAGE_MODEL_TYPES if is_round_one else None,
+            max_num_prompts=t_cst.SMALL_IMAGE_PAIR_CAP if is_round_one else None,
+            training_mode=t_cst.SMALL_IMAGE_TRAINING_MODE if is_round_one else None,
         )
         tasks.extend(group_tasks)
 
@@ -1370,13 +1370,18 @@ async def _create_new_image_boss_round_tasks(
 
 
 async def _image_replacement_max_num_prompts(task: RawTask, tournament_id: str, round_id: str, config: Config) -> int | None:
-    """The pair cap a replacement image task is drawn with, the same as its round's tasks: ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS
-    for a round-1 task, none for any other round or task type."""
+    """The pair cap a replacement image task is drawn with, the same as its round's tasks: a planned tournament's round
+    takes its IMAGE_ROUND_PLAN cap; in the older three-task format, SMALL_IMAGE_PAIR_CAP for a round-1 task. None
+    for any other round or task type."""
     if task.task_type != TaskType.IMAGETASK:
         return None
     rounds = await get_tournament_rounds(tournament_id, config.psql_db)
     round_number = next((r.round_number for r in rounds if r.round_id == round_id), None)
-    return t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS if round_number == 1 else None
+    if round_number is None:
+        return None
+    if await is_planned_image_tournament(tournament_id, config.psql_db):
+        return next((spec.max_num_prompts for spec in t_cst.IMAGE_ROUND_PLAN if spec.round_number == round_number), None)
+    return t_cst.SMALL_IMAGE_PAIR_CAP if round_number == 1 else None
 
 
 async def replace_tournament_task(
