@@ -11,7 +11,6 @@ from core.logging import get_logger
 from core.logging import redact_url_queries
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
-from core.models.quant_models import QuantFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -29,6 +28,7 @@ from validator.db.sql.tournaments import get_tournament_tasks
 from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks import general_corpus
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_shapes import filter_quant_compatible
@@ -47,10 +47,11 @@ from validator.tasks.synthetics.scheduler import create_continuous_sft_task
 from validator.tasks.synthetics.scheduler import create_synthetic_dpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_grpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_instruct_text_task
-from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
 from validator.tasks.synthetics.scheduler import recreate_chained_quant_task
+from validator.tasks.synthetics.scheduler import recreate_general_quant_task
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import constants as t_cst
+from validator.tournament import quant_general
 from validator.tournament import quant_sources
 from validator.tournament.chaining import is_chained
 from validator.tournament.gpu_requirements import get_task_gpu_requirement
@@ -64,14 +65,14 @@ from validator.tournament.models import ImageRoundSpec
 from validator.tournament.models import ImageTaskSpec
 from validator.tournament.models import KnockoutRound
 from validator.tournament.models import QuantRoundSpec
-from validator.tournament.models import QuantSourceSlot
+from validator.tournament.models import QuantSourceKind
 from validator.tournament.models import Round
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
-from validator.tournament.quant_nats_budget import slot_nats_budget
+from validator.tournament.quant_kind_draw import tournament_slot_draw
 from validator.tournament.task_results import get_task_results_for_ranking
 
 
@@ -926,6 +927,9 @@ async def create_new_task_of_same_type(task: RawTask, config: Config, max_num_pr
         )
 
     if task.task_type in QUANT_TASK_TYPES:
+        if general_corpus.is_general_quant_ds(task.ds):
+            # A general task has no upstream: same model, kind, format and budget, the next attempt of its corpus draw.
+            return await recreate_general_quant_task(config, task)
         if not is_chained(task):
             raise ValueError(f"Quant task {task.task_id} is not chained; every tournament quant task is chained on a seed")
         # Pinned to its upstream and data (a compression task to its continuous chunk): the replacement is an identical held copy.
@@ -1485,7 +1489,12 @@ async def replace_tournament_task(
                 original_source.model_copy(
                     update={
                         "quant_task_id": UUID(str(new_task.task_id)),
-                        "source_model_repo": None,
+                        # A text-seed row gets its model again at release; a general row keeps its base model.
+                        "source_model_repo": (
+                            original_source.source_model_repo
+                            if original_source.source_kind == QuantSourceKind.GENERAL
+                            else None
+                        ),
                         "source_is_fallback": False,
                         "superseded": False,
                     }
@@ -1574,10 +1583,7 @@ async def create_quant_tournament_tasks(
         logger.info(f"Creating quant tournament round {round_data.round_number}: one quant task on a seed's output")
         tasks = await _create_seed_input_round_task(round_data, tournament_id, config)
     elif is_final_round:
-        logger.info(
-            f"Attaching the final quant tournament boss round: {t_cst.FINAL_ROUND_QUANT_TASKS} seed tasks "
-            f"({t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION})"
-        )
+        logger.info(f"Attaching the final quant tournament boss round: {t_cst.FINAL_ROUND_QUANT_TASKS} seed tasks")
         tasks = await _create_quant_boss_round_tasks(tournament_id, round_id, config)
     else:
         raise ValueError(f"Quant tournament round {round_id} is neither a group round nor the boss round")
@@ -1635,29 +1641,20 @@ async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: s
     return [task]
 
 
-def quant_slot_format(tournament_id: str, slot: QuantSourceSlot) -> QuantFormat:
-    """The fixed format of a fixed-track slot of a quant tournament: its position in QUANT_FIXED_FORMAT_SLOTS picks the
-    format from the tournament's draw sequence, so formats do not repeat within a tournament until all have been used, and
-    those slots together hold every weight bit-width on the list."""
-    slots = t_cst.QUANT_FIXED_FORMAT_SLOTS + t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS
-    return draw_quant_format_without_replacement(
-        tournament_id, slots.index(slot), covering=len(t_cst.QUANT_FIXED_FORMAT_SLOTS)
-    )
-
-
 async def _create_round_task_without_boss(round_data: GroupRound, tournament_id: str, config: Config) -> RawTask:
     """The task of a quant round whose seed role is `failed`: a new held quant task on the round's text seed, with no seed
     row and no boss assignment, so the boss has no entry on it. It supersedes the failed seed's source row for the slot.
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
-    registered instead of creating another task. A fixed round takes its slot's format (quant_slot_format), the one its
-    seed had.
+    registered instead of creating another task. The task takes its slot's kind, format and nats budget
+    (quant_kind_draw.tournament_slot_draw), the ones its seed had.
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
     group_id = f"{round_id}_group_001"
-    binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
-    if binding is None:
+    is_general = await quant_general.tournament_slot_is_general(tournament_id, spec.slot, config)
+    binding = None if is_general else await quant_sources.bind_quant_source_tournament(tournament_id, config)
+    if binding is None and not is_general:
         raise MissingBossRoundSeeds(tournament_id, [spec.input_role.value])
     task = None
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, spec.slot, config.psql_db)
@@ -1668,6 +1665,15 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             logger.warning(f"Round {round_id}: registering the existing task {live.quant_task_id} of slot {spec.slot.value}")
         else:
             replacing_task_id = live.quant_task_id
+    if task is None and is_general:
+        # A general slot has no text seed: its own task is a new general task (same model and kind, the next corpus draw).
+        created, source = await quant_general.create_recorded_general_task(
+            tournament_id, spec.slot, config, boss=False, replacing_task_id=replacing_task_id
+        )
+        is_ours = source.quant_task_id == UUID(str(created.task_id))
+        task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
+        if task is None:
+            raise RuntimeError(f"Round {round_id}: the task {source.quant_task_id} of slot {spec.slot.value} is gone")
     if task is None:
         text_seed = await quant_sources.slot_text_seed(binding, spec.slot, config)
         if text_seed is None:
@@ -1677,15 +1683,15 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             raise ValueError(
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
-        quant_format = quant_slot_format(tournament_id, spec.slot) if spec.task_type == TaskType.QUANTFIXEDTASK else None
+        draw = await tournament_slot_draw(tournament_id, spec.slot, config)
         created = await create_chained_quant_task(
             config,
-            spec.task_type,
+            draw.task_type,
             upstream,
-            quant_format=quant_format,
+            quant_format=draw.quant_format,
             boss=False,
             tournament_id=tournament_id,
-            nats_budget=slot_nats_budget(tournament_id, spec.slot),
+            nats_budget=draw.nats_budget,
         )
         source = await quant_sources.record_new_quant_task(
             quant_sources.new_task_source(UUID(str(created.task_id)), binding, spec.slot, text_seed), config, replacing_task_id
@@ -1833,8 +1839,9 @@ async def _create_boss_round_task_without_boss(
 
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     text_role = QUANT_SLOT_SPECS[slot].text_role
-    binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
-    if binding is None:
+    is_general = await quant_general.tournament_slot_is_general(tournament_id, slot, config)
+    binding = None if is_general else await quant_sources.bind_quant_source_tournament(tournament_id, config)
+    if binding is None and not is_general:
         raise MissingBossRoundSeeds(tournament_id, [text_role.value])
     task = None
     replacing_task_id = None
@@ -1844,6 +1851,14 @@ async def _create_boss_round_task_without_boss(
             task = await task_sql.get_task(live.quant_task_id, config.psql_db)
         else:
             replacing_task_id = live.quant_task_id
+    if task is None and is_general:
+        created, source = await quant_general.create_recorded_general_task(
+            tournament_id, slot, config, boss=True, replacing_task_id=replacing_task_id
+        )
+        is_ours = source.quant_task_id == UUID(str(created.task_id))
+        task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
+        if task is None:
+            raise RuntimeError(f"Boss round {round_id}: the task {source.quant_task_id} of slot {slot.value} is gone")
     if task is None:
         text_seed = await quant_sources.slot_text_seed(binding, slot, config)
         if text_seed is None:

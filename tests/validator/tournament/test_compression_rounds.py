@@ -27,6 +27,7 @@ import pytest
 import validator.tournament.round_results as rr
 from core.constants.environments import TrainingStartPoint
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import QuantMixedSpec
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from tests.validator.tournament.quant_source_fakes import FakeQuantSourceStore
@@ -43,6 +44,7 @@ from validator.tasks.synthetics.scheduler import draw_quant_format
 from validator.tasks.synthetics.scheduler import quant_training_hours
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
+from validator.tournament import quant_kind_draw
 from validator.tournament import task_creator
 from validator.tournament.boss_rank_shares import compare_with_boss
 from validator.tournament.models import INPUT_SEED_ROLES
@@ -71,12 +73,12 @@ CALIBRATION = "https://minio/seed_calibration.json"
 # --------------------------------------------------------------------------------------------- the round plan
 
 
-def test_the_plan_is_freeform_on_text_r1_then_fixed_on_text_r2_then_freeform_on_text_r3_with_cuts_8_4_1():
+def test_the_plan_is_fixed_on_text_r1_then_fixed_on_text_r2_then_freeform_on_text_r3_with_cuts_8_4_1():
     assert t_cst.QUANT_ROUND_PLAN == (
         QuantRoundSpec(
             round_number=1,
             slot=QuantSourceSlot.R1,
-            task_type=TaskType.QUANTFREEFORMTASK,
+            task_type=TaskType.QUANTFIXEDTASK,
             input_role=SeedRole.TEXT_R1,
             advance=8,
         ),
@@ -225,7 +227,7 @@ async def _create(round_number: int) -> None:
 @pytest.mark.parametrize(
     ("round_number", "task_type", "input_role"),
     [
-        (1, TaskType.QUANTFREEFORMTASK, SeedRole.TEXT_R1),
+        (1, TaskType.QUANTFIXEDTASK, SeedRole.TEXT_R1),
         (2, TaskType.QUANTFIXEDTASK, SeedRole.TEXT_R2),
         (3, TaskType.QUANTFREEFORMTASK, SeedRole.TEXT_R3),
     ],
@@ -259,7 +261,7 @@ async def test_round_two_takes_its_slot_format_from_the_tournament_draw(creation
     await _create(2)
 
     task = creation.register.call_args.args[0]
-    assert task.quant_spec == task_creator.quant_slot_format(TID, QuantSourceSlot.R2).spec()
+    assert task.quant_spec == quant_kind_draw.legacy_slot_format(TID, QuantSourceSlot.R2).spec()
     expected = quant_training_hours(TaskType.QUANTFIXEDTASK, PARAMS, boss=False)
     assert task.hours_to_complete == expected
 
@@ -277,7 +279,16 @@ async def test_round_two_is_not_pinned_to_one_format(creation):
     assert drawn == {quant_format.spec() for quant_format in LAUNCH_QUANT_FORMATS}
 
 
-@pytest.mark.parametrize("round_number", [1, 3])
+async def test_round_one_is_mixed_precision_on_the_tournaments_first_budget(creation):
+    await _create(1)
+
+    task = creation.register.call_args.args[0]
+    assert task.task_type == TaskType.QUANTFIXEDTASK
+    assert isinstance(task.quant_spec, QuantMixedSpec)
+    assert task.quant_spec == scheduler.draw_quant_mixed_format_without_replacement(TID, 0).spec()
+
+
+@pytest.mark.parametrize("round_number", [3])
 async def test_freeform_rounds_have_no_spec(creation, round_number):
     await _create(round_number)
 
@@ -466,7 +477,7 @@ async def test_replacing_a_round_task_is_an_identical_held_copy_on_the_same_seed
     assert new_task.status == TaskStatus.AWAITING_UPSTREAM
     assert new_task.upstream_task_id == original.upstream_task_id
     assert (new_task.task_type, new_task.quant_spec, new_task.ds) == (original.task_type, original.quant_spec, original.ds)
-    assert new_task.quant_spec == task_creator.quant_slot_format(TID, QuantSourceSlot.R2).spec()  # R2 keeps its format
+    assert new_task.quant_spec == quant_kind_draw.legacy_slot_format(TID, QuantSourceSlot.R2).spec()  # R2 keeps its format
     assert new_task.hours_to_complete == original.hours_to_complete  # still the non-boss budget
     assert register.call_args.kwargs["group_id"] == f"{TID}_round_002_group_001"
     # The slot's link moves to the replacement and the replaced task's row is superseded.

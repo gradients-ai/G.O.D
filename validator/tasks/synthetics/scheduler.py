@@ -27,10 +27,12 @@ from core.models.payload_models import ImageModelInfo
 from core.models.payload_models import ImageModelsResponse
 from core.models.payload_models import InstructTextDatasetColumnsResponse
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
-from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
+from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import QuantWorkload
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
@@ -51,6 +53,7 @@ from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
+from validator.tasks import general_corpus
 from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
 from validator.tasks.details import retry_network_with_backoff
@@ -496,9 +499,10 @@ def quant_hours_after_prep(task, baseline_stats, boss: bool) -> float:
     return quant_training_hours(task.task_type, int(params), boss, baseline_stats)
 
 
-def _quant_creation_hours(task_type: TaskType, model_id: str, boss: bool) -> float:
-    """Hours at creation: the flat role budget for the model's size (prep resizes from the task's own stats)."""
-    params = get_model_num_params(model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
+def _quant_creation_hours(task_type: TaskType, model_id: str, boss: bool, model_params_count: int | None = None) -> float:
+    """Hours at creation: the flat role budget for the model's size (prep resizes from the task's own stats). A known
+    size (model_params_count) is used as is; otherwise the hub is asked."""
+    params = model_params_count or get_model_num_params(model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
     return quant_flat_hours(task_type, int(params), boss)
 
 
@@ -1099,13 +1103,23 @@ def draw_quant_format_without_replacement(seed: str, position: int, covering: in
     return (head + rest[fill:])[index]
 
 
+def draw_quant_mixed_format_without_replacement(seed: str, position: int) -> QuantMixedFormat:
+    """The mixed-precision budget at position in seed's draw sequence: QuantMixedFormat shuffled, then shuffled afresh
+    each time every budget has been used. Positions in one pass never repeat a budget; the same seed and position always
+    give the same budget."""
+    draw_pass, index = divmod(position, len(QuantMixedFormat))
+    pool = list(QuantMixedFormat)
+    random.Random(f"{seed}:quant_mixed_format_pass:{draw_pass}").shuffle(pool)
+    return pool[index]
+
+
 async def create_synthetic_quant_task(
     config: Config,
     task_type: TaskType,
     models: AsyncGenerator[str, None] | None,
     datasets: AsyncGenerator[Dataset, None] | None,
     *,
-    quant_format: QuantFormat | None = None,
+    quant_format: AnyQuantFormat | None = None,
     model_id_override: str | None = None,
     ds_override: tuple[str, InstructTextDatasetType, int] | None = None,
     prepped_split: QuantPreppedSplit | None = None,
@@ -1147,7 +1161,7 @@ async def _create_synthetic_quant_task_pinned(
     models: AsyncGenerator[str, None] | None,
     datasets: AsyncGenerator[Dataset, None] | None,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     model_id_override: str | None,
     ds_override: tuple[str, InstructTextDatasetType, int] | None,
     prepped_split: QuantPreppedSplit | None = None,
@@ -1248,7 +1262,7 @@ async def create_chained_quant_task(
     task_type: TaskType,
     upstream: InstructTextRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     boss: bool = True,
     tournament_id: str | None = None,
     nats_budget: float | None = None,
@@ -1289,12 +1303,72 @@ async def create_chained_quant_task(
 
 
 @retry_with_backoff
+async def create_general_quant_task(
+    config: Config,
+    task_type: TaskType,
+    *,
+    model_id: str,
+    ds: str,
+    quant_format: AnyQuantFormat | None,
+    boss: bool,
+    tournament_id: str,
+    nats_budget: float | None = None,
+    model_params_count: int = 0,
+) -> RawTask:
+    """Create a general compression task: a public base model on general web text, with no upstream task.
+
+    ds is a general-quant label (general_corpus.GeneralQuantDs): prep draws the train rows and the test and calibration
+    windows from it, so nothing is fetched or stored here. The task is PENDING from creation (it waits for no model) and
+    its rows are raw text (GENERAL_DATASET_TYPE). Hours are the flat budget for the model's size; prep resizes them from
+    the task's own stats. model_params_count is the listed size of the model, so hours and the GPU tier need no hub lookup.
+    The format is drawn by the caller; a freeform task takes the tournament's unit and nats_budget
+    like any other.
+    """
+    quant_spec = quant_format.spec() if task_type == TaskType.QUANTFIXEDTASK else None
+    task = _new_quant_task(
+        task_type,
+        model_id=model_id,
+        ds=ds,
+        dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
+        hours_to_complete=_quant_creation_hours(task_type, model_id, boss, model_params_count),
+        quant_spec=quant_spec,
+        model_params_count=model_params_count,
+        **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
+    )
+    logger.info(f"QUANT_TASK: general {task_type.value} on {model_id} with {ds}, spec={quant_spec.name if quant_spec else None}")
+    task = await add_task(task, config.psql_db)
+    logger.info(f"QUANT_TASK: Task saved to database with ID: {task.task_id}")
+    return task
+
+
+async def recreate_general_quant_task(config: Config, task: QuantFixedRawTask | QuantFreeformRawTask) -> RawTask:
+    """A fresh copy of a general compression task: same model, spec or penalty rule and hours, and the next attempt of its
+    draw (ds attempt + 1), so the replacement gets new train rows and a new test set from the same corpora."""
+    ds = general_corpus.parse_general_quant_ds(task.ds).next_attempt().label()
+    fresh = _new_quant_task(
+        task.task_type,
+        model_id=task.model_id,
+        ds=ds,
+        dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
+        hours_to_complete=task.hours_to_complete,
+        quant_spec=getattr(task, "quant_spec", None),
+        bar_cap=getattr(task, "bar_cap", QUANT_BAR_CAP),
+        penalty_knee=getattr(task, "penalty_knee", None),
+        penalty_curvature=getattr(task, "penalty_curvature", None),
+        penalty_unit=getattr(task, "penalty_unit", QuantPenaltyUnit.RATIO),
+        model_params_count=task.model_params_count,
+    )
+    logger.info(f"QUANT_TASK: recreating general {task.task_type.value} {task.task_id} on {task.model_id} with {ds}")
+    return await add_task(fresh, config.psql_db)
+
+
+@retry_with_backoff
 async def create_own_upstream_quant_task(
     config: Config,
     task_type: TaskType,
     upstream: InstructTextRawTask | ChatRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     train_index: int | None = None,
     tournament_id: str | None = None,
 ) -> RawTask:
@@ -1353,7 +1427,7 @@ async def create_chained_continuous_quant_task(
     task_type: TaskType,
     upstream: ChatRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     train_index: int,
     tournament_id: str,
     nats_budget: float | None = None,
@@ -1570,7 +1644,7 @@ def _new_quant_task(
     ds: str,
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
     hours_to_complete: float,
-    quant_spec: QuantFixedSpec | None = None,
+    quant_spec: QuantTaskSpec | None = None,
     bar_cap: float = QUANT_BAR_CAP,
     penalty_knee: float | None = QUANT_PENALTY_KNEE,
     penalty_curvature: float | None = QUANT_PENALTY_CURVATURE,

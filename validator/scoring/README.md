@@ -147,6 +147,7 @@ Failure attribution is in [Whose fault an evaluation failure is](../evaluation/R
 - Each repo's hub safetensors headers are compared with it before dispatch.
 - A mismatch (missing or extra tensor, wrong dtype or shape, no safetensors) is a scored fail with a `structural: ...` reason. It is never sent to a GPU.
 - An unreadable hub is an evaluation error and is retried.
+- The check is picked by the task's kind (`_STRUCTURAL_CHECKS`): one format, mixed precision, MLX (`validator/evaluation/quant_mlx.py`) or GGUF (`validator/evaluation/quant_gguf.py`).
 - An input model no tensor set can be derived from is an evaluation error for every repo of the task.
 - On an input with tied embeddings, a stored `lm_head.weight` is optional.
 
