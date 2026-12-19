@@ -10,7 +10,7 @@
 task install && task validator
 
 # Update observability server - redeploy if configs changed
-if git diff HEAD~1 HEAD --name-only 2>/dev/null | grep -qE "grafana-training|loki-training|observability-server|vector/vector.toml"; then
+if git diff HEAD~1 HEAD --name-only 2>/dev/null | grep -qE "grafana-training|loki-training|observability-server|observability/nginx/|vector/vector.toml"; then
     echo "Observability configs changed, redeploying observability server..."
     task deploy-observability-server
 fi
