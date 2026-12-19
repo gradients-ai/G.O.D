@@ -62,7 +62,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 7. **Boss round, stage two.** The big instruct task is created last, under the same early-stop check.
 8. **Crown and placements.** See [Crown, early stop and placements](#crown-early-stop-and-placements).
 
-Round 1 advances on its task. Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners, with the same tie-breaks as compression. Round 3 advances only from the top `TEXT_ROUND_THREE_TASK_TOP` (2) miners with a valid result on its GRPO task (`TextRoundSpec.round_task_top`, `round_task_eligible`); average rank chooses between them. Model sizes and how many miners advance are in the [text guide](../../docs/miner_text.md#rounds) (`TEXT_ROUND_PLAN`).
+Round 1 advances on its task. Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners, with the same tie-breaks as compression except the first-places count (compression only). Round 3 advances only from the top `TEXT_ROUND_THREE_TASK_TOP` (2) miners with a valid result on its GRPO task (`TextRoundSpec.round_task_top`, `round_task_eligible`); average rank chooses between them. Model sizes and how many miners advance are in the [text guide](../../docs/miner_text.md#rounds) (`TEXT_ROUND_PLAN`).
 
 ## Image tournament flow
 

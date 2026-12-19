@@ -65,7 +65,7 @@ Each tournament is entered on its endpoint and charges one fee per entry. Enteri
 
 Each tournament plays three rounds of one task each. Round 1 advances on its task. Rounds 2 and 3 advance on average rank over every round played so far, among the miners still in. In text tournaments, only the top two miners on the round-3 task can advance from round 3, and average rank chooses between them.
 
-A tie on average rank goes to the smaller summed gap. On each task, a miner's gap is how far its value is behind the task's best entry, relative to that best; the gaps are added over the rounds played. A tie left after that is settled by a seeded draw.
+A tie on average rank is broken in this order: more first places (compression tournaments only), then the smaller summed gap, then a seeded draw. A miner's gap on a task is how far its value is behind the task's best entry, relative to that best, added over the rounds played. On a freeform compression task, miners under the cap are compared on effective size with the best under-cap miner, and miners over the cap on loss with the best loss of any miner.
 
 ## Training repository
 

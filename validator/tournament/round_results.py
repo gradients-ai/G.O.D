@@ -2104,6 +2104,23 @@ def _match_gaps(metrics: dict[str, float], is_higher_better: bool) -> dict[str, 
     return {hotkey: _normalised_gap(metric, best, is_higher_better) for hotkey, metric in metrics.items()}
 
 
+def _is_over_cap(result: MinerResults) -> bool:
+    return result.task_type == TaskType.QUANTFREEFORMTASK and result.passed_bar is False
+
+
+def _match_gaps_for(ordered_results: list[MinerResults], metrics: dict[str, float], is_higher_better: bool) -> dict[str, float]:
+    """Gaps on one match. A freeform task ranks under-cap entries on effective bytes and over-cap entries on their loss
+    level, so the two are not compared: under-cap entries are measured against the best under-cap bytes, over-cap
+    entries against the best loss level of every entry (an under-cap entry when there is one)."""
+    over_cap = {result.hotkey for result in ordered_results if _is_over_cap(result)}
+    if not over_cap:
+        return _match_gaps(metrics, is_higher_better)
+    gaps = _match_gaps({hotkey: metric for hotkey, metric in metrics.items() if hotkey not in over_cap}, is_higher_better)
+    level_gaps = _match_gaps({result.hotkey: result.adjusted_loss for result in ordered_results}, is_higher_better)
+    gaps.update({hotkey: level_gaps[hotkey] for hotkey in over_cap})
+    return gaps
+
+
 def _shared_positions(ordered_hotkeys: list[str], metrics: dict[str, float]) -> dict[str, int]:
     """1-based positions in a match's ranking order, an entry with exactly the previous entry's metric taking that entry's
     position (equal metrics are adjacent in the ranking order)."""
@@ -2140,9 +2157,9 @@ async def _small_tournament_standings(
 
     With a ``cohort``, results of hotkeys outside it are dropped before ranking, so ranks are taken within the
     surviving cohort and a cohort member absent from a match ranks last on it. ``recent_round_id`` marks the
-    matches of the most recent round played, whose average rank is the tiebreak after average rank (default: the round
-    of the last task, so a single-round call ties on that round); ``seed_round_id`` seeds the final shuffle.
-    Ordered by average rank, then summed normalised gap, then the seeded shuffle.
+    matches of the most recent round played, whose average rank is reported as recent_round_rank (used by the R3
+    viability check, not as a tiebreak; default: the round of the last task); ``seed_round_id`` seeds the final shuffle.
+    Ordered by average rank, then (quant only) the most first places, then summed normalised gap, then the seeded shuffle.
 
     ``share_tied_ranks`` gives entries with exactly the same metric on a match the same rank on it (the best of their
     positions) instead of their positions in the ranking order; advancement never sets it.
@@ -2152,6 +2169,7 @@ async def _small_tournament_standings(
     match_gaps: list[dict[str, float]] = []
     match_is_recent_round: list[bool] = []
     match_positions: list[dict[str, int]] = []
+    is_quant = False
     if recent_round_id is None and round_tasks:
         recent_round_id = round_tasks[-1].round_id
     competitors: set[str] = set(cohort or ())
@@ -2189,7 +2207,8 @@ async def _small_tournament_standings(
             if share_tied_ranks
             else {result.hotkey: position for position, result in enumerate(ordered_results, start=1)}
         )
-        match_gaps.append(_match_gaps(metrics, is_higher_better))
+        match_gaps.append(_match_gaps_for(ordered_results, metrics, is_higher_better))
+        is_quant = is_quant or scored[0].task_type in QUANT_TASK_TYPES
         match_is_recent_round.append(task.round_id == recent_round_id)
 
     total_matches = len(match_rankings)
@@ -2206,11 +2225,13 @@ async def _small_tournament_standings(
         matches_attended = 0
         summed_loss = 0.0
         summed_gap = 0.0
+        first_places = 0
         for ranking, positions, losses, gaps, is_recent_round in zip(
             match_rankings, match_positions, match_losses, match_gaps, match_is_recent_round, strict=True
         ):
             if hotkey in positions:
                 rank = positions[hotkey]
+                first_places += rank == 1
                 matches_attended += 1
                 summed_loss += losses[hotkey]
                 summed_gap += gaps[hotkey]
@@ -2229,6 +2250,7 @@ async def _small_tournament_standings(
             total_matches=total_matches,
             summed_loss=summed_loss,
             summed_gap=summed_gap,
+            first_places=first_places,
             recent_round_rank=recent_round_rank / recent_round_matches if recent_round_matches else 0.0,
         )
 
@@ -2238,13 +2260,15 @@ async def _small_tournament_standings(
         key=lambda standing: (
             standing.has_error,
             standing.average_rank,
+            -standing.first_places if is_quant else 0,
             standing.summed_gap,
             shuffle_index[standing.hotkey],
         ),
     )
     logger.info(
         f"Multi-match group standings (hotkey, average_rank, summed_loss, summed_gap, shuffle_index, has_error, "
-        f"recent_round_rank) {[(*_standing_log_row(s, shuffle_index[s.hotkey]), round(s.recent_round_rank, 3)) for s in ordered]}"
+        f"recent_round_rank, first_places) "
+        f"{[(*_standing_log_row(s, shuffle_index[s.hotkey]), round(s.recent_round_rank, 3), s.first_places) for s in ordered]}"
     )
     return ordered
 
