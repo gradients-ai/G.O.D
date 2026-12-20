@@ -393,6 +393,27 @@ changes:
     docs: [docs/miner_compression.md]
     shipped_on: null
 
+  - id: compression-lift-4096-cap
+    title: Longer compression test examples (4096-token cap lifted)
+    summary: >-
+      Compression test sets today drop every example longer than 4096 tokens, which removes about 1 in 10 rows on
+      some datasets. The cap will be raised (to at most 32,768 tokens or the model's own context, whichever is
+      lower; the exact value is confirmed here before the merge), so tasks are scored on their long examples too,
+      and the calibration set published with each task uses the same cap. Scoring stays on one H100 per entry.
+    why: >-
+      Dropping long rows hides how well a compressed model keeps long-context quality, which is where low-bit
+      quantisation tends to break first. Scoring the full test set rewards methods that hold up at length.
+    areas: [compression]
+    status: planned
+    date: 2027-01-04
+    miner_action: >-
+      Make sure your training script handles calibration rows up to the new length (memory for calibration
+      passes grows with sequence length) and check that the models it produces keep their loss on long inputs,
+      not only on short ones.
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: gguf-formats
     title: GGUF quantisation format
     summary: >-
