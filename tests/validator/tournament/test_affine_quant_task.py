@@ -715,7 +715,8 @@ class TestMigration:
     def test_the_kind_column_and_its_named_check(self):
         assert "ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'text_seed'" in self.flat
         check = re.search(r"ADD CONSTRAINT quant_task_sources_source_kind_check CHECK \(source_kind IN \((.*?)\)\)", self.flat)
-        assert check and set(re.findall(r"'(\w+)'", check.group(1))) == {kind.value for kind in QuantSourceKind}
+        # general is admitted by the later 20261221120000_quant_task_sources_general.sql.
+        assert check and set(re.findall(r"'(\w+)'", check.group(1))) == {"text_seed", "affine"}
 
     def test_the_text_seed_columns_are_nullable_but_required_for_text_seed_rows(self):
         for column in ("source_tournament_id", "source_role", "source_task_id"):
@@ -729,9 +730,14 @@ class TestMigration:
         assert "DROP CONSTRAINT IF EXISTS quant_task_sources_source_kind_check" in flat
         assert "DROP COLUMN IF EXISTS source_kind" in flat
 
-    def test_they_are_the_newest_migrations(self):
+    def test_only_the_general_migrations_run_after_them(self):
         names = sorted(p.name for p in MIGRATION.parent.glob("*.sql"))
-        assert names[-2:] == [MIGRATION.name, FALLBACK_MIGRATION.name]
+        i = names.index(MIGRATION.name)
+        assert names[i + 1] == FALLBACK_MIGRATION.name
+        assert names[i + 2 :] == [
+            "20261227120000_quant_general_draws.sql",
+            "20261227130000_quant_task_sources_general.sql",
+        ]
 
     def test_the_fallbacks_table_has_one_row_per_tournament_and_slot(self):
         up, down = FALLBACK_MIGRATION.read_text().split("-- migrate:down")

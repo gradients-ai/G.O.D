@@ -153,7 +153,7 @@ task dbup
 | `20261226120000_quant_task_sources_affine.sql` | Add `quant_task_sources.source_kind` (`text_seed` or `affine`); the text seed columns become nullable, required for `text_seed` rows. |
 | `20261226130000_quant_affine_fallbacks.sql` | Create `quant_affine_fallbacks`: the Affine slots that fell back to their normal compression task. |
 | `20261216120000_quant_general_draws.sql` | Create `quant_general_draws`: the documents each general compression task drew. |
-| `20261216130000_quant_task_sources_general.sql` | Add `quant_task_sources.source_kind`; the text-source columns become nullable for general tasks. |
+| `20261221120000_quant_task_sources_general.sql` | Allow `quant_task_sources.source_kind` `general` (a general compression task, no text task). |
 
 ## See also
 
