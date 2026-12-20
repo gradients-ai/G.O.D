@@ -550,4 +550,9 @@ def test_the_general_migration_admits_every_source_kind_and_is_the_newest():
     assert check and set(re.findall(r"'(\w+)'", check.group(1))) == {kind.value for kind in QuantSourceKind}
     assert "DROP CONSTRAINT IF EXISTS quant_task_sources_source_kind_check" in flat
     assert "NOT VALID" in down
+    # A re-apply re-marks the general slots' rows, which the Affine migration marked affine.
+    remark = re.search(r"UPDATE quant_task_sources SET source_kind = 'general' WHERE (.*?);", flat)
+    assert remark and set(re.findall(r"'(\w+)'", remark.group(1).split("slot IN")[1])) == {
+        slot.value for slot in t_cst.QUANT_GENERAL_SLOTS
+    }
     assert sorted(p.name for p in migrations.glob("*.sql"))[-1] == migration.name
