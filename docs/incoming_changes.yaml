@@ -414,6 +414,28 @@ changes:
     docs: []
     shipped_on: null
 
+  - id: affine-compression-task
+    title: Affine model compression task
+    summary: >-
+      One boss-round compression task in each tournament becomes an Affine task, picked at random from the
+      boss-round tasks. It always compresses the current Affine model (the maths reasoning model of Bittensor
+      subnet 120, 9B today), in whatever kind the tournament draws for that task: free, fixed, mixed precision or
+      MLX. Calibration rows come from Affine's published maths rollouts. The hidden test set is a separate set of
+      Affine maths rows, none of which are in the calibration data. Scoring, budgets and GPUs work as for any other
+      boss-round task. Merging Friday 1 January.
+    why: >-
+      Affine trains open reasoning models on verifiable maths. A task that always compresses its current model
+      makes the compression track produce a smaller, faster version of a model people actually use.
+    areas: [compression]
+    status: planned
+    date: 2027-01-04
+    miner_action: >-
+      Make sure your training script handles a 9B reasoning model and calibration rows with long maths reasoning
+      traces, for every kind of task (free, fixed, mixed precision, MLX).
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: gguf-formats
     title: GGUF quantisation format
     summary: >-
