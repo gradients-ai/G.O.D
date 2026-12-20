@@ -414,7 +414,7 @@ Every loss is compared with the reference, the bf16 input model scored on the sa
 | Tokenisation | once, with the input model's tokenizer, so every entry and the reference see identical token ids |
 | Scored tokens, chat rows | exactly the tokens the text eval scores, axolotl's `chat_template` rule ([`axolotl_chat_labels`](../validator/evaluation/axolotl_chat_labels.py)): each assistant turn's content, plus the first eos when it is at most 3 tokens after it. On a tokenizer whose eos is `<|endoftext|>` the turn end `<|im_end|>` and the last turn's empty `<think>` block are not scored. On templates that decorate only the last assistant turn (Qwen3), each earlier assistant turn's span is shifted by the decoration's length, as in the text eval |
 | Loss | mean over examples of each example's mean token loss |
-| Long examples | over 4,096 tokens, or at or over the model's context length, are dropped, not truncated |
+| Long examples | over 32,768 tokens, or at or over the model's context length, are dropped, not truncated |
 
 Source: [`evaluators/quant.py`](../validator/evaluation/evaluators/quant.py), [`validator/tasks/requests.py`](../validator/tasks/requests.py), [`quant_eval_set.py`](../validator/tasks/quant_eval_set.py), [`quant_loss.py`](../validator/evaluation/quant_loss.py).
 

@@ -89,7 +89,9 @@ AUGMENTATION_MIN_LOSS_INCREASE = 0.3  # nats; floor so low-loss tasks still get 
 
 # Quant prep tokenises the held-out split once into the scorer's test set (validator/tasks/quant_eval_set.py).
 # Longer examples are dropped: the scorer's max_model_len is the longest prompt + 1, so this bounds H100 memory.
-QUANT_EVAL_MAX_SEQUENCE_LEN = 4096  # also capped at the model context - 1 (quant_eval_max_sequence_len)
+# Measured on one H100 in the quant evaluator image (vLLM 0.31): an 8B bf16 model scores a 32,768-token prompt
+# at a 24 GiB peak with the KV cache sized to it, and in the default engine settings without running out of memory.
+QUANT_EVAL_MAX_SEQUENCE_LEN = 32768  # also capped at the model context - 1 (quant_eval_max_sequence_len)
 # Fewer surviving examples fail prep (PREP_TASK_FAILURE -> the tournament replaces the task): on a tiny
 # test set the freeform bar and the dead-zone margins are noise.
 QUANT_EVAL_MIN_EXAMPLES = 100
