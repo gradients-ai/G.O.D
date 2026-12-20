@@ -150,7 +150,7 @@ class _Shards:
         if name in self._layout.transposed:
             tensor = tensor.transpose(1, 2).contiguous()
         if name in self._layout.shifted:
-            tensor = (tensor.to(torch.float32) - MLX_LM_NORM_SHIFT).to(tensor.dtype)
+            tensor = tensor.to(torch.float32) - MLX_LM_NORM_SHIFT  # rounded once, by the caller's bf16 cast
         return tensor
 
 

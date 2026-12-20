@@ -57,10 +57,13 @@ MLX_MODE = "affine"
 
 # mlx_lm's own Qwen3.5 layout (mlx_lm.models.qwen3_5, what mlx_lm.convert saves and what its sanitize turns any Qwen3.5
 # checkpoint into on load): every name under `language_model.`, the linear-attention conv1d weight [C, K, 1] instead of
-# [C, 1, K], and the zero-centred RMSNorm weights stored + 1.0. mlx_lm reads a checkpoint as its own layout when no conv1d
-# weight is [C, 1, K]; otherwise it moves the axis and adds the 1.0 itself. The check and the decode follow the same rule,
+# [C, 1, K], and the zero-centred RMSNorm weights stored + 1.0. mlx_lm reads a checkpoint as its own layout when every conv1d
+# weight's last dim is 1; otherwise it moves the axis and adds the 1.0 itself. The check and the decode follow the same rule,
 # so an upload passes in either layout and is decoded to what mlx_lm runs on a Mac.
-MLX_LM_PREFIXED_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text"})
+# The text-only Qwen3.5 base (model.* names). A qwen3_5 VLM base names its tensors model.language_model.* and is not mapped.
+MLX_LM_PREFIXED_MODEL_TYPES = frozenset({"qwen3_5_text"})
+# mlx_lm drops these on load and shifts the norms when they are present: a base with them is not mapped.
+MLX_LM_DROPPED_PREFIX = "mtp."
 MLX_LM_NAME_PREFIX = "language_model."
 MLX_LM_CONV_SUFFIX = ".conv1d.weight"
 MLX_LM_SHIFTED_NORM_SUFFIXES = (
@@ -119,6 +122,8 @@ def expected_mlx_base(base: TensorSet, base_config: dict, spec: QuantMlxSpec) ->
         else:
             unquantised[name] = list(tensor.shape)
     mlx_lm_layout = base_config.get("model_type") in MLX_LM_PREFIXED_MODEL_TYPES
+    if mlx_lm_layout and any(name.startswith(MLX_LM_DROPPED_PREFIX) for name in base.tensors):
+        raise ValueError(f"a Qwen3.5 base with {MLX_LM_DROPPED_PREFIX}* tensors: mlx_lm drops them on load")
     return MlxBase(linear=linear, either=either, unquantised=unquantised, unused=unused, mlx_lm_layout=mlx_lm_layout)
 
 

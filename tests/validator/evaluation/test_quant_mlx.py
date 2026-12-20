@@ -924,9 +924,13 @@ class TestSingleRepoRun:
 
 CONV = "model.layers.0.linear_attn.conv1d.weight"
 GATED_NORM = "model.layers.0.linear_attn.norm.weight"
-QWEN35_SHAPES = {**BASE_SHAPES, CONV: [2 * HIDDEN, 1, 4], GATED_NORM: [64]}
+Q_NORM = "model.layers.3.self_attn.q_norm.weight"
+K_NORM = "model.layers.3.self_attn.k_norm.weight"
+POST_NORM = "model.layers.0.post_attention_layernorm.weight"
+QWEN35_EXTRA = {CONV: [2 * HIDDEN, 1, 4], GATED_NORM: [64], Q_NORM: [64], K_NORM: [64], POST_NORM: [HIDDEN]}
+QWEN35_SHAPES = {**BASE_SHAPES, **QWEN35_EXTRA}
 QWEN35_CONFIG = {**BASE_CONFIG, "model_type": "qwen3_5_text"}
-SHIFTED_NORMS = ["model.layers.0.input_layernorm.weight", "model.norm.weight"]
+SHIFTED_NORMS = ["model.layers.0.input_layernorm.weight", "model.norm.weight", Q_NORM, K_NORM, POST_NORM]
 
 
 def _qwen35_base(spec: QuantMlxSpec = SPEC) -> MlxBase:
@@ -935,7 +939,7 @@ def _qwen35_base(spec: QuantMlxSpec = SPEC) -> MlxBase:
 
 def _qwen35_upload(prefixed: bool, conv_kernel_last: bool) -> dict[str, TensorSpec]:
     tensors = _honest()
-    tensors[GATED_NORM] = TensorSpec(dtype="BF16", shape=[64])
+    tensors.update({name: TensorSpec(dtype="BF16", shape=shape) for name, shape in QWEN35_EXTRA.items()})
     tensors[CONV] = TensorSpec(dtype="BF16", shape=[2 * HIDDEN, 4, 1] if conv_kernel_last else [2 * HIDDEN, 1, 4])
     return {(f"language_model.{name}" if prefixed else name): tensor for name, tensor in tensors.items()}
 
@@ -969,6 +973,22 @@ class TestMlxLmQwen35Layout:
 
         assert "both with and without" in check_mlx_submission(TensorSet(tensors=tensors), _qwen35_base(), SPEC)
 
+    def test_a_doubled_prefix_is_an_extra_tensor(self) -> None:
+        tensors = _qwen35_upload(True, True)
+        tensors["language_model.language_model.model.norm.weight"] = tensors.pop("language_model.model.norm.weight")
+
+        assert "model.norm.weight is missing" in check_mlx_submission(TensorSet(tensors=tensors), _qwen35_base(), SPEC)
+
+    def test_a_conv_in_neither_layout_fails(self) -> None:
+        tensors = _qwen35_upload(True, False)
+        tensors["language_model." + CONV] = TensorSpec(dtype="BF16", shape=[2 * HIDDEN, 4])
+
+        assert CONV in check_mlx_submission(TensorSet(tensors=tensors), _qwen35_base(), SPEC)
+
+    def test_a_qwen35_base_with_mtp_tensors_is_not_held_to_mlx_lms_layout(self) -> None:
+        with pytest.raises(ValueError, match="mtp"):
+            expected_mlx_base(_base_set({**QWEN35_SHAPES, "mtp.fc.weight": [HIDDEN, 2 * HIDDEN]}), QWEN35_CONFIG, SPEC)
+
     def test_mixed_conv_layouts_fail(self) -> None:
         shapes = {**QWEN35_SHAPES, CONV.replace("layers.0", "layers.1"): [2 * HIDDEN, 1, 4]}
         base = expected_mlx_base(_base_set(shapes), QWEN35_CONFIG, SPEC)
@@ -977,7 +997,9 @@ class TestMlxLmQwen35Layout:
 
         assert "mix the" in check_mlx_submission(TensorSet(tensors=tensors), base, SPEC)
 
-    def test_the_decode_undoes_mlx_lms_layout(self, tmp_path) -> None:
+    @pytest.mark.parametrize("conv_kernel_last", [False, True])
+    @pytest.mark.parametrize("norm_dtype", [torch.bfloat16, torch.float16])
+    def test_the_decode_undoes_mlx_lms_layout(self, tmp_path, conv_kernel_last, norm_dtype) -> None:
         upload, dest = tmp_path / "upload", tmp_path / "decoded"
         upload.mkdir()
         dest.mkdir()
@@ -986,11 +1008,16 @@ class TestMlxLmQwen35Layout:
         for path in upload.glob("*.safetensors"):
             path.unlink()
         conv = torch.from_numpy(_weight([2 * HIDDEN, 1, 4], seed=7)).to(torch.bfloat16)
-        gated = torch.from_numpy(_weight([64], seed=8)).to(torch.bfloat16)
-        stored["language_model." + CONV] = conv.transpose(1, 2).contiguous()
-        stored["language_model." + GATED_NORM] = gated
-        for name in SHIFTED_NORMS:
-            stored["language_model." + name] = (torch.from_numpy(expected[name]) + 1.0).to(torch.bfloat16)
+        stored["language_model." + CONV] = conv.transpose(1, 2).contiguous() if conv_kernel_last else conv
+        originals = {
+            name: torch.from_numpy(_weight(shape, seed=9 + index)) for index, (name, shape) in enumerate(QWEN35_EXTRA.items())
+        }
+        originals.update({name: torch.from_numpy(expected[name]) for name in SHIFTED_NORMS if name in expected})
+        for name, original in originals.items():
+            if name == CONV:
+                continue
+            shift = 1.0 if conv_kernel_last and name in SHIFTED_NORMS else 0.0
+            stored["language_model." + name] = (original + shift).to(norm_dtype)
         safetensors_torch.save_file(stored, str(upload / "model.safetensors"), metadata={"format": "mlx"})
         files = local_tensor_files(upload)
 
@@ -1000,8 +1027,10 @@ class TestMlxLmQwen35Layout:
 
         assert {name: list(tensor.shape) for name, tensor in decoded.items()} == QWEN35_SHAPES
         assert torch.equal(decoded[CONV], conv)
-        assert torch.equal(decoded[GATED_NORM], gated)
-        for name in SHIFTED_NORMS:
-            shifted = (torch.from_numpy(expected[name]) + 1.0).to(torch.bfloat16)
-            assert torch.equal(decoded[name], (shifted.float() - 1.0).to(torch.bfloat16)), name
+        for name, original in originals.items():
+            if name == CONV:
+                continue
+            shift = 1.0 if conv_kernel_last and name in SHIFTED_NORMS else 0.0
+            want = ((original + shift).to(norm_dtype).float() - shift).to(torch.bfloat16)
+            assert torch.equal(decoded[name], want), name
         assert torch.equal(decoded[f"{Q_PROJ}.weight"], torch.from_numpy(expected[f"{Q_PROJ}.weight"]).to(torch.bfloat16))
