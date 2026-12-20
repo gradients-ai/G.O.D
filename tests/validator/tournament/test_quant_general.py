@@ -537,7 +537,7 @@ def test_general_slots_are_never_the_affine_slot():
     assert not set(t_cst.QUANT_GENERAL_SLOTS) & set(t_cst.AFFINE_QUANT_SLOT_CHOICES)
 
 
-def test_the_general_migration_admits_every_source_kind_and_is_the_newest():
+def test_the_general_migration_admits_every_source_kind_after_the_affine_one():
     """After the Affine migration added source_kind, the general one re-adds its named check with every kind."""
     import re
     from pathlib import Path
@@ -555,4 +555,5 @@ def test_the_general_migration_admits_every_source_kind_and_is_the_newest():
     assert remark and set(re.findall(r"'(\w+)'", remark.group(1).split("slot IN")[1])) == {
         slot.value for slot in t_cst.QUANT_GENERAL_SLOTS
     }
-    assert sorted(p.name for p in migrations.glob("*.sql"))[-1] == migration.name
+    names = sorted(p.name for p in migrations.glob("*.sql"))
+    assert names.index(migration.name) > names.index("20261220120000_quant_task_sources_affine.sql")
