@@ -29,6 +29,7 @@ from validator.evaluation.quant_mlx import mlx_config_failure
 from validator.evaluation.quant_mlx import mlx_layout_failure
 from validator.evaluation.quant_mlx import mlx_packed_layout
 from validator.evaluation.quant_mlx import mlx_quantised_layers
+from validator.evaluation.quant_mlx import stored_layout
 from validator.evaluation.quant_structure import TensorSet
 from validator.evaluation.quant_structure import TensorSpec
 
@@ -917,3 +918,90 @@ class TestSingleRepoRun:
         module.run(args)
 
         assert EVALUATION_ERROR_RESULT_KEY in quant.load_results()["miner/repo"]
+
+
+# ---- mlx_lm's own Qwen3.5 layout ----
+
+CONV = "model.layers.0.linear_attn.conv1d.weight"
+GATED_NORM = "model.layers.0.linear_attn.norm.weight"
+QWEN35_SHAPES = {**BASE_SHAPES, CONV: [2 * HIDDEN, 1, 4], GATED_NORM: [64]}
+QWEN35_CONFIG = {**BASE_CONFIG, "model_type": "qwen3_5_text"}
+SHIFTED_NORMS = ["model.layers.0.input_layernorm.weight", "model.norm.weight"]
+
+
+def _qwen35_base(spec: QuantMlxSpec = SPEC) -> MlxBase:
+    return expected_mlx_base(_base_set(QWEN35_SHAPES), QWEN35_CONFIG, spec)
+
+
+def _qwen35_upload(prefixed: bool, conv_kernel_last: bool) -> dict[str, TensorSpec]:
+    tensors = _honest()
+    tensors[GATED_NORM] = TensorSpec(dtype="BF16", shape=[64])
+    tensors[CONV] = TensorSpec(dtype="BF16", shape=[2 * HIDDEN, 4, 1] if conv_kernel_last else [2 * HIDDEN, 1, 4])
+    return {(f"language_model.{name}" if prefixed else name): tensor for name, tensor in tensors.items()}
+
+
+class TestMlxLmQwen35Layout:
+    def test_only_a_qwen35_base_takes_mlx_lms_layout(self) -> None:
+        assert _qwen35_base().mlx_lm_layout
+        assert not expected_mlx_base(_base_set(QWEN35_SHAPES), BASE_CONFIG, SPEC).mlx_lm_layout
+
+    @pytest.mark.parametrize("prefixed", [False, True])
+    @pytest.mark.parametrize("conv_kernel_last", [False, True])
+    def test_both_layouts_pass_under_either_naming(self, prefixed, conv_kernel_last) -> None:
+        upload = TensorSet(tensors=_qwen35_upload(prefixed, conv_kernel_last))
+
+        assert check_mlx_submission(upload, _qwen35_base(), SPEC) is None
+        actual, layout = stored_layout(upload, _qwen35_base())
+        assert actual.tensors[CONV].shape == [2 * HIDDEN, 1, 4]
+        assert layout.transposed == ([CONV] if conv_kernel_last else [])
+        # mlx_lm's rule: a [C, K, 1] conv1d means its norms are stored + 1.0; the gated linear-attention norm never is.
+        assert sorted(layout.shifted) == (sorted(SHIFTED_NORMS) if conv_kernel_last else [])
+        assert mlx_quantised_layers(actual, _qwen35_base()) == [Q_PROJ, DOWN_PROJ]
+
+    def test_another_base_does_not_take_the_prefix(self) -> None:
+        base = expected_mlx_base(_base_set(QWEN35_SHAPES), BASE_CONFIG, SPEC)
+
+        assert "q_proj is missing" in check_mlx_submission(TensorSet(tensors=_qwen35_upload(True, False)), base, SPEC)
+
+    def test_a_name_stored_with_and_without_the_prefix_fails(self) -> None:
+        tensors = _qwen35_upload(True, True)
+        tensors["model.norm.weight"] = TensorSpec(dtype="BF16", shape=[HIDDEN])
+
+        assert "both with and without" in check_mlx_submission(TensorSet(tensors=tensors), _qwen35_base(), SPEC)
+
+    def test_mixed_conv_layouts_fail(self) -> None:
+        shapes = {**QWEN35_SHAPES, CONV.replace("layers.0", "layers.1"): [2 * HIDDEN, 1, 4]}
+        base = expected_mlx_base(_base_set(shapes), QWEN35_CONFIG, SPEC)
+        tensors = _qwen35_upload(True, True)
+        tensors["language_model." + CONV.replace("layers.0", "layers.1")] = TensorSpec(dtype="BF16", shape=[2 * HIDDEN, 1, 4])
+
+        assert "mix the" in check_mlx_submission(TensorSet(tensors=tensors), base, SPEC)
+
+    def test_the_decode_undoes_mlx_lms_layout(self, tmp_path) -> None:
+        upload, dest = tmp_path / "upload", tmp_path / "decoded"
+        upload.mkdir()
+        dest.mkdir()
+        expected = _write_checkpoint(upload, SPEC, False)
+        stored = {f"language_model.{name}": tensor for name, tensor in _load_dir(upload).items()}
+        for path in upload.glob("*.safetensors"):
+            path.unlink()
+        conv = torch.from_numpy(_weight([2 * HIDDEN, 1, 4], seed=7)).to(torch.bfloat16)
+        gated = torch.from_numpy(_weight([64], seed=8)).to(torch.bfloat16)
+        stored["language_model." + CONV] = conv.transpose(1, 2).contiguous()
+        stored["language_model." + GATED_NORM] = gated
+        for name in SHIFTED_NORMS:
+            stored["language_model." + name] = (torch.from_numpy(expected[name]) + 1.0).to(torch.bfloat16)
+        safetensors_torch.save_file(stored, str(upload / "model.safetensors"), metadata={"format": "mlx"})
+        files = local_tensor_files(upload)
+
+        assert mlx_layout_failure(local_tensor_set(files), _config(), _qwen35_base(), SPEC) is None
+        decode_mlx_checkpoint(files, dest, _qwen35_base(), SPEC)
+        decoded = _load_dir(dest)
+
+        assert {name: list(tensor.shape) for name, tensor in decoded.items()} == QWEN35_SHAPES
+        assert torch.equal(decoded[CONV], conv)
+        assert torch.equal(decoded[GATED_NORM], gated)
+        for name in SHIFTED_NORMS:
+            shifted = (torch.from_numpy(expected[name]) + 1.0).to(torch.bfloat16)
+            assert torch.equal(decoded[name], (shifted.float() - 1.0).to(torch.bfloat16)), name
+        assert torch.equal(decoded[f"{Q_PROJ}.weight"], torch.from_numpy(expected[f"{Q_PROJ}.weight"]).to(torch.bfloat16))

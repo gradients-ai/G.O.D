@@ -17,6 +17,7 @@ What must hold (check_mlx_submission, mlx_config_failure):
 - Every other tensor of the base is present with the base's shape, float16 or bfloat16; nothing else is stored. A tied
   base may store an lm_head or leave it out (it is not used).
 - config.json states the format and nothing per layer.
+- On a Qwen3.5 base, mlx_lm's own Qwen3.5 layout of the same tensors is accepted too (stored_layout).
 
 Both sides come from safetensors headers and config.json (never weights), so the check runs before any GPU is spent and
 again in the evaluator before the decode (quant_mlx_decode). Stdlib + huggingface_hub + pydantic only; no torch.
@@ -54,6 +55,23 @@ MLX_CONFIG_KEY = "quantization"
 MLX_CONFIG_MIRROR_KEY = "quantization_config"
 MLX_MODE = "affine"
 
+# mlx_lm's own Qwen3.5 layout (mlx_lm.models.qwen3_5, what mlx_lm.convert saves and what its sanitize turns any Qwen3.5
+# checkpoint into on load): every name under `language_model.`, the linear-attention conv1d weight [C, K, 1] instead of
+# [C, 1, K], and the zero-centred RMSNorm weights stored + 1.0. mlx_lm reads a checkpoint as its own layout when no conv1d
+# weight is [C, 1, K]; otherwise it moves the axis and adds the 1.0 itself. The check and the decode follow the same rule,
+# so an upload passes in either layout and is decoded to what mlx_lm runs on a Mac.
+MLX_LM_PREFIXED_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text"})
+MLX_LM_NAME_PREFIX = "language_model."
+MLX_LM_CONV_SUFFIX = ".conv1d.weight"
+MLX_LM_SHIFTED_NORM_SUFFIXES = (
+    ".input_layernorm.weight",
+    ".post_attention_layernorm.weight",
+    "model.norm.weight",
+    ".q_norm.weight",
+    ".k_norm.weight",
+)
+MLX_LM_NORM_SHIFT = 1.0
+
 
 class MlxBase(BaseModel):
     """What an MLX submission is held to, from its base model.
@@ -61,12 +79,26 @@ class MlxBase(BaseModel):
     linear: the [out, in] shape of every Linear weight that must be quantised, by module prefix. either: the same for the
     layers that may be quantised or left float (token embedding, lm_head). unquantised: the shape of every other tensor,
     by name. unused: tensors the submission may store or leave out and the decode drops (a tied base's lm_head).
+    mlx_lm_layout: the base is a Qwen3.5 model, so mlx_lm's own layout of it is accepted too (see MlxStoredLayout).
     """
 
     linear: dict[str, list[int]]
     either: dict[str, list[int]]
     unquantised: dict[str, list[int]]
     unused: list[str] = []
+    mlx_lm_layout: bool = False
+
+
+class MlxStoredLayout(BaseModel):
+    """How a submission stores the base's tensors: the stored name of each base-named tensor, the conv1d weights stored
+    [C, K, 1] (to move back to the base's [C, 1, K]) and the norm weights stored + 1.0 (to take the 1.0 off)."""
+
+    names: dict[str, str] = {}
+    transposed: list[str] = []
+    shifted: list[str] = []
+
+    def stored_name(self, name: str) -> str:
+        return self.names.get(name, name)
 
 
 def expected_mlx_base(base: TensorSet, base_config: dict, spec: QuantMlxSpec) -> MlxBase:
@@ -86,7 +118,46 @@ def expected_mlx_base(base: TensorSet, base_config: dict, spec: QuantMlxSpec) ->
             either[prefix] = list(tensor.shape)
         else:
             unquantised[name] = list(tensor.shape)
-    return MlxBase(linear=linear, either=either, unquantised=unquantised, unused=unused)
+    mlx_lm_layout = base_config.get("model_type") in MLX_LM_PREFIXED_MODEL_TYPES
+    return MlxBase(linear=linear, either=either, unquantised=unquantised, unused=unused, mlx_lm_layout=mlx_lm_layout)
+
+
+def _is_conv_weight(name: str, shape: list[int]) -> bool:
+    return name.endswith(MLX_LM_CONV_SUFFIX) and len(shape) == 3 and shape[1] == 1
+
+
+def stored_layout(actual: TensorSet, base: MlxBase) -> tuple[TensorSet, MlxStoredLayout] | str:
+    """The submission under the base's names and shapes, and how it stores them; a failure reason when its names or conv
+    layout cannot be read as one layout. A base without mlx_lm_layout takes the names as they are."""
+    if not base.mlx_lm_layout:
+        return actual, MlxStoredLayout()
+    tensors: dict[str, TensorSpec] = {}
+    names: dict[str, str] = {}
+    for stored, tensor in actual.tensors.items():
+        name = stored.removeprefix(MLX_LM_NAME_PREFIX)
+        if name in tensors:
+            return f"structural: {name} is stored both with and without the {MLX_LM_NAME_PREFIX!r} prefix"
+        tensors[name] = tensor
+        if name != stored:
+            names[name] = stored
+    convs = {name: shape for name, shape in base.unquantised.items() if _is_conv_weight(name, shape)}
+    transposed = [
+        name
+        for name, shape in convs.items()
+        if name in tensors and tensors[name].shape == [shape[0], shape[2], 1] and shape[2] != 1
+    ]
+    if transposed and len(transposed) != len(convs):
+        return "structural: conv1d weights mix the [C, K, 1] and [C, 1, K] layouts"
+    shifted: list[str] = []
+    if transposed:
+        for name in transposed:
+            tensors[name] = tensors[name].model_copy(update={"shape": convs[name]})
+        shifted = [
+            name
+            for name, shape in base.unquantised.items()
+            if len(shape) == 1 and any(name.endswith(suffix) for suffix in MLX_LM_SHIFTED_NORM_SUFFIXES)
+        ]
+    return TensorSet(tensors=tensors), MlxStoredLayout(names=names, transposed=transposed, shifted=shifted)
 
 
 def mlx_packed_layout(out_features: int, in_features: int, spec: QuantMlxSpec) -> dict[str, list[int]]:
@@ -134,12 +205,17 @@ def _is_stored_quantised(tensors: dict[str, TensorSpec]) -> bool:
 
 
 def mlx_quantised_layers(actual: TensorSet, base: MlxBase) -> list[str]:
-    """The module prefixes a submission that passed check_mlx_submission stores quantised (the decode's work list)."""
+    """The module prefixes a submission that passed check_mlx_submission stores quantised (the decode's work list).
+    actual is under the base's names (stored_layout)."""
     return [prefix for prefix in [*base.linear, *base.either] if f"{prefix}.{MLX_SCALES}" in actual.tensors]
 
 
 def check_mlx_submission(actual: TensorSet, base: MlxBase, spec: QuantMlxSpec) -> str | None:
     """None when the tensor set is the base in the task's MLX format; otherwise why not (a scored fail)."""
+    view = stored_layout(actual, base)
+    if isinstance(view, str):
+        return view
+    actual = view[0]
     layers: dict[str, dict[str, TensorSpec]] = {prefix: {} for prefix in [*base.linear, *base.either, *base.unused]}
     others: dict[str, TensorSpec] = {}
     for name, tensor in actual.tensors.items():

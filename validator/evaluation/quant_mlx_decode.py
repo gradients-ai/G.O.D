@@ -34,12 +34,15 @@ from core.models.quant_models import QuantMlxSpec
 from validator.evaluation.quant_artifacts import BASE_WEIGHT_PATTERNS
 from validator.evaluation.quant_artifacts import STALE_INDEX_PATTERN
 from validator.evaluation.quant_mlx import MLX_BIASES
+from validator.evaluation.quant_mlx import MLX_LM_NORM_SHIFT
 from validator.evaluation.quant_mlx import MLX_SCALES
 from validator.evaluation.quant_mlx import MLX_WEIGHT
 from validator.evaluation.quant_mlx import MlxBase
+from validator.evaluation.quant_mlx import MlxStoredLayout
 from validator.evaluation.quant_mlx import expected_mlx_base
 from validator.evaluation.quant_mlx import mlx_layout_failure
 from validator.evaluation.quant_mlx import mlx_quantised_layers
+from validator.evaluation.quant_mlx import stored_layout
 from validator.evaluation.quant_structure import CONFIG_FILENAME
 from validator.evaluation.quant_structure import TensorSet
 from validator.evaluation.quant_structure import TensorSpec
@@ -131,17 +134,24 @@ def local_tensor_set(files: dict[str, Path]) -> TensorSet:
 
 
 class _Shards:
-    """Reads tensors by name across shards, keeping one file open at a time."""
+    """Reads tensors by base name across shards, keeping one file open at a time, undoing mlx_lm's own layout (a stored
+    name, a [C, K, 1] conv1d weight, a norm weight stored + 1.0) where the submission uses it."""
 
-    def __init__(self, files: dict[str, Path]) -> None:
-        self._files = files
+    def __init__(self, files: dict[str, Path], layout: MlxStoredLayout) -> None:
+        self._files, self._layout = files, layout
 
     def get(self, name: str) -> torch.Tensor:
+        stored = self._layout.stored_name(name)
         try:
-            with safe_open(str(self._files[name]), framework="pt") as shard:
-                return shard.get_tensor(name)
+            with safe_open(str(self._files[stored]), framework="pt") as shard:
+                tensor = shard.get_tensor(stored)
         except SafetensorError as e:
-            raise MlxSubmissionInvalid(f"{name} could not be read: {e}") from e
+            raise MlxSubmissionInvalid(f"{stored} could not be read: {e}") from e
+        if name in self._layout.transposed:
+            tensor = tensor.transpose(1, 2).contiguous()
+        if name in self._layout.shifted:
+            tensor = (tensor.to(torch.float32) - MLX_LM_NORM_SHIFT).to(tensor.dtype)
+        return tensor
 
 
 class _DecodedWriter:
@@ -177,10 +187,15 @@ def decode_mlx_checkpoint(
 ) -> None:
     """Write the bf16 model of a checkpoint that passed the layout check into dest (weights only).
 
-    Every tensor the base has is written under its own name; a tied base's stored head is dropped."""
-    shards = _Shards(files)
+    Every tensor the base has is written under its own name, in the base's layout; a tied base's stored head is
+    dropped."""
+    view = stored_layout(local_tensor_set(files), base)
+    if isinstance(view, str):
+        raise MlxSubmissionInvalid(view)
+    actual, layout = view
+    shards = _Shards(files, layout)
     writer = _DecodedWriter(dest, max_shard_bytes)
-    quantised = set(mlx_quantised_layers(local_tensor_set(files), base))
+    quantised = set(mlx_quantised_layers(actual, base))
     for prefix in [*base.linear, *base.either]:
         name = f"{prefix}.{MLX_WEIGHT}"
         if prefix in quantised:
