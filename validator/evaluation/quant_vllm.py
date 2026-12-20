@@ -12,6 +12,7 @@ safetensors only, and the repo's generation_config.json supplies no sampling def
 """
 
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Callable
@@ -41,13 +42,15 @@ from validator.evaluation.quant_loss import QuantKernelMismatch
 from validator.evaluation.quant_loss import assert_expected_kernels
 
 
+logger = logging.getLogger(__name__)
+
 CONFIG_FILENAME = "config.json"
 # Offending layers named in a QuantKernelMismatch; the reason is truncated downstream anyway.
 _MAX_REPORTED_OFFENDERS = 3
 
 
 class VllmPromptLogprobEngine:
-    def __init__(self, model_path: str, max_prompt_len: int, tokenizer: str, kv_cache_bytes: int):
+    def __init__(self, model_path: str, max_prompt_len: int, tokenizer: str, kv_cache_bytes: int | None):
         """tokenizer is the task's input model, whose tokenizer produced the test set's token ids.
 
         kv_cache_bytes comes from input_model_kv_cache_bytes, read before any engine is built.
@@ -83,17 +86,24 @@ class VllmPromptLogprobEngine:
         ]
 
 
-def one_sequence_kv_cache_bytes(config: dict, max_len: int) -> int:
-    """KV cache bytes for one sequence of max_len tokens (bf16 K and V in every layer), with slack and headroom."""
+def one_sequence_kv_cache_bytes(config: dict, max_len: int) -> int | None:
+    """KV cache bytes for one sequence of max_len tokens (bf16 K and V in every layer), with slack and headroom.
+
+    None (vLLM's default share of the GPU, as before) when the config does not name the attention shape.
+    """
     text_config = config.get("text_config") or config
-    num_heads = text_config["num_attention_heads"]
+    num_heads = text_config.get("num_attention_heads")
+    num_layers = text_config.get("num_hidden_layers")
     num_kv_heads = text_config.get("num_key_value_heads") or num_heads
-    head_dim = text_config.get("head_dim") or text_config["hidden_size"] // num_heads
-    bytes_per_token = 2 * text_config["num_hidden_layers"] * num_kv_heads * head_dim * 2
+    head_dim = text_config.get("head_dim") or (text_config.get("hidden_size") or 0) // (num_heads or 1)
+    if not (num_heads and num_layers and head_dim):
+        logger.warning("Input model config has no attention shape; the KV cache keeps vLLM's default size")
+        return None
+    bytes_per_token = 2 * num_layers * num_kv_heads * head_dim * 2
     return int(bytes_per_token * (max_len + vcst.QUANT_VLLM_KV_SLACK_TOKENS) * vcst.QUANT_VLLM_KV_HEADROOM)
 
 
-def input_model_kv_cache_bytes(input_model: str, max_prompt_len: int) -> int:
+def input_model_kv_cache_bytes(input_model: str, max_prompt_len: int) -> int | None:
     """The engine's KV cache for one prompt of max_prompt_len tokens plus the generated one.
 
     The shape is the input model's: quant_config_check holds every repo's config.json to it. Read before

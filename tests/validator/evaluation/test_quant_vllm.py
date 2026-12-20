@@ -496,6 +496,25 @@ def test_one_sequence_kv_cache_bytes(quant_vllm, config, bytes_per_token):
     assert quant_vllm.one_sequence_kv_cache_bytes(config, 10) == expected
 
 
+def test_a_config_without_the_attention_shape_keeps_vllms_default_kv_size(quant_vllm):
+    assert quant_vllm.one_sequence_kv_cache_bytes({"model_type": "odd"}, 10) is None
+
+
+def test_a_failed_kv_size_read_is_an_evaluation_error_and_builds_no_engine(single_quant, monkeypatch):
+    module, args = single_quant
+    monkeypatch.setattr(module, "disable_humming_stream_k", lambda: None)
+
+    def unreachable_hub(_model, _max_prompt_len):
+        raise OSError("hub unreachable")
+
+    monkeypatch.setattr(module, "input_model_kv_cache_bytes", unreachable_hub)
+    monkeypatch.setattr(module, "evaluate_repo", lambda **_kwargs: pytest.fail("scored without a KV size"))
+
+    module.run(args)
+
+    assert set(quant.load_results()["org/repo"]) == {EVALUATION_ERROR_RESULT_KEY}
+
+
 def test_resolved_model_config_is_vllms_hf_view_of_that_file_alone(quant_vllm, monkeypatch):
     raw = {"model_type": "qwen2", "rms_norm_eps": 1e-06, "rope_theta": 1000000.0}
     calls = []
