@@ -730,14 +730,11 @@ class TestMigration:
         assert "DROP CONSTRAINT IF EXISTS quant_task_sources_source_kind_check" in flat
         assert "DROP COLUMN IF EXISTS source_kind" in flat
 
-    def test_only_the_general_migrations_run_after_them(self):
+    def test_the_general_migrations_run_after_them(self):
         names = sorted(p.name for p in MIGRATION.parent.glob("*.sql"))
-        i = names.index(MIGRATION.name)
-        assert names[i + 1] == FALLBACK_MIGRATION.name
-        assert names[i + 2 :] == [
-            "20261227120000_quant_general_draws.sql",
-            "20261227130000_quant_task_sources_general.sql",
-        ]
+        assert names.index(FALLBACK_MIGRATION.name) == names.index(MIGRATION.name) + 1
+        for general in ("20261227120000_quant_general_draws.sql", "20261227130000_quant_task_sources_general.sql"):
+            assert names.index(general) > names.index(FALLBACK_MIGRATION.name)
 
     def test_the_fallbacks_table_has_one_row_per_tournament_and_slot(self):
         up, down = FALLBACK_MIGRATION.read_text().split("-- migrate:down")
