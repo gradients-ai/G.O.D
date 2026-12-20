@@ -47,8 +47,11 @@ _MAX_REPORTED_OFFENDERS = 3
 
 
 class VllmPromptLogprobEngine:
-    def __init__(self, model_path: str, max_prompt_len: int, tokenizer: str):
-        """tokenizer is the task's input model, whose tokenizer produced the test set's token ids."""
+    def __init__(self, model_path: str, max_prompt_len: int, tokenizer: str, kv_cache_bytes: int):
+        """tokenizer is the task's input model, whose tokenizer produced the test set's token ids.
+
+        kv_cache_bytes comes from input_model_kv_cache_bytes, read before any engine is built.
+        """
         # One generated token rides on every prompt, so the context holds max_prompt_len + 1.
         # max_num_batched_tokens >= the longest prompt keeps each prompt to one prefill chunk
         # under V1 chunked prefill.
@@ -65,6 +68,7 @@ class VllmPromptLogprobEngine:
             enable_prefix_caching=False,
             max_model_len=max_len,
             max_num_batched_tokens=max_len,
+            kv_cache_memory_bytes=kv_cache_bytes,
             seed=vcst.QUANT_VLLM_SEED,
             logprobs_mode=vcst.QUANT_VLLM_LOGPROBS_MODE,
             trust_remote_code=False,
@@ -77,6 +81,26 @@ class VllmPromptLogprobEngine:
             None if position is None else position[token_id].logprob
             for token_id, position in zip(token_ids, output.prompt_logprobs)
         ]
+
+
+def one_sequence_kv_cache_bytes(config: dict, max_len: int) -> int:
+    """KV cache bytes for one sequence of max_len tokens (bf16 K and V in every layer), with slack and headroom."""
+    text_config = config.get("text_config") or config
+    num_heads = text_config["num_attention_heads"]
+    num_kv_heads = text_config.get("num_key_value_heads") or num_heads
+    head_dim = text_config.get("head_dim") or text_config["hidden_size"] // num_heads
+    bytes_per_token = 2 * text_config["num_hidden_layers"] * num_kv_heads * head_dim * 2
+    return int(bytes_per_token * (max_len + vcst.QUANT_VLLM_KV_SLACK_TOKENS) * vcst.QUANT_VLLM_KV_HEADROOM)
+
+
+def input_model_kv_cache_bytes(input_model: str, max_prompt_len: int) -> int:
+    """The engine's KV cache for one prompt of max_prompt_len tokens plus the generated one.
+
+    The shape is the input model's: quant_config_check holds every repo's config.json to it. Read before
+    evaluate_repo, so a hub failure here is an evaluation error, never the miner's scored fail.
+    """
+    config = get_config(input_model, trust_remote_code=False, config_format=vcst.QUANT_VLLM_CONFIG_FORMAT)
+    return one_sequence_kv_cache_bytes(config.to_dict(), max_prompt_len + 1)
 
 
 def resolved_model_config(config: dict) -> dict:

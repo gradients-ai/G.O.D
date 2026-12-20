@@ -18,6 +18,7 @@ from validator.evaluation.quant_vllm import VllmPromptLogprobEngine
 from validator.evaluation.quant_vllm import checked_kernel_classes
 from validator.evaluation.quant_vllm import disable_humming_stream_k
 from validator.evaluation.quant_vllm import expected_kernels_for
+from validator.evaluation.quant_vllm import input_model_kv_cache_bytes
 from validator.evaluation.quant_vllm import resolved_model_config
 
 
@@ -63,10 +64,13 @@ def run(evaluation_args: QuantEvaluationArgs) -> None:
             raise ValueError(f"quant test set {evaluation_args.dataset} has no examples")
         calibration_examples = _calibration_examples(evaluation_args)
         max_prompt_len = max(len(example.input_ids) for example in examples + calibration_examples)
+        kv_cache_bytes = input_model_kv_cache_bytes(evaluation_args.original_model, max_prompt_len)
         result = evaluate_repo(
             repo=repo,
             examples=examples,
-            engine_factory=lambda path: VllmPromptLogprobEngine(path, max_prompt_len, evaluation_args.original_model),
+            engine_factory=lambda path: VllmPromptLogprobEngine(
+                path, max_prompt_len, evaluation_args.original_model, kv_cache_bytes
+            ),
             layer_check=lambda engine: checked_kernel_classes(
                 engine.llm, spec, expected_kernels, config_loader=lambda: load_hub_config(repo)
             ),
