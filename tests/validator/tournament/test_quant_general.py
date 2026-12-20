@@ -28,6 +28,7 @@ from validator.tasks import general_corpus
 from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.synthetics import scheduler
+from validator.tournament import affine_quant
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_general
 from validator.tournament import quant_kind_draw
@@ -81,6 +82,8 @@ class GeneralWorld(QuantWorld):
         monkeypatch.setattr(quant_kind_draw, "_tournament_created_at", created_at)
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
+        # No slot is the Affine task here (its own tests cover it): the five other slots stay chained on their text seed.
+        monkeypatch.setattr(affine_quant, "tournament_affine_slot", AsyncMock(return_value=None))
 
     async def _general(
         self, config, task_type, *, model_id, ds, quant_format, boss, tournament_id, nats_budget=None, model_params_count=0
@@ -525,3 +528,26 @@ def test_creation_hours_use_the_listed_size_without_asking_the_hub(monkeypatch):
     monkeypatch.setattr(scheduler, "get_model_num_params", no_hub)
     hours = scheduler._quant_creation_hours(TaskType.QUANTFIXEDTASK, "org/small", False, 3_000_000_000)
     assert hours == scheduler.quant_flat_hours(TaskType.QUANTFIXEDTASK, 3_000_000_000, False)
+
+
+def test_general_slots_are_never_the_affine_slot():
+    """A slot is general or Affine, never both: the Affine pick draws only from slots that are never general."""
+    from validator.tournament import constants as t_cst
+
+    assert not set(t_cst.QUANT_GENERAL_SLOTS) & set(t_cst.AFFINE_QUANT_SLOT_CHOICES)
+
+
+def test_the_general_migration_admits_every_source_kind_and_is_the_newest():
+    """After the Affine migration added source_kind, the general one re-adds its named check with every kind."""
+    import re
+    from pathlib import Path
+
+    migrations = Path(__file__).parents[3] / "validator/db/migrations"
+    migration = migrations / "20261221120000_quant_task_sources_general.sql"
+    up, down = migration.read_text().split("-- migrate:down")
+    flat = " ".join(up.split())
+    check = re.search(r"ADD CONSTRAINT quant_task_sources_source_kind_check CHECK \(source_kind IN \((.*?)\)\)", flat)
+    assert check and set(re.findall(r"'(\w+)'", check.group(1))) == {kind.value for kind in QuantSourceKind}
+    assert "DROP CONSTRAINT IF EXISTS quant_task_sources_source_kind_check" in flat
+    assert "NOT VALID" in down
+    assert sorted(p.name for p in migrations.glob("*.sql"))[-1] == migration.name
