@@ -50,6 +50,22 @@ def config_context_len(config: dict) -> int | None:
     return None
 
 
+# transformers' model_max_length when tokenizer_config.json sets none (VERY_LARGE_INTEGER); anything this big is unset.
+UNSET_TOKENIZER_MAX_LENGTH = 10**9
+
+
+def effective_context_len(config_len: int | None, tokenizer_max_length: int | float | None) -> int | None:
+    """The shorter of config.json's context and tokenizer_config.json's model_max_length.
+
+    The scorer's vLLM engine takes the tokenizer from the input model and caps max_model_len at its
+    model_max_length too, so an eval set longer than that fails every engine build.
+    """
+    lengths = [config_len] if config_len else []
+    if isinstance(tokenizer_max_length, int) and 0 < tokenizer_max_length < UNSET_TOKENIZER_MAX_LENGTH:
+        lengths.append(tokenizer_max_length)
+    return min(lengths) if lengths else None
+
+
 class HfQuantTokenizer:
     def __init__(self, model_id: str):
         try:
@@ -65,7 +81,7 @@ class HfQuantTokenizer:
         self.bos_token_id: int | None = self._tokenizer.bos_token_id
         self.eos_token_id: int | None = self._tokenizer.eos_token_id
         self.vocab_size: int = len(self._tokenizer)
-        self.context_len: int | None = config_context_len(config)
+        self.context_len: int | None = effective_context_len(config_context_len(config), self._tokenizer.model_max_length)
 
     def encode(self, text: str, add_special_tokens: bool) -> list[int]:
         return self._tokenizer.encode(text, add_special_tokens=add_special_tokens)

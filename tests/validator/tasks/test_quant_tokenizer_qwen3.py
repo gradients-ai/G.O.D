@@ -172,3 +172,11 @@ def test_a_tokenizer_without_vocabulary_files_fails_prep(qwen3_dir):
 
     with pytest.raises(ValueError, match="no vocabulary"):
         quant_tokenizer.load_quant_tokenizer(str(qwen3_dir))
+
+
+def test_the_context_len_is_the_shorter_of_the_config_and_the_tokenizer_limit():
+    assert quant_tokenizer.effective_context_len(32768, 8192) == 8192
+    assert quant_tokenizer.effective_context_len(4096, 131072) == 4096
+    assert quant_tokenizer.effective_context_len(32768, int(1e30)) == 32768
+    assert quant_tokenizer.effective_context_len(None, 2048) == 2048
+    assert quant_tokenizer.effective_context_len(None, int(1e30)) is None
