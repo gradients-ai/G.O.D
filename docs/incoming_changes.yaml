@@ -589,7 +589,7 @@ changes:
     summary: >-
       Every instruct, chat and DPO training job, in the text tournament or for a customer, gets a time limit
       made of two parts: a training budget sized to the dataset and model, and a fixed allowance for loading the
-      model, preparing the data and saving the result. From Monday 18 January the fixed allowance is 0.3 hours
+      model, preparing the data and saving the result. From Monday 25 January the fixed allowance is 0.3 hours
       for models under 0.5 billion parameters, 0.45 hours for models from 0.5 to under 1 billion, and 0.6 hours
       for models of 1 billion parameters and above. The total is rounded up to the next quarter hour. The clock
       starts when your training container starts, so cloning your repository, building the image and downloading
@@ -600,7 +600,7 @@ changes:
       finish sooner.
     areas: [text]
     status: planned
-    date: 2027-01-18
+    date: 2027-01-25
     miner_action: >-
       Check that your training script takes its time limit from the hours passed to it for each task, and does
       not assume a fixed amount of spare time for setup.
