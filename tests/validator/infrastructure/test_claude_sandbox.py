@@ -241,6 +241,9 @@ def test_run_review_query_does_not_retry_other_errors():
         (_ROUTING_503, True),
         ('API Error: 529 {"type":"overloaded_error"}', True),
         ("API Error: 429 rate_limit_error", True),
+        ("API Error: Repeated 529 Overloaded errors", True),
+        ("API Error: Overloaded", True),
+        ("API Error: Request timed out.", True),
         ("API Error: 401 invalid key", False),
         ("the loss went from 500 to 503 steps", False),
         ("", False),
@@ -248,3 +251,12 @@ def test_run_review_query_does_not_retry_other_errors():
 )
 def test_is_transient_api_error(text: str, expected: bool):
     assert is_transient_api_error(text) is expected
+
+
+def test_success_closes_the_outage_window():
+    claude_sandbox._outage_until = claude_sandbox.time.monotonic() + 600
+    query, _ = _scripted_query([_Result("ok")])
+    assert _run(query) == "ok"
+    query, calls = _scripted_query([_PROD_503, _Result("ok again")])
+    assert _run(query) == "ok again"
+    assert calls["n"] == 2

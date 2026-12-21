@@ -163,7 +163,7 @@ TRANSIENT_RETRY_DELAYS_S = (30.0, 60.0, 120.0, 240.0)
 # one backoff in total, not one per pair or per entrant.
 OUTAGE_WINDOW_S = 600.0
 _TRANSIENT_API_ERROR = re.compile(
-    r"API Error: (?:429|5\d\d)\b|routing_unavailable|overloaded_error",
+    r"API Error:[^\n]*?(?:\b(?:429|5\d\d)\b|overloaded|request timed out)|routing_unavailable|overloaded_error",
     re.IGNORECASE,
 )
 _outage_until = 0.0
@@ -221,6 +221,7 @@ async def run_review_query(
     while True:
         result_text, failure = await _query_once(query, result_message_cls, prompt, options, label)
         if failure is None:
+            _outage_until = 0.0
             return result_text
         if attempt == len(delays):
             _outage_until = time.monotonic() + OUTAGE_WINDOW_S
