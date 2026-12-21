@@ -10,7 +10,7 @@ the challenger can no longer be crowned on what is scored so far, nothing more i
 (BossRoundTurn.closes_early) and every task still training is cancelled (BossRoundTurn.cancels_early).
 
 A round may release its next task while one blocks only when every active tournament is in its boss round, each of
-those boss rounds has a task in flight or none left to start, and the free trainer GPUs fit the next task
+those boss rounds has a task that blocks or none left to start, and the free trainer GPUs fit the next task
 (allows_extra_release). A task released while another is undecided cannot bring the crown back: the crown rule counts every
 undecided task as a win, so a further result can only add a non-win. That is why it is cancelled while still training once
 the crown goes out of reach; a task already past training is evaluated and recorded like any other.
@@ -118,8 +118,9 @@ class BossRoundTurn(BaseModel):
 
     @property
     def busy_or_done(self) -> bool:
-        """Whether the round has a task in flight or none left to start."""
-        return bool(self.in_flight) or not self.unstarted
+        """Whether the round has a task in flight that blocks, or none left to start. A round whose tasks in flight no longer
+        block releases its own next task first, so it never lends GPUs to another round's extra release."""
+        return bool(self.blocking) or not self.unstarted
 
 
 class ActiveTournament(BaseModel):

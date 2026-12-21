@@ -1560,11 +1560,14 @@ async def update_tournament_task_training_status(
     trainer_ip: str | None = None,
     count_attempt: bool | None = None,
     only_from: TrainingStatus | None = None,
-):
+    unless_task_closed: bool = False,
+) -> bool:
     """Update the training status of a specific task-hotkey pair.
 
     With ``only_from``, the row is updated only while its status is still that one: a caller that read the row earlier
-    never overwrites a change made since (a boss-round task cancelled while it trained, boss_round_cancel).
+    never overwrites a change made since (a boss-round task cancelled while it trained, boss_round_cancel). With
+    ``unless_task_closed``, it is not updated once its task is SUCCESS (closed or cancelled meanwhile). Returns whether the
+    row was updated.
 
     n_training_attempts increases only when count_attempt is true. The default counts a move to
     TRAINING, which is the dstack path. The trainer orchestrator passes False while a run is still
@@ -1583,14 +1586,27 @@ async def update_tournament_task_training_status(
         if only_from is not None:
             params.append(only_from.value)
             only_from_clause = f" AND {cst.TRAINING_STATUS} = ${len(params)}"
+        if unless_task_closed:
+            params.append(TaskStatus.SUCCESS.value)
+            only_from_clause += f"""
+                AND NOT EXISTS (
+                    SELECT 1 FROM {cst.TASKS_TABLE} task
+                    WHERE task.{cst.TASK_ID} = {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}.{cst.TASK_ID}
+                      AND task.{cst.STATUS} = ${len(params)}
+                )"""
 
         query = f"""
             UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
             SET {cst.TRAINING_STATUS} = $3{increment_clause}{trainer_ip_clause}, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
             WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} = $2{only_from_clause}
         """
-        await connection.execute(query, *params)
-        logger.info(f"Marked task-hotkey pair ({task_id}, {hotkey}) as {status}")
+        result = await connection.execute(query, *params)
+        updated = result.split()[-1] != "0"
+        if updated:
+            logger.info(f"Marked task-hotkey pair ({task_id}, {hotkey}) as {status}")
+        else:
+            logger.info(f"Task-hotkey pair ({task_id}, {hotkey}) not marked as {status}: it changed meanwhile")
+        return updated
 
 
 async def update_dstack_runname(task_id: str, hotkey: str, runname: str, psql_db: PSQLDB):

@@ -96,6 +96,7 @@ from validator.tasks.synthetics.scheduler import quant_hours_after_prep
 from validator.tasks.synthetics.scheduler import quant_training_hours
 from validator.tournament import chaining
 from validator.tournament import quant_sources
+from validator.tournament.boss_round_cancel import cancel_trainer_run
 from validator.tournament.boss_round_order import ActiveTournament
 from validator.tournament.boss_round_order import BossRoundTurn
 from validator.tournament.boss_round_order import ExtraReleaseContext
@@ -1210,14 +1211,26 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
                     pending_training_tasks.pop()
                     continue
                 elif training_result:
-                    await tournament_sql.update_tournament_task_training_status(
+                    boss_round_task = str(training_task.task.task_id) in order.released_task_ids
+                    marked = await tournament_sql.update_tournament_task_training_status(
                         training_task.task.task_id,
                         training_task.hotkey,
                         TrainingStatus.TRAINING,
                         config.psql_db,
                         trainer_ip,
                         count_attempt=False,
+                        unless_task_closed=boss_round_task,
                     )
+                    if boss_round_task and not marked:
+                        # Cancelled or closed between the read above and now: stop the run just started.
+                        await cancel_trainer_run(
+                            trainer_ip,
+                            str(training_task.task.task_id),
+                            training_task.hotkey,
+                            "its boss-round task was closed while this run was being started",
+                        )
+                        pending_training_tasks.pop()
+                        continue
                     attempt = training_task.n_training_attempts + 1
                     run_key = _training_cost_run_key(str(training_task.task.task_id), training_task.hotkey)
                     try:
@@ -2003,7 +2016,7 @@ async def _monitor_training_tasks(config: Config):
                         config,
                         ended_at=successful_log.finished_at,
                     )
-                    await tournament_sql.update_tournament_task_training_status(
+                    marked = await tournament_sql.update_tournament_task_training_status(
                         training_task.task.task_id,
                         training_task.hotkey,
                         TrainingStatus.SUCCESS,
@@ -2011,7 +2024,8 @@ async def _monitor_training_tasks(config: Config):
                         count_attempt=True,
                         only_from=TrainingStatus.TRAINING,
                     )
-                    if training_task.task.task_type == TaskType.QUANTFREEFORMTASK:
+                    # Not marked: the run was cancelled meanwhile (boss_round_cancel), so its output is not used.
+                    if marked and training_task.task.task_type == TaskType.QUANTFREEFORMTASK:
                         # Result ignored: an unsettled decode is re-polled every cycle until it settles.
                         await _record_quant_decode(training_task, successful_log, config)
                 elif all(s == TaskStatus.FAILURE for s in statuses):

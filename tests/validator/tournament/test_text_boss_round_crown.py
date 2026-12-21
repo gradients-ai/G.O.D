@@ -1621,13 +1621,16 @@ class OrderedRound:
         async def close_cancelled(task_id, ignored_hotkey, _db):
             task = cup.tasks[str(task_id)]
             if task.status != TaskStatus.TRAINING:
-                return False
+                return None
             task.status = TaskStatus.SUCCESS
-            for hotkey in self.rows[str(task_id)]:
+            running = []
+            for hotkey, status in self.rows[str(task_id)].items():
                 if hotkey != ignored_hotkey:
+                    if status == TrainingStatus.TRAINING.value:
+                        running.append((hotkey, "1.2.3.4"))
                     self.rows[str(task_id)][hotkey] = TrainingStatus.PENDING.value
             self.cancelled.append(str(task_id))
-            return True
+            return running
 
         self.cancelled: list[str] = []
         self.trainer_cancels = AsyncMock(return_value=True)
@@ -1662,7 +1665,6 @@ class OrderedRound:
         monkeypatch.setattr(tm, "get_tournament", get_tournament)
         monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
         monkeypatch.setattr(task_sql, "close_cancelled_task", close_cancelled)
-        monkeypatch.setattr(boss_round_cancel, "get_training_row_ages_for_task", training_rows)
         monkeypatch.setattr(boss_round_cancel, "cancel_trainer_run", self.trainer_cancels)
         monkeypatch.setattr(boss_round_cancel.gpu_cost_sql, "finish_cost_run", AsyncMock())
         monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)

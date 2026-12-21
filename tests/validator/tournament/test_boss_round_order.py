@@ -380,13 +380,16 @@ def boss_round(request, monkeypatch) -> Round:
     async def close_cancelled(task_id, ignored_hotkey, _db):
         task = tasks[str(task_id)]
         if task.status != TaskStatus.TRAINING:
-            return False
+            return None
         task.status = TaskStatus.SUCCESS
-        for hotkey in state.rows[str(task_id)]:
+        running = []
+        for hotkey, status in state.rows[str(task_id)].items():
             if hotkey != ignored_hotkey:
+                if status == TrainingStatus.TRAINING.value:
+                    running.append((hotkey, "1.2.3.4"))
                 state.rows[str(task_id)][hotkey] = TrainingStatus.PENDING.value
         state.cancelled.append(str(task_id))
-        return True
+        return running
 
     async def trainer_cancel(_ip, task_id, hotkey, _reason):
         state.trainer_cancels.append((task_id, hotkey))
@@ -419,7 +422,6 @@ def boss_round(request, monkeypatch) -> Round:
         monkeypatch.setattr(rr, name, fake)
     monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
     monkeypatch.setattr(task_sql, "close_cancelled_task", close_cancelled)
-    monkeypatch.setattr(boss_round_cancel, "get_training_row_ages_for_task", training_rows)
     monkeypatch.setattr(boss_round_cancel, "cancel_trainer_run", trainer_cancel)
     monkeypatch.setattr(boss_round_cancel.gpu_cost_sql, "finish_cost_run", AsyncMock())
     monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
@@ -468,6 +470,13 @@ class TestEachBossRoundPlaysOneTaskAtATime:
 
         boss_round.ages[first.task_id] = t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS
         assert await boss_round.released() == [first.task_id, second.task_id]
+
+    async def test_a_task_whose_trainings_mostly_failed_keeps_blocking(self, boss_round):
+        first, *_ = boss_round.in_order()
+        boss_round.trained(first, seconds_ago=10 * t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS)
+        boss_round.rows[first.task_id] = {BOSS: TrainingStatus.FAILURE.value, CHALLENGER: TrainingStatus.FAILURE.value}
+
+        assert await boss_round.released() == [first.task_id]  # waits for a review of its failed trainings
 
     async def test_a_task_with_a_run_still_training_blocks_however_long_ago_another_ended(self, boss_round):
         first, *_ = boss_round.in_order()
@@ -653,3 +662,46 @@ async def test_only_a_text_seeds_upfront_boss_run_does_not_count_as_played(monke
     monkeypatch.setattr(rr, "get_seed_task_by_task_id", AsyncMock(return_value=SimpleNamespace(role=role) if role else None))
 
     assert await rr.boss_round_task_played("t", None) == played
+
+
+class TestTheTrainerCancelCall:
+    async def test_an_unreachable_trainer_is_logged_not_raised(self, monkeypatch):
+        class Unreachable:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, *args, **kwargs):
+                raise boss_round_cancel.httpx.ConnectError("unreachable")
+
+        monkeypatch.setattr(boss_round_cancel.httpx, "AsyncClient", Unreachable)
+
+        assert not await boss_round_cancel.cancel_trainer_run("1.2.3.4", "t", "hk", "test")
+
+    async def test_the_trainer_answer_says_whether_a_run_was_stopped(self, monkeypatch):
+        posted = []
+
+        class Trainer:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, json):
+                posted.append((url, json))
+                request = boss_round_cancel.httpx.Request("POST", url)
+                return boss_round_cancel.httpx.Response(200, json={"cancelled": True}, request=request)
+
+        monkeypatch.setattr(boss_round_cancel.httpx, "AsyncClient", Trainer)
+
+        assert await boss_round_cancel.cancel_trainer_run("1.2.3.4", "t", "hk", "test")
+        assert posted == [("http://1.2.3.4:8001/v1/trainer/cancel_training", {"task_id": "t", "hotkey": "hk", "reason": "test"})]

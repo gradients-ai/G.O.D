@@ -2591,9 +2591,10 @@ async def _close_boss_round_early(round_data: TournamentRoundData, config: Confi
 
 
 async def _alert_if_boss_round_stalled(round_data: TournamentRoundData, turn: BossRoundTurn, config: Config) -> None:
-    """Alert once per round when a boss round has had nothing in flight for BOSS_ROUND_STALL_ALERT_SECONDS because a task
-    still in prep keeps it from releasing the next one (BossRoundTurn.stalled_on), naming the task(s) and their status. The
-    wait is measured from the first time this process saw the round stalled; it changes nothing."""
+    """Alert once per round when a boss round has had no task blocking (nothing training) for
+    BOSS_ROUND_STALL_ALERT_SECONDS because a task still in prep keeps it from releasing the next one
+    (BossRoundTurn.stalled_on), naming the task(s) and their status. The wait is measured from the first time this process
+    saw the round stalled; it changes nothing."""
     stalled_on = turn.stalled_on
     if not stalled_on:
         _BOSS_ROUND_STALLED_SINCE.pop(round_data.round_id, None)
@@ -2602,7 +2603,7 @@ async def _alert_if_boss_round_stalled(round_data: TournamentRoundData, turn: Bo
     if time.monotonic() - since < t_cst.BOSS_ROUND_STALL_ALERT_SECONDS:
         return
     blocking = ", ".join(f"{task.task_id} ({task.task_type.value}, {task.status.value})" for task in stalled_on)
-    logger.warning(f"Boss round {round_data.round_id}: nothing in flight; waiting for the prep of {blocking}")
+    logger.warning(f"Boss round {round_data.round_id}: nothing training; waiting for the prep of {blocking}")
     await _alert_once(
         round_data.round_id,
         _BOSS_ROUND_STALL_ALERTED,
