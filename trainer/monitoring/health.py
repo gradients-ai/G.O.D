@@ -54,14 +54,36 @@ def fabric_manager_is_down(load_state: str, active_state: str, fabric_ok: bool |
     """True only when the unit is installed, not active, and the GPUs do not report a healthy fabric.
 
     A missing unit is a non-NVSwitch box. `fabric_ok` is True when every GPU reports its fabric
-    registration as completed: then the unit is not needed (e.g. 4-GPU boards with direct NVLink
-    that ship the package disabled). None means the GPUs could not say, so the unit state decides.
+    registration as completed and healthy: then a merely inactive (never started, e.g. disabled)
+    unit is not a fault, as on 4-GPU boards with direct NVLink that ship the package disabled.
+    A failed or still-starting unit is always a fault. None means NVML could not say.
     """
     if load_state.strip() == "not-found":
         return False
-    if fabric_ok is True:
+    active = active_state.strip()
+    if active == "active":
         return False
-    return active_state.strip() != "active"
+    if active == "inactive" and fabric_ok is True:
+        return False
+    return True
+
+
+FABRIC_STATE_COMPLETED = 3
+FABRIC_HEALTH_UNHEALTHY = 2
+
+
+def fabric_infos_ok(infos: list[tuple[int, int, int | None]]) -> bool | None:
+    """Judge NVML fabric info per GPU: (state, status, health_summary or None if not reported).
+
+    True when every GPU is completed with status 0 (NVML_SUCCESS) and not reported unhealthy,
+    False if any GPU is not, None when there is nothing to judge.
+    """
+    if not infos:
+        return None
+    for state, status, health in infos:
+        if state != FABRIC_STATE_COMPLETED or status != 0 or health == FABRIC_HEALTH_UNHEALTHY:
+            return False
+    return True
 
 
 def _delta(previous: int | None, current: int | None) -> int:
