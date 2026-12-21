@@ -50,20 +50,29 @@ def parse_xids(text: str) -> list[tuple[str, int]]:
     return found
 
 
-def fabric_manager_is_down(load_state: str, active_state: str, fabric_ok: bool | None = None) -> bool:
+FABRIC_UNIT_OFF_STATES = ("disabled", "masked")
+
+
+def fabric_unit_may_be_unused(active_state: str, unit_file_state: str) -> bool:
+    """An inactive unit that is not enabled at boot: the box may simply not need it, so NVML gets a say."""
+    return active_state.strip() == "inactive" and unit_file_state.strip() in FABRIC_UNIT_OFF_STATES
+
+
+def fabric_manager_is_down(
+    load_state: str, active_state: str, fabric_ok: bool | None = None, unit_file_state: str = ""
+) -> bool:
     """True only when the unit is installed, not active, and the GPUs do not report a healthy fabric.
 
     A missing unit is a non-NVSwitch box. `fabric_ok` is True when every GPU reports its fabric
-    registration as completed and healthy: then a merely inactive (never started, e.g. disabled)
-    unit is not a fault, as on 4-GPU boards with direct NVLink that ship the package disabled.
-    A failed or still-starting unit is always a fault. None means NVML could not say.
+    registration as completed and healthy: then a disabled, inactive unit is not a fault, as on
+    4-GPU boards with direct NVLink that ship the package disabled. A failed, starting, or enabled
+    but stopped unit is always a fault. None means NVML could not say.
     """
     if load_state.strip() == "not-found":
         return False
-    active = active_state.strip()
-    if active == "active":
+    if active_state.strip() == "active":
         return False
-    if active == "inactive" and fabric_ok is True:
+    if fabric_ok is True and fabric_unit_may_be_unused(active_state, unit_file_state):
         return False
     return True
 

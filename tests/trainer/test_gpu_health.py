@@ -62,15 +62,18 @@ def test_fabric_manager_only_when_the_unit_exists():
 
 
 def test_fabric_manager_inactive_is_fine_when_gpus_report_fabric_completed():
-    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=True) is False
-    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=False) is True
-    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=None) is True
+    assert fabric_manager_is_down("loaded", "inactive", True, "disabled") is False
+    assert fabric_manager_is_down("masked", "inactive", True, "masked") is False
+    assert fabric_manager_is_down("loaded", "inactive", False, "disabled") is True
+    assert fabric_manager_is_down("loaded", "inactive", None, "disabled") is True
+    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=True) is True
     assert fabric_manager_is_down("not-found", "inactive", fabric_ok=False) is False
 
 
 def test_failed_or_starting_fabric_manager_is_down_even_when_fabric_reads_completed():
-    assert fabric_manager_is_down("loaded", "failed", fabric_ok=True) is True
-    assert fabric_manager_is_down("loaded", "activating", fabric_ok=True) is True
+    assert fabric_manager_is_down("loaded", "failed", True, "disabled") is True
+    assert fabric_manager_is_down("loaded", "activating", True, "disabled") is True
+    assert fabric_manager_is_down("loaded", "inactive", True, "enabled") is True  # stopped on an NVSwitch box
     assert fabric_manager_is_down("loaded", "active", fabric_ok=False) is False
 
 
