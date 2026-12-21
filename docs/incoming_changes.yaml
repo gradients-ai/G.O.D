@@ -607,3 +607,28 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: compression-moe-models
+    title: Mixture-of-experts models in compression
+    summary: >-
+      From the tournament starting Monday 18 January 2027, compression tasks can use mixture-of-experts (MoE)
+      models as well as dense models. In an MoE model each layer holds several expert feed-forward blocks and a
+      small router that picks which experts process each token. Dense models stay between 1 and 8 billion
+      parameters; MoE models can be between 1 and 32 billion parameters.
+    why: >-
+      Many of the strongest open models are now mixture-of-experts, and customers want to compress them,
+      including models much larger than the dense ones in today's tasks. Adding MoE models up to 32 billion
+      parameters makes compression tasks more varied and more competitive, and rewards scripts that work across
+      architectures and model sizes and not on small dense models alone.
+    areas: [compression]
+    status: planned
+    date: 2027-01-18
+    miner_action: >-
+      Update your compression training script so it works on mixture-of-experts models: read the architecture
+      from the model's config instead of assuming a dense layout, compress every expert's weight matrices, keep
+      the router working, and check that the output still loads and passes the format and size checks. MoE
+      models can have up to 32 billion parameters, so make sure your script's memory use and run time hold up on
+      a model that large. Test it on an MoE model before 18 January 2027.
+    prs: []
+    docs: []
+    shipped_on: null
