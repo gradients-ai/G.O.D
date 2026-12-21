@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from core.models.payload_models import TrainerPrepullStatus
 from trainer import endpoints
+from trainer import runtime
 from trainer.image_prepull import ImagePrepuller
 from validator.infrastructure.service_constants import PREPULL_IMAGES_ENDPOINT
 from validator.infrastructure.service_constants import TRAINER_AUTH_HEADER
@@ -18,6 +19,13 @@ from validator.infrastructure.service_constants import TRAINER_AUTH_HEADER
 
 GB = 1000**3
 KEY = "trainer-secret"
+
+
+@pytest.fixture(autouse=True)
+def no_job_pulls(monkeypatch):
+    """No job-time pull left counted by another test's event loop."""
+    monkeypatch.setattr(runtime, "_job_pulls_running", 0)
+    monkeypatch.setattr(runtime, "_job_pulls_idle_waiters", [])
 
 
 def _ref(i: int) -> str:
@@ -148,6 +156,75 @@ async def test_an_image_already_on_the_host_is_not_pulled():
     await _drain(prepuller)
     assert prepuller.statuses[_ref(1)] == TrainerPrepullStatus.PULLED
     assert pull.calls == []
+
+
+# --------------------------------------------------------------------------------------------------- job-time pulls
+
+
+async def _until(condition, tries: int = 500) -> None:
+    for _ in range(tries):
+        if condition():
+            return
+        await asyncio.to_thread(lambda: None)
+    raise AssertionError("condition not met")
+
+
+@pytest.fixture
+def job_pull(monkeypatch) -> FakePull:
+    """The job path's pull_prebuilt_image, blocking until released."""
+    pull = FakePull()
+
+    def pull_prebuilt_image(ref, _labels=None):
+        error = pull(ref)
+        return (None, error) if error else (ref, None)
+
+    monkeypatch.setattr(runtime, "pull_prebuilt_image", pull_prebuilt_image)
+    return pull
+
+
+async def test_no_pre_pull_starts_while_a_job_is_pulling(job_pull):
+    pull = FakePull()
+    pull.release.set()
+    prepuller = _prepuller(pull)
+
+    job = runtime.start_job_pull(_ref(9))
+    await job_pull.wait_started(1)
+    prepuller.request([_ref(1), _ref(2)])
+    await _until(lambda: len(runtime._job_pulls_idle_waiters) == 2)  # both past their checks, waiting on the job
+    assert pull.calls == []
+
+    job_pull.release.set()
+    assert await job == (_ref(9), None)
+    await _drain(prepuller)
+    assert sorted(pull.calls) == [_ref(1), _ref(2)]
+    assert runtime._job_pulls_running == 0
+
+
+async def test_a_running_pre_pull_finishes_and_never_holds_up_a_job_pull(job_pull):
+    pull = FakePull()
+    prepuller = ImagePrepuller(pull=pull, free_bytes=lambda: 500 * GB, present=lambda _r: False, concurrency=1, min_free_bytes=0)
+    prepuller.request([_ref(1), _ref(2)])
+    first = await asyncio.to_thread(pull.started.get, True, 10)
+
+    job = runtime.start_job_pull(_ref(9))
+    await job_pull.wait_started(1)  # the job pulls while the pre-pull is still running
+    pull.release.set()
+    await _until(lambda: prepuller.statuses[first] == TrainerPrepullStatus.PULLED)
+    await _until(lambda: len(runtime._job_pulls_idle_waiters) == 1)
+    assert pull.calls == [first]  # the second waits for the job's pull
+
+    job_pull.release.set()
+    await job
+    await _drain(prepuller)
+    assert sorted(pull.calls) == [_ref(1), _ref(2)]
+
+
+async def test_a_failed_job_pull_also_releases_the_pre_pulls(job_pull):
+    job_pull.errors[_ref(9)] = "manifest unknown"
+    job_pull.release.set()
+    assert await runtime.start_job_pull(_ref(9)) == (None, "manifest unknown")
+    assert runtime._job_pulls_running == 0
+    await asyncio.wait_for(runtime.wait_for_no_job_pulls(), timeout=1)
 
 
 # ------------------------------------------------------------------------------------------------------------- route

@@ -38,6 +38,7 @@ from core.models.payload_models import PREBUILT_TRAINER_IMAGE_PATTERN
 from core.models.payload_models import TRAINER_PREPULL_MAX_IMAGES
 from core.models.payload_models import TrainerPrepullRequest
 from core.models.payload_models import TrainerPrepullResponse
+from core.models.payload_models import TrainerPrepullStatus
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.sql import tournament_images as images_sql
@@ -77,8 +78,9 @@ PREBUILD_LOOKBACK_TOURNAMENTS = 4
 # rows twice.
 _miners_done: set[str] = set()
 _boss_checked_at: dict[str, float] = {}
-# (trainer_ip, scope) already warned about as lacking the pre-pull endpoint.
-_prepull_unsupported_warned: set[tuple[str, str]] = set()
+# (kind, trainer_ip, scope) already warned about: each kind of pre-pull trouble is warned about once per trainer per
+# scope, and logged at debug after that.
+_prepull_warned: set[tuple[str, str, str]] = set()
 
 
 def prebuild_scope(tournament_type: TournamentType, start: datetime) -> str:
@@ -221,6 +223,14 @@ async def _prepull_post(url: str, payload: dict) -> httpx.Response:
         return await client.post(url, json=payload)
 
 
+def _warn_once(kind: str, trainer_ip: str, scope: str, message: str) -> None:
+    if (kind, trainer_ip, scope) in _prepull_warned:
+        logger.debug(message)
+        return
+    _prepull_warned.add((kind, trainer_ip, scope))
+    logger.warning(message)
+
+
 async def send_prepull(trainer_ip: str, scope: str, refs: list[str]) -> None:
     """Ask one trainer to pull these images; logs and never raises."""
     try:
@@ -228,16 +238,28 @@ async def send_prepull(trainer_ip: str, scope: str, refs: list[str]) -> None:
             request = TrainerPrepullRequest(image_refs=refs[i : i + TRAINER_PREPULL_MAX_IMAGES])
             response = await _prepull_post(_prepull_url(trainer_ip), request.model_dump())
             if response.status_code in (404, 405):
-                if (trainer_ip, scope) not in _prepull_unsupported_warned:
-                    _prepull_unsupported_warned.add((trainer_ip, scope))
-                    logger.warning(f"Prebuild {scope}: trainer {trainer_ip} has no pre-pull endpoint (an older build)")
+                _warn_once(
+                    "unsupported",
+                    trainer_ip,
+                    scope,
+                    f"Prebuild {scope}: trainer {trainer_ip} has no pre-pull endpoint (an older build)",
+                )
                 return
             response.raise_for_status()
             statuses = TrainerPrepullResponse.model_validate(response.json()).statuses
             counts = Counter(status.value for status in statuses.values())
             logger.info(f"Prebuild {scope}: pre-pull on trainer {trainer_ip}: {dict(counts)}")
+            skipped = counts[TrainerPrepullStatus.SKIPPED_DISK.value]
+            if skipped:
+                _warn_once(
+                    "skipped_disk",
+                    trainer_ip,
+                    scope,
+                    f"Prebuild {scope}: trainer {trainer_ip} skipped pre-pull of {skipped} image(s) for too little free disk; "
+                    "prune old god/trainers images on it",
+                )
     except Exception as e:
-        logger.warning(f"Prebuild {scope}: pre-pull request to trainer {trainer_ip} failed: {e}")
+        _warn_once("error", trainer_ip, scope, f"Prebuild {scope}: pre-pull request to trainer {trainer_ip} failed: {e}")
 
 
 async def push_prepull(scope: str, config: Config) -> None:

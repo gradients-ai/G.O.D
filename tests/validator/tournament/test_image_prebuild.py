@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -6,6 +7,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from core.models.payload_models import TRAINER_PREPULL_MAX_IMAGES
 from core.models.tournament_models import TournamentType
 from tests.validator.tournament.image_store_fakes import CONFIG
 from tests.validator.tournament.image_store_fakes import FakeImageStore
@@ -283,7 +285,8 @@ def _digest_ref(i: int) -> str:
 
 
 class FakeTrainers:
-    """Trainers answering the pre-pull request with a status code each (an exception is raised instead)."""
+    """Trainers answering the pre-pull request each with a status code, a status for every ref (str), a raw
+    (status code, body), or an exception raised instead."""
 
     def __init__(self, monkeypatch, answers: dict[str, object]):
         self.answers = answers
@@ -298,12 +301,17 @@ class FakeTrainers:
             answer = self.answers[ip]
             if isinstance(answer, Exception):
                 raise answer
+            request = httpx.Request("POST", url)
+            if isinstance(answer, tuple):  # (status code, raw body)
+                return httpx.Response(answer[0], content=answer[1], request=request)
+            if isinstance(answer, str):  # 200, every ref in this state
+                return httpx.Response(200, json={"statuses": dict.fromkeys(payload["image_refs"], answer)}, request=request)
             body = {"statuses": {ref: "queued" for ref in payload["image_refs"]}} if answer == 200 else {}
-            return httpx.Response(answer, json=body, request=httpx.Request("POST", url))
+            return httpx.Response(answer, json=body, request=request)
 
         monkeypatch.setattr(tournament_sql, "get_trainers", trainers)
         monkeypatch.setattr(image_prebuild, "_prepull_post", post)
-        monkeypatch.setattr(image_prebuild, "_prepull_unsupported_warned", set())
+        monkeypatch.setattr(image_prebuild, "_prepull_warned", set())
 
 
 def _ready(env, scope: str = SCOPE) -> list[str]:
@@ -364,3 +372,55 @@ async def test_nothing_is_sent_outside_the_window(env, monkeypatch):
     _ready(env)
     await _text(env, image_prebuild.PREBUILD_BOSS_LEAD_HOURS + 1)
     assert fake.posts == []
+
+
+async def test_more_refs_than_one_request_holds_are_sent_in_chunks(monkeypatch):
+    fake = FakeTrainers(monkeypatch, {"10.0.0.1:8001": 200})
+    refs = [_digest_ref(i) for i in range(TRAINER_PREPULL_MAX_IMAGES * 2 + 1)]
+    await image_prebuild.send_prepull("10.0.0.1:8001", SCOPE, refs)
+    assert [len(chunk) for _, chunk in fake.posts] == [TRAINER_PREPULL_MAX_IMAGES, TRAINER_PREPULL_MAX_IMAGES, 1]
+    assert [ref for _, chunk in fake.posts for ref in chunk] == refs
+
+
+async def test_a_ref_that_is_not_a_prebuilt_digest_is_not_sent(env, monkeypatch, caplog):
+    fake = FakeTrainers(monkeypatch, {"10.0.0.1:8001": 200})
+    await _text(env, 0.5)
+    first, second, *_ = env.store.order
+    env.store.rows[first] = env.store.rows[first].model_copy(
+        update={"status": TournamentImageStatus.READY, "image_ref": "ubuntu:latest"}
+    )
+    env.store.rows[second] = env.store.rows[second].model_copy(
+        update={"status": TournamentImageStatus.READY, "image_ref": _digest_ref(3)}
+    )
+
+    await _text(env, 0.4)
+    assert fake.posts == [("10.0.0.1:8001", [_digest_ref(3)])]
+    assert "not sending ['ubuntu:latest']" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [500, (200, b"not json"), (200, b'{"statuses": {"x": "nonsense"}}'), httpx.ConnectError("refused")],
+    ids=["server-error", "not-json", "bad-body", "unreachable"],
+)
+async def test_a_failing_trainer_is_warned_about_once_per_scope_and_never_raises(monkeypatch, caplog, answer):
+    fake = FakeTrainers(monkeypatch, {"10.0.0.1:8001": answer})
+    caplog.set_level(logging.DEBUG, logger=image_prebuild.logger.name)
+    for _ in range(3):
+        await image_prebuild.send_prepull("10.0.0.1:8001", SCOPE, [_digest_ref(1)])
+    await image_prebuild.send_prepull("10.0.0.1:8001", "pre-quant-20261228", [_digest_ref(1)])
+
+    assert len(fake.posts) == 4
+    failures = [r for r in caplog.records if "pre-pull request to trainer 10.0.0.1:8001 failed" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.WARNING]
+
+
+async def test_a_disk_skip_is_warned_about_once_per_trainer_per_scope(monkeypatch, caplog):
+    FakeTrainers(monkeypatch, {"10.0.0.1:8001": "skipped_disk", "10.0.0.2:8001": "pulled"})
+    for _ in range(2):
+        for ip in ("10.0.0.1:8001", "10.0.0.2:8001"):
+            await image_prebuild.send_prepull(ip, SCOPE, [_digest_ref(1), _digest_ref(2)])
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "trainer 10.0.0.1:8001 skipped pre-pull of 2 image(s) for too little free disk" in warnings[0]

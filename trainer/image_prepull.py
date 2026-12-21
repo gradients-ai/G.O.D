@@ -3,15 +3,17 @@
 The validator sends the ready images of an upcoming tournament (POST PREPULL_IMAGES_ENDPOINT) every prebuild cycle. A ref
 not seen before, or whose last attempt failed or was skipped for disk, is queued and pulled in the background,
 PREPULL_CONCURRENCY at a time; the request returns at once with the state of each ref. A pull is skipped while the
-Docker root has less than PREPULL_MIN_FREE_DISK_GB free. State is in memory only: after a restart the next request
+Docker root has less than PREPULL_MIN_FREE_DISK_GB free, and no pull starts while a job is pulling its own image (a
+pre-pull already running finishes). State is in memory only: after a restart the next request
 queues everything again, and an image already on the host is marked pulled without a pull.
 
-None of this touches job state or the task lock. A job whose image is still being pre-pulled pulls it itself as usual;
-Docker shares the layers between the two pulls.
+None of this touches job state or the task lock, and a job never waits for a pre-pull. A job whose image is still being
+pre-pulled pulls it itself as usual; Docker shares the layers between the two pulls.
 """
 
 import asyncio
 import shutil
+from typing import Awaitable
 from typing import Callable
 
 import docker
@@ -20,6 +22,7 @@ from docker.errors import ImageNotFound
 from core.models.payload_models import TrainerPrepullStatus
 from trainer import constants as cst
 from trainer.runtime import pull_prebuilt_image
+from trainer.runtime import wait_for_no_job_pulls
 from trainer.telemetry import logger
 
 
@@ -65,10 +68,12 @@ class ImagePrepuller:
         present: Callable[[str], bool] = image_present,
         concurrency: int = cst.PREPULL_CONCURRENCY,
         min_free_bytes: int | None = None,
+        wait_for_job_pulls: Callable[[], Awaitable[None]] = wait_for_no_job_pulls,
     ):
         self._pull = pull
         self._free_bytes = free_bytes
         self._present = present
+        self._wait_for_job_pulls = wait_for_job_pulls
         self._semaphore = asyncio.Semaphore(concurrency)
         self._min_free_bytes = cst.PREPULL_MIN_FREE_DISK_GB * 1000**3 if min_free_bytes is None else min_free_bytes
         self.statuses: dict[str, TrainerPrepullStatus] = {}
@@ -101,6 +106,7 @@ class ImagePrepuller:
                     f"below {self._min_free_bytes / 1000**3:.0f} GB"
                 )
                 return TrainerPrepullStatus.SKIPPED_DISK
+            await self._wait_for_job_pulls()  # nothing between this and the pull's start yields to a job
             error = await asyncio.to_thread(self._pull, ref)
         except Exception as e:
             logger.error(f"Pre-pull of {ref} failed: {e}")
