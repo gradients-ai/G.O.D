@@ -180,7 +180,7 @@ def _no_outage_and_no_sleep(monkeypatch):
         sleeps.append(seconds)
 
     monkeypatch.setattr(claude_sandbox, "_outage_until", 0.0)
-    monkeypatch.setattr(claude_sandbox, "_unserved_models", set())
+    monkeypatch.setattr(claude_sandbox, "_unserved_models", {})
     monkeypatch.setattr(claude_sandbox.asyncio, "sleep", fake_sleep)
     return sleeps
 
@@ -416,3 +416,51 @@ def test_review_models_order_and_overrides(monkeypatch):
 
     monkeypatch.setenv("LLM_REVIEW_FALLBACK_MODELS", "none")
     assert review_models("LLM_REVIEW_MODEL", "x", "LLM_REVIEW_FALLBACK_MODELS", defaults) == ["claude-opus-4-8"]
+
+
+def test_no_new_pass_after_the_retry_deadline(monkeypatch, _no_outage_and_no_sleep):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(claude_sandbox.time, "monotonic", lambda: clock["t"])
+
+    def slow_503():
+        clock["t"] += 400  # each attempt fails ~7 min in
+        return _PROD_503
+
+    calls: list[str] = []
+
+    async def query(prompt, options):
+        calls.append(options.model)
+        message, exc = slow_503()
+        yield message
+        raise exc
+
+    with pytest.raises(TransientReviewError):
+        _run_chain(query, models=_CHAIN[:2])
+    assert len(calls) == 4  # two passes: 1600 s > the 1200 s deadline before the third
+    assert len(_no_outage_and_no_sleep) == 1
+
+
+def test_unserved_model_is_tried_again_after_its_ttl(monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(claude_sandbox.time, "monotonic", lambda: clock["t"])
+    query, seen = _model_query(
+        {"claude-opus-5-5": [_not_found("claude-opus-5-5"), _Result("back")], "claude-opus-5": [_Result("a"), _Result("b")]}
+    )
+    assert _run_chain(query, models=_CHAIN[:2]) == "a"
+    assert _run_chain(query, models=_CHAIN[:2]) == "b"
+    clock["t"] += claude_sandbox.UNSERVED_MODEL_TTL_S + 1
+    assert _run_chain(query, models=_CHAIN[:2]) == "back"
+    assert seen == ["claude-opus-5-5", "claude-opus-5", "claude-opus-5", "claude-opus-5-5"]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("API Error: 404 not_found_error: model: claude-opus-5", True),
+        ('API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: x"}}', True),
+        ("The model could not complete: file not found", False),
+        ("API Error: 404 page not found", False),
+    ],
+)
+def test_is_unknown_model_error(text: str, expected: bool):
+    assert claude_sandbox.is_unknown_model_error(text) is expected

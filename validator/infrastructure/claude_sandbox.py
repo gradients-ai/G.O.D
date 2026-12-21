@@ -189,14 +189,19 @@ _TRANSIENT_API_ERROR = re.compile(
     r"|routing_unavailable|overloaded_error",
     re.IGNORECASE,
 )
-# A model the provider does not serve (404 naming the model): skipped while another model is left in the chain, and
-# remembered for the life of the process so it is not probed again on every query.
+# A model the provider does not serve (an API 404 naming the model): skipped while another model is left in the chain,
+# and left out for `UNSERVED_MODEL_TTL_S` so it is not probed again on every query.
 _UNKNOWN_MODEL_ERROR = re.compile(
-    r"API Error: 404\b[^\n]*?\bmodel\b|not_found_error[^\n]*?\bmodel\b|\bmodel\b[^\n]{0,80}?(?:not found|does not exist)",
+    r"API Error: 404\b[^\n]*?\bmodel\b|API Error:[^\n]*?not_found_error[^\n]*?\bmodel\b",
     re.IGNORECASE,
 )
+# How long a model answered with a 404 is left out of the chain before it is tried again.
+UNSERVED_MODEL_TTL_S = 3600.0
+# No new pass over the chain starts once a review has been retrying this long; slow failures (a model that fails
+# minutes into the agent run) then stop after about two passes instead of five.
+REVIEW_RETRY_DEADLINE_S = 20 * 60.0
 _outage_until = 0.0
-_unserved_models: set[str] = set()
+_unserved_models: dict[str, float] = {}
 
 
 class TransientReviewError(RuntimeError):
@@ -266,22 +271,26 @@ async def run_review_query(
     On a transient API error (the result message has `is_error` with `API Error: 429/5xx`, `routing_unavailable` or
     `overloaded_error`, after which the CLI usually exits non-zero) the query moves to the next model in `models` at
     once. When every model has failed (one pass), it waits the next delay in `delays_s` (+-20% jitter) and starts a
-    new pass from the first model; after `len(delays_s) + 1` passes `TransientReviewError` is raised. During an outage
+    new pass from the first model; after `len(delays_s) + 1` passes, or once `REVIEW_RETRY_DEADLINE_S` has passed,
+    `TransientReviewError` is raised. During an outage
     window opened by an earlier query that ran out of passes, there is one pass with no waits. A model the provider
-    does not serve (404 naming the model) is skipped while another model is left, and not tried again by this
-    process. Any other error behaves as before: an error result is returned as text, an exception is raised.
+    does not serve (an API 404 naming the model) is skipped while another model is left, and not tried again for
+    `UNSERVED_MODEL_TTL_S`. Any other error behaves as before: an error result is returned as text, an exception is raised.
 
     Without `models`, the chain is `options.model` alone, which is the single-model retry with backoff.
     """
     global _outage_until
     chain = list(dict.fromkeys(models or ())) or [getattr(options, "model", None)]
-    chain = [model for model in chain if model not in _unserved_models] or chain[-1:]
-    in_outage = time.monotonic() < _outage_until
+    now = time.monotonic()
+    chain = [model for model in chain if _unserved_models.get(model, 0.0) <= now] or chain[-1:]
+    in_outage = now < _outage_until
     max_passes = 1 if in_outage else len(delays_s) + 1
     attempts = 0
     failure = ""
     for pass_index in range(max_passes):
         if pass_index:
+            if time.monotonic() - now > REVIEW_RETRY_DEADLINE_S:
+                break
             delay = delays_s[pass_index - 1] * random.uniform(0.8, 1.2)
             logger.warning(f"{label}: transient API error on every model ({attempts} attempts); retrying in {delay:.0f}s")
             await asyncio.sleep(delay)
@@ -305,7 +314,7 @@ async def run_review_query(
             if not is_transient_api_error(error):
                 logger.warning(f"{label}: model {model} is not served by the provider; skipping it")
                 if model is not None:
-                    _unserved_models.add(model)
+                    _unserved_models[model] = time.monotonic() + UNSERVED_MODEL_TTL_S
                 chain.pop(position)
                 continue
             attempts += 1
