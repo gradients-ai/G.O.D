@@ -180,6 +180,7 @@ def _no_outage_and_no_sleep(monkeypatch):
         sleeps.append(seconds)
 
     monkeypatch.setattr(claude_sandbox, "_outage_until", 0.0)
+    monkeypatch.setattr(claude_sandbox, "_unserved_models", set())
     monkeypatch.setattr(claude_sandbox.asyncio, "sleep", fake_sleep)
     return sleeps
 
@@ -308,37 +309,93 @@ def test_backoff_only_after_every_model_failed(_no_outage_and_no_sleep):
     assert 0.8 * base <= _no_outage_and_no_sleep[0] <= 1.2 * base
 
 
-def test_chain_keeps_the_attempt_budget_then_outage_tries_once():
-    query, seen = _model_query({m: [_PROD_503] * 2 for m in _CHAIN})
+def test_chain_gets_every_pass_then_outage_gets_one_pass(_no_outage_and_no_sleep):
+    passes = len(claude_sandbox.TRANSIENT_RETRY_DELAYS_S) + 1
+    query, seen = _model_query({m: [_PROD_503] * passes for m in _CHAIN})
     with pytest.raises(TransientReviewError):
         _run_chain(query)
-    assert len(seen) == len(claude_sandbox.TRANSIENT_RETRY_DELAYS_S) + 1
+    assert seen == _CHAIN * passes
+    assert len(_no_outage_and_no_sleep) == passes - 1
 
     query, seen = _model_query({m: [_PROD_503] for m in _CHAIN})
     with pytest.raises(TransientReviewError):
         _run_chain(query)
-    assert seen == _CHAIN[:1]
+    assert seen == _CHAIN
 
 
-def test_fallback_model_the_provider_does_not_serve_is_skipped():
-    not_found = (_Result("API Error: 404 not_found_error: model: claude-opus-5", is_error=True), _CLI_EXIT)
-    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [not_found], "claude-opus-4-8": [_Result("ok")]})
+def test_outage_window_still_falls_back(_no_outage_and_no_sleep):
+    claude_sandbox._outage_until = claude_sandbox.time.monotonic() + 600
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+    assert _no_outage_and_no_sleep == []
+    assert claude_sandbox._outage_until == 0.0
+
+
+def _not_found(model: str):
+    return (_Result(f"API Error: 404 not_found_error: model: {model}", is_error=True), _CLI_EXIT)
+
+
+def test_model_the_provider_does_not_serve_is_skipped_and_remembered():
+    query, seen = _model_query(
+        {
+            "claude-opus-5-5": [_PROD_503, _Result("second")],
+            "claude-opus-5": [_not_found("claude-opus-5")],
+            "claude-opus-4-8": [_Result("ok")],
+        }
+    )
     assert _run_chain(query) == "ok"
     assert seen == ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]
+    assert _run_chain(query) == "second"
+    assert "claude-opus-5" not in seen[3:]
 
 
-def test_unknown_primary_model_still_raises():
-    not_found = (_Result("API Error: 404 not_found_error: model: claude-opus-5-5", is_error=True), _CLI_EXIT)
-    query, seen = _model_query({"claude-opus-5-5": [not_found]})
+def test_unknown_primary_is_skipped_when_fallbacks_exist():
+    query, seen = _model_query({"claude-opus-5-5": [_not_found("claude-opus-5-5")], "claude-opus-5": [_Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+
+
+def test_unknown_model_alone_still_raises():
+    query, seen = _model_query({"claude-opus-5-5": [_not_found("claude-opus-5-5")]})
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run_chain(query, models=["claude-opus-5-5"])
+    assert seen == ["claude-opus-5-5"]
+
+
+def test_every_fallback_unserved_degrades_to_primary_retries(_no_outage_and_no_sleep):
+    query, seen = _model_query(
+        {
+            "claude-opus-5-5": [_PROD_503, _Result("ok")],
+            **{m: [_not_found(m)] for m in _CHAIN[1:]},
+        }
+    )
+    assert _run_chain(query) == "ok"
+    assert seen == [*_CHAIN, "claude-opus-5-5"]
+    assert len(_no_outage_and_no_sleep) == 1
+
+
+def test_404_that_does_not_name_a_model_is_not_a_skip():
+    other_404 = (_Result("API Error: 404 page not found", is_error=True), _CLI_EXIT)
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [other_404]})
     with pytest.raises(RuntimeError, match="exit code 1"):
         _run_chain(query)
-    assert seen == ["claude-opus-5-5"]
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
 
 
 def test_non_transient_error_on_a_fallback_is_not_retried():
     query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("Reached max budget", is_error=True)]})
     assert _run_chain(query) == "Reached max budget"
     assert seen == ["claude-opus-5-5", "claude-opus-5"]
+
+
+def test_with_model_copies_real_agent_options():
+    sdk = pytest.importorskip("claude_agent_sdk")
+    hooks = {"PreToolUse": []}
+    options = sdk.ClaudeAgentOptions(model="claude-opus-5-5", env={"A": "1"}, hooks=hooks, max_turns=60)
+    copy = claude_sandbox._with_model(options, "claude-opus-5")
+    assert copy.model == "claude-opus-5" and options.model == "claude-opus-5-5"
+    assert copy.env == {"A": "1"} and copy.hooks is hooks and copy.max_turns == 60
 
 
 def test_review_models_order_and_overrides(monkeypatch):

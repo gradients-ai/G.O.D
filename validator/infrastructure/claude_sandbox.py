@@ -177,12 +177,11 @@ def confine_to_cwd_hooks(cwd: Path | str) -> dict[str, list]:
     return {"PreToolUse": [HookMatcher(matcher=None, hooks=[deny_outside_cwd])]}
 
 
-# Backoff (seconds) between attempts when the API returns a transient error: five attempts over ~7.5 minutes. With a
-# model chain the attempt count is the same (but at least one per model) and a delay is waited only once every model
-# in the chain has failed.
+# Backoff (seconds) between passes over the model chain when the API returns a transient error: five passes over
+# ~7.5 minutes of waiting. Within a pass the next model is tried at once; with one model a pass is one attempt.
 TRANSIENT_RETRY_DELAYS_S = (30.0, 60.0, 120.0, 240.0)
-# After one query has used up every retry, queries started within this window try once only, so a long outage costs
-# one backoff in total, not one per pair or per entrant.
+# After one query has used up every retry, queries started within this window get one pass over the chain with no
+# waits, so a long outage costs one backoff in total, not one per pair or per entrant.
 OUTAGE_WINDOW_S = 600.0
 _TRANSIENT_API_ERROR = re.compile(
     r"API Error: (?:Repeated )?(?:429|5\d\d)\b"
@@ -190,12 +189,14 @@ _TRANSIENT_API_ERROR = re.compile(
     r"|routing_unavailable|overloaded_error",
     re.IGNORECASE,
 )
-# A fallback model the provider does not serve: it is skipped, not counted as a failure of the review.
+# A model the provider does not serve (404 naming the model): skipped while another model is left in the chain, and
+# remembered for the life of the process so it is not probed again on every query.
 _UNKNOWN_MODEL_ERROR = re.compile(
-    r"API Error: 404\b|not_found_error|model[^\n]{0,80}(?:not found|does not exist|not supported|is invalid)",
+    r"API Error: 404\b[^\n]*?\bmodel\b|not_found_error[^\n]*?\bmodel\b|\bmodel\b[^\n]{0,80}?(?:not found|does not exist)",
     re.IGNORECASE,
 )
 _outage_until = 0.0
+_unserved_models: set[str] = set()
 
 
 class TransientReviewError(RuntimeError):
@@ -210,7 +211,7 @@ def is_unknown_model_error(text: str) -> bool:
     return bool(_UNKNOWN_MODEL_ERROR.search(text or ""))
 
 
-def _fallback_failure(text: str) -> bool:
+def _transient_or_unknown_model(text: str) -> bool:
     return is_transient_api_error(text) or is_unknown_model_error(text)
 
 
@@ -264,53 +265,53 @@ async def run_review_query(
 
     On a transient API error (the result message has `is_error` with `API Error: 429/5xx`, `routing_unavailable` or
     `overloaded_error`, after which the CLI usually exits non-zero) the query moves to the next model in `models` at
-    once. When every model has failed, it waits the next delay in `delays_s` (+-20% jitter) and starts again from the
-    first model. There are `len(delays_s) + 1` attempts in total, at least one per model; then `TransientReviewError`
-    is raised. During an outage window opened by an earlier query that ran out of attempts, there is a single attempt
-    on the first model. A fallback model the provider does not serve (404, unknown model) is skipped. Any other
-    error behaves as before: an error result is returned as text, an exception is raised.
+    once. When every model has failed (one pass), it waits the next delay in `delays_s` (+-20% jitter) and starts a
+    new pass from the first model; after `len(delays_s) + 1` passes `TransientReviewError` is raised. During an outage
+    window opened by an earlier query that ran out of passes, there is one pass with no waits. A model the provider
+    does not serve (404 naming the model) is skipped while another model is left, and not tried again by this
+    process. Any other error behaves as before: an error result is returned as text, an exception is raised.
 
     Without `models`, the chain is `options.model` alone, which is the single-model retry with backoff.
     """
     global _outage_until
     chain = list(dict.fromkeys(models or ())) or [getattr(options, "model", None)]
+    chain = [model for model in chain if model not in _unserved_models] or chain[-1:]
     in_outage = time.monotonic() < _outage_until
-    budget = 1 if in_outage else max(len(delays_s) + 1, len(chain))
+    max_passes = 1 if in_outage else len(delays_s) + 1
     attempts = 0
-    passes = 0
     failure = ""
-    while True:
+    for pass_index in range(max_passes):
+        if pass_index:
+            delay = delays_s[pass_index - 1] * random.uniform(0.8, 1.2)
+            logger.warning(f"{label}: transient API error on every model ({attempts} attempts); retrying in {delay:.0f}s")
+            await asyncio.sleep(delay)
         position = 0
-        while position < len(chain) and attempts < budget:
+        while position < len(chain):
             model = chain[position]
-            fallback = position > 0
+            can_skip = len(chain) > 1
             result_text, error = await _query_once(
                 query,
                 result_message_cls,
                 prompt,
                 _with_model(options, model),
                 label,
-                is_failure=_fallback_failure if fallback else is_transient_api_error,
+                is_failure=_transient_or_unknown_model if can_skip else is_transient_api_error,
             )
             if error is None:
                 _outage_until = 0.0
-                if fallback:
+                if model != (models or [model])[0]:
                     logger.warning(f"{label}: answered by fallback model {model}")
                 return result_text
-            if fallback and not is_transient_api_error(error):
-                logger.warning(f"{label}: fallback model {model} is not served by the provider; skipping it")
+            if not is_transient_api_error(error):
+                logger.warning(f"{label}: model {model} is not served by the provider; skipping it")
+                if model is not None:
+                    _unserved_models.add(model)
                 chain.pop(position)
                 continue
             attempts += 1
             failure = error
             position += 1
-            if position < len(chain) and attempts < budget:
+            if position < len(chain):
                 logger.warning(f"{label}: transient API error on {model} (attempt {attempts}); trying {chain[position]}")
-        if attempts >= budget or in_outage or passes >= len(delays_s):
-            break
-        delay = delays_s[passes] * random.uniform(0.8, 1.2)
-        passes += 1
-        logger.warning(f"{label}: transient API error on every model (attempt {attempts}); retrying in {delay:.0f}s")
-        await asyncio.sleep(delay)
     _outage_until = time.monotonic() + OUTAGE_WINDOW_S
     raise TransientReviewError(f"{label}: API still failing after {attempts} attempt(s): {failure[:300]}")
