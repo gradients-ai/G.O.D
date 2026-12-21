@@ -25,14 +25,29 @@ validator (validator/tournament/image_builds.py)     image build box
   in the snapshot repo (deleted once built)
   start a Woodpecker build  ----------------------->   clone snapshot, buildx build, push
   poll, then read the digest from Zot  <------------   god/trainers:<tournament>-<source>-<variant>
-scheduler: ready -> prebuilt_image, building -> hold the row, failed -> fail the row
+  failed: classify, rebuild from the same snapshot  ->   (up to 2 more pipelines)
+scheduler: ready -> prebuilt_image, building -> hold the row, failed -> hold or fail the row
 trainer: pull <registry>/god/trainers@sha256:..., layers straight from the bucket
 ```
 
 - Text and compression build the text Dockerfile. Image tournaments build both image Dockerfiles when present.
 - All images share one registry repository, so layers participants have in common are uploaded and stored once.
 - The box has no GPU: build steps cannot reach one, so a Dockerfile step that needs a GPU fails the build ([docs/miner.md](../../docs/miner.md#how-your-code-runs)).
-- The same code is built once per tournament, whoever it is for. A build is retried three times; images are deleted `IMAGE_RETENTION_HOURS` after push; a snapshot branch is deleted once its images are built.
+- The same code is built once per tournament, whoever it is for. The recipe tries the build three times; images are deleted `IMAGE_RETENTION_HOURS` after push; a snapshot branch is deleted once its images are built.
+
+## Failed builds
+
+The validator classifies each failed pipeline from its status, its failing step and the tail of that step's log (`classify_build_failure` in `validator/tournament/image_builds.py`, where the log patterns are listed):
+
+| Class | Meaning | Rebuilt | Training rows |
+| --- | --- | --- | --- |
+| `infra` | Our side: pipeline killed, cancelled or errored, no step started, network or registry errors, a full disk, the validator's 4-hour deadline. | Up to 2 times, from the same snapshot and Dockerfile. | Held (pending) for 2 hours, then failed. |
+| `unknown` | No known signature, or the log could not be read. | Up to 2 times. | Held for 2 hours, then failed. |
+| `code` | The submission: a missing Dockerfile, a Dockerfile that does not parse, a `RUN` step that fails with no network error in the same attempt, a missing base image. | Never. | Failed at once. The boss's rows are held for 2 hours on every class. |
+
+While it is rebuilt the row stays `building`, with `rebuild_attempts` counting the new pipelines and `error` holding the failure that caused the rebuild. A failed row has `failure_class` set; the first line of `error` is the summary (`[infra] build #358 ended: failure (step build-and-push, exit 1); matched "i/o timeout"; rebuilt 2 times`), followed by the last lines of the log.
+
+To retry a failed image, delete its `tournament_images` row while its training rows are held. The scheduler queues a fresh build from the participant's registered repo and commit on its next pass.
 
 ## Setup
 
