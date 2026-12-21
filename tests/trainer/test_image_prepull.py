@@ -113,7 +113,9 @@ async def test_a_failed_pull_is_retried_on_the_next_request_only():
     assert prepuller.statuses[_ref(1)] == TrainerPrepullStatus.FAILED
     assert pull.calls == [_ref(1)]
 
-    assert prepuller.request([_ref(1)]) == {_ref(1): TrainerPrepullStatus.QUEUED}
+    # The response reports the failure; the ref is queued again behind it.
+    assert prepuller.request([_ref(1)]) == {_ref(1): TrainerPrepullStatus.FAILED}
+    assert prepuller.statuses[_ref(1)] == TrainerPrepullStatus.QUEUED
     await _drain(prepuller)
     assert prepuller.statuses[_ref(1)] == TrainerPrepullStatus.PULLED
     assert pull.calls == [_ref(1), _ref(1)]
@@ -142,7 +144,8 @@ async def test_too_little_disk_skips_the_pull_until_a_later_request(caplog):
     assert "skipped" in caplog.text
 
     free["gb"] = 101
-    prepuller.request([_ref(1)])
+    # The validator sees the disk skip (it warns on it); the ref is retried behind the response.
+    assert prepuller.request([_ref(1)]) == {_ref(1): TrainerPrepullStatus.SKIPPED_DISK}
     await _drain(prepuller)
     assert prepuller.statuses[_ref(1)] == TrainerPrepullStatus.PULLED
     assert pull.calls == [_ref(1)]

@@ -80,7 +80,9 @@ class ImagePrepuller:
         self._tasks: set[asyncio.Task] = set()  # held so the event loop does not drop a running pull
 
     def request(self, image_refs: list[str]) -> dict[str, TrainerPrepullStatus]:
-        """Queue every ref not seen before, or whose last attempt failed or was skipped. Returns at once."""
+        """Queue every ref not seen before, or whose last attempt failed or was skipped. Returns at once, with each
+        ref's status as it was before this request (so a failed or disk-skipped ref is reported as such, then retried)."""
+        before = {ref: self.statuses.get(ref, TrainerPrepullStatus.QUEUED) for ref in image_refs}
         for ref in image_refs:
             if ref in self.statuses and self.statuses[ref] not in _RETRIED:
                 continue
@@ -88,7 +90,7 @@ class ImagePrepuller:
             task = asyncio.get_running_loop().create_task(self._run(ref))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
-        return {ref: self.statuses[ref] for ref in image_refs}
+        return before
 
     async def _run(self, ref: str) -> None:
         async with self._semaphore:
