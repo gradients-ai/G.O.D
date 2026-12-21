@@ -9,13 +9,17 @@ The agents run the Claude Code CLI with Read/Glob/Grep over a checkout. Two limi
   tool call, including tools already allowed by `allowed_tools`.
 
 `run_review_query(...)` runs one agent query and retries it with backoff when the API answers with a transient error
-(503 routing_unavailable, 529 overloaded, 429, 5xx), so a few minutes of provider trouble do not fail a review.
+(503 routing_unavailable, 529 overloaded, 429, 5xx), so a few minutes of provider trouble do not fail a review. After
+one query runs out of retries, the others in the outage window try once only.
 """
 
 import asyncio
 import os
 import random
 import re
+import time
+from collections.abc import AsyncIterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -155,10 +159,14 @@ def confine_to_cwd_hooks(cwd: Path | str) -> dict[str, list]:
 
 # Backoff (seconds) between attempts when the API returns a transient error: five attempts over ~7.5 minutes.
 TRANSIENT_RETRY_DELAYS_S = (30.0, 60.0, 120.0, 240.0)
+# After one query has used up every retry, queries started within this window try once only, so a long outage costs
+# one backoff in total, not one per pair or per entrant.
+OUTAGE_WINDOW_S = 600.0
 _TRANSIENT_API_ERROR = re.compile(
-    r"\b(?:429|500|502|503|504|529)\b|routing_unavailable|overloaded|rate.?limit|temporarily unavailable",
+    r"API Error: (?:429|5\d\d)\b|routing_unavailable|overloaded_error",
     re.IGNORECASE,
 )
+_outage_until = 0.0
 
 
 class TransientReviewError(RuntimeError):
@@ -169,36 +177,55 @@ def is_transient_api_error(text: str) -> bool:
     return bool(_TRANSIENT_API_ERROR.search(text or ""))
 
 
+async def _query_once(
+    query: Callable[..., AsyncIterator[Any]], result_message_cls: type, prompt: str, options: Any, label: str
+) -> tuple[str, str | None]:
+    """Final result text, and the transient error text when the API answered with one (an exception the CLI raises
+    after that error is dropped; any other exception propagates)."""
+    result_text = ""
+    error_text: str | None = None
+    try:
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, result_message_cls):
+                result_text = message.result or ""
+                if message.is_error:
+                    error_text = result_text
+                    logger.warning(f"{label}: Claude returned an error: {result_text[:300]}")
+    except Exception:
+        if error_text is None or not is_transient_api_error(error_text):
+            raise
+    if error_text is not None and is_transient_api_error(error_text):
+        return result_text, error_text
+    return result_text, None
+
+
 async def run_review_query(
-    query, result_message_cls, prompt: str, options: Any, label: str, delays_s: tuple[float, ...] = TRANSIENT_RETRY_DELAYS_S
+    query: Callable[..., AsyncIterator[Any]],
+    result_message_cls: type,
+    prompt: str,
+    options: Any,
+    label: str,
+    delays_s: tuple[float, ...] = TRANSIENT_RETRY_DELAYS_S,
 ) -> str:
     """Run one agent query and return the final result text.
 
-    On a transient API error (the result message has `is_error` with a 503/529/429/5xx text, after which the CLI
-    usually exits non-zero) the whole query is retried after each delay in `delays_s`, with +-20% jitter. Any other
-    error behaves as before: an error result is returned as text, an exception is raised.
+    On a transient API error (the result message has `is_error` with `API Error: 429/5xx`, `routing_unavailable` or
+    `overloaded_error`, after which the CLI usually exits non-zero) the query is retried after each delay in
+    `delays_s`, with +-20% jitter, then `TransientReviewError` is raised. During an outage window opened by an earlier
+    query that ran out of retries, there is a single attempt. Any other error behaves as before: an error result is
+    returned as text, an exception is raised.
     """
-    for attempt in range(len(delays_s) + 1):
-        result_text = ""
-        error_text: str | None = None
-        try:
-            async for message in query(prompt=prompt, options=options):
-                if isinstance(message, result_message_cls):
-                    result_text = message.result or ""
-                    if message.is_error:
-                        error_text = result_text
-                        logger.warning(f"{label}: Claude returned an error: {result_text[:300]}")
-        except Exception as exc:
-            if not is_transient_api_error(error_text if error_text is not None else str(exc)):
-                raise
-            failure = error_text if error_text is not None else str(exc)
-        else:
-            if error_text is None or not is_transient_api_error(error_text):
-                return result_text
-            failure = error_text
-        if attempt == len(delays_s):
-            raise TransientReviewError(f"{label}: API still failing after {attempt + 1} attempts: {failure[:300]}")
-        delay = delays_s[attempt] * random.uniform(0.8, 1.2)
-        logger.warning(f"{label}: transient API error (attempt {attempt + 1}); retrying in {delay:.0f}s")
+    global _outage_until
+    delays = () if time.monotonic() < _outage_until else delays_s
+    attempt = 0
+    while True:
+        result_text, failure = await _query_once(query, result_message_cls, prompt, options, label)
+        if failure is None:
+            return result_text
+        if attempt == len(delays):
+            _outage_until = time.monotonic() + OUTAGE_WINDOW_S
+            raise TransientReviewError(f"{label}: API still failing after {attempt + 1} attempt(s): {failure[:300]}")
+        delay = delays[attempt] * random.uniform(0.8, 1.2)
+        attempt += 1
+        logger.warning(f"{label}: transient API error (attempt {attempt}); retrying in {delay:.0f}s")
         await asyncio.sleep(delay)
-    raise AssertionError("unreachable")
