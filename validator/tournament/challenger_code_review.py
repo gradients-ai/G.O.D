@@ -26,6 +26,7 @@ from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
 from validator.db.sql.tournaments import update_participant_code_review
 from validator.infrastructure.challenger_code_review import review_challenger_code
+from validator.infrastructure.claude_sandbox import TransientReviewError
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
 from validator.tasks.details import upload_file_to_minio
@@ -90,6 +91,7 @@ async def evaluate_round2_code_reviews(
     ``accepted`` reviews are returned in ``eliminate`` so those hotkeys never
     enter round 2. ``clean`` and ``rejected`` (operator skip) are allowed through.
     ``pending`` and ``error`` hold the tournament without re-running Claude.
+    A transient API error leaves the review unset and holds; the next cycle runs it again.
     """
     cohort = [hotkey for hotkey in winners if hotkey != EMISSION_BURN_HOTKEY]
     logger.info(f"Round-2 code review: tournament={tournament.tournament_id}, entrants={len(cohort)}")
@@ -125,6 +127,12 @@ async def evaluate_round2_code_reviews(
         try:
             logger.info(f"Running Claude round-2 code review for {hotkey}")
             verdict = await review_challenger_code(participant, tournament.tournament_type.value)
+        except TransientReviewError as exc:
+            # The API is down, not the repo: leave the review unset so a later cycle runs it again, and stop for
+            # this cycle so the remaining entrants are not tried against the same outage.
+            logger.warning(f"Round-2 code review for {hotkey} hit a transient API error; retrying next cycle: {exc}")
+            halt = True
+            break
         except Exception as exc:  # noqa: BLE001 - a failed review must hold advancement
             await _record(tournament.tournament_id, hotkey, "error", psql_db)
             logger.error(f"Round-2 code review failed for {hotkey}; holding advancement: {exc}")
