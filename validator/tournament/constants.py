@@ -708,6 +708,11 @@ TEXT_BOSS_ROUND_STAGE_ONE_TASKS = 2 + len(TEXT_BOSS_ROUND_STAGE_ONE_TASK_TYPES)
 # alert names that task (tournament_manager._alert_if_boss_round_stalled). The alert changes nothing.
 BOSS_ROUND_STALL_ALERT_SECONDS = 2 * 3600
 
+# A boss-round task stops holding back the next task once every player's training on it is over and this long has passed
+# since the last one ended: its evaluation (deployment wait included) runs on eval pods, not on the trainers, and some
+# evaluations take hours (boss_round_order). It still counts as in flight for the crown and for the round's completion.
+BOSS_ROUND_EVAL_RELEASE_SECONDS = 10 * 60
+
 # Relative slack on the "at least" and "at most" crown boundaries, so that scores exactly on a decimal boundary count as
 # meeting it despite floating-point rounding (a pair exactly 1% apart can compute as 0.99999999999999%).
 CROWN_BOUNDARY_RELATIVE_TOLERANCE = 1e-9

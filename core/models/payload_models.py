@@ -244,6 +244,14 @@ class TrainerJob(BaseModel):
     logs: list[str] = []
 
 
+class TrainerCancelRequest(BaseModel):
+    """The validator asks a trainer to stop one running training (a boss-round task closed while it trained)."""
+
+    task_id: str
+    hotkey: str
+    reason: str
+
+
 class TrainerTaskLog(TrainerJob):
     """Training job tracked in the trainer's task history."""
 

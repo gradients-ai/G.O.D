@@ -1980,6 +1980,7 @@ async def _monitor_training_tasks(config: Config):
                         TrainingStatus.PENDING,
                         config.psql_db,
                         count_attempt=True,
+                        only_from=TrainingStatus.TRAINING,
                     )
                     logger.info(
                         f"Moved task {training_task.task.task_id} with hotkey {training_task.hotkey} back to PENDING status"
@@ -2008,6 +2009,7 @@ async def _monitor_training_tasks(config: Config):
                         TrainingStatus.SUCCESS,
                         config.psql_db,
                         count_attempt=True,
+                        only_from=TrainingStatus.TRAINING,
                     )
                     if training_task.task.task_type == TaskType.QUANTFREEFORMTASK:
                         # Result ignored: an unsettled decode is re-polled every cycle until it settles.
@@ -2032,6 +2034,7 @@ async def _monitor_training_tasks(config: Config):
                         TrainingStatus.PENDING,
                         config.psql_db,
                         count_attempt=not gpu_fault,
+                        only_from=TrainingStatus.TRAINING,
                     )
                 else:
                     logger.info(

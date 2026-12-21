@@ -1,4 +1,4 @@
-"""Fail trainings that are sitting on a GPU the throttle monitor just withdrew."""
+"""Stop running trainings: those sitting on a GPU the throttle monitor just withdrew, and those the validator cancels."""
 
 import asyncio
 
@@ -21,7 +21,7 @@ def _kill_container(name: str) -> None:
         if container.status == "running":
             container.kill()
     except Exception as e:
-        logger.warning(f"Failed to kill container {name} after GPU throttle: {e}")
+        logger.warning(f"Failed to kill container {name}: {e}")
 
 
 async def abort_trainings_on_gpu(gpu_index: int, reason: str) -> None:
@@ -36,20 +36,25 @@ async def abort_trainings_on_gpu(gpu_index: int, reason: str) -> None:
         if isinstance(job, TrainerTaskLog) and job.status == TaskStatus.TRAINING and gpu_index in job.gpu_ids
     ]
     for job in victims:
-        task_id = job.training_data.task_id
-        hotkey = job.hotkey
-        job_state.note_gpu_throttle_failure(task_id, hotkey)
-        await job_state.log_task(
-            task_id,
-            hotkey,
+        job_state.note_gpu_throttle_failure(job.training_data.task_id, job.hotkey)
+        await stop_training(
+            job,
             f"{GPU_THROTTLE_FAILURE_MARKER} GPU {gpu_index} fault ({reason}); "
             "failing this training so it can be rescheduled on a healthy GPU",
         )
-        if job.container_name:
-            await asyncio.to_thread(_kill_container, job.container_name)
-        _cancel_active_training(task_id, hotkey)
-        await job_state.complete_task(task_id, hotkey, success=False)
-        logger.warning(f"Failed training {task_id} hotkey {hotkey} because GPU {gpu_index} is throttling")
+        logger.warning(f"Failed training {job.training_data.task_id} hotkey {job.hotkey} because GPU {gpu_index} is throttling")
+
+
+async def stop_training(job: TrainerTaskLog, message: str) -> None:
+    """Stop one running training: log ``message`` on it, kill its container, cancel its background task and mark it
+    failed, which frees its GPUs."""
+    task_id = job.training_data.task_id
+    hotkey = job.hotkey
+    await job_state.log_task(task_id, hotkey, message)
+    if job.container_name:
+        await asyncio.to_thread(_kill_container, job.container_name)
+    _cancel_active_training(task_id, hotkey)
+    await job_state.complete_task(task_id, hotkey, success=False)
 
 
 def _cancel_active_training(task_id: str, hotkey: str) -> None:

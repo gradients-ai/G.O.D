@@ -51,7 +51,7 @@ The miner that advances from round 3 is the challenger.
 
 ## The boss round
 
-The challenger and the boss meet on four tasks. The instruct task is a 4-8B model that the boss trained when the tournament started. They are played one at a time, least compute first, and the round stops once the crown is out of reach ([Boss round order](../validator/tournament/README.md#boss-round-order)).
+The challenger and the boss meet on four tasks. The instruct task is a 4-8B model that the boss trained when the tournament started. They are played one at a time, least compute first; the next task starts once the one before it has finished training and been in evaluation for 10 minutes. The round stops once the crown is out of reach, and a task still training at that point is cancelled and counts as unplayed ([Boss round order](../validator/tournament/README.md#boss-round-order)).
 
 The continuous task belongs to a lineage that carries across tournaments. There is one lineage, `qwen3-8b`, which starts from `Qwen/Qwen3-8B-Base`. Each tournament trains the lineage's current model on the lineage's next data chunk; a few chunks are never used ([`CONTINUOUS_SFT_SKIPPED_CHUNKS`](../validator/tournament/constants.py)). The lowest-loss model on the task becomes the lineage's model for the following tournament ([`CONTINUOUS_SFT_LINEAGES`](../validator/tournament/constants.py)).
 

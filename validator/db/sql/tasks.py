@@ -928,6 +928,39 @@ async def close_unstarted_task(task_id: UUID | str, ignored_hotkey: str | None, 
     return updated is not None
 
 
+async def close_cancelled_task(task_id: UUID | str, ignored_hotkey: str | None, psql_db: PSQLDB) -> bool:
+    """Close a boss-round task cancelled while it trained, so that it reads exactly like one nobody started: in one
+    transaction, set it to SUCCESS (only while it is TRAINING) and put every training row, ``ignored_hotkey``'s aside, back
+    to pending without counting an attempt. Returns whether it was closed."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            updated = await connection.fetchval(
+                f"""
+                UPDATE {cst.TASKS_TABLE}
+                SET {cst.STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+                WHERE {cst.TASK_ID} = $1 AND {cst.STATUS} = $3
+                RETURNING {cst.TASK_ID}
+                """,
+                UUID(str(task_id)),
+                TaskStatus.SUCCESS.value,
+                TaskStatus.TRAINING.value,
+            )
+            if updated is None:
+                return False
+            await connection.execute(
+                f"""
+                UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
+                SET {cst.TRAINING_STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+                WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} IS DISTINCT FROM $3
+                """,
+                UUID(str(task_id)),
+                TrainingStatus.PENDING.value,
+                ignored_hotkey,
+            )
+    return True
+
+
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:
     _reject_quant_without_calibration(updated_task)
     existing_task = await get_task(updated_task.task_id, psql_db)
