@@ -50,11 +50,49 @@ def parse_xids(text: str) -> list[tuple[str, int]]:
     return found
 
 
-def fabric_manager_is_down(load_state: str, active_state: str) -> bool:
-    """True only when the unit is installed and not active. A missing unit is a non-NVSwitch box."""
+FABRIC_UNIT_OFF_STATES = ("disabled", "masked")
+
+
+def fabric_unit_may_be_unused(active_state: str, unit_file_state: str) -> bool:
+    """An inactive unit that is not enabled at boot: the box may simply not need it, so NVML gets a say."""
+    return active_state.strip() == "inactive" and unit_file_state.strip() in FABRIC_UNIT_OFF_STATES
+
+
+def fabric_manager_is_down(
+    load_state: str, active_state: str, fabric_ok: bool | None = None, unit_file_state: str = ""
+) -> bool:
+    """True only when the unit is installed, not active, and the GPUs do not report a healthy fabric.
+
+    A missing unit is a non-NVSwitch box. `fabric_ok` is True when every GPU reports its fabric
+    registration as completed and healthy: then a disabled, inactive unit is not a fault, as on
+    4-GPU boards with direct NVLink that ship the package disabled. A failed, starting, or enabled
+    but stopped unit is always a fault. None means NVML could not say.
+    """
     if load_state.strip() == "not-found":
         return False
-    return active_state.strip() != "active"
+    if active_state.strip() == "active":
+        return False
+    if fabric_ok is True and fabric_unit_may_be_unused(active_state, unit_file_state):
+        return False
+    return True
+
+
+FABRIC_STATE_COMPLETED = 3
+FABRIC_HEALTH_UNHEALTHY = 2
+
+
+def fabric_infos_ok(infos: list[tuple[int, int, int | None]]) -> bool | None:
+    """Judge NVML fabric info per GPU: (state, status, health_summary or None if not reported).
+
+    True when every GPU is completed with status 0 (NVML_SUCCESS) and not reported unhealthy,
+    False if any GPU is not, None when there is nothing to judge.
+    """
+    if not infos:
+        return None
+    for state, status, health in infos:
+        if state != FABRIC_STATE_COMPLETED or status != 0 or health == FABRIC_HEALTH_UNHEALTHY:
+            return False
+    return True
 
 
 def _delta(previous: int | None, current: int | None) -> int:

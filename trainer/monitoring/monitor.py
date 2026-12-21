@@ -10,8 +10,9 @@ throttled. Tune the ratio from `gpu_throttle_observation` lines on a healthy loa
 `task trainer`, the trainer systemd unit, and `task bootstrap` install DCGM when it is missing.
 The same tick asks DCGM (`dcgmi health -s a` once, then `dcgmi health -c -j`) once that hostengine is up.
 A DCGM failure withdraws that GPU. Warnings are logged. If the install fails, or the box has no nvidia-fabricmanager unit,
-the NVML ECC, NVLink, and hardware-Xid checks run instead. Fabric manager is always a systemd check:
-the unit has to be installed and inactive before every GPU on the box is withdrawn.
+the NVML ECC, NVLink, and hardware-Xid checks run instead. Fabric manager is a systemd check backed by NVML:
+every GPU on the box is withdrawn when the unit is installed and failed or starting, or disabled and inactive while
+NVML does not report every GPU's fabric as completed and healthy (direct-NVLink boards ship the unit disabled).
 Env:
   DISCORD_WEBHOOK            webhook URL (without it: log-only)
   GPU_MONITOR_TASK_HISTORY   trainer task history file (default trainer/task_history.json, relative to cwd)
@@ -28,6 +29,7 @@ Env:
 """
 
 import asyncio
+import ctypes
 import os
 import socket
 import subprocess
@@ -49,7 +51,9 @@ from trainer.monitoring.health import HARDWARE_XIDS
 from trainer.monitoring.health import HealthReading
 from trainer.monitoring.health import HealthState
 from trainer.monitoring.health import advance_health
+from trainer.monitoring.health import fabric_infos_ok
 from trainer.monitoring.health import fabric_manager_is_down
+from trainer.monitoring.health import fabric_unit_may_be_unused
 from trainer.monitoring.health import normalize_pci
 from trainer.monitoring.health import parse_xids
 from trainer.monitoring.throttle import DEFAULT_ALERT_REASONS
@@ -69,6 +73,7 @@ logger = get_logger(__name__)
 _trainer_loop: asyncio.AbstractEventLoop | None = None
 # One announcement per GPU per fault kind, so a stuck counter cannot spam Discord every tick.
 _announced: set[tuple[int, str]] = set()
+_fabric_info_error_logged = False
 _seen_xid_lines: set[str] = set()
 _dcgm_mode: str | None = None
 
@@ -174,23 +179,55 @@ def read_health(index: int, xids: list[int]) -> HealthReading:
     )
 
 
-def _fabric_manager_state() -> tuple[str, str]:
+def _fabric_manager_state() -> tuple[str, str, str]:
     try:
         proc = subprocess.run(
-            ["systemctl", "show", "nvidia-fabricmanager", "-p", "LoadState", "-p", "ActiveState"],
+            ["systemctl", "show", "nvidia-fabricmanager", "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState"],
             capture_output=True,
             text=True,
             timeout=3,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return "not-found", "inactive"
-    load, active = "not-found", "inactive"
+        return "not-found", "inactive", ""
+    load, active, unit_file = "not-found", "inactive", ""
     for line in proc.stdout.splitlines():
         if line.startswith("LoadState="):
             load = line.split("=", 1)[1].strip()
         elif line.startswith("ActiveState="):
             active = line.split("=", 1)[1].strip()
-    return load, active
+        elif line.startswith("UnitFileState="):
+            unit_file = line.split("=", 1)[1].strip()
+    return load, active, unit_file
+
+
+def _read_fabric_info(handle) -> tuple[int, int, int | None]:
+    """(state, status, health_summary) for one GPU. Raises when the driver cannot say."""
+    try:
+        info = pynvml.c_nvmlGpuFabricInfo_v3_t()
+        pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
+        return int(info.state), int(info.status), int(info.healthSummary)
+    except pynvml.NVMLError:
+        info = pynvml.c_nvmlGpuFabricInfo_t()
+        pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(info))
+        return int(info.state), int(info.status), None
+
+
+def _gpu_fabric_ok(count: int) -> bool | None:
+    """True when every GPU reports a completed, healthy fabric, False if any does not, None if unknown.
+
+    Never raises: any error here means "unknown", so the unit state decides and the monitor keeps running.
+    """
+    if count <= 0:
+        return None
+    try:
+        infos = [_read_fabric_info(pynvml.nvmlDeviceGetHandleByIndex(i)) for i in range(count)]
+    except Exception as exc:
+        global _fabric_info_error_logged
+        if not _fabric_info_error_logged:
+            logger.info(f"gpu_fabric_info_unavailable error={exc!r}")
+            _fabric_info_error_logged = True
+        return None
+    return fabric_infos_ok(infos)
 
 
 def _recent_xid_lines() -> list[str]:
@@ -270,6 +307,7 @@ def main() -> None:
     count = pynvml.nvmlDeviceGetCount()
     states = {i: GpuThrottleState() for i in range(count)}
     health_states = {i: HealthState() for i in range(count)}
+    fabric_unit_note_logged = False
     logger.info(
         f"GPU monitor on {host}: {count} GPUs, poll {poll_seconds}s, sbe_threshold {sbe_threshold}, {thresholds}"
     )
@@ -348,11 +386,20 @@ def main() -> None:
                         summary = "; ".join(item.summary for item in report.warnings)
                         logger.info(f"gpu_health_observation gpu={report.gpu_index} dcgm_warning={summary}")
 
-            load_state, active_state = _fabric_manager_state()
-            if fabric_manager_is_down(load_state, active_state):
-                detail = f"nvidia-fabricmanager is {active_state}"
-                for i in range(count):
-                    _announce(client, webhook, host, i, "fabric", detail, jobs_on_gpu(i))
+            load_state, active_state, unit_file_state = _fabric_manager_state()
+            if fabric_manager_is_down(load_state, active_state) and (0, "fabric") not in _announced:
+                fabric_ok = (
+                    _gpu_fabric_ok(count) if fabric_unit_may_be_unused(active_state, unit_file_state) else None
+                )
+                if fabric_manager_is_down(load_state, active_state, fabric_ok, unit_file_state):
+                    detail = f"nvidia-fabricmanager is {active_state}"
+                    for i in range(count):
+                        _announce(client, webhook, host, i, "fabric", detail, jobs_on_gpu(i))
+                elif not fabric_unit_note_logged:
+                    logger.warning(
+                        f"nvidia-fabricmanager is {active_state}, but every GPU reports a healthy fabric; not withdrawing"
+                    )
+                    fabric_unit_note_logged = True
             unmatched = [
                 xid
                 for pci, xids in xid_by_pci.items()
