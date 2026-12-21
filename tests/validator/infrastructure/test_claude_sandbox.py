@@ -245,6 +245,7 @@ def test_run_review_query_does_not_retry_other_errors():
         ("API Error: Overloaded", True),
         ("API Error: Request timed out.", True),
         ("API Error: 401 invalid key", False),
+        ("API Error: 400 input length and max_tokens exceed context limit: 199500 + 512 > 200000", False),
         ("the loss went from 500 to 503 steps", False),
         ("", False),
     ],
