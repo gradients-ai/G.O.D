@@ -34,6 +34,7 @@ from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import run_review_query
 from validator.tournament.models import DedupCluster
 from validator.tournament.models import DedupResult
 from validator.tournament.models import DedupTier
@@ -472,12 +473,7 @@ async def _judge_pair(cwd: Path, dir_a: str, dir_b: str, file_summary: str, runt
 
     last_error: Exception | None = None
     for attempt in range(4):
-        result_text = ""
-        async for message in query(prompt=prompt, options=options):
-            if isinstance(message, ResultMessage):
-                if message.is_error:
-                    logger.warning(f"dedup: Claude returned an error: {(message.result or '')[:300]}")
-                result_text = message.result or ""
+        result_text = await run_review_query(query, ResultMessage, prompt, options, label=f"dedup {dir_a[:8]} vs {dir_b[:8]}")
         try:
             relationship, confidence, reason = _parse_verdict(result_text)
             return PairVerdict(

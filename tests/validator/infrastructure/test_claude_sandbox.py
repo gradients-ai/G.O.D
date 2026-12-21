@@ -3,10 +3,13 @@ from pathlib import Path
 
 import pytest
 
+from validator.infrastructure.claude_sandbox import TransientReviewError
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import is_transient_api_error
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import run_review_query
 from validator.infrastructure.claude_sandbox import tool_call_denial
 
 
@@ -135,3 +138,78 @@ def test_agent_env_ignores_blank_llm_settings():
 
 def test_llm_api_key_alone_replaces_anthropic_key():
     assert agent_env({"LLM_API_KEY": "new", "ANTHROPIC_API_KEY": "old"})["ANTHROPIC_API_KEY"] == "new"
+
+
+class _Result:
+    def __init__(self, result: str, is_error: bool = False):
+        self.result = result
+        self.is_error = is_error
+
+
+def _scripted_query(outcomes: list):
+    """Each call replays one outcome: a _Result, or (a _Result, an exception raised after it)."""
+    calls = {"n": 0}
+
+    async def query(prompt, options):
+        outcome = outcomes[calls["n"]]
+        calls["n"] += 1
+        message, exc = outcome if isinstance(outcome, tuple) else (outcome, None)
+        yield message
+        if exc is not None:
+            raise exc
+
+    return query, calls
+
+
+_ROUTING_503 = "API Error: 503 routing_unavailable: The service is unable to route claude-opus-4-8 right now."
+
+
+def _run(query, delays=(0.0, 0.0)):
+    return asyncio.run(run_review_query(query, _Result, "p", None, label="test", delays_s=delays))
+
+
+def test_run_review_query_retries_transient_error_then_succeeds():
+    query, calls = _scripted_query(
+        [(_Result(_ROUTING_503, is_error=True), RuntimeError("Command failed with exit code 1")), _Result('{"ok": 1}')]
+    )
+    assert _run(query) == '{"ok": 1}'
+    assert calls["n"] == 2
+
+
+def test_run_review_query_retries_transient_error_without_exit_failure():
+    query, calls = _scripted_query([_Result("API Error: 529 overloaded_error", is_error=True), _Result("done")])
+    assert _run(query) == "done"
+    assert calls["n"] == 2
+
+
+def test_run_review_query_gives_up_after_all_delays():
+    failing = (_Result(_ROUTING_503, is_error=True), RuntimeError("Command failed with exit code 1"))
+    query, calls = _scripted_query([failing, failing, failing])
+    with pytest.raises(TransientReviewError):
+        _run(query)
+    assert calls["n"] == 3
+
+
+def test_run_review_query_does_not_retry_other_errors():
+    query, calls = _scripted_query([(_Result("API Error: 401 invalid x-api-key", is_error=True), RuntimeError("exit 1"))])
+    with pytest.raises(RuntimeError, match="exit 1"):
+        _run(query)
+    assert calls["n"] == 1
+
+    query, calls = _scripted_query([_Result("Reached max budget", is_error=True)])
+    assert _run(query) == "Reached max budget"
+    assert calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (_ROUTING_503, True),
+        ("API Error: 529 overloaded_error", True),
+        ("429 rate_limit_error", True),
+        ("401 invalid key", False),
+        ("", False),
+    ],
+)
+def test_is_transient_api_error(text: str, expected: bool):
+    assert is_transient_api_error(text) is expected

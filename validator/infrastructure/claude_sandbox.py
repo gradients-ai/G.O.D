@@ -7,9 +7,15 @@ The agents run the Claude Code CLI with Read/Glob/Grep over a checkout. Two limi
 - `confine_to_cwd_hooks(cwd)`: a PreToolUse hook that denies any tool call whose path resolves (after `~`, `..` and
   symlinks) outside the agent's working directory, and any tool other than Read, Glob and Grep. Hooks run for every
   tool call, including tools already allowed by `allowed_tools`.
+
+`run_review_query(...)` runs one agent query and retries it with backoff when the API answers with a transient error
+(503 routing_unavailable, 529 overloaded, 429, 5xx), so a few minutes of provider trouble do not fail a review.
 """
 
+import asyncio
 import os
+import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -145,3 +151,54 @@ def confine_to_cwd_hooks(cwd: Path | str) -> dict[str, list]:
         }
 
     return {"PreToolUse": [HookMatcher(matcher=None, hooks=[deny_outside_cwd])]}
+
+
+# Backoff (seconds) between attempts when the API returns a transient error: five attempts over ~7.5 minutes.
+TRANSIENT_RETRY_DELAYS_S = (30.0, 60.0, 120.0, 240.0)
+_TRANSIENT_API_ERROR = re.compile(
+    r"\b(?:429|500|502|503|504|529)\b|routing_unavailable|overloaded|rate.?limit|temporarily unavailable",
+    re.IGNORECASE,
+)
+
+
+class TransientReviewError(RuntimeError):
+    """The API kept returning a transient error after every retry."""
+
+
+def is_transient_api_error(text: str) -> bool:
+    return bool(_TRANSIENT_API_ERROR.search(text or ""))
+
+
+async def run_review_query(
+    query, result_message_cls, prompt: str, options: Any, label: str, delays_s: tuple[float, ...] = TRANSIENT_RETRY_DELAYS_S
+) -> str:
+    """Run one agent query and return the final result text.
+
+    On a transient API error (the result message has `is_error` with a 503/529/429/5xx text, after which the CLI
+    usually exits non-zero) the whole query is retried after each delay in `delays_s`, with +-20% jitter. Any other
+    error behaves as before: an error result is returned as text, an exception is raised.
+    """
+    for attempt in range(len(delays_s) + 1):
+        result_text = ""
+        error_text: str | None = None
+        try:
+            async for message in query(prompt=prompt, options=options):
+                if isinstance(message, result_message_cls):
+                    result_text = message.result or ""
+                    if message.is_error:
+                        error_text = result_text
+                        logger.warning(f"{label}: Claude returned an error: {result_text[:300]}")
+        except Exception as exc:
+            if not is_transient_api_error(error_text if error_text is not None else str(exc)):
+                raise
+            failure = error_text if error_text is not None else str(exc)
+        else:
+            if error_text is None or not is_transient_api_error(error_text):
+                return result_text
+            failure = error_text
+        if attempt == len(delays_s):
+            raise TransientReviewError(f"{label}: API still failing after {attempt + 1} attempts: {failure[:300]}")
+        delay = delays_s[attempt] * random.uniform(0.8, 1.2)
+        logger.warning(f"{label}: transient API error (attempt {attempt + 1}); retrying in {delay:.0f}s")
+        await asyncio.sleep(delay)
+    raise AssertionError("unreachable")
