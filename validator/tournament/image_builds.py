@@ -20,9 +20,10 @@ stays building on the new pipeline meanwhile. A pipeline past BUILD_DEADLINE_SEC
 a successful build whose tag the registry does not serve is handled as an infra failure. A code failure is not rebuilt. A
 failed row keeps its class and, in error, a one-line summary followed by the log tail.
 
-A failed image fails the training rows that need it, except that the row is held (ImageGate.HELD, it stays pending) for
-IMAGE_FAILURE_HOLD_SECONDS after an infra or unknown failure, and after any failure of the boss's image: deleting the
-image row in that window queues a fresh build. The snapshot branch is deleted once every variant of it is ready or failed.
+A failed image holds the training rows that need it (ImageGate.HELD, they stay pending) for IMAGE_FAILURE_HOLD_SECONDS
+after the failure, whatever its class, so a person can look before the row fails (a code failure can still be ours, such
+as a check that needs a GPU the build box lacks): deleting the image row in that window queues a fresh build. After the
+window the rows fail. The snapshot branch is deleted once every variant of it is ready or failed.
 
 Every IMAGE_BUILD_* setting is required. Without them no image is built and tournament training rows wait.
 """
@@ -59,7 +60,6 @@ from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.sql import tournament_images as images_sql
 from validator.db.sql import tournaments as tournament_sql
-from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tournament.models import ImageFailureClass
 from validator.tournament.models import TournamentImage
 from validator.tournament.models import TournamentImageStatus
@@ -80,7 +80,7 @@ HTTP_TIMEOUT_SECONDS = 30
 BUILD_DEADLINE_SECONDS = 4 * 3600
 # Pipelines started again after an infra or unknown failure, from the same snapshot. A code failure is never rebuilt.
 MAX_REBUILDS = 2
-# How long after an infra or unknown failure (any failure of the boss's image) its training rows are held, not failed.
+# How long after any image failure its training rows are held, not failed.
 IMAGE_FAILURE_HOLD_SECONDS = 2 * 3600
 LOG_TIMEOUT_SECONDS = 60
 # Log lines read to classify a failure, and the tail stored in the row's error.
@@ -838,11 +838,9 @@ class ImageGate(str, Enum):
 
 
 def failure_held(image: TournamentImage, hotkey: str) -> bool:
-    """Whether a failed image holds its training row instead of failing it: an infra or unknown failure, or any failure
-    of the boss's image, younger than IMAGE_FAILURE_HOLD_SECONDS. A row failed before classes existed is not held."""
+    """Whether a failed image holds its training row instead of failing it: any failure younger than
+    IMAGE_FAILURE_HOLD_SECONDS. A row failed before classes existed is not held."""
     if image.failure_class is None or image.updated_at is None:
-        return False
-    if image.failure_class == ImageFailureClass.CODE and hotkey != EMISSION_BURN_HOTKEY:
         return False
     return _seconds_since_update(image) < IMAGE_FAILURE_HOLD_SECONDS
 
