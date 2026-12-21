@@ -71,6 +71,7 @@ from validator.tournament import affine_quant
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_general
+from validator.tournament import quant_kind_draw
 from validator.tournament import quant_sources
 from validator.tournament.models import ANY_BOSS_COMPRESSION_SEED_ROLES
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
