@@ -8,18 +8,23 @@ The agents run the Claude Code CLI with Read/Glob/Grep over a checkout. Two limi
   symlinks) outside the agent's working directory, and any tool other than Read, Glob and Grep. Hooks run for every
   tool call, including tools already allowed by `allowed_tools`.
 
-`run_review_query(...)` runs one agent query and retries it with backoff when the API answers with a transient error
-(503 routing_unavailable, 529 overloaded, 429, 5xx), so a few minutes of provider trouble do not fail a review. After
-one query runs out of retries, the others in the outage window try once only.
+`run_review_query(...)` runs one agent query and retries it when the API answers with a transient error
+(503 routing_unavailable, 529 overloaded, 429, 5xx), so a few minutes of provider trouble do not fail a review. Given
+a model chain (`review_models(...)`), a transient error moves the query to the next model at once; the backoff delay
+is waited only after every model in the chain has failed. After one query runs out of attempts, the others in the
+outage window try once only, on the first model.
 """
 
 import asyncio
+import copy
+import dataclasses
 import os
 import random
 import re
 import time
 from collections.abc import AsyncIterator
 from collections.abc import Callable
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +73,7 @@ LLM_API_KEY = "LLM_API_KEY"
 LLM_SMALL_MODEL = "LLM_SMALL_MODEL"
 LLM_REVIEW_MODEL = "LLM_REVIEW_MODEL"
 LLM_DIFF_REPORT_MODEL = "LLM_DIFF_REPORT_MODEL"
+LLM_REVIEW_FALLBACK_MODELS = "LLM_REVIEW_FALLBACK_MODELS"
 _LLM_TO_CLI_ENV = (
     (LLM_API_URL, ("ANTHROPIC_BASE_URL",)),
     (LLM_API_KEY, ("ANTHROPIC_API_KEY",)),
@@ -92,6 +98,20 @@ def model_from_env(var: str, default: str) -> str:
     """Model name for a review: `var` from the environment when set, else `default`. Read per call, so a changed
     `.vali.env` applies after a restart whatever order the process loads it in."""
     return _setting(os.environ, var) or default
+
+
+def review_models(var: str, default: str, fallbacks_var: str, default_fallbacks: Sequence[str]) -> list[str]:
+    """Models a review tries, in order: `var` (or `default`) first, then the fallbacks from `fallbacks_var` (a
+    comma-separated list; `none` turns fallback off) or `default_fallbacks`, without repeats. Read per call."""
+    primary = model_from_env(var, default)
+    raw = _setting(os.environ, fallbacks_var)
+    if raw.lower() == "none":
+        fallbacks: Sequence[str] = ()
+    elif raw:
+        fallbacks = [name.strip() for name in raw.split(",")]
+    else:
+        fallbacks = default_fallbacks
+    return list(dict.fromkeys(name for name in (primary, *fallbacks) if name))
 
 
 def agent_env(environ: dict[str, str] | None = None) -> dict[str, str]:
@@ -157,10 +177,11 @@ def confine_to_cwd_hooks(cwd: Path | str) -> dict[str, list]:
     return {"PreToolUse": [HookMatcher(matcher=None, hooks=[deny_outside_cwd])]}
 
 
-# Backoff (seconds) between attempts when the API returns a transient error: five attempts over ~7.5 minutes.
+# Backoff (seconds) between passes over the model chain when the API returns a transient error: five passes over
+# ~7.5 minutes of waiting. Within a pass the next model is tried at once; with one model a pass is one attempt.
 TRANSIENT_RETRY_DELAYS_S = (30.0, 60.0, 120.0, 240.0)
-# After one query has used up every retry, queries started within this window try once only, so a long outage costs
-# one backoff in total, not one per pair or per entrant.
+# After one query has used up every retry, queries started within this window get one pass over the chain with no
+# waits, so a long outage costs one backoff in total, not one per pair or per entrant.
 OUTAGE_WINDOW_S = 600.0
 _TRANSIENT_API_ERROR = re.compile(
     r"API Error: (?:Repeated )?(?:429|5\d\d)\b"
@@ -168,7 +189,19 @@ _TRANSIENT_API_ERROR = re.compile(
     r"|routing_unavailable|overloaded_error",
     re.IGNORECASE,
 )
+# A model the provider does not serve (an API 404 naming the model): skipped while another model is left in the chain,
+# and left out for `UNSERVED_MODEL_TTL_S` so it is not probed again on every query.
+_UNKNOWN_MODEL_ERROR = re.compile(
+    r"API Error: 404\b[^\n]*?\bmodel\b|API Error:[^\n]*?not_found_error[^\n]*?\bmodel\b",
+    re.IGNORECASE,
+)
+# How long a model answered with a 404 is left out of the chain before it is tried again.
+UNSERVED_MODEL_TTL_S = 3600.0
+# No new pass over the chain starts once a review has been retrying this long; slow failures (a model that fails
+# minutes into the agent run) then stop after about two passes instead of five.
+REVIEW_RETRY_DEADLINE_S = 20 * 60.0
 _outage_until = 0.0
+_unserved_models: dict[str, float] = {}
 
 
 class TransientReviewError(RuntimeError):
@@ -179,11 +212,34 @@ def is_transient_api_error(text: str) -> bool:
     return bool(_TRANSIENT_API_ERROR.search(text or ""))
 
 
+def is_unknown_model_error(text: str) -> bool:
+    return bool(_UNKNOWN_MODEL_ERROR.search(text or ""))
+
+
+def _transient_or_unknown_model(text: str) -> bool:
+    return is_transient_api_error(text) or is_unknown_model_error(text)
+
+
+def _with_model(options: Any, model: str) -> Any:
+    if options is None or getattr(options, "model", None) == model:
+        return options
+    if dataclasses.is_dataclass(options):
+        return dataclasses.replace(options, model=model)
+    options = copy.copy(options)
+    options.model = model
+    return options
+
+
 async def _query_once(
-    query: Callable[..., AsyncIterator[Any]], result_message_cls: type, prompt: str, options: Any, label: str
+    query: Callable[..., AsyncIterator[Any]],
+    result_message_cls: type,
+    prompt: str,
+    options: Any,
+    label: str,
+    is_failure: Callable[[str], bool] = is_transient_api_error,
 ) -> tuple[str, str | None]:
-    """Final result text, and the transient error text when the API answered with one (an exception the CLI raises
-    after that error is dropped; any other exception propagates)."""
+    """Final result text, and the error text when the API answered with an error `is_failure` accepts (an exception
+    the CLI raises after that error is dropped; any other exception propagates)."""
     result_text = ""
     error_text: str | None = None
     try:
@@ -194,9 +250,9 @@ async def _query_once(
                     error_text = result_text
                     logger.warning(f"{label}: Claude returned an error: {result_text[:300]}")
     except Exception:
-        if error_text is None or not is_transient_api_error(error_text):
+        if error_text is None or not is_failure(error_text):
             raise
-    if error_text is not None and is_transient_api_error(error_text):
+    if error_text is not None and is_failure(error_text):
         return result_text, error_text
     return result_text, None
 
@@ -208,27 +264,63 @@ async def run_review_query(
     options: Any,
     label: str,
     delays_s: tuple[float, ...] = TRANSIENT_RETRY_DELAYS_S,
+    models: Sequence[str] | None = None,
 ) -> str:
     """Run one agent query and return the final result text.
 
     On a transient API error (the result message has `is_error` with `API Error: 429/5xx`, `routing_unavailable` or
-    `overloaded_error`, after which the CLI usually exits non-zero) the query is retried after each delay in
-    `delays_s`, with +-20% jitter, then `TransientReviewError` is raised. During an outage window opened by an earlier
-    query that ran out of retries, there is a single attempt. Any other error behaves as before: an error result is
-    returned as text, an exception is raised.
+    `overloaded_error`, after which the CLI usually exits non-zero) the query moves to the next model in `models` at
+    once. When every model has failed (one pass), it waits the next delay in `delays_s` (+-20% jitter) and starts a
+    new pass from the first model; after `len(delays_s) + 1` passes, or once `REVIEW_RETRY_DEADLINE_S` has passed,
+    `TransientReviewError` is raised. During an outage
+    window opened by an earlier query that ran out of passes, there is one pass with no waits. A model the provider
+    does not serve (an API 404 naming the model) is skipped while another model is left, and not tried again for
+    `UNSERVED_MODEL_TTL_S`. Any other error behaves as before: an error result is returned as text, an exception is raised.
+
+    Without `models`, the chain is `options.model` alone, which is the single-model retry with backoff.
     """
     global _outage_until
-    delays = () if time.monotonic() < _outage_until else delays_s
-    attempt = 0
-    while True:
-        result_text, failure = await _query_once(query, result_message_cls, prompt, options, label)
-        if failure is None:
-            _outage_until = 0.0
-            return result_text
-        if attempt == len(delays):
-            _outage_until = time.monotonic() + OUTAGE_WINDOW_S
-            raise TransientReviewError(f"{label}: API still failing after {attempt + 1} attempt(s): {failure[:300]}")
-        delay = delays[attempt] * random.uniform(0.8, 1.2)
-        attempt += 1
-        logger.warning(f"{label}: transient API error (attempt {attempt}); retrying in {delay:.0f}s")
-        await asyncio.sleep(delay)
+    chain = list(dict.fromkeys(models or ())) or [getattr(options, "model", None)]
+    now = time.monotonic()
+    chain = [model for model in chain if _unserved_models.get(model, 0.0) <= now] or chain[-1:]
+    in_outage = now < _outage_until
+    max_passes = 1 if in_outage else len(delays_s) + 1
+    attempts = 0
+    failure = ""
+    for pass_index in range(max_passes):
+        if pass_index:
+            if time.monotonic() - now > REVIEW_RETRY_DEADLINE_S:
+                break
+            delay = delays_s[pass_index - 1] * random.uniform(0.8, 1.2)
+            logger.warning(f"{label}: transient API error on every model ({attempts} attempts); retrying in {delay:.0f}s")
+            await asyncio.sleep(delay)
+        position = 0
+        while position < len(chain):
+            model = chain[position]
+            can_skip = len(chain) > 1
+            result_text, error = await _query_once(
+                query,
+                result_message_cls,
+                prompt,
+                _with_model(options, model),
+                label,
+                is_failure=_transient_or_unknown_model if can_skip else is_transient_api_error,
+            )
+            if error is None:
+                _outage_until = 0.0
+                if model != (models or [model])[0]:
+                    logger.warning(f"{label}: answered by fallback model {model}")
+                return result_text
+            if not is_transient_api_error(error):
+                logger.warning(f"{label}: model {model} is not served by the provider; skipping it")
+                if model is not None:
+                    _unserved_models[model] = time.monotonic() + UNSERVED_MODEL_TTL_S
+                chain.pop(position)
+                continue
+            attempts += 1
+            failure = error
+            position += 1
+            if position < len(chain):
+                logger.warning(f"{label}: transient API error on {model} (attempt {attempts}); trying {chain[position]}")
+    _outage_until = time.monotonic() + OUTAGE_WINDOW_S
+    raise TransientReviewError(f"{label}: API still failing after {attempts} attempt(s): {failure[:300]}")

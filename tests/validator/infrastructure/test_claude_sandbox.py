@@ -10,6 +10,7 @@ from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import is_transient_api_error
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import review_models
 from validator.infrastructure.claude_sandbox import run_review_query
 from validator.infrastructure.claude_sandbox import tool_call_denial
 
@@ -179,6 +180,7 @@ def _no_outage_and_no_sleep(monkeypatch):
         sleeps.append(seconds)
 
     monkeypatch.setattr(claude_sandbox, "_outage_until", 0.0)
+    monkeypatch.setattr(claude_sandbox, "_unserved_models", {})
     monkeypatch.setattr(claude_sandbox.asyncio, "sleep", fake_sleep)
     return sleeps
 
@@ -261,3 +263,204 @@ def test_success_closes_the_outage_window():
     query, calls = _scripted_query([_PROD_503, _Result("ok again")])
     assert _run(query) == "ok again"
     assert calls["n"] == 2
+
+
+class _Options:
+    def __init__(self, model: str):
+        self.model = model
+
+
+def _model_query(outcomes_by_model: dict[str, list]):
+    """Replays the next outcome for whichever model the options name; records the models called, in order."""
+    seen: list[str] = []
+
+    async def query(prompt, options):
+        seen.append(options.model)
+        outcome = outcomes_by_model[options.model].pop(0)
+        message, exc = outcome if isinstance(outcome, tuple) else (outcome, None)
+        if message is not None:
+            yield message
+        if exc is not None:
+            raise exc
+
+    return query, seen
+
+
+_CHAIN = ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7"]
+
+
+def _run_chain(query, models=_CHAIN, **kwargs):
+    return asyncio.run(run_review_query(query, _Result, "p", _Options(models[0]), label="test", models=models, **kwargs))
+
+
+def test_503_on_one_model_moves_to_the_next_at_once(_no_outage_and_no_sleep):
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("verdict")]})
+    assert _run_chain(query) == "verdict"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+    assert _no_outage_and_no_sleep == []
+
+
+def test_backoff_only_after_every_model_failed(_no_outage_and_no_sleep):
+    query, seen = _model_query({m: [_PROD_503] for m in _CHAIN[1:]} | {_CHAIN[0]: [_PROD_503, _Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == [*_CHAIN, _CHAIN[0]]
+    assert len(_no_outage_and_no_sleep) == 1
+    base = claude_sandbox.TRANSIENT_RETRY_DELAYS_S[0]
+    assert 0.8 * base <= _no_outage_and_no_sleep[0] <= 1.2 * base
+
+
+def test_chain_gets_every_pass_then_outage_gets_one_pass(_no_outage_and_no_sleep):
+    passes = len(claude_sandbox.TRANSIENT_RETRY_DELAYS_S) + 1
+    query, seen = _model_query({m: [_PROD_503] * passes for m in _CHAIN})
+    with pytest.raises(TransientReviewError):
+        _run_chain(query)
+    assert seen == _CHAIN * passes
+    assert len(_no_outage_and_no_sleep) == passes - 1
+
+    query, seen = _model_query({m: [_PROD_503] for m in _CHAIN})
+    with pytest.raises(TransientReviewError):
+        _run_chain(query)
+    assert seen == _CHAIN
+
+
+def test_outage_window_still_falls_back(_no_outage_and_no_sleep):
+    claude_sandbox._outage_until = claude_sandbox.time.monotonic() + 600
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+    assert _no_outage_and_no_sleep == []
+    assert claude_sandbox._outage_until == 0.0
+
+
+def _not_found(model: str):
+    return (_Result(f"API Error: 404 not_found_error: model: {model}", is_error=True), _CLI_EXIT)
+
+
+def test_model_the_provider_does_not_serve_is_skipped_and_remembered():
+    query, seen = _model_query(
+        {
+            "claude-opus-5-5": [_PROD_503, _Result("second")],
+            "claude-opus-5": [_not_found("claude-opus-5")],
+            "claude-opus-4-8": [_Result("ok")],
+        }
+    )
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]
+    assert _run_chain(query) == "second"
+    assert "claude-opus-5" not in seen[3:]
+
+
+def test_unknown_primary_is_skipped_when_fallbacks_exist():
+    query, seen = _model_query({"claude-opus-5-5": [_not_found("claude-opus-5-5")], "claude-opus-5": [_Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+
+
+def test_unknown_model_alone_still_raises():
+    query, seen = _model_query({"claude-opus-5-5": [_not_found("claude-opus-5-5")]})
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run_chain(query, models=["claude-opus-5-5"])
+    assert seen == ["claude-opus-5-5"]
+
+
+def test_every_fallback_unserved_degrades_to_primary_retries(_no_outage_and_no_sleep):
+    query, seen = _model_query(
+        {
+            "claude-opus-5-5": [_PROD_503, _Result("ok")],
+            **{m: [_not_found(m)] for m in _CHAIN[1:]},
+        }
+    )
+    assert _run_chain(query) == "ok"
+    assert seen == [*_CHAIN, "claude-opus-5-5"]
+    assert len(_no_outage_and_no_sleep) == 1
+
+
+def test_404_that_does_not_name_a_model_is_not_a_skip():
+    other_404 = (_Result("API Error: 404 page not found", is_error=True), _CLI_EXIT)
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [other_404]})
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run_chain(query)
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+
+
+def test_non_transient_error_on_a_fallback_is_not_retried():
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("Reached max budget", is_error=True)]})
+    assert _run_chain(query) == "Reached max budget"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+
+
+def test_with_model_copies_real_agent_options():
+    sdk = pytest.importorskip("claude_agent_sdk")
+    hooks = {"PreToolUse": []}
+    options = sdk.ClaudeAgentOptions(model="claude-opus-5-5", env={"A": "1"}, hooks=hooks, max_turns=60)
+    copy = claude_sandbox._with_model(options, "claude-opus-5")
+    assert copy.model == "claude-opus-5" and options.model == "claude-opus-5-5"
+    assert copy.env == {"A": "1"} and copy.hooks is hooks and copy.max_turns == 60
+
+
+def test_review_models_order_and_overrides(monkeypatch):
+    defaults = ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8")
+    monkeypatch.delenv("LLM_REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("LLM_REVIEW_FALLBACK_MODELS", raising=False)
+    assert review_models("LLM_REVIEW_MODEL", "claude-opus-5-5", "LLM_REVIEW_FALLBACK_MODELS", defaults) == list(defaults)
+
+    monkeypatch.setenv("LLM_REVIEW_MODEL", "claude-opus-4-8")
+    assert review_models("LLM_REVIEW_MODEL", "claude-opus-5-5", "LLM_REVIEW_FALLBACK_MODELS", defaults) == [
+        "claude-opus-4-8",
+        "claude-opus-5-5",
+        "claude-opus-5",
+    ]
+
+    monkeypatch.setenv("LLM_REVIEW_FALLBACK_MODELS", " a , ,b,a")
+    assert review_models("LLM_REVIEW_MODEL", "x", "LLM_REVIEW_FALLBACK_MODELS", defaults) == ["claude-opus-4-8", "a", "b"]
+
+    monkeypatch.setenv("LLM_REVIEW_FALLBACK_MODELS", "none")
+    assert review_models("LLM_REVIEW_MODEL", "x", "LLM_REVIEW_FALLBACK_MODELS", defaults) == ["claude-opus-4-8"]
+
+
+def test_no_new_pass_after_the_retry_deadline(monkeypatch, _no_outage_and_no_sleep):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(claude_sandbox.time, "monotonic", lambda: clock["t"])
+
+    def slow_503():
+        clock["t"] += 400  # each attempt fails ~7 min in
+        return _PROD_503
+
+    calls: list[str] = []
+
+    async def query(prompt, options):
+        calls.append(options.model)
+        message, exc = slow_503()
+        yield message
+        raise exc
+
+    with pytest.raises(TransientReviewError):
+        _run_chain(query, models=_CHAIN[:2])
+    assert len(calls) == 4  # two passes: 1600 s > the 1200 s deadline before the third
+    assert len(_no_outage_and_no_sleep) == 1
+
+
+def test_unserved_model_is_tried_again_after_its_ttl(monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(claude_sandbox.time, "monotonic", lambda: clock["t"])
+    query, seen = _model_query(
+        {"claude-opus-5-5": [_not_found("claude-opus-5-5"), _Result("back")], "claude-opus-5": [_Result("a"), _Result("b")]}
+    )
+    assert _run_chain(query, models=_CHAIN[:2]) == "a"
+    assert _run_chain(query, models=_CHAIN[:2]) == "b"
+    clock["t"] += claude_sandbox.UNSERVED_MODEL_TTL_S + 1
+    assert _run_chain(query, models=_CHAIN[:2]) == "back"
+    assert seen == ["claude-opus-5-5", "claude-opus-5", "claude-opus-5", "claude-opus-5-5"]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("API Error: 404 not_found_error: model: claude-opus-5", True),
+        ('API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: x"}}', True),
+        ("The model could not complete: file not found", False),
+        ("API Error: 404 page not found", False),
+    ],
+)
+def test_is_unknown_model_error(text: str, expected: bool):
+    assert claude_sandbox.is_unknown_model_error(text) is expected

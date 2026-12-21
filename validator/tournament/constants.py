@@ -142,7 +142,10 @@ CLAUDE_REPO_DIFF_MAX_BUDGET_USD = 2
 CLAUDE_REPO_DIFF_MAX_FOCUS_FILES = 180
 
 TOURN_DEDUP_ENABLED = True
-TOURN_DEDUP_CLAUDE_MODEL = "claude-opus-4-8"  # env override: LLM_REVIEW_MODEL
+TOURN_DEDUP_CLAUDE_MODEL = "claude-opus-5-5"  # env override: LLM_REVIEW_MODEL
+# Tried in order when the review model keeps answering with a transient error (503 routing_unavailable, 529, ...).
+# env override: LLM_REVIEW_FALLBACK_MODELS (comma-separated; "none" turns fallback off)
+TOURN_REVIEW_FALLBACK_MODELS = ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7")
 TOURN_DEDUP_CLAUDE_MAX_TURNS = 60
 TOURN_DEDUP_CLAUDE_MAX_BUDGET_USD = 15
 TOURN_DEDUP_CONCURRENCY = 8
