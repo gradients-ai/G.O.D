@@ -50,9 +50,16 @@ def parse_xids(text: str) -> list[tuple[str, int]]:
     return found
 
 
-def fabric_manager_is_down(load_state: str, active_state: str) -> bool:
-    """True only when the unit is installed and not active. A missing unit is a non-NVSwitch box."""
+def fabric_manager_is_down(load_state: str, active_state: str, fabric_ok: bool | None = None) -> bool:
+    """True only when the unit is installed, not active, and the GPUs do not report a healthy fabric.
+
+    A missing unit is a non-NVSwitch box. `fabric_ok` is True when every GPU reports its fabric
+    registration as completed: then the unit is not needed (e.g. 4-GPU boards with direct NVLink
+    that ship the package disabled). None means the GPUs could not say, so the unit state decides.
+    """
     if load_state.strip() == "not-found":
+        return False
+    if fabric_ok is True:
         return False
     return active_state.strip() != "active"
 

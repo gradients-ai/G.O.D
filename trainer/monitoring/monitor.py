@@ -193,6 +193,22 @@ def _fabric_manager_state() -> tuple[str, str]:
     return load, active
 
 
+def _gpu_fabric_ok(count: int) -> bool | None:
+    """True when every GPU reports fabric state completed with success, False if any does not, None if unknown."""
+    get_info = getattr(pynvml, "nvmlDeviceGetGpuFabricInfo", None)
+    completed = getattr(pynvml, "NVML_GPU_FABRIC_STATE_COMPLETED", None)
+    if get_info is None or completed is None or count <= 0:
+        return None
+    try:
+        for i in range(count):
+            info = get_info(pynvml.nvmlDeviceGetHandleByIndex(i))
+            if info.state != completed or info.status != pynvml.NVML_SUCCESS:
+                return False
+    except pynvml.NVMLError:
+        return None
+    return True
+
+
 def _recent_xid_lines() -> list[str]:
     try:
         proc = subprocess.run(
@@ -349,7 +365,9 @@ def main() -> None:
                         logger.info(f"gpu_health_observation gpu={report.gpu_index} dcgm_warning={summary}")
 
             load_state, active_state = _fabric_manager_state()
-            if fabric_manager_is_down(load_state, active_state):
+            if fabric_manager_is_down(load_state, active_state) and fabric_manager_is_down(
+                load_state, active_state, _gpu_fabric_ok(count)
+            ):
                 detail = f"nvidia-fabricmanager is {active_state}"
                 for i in range(count):
                     _announce(client, webhook, host, i, "fabric", detail, jobs_on_gpu(i))

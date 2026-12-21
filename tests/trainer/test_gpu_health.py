@@ -60,6 +60,13 @@ def test_fabric_manager_only_when_the_unit_exists():
     assert fabric_manager_is_down("loaded", "inactive") is True
 
 
+def test_fabric_manager_inactive_is_fine_when_gpus_report_fabric_completed():
+    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=True) is False
+    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=False) is True
+    assert fabric_manager_is_down("loaded", "inactive", fabric_ok=None) is True
+    assert fabric_manager_is_down("not-found", "inactive", fabric_ok=False) is False
+
+
 def test_xid_pci_from_nvml_and_the_kernel_log_match():
     assert normalize_pci("00000000:81:00.0") == normalize_pci("0000:81:00")
     text = "NVRM: Xid (PCI:0000:81:00): 79, GPU has fallen off the bus."
