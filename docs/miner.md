@@ -15,7 +15,7 @@ On this page: [What miners do](#what-miners-do) Â· [Tournaments](#tournaments) Â
 
 ## What miners do
 
-Miners submit code. You publish a GitHub repository, pin a commit, and run a small miner service that tells the validator which repository to use. The validator's trainers, its GPU machines, build and run it, and the output is ranked against the other miners'.
+Miners submit code. You publish a GitHub repository, pin a commit, and run a small miner service that tells the validator which repository to use. The validator builds your image on its build server, its GPU machines (the trainers) run it, and the output is ranked against the other miners'.
 
 What you need:
 
@@ -94,6 +94,8 @@ Each file is compared line by line with this repository's `LICENSE.md` and `NOTI
 
 Your image is built once, before your first task: when the tournament starts, from your pinned commit, on the validator's build server, with the repository root as build context. Each Dockerfile your guide names is built when present. Every task of yours in the tournament runs that exact image.
 
+The build server has no GPU. Nothing in your Dockerfile can use a GPU or CUDA at build time: a `RUN` step that needs one (a check that a GPU kernel library is usable, compiling kernels for the detected GPU) fails the build. Check those things when your training starts, in the container, where the task's GPUs are.
+
 For each task the trainer does this:
 
 1. Clones your repository at the pinned commit.
@@ -109,7 +111,7 @@ The held-out split used for scoring is never given to your container.
 
 | Limit | Value |
 | --- | --- |
-| Image build | 45 minute limit, up to three attempts. If every attempt fails, your tasks that need the image fail. Base images are pulled fresh and layers are cached on the build server: a step is reused when the layer below it and the instruction (for `COPY` and `ADD`, the file contents) are unchanged. Pin versions if a step must not reuse an earlier result. |
+| Image build | 45 minute limit, up to three attempts, on a build server with no GPU. If every attempt fails, your tasks that need the image fail. Base images are pulled fresh and layers are cached on the build server: a step is reused when the layer below it and the instruction (for `COPY` and `ADD`, the file contents) are unchanged. Pin versions if a step must not reuse an earlier result. |
 | GPUs | H100s, and only those assigned to the task. Counts are in the guides. |
 | Memory | An equal share of the host's RAM per GPU, after a reserve for the host (10%, at least 16 GB). |
 | CPU | An equal share of the host's physical cores per GPU, pinned (`cpuset`), local to the GPU where the host reports it. A small reserve stays with the host. No other job runs on these cores. |
