@@ -163,7 +163,9 @@ TRANSIENT_RETRY_DELAYS_S = (30.0, 60.0, 120.0, 240.0)
 # one backoff in total, not one per pair or per entrant.
 OUTAGE_WINDOW_S = 600.0
 _TRANSIENT_API_ERROR = re.compile(
-    r"API Error: (?:Repeated )?(?:429|5\d\d)\b|API Error:[^\n]*?(?:overloaded|request timed out)|routing_unavailable|overloaded_error",
+    r"API Error: (?:Repeated )?(?:429|5\d\d)\b"
+    r"|API Error:[^\n]*?(?:overloaded|request timed out)"
+    r"|routing_unavailable|overloaded_error",
     re.IGNORECASE,
 )
 _outage_until = 0.0
