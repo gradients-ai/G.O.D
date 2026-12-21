@@ -55,6 +55,15 @@ class TrainingStatus(str, Enum):
     FAILURE = "failure"
 
 
+class TrainingRowAge(BaseModel):
+    """One training row of a task: its status and how many seconds ago it last changed (the database clock)."""
+
+    hotkey: str
+    status: TrainingStatus
+    seconds_since_update: float
+    trainer_ip: str | None = None
+
+
 class RoundStatus(str, Enum):
     PENDING = "pending"
     ACTIVE = "active"

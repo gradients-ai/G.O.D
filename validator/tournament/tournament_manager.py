@@ -69,6 +69,7 @@ from validator.tournament import constants as t_cst
 from validator.tournament.benchmark_utils import create_benchmark_tasks_for_tournament_winner
 from validator.tournament.boss_head_to_heads import record_boss_head_to_heads
 from validator.tournament.boss_rank_shares import boss_rank_comparisons
+from validator.tournament.boss_round_cancel import cancel_boss_round_tasks
 from validator.tournament.boss_round_order import BossRoundTurn
 from validator.tournament.challenger_code_review import evaluate_round2_code_reviews
 from validator.tournament.challenger_code_review import resolve_stored_boss_code_review
@@ -2530,9 +2531,11 @@ async def _close_boss_round_early(round_data: TournamentRoundData, config: Confi
 
     Every unstarted task is set to SUCCESS, unplayed, in one statement that applies only from a status before training
     starts (UNSTARTED_TASK_STATUSES) and while none of its training rows has left pending (task_sql.close_unstarted_task),
-    so a task that moved on or was dispatched meanwhile is left alone and rechecked. Nothing is deleted:
+    so a task that moved on or was dispatched meanwhile is left alone and rechecked. A task still training is cancelled
+    first (boss_round_cancel.cancel_boss_round_tasks: closed like an unstarted one, its runs stopped on the trainers), and
+    the round is rechecked next cycle. Nothing is deleted:
     its rows stay pending and are never fetched (tournament_sql.get_tournament_training_tasks), and the head-to-heads leave
-    it out (round_results.challenger_head_to_heads). A task already in flight keeps running and is scored as usual; its
+    it out (round_results.challenger_head_to_heads). A task already past training is evaluated and scored as usual; its
     result cannot bring the crown back. Returns True when the round is complete after that: nothing is in flight. The close
     waits while the boss's own run on a text seed (made at tournament start) is not trained and evaluated, so its output can
     still be carried forward. Any other round is left alone (False).
@@ -2547,6 +2550,23 @@ async def _close_boss_round_early(round_data: TournamentRoundData, config: Confi
     if turn is None:
         return False
     await _alert_if_boss_round_stalled(round_data, turn, config)
+    if turn.cancels_early:
+        for task in turn.cancels_early:
+            if await boss_run_made_upfront(task.task_id, config.psql_db) and not await _boss_upfront_run_settled(
+                task.task_id, config.psql_db
+            ):
+                logger.info(
+                    f"Boss round {round_data.round_id}: the boss's own run on seed task {task.task_id} is not trained and "
+                    f"evaluated yet; the task is cancelled once it is, so its output can still be carried forward"
+                )
+                return False
+        cancelled = await cancel_boss_round_tasks(turn, config)
+        logger.info(
+            f"Boss round {round_data.round_id}: the challenger cannot be crowned ({turn.crown_reason}); cancelled the "
+            f"task(s) still training {cancelled}"
+        )
+        # Rechecked next cycle with the cancelled tasks read as unplayed.
+        return False
     if not turn.closes_early:
         return False
     unstarted = [task.task_id for task in turn.unstarted]
@@ -2571,9 +2591,10 @@ async def _close_boss_round_early(round_data: TournamentRoundData, config: Confi
 
 
 async def _alert_if_boss_round_stalled(round_data: TournamentRoundData, turn: BossRoundTurn, config: Config) -> None:
-    """Alert once per round when a boss round has had nothing in flight for BOSS_ROUND_STALL_ALERT_SECONDS because a task
-    still in prep keeps it from releasing the next one (BossRoundTurn.stalled_on), naming the task(s) and their status. The
-    wait is measured from the first time this process saw the round stalled; it changes nothing."""
+    """Alert once per round when a boss round has had no task blocking (nothing training) for
+    BOSS_ROUND_STALL_ALERT_SECONDS because a task still in prep keeps it from releasing the next one
+    (BossRoundTurn.stalled_on), naming the task(s) and their status. The wait is measured from the first time this process
+    saw the round stalled; it changes nothing."""
     stalled_on = turn.stalled_on
     if not stalled_on:
         _BOSS_ROUND_STALLED_SINCE.pop(round_data.round_id, None)
@@ -2582,7 +2603,7 @@ async def _alert_if_boss_round_stalled(round_data: TournamentRoundData, turn: Bo
     if time.monotonic() - since < t_cst.BOSS_ROUND_STALL_ALERT_SECONDS:
         return
     blocking = ", ".join(f"{task.task_id} ({task.task_type.value}, {task.status.value})" for task in stalled_on)
-    logger.warning(f"Boss round {round_data.round_id}: nothing in flight; waiting for the prep of {blocking}")
+    logger.warning(f"Boss round {round_data.round_id}: nothing training; waiting for the prep of {blocking}")
     await _alert_once(
         round_data.round_id,
         _BOSS_ROUND_STALL_ALERTED,

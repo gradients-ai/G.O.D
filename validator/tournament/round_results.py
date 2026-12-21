@@ -34,6 +34,7 @@ from validator.db.sql.tournaments import get_tournament_group_members
 from validator.db.sql.tournaments import get_tournament_pairs
 from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
+from validator.db.sql.tournaments import get_training_row_ages_for_task
 from validator.db.sql.tournaments import get_training_status_for_task
 from validator.db.sql.tournaments import get_training_status_for_task_and_hotkeys
 from validator.db.sql.tournaments import is_planned_image_tournament
@@ -1407,6 +1408,26 @@ def _played(runs: dict[str, str]) -> bool:
     return any(status != TrainingStatus.PENDING.value for status in runs.values())
 
 
+_TRAINING_OVER_STATUSES = (TrainingStatus.SUCCESS, TrainingStatus.FAILURE)
+
+
+async def _training_progress(task_id: str, psql_db: PSQLDB) -> tuple[bool, bool]:
+    """(training_over, eval_released) of a boss-round task: every player's run has ended, and
+    BOSS_ROUND_EVAL_RELEASE_SECONDS have passed since the last one did, unless so many failed that the task waits for a
+    review of its failed trainings (exceeds_failure_threshold): that one is not being evaluated and keeps blocking. The
+    boss's run on a text seed, made at tournament start, is left out."""
+    all_rows = await get_training_row_ages_for_task(task_id, psql_db)
+    rows = all_rows
+    if await boss_run_made_upfront(task_id, psql_db):
+        rows = [row for row in rows if row.hotkey != EMISSION_BURN_HOTKEY]
+    if not rows or any(row.status not in _TRAINING_OVER_STATUSES for row in rows):
+        return False, False
+    if exceeds_failure_threshold({row.hotkey: row.status.value for row in all_rows}):
+        return True, False
+    since_last_ended = min(row.seconds_since_update for row in rows)
+    return True, since_last_ended >= t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS
+
+
 def _known_gpu_cost(task_object: AnyTypeTask) -> tuple[GpuRequirement | None, float | None]:
     """A task's GPU requirement and training hours once its prep is done (get_task_gpu_requirement, as the scheduler
     dispatches it); None for both before."""
@@ -1436,9 +1457,9 @@ async def boss_round_turn(
 ) -> BossRoundTurn | None:
     """Where a boss round stands (boss_round_order.BossRoundTurn); None when it has no challenger.
 
-    A task is scored as boss_round_task_scored reads it and started as boss_round_task_played does. Its GPU cost is known
-    once its prep is done. The crown verdict is read only while a task is unstarted: that is when the round decides whether
-    to play on.
+    A task is scored as boss_round_task_scored reads it and started as boss_round_task_played does; training_over and
+    eval_released as _training_progress reads them. Its GPU cost is known once its prep is done. The crown verdict is read
+    only while a task is unstarted or still training: that is when the round decides whether to play on.
     """
     round_tasks = await get_tournament_tasks(boss_round.round_id, psql_db)
     challenger = await _boss_round_challenger(boss_round, round_tasks, psql_db)
@@ -1458,20 +1479,24 @@ async def boss_round_turn(
             scored.append(round_task)
         gpu_requirement, hours = _known_gpu_cost(task_object)
         runs = await _boss_round_runs(task_id, psql_db)
+        started = not is_scored and _played(runs)
+        training_over, eval_released = await _training_progress(task_id, psql_db) if started else (False, False)
         tasks.append(
             BossRoundTask(
                 task_id=task_id,
                 task_type=task_object.task_type,
                 status=TaskStatus(task_object.status),
                 scored=is_scored,
-                started=not is_scored and _played(runs),
+                started=started,
+                training_over=training_over,
+                eval_released=eval_released,
                 runs=max(len(runs), 1),
                 gpu_requirement=gpu_requirement,
                 hours_to_complete=hours,
             )
         )
     turn = BossRoundTurn(round_id=boss_round.round_id, tasks=tasks)
-    if not turn.unstarted:
+    if not turn.unstarted and not turn.still_training:
         return turn
     verdict = await _boss_round_crown_verdict(tournament, challenger, boss_round.round_id, scored, psql_db)
     return turn.model_copy(update={"can_still_be_crowned": verdict.can_still_be_crowned, "crown_reason": verdict.reason})

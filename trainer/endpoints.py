@@ -8,9 +8,11 @@ from fastapi.responses import JSONResponse
 from core.models.payload_models import ModelPrepJob
 from core.models.payload_models import ModelPrepRequest
 from core.models.payload_models import ModelPrepResponse
+from core.models.payload_models import TrainerCancelRequest
 from core.models.payload_models import TrainerJob
 from core.models.payload_models import TrainerProxyRequest
 from core.models.payload_models import TrainerTaskLog
+from core.models.task_models import TaskStatus
 from core.models.trainer_contract_models import GPUInfo
 from trainer import constants as cst
 from trainer.auth import verify_orchestrator_ip
@@ -29,10 +31,12 @@ from trainer.job_state import get_task
 from trainer.job_state import load_task_history
 from trainer.job_state import log_task
 from trainer.monitoring.blacklist import blacklisted_gpu_ids
+from trainer.monitoring.fault import stop_training
 from trainer.path_names import is_plain_path_component
 from trainer.runtime import run_model_prep_container
 from trainer.runtime import start_training_task
 from trainer.telemetry import logger
+from validator.infrastructure.service_constants import CANCEL_TRAINING_ENDPOINT
 from validator.infrastructure.service_constants import GET_GPU_AVAILABILITY_ENDPOINT
 from validator.infrastructure.service_constants import GET_RECENT_TASKS_ENDPOINT
 from validator.infrastructure.service_constants import MODEL_PREP_ENDPOINT
@@ -207,6 +211,21 @@ async def get_recent_tasks_list(hours: int) -> list[TrainerJob]:
     return [_without_pending_decode(task) for task in tasks]
 
 
+CANCELLED_BY_VALIDATOR_MARKER = "[CANCELLED_BY_VALIDATOR]"
+
+
+async def cancel_training(req: TrainerCancelRequest) -> JSONResponse:
+    """Stop a running training the validator no longer needs: kill its container and mark it failed, freeing its GPUs.
+    ``cancelled`` is False when no such training is running (unknown, or already finished)."""
+    load_task_history()
+    job = get_task(req.task_id, req.hotkey)
+    if not isinstance(job, TrainerTaskLog) or job.status != TaskStatus.TRAINING:
+        return JSONResponse(content={"cancelled": False})
+    await stop_training(job, f"{CANCELLED_BY_VALIDATOR_MARKER} {req.reason}")
+    logger.info(f"Cancelled training {req.task_id} hotkey {req.hotkey}: {req.reason}")
+    return JSONResponse(content={"cancelled": True})
+
+
 def factory_router() -> APIRouter:
     router = APIRouter(tags=["Proxy Trainer"])
     router.add_api_route(
@@ -220,6 +239,9 @@ def factory_router() -> APIRouter:
     )
     router.add_api_route(
         GET_RECENT_TASKS_ENDPOINT, get_recent_tasks_list, methods=["GET"], dependencies=[Depends(verify_orchestrator_ip)]
+    )
+    router.add_api_route(
+        CANCEL_TRAINING_ENDPOINT, cancel_training, methods=["POST"], dependencies=[Depends(verify_orchestrator_ip)]
     )
     router.add_api_route(TASK_DETAILS_ENDPOINT, get_task_details, methods=["GET"], dependencies=[Depends(verify_orchestrator_ip)])
     router.add_api_route(

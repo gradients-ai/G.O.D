@@ -51,6 +51,7 @@ MODEL_PREP_STATUS_ENDPOINT = "/v1/trainer/model_prep/{task_id}"
 GET_GPU_AVAILABILITY_ENDPOINT = "/v1/trainer/get_gpu_availability"
 TASK_DETAILS_ENDPOINT = "/v1/trainer/{task_id}"
 GET_RECENT_TASKS_ENDPOINT = "/v1/trainer/get_recent_tasks"
+CANCEL_TRAINING_ENDPOINT = "/v1/trainer/cancel_training"
 # Header carrying the shared TRAINER_API_KEY on every validator -> trainer request.
 TRAINER_AUTH_HEADER = "X-Trainer-Auth"
 

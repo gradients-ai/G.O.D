@@ -13,13 +13,13 @@ The service that takes jobs from the validator, clones miner repositories, pulls
 | `dataset_adapters.py` | Column adapters for text datasets. |
 | `diffusion_dataset.py` | Arranges image datasets for diffusion training. |
 | `auth.py` | Access check on every route: source IP in `ORCHESTRATOR_IPS` and the `X-Trainer-Auth` header equal to `TRAINER_API_KEY`. Both required. |
-| `endpoints.py` | API routes the validator calls. |
+| `endpoints.py` | API routes the validator calls, including `POST /v1/trainer/cancel_training`, which stops a running training the validator no longer needs (a boss-round task cancelled once the crown is out of reach). |
 | `host.py` | GPU inspection, repository cloning and Docker host helpers. |
 | `host_resources.py` | Splits the host's cores and RAM into one equal share per GPU; every job container gets its GPUs' shares. |
 | `job_state.py` | Persisted job and model-prep state (`task_history.json`). |
 | `model_artifacts.py` | Anonymous model directory names and identity scrubbing. |
 | `model_prep/` | Model preparation and baseline statistics. |
-| `monitoring/` | GPU monitor started with the trainer. `monitor.py` posts Discord alerts, fails trainings on the bad GPU and withdraws that GPU. `blacklist.py` keeps withdrawn GPUs out for the life of the process. `fault.py` stops their containers. `health.py` is the NVML ECC, NVLink and Xid fallback. `dcgm.py` parses `dcgmi health` after `ops/trainer_ops/install_dcgm.sh` installs DCGM. `throttle.py` holds the clock-throttle rules. |
+| `monitoring/` | GPU monitor started with the trainer. `monitor.py` posts Discord alerts, fails trainings on the bad GPU and withdraws that GPU. `blacklist.py` keeps withdrawn GPUs out for the life of the process. `fault.py` stops their containers (and the containers of trainings the validator cancels). `health.py` is the NVML ECC, NVLink and Xid fallback. `dcgm.py` parses `dcgmi health` after `ops/trainer_ops/install_dcgm.sh` installs DCGM. `throttle.py` holds the clock-throttle rules. |
 | `output_reclaim.py` | Gives a finished job's output directory to the trainer user before it is checked. |
 | `job_checkpoints.py` | Each job's own directory on the checkpoints volume, the only part of it the job's containers mount. |
 | `path_names.py` | The check that a task id or hotkey is one plain directory name. |

@@ -18,6 +18,7 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.db.sql import tasks as task_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.tournament import boss_round_cancel
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
 from validator.tournament.boss_round_order import ActiveTournament
@@ -27,6 +28,7 @@ from validator.tournament.boss_round_order import ExtraReleaseContext
 from validator.tournament.boss_round_order import allows_extra_release
 from validator.tournament.boss_round_order import play_order
 from validator.tournament.boss_round_order import released_task_ids
+from validator.tournament.boss_round_order import wants_extra_release
 from validator.tournament.crown import HeadToHead
 from validator.tournament.models import GpuRequirement
 from validator.tournament.models import HeadToHeadOutcome
@@ -36,6 +38,7 @@ from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentType
+from validator.tournament.models import TrainingRowAge
 from validator.tournament.models import TrainingStatus
 
 
@@ -53,6 +56,8 @@ def _task(task_id: str, task_type=TaskType.DPOTASK, gpus: int = 1, hours: float 
         status=TaskStatus.TRAINING if hours is not None else TaskStatus.PREPARING_DATA,
         scored=flags.get("scored", False),
         started=flags.get("started", False),
+        training_over=flags.get("training_over", False) or flags.get("eval_released", False),
+        eval_released=flags.get("eval_released", False),
         gpu_requirement=GPUS[gpus] if hours is not None else None,
         hours_to_complete=hours,
     )
@@ -111,6 +116,46 @@ class TestWhatIsReleased:
 
     def test_every_task_scored_closes_nothing(self):
         assert not _turn(_task("a", scored=True), possible=None).closes_early
+
+
+class TestALongEvaluation:
+    def test_a_task_evaluated_past_the_release_time_lets_the_next_one_go(self):
+        turn = _turn(_task("a", started=True, eval_released=True), _task("b", hours=2.0), _task("c", hours=3.0))
+
+        assert turn.blocking == [] and [task.task_id for task in turn.in_flight] == ["a"]
+        assert released_task_ids(turn) == {"a", "b"}
+        assert not wants_extra_release(turn)
+
+    def test_a_task_trained_but_not_yet_past_the_release_time_still_blocks(self):
+        turn = _turn(_task("a", started=True, training_over=True), _task("b", hours=2.0))
+
+        assert released_task_ids(turn) == {"a"}
+
+    def test_the_task_released_next_blocks_the_one_after_it(self):
+        turn = _turn(_task("a", started=True, eval_released=True), _task("b", hours=2.0, started=True), _task("c", hours=3.0))
+
+        assert released_task_ids(turn) == {"a", "b"}
+
+    def test_nothing_new_is_released_once_the_crown_is_out_of_reach(self):
+        turn = _turn(_task("a", started=True, eval_released=True), _task("b", hours=2.0), possible=False)
+
+        assert released_task_ids(turn) == {"a"}
+
+
+class TestWhatIsCancelled:
+    def test_an_impossible_crown_cancels_the_tasks_still_training_only(self):
+        turn = _turn(
+            _task("a", started=True, eval_released=True),
+            _task("b", started=True, training_over=True),
+            _task("c", started=True),
+            possible=False,
+        )
+
+        assert [task.task_id for task in turn.cancels_early] == ["c"]
+
+    def test_a_possible_or_unread_crown_cancels_nothing(self):
+        assert _turn(_task("a", started=True)).cancels_early == []
+        assert _turn(_task("a", started=True), possible=None).cancels_early == []
 
 
 class TestWhatStallsARound:
@@ -225,6 +270,10 @@ class Round:
     outcomes: dict[str, HeadToHeadOutcome] = field(default_factory=dict)
     boss_entry_failed: set[str] = field(default_factory=set)
     closed: list[str] = field(default_factory=list)
+    # Seconds since each task's training rows last changed; 0 (just now) unless a test sets it.
+    ages: dict[str, float] = field(default_factory=dict)
+    cancelled: list[str] = field(default_factory=list)
+    trainer_cancels: list[tuple[str, str]] = field(default_factory=list)
 
     def in_order(self) -> list[SimpleNamespace]:
         return sorted(self.tasks, key=lambda task: task.hours_to_complete * task.gpus)
@@ -237,6 +286,12 @@ class Round:
 
     def start(self, task: SimpleNamespace) -> None:
         self.rows[task.task_id][CHALLENGER] = TrainingStatus.TRAINING.value
+
+    def trained(self, task: SimpleNamespace, seconds_ago: float) -> None:
+        """Both players' training is over, the last one ``seconds_ago``; the task is being evaluated."""
+        task.status = TaskStatus.EVALUATING
+        self.rows[task.task_id] = {BOSS: TrainingStatus.SUCCESS.value, CHALLENGER: TrainingStatus.SUCCESS.value}
+        self.ages[task.task_id] = seconds_ago
 
     async def held(self, task: SimpleNamespace, hotkey: str, hold=None) -> bool:
         row = SimpleNamespace(task=SimpleNamespace(task_id=task.task_id, task_type=task.task_type, status=task.status))
@@ -311,6 +366,35 @@ def boss_round(request, monkeypatch) -> Round:
     async def statuses(task_id, _db):
         return dict(state.rows[str(task_id)])
 
+    async def training_rows(task_id, _db):
+        return [
+            TrainingRowAge(
+                hotkey=hotkey,
+                status=TrainingStatus(status),
+                seconds_since_update=state.ages.get(str(task_id), 0.0),
+                trainer_ip="1.2.3.4",
+            )
+            for hotkey, status in state.rows[str(task_id)].items()
+        ]
+
+    async def close_cancelled(task_id, ignored_hotkey, _db):
+        task = tasks[str(task_id)]
+        if task.status != TaskStatus.TRAINING:
+            return None
+        task.status = TaskStatus.SUCCESS
+        running = []
+        for hotkey, status in state.rows[str(task_id)].items():
+            if hotkey != ignored_hotkey:
+                if status == TrainingStatus.TRAINING.value:
+                    running.append((hotkey, "1.2.3.4"))
+                state.rows[str(task_id)][hotkey] = TrainingStatus.PENDING.value
+        state.cancelled.append(str(task_id))
+        return running
+
+    async def trainer_cancel(_ip, task_id, hotkey, _reason):
+        state.trainer_cancels.append((task_id, hotkey))
+        return True
+
     async def evaluation_rows(task_id, _db):
         return [{"hotkey": BOSS, "evaluation_status": "success"}]
 
@@ -325,6 +409,7 @@ def boss_round(request, monkeypatch) -> Round:
         ("get_tournament_pairs", AsyncMock(return_value=[SimpleNamespace(hotkey1=CHALLENGER, hotkey2=BOSS)])),
         ("get_task", AsyncMock(side_effect=lambda task_id, _db: tasks.get(str(task_id)))),
         ("get_training_status_for_task", statuses),
+        ("get_training_row_ages_for_task", training_rows),
         ("get_seed_task_by_task_id", seed_of),
         ("boss_side_seed_failure", AsyncMock(return_value=None)),
         ("boss_compression_entry_failed", AsyncMock(side_effect=lambda task_id, _db: str(task_id) in state.boss_entry_failed)),
@@ -336,6 +421,9 @@ def boss_round(request, monkeypatch) -> Round:
     ]:
         monkeypatch.setattr(rr, name, fake)
     monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
+    monkeypatch.setattr(task_sql, "close_cancelled_task", close_cancelled)
+    monkeypatch.setattr(boss_round_cancel, "cancel_trainer_run", trainer_cancel)
+    monkeypatch.setattr(boss_round_cancel.gpu_cost_sql, "finish_cost_run", AsyncMock())
     monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
     monkeypatch.setattr(tm, "get_training_status_for_task", statuses)
     monkeypatch.setattr(
@@ -374,6 +462,29 @@ class TestEachBossRoundPlaysOneTaskAtATime:
             boss_round.play(task)
         assert await boss_round.released() == []
 
+    async def test_the_next_task_is_released_once_an_evaluation_has_run_for_the_release_time(self, boss_round):
+        first, second, *_ = boss_round.in_order()
+        boss_round.start(first)
+        boss_round.trained(first, seconds_ago=t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS - 1)
+        assert await boss_round.released() == [first.task_id]
+
+        boss_round.ages[first.task_id] = t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS
+        assert await boss_round.released() == [first.task_id, second.task_id]
+
+    async def test_a_task_whose_trainings_mostly_failed_keeps_blocking(self, boss_round):
+        first, *_ = boss_round.in_order()
+        boss_round.trained(first, seconds_ago=10 * t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS)
+        boss_round.rows[first.task_id] = {BOSS: TrainingStatus.FAILURE.value, CHALLENGER: TrainingStatus.FAILURE.value}
+
+        assert await boss_round.released() == [first.task_id]  # waits for a review of its failed trainings
+
+    async def test_a_task_with_a_run_still_training_blocks_however_long_ago_another_ended(self, boss_round):
+        first, *_ = boss_round.in_order()
+        boss_round.rows[first.task_id] = {BOSS: TrainingStatus.SUCCESS.value, CHALLENGER: TrainingStatus.TRAINING.value}
+        boss_round.ages[first.task_id] = 10 * t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS
+
+        assert await boss_round.released() == [first.task_id]
+
     async def test_a_task_still_in_prep_holds_every_release(self, boss_round):
         boss_round.in_order()[-1].status = TaskStatus.PREPARING_DATA
 
@@ -408,15 +519,43 @@ class TestEachBossRoundStopsOnceTheBossIsSafe:
         assert boss_round.closed == []
         assert await boss_round.released() == [second.task_id]
 
-    async def test_a_task_in_flight_keeps_running_and_the_round_completes_once_it_is_scored(self, boss_round):
+    async def test_a_task_still_training_is_cancelled_and_the_round_completes(self, boss_round):
         first, second, *rest = boss_round.in_order()
         boss_round.play(first, HeadToHeadOutcome.BEYOND)
         boss_round.start(second)
 
-        assert not await boss_round.close()  # closed the rest; the round waits for the task in flight
+        assert not await boss_round.close()  # cancels the task still training; rechecked next cycle
+        assert boss_round.cancelled == [second.task_id]
+        assert boss_round.trainer_cancels == [(second.task_id, CHALLENGER)]
+        assert second.status == TaskStatus.SUCCESS
+        assert boss_round.rows[second.task_id][CHALLENGER] == TrainingStatus.PENDING.value
+
+        assert await boss_round.close()  # now read as unplayed: the rest is closed and the round is complete
         assert sorted(boss_round.closed) == sorted(task.task_id for task in rest)
-        assert second.status == TaskStatus.TRAINING
-        assert await boss_round.released() == [second.task_id]
+        assert await boss_round.released() == []
+
+    async def test_a_task_past_training_is_not_cancelled_and_the_round_waits_for_its_score(self, boss_round):
+        first, second, *rest = boss_round.in_order()
+        boss_round.play(first, HeadToHeadOutcome.BEYOND)
+        boss_round.trained(second, seconds_ago=0)
+
+        assert not await boss_round.close()  # closed the rest; the round waits for the evaluation in flight
+        assert boss_round.cancelled == []
+        assert sorted(boss_round.closed) == sorted(task.task_id for task in rest)
+        assert second.status == TaskStatus.EVALUATING
+
+    async def test_a_task_released_during_a_long_evaluation_is_cancelled_when_that_evaluation_ends_the_crown(
+        self, boss_round
+    ):
+        first, second, *_ = boss_round.in_order()
+        boss_round.trained(first, seconds_ago=t_cst.BOSS_ROUND_EVAL_RELEASE_SECONDS)
+        assert await boss_round.released() == [first.task_id, second.task_id]
+        boss_round.start(second)
+
+        boss_round.play(first, HeadToHeadOutcome.BEYOND)
+        assert not await boss_round.close()
+        assert boss_round.cancelled == [second.task_id]
+        assert boss_round.trainer_cancels == [(second.task_id, CHALLENGER)]
 
 
 class TestARoundThatCannotBeRead:
@@ -523,3 +662,46 @@ async def test_only_a_text_seeds_upfront_boss_run_does_not_count_as_played(monke
     monkeypatch.setattr(rr, "get_seed_task_by_task_id", AsyncMock(return_value=SimpleNamespace(role=role) if role else None))
 
     assert await rr.boss_round_task_played("t", None) == played
+
+
+class TestTheTrainerCancelCall:
+    async def test_an_unreachable_trainer_is_logged_not_raised(self, monkeypatch):
+        class Unreachable:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, *args, **kwargs):
+                raise boss_round_cancel.httpx.ConnectError("unreachable")
+
+        monkeypatch.setattr(boss_round_cancel.httpx, "AsyncClient", Unreachable)
+
+        assert not await boss_round_cancel.cancel_trainer_run("1.2.3.4", "t", "hk", "test")
+
+    async def test_the_trainer_answer_says_whether_a_run_was_stopped(self, monkeypatch):
+        posted = []
+
+        class Trainer:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, json):
+                posted.append((url, json))
+                request = boss_round_cancel.httpx.Request("POST", url)
+                return boss_round_cancel.httpx.Response(200, json={"cancelled": True}, request=request)
+
+        monkeypatch.setattr(boss_round_cancel.httpx, "AsyncClient", Trainer)
+
+        assert await boss_round_cancel.cancel_trainer_run("1.2.3.4", "t", "hk", "test")
+        assert posted == [("http://1.2.3.4:8001/v1/trainer/cancel_training", {"task_id": "t", "hotkey": "hk", "reason": "test"})]

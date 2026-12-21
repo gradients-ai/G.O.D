@@ -928,6 +928,65 @@ async def close_unstarted_task(task_id: UUID | str, ignored_hotkey: str | None, 
     return updated is not None
 
 
+async def close_cancelled_task(
+    task_id: UUID | str, ignored_hotkey: str | None, psql_db: PSQLDB
+) -> list[tuple[str, str | None]] | None:
+    """Close a boss-round task cancelled while it trained, so that it reads exactly like one nobody started. In one
+    transaction: set it to SUCCESS (only while it is TRAINING), put every training row, ``ignored_hotkey``'s aside, back to
+    pending without counting an attempt, and delete those hotkeys' evaluation rows, so no evaluation of it is picked up
+    again and the eval reconcile reaps any deployment still running for it.
+
+    Returns None when the task was not TRAINING (moved on meanwhile; nothing changed), else the (hotkey, trainer_ip) of
+    every row that was training when it was closed: those runs are to be stopped on their trainers."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            updated = await connection.fetchval(
+                f"""
+                UPDATE {cst.TASKS_TABLE}
+                SET {cst.STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+                WHERE {cst.TASK_ID} = $1 AND {cst.STATUS} = $3
+                RETURNING {cst.TASK_ID}
+                """,
+                UUID(str(task_id)),
+                TaskStatus.SUCCESS.value,
+                TaskStatus.TRAINING.value,
+            )
+            if updated is None:
+                return None
+            # Lock the rows first, so a dispatch write waiting on them is seen at its committed status.
+            before = await connection.fetch(
+                f"""
+                SELECT {cst.HOTKEY} AS hotkey, {cst.TRAINER_IP} AS trainer_ip, {cst.TRAINING_STATUS} AS status
+                FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
+                WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} IS DISTINCT FROM $2
+                FOR UPDATE
+                """,
+                UUID(str(task_id)),
+                ignored_hotkey,
+            )
+            await connection.execute(
+                f"""
+                UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
+                SET {cst.TRAINING_STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
+                WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} IS DISTINCT FROM $3
+                """,
+                UUID(str(task_id)),
+                TrainingStatus.PENDING.value,
+                ignored_hotkey,
+            )
+            await connection.execute(
+                f"""
+                DELETE FROM {cst.EVALUATIONS_TABLE}
+                WHERE {cst.TASK_ID} = $1 AND {cst.NETUID} = $2 AND {cst.HOTKEY} IS DISTINCT FROM $3
+                """,
+                UUID(str(task_id)),
+                NETUID,
+                ignored_hotkey,
+            )
+    return [(row["hotkey"], row["trainer_ip"]) for row in before if row["status"] == TrainingStatus.TRAINING.value]
+
+
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:
     _reject_quant_without_calibration(updated_task)
     existing_task = await get_task(updated_task.task_id, psql_db)

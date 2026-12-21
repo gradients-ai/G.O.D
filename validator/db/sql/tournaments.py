@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -45,6 +46,7 @@ from validator.tournament.models import TournamentTaskTraining
 from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainerInfo
 from validator.tournament.models import TrainingRepoInfo
+from validator.tournament.models import TrainingRowAge
 from validator.tournament.models import TrainingStatus
 
 
@@ -1558,8 +1560,15 @@ async def update_tournament_task_training_status(
     psql_db: PSQLDB,
     trainer_ip: str | None = None,
     count_attempt: bool | None = None,
-):
+    only_from: TrainingStatus | None = None,
+    unless_task_closed: bool = False,
+) -> bool:
     """Update the training status of a specific task-hotkey pair.
+
+    With ``only_from``, the row is updated only while its status is still that one: a caller that read the row earlier
+    never overwrites a change made since (a boss-round task cancelled while it trained, boss_round_cancel). With
+    ``unless_task_closed``, it is not updated once its task is SUCCESS (closed or cancelled meanwhile). Returns whether the
+    row was updated.
 
     n_training_attempts increases only when count_attempt is true. The default counts a move to
     TRAINING, which is the dstack path. The trainer orchestrator passes False while a run is still
@@ -1569,19 +1578,44 @@ async def update_tournament_task_training_status(
         if count_attempt is None:
             count_attempt = status == TrainingStatus.TRAINING
         increment_clause = f", {cst.N_TRAINING_ATTEMPTS} = {cst.N_TRAINING_ATTEMPTS} + 1" if count_attempt else ""
-        trainer_ip_clause = f", {cst.TRAINER_IP} = $4" if trainer_ip else ""
+        params = [task_id, hotkey, status]
+        trainer_ip_clause = ""
+        if trainer_ip:
+            params.append(trainer_ip)
+            trainer_ip_clause = f", {cst.TRAINER_IP} = ${len(params)}"
+        only_from_clause = ""
+        if only_from is not None:
+            params.append(only_from.value)
+            only_from_clause = f" AND {cst.TRAINING_STATUS} = ${len(params)}"
 
         query = f"""
             UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
             SET {cst.TRAINING_STATUS} = $3{increment_clause}{trainer_ip_clause}, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
-            WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} = $2
+            WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} = $2{only_from_clause}
         """
-
-        params = [task_id, hotkey, status]
-        if trainer_ip:
-            params.append(trainer_ip)
-        await connection.execute(query, *params)
-        logger.info(f"Marked task-hotkey pair ({task_id}, {hotkey}) as {status}")
+        async with connection.transaction():
+            if unless_task_closed:
+                # A share lock on the task waits for a cancel closing it (task_sql.close_cancelled_task) and then reads
+                # its committed status, so a run is never marked on a task closed meanwhile.
+                open_task = await connection.fetchval(
+                    f"""
+                    SELECT 1 FROM {cst.TASKS_TABLE}
+                    WHERE {cst.TASK_ID} = $1 AND {cst.STATUS} <> $2
+                    FOR SHARE
+                    """,
+                    UUID(str(task_id)),
+                    TaskStatus.SUCCESS.value,
+                )
+                if open_task is None:
+                    logger.info(f"Task-hotkey pair ({task_id}, {hotkey}) not marked as {status}: its task is closed")
+                    return False
+            result = await connection.execute(query, *params)
+        updated = result.split()[-1] != "0"
+        if updated:
+            logger.info(f"Marked task-hotkey pair ({task_id}, {hotkey}) as {status}")
+        else:
+            logger.info(f"Task-hotkey pair ({task_id}, {hotkey}) not marked as {status}: it changed meanwhile")
+        return updated
 
 
 async def update_dstack_runname(task_id: str, hotkey: str, runname: str, psql_db: PSQLDB):
@@ -1630,6 +1664,27 @@ async def get_training_status_for_task(task_id: str, psql_db: PSQLDB) -> dict[st
         """
         results = await connection.fetch(query, task_id)
         return {row[cst.HOTKEY]: row[cst.TRAINING_STATUS] for row in results}
+
+
+async def get_training_row_ages_for_task(task_id: str, psql_db: PSQLDB) -> list[TrainingRowAge]:
+    """Every training row of a task: its status, its trainer and how many seconds ago it last changed (database clock)."""
+    async with await psql_db.connection() as connection:
+        query = f"""
+            SELECT {cst.HOTKEY}, {cst.TRAINING_STATUS}, {cst.TRAINER_IP},
+                   EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - {cst.UPDATED_AT}))::float8 AS seconds_since_update
+            FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
+            WHERE {cst.TASK_ID} = $1
+        """
+        results = await connection.fetch(query, task_id)
+        return [
+            TrainingRowAge(
+                hotkey=row[cst.HOTKEY],
+                status=TrainingStatus(row[cst.TRAINING_STATUS]),
+                seconds_since_update=float(row["seconds_since_update"] or 0.0),
+                trainer_ip=row[cst.TRAINER_IP],
+            )
+            for row in results
+        ]
 
 
 async def get_tournament_training_repo_and_commit(
