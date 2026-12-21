@@ -29,11 +29,12 @@ import validator.tournament.constants as t_cst
 from core.git import sanitize_git_text
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
+from validator.infrastructure.claude_sandbox import LLM_REVIEW_FALLBACK_MODELS
 from validator.infrastructure.claude_sandbox import LLM_REVIEW_MODEL
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import llm_credentials_set
-from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import review_models
 from validator.infrastructure.claude_sandbox import run_review_query
 from validator.tournament.models import DedupCluster
 from validator.tournament.models import DedupResult
@@ -457,9 +458,12 @@ async def _judge_pair(cwd: Path, dir_a: str, dir_b: str, file_summary: str, runt
     prompt = config["user_prompt_template"].format(
         dir_a=dir_a, dir_b=dir_b, file_summary=file_summary, runtime_context=runtime_context
     )
+    models = review_models(
+        LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL, LLM_REVIEW_FALLBACK_MODELS, t_cst.TOURN_REVIEW_FALLBACK_MODELS
+    )
     options = ClaudeAgentOptions(
         cwd=str(cwd),
-        model=model_from_env(LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL),
+        model=models[0],
         max_turns=t_cst.TOURN_DEDUP_CLAUDE_MAX_TURNS,
         max_budget_usd=t_cst.TOURN_DEDUP_CLAUDE_MAX_BUDGET_USD,
         permission_mode="dontAsk",
@@ -473,7 +477,9 @@ async def _judge_pair(cwd: Path, dir_a: str, dir_b: str, file_summary: str, runt
 
     last_error: Exception | None = None
     for attempt in range(4):
-        result_text = await run_review_query(query, ResultMessage, prompt, options, label=f"dedup {dir_a[:8]} vs {dir_b[:8]}")
+        result_text = await run_review_query(
+            query, ResultMessage, prompt, options, label=f"dedup {dir_a[:8]} vs {dir_b[:8]}", models=models
+        )
         try:
             relationship, confidence, reason = _parse_verdict(result_text)
             return PairVerdict(

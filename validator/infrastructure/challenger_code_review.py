@@ -14,11 +14,12 @@ from core.logging import get_logger
 from core.models.image_models import IMAGE_SIBLING_CHECKPOINTS
 from core.models.tournament_models import TournamentType
 from validator.infrastructure.challenger_dependency_review import materialize_dependencies
+from validator.infrastructure.claude_sandbox import LLM_REVIEW_FALLBACK_MODELS
 from validator.infrastructure.claude_sandbox import LLM_REVIEW_MODEL
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import llm_credentials_set
-from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import review_models
 from validator.infrastructure.claude_sandbox import run_review_query
 from validator.infrastructure.repo_dedup import _sanitize_reason
 from validator.infrastructure.repo_dedup import _snapshot_god_source
@@ -100,9 +101,12 @@ async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[
         tournament_type=tournament_type,
         requested_datasets=", ".join(requested_datasets) if requested_datasets else "none",
     )
+    models = review_models(
+        LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL, LLM_REVIEW_FALLBACK_MODELS, t_cst.TOURN_REVIEW_FALLBACK_MODELS
+    )
     options = ClaudeAgentOptions(
         cwd=str(cwd),
-        model=model_from_env(LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL),
+        model=models[0],
         max_turns=t_cst.TOURN_DEDUP_CLAUDE_MAX_TURNS,
         max_budget_usd=t_cst.TOURN_DEDUP_CLAUDE_MAX_BUDGET_USD,
         permission_mode="dontAsk",
@@ -113,7 +117,7 @@ async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[
         hooks=confine_to_cwd_hooks(cwd),
         system_prompt=_system_prompt(config, tournament_type),
     )
-    result_text = await run_review_query(query, ResultMessage, prompt, options, label="code review")
+    result_text = await run_review_query(query, ResultMessage, prompt, options, label="code review", models=models)
     return _parse_verdict(result_text)
 
 

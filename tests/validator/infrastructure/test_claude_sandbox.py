@@ -10,6 +10,7 @@ from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import is_transient_api_error
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import review_models
 from validator.infrastructure.claude_sandbox import run_review_query
 from validator.infrastructure.claude_sandbox import tool_call_denial
 
@@ -261,3 +262,100 @@ def test_success_closes_the_outage_window():
     query, calls = _scripted_query([_PROD_503, _Result("ok again")])
     assert _run(query) == "ok again"
     assert calls["n"] == 2
+
+
+class _Options:
+    def __init__(self, model: str):
+        self.model = model
+
+
+def _model_query(outcomes_by_model: dict[str, list]):
+    """Replays the next outcome for whichever model the options name; records the models called, in order."""
+    seen: list[str] = []
+
+    async def query(prompt, options):
+        seen.append(options.model)
+        outcome = outcomes_by_model[options.model].pop(0)
+        message, exc = outcome if isinstance(outcome, tuple) else (outcome, None)
+        if message is not None:
+            yield message
+        if exc is not None:
+            raise exc
+
+    return query, seen
+
+
+_CHAIN = ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7"]
+
+
+def _run_chain(query, models=_CHAIN, **kwargs):
+    return asyncio.run(run_review_query(query, _Result, "p", _Options(models[0]), label="test", models=models, **kwargs))
+
+
+def test_503_on_one_model_moves_to_the_next_at_once(_no_outage_and_no_sleep):
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("verdict")]})
+    assert _run_chain(query) == "verdict"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+    assert _no_outage_and_no_sleep == []
+
+
+def test_backoff_only_after_every_model_failed(_no_outage_and_no_sleep):
+    query, seen = _model_query({m: [_PROD_503] for m in _CHAIN[1:]} | {_CHAIN[0]: [_PROD_503, _Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == [*_CHAIN, _CHAIN[0]]
+    assert len(_no_outage_and_no_sleep) == 1
+    base = claude_sandbox.TRANSIENT_RETRY_DELAYS_S[0]
+    assert 0.8 * base <= _no_outage_and_no_sleep[0] <= 1.2 * base
+
+
+def test_chain_keeps_the_attempt_budget_then_outage_tries_once():
+    query, seen = _model_query({m: [_PROD_503] * 2 for m in _CHAIN})
+    with pytest.raises(TransientReviewError):
+        _run_chain(query)
+    assert len(seen) == len(claude_sandbox.TRANSIENT_RETRY_DELAYS_S) + 1
+
+    query, seen = _model_query({m: [_PROD_503] for m in _CHAIN})
+    with pytest.raises(TransientReviewError):
+        _run_chain(query)
+    assert seen == _CHAIN[:1]
+
+
+def test_fallback_model_the_provider_does_not_serve_is_skipped():
+    not_found = (_Result("API Error: 404 not_found_error: model: claude-opus-5", is_error=True), _CLI_EXIT)
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [not_found], "claude-opus-4-8": [_Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]
+
+
+def test_unknown_primary_model_still_raises():
+    not_found = (_Result("API Error: 404 not_found_error: model: claude-opus-5-5", is_error=True), _CLI_EXIT)
+    query, seen = _model_query({"claude-opus-5-5": [not_found]})
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run_chain(query)
+    assert seen == ["claude-opus-5-5"]
+
+
+def test_non_transient_error_on_a_fallback_is_not_retried():
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_503], "claude-opus-5": [_Result("Reached max budget", is_error=True)]})
+    assert _run_chain(query) == "Reached max budget"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+
+
+def test_review_models_order_and_overrides(monkeypatch):
+    defaults = ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8")
+    monkeypatch.delenv("LLM_REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("LLM_REVIEW_FALLBACK_MODELS", raising=False)
+    assert review_models("LLM_REVIEW_MODEL", "claude-opus-5-5", "LLM_REVIEW_FALLBACK_MODELS", defaults) == list(defaults)
+
+    monkeypatch.setenv("LLM_REVIEW_MODEL", "claude-opus-4-8")
+    assert review_models("LLM_REVIEW_MODEL", "claude-opus-5-5", "LLM_REVIEW_FALLBACK_MODELS", defaults) == [
+        "claude-opus-4-8",
+        "claude-opus-5-5",
+        "claude-opus-5",
+    ]
+
+    monkeypatch.setenv("LLM_REVIEW_FALLBACK_MODELS", " a , ,b,a")
+    assert review_models("LLM_REVIEW_MODEL", "x", "LLM_REVIEW_FALLBACK_MODELS", defaults) == ["claude-opus-4-8", "a", "b"]
+
+    monkeypatch.setenv("LLM_REVIEW_FALLBACK_MODELS", "none")
+    assert review_models("LLM_REVIEW_MODEL", "x", "LLM_REVIEW_FALLBACK_MODELS", defaults) == ["claude-opus-4-8"]
