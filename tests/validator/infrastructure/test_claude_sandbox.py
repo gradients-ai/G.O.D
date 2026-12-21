@@ -3,10 +3,14 @@ from pathlib import Path
 
 import pytest
 
+from validator.infrastructure import claude_sandbox
+from validator.infrastructure.claude_sandbox import TransientReviewError
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import is_transient_api_error
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import run_review_query
 from validator.infrastructure.claude_sandbox import tool_call_denial
 
 
@@ -135,3 +139,125 @@ def test_agent_env_ignores_blank_llm_settings():
 
 def test_llm_api_key_alone_replaces_anthropic_key():
     assert agent_env({"LLM_API_KEY": "new", "ANTHROPIC_API_KEY": "old"})["ANTHROPIC_API_KEY"] == "new"
+
+
+class _Result:
+    def __init__(self, result: str, is_error: bool = False):
+        self.result = result
+        self.is_error = is_error
+
+
+def _scripted_query(outcomes: list):
+    """Each call replays one outcome: a _Result, or (a _Result or None, an exception raised after it)."""
+    calls = {"n": 0}
+
+    async def query(prompt, options):
+        outcome = outcomes[calls["n"]]
+        calls["n"] += 1
+        message, exc = outcome if isinstance(outcome, tuple) else (outcome, None)
+        if message is not None:
+            yield message
+        if exc is not None:
+            raise exc
+
+    return query, calls
+
+
+_ROUTING_503 = (
+    "API Error: 503 routing_unavailable: The service is unable to route claude-opus-4-8 right now. Please retry shortly."
+)
+# The text the SDK's ProcessError carries when the CLI exits after an API error.
+_CLI_EXIT = RuntimeError("Command failed with exit code 1 (exit code: 1)\nError output: Check stderr output for details")
+_PROD_503 = (_Result(_ROUTING_503, is_error=True), _CLI_EXIT)
+
+
+@pytest.fixture(autouse=True)
+def _no_outage_and_no_sleep(monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(claude_sandbox, "_outage_until", 0.0)
+    monkeypatch.setattr(claude_sandbox.asyncio, "sleep", fake_sleep)
+    return sleeps
+
+
+def _run(query, **kwargs):
+    return asyncio.run(run_review_query(query, _Result, "p", None, label="test", **kwargs))
+
+
+def test_run_review_query_retries_prod_503_with_default_backoff(_no_outage_and_no_sleep):
+    query, calls = _scripted_query([_PROD_503, _PROD_503, _Result('{"ok": 1}')])
+    assert _run(query) == '{"ok": 1}'
+    assert calls["n"] == 3
+    assert len(_no_outage_and_no_sleep) == 2
+    for slept, base in zip(_no_outage_and_no_sleep, claude_sandbox.TRANSIENT_RETRY_DELAYS_S):
+        assert 0.8 * base <= slept <= 1.2 * base
+
+
+def test_run_review_query_retries_transient_error_without_exit_failure():
+    query, calls = _scripted_query([_Result("API Error: 529 overloaded_error", is_error=True), _Result("done")])
+    assert _run(query) == "done"
+    assert calls["n"] == 2
+
+
+def test_run_review_query_gives_up_then_later_queries_try_once():
+    query, calls = _scripted_query([_PROD_503] * 5)
+    with pytest.raises(TransientReviewError):
+        _run(query)
+    assert calls["n"] == 5
+
+    query, calls = _scripted_query([_PROD_503, _Result("never reached")])
+    with pytest.raises(TransientReviewError):
+        _run(query)
+    assert calls["n"] == 1
+
+
+def test_run_review_query_does_not_retry_other_errors():
+    query, calls = _scripted_query([(_Result("API Error: 401 invalid x-api-key", is_error=True), _CLI_EXIT)])
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run(query)
+    assert calls["n"] == 1
+
+    query, calls = _scripted_query([_Result("Reached max budget", is_error=True)])
+    assert _run(query) == "Reached max budget"
+    assert calls["n"] == 1
+
+    query, calls = _scripted_query([(None, _CLI_EXIT)])
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run(query)
+    assert calls["n"] == 1
+
+    query, calls = _scripted_query([(_Result("verdict"), _CLI_EXIT)])
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        _run(query)
+    assert calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (_ROUTING_503, True),
+        ('API Error: 529 {"type":"overloaded_error"}', True),
+        ("API Error: 429 rate_limit_error", True),
+        ("API Error: Repeated 529 Overloaded errors", True),
+        ("API Error: Overloaded", True),
+        ("API Error: Request timed out.", True),
+        ("API Error: 401 invalid key", False),
+        ("API Error: 400 input length and max_tokens exceed context limit: 199500 + 512 > 200000", False),
+        ("the loss went from 500 to 503 steps", False),
+        ("", False),
+    ],
+)
+def test_is_transient_api_error(text: str, expected: bool):
+    assert is_transient_api_error(text) is expected
+
+
+def test_success_closes_the_outage_window():
+    claude_sandbox._outage_until = claude_sandbox.time.monotonic() + 600
+    query, _ = _scripted_query([_Result("ok")])
+    assert _run(query) == "ok"
+    query, calls = _scripted_query([_PROD_503, _Result("ok again")])
+    assert _run(query) == "ok again"
+    assert calls["n"] == 2

@@ -19,6 +19,7 @@ from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
+from validator.infrastructure.claude_sandbox import run_review_query
 from validator.infrastructure.repo_dedup import _sanitize_reason
 from validator.infrastructure.repo_dedup import _snapshot_god_source
 from validator.tournament.models import IntegrityVerdict
@@ -112,12 +113,7 @@ async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[
         hooks=confine_to_cwd_hooks(cwd),
         system_prompt=_system_prompt(config, tournament_type),
     )
-    result_text = ""
-    async for message in query(prompt=prompt, options=options):
-        if isinstance(message, ResultMessage):
-            if message.is_error:
-                logger.warning(f"Claude returned an error for the code review: {(message.result or '')[:300]}")
-            result_text = message.result or ""
+    result_text = await run_review_query(query, ResultMessage, prompt, options, label="code review")
     return _parse_verdict(result_text)
 
 
