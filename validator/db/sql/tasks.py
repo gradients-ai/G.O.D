@@ -954,16 +954,22 @@ async def close_cancelled_task(
             )
             if updated is None:
                 return None
-            # The old status is read from the same rows the UPDATE locks (a self-join on the row's ctid).
-            running = await connection.fetch(
+            # Lock the rows first, so a dispatch write waiting on them is seen at its committed status.
+            before = await connection.fetch(
                 f"""
-                UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE} AS training
+                SELECT {cst.HOTKEY} AS hotkey, {cst.TRAINER_IP} AS trainer_ip, {cst.TRAINING_STATUS} AS status
+                FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
+                WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} IS DISTINCT FROM $2
+                FOR UPDATE
+                """,
+                UUID(str(task_id)),
+                ignored_hotkey,
+            )
+            await connection.execute(
+                f"""
+                UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
                 SET {cst.TRAINING_STATUS} = $2, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
-                FROM {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE} AS before
-                WHERE training.ctid = before.ctid
-                  AND training.{cst.TASK_ID} = $1 AND training.{cst.HOTKEY} IS DISTINCT FROM $3
-                RETURNING training.{cst.HOTKEY} AS hotkey, training.{cst.TRAINER_IP} AS trainer_ip,
-                          before.{cst.TRAINING_STATUS} AS old_status
+                WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} IS DISTINCT FROM $3
                 """,
                 UUID(str(task_id)),
                 TrainingStatus.PENDING.value,
@@ -978,9 +984,7 @@ async def close_cancelled_task(
                 NETUID,
                 ignored_hotkey,
             )
-    return [
-        (row["hotkey"], row["trainer_ip"]) for row in running if row["old_status"] == TrainingStatus.TRAINING.value
-    ]
+    return [(row["hotkey"], row["trainer_ip"]) for row in before if row["status"] == TrainingStatus.TRAINING.value]
 
 
 async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeRawTask:

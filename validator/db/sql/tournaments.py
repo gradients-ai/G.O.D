@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -1586,21 +1587,29 @@ async def update_tournament_task_training_status(
         if only_from is not None:
             params.append(only_from.value)
             only_from_clause = f" AND {cst.TRAINING_STATUS} = ${len(params)}"
-        if unless_task_closed:
-            params.append(TaskStatus.SUCCESS.value)
-            only_from_clause += f"""
-                AND NOT EXISTS (
-                    SELECT 1 FROM {cst.TASKS_TABLE} task
-                    WHERE task.{cst.TASK_ID} = {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}.{cst.TASK_ID}
-                      AND task.{cst.STATUS} = ${len(params)}
-                )"""
 
         query = f"""
             UPDATE {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE}
             SET {cst.TRAINING_STATUS} = $3{increment_clause}{trainer_ip_clause}, {cst.UPDATED_AT} = CURRENT_TIMESTAMP
             WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} = $2{only_from_clause}
         """
-        result = await connection.execute(query, *params)
+        async with connection.transaction():
+            if unless_task_closed:
+                # A share lock on the task waits for a cancel closing it (task_sql.close_cancelled_task) and then reads
+                # its committed status, so a run is never marked on a task closed meanwhile.
+                open_task = await connection.fetchval(
+                    f"""
+                    SELECT 1 FROM {cst.TASKS_TABLE}
+                    WHERE {cst.TASK_ID} = $1 AND {cst.STATUS} <> $2
+                    FOR SHARE
+                    """,
+                    UUID(str(task_id)),
+                    TaskStatus.SUCCESS.value,
+                )
+                if open_task is None:
+                    logger.info(f"Task-hotkey pair ({task_id}, {hotkey}) not marked as {status}: its task is closed")
+                    return False
+            result = await connection.execute(query, *params)
         updated = result.split()[-1] != "0"
         if updated:
             logger.info(f"Marked task-hotkey pair ({task_id}, {hotkey}) as {status}")

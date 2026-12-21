@@ -3,6 +3,7 @@ puts its runs back to pending, deletes its evaluation rows and returns the runs 
 a training-status write never overwrites a change made since it read the row, nor marks a run on a closed task; and the
 release clock reads how long ago each run last changed."""
 
+import asyncio
 import shutil
 import uuid
 
@@ -140,7 +141,12 @@ async def test_a_run_started_on_a_closed_task_is_not_marked_training(connection)
 
     for task_id, expected in ((closed, False), (open_task, True)):
         updated = await tournament_sql.update_tournament_task_training_status(
-            str(task_id), "challenger", TrainingStatus.TRAINING, _Db(connection), "1.2.3.4", count_attempt=False,
+            str(task_id),
+            "challenger",
+            TrainingStatus.TRAINING,
+            _Db(connection),
+            "1.2.3.4",
+            count_attempt=False,
             unless_task_closed=True,
         )
         assert updated is expected
@@ -161,3 +167,53 @@ async def test_the_release_clock_reads_how_long_ago_each_run_changed(connection)
     assert 899 < rows["boss"].seconds_since_update < 960
     assert 0 <= rows["challenger"].seconds_since_update < 60
     assert rows["challenger"].status == TrainingStatus.FAILURE and rows["boss"].trainer_ip == "10.0.0.4"
+
+
+async def test_a_dispatch_write_waiting_on_a_cancel_sees_the_task_closed(cluster, connection):
+    task_id = await _insert(connection, TaskStatus.TRAINING, challenger=TrainingStatus.PENDING)
+    cancelling = await cluster.connect()
+    try:
+        transaction = cancelling.transaction()
+        await transaction.start()
+        await cancelling.execute("UPDATE tasks SET status = 'success' WHERE task_id = $1", task_id)
+
+        write = asyncio.create_task(
+            tournament_sql.update_tournament_task_training_status(
+                str(task_id),
+                "challenger",
+                TrainingStatus.TRAINING,
+                _Db(connection),
+                "1.2.3.4",
+                count_attempt=False,
+                unless_task_closed=True,
+            )
+        )
+        await asyncio.sleep(0.3)
+        assert not write.done()  # waits for the cancel's lock on the task
+        await transaction.commit()
+
+        assert await write is False
+    finally:
+        await cancelling.close()
+    assert await _runs(connection, task_id) == {"challenger": TrainingStatus.PENDING.value}
+
+
+async def test_a_run_dispatched_while_the_cancel_waits_is_reported_as_training(cluster, connection):
+    task_id = await _insert(connection, TaskStatus.TRAINING, challenger=TrainingStatus.PENDING)
+    dispatching = await cluster.connect()
+    try:
+        transaction = dispatching.transaction()
+        await transaction.start()
+        await dispatching.execute(
+            "UPDATE tournament_task_hotkey_trainings SET training_status = 'training' WHERE task_id = $1", task_id
+        )
+
+        cancel = asyncio.create_task(task_sql.close_cancelled_task(str(task_id), None, _Db(connection)))
+        await asyncio.sleep(0.3)
+        assert not cancel.done()  # waits for the dispatch's lock on the row
+        await transaction.commit()
+
+        assert await cancel == [("challenger", "10.0.0.10")]
+    finally:
+        await dispatching.close()
+    assert await _runs(connection, task_id) == {"challenger": TrainingStatus.PENDING.value}
