@@ -142,6 +142,21 @@ async def get_images_with_status(status: TournamentImageStatus, psql_db: PSQLDB)
     return [_row_to_image(row) for row in rows]
 
 
+async def get_stale_building_images(max_age_seconds: float, psql_db: PSQLDB) -> list[TournamentImage]:
+    """Building rows last updated (marked building) more than max_age_seconds ago."""
+    async with await psql_db.connection() as connection:
+        rows = await connection.fetch(
+            f"""
+            SELECT {_COLUMNS} FROM {cst.TOURNAMENT_IMAGES_TABLE}
+            WHERE {cst.IMAGE_STATUS} = $1 AND {cst.UPDATED_AT} < NOW() - make_interval(secs => $2)
+            ORDER BY {cst.CREATED_AT}
+            """,
+            TournamentImageStatus.BUILDING.value,
+            float(max_age_seconds),
+        )
+    return [_row_to_image(row) for row in rows]
+
+
 async def get_image(scope: str, source: str, variant: TrainerImageVariant, psql_db: PSQLDB) -> TournamentImage | None:
     async with await psql_db.connection() as connection:
         row = await connection.fetchrow(

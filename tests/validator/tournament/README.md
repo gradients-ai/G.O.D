@@ -131,8 +131,8 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_multigpu_interconnect.py` | Multi-GPU tasks are placed on high-interconnect trainers. |
 | `test_image_snapshot.py` | The submission snapshot for an image build: argument order, rejected inputs, CI config dropped. |
 | `test_image_reuse.py` | A recent image of the same code built in another scope is reused, waited for, or not used. |
-| `test_image_build_order.py` | Image builds start boss first, then tournament, then prebuild rows, within the outstanding limit. |
-| `test_image_prebuild.py` | Prebuilt images before a tournament starts: windows, scheduler guards, caps, the boss commit. |
+| `test_image_build_order.py` | Image builds start boss first, then tournament, then prebuild rows (one a tournament waits on with the tournament rows), within the outstanding limit; a build past the deadline fails. |
+| `test_image_prebuild.py` | Prebuilt images before a tournament starts: windows, scheduler guards, the last 4 tournaments' entrants, repository and commit checks, caps, the boss commit, a loop that survives errors. |
 | `image_store_fakes.py` | In-memory stand-in for the `tournament_images` table. |
 
 **Publication, analytics and weights**

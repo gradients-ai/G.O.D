@@ -12,23 +12,25 @@ built from a pinned commit and created within REUSE_MAX_AGE_HOURS. A ready donor
 (same image_ref, reused_from_scope set); a pending or building one makes it wait (nothing is queued); with no donor, or a
 failed one, the image is built for this scope. Code without a pinned commit (the default branch) is never reused.
 
-Prebuild (image_prebuild.py): before each text and compression tournament starts, the images of the boss and of last
-tournament's miners are built in the scope pre-<type>-<YYYYMMDD>, so at the start the tournament reuses them. A miner
-whose commit changed since has a new source, so no donor: that image is built at the start as usual.
+Prebuild (image_prebuild.py): before each text and compression tournament starts, the images of the boss and of the
+entrants of the last 4 tournaments of the type are built in the scope pre-<type>-<YYYYMMDD>, so at the start the
+tournament reuses them. A miner whose commit changed since has a new source, so no donor: that image is built at the
+start as usual.
 
 For each source the validator copies the commit into a private snapshot repo (branch t/<scope>/<source>), then asks
 Woodpecker to build each variant. The build runs on the image build box (ops/image_builder/) and pushes to its Zot
 registry; the validator records the digest and the scheduler hands it to the trainer as TrainerProxyRequest.prebuilt_image.
 All images share one registry repository, so the layers they have in common are uploaded and stored once.
 
-Builds are started boss first, then tournament (and untracked) rows, then prebuild rows, each oldest first, and only
-while fewer than IMAGE_BUILD_MAX_OUTSTANDING images are building, so Woodpecker never holds a queue the order cannot
-change.
+Builds are started boss first, then tournament (and untracked) rows, then prebuild rows, each oldest first (a prebuild
+row an active tournament's row waits on counts as a tournament row), and only while fewer than
+IMAGE_BUILD_MAX_OUTSTANDING images are building, so Woodpecker never holds a queue the order cannot change.
 
 Row states (table tournament_images): pending -> building -> ready | failed (a reused row starts ready). A pending row
 whose snapshot or build start fails is retried each cycle up to MAX_START_ATTEMPTS; the build recipe retries the build
-itself. A failed image fails the training rows that need it. The snapshot branch is deleted once every variant of it is
-ready or failed.
+itself. A row still building BUILD_DEADLINE_SECONDS after it went building is failed, even when its state cannot be
+looked up, so it does not hold a build slot. A failed image fails the training rows that need it. The snapshot branch
+is deleted once every variant of it is ready or failed.
 
 Every IMAGE_BUILD_* setting but IMAGE_BUILD_MAX_OUTSTANDING is required. Without them no image is built and tournament
 training rows wait.
@@ -378,12 +380,16 @@ async def _log_unused_prebuild(wanted: TournamentImage, prebuild_prefix: str, co
         logger.info(f"Prebuilt image not used for {wanted.hotkey}: commit changed {prebuilt.commit_hash}->{wanted.commit_hash}")
 
 
-async def add_tournament_images(tournament_id: str, tournament_type: TournamentType, config: Config) -> None:
+async def add_tournament_images(
+    tournament_id: str, tournament_type: TournamentType, config: Config
+) -> set[tuple[str, TrainerImageVariant]]:
     """Give every participant's images a row when the tournament is active (existing rows are kept): reused from a
-    donor, or queued. A participant whose donor is still building gets its row in a later cycle."""
+    donor, or queued. A participant whose donor is still pending or building gets its row in a later cycle. Returns the
+    (source, variant) pairs waiting on a donor."""
+    awaited: set[tuple[str, TrainerImageVariant]] = set()
     variants = TOURNAMENT_VARIANTS.get(tournament_type, ())
     if not variants:
-        return
+        return awaited
     prefix = prebuild_scope_prefix(tournament_type)
     for participant in await tournament_sql.get_tournament_participants(tournament_id, config.psql_db):
         repo = await tournament_sql.get_tournament_training_repo_and_commit(participant.hotkey, tournament_id, config.psql_db)
@@ -393,7 +399,9 @@ async def add_tournament_images(tournament_id: str, tournament_type: TournamentT
             wanted = wanted_image(
                 tournament_id, repo.training_repo, repo.training_commit_hash, repo.github_token, participant.hotkey, variant
             )
-            await place_image(wanted, config, prebuild_prefix=prefix)
+            if await place_image(wanted, config, prebuild_prefix=prefix) == Placement.WAIT:
+                awaited.add((wanted.source, variant))
+    return awaited
 
 
 async def _start_source(rows: list[TournamentImage], settings: ImageBuildSettings, config: Config) -> None:
@@ -428,17 +436,20 @@ async def _start_source(rows: list[TournamentImage], settings: ImageBuildSetting
     await _drop_snapshot_if_done(first, settings, config)
 
 
-def build_priority(rows: list[TournamentImage]) -> int:
+def build_priority(rows: list[TournamentImage], awaited: frozenset[tuple[str, TrainerImageVariant]] = frozenset()) -> int:
     """Start order of a source's pending rows (lower first): the boss, tournament before prebuild scope, then the other
-    tournament (and untracked) rows, then the other prebuild rows."""
+    tournament (and untracked) rows, then the other prebuild rows. A prebuild row in `awaited` (source, variant: a
+    tournament row is waiting on it, place_image returned WAIT) counts as a tournament row."""
     boss = any(row.hotkey == EMISSION_BURN_HOTKEY for row in rows)
-    prebuild = is_prebuild_scope(rows[0].scope)
+    prebuild = is_prebuild_scope(rows[0].scope) and not any((row.source, row.variant) in awaited for row in rows)
     return (0 if boss else 2) + (1 if prebuild else 0)
 
 
-async def start_pending_builds(settings: ImageBuildSettings, config: Config) -> None:
+async def start_pending_builds(
+    settings: ImageBuildSettings, config: Config, awaited: frozenset[tuple[str, TrainerImageVariant]] = frozenset()
+) -> None:
     """Start pending sources in build_priority order (oldest first within it) while fewer than max_outstanding_builds()
-    images are building."""
+    images are building. awaited: the (source, variant) pairs active tournaments' rows wait on."""
     building = len(await images_sql.get_images_with_status(TournamentImageStatus.BUILDING, config.psql_db))
     free = max_outstanding_builds() - building
     if free <= 0:
@@ -448,7 +459,8 @@ async def start_pending_builds(settings: ImageBuildSettings, config: Config) -> 
     for row in pending:
         by_source.setdefault((row.scope, row.source), []).append(row)
     chosen = []
-    for rows in sorted(by_source.values(), key=build_priority):  # stable: oldest first within a priority
+    # stable: oldest first within a priority
+    for rows in sorted(by_source.values(), key=lambda rows: build_priority(rows, awaited)):
         if free <= 0:
             break
         chosen.append(rows)
@@ -473,32 +485,47 @@ async def _drop_snapshot_if_done(image: TournamentImage, settings: ImageBuildSet
 
 
 async def refresh_building_images(settings: ImageBuildSettings, config: Config) -> None:
+    """Record each building row's outcome. A row building for more than BUILD_DEADLINE_SECONDS (by updated_at, set when
+    it went building) that is not ready by now is failed, even when its status cannot be looked up."""
+    stale = {
+        (row.scope, row.source, row.variant)
+        for row in await images_sql.get_stale_building_images(BUILD_DEADLINE_SECONDS, config.psql_db)
+    }
     for row in await images_sql.get_images_with_status(TournamentImageStatus.BUILDING, config.psql_db):
         label = f"{image_tag(row)} build #{row.build_number}"
+        status, settled = "unknown", False
         try:
             status, created = await build_state(settings, row.build_number)
+            if created and time.time() - created > BUILD_DEADLINE_SECONDS:
+                stale.add((row.scope, row.source, row.variant))
             if status == WOODPECKER_DONE:
                 digest = await image_digest(settings, image_tag(row))
                 await images_sql.mark_image_ready(row, image_ref(settings, digest), config.psql_db)
+                settled = True
                 logger.info(f"Image ready: {label}: {digest}")
             elif status in WOODPECKER_FAILED or status == "missing":
                 await images_sql.mark_image_failed(row, f"build #{row.build_number} ended: {status}", config.psql_db)
+                settled = True
                 logger.warning(f"Image build failed: {label}: {status}")
-            elif created and time.time() - created > BUILD_DEADLINE_SECONDS:
-                error = f"build #{row.build_number} still {status} after the deadline"
-                await images_sql.mark_image_failed(row, error, config.psql_db)
-                logger.warning(f"Image build timed out: {label}")
-            else:
-                continue
-            await _drop_snapshot_if_done(row, settings, config)
         except Exception as e:
             logger.warning(f"Could not refresh {label}: {e}")
+        try:
+            if not settled and (row.scope, row.source, row.variant) in stale:
+                error = f"build #{row.build_number} not ready after the deadline (last status: {status})"
+                await images_sql.mark_image_failed(row, error, config.psql_db)
+                settled = True
+                logger.warning(f"Image build timed out: {label}")
+            if settled:
+                await _drop_snapshot_if_done(row, settings, config)
+        except Exception as e:
+            logger.warning(f"Could not settle {label}: {e}")
 
 
 async def run_image_builds_cycle(settings: ImageBuildSettings, config: Config) -> None:
+    awaited: set[tuple[str, TrainerImageVariant]] = set()
     for tournament in await tournament_sql.get_tournaments_with_status(TournamentStatus.ACTIVE, config.psql_db):
-        await add_tournament_images(tournament.tournament_id, tournament.tournament_type, config)
-    await start_pending_builds(settings, config)
+        awaited |= await add_tournament_images(tournament.tournament_id, tournament.tournament_type, config)
+    await start_pending_builds(settings, config, frozenset(awaited))
     await refresh_building_images(settings, config)
 
 

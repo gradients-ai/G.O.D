@@ -1,4 +1,5 @@
-"""In-memory stand-in for validator.db.sql.tournament_images: one row per (scope, source, variant), each with its age."""
+"""In-memory stand-in for validator.db.sql.tournament_images: one row per (scope, source, variant), each with its age
+(since created, and since last updated for the building-deadline query)."""
 
 from types import SimpleNamespace
 
@@ -25,6 +26,9 @@ class FakeImageStore:
             "get_latest_hotkey_image",
             "get_images_with_status",
             "get_image",
+            "get_stale_building_images",
+            "mark_image_ready",
+            "mark_image_failed",
         ):
             monkeypatch.setattr(images_sql, name, getattr(self, name))
         return self
@@ -97,3 +101,18 @@ class FakeImageStore:
 
     async def get_image(self, scope, source, variant, _db):
         return self.rows.get((scope, source, variant.value))
+
+    async def get_stale_building_images(self, max_age_seconds, _db):
+        return [
+            self.rows[k]
+            for k in self.order
+            if self.rows[k].status == TournamentImageStatus.BUILDING and self.age_hours[k] * 3600 > max_age_seconds
+        ]
+
+    async def mark_image_ready(self, image, image_ref, _db):
+        key = self._key(image)
+        self.rows[key] = self.rows[key].model_copy(update={"status": TournamentImageStatus.READY, "image_ref": image_ref})
+
+    async def mark_image_failed(self, image, error, _db):
+        key = self._key(image)
+        self.rows[key] = self.rows[key].model_copy(update={"status": TournamentImageStatus.FAILED, "error": error})

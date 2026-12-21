@@ -7,14 +7,15 @@ last one finished. Images are queued in the scope pre-<type>-<YYYYMMDD> (the sta
 
 - the boss (the base contestant) from PREBUILD_BOSS_LEAD_HOURS before the start, rechecked every
   PREBUILD_BOSS_RECHECK_SECONDS in case its repository moves on; not while its commit is unknown;
-- the candidate miners (prebuild_candidate_hotkeys: those enrolled in the last tournament of the type), asked for their
-  repository and commit once, from PREBUILD_MINER_LEAD_HOURS before the start. Only a 40-hex commit is taken, each source
-  once, at most PREBUILD_MAX_SOURCES_PER_HOTKEY per hotkey and PREBUILD_MAX_SOURCES_PER_SCOPE per scope, counted from
-  the rows already there, so a restart adds nothing twice.
+- the candidate miners (prebuild_candidate_hotkeys: the entrants of the last PREBUILD_LOOKBACK_TOURNAMENTS completed
+  tournaments of the type), asked for their repository and commit once, from PREBUILD_MINER_LEAD_HOURS before the
+  start. Only a valid GitHub repository URL with a 40-hex commit is taken, each source once, at most
+  PREBUILD_MAX_SOURCES_PER_HOTKEY per hotkey and PREBUILD_MAX_SOURCES_PER_SCOPE per scope, counted from the rows already
+  there, so a restart adds nothing twice.
 
 At the start, the tournament reuses these images (image_builds.place_image). A commit changed at enrolment is a new
 source with no donor, so it is built in the tournament scope as usual. The images build behind every tournament row
-(image_builds.build_priority).
+(image_builds.build_priority), except one a tournament row is waiting on, which builds with the tournament rows.
 """
 
 import asyncio
@@ -23,6 +24,7 @@ from datetime import datetime
 from datetime import timezone
 
 from core.git import COMMIT_HASH_PATTERN
+from core.git import validate_github_repo_url
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
@@ -53,6 +55,8 @@ PREBUILD_BOSS_RECHECK_SECONDS = 3600
 PREBUILD_MINER_LEAD_HOURS = 1
 PREBUILD_MAX_SOURCES_PER_HOTKEY = 2
 PREBUILD_MAX_SOURCES_PER_SCOPE = 25
+# Candidate miners are the entrants of this many completed tournaments of the type, newest first.
+PREBUILD_LOOKBACK_TOURNAMENTS = 4
 
 # Per process: a restart repeats the miner fetch or a boss lookup, and the caps and the row key keep that from adding
 # rows twice.
@@ -64,14 +68,18 @@ def prebuild_scope(tournament_type: TournamentType, start: datetime) -> str:
     return f"{prebuild_scope_prefix(tournament_type)}{start:%Y%m%d}"
 
 
-async def prebuild_candidate_hotkeys(tournament_type: TournamentType, config: Config) -> tuple[str | None, list[str]]:
-    """The miners whose code is prebuilt: those enrolled in the last tournament of the type (the boss aside).
-    Returns (that tournament's id, hotkeys)."""
-    latest, _ = await tournament_sql.get_latest_tournament_with_created_at(config.psql_db, tournament_type)
-    if latest is None:
-        return None, []
-    participants = await tournament_sql.get_tournament_participants(latest.tournament_id, config.psql_db)
-    return latest.tournament_id, [p.hotkey for p in participants if p.hotkey != EMISSION_BURN_HOTKEY]
+async def prebuild_candidate_hotkeys(tournament_type: TournamentType, config: Config) -> tuple[list[str], list[str]]:
+    """The miners whose code is prebuilt: the entrants of the last PREBUILD_LOOKBACK_TOURNAMENTS completed tournaments of
+    the type (the boss aside), newest tournament first, each once. Returns (those tournaments' ids, hotkeys)."""
+    tournament_ids = await tournament_sql.get_recent_completed_tournament_ids(
+        config.psql_db, tournament_type, PREBUILD_LOOKBACK_TOURNAMENTS
+    )
+    hotkeys: dict[str, None] = {}
+    for tournament_id in tournament_ids:
+        for participant in await tournament_sql.get_tournament_participants(tournament_id, config.psql_db):
+            if participant.hotkey != EMISSION_BURN_HOTKEY:
+                hotkeys.setdefault(participant.hotkey)
+    return tournament_ids, list(hotkeys)
 
 
 async def next_tournament_start(tournament_type: TournamentType, now: datetime, config: Config) -> datetime | None:
@@ -128,6 +136,11 @@ async def _queue(
     config: Config,
 ) -> bool:
     """Queue (or reuse) every variant of this code in the scope, within the caps. True when it was taken."""
+    try:
+        repo = validate_github_repo_url(repo)
+    except ValueError:
+        logger.info(f"Prebuild {scope}: skipping {hotkey}, the repository is not a valid GitHub URL")
+        return False
     if not commit or not COMMIT_HASH_PATTERN.fullmatch(commit.lower()):
         logger.info(f"Prebuild {scope}: skipping {hotkey}, commit {commit!r} is not a 40-hex commit")
         return False
@@ -156,7 +169,7 @@ async def prebuild_boss(scope: str, tournament_type: TournamentType, sources: _S
 
 async def prebuild_miners(scope: str, tournament_type: TournamentType, sources: _ScopeSources, config: Config) -> None:
     """Ask the candidate miners for their code and queue it."""
-    origin, hotkeys = await prebuild_candidate_hotkeys(tournament_type, config)
+    origins, hotkeys = await prebuild_candidate_hotkeys(tournament_type, config)
     nodes = [node for node in [await get_node_by_hotkey(hotkey, config.psql_db) for hotkey in hotkeys] if node]
     batch_size = t_cst.TOURNAMENT_PARTICIPANT_PING_BATCH_SIZE
     for i in range(0, len(nodes), batch_size):
@@ -177,6 +190,7 @@ async def prebuild_miners(scope: str, tournament_type: TournamentType, sources: 
                 sources,
                 config,
             )
+    origin = ", ".join(origins) or "no tournament"
     logger.info(f"Prebuild {scope}: asked {len(nodes)} miners (from {origin}), scope holds {len(sources.all)} sources")
 
 
@@ -211,6 +225,9 @@ async def run_prebuild_cycle(config: Config, now: datetime | None = None) -> Non
 
 async def process_image_prebuilds(config: Config) -> None:
     while True:
-        if load_image_build_settings() is not None:  # image_builds logs when it is not configured
-            await run_prebuild_cycle(config)
+        try:
+            if load_image_build_settings() is not None:  # image_builds logs when it is not configured
+                await run_prebuild_cycle(config)
+        except Exception as e:
+            logger.error(f"Error in the image prebuild cycle: {e}", exc_info=True)
         await asyncio.sleep(PREBUILD_CYCLE_SECONDS)

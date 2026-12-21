@@ -35,6 +35,7 @@ class Env:
         self.pending: list = []
         self.latest_status = TournamentStatus.COMPLETED
         self.entrants = ["hk1", "hk2"]
+        self.older_entrants: list[list[str]] = []  # entrants of the earlier completed tournaments, newest first
         self.repos = {"hk1": _repo("hk1", "a1" * 20), "hk2": _repo("hk2", "a2" * 20)}
         self.boss_commit: str | None = BOSS_COMMIT
         self.pinged: list[str] = []
@@ -54,8 +55,13 @@ class Env:
         async def completion(_tid, _db):
             return datetime(2026, 12, 25, 14, tzinfo=timezone.utc)
 
-        async def participants(_tid, _db):
-            return [SimpleNamespace(hotkey=h) for h in [EMISSION_BURN_HOTKEY, *self.entrants]]
+        async def recent_completed(_db, tournament_type, limit):
+            older = [f"old{i}_{tournament_type.value}" for i in range(len(self.older_entrants))]
+            return [f"last_{tournament_type.value}", *older][:limit]
+
+        async def participants(tid, _db):
+            entrants = self.older_entrants[int(tid[3])] if tid.startswith("old") else self.entrants
+            return [SimpleNamespace(hotkey=h) for h in [EMISSION_BURN_HOTKEY, *entrants]]
 
         async def node(hotkey, _db):
             return SimpleNamespace(hotkey=hotkey)
@@ -70,6 +76,7 @@ class Env:
         monkeypatch.setattr(tournament_sql, "get_active_tournament", active)
         monkeypatch.setattr(tournament_sql, "get_tournaments_with_status", with_status)
         monkeypatch.setattr(tournament_sql, "get_latest_tournament_with_created_at", latest)
+        monkeypatch.setattr(tournament_sql, "get_recent_completed_tournament_ids", recent_completed)
         monkeypatch.setattr(tournament_sql, "get_tournament_participants", participants)
         monkeypatch.setattr(tm, "get_tournament_completion_time", completion)
         monkeypatch.setattr(tm, "_get_miner_training_repo", ping)
@@ -140,6 +147,56 @@ async def test_only_the_last_tournaments_entrants_are_asked(env):
     env.entrants = ["hk1"]
     await _text(env, 0.5)
     assert env.pinged == ["hk1"]
+
+
+async def test_entrants_of_the_last_four_tournaments_are_asked_once_each(env):
+    assert image_prebuild.PREBUILD_LOOKBACK_TOURNAMENTS == 4
+    env.older_entrants = [["hk2", "hk3"], ["hk4"], ["hk1", "hk5"], ["hk6"]]  # hk6 entered only the fifth newest
+
+    await _text(env, 0.5)
+
+    assert env.pinged == ["hk1", "hk2", "hk3", "hk4", "hk5"]
+
+
+@pytest.mark.parametrize(
+    "repo", ["https://gitlab.com/hk1/trainer", "file:///etc/passwd", "https://github.com/hk1", "--upload-pack=x"]
+)
+async def test_an_invalid_repository_url_is_skipped(env, caplog, repo):
+    env.repos["hk1"] = SimpleNamespace(github_repo=repo, commit_hash="a1" * 20, github_token=None)
+
+    await _text(env, 0.5)
+
+    assert env.hotkeys() == [EMISSION_BURN_HOTKEY, "hk2"]
+    assert repo not in caplog.text
+
+
+async def test_the_loop_survives_an_error(monkeypatch):
+    class Stop(Exception):
+        pass
+
+    calls = []
+
+    def settings():
+        calls.append("settings")
+        if len(calls) == 1:
+            raise RuntimeError("bad IMAGE_BUILD_WOODPECKER_REPO_ID")
+        return object()
+
+    async def cycle(_config):
+        calls.append("cycle")
+
+    async def sleep(_seconds):
+        if calls.count("cycle") == 1:
+            raise Stop
+
+    monkeypatch.setattr(image_prebuild, "load_image_build_settings", settings)
+    monkeypatch.setattr(image_prebuild, "run_prebuild_cycle", cycle)
+    monkeypatch.setattr(image_prebuild.asyncio, "sleep", sleep)
+
+    with pytest.raises(Stop):
+        await image_prebuild.process_image_prebuilds(CONFIG)
+
+    assert calls == ["settings", "settings", "cycle"]
 
 
 @pytest.mark.parametrize("guard", ["active", "pending", "latest_pending", "paused"])
