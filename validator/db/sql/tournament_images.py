@@ -89,15 +89,41 @@ async def count_unfinished(scope: str, source: str, psql_db: PSQLDB) -> int:
         )
 
 
-async def _update(image: TournamentImage, assignments: str, values: list, psql_db: PSQLDB) -> None:
+async def _update(
+    image: TournamentImage,
+    assignments: str,
+    values: list,
+    psql_db: PSQLDB,
+    guard: str = "",
+    guard_values: list | None = None,
+    touch: bool = True,
+) -> bool:
+    """Update the image's row; `guard` adds conditions (numbered after `values`). True when a row was updated.
+    `touch=False` leaves updated_at as it is."""
+    stamp = f", {cst.UPDATED_AT} = NOW()" if touch else ""
     async with await psql_db.connection() as connection:
-        await connection.execute(
-            f"UPDATE {cst.TOURNAMENT_IMAGES_TABLE} SET {assignments}, {cst.UPDATED_AT} = NOW() WHERE {_KEY}",
+        result = await connection.execute(
+            f"UPDATE {cst.TOURNAMENT_IMAGES_TABLE} SET {assignments}{stamp} WHERE {_KEY}{guard}",
             image.scope,
             image.source,
             image.variant.value,
             *values,
+            *(guard_values or []),
         )
+    return _updated(result)
+
+
+def _updated(result) -> bool:
+    """Whether an asyncpg status such as 'UPDATE 1' counts at least one row."""
+    try:
+        return int(str(result).rsplit(" ", 1)[-1]) > 0
+    except ValueError:
+        return False
+
+
+def _building_guard(first: int) -> str:
+    """The row is still building on the build the caller read (a row deleted and queued again meanwhile is not)."""
+    return f" AND {cst.IMAGE_STATUS} = ${first} AND {cst.IMAGE_BUILD_NUMBER} = ${first + 1}"
 
 
 async def mark_image_building(image: TournamentImage, build_number: int, dockerfile: str, psql_db: PSQLDB) -> None:
@@ -112,35 +138,73 @@ async def mark_image_building(image: TournamentImage, build_number: int, dockerf
     )
 
 
-async def record_rebuild(image: TournamentImage, build_number: int, error: str, psql_db: PSQLDB) -> None:
-    """A failed build was started again from the same snapshot: the row stays building on the new pipeline, and `error`
-    keeps the failure that caused the rebuild."""
-    await _update(
+async def claim_rebuild(image: TournamentImage, error: str, psql_db: PSQLDB) -> bool:
+    """Count a rebuild of the image's failed build before it is started, and keep the failure in `error`. False when the
+    row is no longer building on that build or the rebuild was already counted. updated_at is left as it is."""
+    return await _update(
         image,
-        f"""{cst.IMAGE_BUILD_NUMBER} = $4, {cst.IMAGE_REBUILD_ATTEMPTS} = {cst.IMAGE_REBUILD_ATTEMPTS} + 1,
-            {cst.IMAGE_ERROR} = $5""",
-        [build_number, error],
+        f"{cst.IMAGE_REBUILD_ATTEMPTS} = {cst.IMAGE_REBUILD_ATTEMPTS} + 1, {cst.IMAGE_ERROR} = $4",
+        [error],
         psql_db,
+        _building_guard(5) + f" AND {cst.IMAGE_REBUILD_ATTEMPTS} = $7",
+        [TournamentImageStatus.BUILDING.value, image.build_number, image.rebuild_attempts],
+        touch=False,
     )
 
 
-async def mark_image_ready(image: TournamentImage, image_ref: str, psql_db: PSQLDB) -> None:
-    await _update(
+async def release_rebuild(image: TournamentImage, psql_db: PSQLDB) -> bool:
+    """Undo claim_rebuild when the rebuild did not start (tried again next cycle). updated_at is left as it is."""
+    return await _update(
+        image,
+        f"{cst.IMAGE_REBUILD_ATTEMPTS} = $4",
+        [image.rebuild_attempts],
+        psql_db,
+        _building_guard(5) + f" AND {cst.IMAGE_REBUILD_ATTEMPTS} = $7",
+        [TournamentImageStatus.BUILDING.value, image.build_number, image.rebuild_attempts + 1],
+        touch=False,
+    )
+
+
+async def record_rebuild(image: TournamentImage, build_number: int, psql_db: PSQLDB) -> bool:
+    """The rebuild claimed with claim_rebuild started: the row stays building on the new pipeline."""
+    return await _update(
+        image,
+        f"{cst.IMAGE_BUILD_NUMBER} = $4",
+        [build_number],
+        psql_db,
+        _building_guard(5) + f" AND {cst.IMAGE_REBUILD_ATTEMPTS} = $7",
+        [TournamentImageStatus.BUILDING.value, image.build_number, image.rebuild_attempts + 1],
+    )
+
+
+async def mark_image_ready(image: TournamentImage, image_ref: str, psql_db: PSQLDB) -> bool:
+    """The build the row was read with pushed its image. False when the row changed meanwhile."""
+    return await _update(
         image,
         f"{cst.IMAGE_STATUS} = $4, {cst.IMAGE_REF} = $5, {cst.IMAGE_ERROR} = NULL",
         [TournamentImageStatus.READY.value, image_ref],
         psql_db,
+        _building_guard(6),
+        [TournamentImageStatus.BUILDING.value, image.build_number],
     )
 
 
 async def mark_image_failed(
     image: TournamentImage, error: str, failure_class: ImageFailureClass, psql_db: PSQLDB
-) -> None:
-    await _update(
+) -> bool:
+    """Fail the row as it was read: still building on the same build, or still pending (a row that never started).
+    False when the row changed meanwhile."""
+    if image.status == TournamentImageStatus.BUILDING:
+        guard, guard_values = _building_guard(7), [TournamentImageStatus.BUILDING.value, image.build_number]
+    else:
+        guard, guard_values = f" AND {cst.IMAGE_STATUS} = $7", [image.status.value]
+    return await _update(
         image,
         f"{cst.IMAGE_STATUS} = $4, {cst.IMAGE_ERROR} = $5, {cst.IMAGE_FAILURE_CLASS} = $6, {cst.IMAGE_GITHUB_TOKEN} = NULL",
         [TournamentImageStatus.FAILED.value, error, failure_class.value],
         psql_db,
+        guard,
+        guard_values,
     )
 
 

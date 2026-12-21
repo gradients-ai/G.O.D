@@ -16,8 +16,9 @@ Row states (table tournament_images): pending -> building -> ready | failed. A p
 fails is retried each cycle up to MAX_START_ATTEMPTS; the build recipe retries the build itself. A build that fails is
 classified from its pipeline and the tail of its log (classify_build_failure): infra (our side), code (the submission) or
 unknown. An infra or unknown failure is rebuilt from the same snapshot and Dockerfile, up to MAX_REBUILDS times; the row
-stays building on the new pipeline meanwhile. A code failure is not rebuilt. A failed row keeps its class and, in error,
-a one-line summary followed by the log tail.
+stays building on the new pipeline meanwhile. A pipeline past BUILD_DEADLINE_SECONDS is cancelled before its rebuild, and
+a successful build whose tag the registry does not serve is handled as an infra failure. A code failure is not rebuilt. A
+failed row keeps its class and, in error, a one-line summary followed by the log tail.
 
 A failed image fails the training rows that need it, except that the row is held (ImageGate.HELD, it stays pending) for
 IMAGE_FAILURE_HOLD_SECONDS after an infra or unknown failure, and after any failure of the boss's image: deleting the
@@ -34,6 +35,8 @@ import re
 import subprocess
 import tempfile
 import time
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
@@ -110,6 +113,9 @@ WOODPECKER_FAILED = frozenset({"failure", "error", "killed", "canceled", "declin
 # Status given to a build past BUILD_DEADLINE_SECONDS, and to a pipeline Woodpecker no longer knows.
 DEADLINE_STATUS = "deadline"
 MISSING_STATUS = "missing"
+# Status given to a successful build whose tag the registry still does not serve MANIFEST_GRACE_SECONDS after it finished.
+NO_MANIFEST_STATUS = "no manifest"
+MANIFEST_GRACE_SECONDS = 600
 # Woodpecker log line types holding the step's output (stdout, stderr); the others are exit code, metadata, progress.
 LOG_OUTPUT_TYPES = frozenset({0, 1})
 MANIFEST_ACCEPT = ", ".join(
@@ -123,7 +129,9 @@ MANIFEST_ACCEPT = ", ".join(
 # Failure classification (classify_build_failure), first match wins. Extend these lists when a new signature shows up in a
 # stored log tail. A wrong infra costs a bounded rebuild; a wrong code fails a miner for our fault.
 # Pipeline statuses that are never the submission's doing.
-INFRA_STATUSES = frozenset({"error", "killed", "canceled", "declined", "skipped", MISSING_STATUS, DEADLINE_STATUS})
+INFRA_STATUSES = frozenset(
+    {"error", "killed", "canceled", "declined", "skipped", MISSING_STATUS, DEADLINE_STATUS, NO_MANIFEST_STATUS}
+)
 # The recipe exits 2 when a build variable is missing.
 MISSING_VARIABLE_EXIT_CODE = 2
 # Searched, lower-cased, in the last build attempt of the log.
@@ -135,7 +143,17 @@ INFRA_LOG_PATTERNS = (
     "unexpected eof",
     "no space left on device",
     "temporary failure in name resolution",
+    "temporary failure resolving",
     "could not resolve host",
+    "no such host",
+    "network is unreachable",
+    "no route to host",
+    "failed to fetch",
+    "timed out",
+    "context deadline exceeded",
+    "httpreadseeker",
+    "unexpected status code",
+    "500 internal server error",
     "toomanyrequests",
     "429 too many requests",
     "failed to push",
@@ -145,16 +163,20 @@ INFRA_LOG_PATTERNS = (
     "cannot connect to the docker daemon",
 )
 INFRA_LOG_REGEXES = (re.compile(r"\b50[234] (bad gateway|service unavailable|gateway time-?out)\b"),)
+# A RUN killed by SIGKILL: out of memory on the build box, or the submission's own doing. Cannot tell which.
+UNKNOWN_LOG_REGEXES = (re.compile(r"exit code: 137\b"),)
+CODE_LOG_REGEXES = (re.compile(r"failed to compute cache key:.*not found"),)  # a COPY of a path the repo does not have
 CODE_LOG_PATTERNS = (
     "failed to read dockerfile",
     "dockerfile parse error",
-    "failed to compute cache key",
     "pull access denied",
     "manifest unknown",
     "did not complete successfully: exit code",
 )
 # The recipe prints "attempt N failed" after each failed buildx run; buildx --progress=plain lines start with "#<n> ".
 _ATTEMPT_FAILED = re.compile(r"^attempt \d+ failed")
+# C0 control characters and DEL, except tab and newline: Postgres TEXT rejects NUL, and the log is the submission's output.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _BUILDX_LINE = re.compile(r"^#\d+ ")
 
 
@@ -337,6 +359,17 @@ async def start_build(settings: ImageBuildSettings, branch: str, dockerfile: str
     return int(response.json()["number"])
 
 
+async def cancel_build(settings: ImageBuildSettings, build_number: int) -> None:
+    """Cancel a pending or running Woodpecker pipeline (POST /api/repos/{id}/pipelines/{number}/cancel)."""
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
+        response = await client.post(
+            f"{settings.woodpecker_url}/api/repos/{settings.woodpecker_repo_id}/pipelines/{build_number}/cancel",
+            headers={"Authorization": f"Bearer {settings.woodpecker_token}"},
+        )
+    if response.status_code >= 300:
+        raise BuildServiceError(f"Woodpecker refused the cancel ({response.status_code}): {response.text[:300]}")
+
+
 @dataclass(frozen=True)
 class BuildStep:
     """One step of a Woodpecker pipeline. `id` (not `pid`) addresses its log."""
@@ -428,7 +461,7 @@ async def step_log_tail(settings: ImageBuildSettings, build_number: int, step_id
             if entry.get("type", 0) not in LOG_OUTPUT_TYPES:
                 continue
             text = base64.b64decode(entry.get("data") or "").decode("utf-8", errors="replace")
-            lines.extend(text.rstrip("\n").split("\n"))
+            lines.extend(_CONTROL_CHARACTERS.sub("", line) for line in text.rstrip("\n").split("\n"))
         return lines[-LOG_CLASSIFY_LINES:]
     except Exception as e:
         logger.warning(f"Could not read the log of build #{build_number} step {step_id}: {type(e).__name__}: {e}")
@@ -499,6 +532,14 @@ def classify_build_failure(
         match = regex.search(text)
         if match:
             return ImageFailureClass.INFRA, f'matched "{match.group(0)}"'
+    for regex in UNKNOWN_LOG_REGEXES:
+        match = regex.search(text)
+        if match:
+            return ImageFailureClass.UNKNOWN, f'matched "{match.group(0)}"'
+    for regex in CODE_LOG_REGEXES:
+        match = regex.search(text)
+        if match:
+            return ImageFailureClass.CODE, f'matched "{regex.pattern}"'
     for pattern in CODE_LOG_PATTERNS:
         if pattern in text:
             return ImageFailureClass.CODE, f'matched "{pattern}"'
@@ -514,12 +555,12 @@ class BuildFailure:
     build_number: int | None
     tail: str
 
-    def error(self, failure_class: ImageFailureClass | None = None, note: str = "") -> str:
-        """The row's error: '[class] summary; note', then the log tail."""
+    def error(self, failure_class: ImageFailureClass | None = None, note: str = "", tail: bool = True) -> str:
+        """The row's error: '[class] summary; note', then the log tail (unless `tail` is False)."""
         text = f"[{(failure_class or self.failure_class).value}] {self.summary}{f'; {note}' if note else ''}"
-        if self.tail:
+        if tail and self.tail:
             text += f"\n--- last lines of build #{self.build_number} ---\n{self.tail}"
-        return text
+        return _CONTROL_CHARACTERS.sub("", text)
 
 
 async def describe_failure(
@@ -529,14 +570,21 @@ async def describe_failure(
     step = state.failing_step()
     lines = await step_log_tail(settings, build_number, step.id) if step is not None and step.id else []
     failure_class, reason = classify_build_failure(status, step, lines, state.errors)
-    ended = f"still {state.status} after the deadline" if status == DEADLINE_STATUS else f"ended: {status}"
+    if status == DEADLINE_STATUS:
+        ended = f"still {state.status} after the deadline"
+    elif status == NO_MANIFEST_STATUS:
+        ended = "succeeded, but the registry has no manifest for its tag"
+    else:
+        ended = f"ended: {status}"
     step_text = f" (step {step.name}, exit {step.exit_code})" if step is not None and step.started else ""
-    tail = "\n".join(lines[-ERROR_TAIL_LINES:])[-ERROR_TAIL_CHARS:]
+    # Line by line: sanitize_git_text joins a text that holds a URL with credentials into one line.
+    secrets = (settings.snapshot_token, settings.woodpecker_token)
+    tail = "\n".join(sanitize_git_text(line, *secrets) for line in lines[-ERROR_TAIL_LINES:])[-ERROR_TAIL_CHARS:]
     return BuildFailure(
         failure_class=failure_class,
         summary=f"build #{build_number} {ended}{step_text}; {reason}",
         build_number=build_number,
-        tail=sanitize_git_text(tail, settings.snapshot_token, settings.woodpecker_token),
+        tail=tail,
     )
 
 
@@ -632,35 +680,115 @@ def _seconds_since_update(row: TournamentImage) -> float:
     return (datetime.now(timezone.utc) - updated_at).total_seconds()
 
 
+# The failure of each (scope, source, variant, build number) being handled, so a rebuild that does not start is tried again
+# without reading the log again. Dropped once the row has moved on.
+_failures: dict[tuple[str, str, str, int | None], BuildFailure] = {}
+
+
+def _failure_key(row: TournamentImage) -> tuple[str, str, str, int | None]:
+    return (row.scope, row.source, row.variant.value, row.build_number)
+
+
+async def _failure_of(
+    row: TournamentImage, state: BuildState, status: str, settings: ImageBuildSettings, label: str
+) -> BuildFailure:
+    """The row's failure, read once per build. A pipeline past the deadline is cancelled first, so it does not run (or
+    push the same tag) beside its rebuild; when the cancel fails the rebuild goes ahead anyway."""
+    key = _failure_key(row)
+    if key not in _failures:
+        if status == DEADLINE_STATUS:
+            try:
+                await cancel_build(settings, row.build_number)
+                logger.info(f"Cancelled {label}: still {state.status} after the deadline")
+            except Exception as e:
+                logger.warning(f"Could not cancel {label} past the deadline, going on: {type(e).__name__}: {e}")
+        _failures[key] = await describe_failure(settings, row.build_number, state, status)
+    return _failures[key]
+
+
+async def _write_error(write: Callable[[str], Awaitable[bool]], error: str, summary: str, label: str) -> bool:
+    """`write(error)`; when that raises, once more with `summary` (the error without the log tail), so a log the
+    database will not take cannot leave the row stuck."""
+    try:
+        return await write(error)
+    except Exception as e:
+        logger.warning(f"Could not store the failure of {label} with its log tail, storing the summary: {type(e).__name__}: {e}")
+    return await write(summary)
+
+
 async def _handle_failed_build(
     row: TournamentImage, state: BuildState, status: str, settings: ImageBuildSettings, config: Config
 ) -> None:
-    """Rebuild a failed build from the same snapshot (infra or unknown, within MAX_REBUILDS), else fail the row."""
+    """Rebuild a failed build from the same snapshot (infra or unknown, within MAX_REBUILDS), else fail the row.
+
+    The rebuild is counted before it is started (claim_rebuild), so a write that fails afterwards can never start more
+    than MAX_REBUILDS pipelines. Every write is guarded on the row still building on the build read here."""
     label = f"{image_tag(row)} build #{row.build_number}"
-    failure = await describe_failure(settings, row.build_number, state, status)
+    failure = await _failure_of(row, state, status, settings, label)
     failure_class = failure.failure_class
     note = f"rebuilt {row.rebuild_attempts} times" if row.rebuild_attempts else ""
     if failure_class != ImageFailureClass.CODE and row.rebuild_attempts < MAX_REBUILDS:
         if row.dockerfile is None:
             note = "no Dockerfile stored, not rebuilt"
         else:
+            claimed = await _write_error(
+                lambda error: images_sql.claim_rebuild(row, error, config.psql_db),
+                failure.error(),
+                failure.error(tail=False),
+                label,
+            )
+            if not claimed:
+                logger.info(f"{label} changed while its failure was handled, left for the next cycle")
+                _failures.pop(_failure_key(row), None)
+                return
             try:
                 number = await start_build(settings, snapshot_branch(row.scope, row.source), row.dockerfile, image_tag(row))
             except Exception as e:
+                await images_sql.release_rebuild(row, config.psql_db)
                 if _seconds_since_update(row) <= BUILD_DEADLINE_SECONDS:
                     logger.warning(f"Image rebuild of {label} did not start, tried again next cycle: {type(e).__name__}: {e}")
                     return
                 failure_class = ImageFailureClass.INFRA
                 note = "; ".join(filter(None, [note, f"rebuild did not start: {type(e).__name__}: {e}"]))
             else:
-                await images_sql.record_rebuild(row, number, failure.error(), config.psql_db)
+                _failures.pop(_failure_key(row), None)
+                await images_sql.record_rebuild(row, number, config.psql_db)
                 logger.warning(
                     f"Image rebuild {row.rebuild_attempts + 1}/{MAX_REBUILDS} started: {label} -> #{number}: "
                     f"[{failure_class.value}] {failure.summary}"
                 )
                 return
-    await images_sql.mark_image_failed(row, failure.error(failure_class, note), failure_class, config.psql_db)
+    stored = await _write_error(
+        lambda error: images_sql.mark_image_failed(row, error, failure_class, config.psql_db),
+        failure.error(failure_class, note),
+        failure.error(failure_class, note, tail=False),
+        label,
+    )
+    _failures.pop(_failure_key(row), None)
+    if not stored:
+        logger.info(f"{label} changed while its failure was handled, left as it is")
+        return
     logger.warning(f"Image build failed [{failure_class.value}]: {label}: {failure.summary}{f'; {note}' if note else ''}")
+    await _drop_snapshot_if_done(row, settings, config)
+
+
+async def _handle_successful_build(
+    row: TournamentImage, state: BuildState, settings: ImageBuildSettings, config: Config
+) -> None:
+    """Record the digest the build pushed. A tag the registry still does not serve MANIFEST_GRACE_SECONDS after the build
+    finished is handled as an infra failure (rebuilt)."""
+    label = f"{image_tag(row)} build #{row.build_number}"
+    try:
+        digest = await image_digest(settings, image_tag(row))
+    except Exception:
+        if state.finished and time.time() - state.finished > MANIFEST_GRACE_SECONDS:
+            await _handle_failed_build(row, state, NO_MANIFEST_STATUS, settings, config)
+            return
+        raise
+    if not await images_sql.mark_image_ready(row, image_ref(settings, digest), config.psql_db):
+        logger.info(f"{label} changed before its digest was recorded, left as it is")
+        return
+    logger.info(f"Image ready: {label}: {digest}")
     await _drop_snapshot_if_done(row, settings, config)
 
 
@@ -670,10 +798,7 @@ async def refresh_building_images(settings: ImageBuildSettings, config: Config) 
         try:
             state = await build_state(settings, row.build_number)
             if state.status == WOODPECKER_DONE:
-                digest = await image_digest(settings, image_tag(row))
-                await images_sql.mark_image_ready(row, image_ref(settings, digest), config.psql_db)
-                logger.info(f"Image ready: {label}: {digest}")
-                await _drop_snapshot_if_done(row, settings, config)
+                await _handle_successful_build(row, state, settings, config)
             elif state.status in WOODPECKER_FAILED or state.status == MISSING_STATUS:
                 await _handle_failed_build(row, state, state.status, settings, config)
             elif state.created and time.time() - state.created > BUILD_DEADLINE_SECONDS:

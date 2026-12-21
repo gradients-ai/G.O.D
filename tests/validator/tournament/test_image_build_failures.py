@@ -133,6 +133,41 @@ def test_classifier_table(status, step, lines, expected):
     assert failure_class == ImageFailureClass(expected), reason
 
 
+RUN_EXIT_100 = '#9 ERROR: process "/bin/sh -c apt-get update" did not complete successfully: exit code: 100'
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Err:1 http://archive.ubuntu.com/ubuntu jammy InRelease Temporary failure resolving 'archive.ubuntu.com'",
+        "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x.deb  Connection timed out",
+        "pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='pypi.org'): Read timed out.",
+        "curl: (28) Operation timed out after 30001 milliseconds",
+        "dial tcp: lookup proxy.golang.org on 10.0.0.2:53: no such host",
+        "connect: network is unreachable",
+        "connect: no route to host",
+        "failed to resolve source metadata: context deadline exceeded",
+        "#4 ERROR: failed to compute cache key: failed to copy: httpReadSeeker: failed open: unexpected status code "
+        "https://registry-1.docker.io/v2/x: 500 Internal Server Error",
+    ],
+)
+def test_network_failures_inside_a_run_step_are_ours(line):
+    failure_class, reason = classify_build_failure("failure", STEP, _attempts([f"#9 {line}", RUN_EXIT_100]))
+    assert failure_class == ImageFailureClass.INFRA, reason
+
+
+def test_a_run_killed_with_137_is_unknown():
+    line = '#9 ERROR: process "/bin/sh -c python train_prep.py" did not complete successfully: exit code: 137'
+    failure_class, reason = classify_build_failure("failure", STEP, _attempts([line]))
+    assert failure_class == ImageFailureClass.UNKNOWN, reason
+
+
+def test_a_copy_of_a_missing_path_is_code():
+    line = '#7 ERROR: failed to compute cache key: failed to calculate checksum of ref x::y: "/requirements.txt": not found'
+    assert classify_build_failure("failure", STEP, _attempts([line]))[0] == ImageFailureClass.CODE
+
+
+
 def test_pipeline_errors_are_ours():
     failure_class, reason = classify_build_failure("failure", STEP, _attempts(RUN_FAILED), ("no agent available",))
     assert failure_class == ImageFailureClass.INFRA
@@ -186,6 +221,29 @@ async def test_step_log_tail_decodes_output_lines_only(monkeypatch):
     assert lines == ["first line", "to stderr", "bad � byte"]
 
 
+async def test_step_log_tail_drops_control_characters(monkeypatch):
+    _patch_http(monkeypatch, lambda request: httpx.Response(200, json=[_log_entry(b"nul\x00 bell\x07 tab\tend\r\n")]))
+    assert await image_builds.step_log_tail(SETTINGS, 358, 42) == ["nul bell tab\tend"]
+
+
+async def test_cancel_build_posts_to_the_v3_cancel_route(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.headers["Authorization"]))
+        return httpx.Response(204)
+
+    _patch_http(monkeypatch, handler)
+    await image_builds.cancel_build(SETTINGS, 358)
+    assert seen == [("POST", "/api/repos/1/pipelines/358/cancel", "Bearer wp-token")]
+
+
+async def test_cancel_build_raises_when_refused(monkeypatch):
+    _patch_http(monkeypatch, lambda request: httpx.Response(403, text="forbidden"))
+    with pytest.raises(image_builds.BuildServiceError):
+        await image_builds.cancel_build(SETTINGS, 358)
+
+
 async def test_step_log_tail_is_empty_on_an_http_error(monkeypatch):
     _patch_http(monkeypatch, lambda request: httpx.Response(500))
     assert await image_builds.step_log_tail(SETTINGS, 358, 42) == []
@@ -209,24 +267,51 @@ async def test_build_state_of_an_unknown_pipeline_is_missing(monkeypatch):
 # ------------------------------------------------------------------------------------------------------- rebuild policy
 
 
-class Builds:
-    """refresh_building_images with Woodpecker and the SQL module mocked."""
+@pytest.fixture(autouse=True)
+def _no_remembered_failures(monkeypatch):
+    monkeypatch.setattr(image_builds, "_failures", {})
 
-    def __init__(self, monkeypatch, row: TournamentImage, status: str = "failure", log: list[str] | None = None) -> None:
+
+class Builds:
+    """refresh_building_images with Woodpecker and the SQL module mocked. `calls` records the order of the side effects."""
+
+    def __init__(
+        self,
+        monkeypatch,
+        row: TournamentImage,
+        status: str = "failure",
+        log: list[str] | None = None,
+        created: int | None = None,
+        finished: int | None = None,
+    ) -> None:
         self.row = row
-        state = BuildState(status=status, created=int(datetime.now().timestamp()), steps=(STEP,))
+        self.calls: list[str] = []
+        created = created if created is not None else int(datetime.now().timestamp())
+        state = BuildState(status=status, created=created, finished=finished, steps=(STEP,))
         monkeypatch.setattr(images_sql, "get_images_with_status", AsyncMock(return_value=[row]))
         monkeypatch.setattr(image_builds, "build_state", AsyncMock(return_value=state))
-        monkeypatch.setattr(image_builds, "step_log_tail", AsyncMock(return_value=log if log is not None else []))
-        self.start_build = AsyncMock(return_value=359)
-        monkeypatch.setattr(image_builds, "start_build", self.start_build)
-        self.record_rebuild = AsyncMock()
-        monkeypatch.setattr(images_sql, "record_rebuild", self.record_rebuild)
-        self.mark_image_failed = AsyncMock()
-        monkeypatch.setattr(images_sql, "mark_image_failed", self.mark_image_failed)
+        self.step_log_tail = AsyncMock(return_value=log if log is not None else [])
+        monkeypatch.setattr(image_builds, "step_log_tail", self.step_log_tail)
+        self.cancel_build = self._mock(monkeypatch, image_builds, "cancel_build", None)
+        self.start_build = self._mock(monkeypatch, image_builds, "start_build", 359)
+        self.claim_rebuild = self._mock(monkeypatch, images_sql, "claim_rebuild", True)
+        self.release_rebuild = self._mock(monkeypatch, images_sql, "release_rebuild", True)
+        self.record_rebuild = self._mock(monkeypatch, images_sql, "record_rebuild", True)
+        self.mark_image_failed = self._mock(monkeypatch, images_sql, "mark_image_failed", True)
+        self.mark_image_ready = self._mock(monkeypatch, images_sql, "mark_image_ready", True)
         monkeypatch.setattr(images_sql, "count_unfinished", AsyncMock(return_value=0))
         self.delete_snapshot = MagicMock()
         monkeypatch.setattr(image_builds, "delete_snapshot_branch", self.delete_snapshot)
+
+    def _mock(self, monkeypatch, module, name: str, value) -> AsyncMock:
+        mock = AsyncMock(return_value=value)
+
+        async def recorded(*args, **kwargs):
+            self.calls.append(name)
+            return await mock(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, recorded)
+        return mock
 
     async def refresh(self) -> None:
         await image_builds.refresh_building_images(SETTINGS, CONFIG)
@@ -246,8 +331,10 @@ async def test_an_infra_failure_is_rebuilt_from_the_same_snapshot(monkeypatch):
     builds.start_build.assert_awaited_once_with(
         SETTINGS, "t/tourn/0123456789abcdef", DOCKERFILE, "tourn-0123456789abcdef-text"
     )
-    row, number, error, _db = builds.record_rebuild.await_args.args
+    assert builds.calls == ["claim_rebuild", "start_build", "record_rebuild"]
+    _row, number, _db = builds.record_rebuild.await_args.args
     assert number == 359
+    _row, error, _db = builds.claim_rebuild.await_args.args
     assert error.startswith('[infra] build #358 ended: failure (step build-and-push, exit 1); matched "i/o timeout"')
     assert "--- last lines of build #358 ---" in error
     builds.mark_image_failed.assert_not_awaited()
@@ -292,6 +379,11 @@ async def test_a_rebuild_that_cannot_start_leaves_the_row_for_the_next_cycle(mon
     await builds.refresh()
     builds.record_rebuild.assert_not_awaited()
     builds.mark_image_failed.assert_not_awaited()
+    assert builds.calls == ["claim_rebuild", "start_build", "release_rebuild"]
+    # The next cycle tries again without reading the log again.
+    await builds.refresh()
+    builds.step_log_tail.assert_awaited_once()
+    assert builds.start_build.await_count == 2
 
 
 async def test_a_rebuild_that_cannot_start_past_the_deadline_fails_as_infra(monkeypatch):
@@ -322,6 +414,117 @@ async def test_the_log_tail_is_bounded_and_sanitised(monkeypatch):
     assert len(tail.splitlines()) <= image_builds.ERROR_TAIL_LINES
     assert len(tail) <= image_builds.ERROR_TAIL_CHARS
     assert "snap-token" not in error
+
+
+async def test_the_log_tail_keeps_its_lines_when_it_holds_urls(monkeypatch):
+    log = ["Collecting torch@https://download.example/torch.whl", "Downloading https://user:secret@pypi.example/x"]
+    builds = Builds(monkeypatch, _image(), log=_attempts(log + RUN_FAILED))
+    await builds.refresh()
+    error, _class = builds.failed_with()
+    tail = error.split("---\n", 1)[1].splitlines()
+    assert tail[1:3] == ["Collecting torch@https://download.example/torch.whl", "Downloading https://pypi.example/x"]
+    assert "secret" not in error
+
+
+async def test_a_nul_byte_in_the_log_is_not_written(monkeypatch):
+    builds = Builds(monkeypatch, _image(), log=_attempts(["#9 printing \x00 here", RUN_FAILED[-1]]))
+    await builds.refresh()
+    error, failure_class = builds.failed_with()
+    assert failure_class == ImageFailureClass.CODE
+    assert "\x00" not in error
+    assert "#9 printing  here" in error
+
+
+async def test_a_failed_write_is_retried_without_the_log_tail(monkeypatch):
+    builds = Builds(monkeypatch, _image(), log=_attempts(RUN_FAILED))
+    builds.mark_image_failed.side_effect = [ValueError("invalid byte sequence"), True]
+    await builds.refresh()
+    first, second = (call.args[1] for call in builds.mark_image_failed.await_args_list)
+    assert "--- last lines" in first
+    assert second == first.split("\n", 1)[0]
+    builds.delete_snapshot.assert_called_once()
+
+
+async def test_a_claim_that_cannot_store_the_tail_stores_the_summary_and_rebuilds(monkeypatch):
+    builds = Builds(monkeypatch, _image(), log=INFRA_LOG)
+    builds.claim_rebuild.side_effect = [ValueError("invalid byte sequence"), True]
+    await builds.refresh()
+    assert "--- last lines" not in builds.claim_rebuild.await_args.args[1]
+    builds.start_build.assert_awaited_once()
+
+
+async def test_a_write_failing_after_the_rebuild_started_cannot_start_more_than_the_limit(monkeypatch):
+    # record_rebuild fails every time: the row keeps the old build number, but each claim counts a rebuild first.
+    row = _image()
+    builds = Builds(monkeypatch, row, log=INFRA_LOG)
+    builds.record_rebuild.side_effect = RuntimeError("database gone")
+    for attempts in range(image_builds.MAX_REBUILDS + 2):
+        row = _image(rebuild_attempts=min(attempts, image_builds.MAX_REBUILDS))
+        monkeypatch.setattr(images_sql, "get_images_with_status", AsyncMock(return_value=[row]))
+        await builds.refresh()
+    assert builds.start_build.await_count == image_builds.MAX_REBUILDS
+    assert builds.calls[:2] == ["claim_rebuild", "start_build"]
+
+
+async def test_a_row_changed_meanwhile_is_not_rebuilt(monkeypatch):
+    builds = Builds(monkeypatch, _image(), log=INFRA_LOG)
+    builds.claim_rebuild.return_value = False
+    await builds.refresh()
+    builds.start_build.assert_not_awaited()
+    builds.mark_image_failed.assert_not_awaited()
+
+
+async def test_a_row_changed_meanwhile_is_not_failed_or_its_snapshot_dropped(monkeypatch):
+    builds = Builds(monkeypatch, _image(), log=_attempts(RUN_FAILED))
+    builds.mark_image_failed.return_value = False
+    await builds.refresh()
+    builds.delete_snapshot.assert_not_called()
+
+
+OLD = int(datetime.now().timestamp()) - image_builds.BUILD_DEADLINE_SECONDS - 60
+
+
+async def test_a_build_past_the_deadline_is_cancelled_before_its_rebuild(monkeypatch):
+    builds = Builds(monkeypatch, _image(), status="running", created=OLD)
+    await builds.refresh()
+    assert builds.calls == ["cancel_build", "claim_rebuild", "start_build", "record_rebuild"]
+    assert builds.cancel_build.await_args.args == (SETTINGS, 358)
+    assert builds.claim_rebuild.await_args.args[1].startswith("[infra] build #358 still running after the deadline")
+
+
+async def test_a_cancel_that_fails_does_not_stop_the_rebuild(monkeypatch):
+    builds = Builds(monkeypatch, _image(), status="pending", created=OLD)
+    builds.cancel_build.side_effect = image_builds.BuildServiceError("Woodpecker refused the cancel (500)")
+    await builds.refresh()
+    builds.start_build.assert_awaited_once()
+    builds.record_rebuild.assert_awaited_once()
+
+
+async def test_a_running_build_within_the_deadline_is_left_alone(monkeypatch):
+    builds = Builds(monkeypatch, _image(), status="running")
+    await builds.refresh()
+    assert builds.calls == []
+
+
+async def test_a_success_is_recorded_on_the_build_read(monkeypatch):
+    builds = Builds(monkeypatch, _image(), status="success")
+    monkeypatch.setattr(image_builds, "image_digest", AsyncMock(return_value="sha256:abc"))
+    await builds.refresh()
+    assert builds.mark_image_ready.await_args.args[1] == "registry.example/god/trainers@sha256:abc"
+    builds.delete_snapshot.assert_called_once()
+
+
+async def test_a_success_without_a_manifest_waits_then_is_rebuilt(monkeypatch):
+    missing = AsyncMock(side_effect=image_builds.BuildServiceError("Registry has no manifest"))
+    monkeypatch.setattr(image_builds, "image_digest", missing)
+    now = int(datetime.now().timestamp())
+    builds = Builds(monkeypatch, _image(), status="success", finished=now - 60)
+    await builds.refresh()
+    assert builds.calls == []
+    builds = Builds(monkeypatch, _image(), status="success", finished=now - image_builds.MANIFEST_GRACE_SECONDS - 60)
+    await builds.refresh()
+    assert builds.calls == ["claim_rebuild", "start_build", "record_rebuild"]
+    assert builds.claim_rebuild.await_args.args[1].startswith("[infra] build #358 succeeded, but the registry has no manifest")
 
 
 # ---------------------------------------------------------------------------------------------------------- start path
@@ -415,21 +618,58 @@ def _mock_psql():
     return psql, conn
 
 
-async def test_record_rebuild_keeps_the_row_building_on_the_new_pipeline():
+async def test_claim_rebuild_counts_first_and_is_guarded():
     psql, conn = _mock_psql()
-    await images_sql.record_rebuild(_image(), 359, "[infra] build #358 ended", psql)
+    assert await images_sql.claim_rebuild(_image(rebuild_attempts=1), "[infra] build #358 ended", psql)
     query, *args = conn.execute.await_args.args
     assert f"{cst.IMAGE_REBUILD_ATTEMPTS} = {cst.IMAGE_REBUILD_ATTEMPTS} + 1" in query
-    assert f"{cst.IMAGE_STATUS} =" not in query
-    assert args == ["tourn", "0123456789abcdef", "text", 359, "[infra] build #358 ended"]
+    assert f"{cst.UPDATED_AT}" not in query  # the deadline for starting the rebuild is not pushed back
+    assert f"{cst.IMAGE_STATUS} = $5 AND {cst.IMAGE_BUILD_NUMBER} = $6 AND {cst.IMAGE_REBUILD_ATTEMPTS} = $7" in query
+    assert args == ["tourn", "0123456789abcdef", "text", "[infra] build #358 ended", "building", 358, 1]
 
 
-async def test_mark_image_failed_stores_the_class():
+async def test_release_rebuild_undoes_the_claim():
+    psql, conn = _mock_psql()
+    await images_sql.release_rebuild(_image(rebuild_attempts=1), psql)
+    query, *args = conn.execute.await_args.args
+    assert f"{cst.UPDATED_AT}" not in query
+    assert args == ["tourn", "0123456789abcdef", "text", 1, "building", 358, 2]
+
+
+async def test_record_rebuild_keeps_the_row_building_on_the_new_pipeline():
+    psql, conn = _mock_psql()
+    await images_sql.record_rebuild(_image(rebuild_attempts=1), 359, psql)
+    query, *args = conn.execute.await_args.args
+    assert f"{cst.IMAGE_STATUS} = $5 AND {cst.IMAGE_BUILD_NUMBER} = $6 AND {cst.IMAGE_REBUILD_ATTEMPTS} = $7" in query
+    assert f"SET {cst.IMAGE_STATUS}" not in query
+    assert args == ["tourn", "0123456789abcdef", "text", 359, "building", 358, 2]
+
+
+async def test_mark_image_failed_stores_the_class_on_the_build_read():
     psql, conn = _mock_psql()
     await images_sql.mark_image_failed(_image(), "[code] boom", ImageFailureClass.CODE, psql)
     query, *args = conn.execute.await_args.args
     assert f"{cst.IMAGE_FAILURE_CLASS} = $6" in query
-    assert args == ["tourn", "0123456789abcdef", "text", "failed", "[code] boom", "code"]
+    assert f"{cst.IMAGE_STATUS} = $7 AND {cst.IMAGE_BUILD_NUMBER} = $8" in query
+    assert args == ["tourn", "0123456789abcdef", "text", "failed", "[code] boom", "code", "building", 358]
+
+
+async def test_mark_image_failed_on_a_pending_row_is_guarded_on_pending():
+    psql, conn = _mock_psql()
+    row = _image(status=TournamentImageStatus.PENDING, build_number=None)
+    await images_sql.mark_image_failed(row, "[code] no Dockerfile", ImageFailureClass.CODE, psql)
+    query, *args = conn.execute.await_args.args
+    assert query.rstrip().endswith(f"{cst.IMAGE_STATUS} = $7")
+    assert args[-1] == "pending"
+
+
+async def test_mark_image_ready_is_guarded_and_reports_a_changed_row():
+    psql, conn = _mock_psql()
+    conn.execute.return_value = "UPDATE 0"
+    assert not await images_sql.mark_image_ready(_image(), "registry.example/god/trainers@sha256:abc", psql)
+    query, *args = conn.execute.await_args.args
+    assert f"{cst.IMAGE_STATUS} = $6 AND {cst.IMAGE_BUILD_NUMBER} = $7" in query
+    assert args[-2:] == ["building", 358]
 
 
 async def test_rows_read_back_with_their_failure_fields():
