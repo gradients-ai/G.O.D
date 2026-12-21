@@ -94,7 +94,7 @@ Each file is compared line by line with this repository's `LICENSE.md` and `NOTI
 
 Your image is built once, before your first task: when the tournament starts, from your pinned commit, on the validator's build server, with the repository root as build context. Each Dockerfile your guide names is built when present. Every task of yours in the tournament runs that exact image.
 
-The build server has no GPU. No `RUN` step can access one: a step that needs a GPU (`nvidia-smi`, `torch.cuda.is_available()`, a check that a GPU kernel library is usable, compiling kernels for the detected GPU) fails the build. CUDA base images, CUDA wheels and toolkits are fine. Check GPU things when your training starts, in the container, where the task's GPUs are.
+The build server has no GPU. No `RUN` step can access one: a step that needs a GPU (`nvidia-smi`, a check that a GPU kernel library is usable, compiling kernels for the detected GPU) fails the build, or quietly builds a CPU-only result. CUDA base images, CUDA wheels and toolkits are fine. Check GPU things when your training starts, in the container, where the task's GPUs are.
 
 For each task the trainer does this:
 
