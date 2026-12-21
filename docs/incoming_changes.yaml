@@ -433,8 +433,8 @@ changes:
     miner_action: >-
       Make sure your training script handles a 9B Qwen3.5 reasoning model (its linear-attention layers included)
       and calibration rows that are maths questions without reference losses, for every kind of task. Check that the
-      models it trains still reach a final boxed answer within the length limit: an answer cut off at the limit
-      scores 0. For MLX, a standard mlx_lm.convert upload is accepted.
+      models it trains still reach a final boxed answer within the 4-hour generation limit: an answer still unfinished
+      then scores 0. For MLX, an mlx_lm.convert upload made from Affine's original Affine-I-9B repo is accepted.
     prs: [1564]
     docs: [docs/miner_compression.md]
     shipped_on: null
