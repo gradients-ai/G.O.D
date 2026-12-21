@@ -31,6 +31,7 @@ trainer: pull <registry>/god/trainers@sha256:..., layers straight from the bucke
 
 - Text and compression build the text Dockerfile. Image tournaments build both image Dockerfiles when present.
 - All images share one registry repository, so layers participants have in common are uploaded and stored once.
+- The box has no GPU: build steps cannot reach one, so a Dockerfile step that needs a GPU fails the build ([docs/miner.md](../../docs/miner.md#how-your-code-runs)).
 - The same code is built once per tournament, whoever it is for. A build is retried three times; images are deleted `IMAGE_RETENTION_HOURS` after push; a snapshot branch is deleted once its images are built.
 
 ## Setup
