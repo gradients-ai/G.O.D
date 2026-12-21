@@ -41,11 +41,15 @@ The validator classifies each failed pipeline from its status, its failing step 
 
 | Class | Meaning | Rebuilt | Training rows |
 | --- | --- | --- | --- |
-| `infra` | Our side: pipeline killed, cancelled or errored, no step started, network or registry errors, a full disk, the validator's 4-hour deadline. | Up to 2 times, from the same snapshot and Dockerfile. | Held (pending) for 2 hours, then failed. |
-| `unknown` | No known signature, or the log could not be read. | Up to 2 times. | Held for 2 hours, then failed. |
-| `code` | The submission: a missing Dockerfile, a Dockerfile that does not parse, a `RUN` step that fails with no network error in the same attempt, a missing base image. | Never. | Failed at once. The boss's rows are held for 2 hours on every class. |
+| `infra` | Our side: pipeline killed, cancelled or errored, no step started, network, DNS or registry errors (also inside a `RUN` step), a full disk, the validator's 4-hour deadline (the old pipeline is cancelled before the rebuild), a successful build whose tag the registry does not serve. | Up to 2 times, from the same snapshot and Dockerfile. | Held (pending) for 2 hours, then failed. |
+| `unknown` | No known signature, a `RUN` killed with exit code 137 (out of memory, or the submission), or the log could not be read. | Up to 2 times. | Held for 2 hours, then failed. |
+| `code` | The submission: a missing Dockerfile, a Dockerfile that does not parse, a `COPY` of a path the repo does not have, a `RUN` step that fails with no network error in the same attempt, a missing base image. | Never. | Failed at once. The boss's rows are held for 2 hours on every class. |
 
 While it is rebuilt the row stays `building`, with `rebuild_attempts` counting the new pipelines and `error` holding the failure that caused the rebuild. A failed row has `failure_class` set; the first line of `error` is the summary (`[infra] build #358 ended: failure (step build-and-push, exit 1); matched "i/o timeout"; rebuilt 2 times`), followed by the last lines of the log.
+
+Control characters are removed from the stored log tail. If the row cannot be written with the tail, it is written with the summary line only.
+
+The 2-hour hold runs from the moment the image failed (the row's `updated_at`), not from when a training row first needs it. A training row that reaches a failed image more than 2 hours after the failure (a later task of the same tournament with the same repo and commit, including the boss's) is failed on its first pass, even for `infra`. So an `infra` or `unknown` failure that nobody retried keeps failing that participant's later rows at once, until its image row is deleted.
 
 To retry a failed image, delete its `tournament_images` row while its training rows are held. The scheduler queues a fresh build from the participant's registered repo and commit on its next pass.
 
@@ -54,4 +58,4 @@ To retry a failed image, delete its `tournament_images` row while its training r
 1. Create a private snapshot repo on GitHub with a read-write token, a GitHub OAuth app (callback `https://<BUILD_BOX_HOST>/authorize`), and a bucket with a key limited to it.
 2. On a box with Docker (ports 80, 443, 5000 open), copy this directory, fill `.env` from `env.example` and run `./setup.sh` as root.
 3. Log in at `https://<BUILD_BOX_HOST>`, create an API token (User settings, CLI & API), set `WOODPECKER_TOKEN` in `.env` and run `./setup.sh configure-repo`. It prints the repo id.
-4. Validator: apply the migrations (`task dbup`) and set the `IMAGE_BUILD_*` settings ([developer guide](../../docs/developer.md#validator-valienv)). Trainers: set `IMAGE_REGISTRY_USERNAME` and `IMAGE_REGISTRY_PASSWORD` (`trainer` and `state/trainer.pass`).
+4. Validator: apply the migrations (`task dbup`) before deploying a validator version that needs them (the image gate reads the new `tournament_images` columns, so on the old schema nothing is scheduled), and set the `IMAGE_BUILD_*` settings ([developer guide](../../docs/developer.md#validator-valienv)). Trainers: set `IMAGE_REGISTRY_USERNAME` and `IMAGE_REGISTRY_PASSWORD` (`trainer` and `state/trainer.pass`).
