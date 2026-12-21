@@ -3,6 +3,7 @@ from datetime import timedelta
 from datetime import timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from core.models.tournament_models import TournamentType
@@ -272,3 +273,94 @@ async def test_quant_prebuild_reuses_the_text_prebuild_of_the_same_code(env):
     quant = env.store.scope_rows("pre-quant-20261228")
     assert {row.hotkey for row in quant} == {EMISSION_BURN_HOTKEY, "hk1", "hk2"}
     assert all(row.reused_from_scope == SCOPE and row.status == TournamentImageStatus.READY for row in quant)
+
+
+# ---------------------------------------------------------------------------------------------------------- pre-pull
+
+
+def _digest_ref(i: int) -> str:
+    return f"registry.example:5000/god/trainers@sha256:{i:064x}"
+
+
+class FakeTrainers:
+    """Trainers answering the pre-pull request with a status code each (an exception is raised instead)."""
+
+    def __init__(self, monkeypatch, answers: dict[str, object]):
+        self.answers = answers
+        self.posts: list[tuple[str, list[str]]] = []
+
+        async def trainers(_db):
+            return [SimpleNamespace(trainer_ip=ip) for ip in self.answers]
+
+        async def post(url, payload):
+            ip = url.removeprefix("http://").split("/", 1)[0]
+            self.posts.append((ip, payload["image_refs"]))
+            answer = self.answers[ip]
+            if isinstance(answer, Exception):
+                raise answer
+            body = {"statuses": {ref: "queued" for ref in payload["image_refs"]}} if answer == 200 else {}
+            return httpx.Response(answer, json=body, request=httpx.Request("POST", url))
+
+        monkeypatch.setattr(tournament_sql, "get_trainers", trainers)
+        monkeypatch.setattr(image_prebuild, "_prepull_post", post)
+        monkeypatch.setattr(image_prebuild, "_prepull_unsupported_warned", set())
+
+
+def _ready(env, scope: str = SCOPE) -> list[str]:
+    """Mark every row of the scope ready, each with its own digest. Returns the refs."""
+    refs = []
+    for i, key in enumerate(k for k in env.store.order if k[0] == scope):
+        ref = _digest_ref(i)
+        env.store.rows[key] = env.store.rows[key].model_copy(update={"status": TournamentImageStatus.READY, "image_ref": ref})
+        refs.append(ref)
+    return refs
+
+
+async def test_ready_images_are_sent_to_every_trainer_each_cycle(env, monkeypatch):
+    fake = FakeTrainers(monkeypatch, {"10.0.0.1:8001": 200, "10.0.0.2:9000": 200})
+    await _text(env, 0.5)
+    assert fake.posts == []  # nothing ready yet
+
+    refs = _ready(env)
+    await _text(env, 0.4)
+    await _text(env, 0.3)
+
+    assert len(refs) == 3
+    assert sorted(fake.posts) == sorted([("10.0.0.1:8001", refs), ("10.0.0.2:9000", refs)] * 2)
+
+
+async def test_only_ready_rows_of_the_scope_are_sent(env, monkeypatch):
+    fake = FakeTrainers(monkeypatch, {"10.0.0.1:8001": 200})
+    await _text(env, 0.5)
+    first, *_ = env.store.order
+    env.store.rows[first] = env.store.rows[first].model_copy(
+        update={"status": TournamentImageStatus.READY, "image_ref": _digest_ref(7)}
+    )
+
+    await _text(env, 0.4)
+    assert fake.posts == [("10.0.0.1:8001", [_digest_ref(7)])]
+
+
+async def test_an_old_trainer_is_warned_about_once_per_scope_and_the_others_still_get_the_list(env, monkeypatch, caplog):
+    fake = FakeTrainers(
+        monkeypatch,
+        {"10.0.0.1:8001": 404, "10.0.0.2:8001": 405, "10.0.0.3:8001": httpx.ConnectError("refused"), "10.0.0.4:8001": 200},
+    )
+    await _text(env, 0.5)
+    refs = _ready(env)
+    await _text(env, 0.4)
+    await _text(env, 0.3)
+
+    assert len(fake.posts) == 8  # every trainer is asked every cycle
+    assert caplog.text.count("10.0.0.1:8001 has no pre-pull endpoint") == 1
+    assert caplog.text.count("10.0.0.2:8001 has no pre-pull endpoint") == 1
+    assert "10.0.0.3:8001 failed" in caplog.text
+    assert ("10.0.0.4:8001", refs) in fake.posts
+
+
+async def test_nothing_is_sent_outside_the_window(env, monkeypatch):
+    fake = FakeTrainers(monkeypatch, {"10.0.0.1:8001": 200})
+    await _text(env, 0.5)
+    _ready(env)
+    await _text(env, image_prebuild.PREBUILD_BOSS_LEAD_HOURS + 1)
+    assert fake.posts == []

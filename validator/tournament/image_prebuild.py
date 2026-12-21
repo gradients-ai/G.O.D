@@ -13,6 +13,11 @@ last one finished. Images are queued in the scope pre-<type>-<YYYYMMDD> (the sta
   PREBUILD_MAX_SOURCES_PER_HOTKEY per hotkey and PREBUILD_MAX_SOURCES_PER_SCOPE per scope, counted from the rows already
   there, so a restart adds nothing twice.
 
+At the end of each cycle inside the window, the images of the scope that are ready are sent to every trainer
+(PREPULL_IMAGES_ENDPOINT), which pulls them in the background, so a training finds its image on the host. The trainer
+ignores refs it has already pulled, so the whole list is sent again every cycle. A trainer without the endpoint (404 or
+405) is warned about once per scope.
+
 At the start, the tournament reuses these images (image_builds.place_image). A commit changed at enrolment is a new
 source with no donor, so it is built in the tournament scope as usual. The images build behind every tournament row
 (image_builds.build_priority), except one a tournament row is waiting on, which builds with the tournament rows.
@@ -20,17 +25,26 @@ source with no donor, so it is built in the tournament scope as usual. The image
 
 import asyncio
 import time
+from collections import Counter
 from datetime import datetime
 from datetime import timezone
+
+import httpx
 
 from core.git import COMMIT_HASH_PATTERN
 from core.git import validate_github_repo_url
 from core.logging import get_logger
+from core.models.payload_models import PREBUILT_TRAINER_IMAGE_PATTERN
+from core.models.payload_models import TRAINER_PREPULL_MAX_IMAGES
+from core.models.payload_models import TrainerPrepullRequest
+from core.models.payload_models import TrainerPrepullResponse
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.sql import tournament_images as images_sql
 from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.nodes import get_node_by_hotkey
+from validator.infrastructure.service_constants import PREPULL_IMAGES_ENDPOINT
+from validator.infrastructure.trainer_auth import trainer_auth_headers
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tournament import constants as t_cst
 from validator.tournament import tournament_manager as tm
@@ -40,6 +54,7 @@ from validator.tournament.image_builds import place_image
 from validator.tournament.image_builds import prebuild_scope_prefix
 from validator.tournament.image_builds import source_key
 from validator.tournament.image_builds import wanted_image
+from validator.tournament.models import TournamentImageStatus
 from validator.tournament.models import TournamentStatus
 from validator.tournament.participants import get_base_contestant
 
@@ -62,6 +77,8 @@ PREBUILD_LOOKBACK_TOURNAMENTS = 4
 # rows twice.
 _miners_done: set[str] = set()
 _boss_checked_at: dict[str, float] = {}
+# (trainer_ip, scope) already warned about as lacking the pre-pull endpoint.
+_prepull_unsupported_warned: set[tuple[str, str]] = set()
 
 
 def prebuild_scope(tournament_type: TournamentType, start: datetime) -> str:
@@ -194,6 +211,49 @@ async def prebuild_miners(scope: str, tournament_type: TournamentType, sources: 
     logger.info(f"Prebuild {scope}: asked {len(nodes)} miners (from {origin}), scope holds {len(sources.all)} sources")
 
 
+def _prepull_url(trainer_ip: str) -> str:
+    host = trainer_ip if ":" in trainer_ip else f"{trainer_ip}:8001"
+    return f"http://{host}{PREPULL_IMAGES_ENDPOINT}"
+
+
+async def _prepull_post(url: str, payload: dict) -> httpx.Response:
+    async with httpx.AsyncClient(timeout=t_cst.TRAINER_HTTP_TIMEOUT, headers=trainer_auth_headers()) as client:
+        return await client.post(url, json=payload)
+
+
+async def send_prepull(trainer_ip: str, scope: str, refs: list[str]) -> None:
+    """Ask one trainer to pull these images; logs and never raises."""
+    try:
+        for i in range(0, len(refs), TRAINER_PREPULL_MAX_IMAGES):
+            request = TrainerPrepullRequest(image_refs=refs[i : i + TRAINER_PREPULL_MAX_IMAGES])
+            response = await _prepull_post(_prepull_url(trainer_ip), request.model_dump())
+            if response.status_code in (404, 405):
+                if (trainer_ip, scope) not in _prepull_unsupported_warned:
+                    _prepull_unsupported_warned.add((trainer_ip, scope))
+                    logger.warning(f"Prebuild {scope}: trainer {trainer_ip} has no pre-pull endpoint (an older build)")
+                return
+            response.raise_for_status()
+            statuses = TrainerPrepullResponse.model_validate(response.json()).statuses
+            counts = Counter(status.value for status in statuses.values())
+            logger.info(f"Prebuild {scope}: pre-pull on trainer {trainer_ip}: {dict(counts)}")
+    except Exception as e:
+        logger.warning(f"Prebuild {scope}: pre-pull request to trainer {trainer_ip} failed: {e}")
+
+
+async def push_prepull(scope: str, config: Config) -> None:
+    """Send the scope's ready images to every trainer, all trainers at once."""
+    rows = await images_sql.get_scope_images(scope, config.psql_db)
+    refs = list(dict.fromkeys(r.image_ref for r in rows if r.status == TournamentImageStatus.READY and r.image_ref))
+    unsendable = [ref for ref in refs if not PREBUILT_TRAINER_IMAGE_PATTERN.fullmatch(ref)]
+    if unsendable:
+        logger.warning(f"Prebuild {scope}: not sending {unsendable} for pre-pull, not a prebuilt image ref")
+        refs = [ref for ref in refs if ref not in unsendable]
+    if not refs:
+        return
+    trainers = await tournament_sql.get_trainers(config.psql_db)
+    await asyncio.gather(*(send_prepull(trainer.trainer_ip, scope, refs) for trainer in trainers))
+
+
 async def prebuild_tournament_type(tournament_type: TournamentType, now: datetime, config: Config) -> None:
     start = await next_tournament_start(tournament_type, now, config)
     if start is None:
@@ -212,6 +272,8 @@ async def prebuild_tournament_type(tournament_type: TournamentType, now: datetim
     if hours_until <= PREBUILD_MINER_LEAD_HOURS and scope not in _miners_done:
         await prebuild_miners(scope, tournament_type, sources, config)
         _miners_done.add(scope)
+
+    await push_prepull(scope, config)
 
 
 async def run_prebuild_cycle(config: Config, now: datetime | None = None) -> None:

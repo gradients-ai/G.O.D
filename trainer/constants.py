@@ -88,6 +88,13 @@ PREBUILT_IMAGE_PULL_TIMEOUT_SECONDS = 1800
 # when its training container starts, so for a job of well under an hour the grace is what covers the image pull. It
 # applies after the restart as well, so a job that hangs after training is noticed that much later.
 STALE_TASK_GRACE_MINUTES = 10 + PREBUILT_IMAGE_PULL_TIMEOUT_SECONDS // 60
+# Pre-pull (trainer/image_prepull.py): the validator sends a tournament's prebuilt images before its start and the
+# trainer pulls them in the background, this many at a time. A pull is skipped while the disk of the Docker root has
+# less than PREPULL_MIN_FREE_DISK_GB free. The Docker root is PREPULL_DOCKER_ROOT when set, else what `docker info`
+# reports (DockerRootDir).
+PREPULL_CONCURRENCY = 2
+PREPULL_MIN_FREE_DISK_GB = _env_int("PREPULL_MIN_FREE_DISK_GB", 100, 0)
+PREPULL_DOCKER_ROOT = os.getenv("PREPULL_DOCKER_ROOT") or None
 CONTAINER_START_MAX_RETRIES = 3
 CONTAINER_START_RETRY_DELAY_SECONDS = 3
 

@@ -1,5 +1,7 @@
 import logging
+import re
 from datetime import datetime
+from enum import Enum
 from typing import Literal
 from uuid import UUID
 from uuid import uuid4
@@ -250,6 +252,46 @@ class TrainerCancelRequest(BaseModel):
     task_id: str
     hotkey: str
     reason: str
+
+
+# A prebuilt tournament image as the validator hands it out: `<host[:port]>/god/trainers@sha256:<digest>` (the one
+# registry repository of validator/tournament/image_builds.py, REGISTRY_REPOSITORY).
+PREBUILT_TRAINER_IMAGE_PATTERN = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?/god/trainers@sha256:[0-9a-f]{64}")
+TRAINER_PREPULL_MAX_IMAGES = 80
+
+
+class TrainerPrepullStatus(str, Enum):
+    QUEUED = "queued"
+    PULLING = "pulling"
+    PULLED = "pulled"
+    FAILED = "failed"  # the pull failed; queued again by the next request that names it
+    SKIPPED_DISK = "skipped_disk"  # too little free space on the Docker root; queued again by the next request
+
+
+class TrainerPrepullRequest(BaseModel):
+    """The validator asks a trainer to pull prebuilt tournament images ahead of the start, so a job finds its image
+    on the host. Idempotent: a ref already queued, pulling or pulled is left alone."""
+
+    image_refs: list[str] = Field(
+        ...,
+        max_length=TRAINER_PREPULL_MAX_IMAGES,
+        description="Images to pull, each `<host[:port]>/god/trainers@sha256:<64 hex>`.",
+        examples=[["registry.example:5000/god/trainers@sha256:" + "0" * 64]],
+    )
+
+    @field_validator("image_refs")
+    @classmethod
+    def _refs_are_prebuilt_images(cls, refs: list[str]) -> list[str]:
+        for ref in refs:
+            if not PREBUILT_TRAINER_IMAGE_PATTERN.fullmatch(ref):
+                raise ValueError(f"{ref!r} is not a prebuilt image ref (<host[:port]>/god/trainers@sha256:<64 hex>)")
+        return list(dict.fromkeys(refs))
+
+
+class TrainerPrepullResponse(BaseModel):
+    """The state of each requested ref after the request (the pulls run in the background)."""
+
+    statuses: dict[str, TrainerPrepullStatus]
 
 
 class TrainerTaskLog(TrainerJob):

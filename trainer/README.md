@@ -16,6 +16,7 @@ The service that takes jobs from the validator, clones miner repositories, pulls
 | `endpoints.py` | API routes the validator calls, including `POST /v1/trainer/cancel_training`, which stops a running training the validator no longer needs (a boss-round task cancelled once the crown is out of reach). |
 | `host.py` | GPU inspection, repository cloning and Docker host helpers. |
 | `host_resources.py` | Splits the host's cores and RAM into one equal share per GPU; every job container gets its GPUs' shares. |
+| `image_prepull.py` | Background pre-pull of the prebuilt images the validator sends before a tournament starts. |
 | `job_state.py` | Persisted job and model-prep state (`task_history.json`). |
 | `model_artifacts.py` | Anonymous model directory names and identity scrubbing. |
 | `model_prep/` | Model preparation and baseline statistics. |
@@ -36,6 +37,7 @@ The service that takes jobs from the validator, clones miner repositories, pulls
 - The trainer never builds an image. Every job carries `prebuilt_image`, built before training on the image build box ([ops/image_builder/README.md](../ops/image_builder/README.md)), as `registry/repo@sha256:digest`.
 - The trainer pulls it by digest while the job's data downloads, with the `IMAGE_REGISTRY_USERNAME` and `IMAGE_REGISTRY_PASSWORD` login. Layers come straight from the registry's bucket. A failed pull fails the job at the image stage with `Image pull failed: ...`.
 - The image stays after the job, so the next job with the same image skips the pull.
+- Before a text or compression tournament starts, the validator sends its ready images to `POST /v1/trainer/prepull_images` every prebuild cycle. `image_prepull.py` pulls each new ref in the background, `PREPULL_CONCURRENCY` at a time, and the request returns at once with each ref's state (`queued`, `pulling`, `pulled`, `failed`, `skipped_disk`). A pull is skipped while the Docker root has less than `PREPULL_MIN_FREE_DISK_GB` free. A failed or skipped ref is tried again when a later request names it. State is in memory; it never touches job state, and a job whose image is still being pre-pulled pulls it itself as usual.
 - Before every compression job, files over `QUANT_LARGE_FILE_REVIEW_BYTES` in the clone are logged as `[REVIEW] ...`. This never fails the job.
 
 ## CPU and memory shares
