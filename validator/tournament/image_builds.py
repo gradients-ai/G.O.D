@@ -13,13 +13,21 @@ registry; the validator records the digest and the scheduler hands it to the tra
 All images share one registry repository, so the layers they have in common are uploaded and stored once.
 
 Row states (table tournament_images): pending -> building -> ready | failed. A pending row whose snapshot or build start
-fails is retried each cycle up to MAX_START_ATTEMPTS; the build recipe retries the build itself. A failed image fails the
-training rows that need it. The snapshot branch is deleted once every variant of it is ready or failed.
+fails is retried each cycle up to MAX_START_ATTEMPTS; the build recipe retries the build itself. A build that fails is
+classified from its pipeline and the tail of its log (classify_build_failure): infra (our side), code (the submission) or
+unknown. An infra or unknown failure is rebuilt from the same snapshot and Dockerfile, up to MAX_REBUILDS times; the row
+stays building on the new pipeline meanwhile. A code failure is not rebuilt. A failed row keeps its class and, in error,
+a one-line summary followed by the log tail.
+
+A failed image fails the training rows that need it, except that the row is held (ImageGate.HELD, it stays pending) for
+IMAGE_FAILURE_HOLD_SECONDS after an infra or unknown failure, and after any failure of the boss's image: deleting the
+image row in that window queues a fresh build. The snapshot branch is deleted once every variant of it is ready or failed.
 
 Every IMAGE_BUILD_* setting is required. Without them no image is built and tournament training rows wait.
 """
 
 import asyncio
+import base64
 import hashlib
 import os
 import re
@@ -27,6 +35,8 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from datetime import timezone
 from enum import Enum
 
 import httpx
@@ -46,6 +56,8 @@ from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.sql import tournament_images as images_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.tournament.models import ImageFailureClass
 from validator.tournament.models import TournamentImage
 from validator.tournament.models import TournamentImageStatus
 from validator.tournament.models import TournamentStatus
@@ -60,8 +72,18 @@ MAX_START_ATTEMPTS = 3
 START_CONCURRENCY = 8
 GIT_TIMEOUT_SECONDS = 600
 HTTP_TIMEOUT_SECONDS = 30
-# A build still not finished after this long is failed (the recipe's own limit is 60 minutes per run).
+# A build still not finished after this long is failed (the recipe's own limit is 60 minutes per run). A rebuild that
+# Woodpecker does not accept is tried each cycle until the row's last update is this old.
 BUILD_DEADLINE_SECONDS = 4 * 3600
+# Pipelines started again after an infra or unknown failure, from the same snapshot. A code failure is never rebuilt.
+MAX_REBUILDS = 2
+# How long after an infra or unknown failure (any failure of the boss's image) its training rows are held, not failed.
+IMAGE_FAILURE_HOLD_SECONDS = 2 * 3600
+LOG_TIMEOUT_SECONDS = 60
+# Log lines read to classify a failure, and the tail stored in the row's error.
+LOG_CLASSIFY_LINES = 400
+ERROR_TAIL_LINES = 40
+ERROR_TAIL_CHARS = 3000
 UNTRACKED_SCOPE = "untracked"
 SNAPSHOT_BRANCH_PREFIX = "t/"
 # Scope and source are path segments of a git ref. Reject option-like names and anything git treats specially.
@@ -84,7 +106,12 @@ TOURNAMENT_VARIANTS: dict[TournamentType, tuple[TrainerImageVariant, ...]] = {
     TournamentType.IMAGE: (TrainerImageVariant.IMAGE, TrainerImageVariant.IMAGE_TOOLKIT),
 }
 WOODPECKER_DONE = "success"
-WOODPECKER_FAILED = frozenset({"failure", "error", "killed", "declined", "skipped"})
+WOODPECKER_FAILED = frozenset({"failure", "error", "killed", "canceled", "declined", "skipped"})
+# Status given to a build past BUILD_DEADLINE_SECONDS, and to a pipeline Woodpecker no longer knows.
+DEADLINE_STATUS = "deadline"
+MISSING_STATUS = "missing"
+# Woodpecker log line types holding the step's output (stdout, stderr); the others are exit code, metadata, progress.
+LOG_OUTPUT_TYPES = frozenset({0, 1})
 MANIFEST_ACCEPT = ", ".join(
     [
         "application/vnd.oci.image.manifest.v1+json",
@@ -92,6 +119,43 @@ MANIFEST_ACCEPT = ", ".join(
         "application/vnd.docker.distribution.manifest.v2+json",
     ]
 )
+
+# Failure classification (classify_build_failure), first match wins. Extend these lists when a new signature shows up in a
+# stored log tail. A wrong infra costs a bounded rebuild; a wrong code fails a miner for our fault.
+# Pipeline statuses that are never the submission's doing.
+INFRA_STATUSES = frozenset({"error", "killed", "canceled", "declined", "skipped", MISSING_STATUS, DEADLINE_STATUS})
+# The recipe exits 2 when a build variable is missing.
+MISSING_VARIABLE_EXIT_CODE = 2
+# Searched, lower-cased, in the last build attempt of the log.
+INFRA_LOG_PATTERNS = (
+    "i/o timeout",
+    "tls handshake",
+    "connection reset",
+    "connection refused",
+    "unexpected eof",
+    "no space left on device",
+    "temporary failure in name resolution",
+    "could not resolve host",
+    "toomanyrequests",
+    "429 too many requests",
+    "failed to push",
+    "failed to do request",
+    "rpc error: code = unavailable",
+    'no builder "god"',
+    "cannot connect to the docker daemon",
+)
+INFRA_LOG_REGEXES = (re.compile(r"\b50[234] (bad gateway|service unavailable|gateway time-?out)\b"),)
+CODE_LOG_PATTERNS = (
+    "failed to read dockerfile",
+    "dockerfile parse error",
+    "failed to compute cache key",
+    "pull access denied",
+    "manifest unknown",
+    "did not complete successfully: exit code",
+)
+# The recipe prints "attempt N failed" after each failed buildx run; buildx --progress=plain lines start with "#<n> ".
+_ATTEMPT_FAILED = re.compile(r"^attempt \d+ failed")
+_BUILDX_LINE = re.compile(r"^#\d+ ")
 
 
 @dataclass(frozen=True)
@@ -165,6 +229,10 @@ class SnapshotError(RuntimeError):
     pass
 
 
+class SourceFetchError(SnapshotError):
+    """The submission's repository or commit could not be read (their repository or GitHub: cannot tell which)."""
+
+
 def _git_env() -> dict[str, str]:
     """The few host variables git needs, with https as the only allowed remote protocol.
 
@@ -208,16 +276,19 @@ def snapshot_submission(
         if commit is not None:
             commit = validate_commit_hash(commit)
     except ValueError as e:
-        raise SnapshotError(str(e)) from e
+        raise SourceFetchError(str(e)) from e
     _check_snapshot_branch(branch)
     with tempfile.TemporaryDirectory(prefix="god-snapshot-") as work:
         secrets = (github_token, settings.snapshot_token)
         _git(["init", "-q"], work)
-        _git(
-            ["fetch", "-q", "--depth", "1", "--", build_authenticated_git_url(repo, github_token), commit or "HEAD"],
-            work,
-            *secrets,
-        )
+        try:
+            _git(
+                ["fetch", "-q", "--depth", "1", "--", build_authenticated_git_url(repo, github_token), commit or "HEAD"],
+                work,
+                *secrets,
+            )
+        except (SnapshotError, subprocess.TimeoutExpired) as e:
+            raise SourceFetchError(sanitize_git_text(str(e), *secrets)) from e
         # Drop any CI config (Woodpecker, GitHub Actions): the snapshot repo runs only our recipe, never one from a
         # submission.
         _git(["read-tree", "FETCH_HEAD"], work)
@@ -266,19 +337,102 @@ async def start_build(settings: ImageBuildSettings, branch: str, dockerfile: str
     return int(response.json()["number"])
 
 
-async def build_state(settings: ImageBuildSettings, build_number: int) -> tuple[str, int | None]:
-    """(status, created unix time) of a Woodpecker pipeline; status 'missing' when Woodpecker no longer knows it."""
+@dataclass(frozen=True)
+class BuildStep:
+    """One step of a Woodpecker pipeline. `id` (not `pid`) addresses its log."""
+
+    id: int
+    name: str
+    state: str
+    exit_code: int | None = None
+    error: str = ""
+    started: int | None = None
+    finished: int | None = None
+
+
+@dataclass(frozen=True)
+class BuildState:
+    """A Woodpecker pipeline (times in unix seconds; 0 or None: not yet). `errors`: the pipeline's and its workflows'
+    errors, warnings left out. `steps`: every workflow's steps, in order."""
+
+    status: str
+    created: int | None = None
+    started: int | None = None
+    finished: int | None = None
+    errors: tuple[str, ...] = ()
+    steps: tuple[BuildStep, ...] = ()
+
+    def failing_step(self) -> BuildStep | None:
+        """The first step that failed (a skipped step did not), else the last step."""
+        failed = WOODPECKER_FAILED - {"skipped"}
+        return next((step for step in self.steps if step.state in failed), self.steps[-1] if self.steps else None)
+
+
+def _parse_build_state(body: dict) -> BuildState:
+    errors = [
+        str(error.get("message", "")) if isinstance(error, dict) else str(error)
+        for error in body.get("errors") or []
+        if not (isinstance(error, dict) and error.get("is_warning"))
+    ]
+    steps = []
+    for workflow in body.get("workflows") or []:
+        if workflow.get("error"):
+            errors.append(str(workflow["error"]))
+        for child in workflow.get("children") or []:
+            steps.append(
+                BuildStep(
+                    id=int(child.get("id", 0)),
+                    name=str(child.get("name", "")),
+                    state=str(child.get("state", "")),
+                    exit_code=child.get("exit_code"),
+                    error=str(child.get("error") or ""),
+                    started=child.get("started") or None,
+                    finished=child.get("finished") or None,
+                )
+            )
+    return BuildState(
+        status=str(body.get("status", "")),
+        created=body.get("created"),
+        started=body.get("started") or None,
+        finished=body.get("finished") or None,
+        errors=tuple(error for error in errors if error),
+        steps=tuple(steps),
+    )
+
+
+async def build_state(settings: ImageBuildSettings, build_number: int) -> BuildState:
+    """A Woodpecker pipeline; status 'missing' when Woodpecker no longer knows it."""
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
         response = await client.get(
             f"{settings.woodpecker_url}/api/repos/{settings.woodpecker_repo_id}/pipelines/{build_number}",
             headers={"Authorization": f"Bearer {settings.woodpecker_token}"},
         )
     if response.status_code == 404:
-        return "missing", None
+        return BuildState(status=MISSING_STATUS)
     if response.status_code >= 300:
         raise BuildServiceError(f"Woodpecker status lookup failed ({response.status_code})")
-    body = response.json()
-    return str(body.get("status", "")), body.get("created")
+    return _parse_build_state(response.json())
+
+
+async def step_log_tail(settings: ImageBuildSettings, build_number: int, step_id: int) -> list[str]:
+    """The last LOG_CLASSIFY_LINES output lines of a step; [] when the log cannot be read."""
+    try:
+        async with httpx.AsyncClient(timeout=LOG_TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                f"{settings.woodpecker_url}/api/repos/{settings.woodpecker_repo_id}/logs/{build_number}/{step_id}",
+                headers={"Authorization": f"Bearer {settings.woodpecker_token}"},
+            )
+        response.raise_for_status()
+        lines = []
+        for entry in response.json():
+            if entry.get("type", 0) not in LOG_OUTPUT_TYPES:
+                continue
+            text = base64.b64decode(entry.get("data") or "").decode("utf-8", errors="replace")
+            lines.extend(text.rstrip("\n").split("\n"))
+        return lines[-LOG_CLASSIFY_LINES:]
+    except Exception as e:
+        logger.warning(f"Could not read the log of build #{build_number} step {step_id}: {type(e).__name__}: {e}")
+        return []
 
 
 async def image_digest(settings: ImageBuildSettings, tag: str) -> str:
@@ -297,6 +451,93 @@ async def image_digest(settings: ImageBuildSettings, tag: str) -> str:
 
 def image_ref(settings: ImageBuildSettings, digest: str) -> str:
     return f"{settings.registry}/{REGISTRY_REPOSITORY}@{digest}"
+
+
+# ---------------------------------------------------------------------------------------------------------- failures
+
+
+def _last_attempt(lines: list[str]) -> list[str]:
+    """The lines of the last buildx attempt, when the recipe's "attempt N failed" lines allow the split; else all."""
+    segments: list[list[str]] = [[]]
+    for line in lines:
+        segments[-1].append(line)
+        if _ATTEMPT_FAILED.match(line.strip()):
+            segments.append([])
+    return next((segment for segment in reversed(segments) if any(line.strip() for line in segment)), [])
+
+
+def _clone_failed(lines: list[str]) -> bool:
+    """A git error before the first buildx line: the step could not clone the snapshot."""
+    for line in lines:
+        if _BUILDX_LINE.match(line):
+            return False
+        if "fatal:" in line:
+            return True
+    return False
+
+
+def classify_build_failure(
+    status: str, step: BuildStep | None, log_lines: list[str], errors: tuple[str, ...] = ()
+) -> tuple[ImageFailureClass, str]:
+    """(class, reason) of a failed build, from its pipeline status, failing step and log. First match wins: our side
+    from the pipeline, our side from the log, the submission from the log, else unknown."""
+    if status in INFRA_STATUSES:
+        return ImageFailureClass.INFRA, f"pipeline {status}"
+    if errors:
+        return ImageFailureClass.INFRA, f"pipeline error: {errors[0][:200]}"
+    if step is None or not step.started:
+        return ImageFailureClass.INFRA, "no step started"
+    if step.exit_code == MISSING_VARIABLE_EXIT_CODE:
+        return ImageFailureClass.INFRA, "missing a build variable"
+    if _clone_failed(log_lines):
+        return ImageFailureClass.INFRA, "snapshot clone failed"
+    text = "\n".join(_last_attempt(log_lines)).lower()
+    for pattern in INFRA_LOG_PATTERNS:
+        if pattern in text:
+            return ImageFailureClass.INFRA, f'matched "{pattern}"'
+    for regex in INFRA_LOG_REGEXES:
+        match = regex.search(text)
+        if match:
+            return ImageFailureClass.INFRA, f'matched "{match.group(0)}"'
+    for pattern in CODE_LOG_PATTERNS:
+        if pattern in text:
+            return ImageFailureClass.CODE, f'matched "{pattern}"'
+    if not log_lines:
+        return ImageFailureClass.UNKNOWN, "no log"
+    return ImageFailureClass.UNKNOWN, "no known signature in the log"
+
+
+@dataclass(frozen=True)
+class BuildFailure:
+    failure_class: ImageFailureClass
+    summary: str  # "build #N ended: <status> (step <name>, exit <code>); <reason>", without the class
+    build_number: int | None
+    tail: str
+
+    def error(self, failure_class: ImageFailureClass | None = None, note: str = "") -> str:
+        """The row's error: '[class] summary; note', then the log tail."""
+        text = f"[{(failure_class or self.failure_class).value}] {self.summary}{f'; {note}' if note else ''}"
+        if self.tail:
+            text += f"\n--- last lines of build #{self.build_number} ---\n{self.tail}"
+        return text
+
+
+async def describe_failure(
+    settings: ImageBuildSettings, build_number: int | None, state: BuildState, status: str
+) -> BuildFailure:
+    """Classify a failed (or timed out: status DEADLINE_STATUS) build and keep the tail of its failing step's log."""
+    step = state.failing_step()
+    lines = await step_log_tail(settings, build_number, step.id) if step is not None and step.id else []
+    failure_class, reason = classify_build_failure(status, step, lines, state.errors)
+    ended = f"still {state.status} after the deadline" if status == DEADLINE_STATUS else f"ended: {status}"
+    step_text = f" (step {step.name}, exit {step.exit_code})" if step is not None and step.started else ""
+    tail = "\n".join(lines[-ERROR_TAIL_LINES:])[-ERROR_TAIL_CHARS:]
+    return BuildFailure(
+        failure_class=failure_class,
+        summary=f"build #{build_number} {ended}{step_text}; {reason}",
+        build_number=build_number,
+        tail=sanitize_git_text(tail, settings.snapshot_token, settings.woodpecker_token),
+    )
 
 
 # ----------------------------------------------------------------------------------------------------------------- cycle
@@ -330,25 +571,31 @@ async def _start_source(rows: list[TournamentImage], settings: ImageBuildSetting
             snapshot_submission, first.repo, first.commit_hash, first.github_token, branch, settings
         )
     except Exception as e:
-        error = f"snapshot failed: {e}"
+        # The submission's repository or GitHub (cannot tell which): unknown. Anything else, e.g. the push to our
+        # snapshot repo: our side.
+        failure_class = ImageFailureClass.UNKNOWN if isinstance(e, SourceFetchError) else ImageFailureClass.INFRA
+        error = f"[{failure_class.value}] snapshot failed: {type(e).__name__}: {e}"
         logger.warning(f"Image build for {first.repo} ({branch}): {error}")
         for row in rows:
-            await images_sql.record_start_failure(row, error, MAX_START_ATTEMPTS, config.psql_db)
+            await images_sql.record_start_failure(row, error, MAX_START_ATTEMPTS, failure_class, config.psql_db)
         return
 
     for row in rows:
         dockerfile = dockerfiles[row.variant]
         if dockerfile is None:
             paths = ", ".join(DOCKERFILE_PATHS[row.variant])
-            await images_sql.mark_image_failed(row, f"no Dockerfile at any of {paths}", config.psql_db)
+            error = f"[{ImageFailureClass.CODE.value}] no Dockerfile at any of {paths}"
+            await images_sql.mark_image_failed(row, error, ImageFailureClass.CODE, config.psql_db)
+            logger.warning(f"Image build failed [code]: {image_tag(row)}: no Dockerfile at any of {paths}")
             continue
         try:
             number = await start_build(settings, branch, dockerfile, image_tag(row))
         except Exception as e:
-            logger.warning(f"Image build for {branch} ({row.variant.value}) did not start: {e}")
-            await images_sql.record_start_failure(row, f"build did not start: {e}", MAX_START_ATTEMPTS, config.psql_db)
+            error = f"[{ImageFailureClass.INFRA.value}] build did not start: {type(e).__name__}: {e}"
+            logger.warning(f"Image build for {branch} ({row.variant.value}) did not start: {type(e).__name__}: {e}")
+            await images_sql.record_start_failure(row, error, MAX_START_ATTEMPTS, ImageFailureClass.INFRA, config.psql_db)
             continue
-        await images_sql.mark_image_building(row, number, config.psql_db)
+        await images_sql.mark_image_building(row, number, dockerfile, config.psql_db)
         logger.info(f"Image build #{number} started for {first.repo} ({branch}, {row.variant.value}, {dockerfile})")
     await _drop_snapshot_if_done(first, settings, config)
 
@@ -368,7 +615,8 @@ async def start_pending_builds(settings: ImageBuildSettings, config: Config) -> 
 
 
 async def _drop_snapshot_if_done(image: TournamentImage, settings: ImageBuildSettings, config: Config) -> None:
-    """Delete the snapshot branch once no variant of it is pending or building (a rebuild takes a new snapshot)."""
+    """Delete the snapshot branch once no variant of it is pending or building (a rebuild runs while the row is building;
+    a row deleted to retry takes a new snapshot)."""
     if await images_sql.count_unfinished(image.scope, image.source, config.psql_db):
         return
     try:
@@ -377,27 +625,61 @@ async def _drop_snapshot_if_done(image: TournamentImage, settings: ImageBuildSet
         logger.warning(f"Could not delete snapshot branch {snapshot_branch(image.scope, image.source)}: {e}")
 
 
+def _seconds_since_update(row: TournamentImage) -> float:
+    if row.updated_at is None:
+        return 0.0
+    updated_at = row.updated_at if row.updated_at.tzinfo else row.updated_at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - updated_at).total_seconds()
+
+
+async def _handle_failed_build(
+    row: TournamentImage, state: BuildState, status: str, settings: ImageBuildSettings, config: Config
+) -> None:
+    """Rebuild a failed build from the same snapshot (infra or unknown, within MAX_REBUILDS), else fail the row."""
+    label = f"{image_tag(row)} build #{row.build_number}"
+    failure = await describe_failure(settings, row.build_number, state, status)
+    failure_class = failure.failure_class
+    note = f"rebuilt {row.rebuild_attempts} times" if row.rebuild_attempts else ""
+    if failure_class != ImageFailureClass.CODE and row.rebuild_attempts < MAX_REBUILDS:
+        if row.dockerfile is None:
+            note = "no Dockerfile stored, not rebuilt"
+        else:
+            try:
+                number = await start_build(settings, snapshot_branch(row.scope, row.source), row.dockerfile, image_tag(row))
+            except Exception as e:
+                if _seconds_since_update(row) <= BUILD_DEADLINE_SECONDS:
+                    logger.warning(f"Image rebuild of {label} did not start, tried again next cycle: {type(e).__name__}: {e}")
+                    return
+                failure_class = ImageFailureClass.INFRA
+                note = "; ".join(filter(None, [note, f"rebuild did not start: {type(e).__name__}: {e}"]))
+            else:
+                await images_sql.record_rebuild(row, number, failure.error(), config.psql_db)
+                logger.warning(
+                    f"Image rebuild {row.rebuild_attempts + 1}/{MAX_REBUILDS} started: {label} -> #{number}: "
+                    f"[{failure_class.value}] {failure.summary}"
+                )
+                return
+    await images_sql.mark_image_failed(row, failure.error(failure_class, note), failure_class, config.psql_db)
+    logger.warning(f"Image build failed [{failure_class.value}]: {label}: {failure.summary}{f'; {note}' if note else ''}")
+    await _drop_snapshot_if_done(row, settings, config)
+
+
 async def refresh_building_images(settings: ImageBuildSettings, config: Config) -> None:
     for row in await images_sql.get_images_with_status(TournamentImageStatus.BUILDING, config.psql_db):
         label = f"{image_tag(row)} build #{row.build_number}"
         try:
-            status, created = await build_state(settings, row.build_number)
-            if status == WOODPECKER_DONE:
+            state = await build_state(settings, row.build_number)
+            if state.status == WOODPECKER_DONE:
                 digest = await image_digest(settings, image_tag(row))
                 await images_sql.mark_image_ready(row, image_ref(settings, digest), config.psql_db)
                 logger.info(f"Image ready: {label}: {digest}")
-            elif status in WOODPECKER_FAILED or status == "missing":
-                await images_sql.mark_image_failed(row, f"build #{row.build_number} ended: {status}", config.psql_db)
-                logger.warning(f"Image build failed: {label}: {status}")
-            elif created and time.time() - created > BUILD_DEADLINE_SECONDS:
-                error = f"build #{row.build_number} still {status} after the deadline"
-                await images_sql.mark_image_failed(row, error, config.psql_db)
-                logger.warning(f"Image build timed out: {label}")
-            else:
-                continue
-            await _drop_snapshot_if_done(row, settings, config)
+                await _drop_snapshot_if_done(row, settings, config)
+            elif state.status in WOODPECKER_FAILED or state.status == MISSING_STATUS:
+                await _handle_failed_build(row, state, state.status, settings, config)
+            elif state.created and time.time() - state.created > BUILD_DEADLINE_SECONDS:
+                await _handle_failed_build(row, state, DEADLINE_STATUS, settings, config)
         except Exception as e:
-            logger.warning(f"Could not refresh {label}: {e}")
+            logger.warning(f"Could not refresh {label}: {type(e).__name__}: {e}")
 
 
 async def run_image_builds_cycle(settings: ImageBuildSettings, config: Config) -> None:
@@ -426,7 +708,18 @@ async def process_tournament_image_builds(config: Config) -> None:
 class ImageGate(str, Enum):
     READY = "ready"
     WAIT = "wait"
+    HELD = "held"  # failed, but within the hold window: the row waits as for WAIT
     FAILED = "failed"
+
+
+def failure_held(image: TournamentImage, hotkey: str) -> bool:
+    """Whether a failed image holds its training row instead of failing it: an infra or unknown failure, or any failure
+    of the boss's image, younger than IMAGE_FAILURE_HOLD_SECONDS. A row failed before classes existed is not held."""
+    if image.failure_class is None or image.updated_at is None:
+        return False
+    if image.failure_class == ImageFailureClass.CODE and hotkey != EMISSION_BURN_HOTKEY:
+        return False
+    return _seconds_since_update(image) < IMAGE_FAILURE_HOLD_SECONDS
 
 
 async def image_for_training(
@@ -440,7 +733,7 @@ async def image_for_training(
     config: Config,
 ) -> tuple[ImageGate, str | None]:
     """The image a training row runs: (READY, image_ref), (WAIT, None) while it is queued or building (queueing it if
-    nobody has), or (FAILED, error)."""
+    nobody has), (HELD, error) while a failure may still be retried (failure_held), or (FAILED, error)."""
     variant = variant_for_task(task_type, model_type)
     if variant is None:
         return ImageGate.FAILED, f"no trainer image for task type {task_type}"
@@ -454,5 +747,5 @@ async def image_for_training(
     if image.status == TournamentImageStatus.READY:
         return ImageGate.READY, image.image_ref
     if image.status == TournamentImageStatus.FAILED:
-        return ImageGate.FAILED, image.error
+        return (ImageGate.HELD if failure_held(image, hotkey) else ImageGate.FAILED), image.error
     return ImageGate.WAIT, None

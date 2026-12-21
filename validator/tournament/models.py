@@ -85,6 +85,14 @@ class TournamentImageStatus(str, Enum):
     FAILED = "failed"
 
 
+class ImageFailureClass(str, Enum):
+    """Why an image build failed: our side (infra), the submission (code), or not known (unknown)."""
+
+    INFRA = "infra"
+    CODE = "code"
+    UNKNOWN = "unknown"
+
+
 class TournamentImage(BaseModel):
     """A trainer image, built once per (scope, source, variant) before training (table tournament_images)."""
 
@@ -99,7 +107,11 @@ class TournamentImage(BaseModel):
     build_number: int | None = Field(default=None, description="Woodpecker pipeline number of the current build.")
     build_attempts: int = Field(default=0, description="Failed attempts to snapshot the submission and start its build.")
     image_ref: str | None = Field(default=None, description="registry/repo@sha256:digest, set once the image is ready.")
-    error: str | None = None
+    error: str | None = Field(default=None, description="First line: the summary of the last failure; then its log tail.")
+    dockerfile: str | None = Field(default=None, description="Dockerfile path chosen at snapshot time, used by rebuilds.")
+    rebuild_attempts: int = Field(default=0, description="Pipelines started after a failed one.")
+    failure_class: ImageFailureClass | None = Field(default=None, description="Set when the image fails.")
+    updated_at: datetime | None = None
 
 
 class RoundType(str, Enum):

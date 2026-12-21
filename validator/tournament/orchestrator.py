@@ -1154,9 +1154,18 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
             if gate == ImageGate.WAIT:
                 waiting_for_image.append(pending_training_tasks.pop())
                 continue
+            image_failure = (gate_detail or "").split("\n", 1)[0]
+            if gate == ImageGate.HELD:
+                # A failure that may be ours: the row waits while a person can retry the image (delete its row).
+                logger.warning(
+                    f"Image build failed for hotkey {oldest_task_training.hotkey} ({image_failure}), holding its row on "
+                    f"task {task.task_id} for a retry"
+                )
+                waiting_for_image.append(pending_training_tasks.pop())
+                continue
             if gate == ImageGate.FAILED:
                 logger.warning(
-                    f"Image build failed for hotkey {oldest_task_training.hotkey} ({gate_detail}), marking task "
+                    f"Image build failed for hotkey {oldest_task_training.hotkey} ({image_failure}), marking task "
                     f"{task.task_id} as failed"
                 )
                 await tournament_sql.update_tournament_task_training_status(

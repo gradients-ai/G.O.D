@@ -2,6 +2,7 @@
 
 import validator.db.constants as cst
 from validator.db.database import PSQLDB
+from validator.tournament.models import ImageFailureClass
 from validator.tournament.models import TournamentImage
 from validator.tournament.models import TournamentImageStatus
 from validator.tournament.models import TrainerImageVariant
@@ -10,7 +11,8 @@ from validator.tournament.models import TrainerImageVariant
 _COLUMNS = (
     f"{cst.IMAGE_SCOPE}, {cst.IMAGE_SOURCE}, {cst.IMAGE_VARIANT}, {cst.IMAGE_REPO}, {cst.IMAGE_COMMIT_HASH}, "
     f"{cst.IMAGE_GITHUB_TOKEN}, {cst.IMAGE_HOTKEY}, {cst.IMAGE_STATUS}, {cst.IMAGE_BUILD_NUMBER}, "
-    f"{cst.IMAGE_BUILD_ATTEMPTS}, {cst.IMAGE_REF}, {cst.IMAGE_ERROR}"
+    f"{cst.IMAGE_BUILD_ATTEMPTS}, {cst.IMAGE_REF}, {cst.IMAGE_ERROR}, {cst.IMAGE_DOCKERFILE}, {cst.IMAGE_REBUILD_ATTEMPTS}, "
+    f"{cst.IMAGE_FAILURE_CLASS}, {cst.UPDATED_AT}"
 )
 _KEY = f"{cst.IMAGE_SCOPE} = $1 AND {cst.IMAGE_SOURCE} = $2 AND {cst.IMAGE_VARIANT} = $3"
 _UNFINISHED = (TournamentImageStatus.PENDING.value, TournamentImageStatus.BUILDING.value)
@@ -30,6 +32,10 @@ def _row_to_image(row) -> TournamentImage:
         build_attempts=row[cst.IMAGE_BUILD_ATTEMPTS],
         image_ref=row[cst.IMAGE_REF],
         error=row[cst.IMAGE_ERROR],
+        dockerfile=row[cst.IMAGE_DOCKERFILE],
+        rebuild_attempts=row[cst.IMAGE_REBUILD_ATTEMPTS],
+        failure_class=ImageFailureClass(row[cst.IMAGE_FAILURE_CLASS]) if row[cst.IMAGE_FAILURE_CLASS] else None,
+        updated_at=row[cst.UPDATED_AT],
     )
 
 
@@ -94,12 +100,26 @@ async def _update(image: TournamentImage, assignments: str, values: list, psql_d
         )
 
 
-async def mark_image_building(image: TournamentImage, build_number: int, psql_db: PSQLDB) -> None:
-    """The snapshot is taken and the build started: the miner's token is no longer needed."""
+async def mark_image_building(image: TournamentImage, build_number: int, dockerfile: str, psql_db: PSQLDB) -> None:
+    """The snapshot is taken and the build started: the miner's token is no longer needed. The Dockerfile is kept for a
+    rebuild."""
     await _update(
         image,
-        f"{cst.IMAGE_STATUS} = $4, {cst.IMAGE_BUILD_NUMBER} = $5, {cst.IMAGE_ERROR} = NULL, {cst.IMAGE_GITHUB_TOKEN} = NULL",
-        [TournamentImageStatus.BUILDING.value, build_number],
+        f"""{cst.IMAGE_STATUS} = $4, {cst.IMAGE_BUILD_NUMBER} = $5, {cst.IMAGE_DOCKERFILE} = $6, {cst.IMAGE_ERROR} = NULL,
+            {cst.IMAGE_GITHUB_TOKEN} = NULL""",
+        [TournamentImageStatus.BUILDING.value, build_number, dockerfile],
+        psql_db,
+    )
+
+
+async def record_rebuild(image: TournamentImage, build_number: int, error: str, psql_db: PSQLDB) -> None:
+    """A failed build was started again from the same snapshot: the row stays building on the new pipeline, and `error`
+    keeps the failure that caused the rebuild."""
+    await _update(
+        image,
+        f"""{cst.IMAGE_BUILD_NUMBER} = $4, {cst.IMAGE_REBUILD_ATTEMPTS} = {cst.IMAGE_REBUILD_ATTEMPTS} + 1,
+            {cst.IMAGE_ERROR} = $5""",
+        [build_number, error],
         psql_db,
     )
 
@@ -113,23 +133,30 @@ async def mark_image_ready(image: TournamentImage, image_ref: str, psql_db: PSQL
     )
 
 
-async def mark_image_failed(image: TournamentImage, error: str, psql_db: PSQLDB) -> None:
+async def mark_image_failed(
+    image: TournamentImage, error: str, failure_class: ImageFailureClass, psql_db: PSQLDB
+) -> None:
     await _update(
         image,
-        f"{cst.IMAGE_STATUS} = $4, {cst.IMAGE_ERROR} = $5, {cst.IMAGE_GITHUB_TOKEN} = NULL",
-        [TournamentImageStatus.FAILED.value, error],
+        f"{cst.IMAGE_STATUS} = $4, {cst.IMAGE_ERROR} = $5, {cst.IMAGE_FAILURE_CLASS} = $6, {cst.IMAGE_GITHUB_TOKEN} = NULL",
+        [TournamentImageStatus.FAILED.value, error, failure_class.value],
         psql_db,
     )
 
 
-async def record_start_failure(image: TournamentImage, error: str, max_attempts: int, psql_db: PSQLDB) -> None:
-    """Count a failed attempt to snapshot and start the build; the row fails once it reaches max_attempts."""
+async def record_start_failure(
+    image: TournamentImage, error: str, max_attempts: int, failure_class: ImageFailureClass, psql_db: PSQLDB
+) -> None:
+    """Count a failed attempt to snapshot and start the build; the row fails, with `failure_class`, once it reaches
+    max_attempts."""
     await _update(
         image,
         f"""{cst.IMAGE_BUILD_ATTEMPTS} = {cst.IMAGE_BUILD_ATTEMPTS} + 1, {cst.IMAGE_ERROR} = $4,
             {cst.IMAGE_STATUS} = CASE WHEN {cst.IMAGE_BUILD_ATTEMPTS} + 1 >= $5 THEN $6 ELSE {cst.IMAGE_STATUS} END,
+            {cst.IMAGE_FAILURE_CLASS} = CASE WHEN {cst.IMAGE_BUILD_ATTEMPTS} + 1 >= $5
+                THEN $7 ELSE {cst.IMAGE_FAILURE_CLASS} END,
             {cst.IMAGE_GITHUB_TOKEN} = CASE WHEN {cst.IMAGE_BUILD_ATTEMPTS} + 1 >= $5
                 THEN NULL ELSE {cst.IMAGE_GITHUB_TOKEN} END""",
-        [error, max_attempts, TournamentImageStatus.FAILED.value],
+        [error, max_attempts, TournamentImageStatus.FAILED.value, failure_class.value],
         psql_db,
     )

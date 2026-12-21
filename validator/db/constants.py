@@ -62,6 +62,9 @@ IMAGE_BUILD_NUMBER = "build_number"
 IMAGE_BUILD_ATTEMPTS = "build_attempts"
 IMAGE_REF = "image_ref"
 IMAGE_ERROR = "error"
+IMAGE_DOCKERFILE = "dockerfile"
+IMAGE_REBUILD_ATTEMPTS = "rebuild_attempts"
+IMAGE_FAILURE_CLASS = "failure_class"
 
 # Continuous-SFT lineage state (one row per lineage slug): the monotonic train_index cursor passed
 # to the content service + the carried-forward winner repo. Chunk data itself lives in the service.
