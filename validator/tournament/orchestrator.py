@@ -107,6 +107,7 @@ from validator.tournament.gpu_requirements import get_task_gpu_requirement
 from validator.tournament.image_builds import ImageGate
 from validator.tournament.image_builds import image_for_training
 from validator.tournament.image_builds import process_tournament_image_builds
+from validator.tournament.image_prebuild import process_image_prebuilds
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import ATTACHED_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
@@ -3937,6 +3938,7 @@ async def run_tournament_orchestrator_cycles():
         process_seed_adapter_merges(config),
         measure_quant_references_cycle(config),
         process_tournament_image_builds(config),
+        process_image_prebuilds(config),
     )
 
 

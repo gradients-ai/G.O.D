@@ -88,7 +88,9 @@ class TournamentImageStatus(str, Enum):
 class TournamentImage(BaseModel):
     """A trainer image, built once per (scope, source, variant) before training (table tournament_images)."""
 
-    scope: str = Field(description="Tournament id, or 'untracked' for a training row outside a tournament.")
+    scope: str = Field(
+        description="Tournament id, 'untracked' for a training row outside a tournament, or pre-<type>-<YYYYMMDD> for a prebuild."
+    )
     source: str = Field(description="sha256 of repo and commit, first 16 hex digits.")
     variant: TrainerImageVariant
     repo: str
@@ -100,6 +102,9 @@ class TournamentImage(BaseModel):
     build_attempts: int = Field(default=0, description="Failed attempts to snapshot the submission and start its build.")
     image_ref: str | None = Field(default=None, description="registry/repo@sha256:digest, set once the image is ready.")
     error: str | None = None
+    reused_from_scope: str | None = Field(
+        default=None, description="The scope whose image this row reuses (same source and variant); None: built for this scope."
+    )
 
 
 class RoundType(str, Enum):

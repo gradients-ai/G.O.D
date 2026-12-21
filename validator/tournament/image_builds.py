@@ -2,21 +2,36 @@
 Trainer images, built on the image build box before training. Trainers never build: every training job runs one of these.
 
 An image is identified by (scope, source, variant): scope is the tournament id ('untracked' for a training row outside a
-tournament), source the code (repo and commit) and variant the Dockerfile family. When a tournament is active, its
-participants' images are queued at once, so they are built from the registered commits at the start. Any other training
-row (a benchmark, a hotkey added later) queues its own image the first time the scheduler sees it. The same code is built
-once per scope, whoever it is for.
+tournament, pre-<type>-<YYYYMMDD> for a prebuild), source the code (repo and commit) and variant the Dockerfile family.
+When a tournament is active, its participants' images are queued at once. Any other training row (a benchmark, a hotkey
+added later) queues its own image the first time the scheduler sees it. The same code is built once per scope, whoever
+it is for.
+
+Reuse: a scope that needs an image first looks for a donor, a row of the same source and variant in any other scope,
+built from a pinned commit and created within REUSE_MAX_AGE_HOURS. A ready donor gives this scope a ready row at once
+(same image_ref, reused_from_scope set); a pending or building one makes it wait (nothing is queued); with no donor, or a
+failed one, the image is built for this scope. Code without a pinned commit (the default branch) is never reused.
+
+Prebuild (image_prebuild.py): before each text and compression tournament starts, the images of the boss and of last
+tournament's miners are built in the scope pre-<type>-<YYYYMMDD>, so at the start the tournament reuses them. A miner
+whose commit changed since has a new source, so no donor: that image is built at the start as usual.
 
 For each source the validator copies the commit into a private snapshot repo (branch t/<scope>/<source>), then asks
 Woodpecker to build each variant. The build runs on the image build box (ops/image_builder/) and pushes to its Zot
 registry; the validator records the digest and the scheduler hands it to the trainer as TrainerProxyRequest.prebuilt_image.
 All images share one registry repository, so the layers they have in common are uploaded and stored once.
 
-Row states (table tournament_images): pending -> building -> ready | failed. A pending row whose snapshot or build start
-fails is retried each cycle up to MAX_START_ATTEMPTS; the build recipe retries the build itself. A failed image fails the
-training rows that need it. The snapshot branch is deleted once every variant of it is ready or failed.
+Builds are started boss first, then tournament (and untracked) rows, then prebuild rows, each oldest first, and only
+while fewer than IMAGE_BUILD_MAX_OUTSTANDING images are building, so Woodpecker never holds a queue the order cannot
+change.
 
-Every IMAGE_BUILD_* setting is required. Without them no image is built and tournament training rows wait.
+Row states (table tournament_images): pending -> building -> ready | failed (a reused row starts ready). A pending row
+whose snapshot or build start fails is retried each cycle up to MAX_START_ATTEMPTS; the build recipe retries the build
+itself. A failed image fails the training rows that need it. The snapshot branch is deleted once every variant of it is
+ready or failed.
+
+Every IMAGE_BUILD_* setting but IMAGE_BUILD_MAX_OUTSTANDING is required. Without them no image is built and tournament
+training rows wait.
 """
 
 import asyncio
@@ -46,6 +61,7 @@ from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.sql import tournament_images as images_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tournament.models import TournamentImage
 from validator.tournament.models import TournamentImageStatus
 from validator.tournament.models import TournamentStatus
@@ -63,6 +79,12 @@ HTTP_TIMEOUT_SECONDS = 30
 # A build still not finished after this long is failed (the recipe's own limit is 60 minutes per run).
 BUILD_DEADLINE_SECONDS = 4 * 3600
 UNTRACKED_SCOPE = "untracked"
+PREBUILD_SCOPE_PREFIX = "pre-"
+# A row of another scope serves as a donor only while it is this recent (images stay in the registry for
+# IMAGE_RETENTION_HOURS after push, ops/image_builder/env.example).
+REUSE_MAX_AGE_HOURS = 24
+# Builds Woodpecker holds at once (building rows); the rest wait here as pending, in priority order.
+DEFAULT_MAX_OUTSTANDING_BUILDS = 3
 SNAPSHOT_BRANCH_PREFIX = "t/"
 # Scope and source are path segments of a git ref. Reject option-like names and anything git treats specially.
 _SNAPSHOT_BRANCH_PATTERN = re.compile(r"t/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
@@ -107,7 +129,7 @@ class ImageBuildSettings:
 
 
 def load_image_build_settings() -> ImageBuildSettings | None:
-    """The IMAGE_BUILD_* settings, or None when any is missing."""
+    """The required IMAGE_BUILD_* settings, or None when any is missing."""
     values = {
         "woodpecker_url": (os.getenv("IMAGE_BUILD_WOODPECKER_URL") or "").rstrip("/"),
         "woodpecker_token": os.getenv("IMAGE_BUILD_WOODPECKER_TOKEN") or "",
@@ -121,6 +143,24 @@ def load_image_build_settings() -> ImageBuildSettings | None:
     if not all(values.values()):
         return None
     return ImageBuildSettings(**{**values, "woodpecker_repo_id": int(values["woodpecker_repo_id"])})
+
+
+def max_outstanding_builds() -> int:
+    """IMAGE_BUILD_MAX_OUTSTANDING (optional): images building at once; match the box's IMAGE_BUILD_CONCURRENCY."""
+    value = os.getenv("IMAGE_BUILD_MAX_OUTSTANDING") or ""
+    try:
+        return max(1, int(value)) if value else DEFAULT_MAX_OUTSTANDING_BUILDS
+    except ValueError:
+        logger.warning(f"IMAGE_BUILD_MAX_OUTSTANDING={value!r} is not a number, using {DEFAULT_MAX_OUTSTANDING_BUILDS}")
+        return DEFAULT_MAX_OUTSTANDING_BUILDS
+
+
+def is_prebuild_scope(scope: str) -> bool:
+    return scope.startswith(PREBUILD_SCOPE_PREFIX)
+
+
+def prebuild_scope_prefix(tournament_type: TournamentType) -> str:
+    return f"{PREBUILD_SCOPE_PREFIX}{tournament_type.value}-"
 
 
 def source_key(repo: str, commit: str | None) -> str:
@@ -302,23 +342,58 @@ def image_ref(settings: ImageBuildSettings, digest: str) -> str:
 # ----------------------------------------------------------------------------------------------------------------- cycle
 
 
+class Placement(str, Enum):
+    EXISTS = "exists"  # this scope has a row already
+    REUSED = "reused"  # a ready row was added from a donor's image
+    WAIT = "wait"  # a donor is still pending or building: nothing added, ask again later
+    QUEUED = "queued"  # a pending row was added, to be built for this scope
+
+
+async def place_image(wanted: TournamentImage, config: Config, prebuild_prefix: str | None = None) -> Placement:
+    """Give `wanted` a row in its scope: reuse a donor's image when there is one, otherwise queue a build.
+
+    prebuild_prefix: when set and a build is queued, log if this hotkey's prebuild (a scope with that prefix) had other
+    code, so its prebuilt image went unused."""
+    if await images_sql.get_image(wanted.scope, wanted.source, wanted.variant, config.psql_db) is not None:
+        return Placement.EXISTS
+    if wanted.commit_hash is not None:
+        donor = await images_sql.get_reusable_image(wanted.source, wanted.variant, REUSE_MAX_AGE_HOURS, config.psql_db)
+        if donor is not None and donor.scope != wanted.scope:
+            if donor.status != TournamentImageStatus.READY:
+                return Placement.WAIT
+            if await images_sql.add_reused_image(wanted, donor, config.psql_db):
+                logger.info(f"Image {image_tag(wanted)} reuses the image built for scope {donor.scope}")
+            return Placement.REUSED
+    await images_sql.add_pending_images([wanted], config.psql_db)
+    if prebuild_prefix and wanted.hotkey:
+        await _log_unused_prebuild(wanted, prebuild_prefix, config)
+    return Placement.QUEUED
+
+
+async def _log_unused_prebuild(wanted: TournamentImage, prebuild_prefix: str, config: Config) -> None:
+    prebuilt = await images_sql.get_latest_hotkey_image(
+        wanted.hotkey, prebuild_prefix, wanted.variant, REUSE_MAX_AGE_HOURS, config.psql_db
+    )
+    if prebuilt is not None and prebuilt.source != wanted.source:
+        logger.info(f"Prebuilt image not used for {wanted.hotkey}: commit changed {prebuilt.commit_hash}->{wanted.commit_hash}")
+
+
 async def add_tournament_images(tournament_id: str, tournament_type: TournamentType, config: Config) -> None:
-    """Queue every participant's images when the tournament is active (existing rows are kept)."""
+    """Give every participant's images a row when the tournament is active (existing rows are kept): reused from a
+    donor, or queued. A participant whose donor is still building gets its row in a later cycle."""
     variants = TOURNAMENT_VARIANTS.get(tournament_type, ())
     if not variants:
         return
-    wanted = []
+    prefix = prebuild_scope_prefix(tournament_type)
     for participant in await tournament_sql.get_tournament_participants(tournament_id, config.psql_db):
         repo = await tournament_sql.get_tournament_training_repo_and_commit(participant.hotkey, tournament_id, config.psql_db)
         if not repo.training_repo:
             continue
         for variant in variants:
-            wanted.append(
-                wanted_image(
-                    tournament_id, repo.training_repo, repo.training_commit_hash, repo.github_token, participant.hotkey, variant
-                )
+            wanted = wanted_image(
+                tournament_id, repo.training_repo, repo.training_commit_hash, repo.github_token, participant.hotkey, variant
             )
-    await images_sql.add_pending_images(wanted, config.psql_db)
+            await place_image(wanted, config, prebuild_prefix=prefix)
 
 
 async def _start_source(rows: list[TournamentImage], settings: ImageBuildSettings, config: Config) -> None:
@@ -353,18 +428,38 @@ async def _start_source(rows: list[TournamentImage], settings: ImageBuildSetting
     await _drop_snapshot_if_done(first, settings, config)
 
 
+def build_priority(rows: list[TournamentImage]) -> int:
+    """Start order of a source's pending rows (lower first): the boss, tournament before prebuild scope, then the other
+    tournament (and untracked) rows, then the other prebuild rows."""
+    boss = any(row.hotkey == EMISSION_BURN_HOTKEY for row in rows)
+    prebuild = is_prebuild_scope(rows[0].scope)
+    return (0 if boss else 2) + (1 if prebuild else 0)
+
+
 async def start_pending_builds(settings: ImageBuildSettings, config: Config) -> None:
-    pending = await images_sql.get_images_with_status(TournamentImageStatus.PENDING, config.psql_db)
+    """Start pending sources in build_priority order (oldest first within it) while fewer than max_outstanding_builds()
+    images are building."""
+    building = len(await images_sql.get_images_with_status(TournamentImageStatus.BUILDING, config.psql_db))
+    free = max_outstanding_builds() - building
+    if free <= 0:
+        return
+    pending = await images_sql.get_images_with_status(TournamentImageStatus.PENDING, config.psql_db)  # oldest first
     by_source: dict[tuple[str, str], list[TournamentImage]] = {}
     for row in pending:
         by_source.setdefault((row.scope, row.source), []).append(row)
+    chosen = []
+    for rows in sorted(by_source.values(), key=build_priority):  # stable: oldest first within a priority
+        if free <= 0:
+            break
+        chosen.append(rows)
+        free -= len(rows)
     semaphore = asyncio.Semaphore(START_CONCURRENCY)
 
     async def start(rows: list[TournamentImage]) -> None:
         async with semaphore:
             await _start_source(rows, settings, config)
 
-    await asyncio.gather(*(start(rows) for rows in by_source.values()))
+    await asyncio.gather(*(start(rows) for rows in chosen))
 
 
 async def _drop_snapshot_if_done(image: TournamentImage, settings: ImageBuildSettings, config: Config) -> None:
@@ -439,8 +534,8 @@ async def image_for_training(
     model_type: ImageModelType | None,
     config: Config,
 ) -> tuple[ImageGate, str | None]:
-    """The image a training row runs: (READY, image_ref), (WAIT, None) while it is queued or building (queueing it if
-    nobody has), or (FAILED, error)."""
+    """The image a training row runs: (READY, image_ref), (WAIT, None) while it is queued or building (reusing a donor's
+    image or queueing a build if this scope has no row), or (FAILED, error)."""
     variant = variant_for_task(task_type, model_type)
     if variant is None:
         return ImageGate.FAILED, f"no trainer image for task type {task_type}"
@@ -449,8 +544,11 @@ async def image_for_training(
     wanted = wanted_image(tournament_id or UNTRACKED_SCOPE, training_repo, training_commit_hash, github_token, hotkey, variant)
     image = await images_sql.get_image(wanted.scope, wanted.source, variant, config.psql_db)
     if image is None:
-        await images_sql.add_pending_images([wanted], config.psql_db)
-        return ImageGate.WAIT, None
+        if await place_image(wanted, config) not in (Placement.REUSED, Placement.EXISTS):
+            return ImageGate.WAIT, None
+        image = await images_sql.get_image(wanted.scope, wanted.source, variant, config.psql_db)
+        if image is None:
+            return ImageGate.WAIT, None
     if image.status == TournamentImageStatus.READY:
         return ImageGate.READY, image.image_ref
     if image.status == TournamentImageStatus.FAILED:

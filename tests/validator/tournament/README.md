@@ -129,6 +129,11 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_cost_fees.py` | The weekly cost roll-up reports the fees stored when they were charged, not the current fee constants. |
 | `test_gpu_requirements.py` | The Affine GRPO task's fixed 2x H100 and the size rule other tasks keep. |
 | `test_multigpu_interconnect.py` | Multi-GPU tasks are placed on high-interconnect trainers. |
+| `test_image_snapshot.py` | The submission snapshot for an image build: argument order, rejected inputs, CI config dropped. |
+| `test_image_reuse.py` | A recent image of the same code built in another scope is reused, waited for, or not used. |
+| `test_image_build_order.py` | Image builds start boss first, then tournament, then prebuild rows, within the outstanding limit. |
+| `test_image_prebuild.py` | Prebuilt images before a tournament starts: windows, scheduler guards, caps, the boss commit. |
+| `image_store_fakes.py` | In-memory stand-in for the `tournament_images` table. |
 
 **Publication, analytics and weights**
 

@@ -105,6 +105,7 @@ Written by `task config`:
 | `IMAGE_BUILD_WOODPECKER_URL`, `IMAGE_BUILD_WOODPECKER_TOKEN`, `IMAGE_BUILD_WOODPECKER_REPO_ID` | `validator/tournament/image_builds.py` | Required, with the five below: training images are built on the [image build box](../ops/image_builder/README.md). Without all eight, no image is built and tournament training waits. `https://<box>`, its Woodpecker API token, and the repo id `setup.sh configure-repo` prints. |
 | `IMAGE_BUILD_SNAPSHOT_REPO`, `IMAGE_BUILD_SNAPSHOT_TOKEN` | `validator/tournament/image_builds.py` | The private snapshot repo (`https://github.com/<owner>/<repo>.git`) and a token with read and write on it (contents only; it needs no `workflow` permission, because CI config is removed from every snapshot). Keep GitHub Actions disabled on the snapshot repo. |
 | `IMAGE_BUILD_REGISTRY`, `IMAGE_BUILD_REGISTRY_USERNAME`, `IMAGE_BUILD_REGISTRY_PASSWORD` | `validator/tournament/image_builds.py` | `<box>:5000`, and the read-only `trainer` login (`state/trainer.pass` on the box), to read image digests. |
+| `IMAGE_BUILD_MAX_OUTSTANDING` | `validator/tournament/image_builds.py` | Optional, default `3`: images building at once. Set it to the box's `IMAGE_BUILD_CONCURRENCY`, so the validator, not Woodpecker, holds the queue and decides the order. |
 
 Added by hand:
 

@@ -1,6 +1,6 @@
 # Image build box
 
-Builds the image of every training job before training and serves it to the trainers, which never build. Participants' images are built when the tournament starts; any other training row (a benchmark) gets its image built the first time it is scheduled.
+Builds the image of every training job before training and serves it to the trainers, which never build. Images for a text or compression tournament are prebuilt before it starts (see Prebuild); participants' images not prebuilt are built when the tournament starts; any other training row (a benchmark) gets its image built the first time it is scheduled.
 
 ## Contents
 
@@ -31,7 +31,17 @@ trainer: pull <registry>/god/trainers@sha256:..., layers straight from the bucke
 
 - Text and compression build the text Dockerfile. Image tournaments build both image Dockerfiles when present.
 - All images share one registry repository, so layers participants have in common are uploaded and stored once.
-- The same code is built once per tournament, whoever it is for. A build is retried three times; images are deleted `IMAGE_RETENTION_HOURS` after push; a snapshot branch is deleted once its images are built.
+- The same code is built once per tournament, whoever it is for. Another tournament (or a prebuild) with the same repo, commit and variant within 24 hours reuses that image (`tournament_images.reused_from_scope`); code without a pinned commit is never reused. A build is retried three times; images are deleted `IMAGE_RETENTION_HOURS` after push (default 192, so a prebuilt image outlives its tournament); a snapshot branch is deleted once its images are built.
+- Builds start boss first, then tournament rows, then prebuild rows, oldest first, and only while fewer than the validator's `IMAGE_BUILD_MAX_OUTSTANDING` (default 3, match `IMAGE_BUILD_CONCURRENCY`) are building. Woodpecker holds no queue, so a boss image queued later still goes next.
+
+## Prebuild
+
+`validator/tournament/image_prebuild.py` queues images in the scope `pre-<type>-<YYYYMMDD>` before each text and compression tournament (not for a paused type, nor while one of the type is pending or active):
+
+- the boss, from 12 hours before the start (rechecked hourly; skipped while its commit is unknown);
+- last tournament's entrants, asked once for their repository and commit from 1 hour before the start. Only 40-hex commits; at most 2 sources per hotkey and 25 per scope.
+
+They build behind every tournament row. At the start the tournament reuses them. A commit changed at enrolment is built then as usual, and the validator logs `Prebuilt image not used for <hotkey>: commit changed <old>-><new>`.
 
 ## Setup
 

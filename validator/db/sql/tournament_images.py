@@ -10,7 +10,7 @@ from validator.tournament.models import TrainerImageVariant
 _COLUMNS = (
     f"{cst.IMAGE_SCOPE}, {cst.IMAGE_SOURCE}, {cst.IMAGE_VARIANT}, {cst.IMAGE_REPO}, {cst.IMAGE_COMMIT_HASH}, "
     f"{cst.IMAGE_GITHUB_TOKEN}, {cst.IMAGE_HOTKEY}, {cst.IMAGE_STATUS}, {cst.IMAGE_BUILD_NUMBER}, "
-    f"{cst.IMAGE_BUILD_ATTEMPTS}, {cst.IMAGE_REF}, {cst.IMAGE_ERROR}"
+    f"{cst.IMAGE_BUILD_ATTEMPTS}, {cst.IMAGE_REF}, {cst.IMAGE_ERROR}, {cst.IMAGE_REUSED_FROM_SCOPE}"
 )
 _KEY = f"{cst.IMAGE_SCOPE} = $1 AND {cst.IMAGE_SOURCE} = $2 AND {cst.IMAGE_VARIANT} = $3"
 _UNFINISHED = (TournamentImageStatus.PENDING.value, TournamentImageStatus.BUILDING.value)
@@ -30,6 +30,7 @@ def _row_to_image(row) -> TournamentImage:
         build_attempts=row[cst.IMAGE_BUILD_ATTEMPTS],
         image_ref=row[cst.IMAGE_REF],
         error=row[cst.IMAGE_ERROR],
+        reused_from_scope=row[cst.IMAGE_REUSED_FROM_SCOPE],
     )
 
 
@@ -50,6 +51,86 @@ async def add_pending_images(images: list[TournamentImage], psql_db: PSQLDB) -> 
                 for i in images
             ],
         )
+
+
+async def add_reused_image(image: TournamentImage, donor: TournamentImage, psql_db: PSQLDB) -> bool:
+    """Add `image` as ready with the donor's image_ref, unless a row with its key exists. True when it was added."""
+    async with await psql_db.connection() as connection:
+        result = await connection.execute(
+            f"""
+            INSERT INTO {cst.TOURNAMENT_IMAGES_TABLE} ({cst.IMAGE_SCOPE}, {cst.IMAGE_SOURCE}, {cst.IMAGE_VARIANT},
+                {cst.IMAGE_REPO}, {cst.IMAGE_COMMIT_HASH}, {cst.IMAGE_HOTKEY}, {cst.IMAGE_STATUS}, {cst.IMAGE_REF},
+                {cst.IMAGE_REUSED_FROM_SCOPE})
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT ({cst.IMAGE_SCOPE}, {cst.IMAGE_SOURCE}, {cst.IMAGE_VARIANT}) DO NOTHING
+            """,
+            image.scope,
+            image.source,
+            image.variant.value,
+            image.repo,
+            image.commit_hash,
+            image.hotkey,
+            TournamentImageStatus.READY.value,
+            donor.image_ref,
+            donor.scope,
+        )
+    return result.endswith(" 1")
+
+
+async def get_reusable_image(
+    source: str, variant: TrainerImageVariant, max_age_hours: float, psql_db: PSQLDB
+) -> TournamentImage | None:
+    """A recent image of this source and variant built in any scope, to serve another scope: one built from a pinned
+    commit (never the default branch), not failed, not itself reused, created within max_age_hours. A ready one first."""
+    async with await psql_db.connection() as connection:
+        row = await connection.fetchrow(
+            f"""
+            SELECT {_COLUMNS} FROM {cst.TOURNAMENT_IMAGES_TABLE}
+            WHERE {cst.IMAGE_SOURCE} = $1 AND {cst.IMAGE_VARIANT} = $2
+              AND {cst.IMAGE_COMMIT_HASH} IS NOT NULL
+              AND {cst.IMAGE_STATUS} != $3
+              AND {cst.IMAGE_REUSED_FROM_SCOPE} IS NULL
+              AND {cst.CREATED_AT} > NOW() - make_interval(secs => $4)
+            ORDER BY ({cst.IMAGE_STATUS} = $5) DESC, {cst.CREATED_AT} DESC
+            LIMIT 1
+            """,
+            source,
+            variant.value,
+            TournamentImageStatus.FAILED.value,
+            float(max_age_hours * 3600),
+            TournamentImageStatus.READY.value,
+        )
+    return _row_to_image(row) if row else None
+
+
+async def get_scope_images(scope: str, psql_db: PSQLDB) -> list[TournamentImage]:
+    async with await psql_db.connection() as connection:
+        rows = await connection.fetch(
+            f"SELECT {_COLUMNS} FROM {cst.TOURNAMENT_IMAGES_TABLE} WHERE {cst.IMAGE_SCOPE} = $1 ORDER BY {cst.CREATED_AT}",
+            scope,
+        )
+    return [_row_to_image(row) for row in rows]
+
+
+async def get_latest_hotkey_image(
+    hotkey: str, scope_prefix: str, variant: TrainerImageVariant, max_age_hours: float, psql_db: PSQLDB
+) -> TournamentImage | None:
+    """The newest row of this hotkey and variant in a scope starting with scope_prefix, created within max_age_hours."""
+    async with await psql_db.connection() as connection:
+        row = await connection.fetchrow(
+            f"""
+            SELECT {_COLUMNS} FROM {cst.TOURNAMENT_IMAGES_TABLE}
+            WHERE {cst.IMAGE_HOTKEY} = $1 AND starts_with({cst.IMAGE_SCOPE}, $2) AND {cst.IMAGE_VARIANT} = $3
+              AND {cst.CREATED_AT} > NOW() - make_interval(secs => $4)
+            ORDER BY {cst.CREATED_AT} DESC
+            LIMIT 1
+            """,
+            hotkey,
+            scope_prefix,
+            variant.value,
+            float(max_age_hours * 3600),
+        )
+    return _row_to_image(row) if row else None
 
 
 async def get_images_with_status(status: TournamentImageStatus, psql_db: PSQLDB) -> list[TournamentImage]:
