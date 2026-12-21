@@ -18,8 +18,8 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.db.sql import tasks as task_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.tournament import constants as t_cst
 from validator.tournament import boss_round_cancel
+from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
 from validator.tournament.boss_round_order import ActiveTournament
 from validator.tournament.boss_round_order import BossRoundTask
@@ -406,7 +406,7 @@ def boss_round(request, monkeypatch) -> Round:
         ("get_tournament_pairs", AsyncMock(return_value=[SimpleNamespace(hotkey1=CHALLENGER, hotkey2=BOSS)])),
         ("get_task", AsyncMock(side_effect=lambda task_id, _db: tasks.get(str(task_id)))),
         ("get_training_status_for_task", statuses),
-        ("get_training_rows_for_task", training_rows),
+        ("get_training_row_ages_for_task", training_rows),
         ("get_seed_task_by_task_id", seed_of),
         ("boss_side_seed_failure", AsyncMock(return_value=None)),
         ("boss_compression_entry_failed", AsyncMock(side_effect=lambda task_id, _db: str(task_id) in state.boss_entry_failed)),
@@ -419,7 +419,7 @@ def boss_round(request, monkeypatch) -> Round:
         monkeypatch.setattr(rr, name, fake)
     monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
     monkeypatch.setattr(task_sql, "close_cancelled_task", close_cancelled)
-    monkeypatch.setattr(boss_round_cancel, "get_training_rows_for_task", training_rows)
+    monkeypatch.setattr(boss_round_cancel, "get_training_row_ages_for_task", training_rows)
     monkeypatch.setattr(boss_round_cancel, "cancel_trainer_run", trainer_cancel)
     monkeypatch.setattr(boss_round_cancel.gpu_cost_sql, "finish_cost_run", AsyncMock())
     monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)

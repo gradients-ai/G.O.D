@@ -32,7 +32,8 @@ class BossRoundTask(BaseModel):
 
     ``started`` is whether a player's run on it has begun; the boss's run on a text seed, made at tournament start, does not
     count. ``training_over`` is whether every such run has ended (succeeded or failed for good); ``eval_released`` whether
-    BOSS_ROUND_EVAL_RELEASE_SECONDS have passed since the last one ended, so the task no longer blocks the next one. ``runs`` is how many training runs releasing it starts (its training rows, that upfront run left out).
+    BOSS_ROUND_EVAL_RELEASE_SECONDS have passed since the last one ended, so the task no longer blocks the next one.
+    ``runs`` is how many training runs releasing it starts (its training rows, that upfront run left out).
     ``gpu_requirement`` and ``hours_to_complete`` are None until the task's prep is done.
     """
 

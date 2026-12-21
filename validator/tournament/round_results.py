@@ -34,9 +34,9 @@ from validator.db.sql.tournaments import get_tournament_group_members
 from validator.db.sql.tournaments import get_tournament_pairs
 from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
+from validator.db.sql.tournaments import get_training_row_ages_for_task
 from validator.db.sql.tournaments import get_training_status_for_task
 from validator.db.sql.tournaments import get_training_status_for_task_and_hotkeys
-from validator.db.sql.tournaments import get_training_rows_for_task
 from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResults
@@ -1416,7 +1416,7 @@ async def _training_progress(task_id: str, psql_db: PSQLDB) -> tuple[bool, bool]
     BOSS_ROUND_EVAL_RELEASE_SECONDS have passed since the last one did, unless so many failed that the task waits for a
     review of its failed trainings (exceeds_failure_threshold): that one is not being evaluated and keeps blocking. The
     boss's run on a text seed, made at tournament start, is left out."""
-    all_rows = await get_training_rows_for_task(task_id, psql_db)
+    all_rows = await get_training_row_ages_for_task(task_id, psql_db)
     rows = all_rows
     if await boss_run_made_upfront(task_id, psql_db):
         rows = [row for row in rows if row.hotkey != EMISSION_BURN_HOTKEY]

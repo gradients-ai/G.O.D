@@ -1641,7 +1641,7 @@ async def get_training_status_for_task(task_id: str, psql_db: PSQLDB) -> dict[st
         return {row[cst.HOTKEY]: row[cst.TRAINING_STATUS] for row in results}
 
 
-async def get_training_rows_for_task(task_id: str, psql_db: PSQLDB) -> list[TrainingRowAge]:
+async def get_training_row_ages_for_task(task_id: str, psql_db: PSQLDB) -> list[TrainingRowAge]:
     """Every training row of a task: its status, its trainer and how many seconds ago it last changed (database clock)."""
     async with await psql_db.connection() as connection:
         query = f"""

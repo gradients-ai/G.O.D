@@ -14,7 +14,7 @@ from core.models.payload_models import TrainerCancelRequest
 from validator.app.config import Config
 from validator.db.sql import gpu_costs as gpu_cost_sql
 from validator.db.sql import tasks as task_sql
-from validator.db.sql.tournaments import get_training_rows_for_task
+from validator.db.sql.tournaments import get_training_row_ages_for_task
 from validator.infrastructure.service_constants import CANCEL_TRAINING_ENDPOINT
 from validator.infrastructure.trainer_auth import trainer_auth_headers
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
@@ -53,7 +53,7 @@ async def cancel_boss_round_tasks(turn: BossRoundTurn, config: Config) -> list[s
     for task in turn.cancels_early:
         upfront = await boss_run_made_upfront(task.task_id, config.psql_db)
         ignored = EMISSION_BURN_HOTKEY if upfront else None
-        rows = await get_training_rows_for_task(task.task_id, config.psql_db)
+        rows = await get_training_row_ages_for_task(task.task_id, config.psql_db)
         running = [row for row in rows if row.status == TrainingStatus.TRAINING and row.hotkey != ignored]
         if not await task_sql.close_cancelled_task(task.task_id, ignored, config.psql_db):
             logger.warning(f"Boss-round task {task.task_id} moved on before it could be cancelled; rechecked next cycle")

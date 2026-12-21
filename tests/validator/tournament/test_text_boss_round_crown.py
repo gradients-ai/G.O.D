@@ -1656,13 +1656,13 @@ class OrderedRound:
             return cup.tournament
 
         monkeypatch.setattr(rr, "get_training_status_for_task", statuses)
-        monkeypatch.setattr(rr, "get_training_rows_for_task", training_rows)
+        monkeypatch.setattr(rr, "get_training_row_ages_for_task", training_rows)
         monkeypatch.setattr(rr, "get_task_failure_review", AsyncMock(return_value=None))
         monkeypatch.setattr(tm, "get_training_status_for_task", statuses)
         monkeypatch.setattr(tm, "get_tournament", get_tournament)
         monkeypatch.setattr(task_sql, "close_unstarted_task", close_unstarted)
         monkeypatch.setattr(task_sql, "close_cancelled_task", close_cancelled)
-        monkeypatch.setattr(boss_round_cancel, "get_training_rows_for_task", training_rows)
+        monkeypatch.setattr(boss_round_cancel, "get_training_row_ages_for_task", training_rows)
         monkeypatch.setattr(boss_round_cancel, "cancel_trainer_run", self.trainer_cancels)
         monkeypatch.setattr(boss_round_cancel.gpu_cost_sql, "finish_cost_run", AsyncMock())
         monkeypatch.setattr(task_sql, "get_task_evaluation_rows", evaluation_rows)
