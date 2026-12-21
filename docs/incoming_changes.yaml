@@ -417,23 +417,26 @@ changes:
   - id: affine-compression-task
     title: Affine model compression task
     summary: >-
-      One boss-round compression task in each tournament becomes an Affine task, picked at random from the
-      boss-round tasks. It always compresses the current Affine model (the maths reasoning model of Bittensor
-      subnet 120, 9B today), in whatever kind the tournament draws for that task: free, fixed, mixed precision or
-      MLX. Calibration rows come from Affine's published maths rollouts. The hidden test set is a separate set of
-      Affine maths rows, none of which are in the calibration data. Scoring, budgets and GPUs work as for any other
-      boss-round task. Merging Friday 1 January.
+      One boss-round compression task in each tournament becomes an Affine task. You get Affine's maths reasoning
+      model (Affine-I-9B, a text-only copy) with its maths rollouts and a set of maths questions for calibration, and
+      compress it in whatever kind the tournament draws: free, fixed, mixed precision or MLX. The compressed model is
+      graded on 500 held-out Affine maths questions by pass rate, the same way as the Affine GRPO task in text round
+      3, with 4 hours of generation on 2 H100s. Fixed, mixed and MLX use the usual fixed rule on 1 - pass rate. Free
+      allows the drawn budget as pass-rate points below the uncompressed model, then fewest bytes wins. Merging
+      Friday 1 January.
     why: >-
       Affine trains open reasoning models on verifiable maths. A task that always compresses its current model
       makes the compression track produce a smaller, faster version of a model people actually use.
     areas: [compression]
-    status: planned
+    status: testing
     date: 2027-01-04
     miner_action: >-
-      Make sure your training script handles a 9B reasoning model and calibration rows with long maths reasoning
-      traces, for every kind of task (free, fixed, mixed precision, MLX).
-    prs: []
-    docs: []
+      Make sure your training script handles a 9B Qwen3.5 reasoning model (its linear-attention layers included)
+      and calibration rows that are maths questions without reference losses, for every kind of task. Check that the
+      models it trains still reach a final boxed answer within the 4-hour generation limit: an answer still unfinished
+      then scores 0. For MLX, an mlx_lm.convert upload made from Affine's original Affine-I-9B repo is accepted.
+    prs: [1564]
+    docs: [docs/miner_compression.md]
     shipped_on: null
 
   - id: gguf-formats
