@@ -13,9 +13,12 @@ disqualified by the stored boss-round code review excluded), but only for a tour
 that already has rows never gains a prize, and the places it fills get both flags False. Use the flag only for a tournament
 whose completion stored nothing because the prize could not be decided (the validator logs "the Affine task prize cannot
 be decided" and sends a Discord alert naming the command), never on a tournament that completed before the prize existed.
-The flag needs explicit tournament ids: without them the tool exits with an error and changes nothing. With it, a
-tournament with no rows is decided even when 2nd and 3rd are both empty, since the prize of a top scorer outside the top
-three is still decidable there.
+The flag needs explicit tournament ids: without them the tool exits with an error and changes nothing. A tournament with
+no winner yet (``winner_hotkey`` not set: still completing, or a wrong id) is refused and nothing changes, since rows
+stored before completion would stop completion deciding the prize; after a failed completion alert, run the command once
+the tournament shows its winner. With the flag, a tournament with no rows is decided even when 2nd and 3rd are both empty,
+since the prize of a top scorer outside the top three is still decidable there, and the tool says before writing that it
+will decide the prize for that tournament.
 
 Usage
 -----
@@ -130,6 +133,10 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB, 
         return False
 
     print(f"\n=== {tournament.tournament_type.value.upper()}  {tournament_id} ===")
+    if decide_affine_prize and not tournament.winner_hotkey:
+        # Rows stored before completion would stop completion from deciding the prize itself.
+        print("  -> REFUSED: the tournament has no winner yet, so the Affine task prize is not decided; nothing changed")
+        return False
 
     participants = await get_tournament_participants(tournament_id, psql_db)
     by_position = {p.final_position: p.hotkey for p in participants if p.final_position is not None}
@@ -160,7 +167,10 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB, 
         if excluded is None:
             print("  -> the boss-round challenger or its code review cannot be resolved; the Affine task prize is not decided")
             return False
-        print(f"  Affine task prize decided as at completion; excluded from it: {excluded or 'nobody'}")
+        print(
+            f"  This WILL DECIDE the Affine task prize for {tournament_id}, as at completion; excluded from it: "
+            f"{excluded or 'nobody'}"
+        )
     else:
         print("  Affine task prize not decided: every stored row has both Affine flags False")
 

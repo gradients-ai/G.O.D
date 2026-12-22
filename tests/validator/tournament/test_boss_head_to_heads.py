@@ -53,11 +53,6 @@ def _no_affine_task(monkeypatch):
     monkeypatch.setattr(bh, "is_affine_task", AsyncMock(return_value=False))
 
 
-@pytest.fixture(autouse=True)
-def _no_retry_pause(monkeypatch):
-    monkeypatch.setattr(bh, "AFFINE_PRIZE_RETRY_SECONDS", 0)
-
-
 def _rounds(boss_round: bool = True) -> list[TournamentRoundData]:
     rounds = [
         TournamentRoundData(round_id=f"r{n}", tournament_id=TID, round_number=n, round_type=RoundType.GROUP)
@@ -817,3 +812,61 @@ class TestAnUndecidedPrizeIsRetriedThenAlerted:
 
         alert.assert_awaited_once()
         assert stored.stores == 0
+
+    async def test_a_generic_failure_twice_then_success_stores_the_rows_without_an_alert(self, monkeypatch, alert):
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
+        stored = Stored(monkeypatch)
+        real_get = bh.get_boss_head_to_heads
+        reads = AsyncMock(side_effect=[ConnectionResetError("reset"), ConnectionResetError("reset"), []])
+        monkeypatch.setattr(bh, "get_boss_head_to_heads", reads)
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS, discord_url="https://hook")
+
+        assert reads.await_count == 3 and stored.stores == 1 and len(stored.rows) == 10
+        assert await real_get(TID, None) == stored.rows
+        alert.assert_not_awaited()
+
+    async def test_a_generic_failure_three_times_stores_nothing_and_alerts_once(self, monkeypatch, alert):
+        await _quant(monkeypatch, [WIN] * 7)
+        stored = Stored(monkeypatch)
+        monkeypatch.setattr(bh, "get_tournament", AsyncMock(side_effect=ConnectionResetError("reset")))
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS, discord_url="https://hook")
+
+        assert bh.get_tournament.await_count == 3 and stored.stores == 0
+        alert.assert_awaited_once()
+        assert "ConnectionResetError: reset" in alert.await_args.args[1]
+
+    async def test_without_deciding_the_prize_a_failure_is_one_attempt_and_no_alert(self, monkeypatch, alert):
+        await _quant(monkeypatch, [WIN] * 7)
+        Stored(monkeypatch)
+        monkeypatch.setattr(bh, "get_tournament", AsyncMock(side_effect=ConnectionResetError("reset")))
+        sleep = AsyncMock()
+        monkeypatch.setattr(bh.asyncio, "sleep", sleep)
+
+        await bh.record_boss_head_to_heads(
+            TID, CHALLENGER, THIRD, None, winner=BOSS, decide_affine_prize=False, discord_url="https://hook"
+        )
+
+        assert bh.get_tournament.await_count == 1
+        sleep.assert_not_awaited()
+        alert.assert_not_awaited()
+
+    async def test_the_error_text_in_the_alert_is_cut(self, monkeypatch, alert):
+        await bh._alert_affine_prize_undecided(TID, RuntimeError("x" * 5000), "https://hook")
+
+        message = alert.await_args.args[1]
+        error_line = next(line for line in message.splitlines() if line.startswith("Error: "))
+        assert len(error_line) <= len("Error: ") + bh.AFFINE_PRIZE_ALERT_ERROR_CHARS + 3
+        assert error_line.endswith("...") and "--decide-affine-prize --apply" in message
+        assert "shows its winner" in message
+
+    async def test_a_non_2xx_reply_is_logged_not_raised(self, monkeypatch, alert):
+        alert.return_value = SimpleNamespace(status_code=429)
+        errors = []
+        monkeypatch.setattr(bh.logger, "error", errors.append)
+
+        await bh._alert_affine_prize_undecided(TID, RuntimeError("db"), "https://hook")
+
+        assert any("HTTP 429" in line for line in errors)

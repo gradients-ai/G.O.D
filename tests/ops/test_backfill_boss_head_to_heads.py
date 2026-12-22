@@ -90,7 +90,7 @@ WINNER, SECOND, THIRD, CHALLENGER = "5Winner", "5Second", "5Third", "5Challenger
 class _Tool:
     """The tool's reads, faked: a completed tournament with three places and ``stored`` rows."""
 
-    def __init__(self, monkeypatch, stored: list, code_review: str | None = None) -> None:
+    def __init__(self, monkeypatch, stored: list, code_review: str | None = None, winner: str | None = WINNER) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
 
@@ -99,7 +99,9 @@ class _Tool:
         from validator.tournament.models import TournamentRoundData
         from validator.tournament.models import TournamentType
 
-        self.tournament = TournamentData(tournament_id=TID, tournament_type=TournamentType.TEXT, code_review=code_review)
+        self.tournament = TournamentData(
+            tournament_id=TID, tournament_type=TournamentType.TEXT, code_review=code_review, winner_hotkey=winner
+        )
         participants = [SimpleNamespace(hotkey=h, final_position=p) for h, p in ((WINNER, 1), (SECOND, 2), (THIRD, 3))]
         boss_round = TournamentRoundData(
             round_id="boss", tournament_id=TID, round_number=4, round_type=RoundType.KNOCKOUT, is_final_round=True
@@ -285,3 +287,26 @@ async def test_empty_second_and_third_without_the_opt_in_is_nothing_to_backfill(
 
     tool.record.assert_not_awaited()
     tool.records.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply", [False, True])
+async def test_the_opt_in_on_a_tournament_without_a_winner_is_refused(monkeypatch, capsys, apply):
+    tool = _Tool(monkeypatch, stored=[], winner=None)
+
+    assert await backfill.backfill_tournament(TID, apply, None, decide_affine_prize=True) is False
+
+    assert "REFUSED: the tournament has no winner yet" in capsys.readouterr().out
+    tool.record.assert_not_awaited()
+    tool.records.assert_not_awaited()
+    tool.review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_opt_in_on_a_tournament_with_a_winner_says_it_will_decide_then_proceeds(monkeypatch, capsys):
+    tool = _Tool(monkeypatch, stored=[])
+
+    await backfill.backfill_tournament(TID, True, None, decide_affine_prize=True)
+
+    assert f"This WILL DECIDE the Affine task prize for {TID}" in capsys.readouterr().out
+    assert tool.record.await_args.kwargs["decide_affine_prize"] is True
