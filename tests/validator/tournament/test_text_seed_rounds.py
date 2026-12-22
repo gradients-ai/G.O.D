@@ -1097,21 +1097,13 @@ class TestHiddenSeedSql:
         await seeds_sql.get_hidden_seed_task_ids([str(task_id)], _Db())
         return captured, task_id
 
-    async def test_the_text_roles_have_one_condition_that_tells_the_two_branches_apart(self, monkeypatch):
+    async def test_the_text_roles_have_one_condition(self, monkeypatch):
         captured, task_id = await self._sql(monkeypatch)
         query = " ".join(captured["query"].split())
 
         roles = ", ".join(f"'{role.value}'" for role in sorted(TEXT_SEED_ROLES, key=lambda role: role.value))
-        assert f"CASE WHEN h.role IN ({roles}) THEN CASE WHEN h.via_quant_task THEN" in query
-        assert "FALSE AS via_quant_task" in query and "TRUE AS via_quant_task" in query
-        # The chained quant task follows its own quant tournament (its source row first); the text round releases nothing.
+        assert f"CASE WHEN h.role IN ({roles}) THEN" in query
         assert "COALESCE(qs.quant_tournament_id, own.tournament_id, tt.tournament_id) AS owner_tournament_id" in query
-        undecided = "(COALESCE({0}.winner_hotkey, '') = '' AND {0}.status NOT IN ('completed', 'cancelled'))"
-        assert f"o.tournament_id IS NOT NULL THEN {undecided.format('o')} ELSE {undecided.format('t')} END" in query
-        assert "r.round_id = h.attached_round_id" not in query
-        # The text seed follows its attachment and the live source rows of running quant tournaments.
-        assert f"h.attached_round_id IS NULL AND {undecided.format('t')}" in query
-        assert f"qs.source_task_id = h.task_id AND NOT qs.superseded AND {undecided.format('qt_t')}" in query
         assert captured["args"] == ([task_id],)
 
     async def test_the_arms_of_the_existing_roles_are_unchanged(self, monkeypatch):
@@ -1166,93 +1158,120 @@ class TestRoleHousekeeping:
         assert t_cst.TEXT_SEED_SIZE_B[SeedRole.TEXT_R3][1] < t_cst.BOSS_ROUND_LARGE_INSTRUCT_MIN_SIZE_B
 
 
-async def test_the_hiding_rule_of_the_text_roles_in_postgres(cluster):  # noqa: F811
+class _TextAndQuant:
+    """A text tournament 't' and the quant tournament 'q' that compresses it: a text seed and the quant task on it."""
+
+    def __init__(self, connection) -> None:
+        self.connection = connection
+        self.seed, self.quant, self.plain = uuid4(), uuid4(), uuid4()
+
+    async def create(self, bound: bool = True, linked: bool = True, attached: bool = True) -> "_TextAndQuant":
+        run = self.connection.execute
+        await run(_SCHEMA)
+        await run("INSERT INTO tournaments VALUES ('t', 'active'), ('q', 'active')")
+        await run(
+            "INSERT INTO tournament_seed_tasks VALUES ('t', 'text_r2', 1, $1, 'ready', $2)",
+            self.seed,
+            "t_round_002" if attached else None,
+        )
+        await run("INSERT INTO quant_tasks VALUES ($1, $2)", self.quant, self.seed)
+        if bound:
+            await run("INSERT INTO quant_tournament_sources VALUES ('q', 't')")
+        if linked:
+            await run("INSERT INTO quant_task_sources VALUES ($1, 'q', $2)", self.quant, self.seed)
+        return self
+
+    async def winner(self, tournament_id: str, hotkey: str | None = "w") -> None:
+        await self.connection.execute("UPDATE tournaments SET winner_hotkey = $2 WHERE tournament_id = $1", tournament_id, hotkey)
+
+    async def status(self, tournament_id: str, status: str) -> None:
+        await self.connection.execute("UPDATE tournaments SET status = $2 WHERE tournament_id = $1", tournament_id, status)
+
+    async def round(self, number: int, status: str, final: bool = False) -> None:
+        await self.connection.execute("DELETE FROM tournament_rounds WHERE round_number = $1", number)
+        await self.connection.execute(
+            "INSERT INTO tournament_rounds VALUES ($1, 'q', $2, $3, $4)", f"q_round_{number:03d}", number, status, final
+        )
+
+    async def hidden(self) -> bool:
+        """Whether both are hidden; they must always agree, and an unrelated task is never hidden."""
+        hidden = await _hidden(self.connection, [self.seed, self.quant, self.plain])
+        assert hidden in (set(), {str(self.seed), str(self.quant)})
+        return bool(hidden)
+
+
+async def test_the_text_seed_and_its_quant_task_open_when_the_quant_tournament_is_played_out(cluster):  # noqa: F811
     connection = await cluster.connect()
     try:
-        await connection.execute(_SCHEMA)
-        r1, r2, quant_on_r1, quant_on_r2, plain, orphan_quant = (uuid4() for _ in range(6))
-        await connection.execute("INSERT INTO tournaments VALUES ('t', 'active'), ('q', 'active')")
-        await connection.execute("INSERT INTO tournament_seed_tasks VALUES ('t', 'text_r1', 1, $1, 'training')", r1)
-        await connection.execute(
-            "INSERT INTO tournament_seed_tasks VALUES ('t', 'text_r2', 1, $1, 'training', 't_round_002')", r2
-        )
-        await connection.execute(
-            "INSERT INTO quant_tasks VALUES ($1, $2), ($3, $4), ($5, $2)", quant_on_r1, r1, quant_on_r2, r2, orphan_quant
-        )
-        await connection.execute("INSERT INTO tournament_rounds VALUES ('t_round_002', 't', 2, 'active')")
-        every = [r1, r2, quant_on_r1, quant_on_r2, plain, orphan_quant]
-
-        # R1's seed is not attached yet: hidden. R2's seed is attached, but a running quant tournament holds a live source row
-        # naming it: hidden. Each quant task is hidden until its own quant tournament is over; the text round's completion
-        # releases nothing. The orphan has no source row, seed row or tournament_tasks row: it follows the text tournament.
-        await connection.execute(
-            "INSERT INTO quant_task_sources VALUES ($1, 'q', $2), ($3, 'q', $4)", quant_on_r1, r1, quant_on_r2, r2
-        )
-        everything = {str(r1), str(r2), str(quant_on_r1), str(quant_on_r2), str(orphan_quant)}
-        assert await _hidden(connection, every) == everything
-        await connection.execute("UPDATE tournament_rounds SET status = 'completed'")
-        assert await _hidden(connection, every) == everything
-
-        # A superseded source row no longer holds R2's seed (its quant task is gone from the slot); the seed is visible.
-        await connection.execute("UPDATE quant_task_sources SET superseded = TRUE WHERE quant_task_id = $1", quant_on_r2)
-        assert await _hidden(connection, every) == everything - {str(r2)}
-        await connection.execute("UPDATE quant_task_sources SET superseded = FALSE")
-
-        # The fallbacks that identify the owner of a quant task without a source row: its tournament_tasks row.
-        await connection.execute("DELETE FROM quant_task_sources WHERE quant_task_id = $1", quant_on_r2)
-        await connection.execute("INSERT INTO tournament_tasks VALUES ('q', $1)", quant_on_r2)
-        assert str(quant_on_r2) in await _hidden(connection, every)
-        await connection.execute("UPDATE tournaments SET status = 'completed' WHERE tournament_id = 'q'")
-        # The quant tournament is over: its quant tasks are released and so is the seed it held.
-        assert await _hidden(connection, every) == {str(r1), str(orphan_quant)}
-
-        # The text tournament ending releases the unattached seed and (as the last resort) the orphan.
-        await connection.execute("UPDATE tournaments SET status = 'cancelled' WHERE tournament_id = 't'")
-        assert await _hidden(connection, every) == set()
+        world = await _TextAndQuant(connection).create()
+        assert await world.hidden()
+        await world.winner("t")
+        assert await world.hidden()  # the text tournament alone releases nothing
+        await world.status("t", "completed")
+        assert await world.hidden()  # not even signed off
+        await world.round(1, "completed")
+        assert await world.hidden()  # every round completed, the next not created yet
+        await world.winner("q")
+        assert await world.hidden()  # the boss crowned after a round with no result, no final round played
+        await world.winner("q", None)
+        await world.round(4, "completed", final=True)
+        assert await world.hidden()  # the final round completed, no winner recorded yet
+        await world.winner("q", "")
+        assert await world.hidden()  # an empty winner is no winner
+        await world.winner("q")
+        assert not await world.hidden()  # played out, still active
+        await world.round(4, "pending", final=True)
+        assert await world.hidden()  # reopened
+        await world.round(4, "completed", final=True)
+        await world.round(3, "active")
+        assert await world.hidden()  # an earlier round reopened
+        await world.status("q", "cancelled")
+        assert not await world.hidden()  # signed off
     finally:
         await connection.close()
 
 
-async def test_a_text_seed_stays_hidden_while_its_quant_tournament_runs_even_after_its_text_tournament_ends(cluster):  # noqa: F811
+async def test_a_quant_tournament_played_out_first_waits_for_the_text_tournament(cluster):  # noqa: F811
     connection = await cluster.connect()
     try:
-        await connection.execute(_SCHEMA)
-        r2, quant = uuid4(), uuid4()
-        await connection.execute("INSERT INTO tournaments VALUES ('t', 'completed'), ('q', 'active')")
-        await connection.execute(
-            "INSERT INTO tournament_seed_tasks VALUES ('t', 'text_r2', 1, $1, 'ready', 't_round_002')", r2
-        )
-        await connection.execute("INSERT INTO quant_tasks VALUES ($1, $2)", quant, r2)
-        await connection.execute("INSERT INTO quant_task_sources VALUES ($1, 'q', $2)", quant, r2)
-
-        assert await _hidden(connection, [r2, quant]) == {str(r2), str(quant)}
-        await connection.execute("UPDATE tournaments SET status = 'cancelled' WHERE tournament_id = 'q'")
-        assert await _hidden(connection, [r2, quant]) == set()
+        world = await _TextAndQuant(connection).create()
+        await world.round(4, "completed", final=True)
+        await world.winner("q")
+        assert await world.hidden()
+        await world.winner("t")
+        assert not await world.hidden()
     finally:
         await connection.close()
 
 
-async def test_the_quant_winner_releases_the_text_seed_and_its_quant_task_before_sign_off(cluster):  # noqa: F811
+@pytest.mark.parametrize("attached", [True, False])
+@pytest.mark.parametrize(("bound", "linked"), [(True, False), (False, True), (False, False)])
+async def test_a_missing_link_to_the_quant_tournament_does_not_open_the_text_seed(cluster, bound, linked, attached):  # noqa: F811
     connection = await cluster.connect()
     try:
-        await connection.execute(_SCHEMA)
-        r2, quant = uuid4(), uuid4()
-        await connection.execute("INSERT INTO tournaments VALUES ('t', 'active'), ('q', 'active')")
-        await connection.execute(
-            "INSERT INTO tournament_seed_tasks VALUES ('t', 'text_r2', 1, $1, 'ready', 't_round_002')", r2
-        )
-        await connection.execute("INSERT INTO quant_tasks VALUES ($1, $2)", quant, r2)
-        await connection.execute("INSERT INTO quant_task_sources VALUES ($1, 'q', $2)", quant, r2)
-        both = {str(r2), str(quant)}
+        world = await _TextAndQuant(connection).create(bound=bound, linked=linked, attached=attached)
+        assert await world.hidden()
+        await world.winner("t")
+        assert await world.hidden()
+        await world.round(4, "completed", final=True)
+        await world.winner("q")
+        # Without a binding the text tournament's sign-off is what releases them.
+        assert await world.hidden() is not bound
+        await world.status("t", "completed")
+        assert not await world.hidden()
+    finally:
+        await connection.close()
 
-        # Every round completed is not enough: the next round may not exist yet, or the boss round may be reopened.
-        await connection.execute("INSERT INTO tournament_rounds VALUES ('q_round_001', 'q', 1, 'completed')")
-        assert await _hidden(connection, [r2, quant]) == both
-        # The text tournament's winner releases nothing the quant tournament still plays on.
-        await connection.execute("UPDATE tournaments SET winner_hotkey = 'w' WHERE tournament_id = 't'")
-        assert await _hidden(connection, [r2, quant]) == both
-        # The quant tournament's winner releases both while it is still active.
-        await connection.execute("UPDATE tournaments SET winner_hotkey = 'w' WHERE tournament_id = 'q'")
-        assert await _hidden(connection, [r2, quant]) == set()
+
+async def test_a_superseded_quant_task_stays_hidden_with_its_text_seed(cluster):  # noqa: F811
+    connection = await cluster.connect()
+    try:
+        world = await _TextAndQuant(connection).create()
+        await connection.execute("UPDATE quant_task_sources SET superseded = TRUE")
+        await world.winner("t")
+        assert await world.hidden()
+        await world.round(4, "completed", final=True)
+        await world.winner("q")
+        assert not await world.hidden()
     finally:
         await connection.close()
