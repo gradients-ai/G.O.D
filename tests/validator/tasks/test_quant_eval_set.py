@@ -7,9 +7,7 @@ import pytest
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import InstructTextDatasetType
 from core.training_config import _process_instruct_dataset_fields
-from validator.evaluation.chat_labels import ChatLabelled
-from validator.evaluation.chat_labels import ChatMessage
-from validator.evaluation.chat_labels import label_chat
+from validator.evaluation.axolotl_chat_labels import label_conversation
 from validator.evaluation.quant_loss import IGNORE_INDEX
 from validator.evaluation.quant_loss import QuantEvalExample
 from validator.tasks.quant_eval_set import SkipReason
@@ -31,23 +29,22 @@ CHAT = ChatTemplateDatasetType(chat_column="conversations", chat_role_field="fro
 
 
 class FakeChatTokenizer:
-    """chat_labels.ChatTokenizer: one id per character (ord); a ChatML-like template that emits BOS itself."""
+    """axolotl_chat_labels.AxolotlChatTokenizer: one id per character (ord); a ChatML-like template that emits BOS itself
+    and never the eos."""
 
-    def render(self, messages: list[dict], add_generation_prompt: bool) -> str:
-        text = "\x01" + "".join(f"<{m['role']}>{m['content']}</>" for m in messages)
-        return text + ("<assistant>" if add_generation_prompt else "")
+    eos_token_id = EOS
 
-    def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
-        return [ord(c) for c in text], [(i, i + 1) for i in range(len(text))]
+    def encode_chat(self, messages: list[dict], real_last_index: int | None = None) -> list[int]:
+        return _ids("\x01" + "".join(f"<{m['role']}>{m['content']}</>" for m in messages))
 
 
 class RejectingChatTokenizer(FakeChatTokenizer):
     """A template that raises on a turn role it does not know, as gemma's does on a system turn."""
 
-    def render(self, messages: list[dict], add_generation_prompt: bool) -> str:
+    def encode_chat(self, messages: list[dict], real_last_index: int | None = None) -> list[int]:
         if any(m["role"] == "tool" for m in messages):
             raise ValueError("tool turns are not supported")
-        return super().render(messages, add_generation_prompt)
+        return super().encode_chat(messages, real_last_index)
 
 
 class FakeTokenizer:
@@ -167,27 +164,32 @@ def _scored_text(example: QuantEvalExample) -> str:
     return "".join(chr(label) if label != IGNORE_INDEX else "_" for label in example.labels)
 
 
-def test_chat_labels_are_label_chats():
-    """The quant eval set and the standard eval share one chat rule: the example is label_chat's output, verbatim."""
+def test_chat_labels_are_the_axolotl_ports():
+    """The quant eval set labels chat rows as the text eval's axolotl strategy does: label_conversation's output, verbatim."""
     row = _chat_row(("system", "s"), ("user", "hi"), ("assistant", "yo"), ("user", "more"), ("assistant", "ok"))
-    messages = [ChatMessage(role=turn["from"], content=turn["value"]) for turn in row["conversations"]]
+    turns = [{"role": turn["from"], "content": turn["value"]} for turn in row["conversations"]]
 
-    expected = label_chat(FakeChatTokenizer(), messages)
+    expected = label_conversation(FakeChatTokenizer(), turns)
     example = _chat_example(row)
 
-    assert isinstance(expected, ChatLabelled)
     assert (example.input_ids, example.labels) == (expected.input_ids, expected.labels)
 
 
-def test_chat_supervises_every_assistant_turn_through_its_turn_end():
+def test_chat_supervises_every_assistant_turns_content_and_not_the_turn_end():
     example = _chat_example(_chat_row(("system", "s"), ("user", "hi"), ("assistant", "yo"), ("user", "c"), ("assistant", "d")))
 
     full_text = "\x01<system>s</><user>hi</><assistant>yo</><user>c</><assistant>d</>"
     assert example.input_ids == _ids(full_text)
     assert (
         _scored_text(example)
-        == "_" * len("\x01<system>s</><user>hi</><assistant>") + "yo</>" + "_" * len("<user>c</><assistant>") + "d</>"
+        == "_" * len("\x01<system>s</><user>hi</><assistant>") + "yo" + "_" * len("</><user>c</><assistant>") + "d___"
     )
+
+
+def test_chat_row_system_column_becomes_the_first_turn():
+    example = _chat_example({**_chat_row(("user", "a"), ("assistant", "b")), "system": "S"})
+
+    assert example.input_ids == _ids("\x01<system>S</><user>a</><assistant>b</>")
 
 
 def test_chat_resolves_the_tasks_template_name():
@@ -203,13 +205,13 @@ def test_chat_maps_custom_role_references():
     example = _chat_example(_chat_row(("human", "a"), ("gpt", "b")), dataset_type)
 
     assert example.input_ids == _ids("\x01<user>a</><assistant>b</>")
-    assert _scored_text(example).endswith("_b</>")
+    assert _scored_text(example).endswith("_b___")
 
 
 def test_user_last_chat_still_scores_its_earlier_assistant_turns():
     example = _chat_example(_chat_row(("user", "a"), ("assistant", "b"), ("user", "c")))
 
-    assert _scored_text(example) == "_" * len("\x01<user>a</><assistant>") + "b</>" + "_" * len("<user>c</>")
+    assert _scored_text(example) == "_" * len("\x01<user>a</><assistant>") + "b" + "_" * len("</><user>c</>")
 
 
 @pytest.mark.parametrize(

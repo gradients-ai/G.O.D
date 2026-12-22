@@ -3,8 +3,10 @@
 Pure Python + pydantic: the tokenizer is injected through QuantTokenizer, so this module never imports
 transformers and runs on CPU with a fake tokenizer. The real one is validator/tasks/quant_tokenizer.py.
 
-Chat rows are labelled by validator/evaluation/chat_labels.label_chat, the same rule the standard text
-eval uses: every assistant turn is scored, through the template's own turn end.
+Chat rows are labelled by validator/evaluation/axolotl_chat_labels, a port of the axolotl chat_template strategy the
+standard text eval tokenises with: each assistant turn's content as axolotl locates it, plus the eos when it directly
+follows. The template's turn end (`<|im_end|>` on a base tokenizer whose eos is `<|endoftext|>`) and any decoration
+around the content are not scored.
 
 Token ids are fixed here, from the validator's own download of the task's base tokenizer, so the
 reference and every entrant are scored on byte-identical examples.
@@ -19,11 +21,11 @@ from pydantic import BaseModel
 import validator.tasks.datasets.constants as cst
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import InstructTextDatasetType
-from validator.evaluation.chat_labels import ChatLabelSkip
-from validator.evaluation.chat_labels import ChatTokenizer
-from validator.evaluation.chat_labels import chat_messages
+from validator.evaluation.axolotl_chat_labels import AxolotlChatTokenizer
+from validator.evaluation.axolotl_chat_labels import conversation_turns
+from validator.evaluation.axolotl_chat_labels import label_conversation
+from validator.evaluation.axolotl_chat_labels import trained_role
 from validator.evaluation.chat_labels import chat_role_map
-from validator.evaluation.chat_labels import label_chat
 from validator.evaluation.quant_loss import IGNORE_INDEX
 from validator.evaluation.quant_loss import QuantEvalExample
 
@@ -42,8 +44,8 @@ class QuantTokenizer(Protocol):
 
     def encode(self, text: str, add_special_tokens: bool) -> list[int]: ...
 
-    def chat_labeller(self, chat_template: str | None) -> ChatTokenizer:
-        """The chat_labels tokenizer for the template a task's `chat_template` name selects."""
+    def chat_labeller(self, chat_template: str | None) -> AxolotlChatTokenizer:
+        """The chat labelling tokenizer for the template a task's `chat_template` name selects."""
         ...
 
 
@@ -130,23 +132,21 @@ def tokenize_instruct(tokenizer: QuantTokenizer, prompt: str, completion: str) -
 class SkipReason(str, Enum):
     EMPTY = "empty"  # nothing to supervise: empty output, no assistant turn, a malformed chat row, or no scored label
     LONG = "long"  # longer than max_sequence_len
-    RENDER = "render"  # the chat template rejects the row, or label_chat cannot locate its turns
-
-
-_CHAT_SKIP_REASON = {ChatLabelSkip.EMPTY: SkipReason.EMPTY, ChatLabelSkip.RENDER: SkipReason.RENDER}
+    RENDER = "render"  # the chat template rejects the row
 
 
 def tokenize_chat(
-    chat_tokenizer: ChatTokenizer, row: dict, dataset_type: ChatTemplateDatasetType
+    chat_tokenizer: AxolotlChatTokenizer, row: dict, dataset_type: ChatTemplateDatasetType
 ) -> QuantEvalExample | SkipReason:
-    """One chat row labelled by chat_labels.label_chat.
+    """One chat row labelled by axolotl_chat_labels, with the dataset entry core/training_config gives the text eval.
 
     Unlike the standard eval, which fails the whole eval, a row that is malformed or that the template
-    refuses to render is skipped: prep would otherwise fail the task on one bad held-out row.
+    refuses to render is skipped: prep would otherwise fail the task on one bad held-out row. A row left
+    with no scored label is dropped as empty by build_quant_eval_set, as the text eval drops it.
     """
     role_map = chat_role_map(dataset_type.chat_user_reference, dataset_type.chat_assistant_reference)
     try:
-        messages = chat_messages(
+        turns = conversation_turns(
             row,
             dataset_type.chat_column or cst.STANDARD_CHAT_MESSAGES_COLUMN,
             dataset_type.chat_role_field or DEFAULT_CHAT_ROLE_FIELD,
@@ -156,11 +156,9 @@ def tokenize_chat(
     except ValueError:
         return SkipReason.EMPTY
     try:
-        labelled = label_chat(chat_tokenizer, messages)
+        labelled = label_conversation(chat_tokenizer, turns, trained_role(role_map))
     except Exception:  # noqa: BLE001 - the template rejecting the row (system turn on gemma, None content, ...)
         return SkipReason.RENDER
-    if isinstance(labelled, ChatLabelSkip):
-        return _CHAT_SKIP_REASON[labelled]
     return QuantEvalExample(input_ids=labelled.input_ids, labels=labelled.labels)
 
 

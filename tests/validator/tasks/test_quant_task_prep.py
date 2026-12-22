@@ -55,11 +55,10 @@ class FakeTokenizer:
 
 
 class FakeChatTokenizer:
-    def render(self, messages: list[dict], add_generation_prompt: bool) -> str:
-        return "".join(f"<{m['role']}>{m['content']}</>" for m in messages) + ("<assistant>" if add_generation_prompt else "")
+    eos_token_id = 2
 
-    def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
-        return [ord(c) for c in text], [(i, i + 1) for i in range(len(text))]
+    def encode_chat(self, messages: list[dict], real_last_index: int | None = None) -> list[int]:
+        return [ord(c) for c in "".join(f"<{m['role']}>{m['content']}</>" for m in messages)]
 
 
 def _fields(**overrides) -> dict:
