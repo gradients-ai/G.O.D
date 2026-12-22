@@ -5,6 +5,7 @@ Driven over the in-memory tournaments of the crown tests: the quant one (test_qu
 planned image one (test_image_boss_round_crown.Cup). Only the database layer is faked.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,6 +14,7 @@ import validator.tournament.affine_tasks as affine_tasks
 import validator.tournament.boss_head_to_heads as bh
 import validator.tournament.round_results as rr
 import validator.tournament.tournament_manager as tm
+from core.models.task_models import TaskType
 from tests.validator.tournament import test_image_boss_round_crown as image_crown
 from tests.validator.tournament import test_quant_boss_crown_rule as quant_crown
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
@@ -23,6 +25,7 @@ from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import RoundType
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentRoundData
+from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentType
 
 
@@ -42,6 +45,12 @@ OUTCOME = {
 }
 
 QUANT = TournamentData(tournament_id=TID, tournament_type=TournamentType.QUANT)
+
+
+@pytest.fixture(autouse=True)
+def _no_affine_task(monkeypatch):
+    """No task is an Affine task unless a test says so (the real lookup needs the database)."""
+    monkeypatch.setattr(bh, "is_affine_task", AsyncMock(return_value=False))
 
 
 def _rounds(boss_round: bool = True) -> list[TournamentRoundData]:
@@ -445,12 +454,13 @@ class TestTheAffineTaskFlag:
         stored = Stored(monkeypatch)
         builds = AsyncMock(side_effect=lambda task_id, _db: object() if str(task_id) == AFFINE else None)
         monkeypatch.setattr(affine_tasks, "get_affine_grpo_task_build", builds)
+        monkeypatch.setattr(bh, "is_affine_task", affine_tasks.is_affine_task)
 
         await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
 
         assert {(row.hotkey, row.task_id) for row in stored.rows if row.is_affine_task} == {(CHALLENGER, AFFINE), (THIRD, AFFINE)}
 
-    async def test_a_lookup_that_fails_is_not_an_affine_task_and_never_raises(self, monkeypatch):
+    async def test_a_lookup_that_fails_stores_nothing_and_the_next_call_decides(self, monkeypatch):
         tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
         _add_third(tournament, [WIN, WIN, WIN])
         stored = Stored(monkeypatch)
@@ -458,8 +468,10 @@ class TestTheAffineTaskFlag:
 
         await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
 
-        assert len(stored.rows) == 10
-        assert not any(row.is_affine_task or row.affine_top_scorer for row in stored.rows)
+        assert stored.rows == [] and stored.stores == 0
+        _affine_tasks(monkeypatch)
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
+        assert len(stored.rows) == 10 and _top_scorers(stored) == [(CHALLENGER, 2)]
 
     async def test_is_affine_task_reads_the_build_record(self, monkeypatch):
         builds = AsyncMock(side_effect=lambda task_id, _db: object() if str(task_id) == AFFINE else None)
@@ -544,16 +556,41 @@ class TestTheAffineTaskTopScorer:
 
         assert await rr.task_top_scorers(tournament.round_tasks["r2"][0], None) == [CHALLENGER]
 
-    async def test_a_failure_to_decide_it_stores_the_place_rows_without_a_prize(self, monkeypatch):
+    async def test_a_top_scorer_that_cannot_be_read_stores_nothing_and_the_next_call_decides(self, monkeypatch):
         tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
         _add_third(tournament, [WIN, WIN, WIN])
         _affine_tasks(monkeypatch)
+        real = rr.task_top_scorers
         monkeypatch.setattr(bh, "task_top_scorers", AsyncMock(side_effect=RuntimeError("db")))
         stored = Stored(monkeypatch)
 
         await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
 
-        assert len(stored.rows) == 10 and _top_scorers(stored) == []
+        assert stored.rows == [] and stored.stores == 0
+        monkeypatch.setattr(bh, "task_top_scorers", real)
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
+        assert len(stored.rows) == 10 and _top_scorers(stored) == [(CHALLENGER, 2)]
+
+    async def test_a_place_that_cannot_be_read_on_an_affine_tournament_stores_nothing(self, monkeypatch):
+        tournament = await _quant(monkeypatch, [WIN, SMALLER, WIN, WIN, WIN, WIN, BEYOND])
+        _add_third(tournament, [LARGER, WIN, BEYOND])  # 3rd has the best score on the Affine task
+        _affine_tasks(monkeypatch)
+        stored = Stored(monkeypatch)
+        real = rr.challenger_head_to_heads
+
+        async def faulty(tournament_data, hotkey, boss_round_tasks, psql_db):
+            if hotkey == CHALLENGER:
+                raise ValueError("round 2 holds 0 task(s)")
+            return await real(tournament_data, hotkey, boss_round_tasks, psql_db)
+
+        monkeypatch.setattr(bh, "challenger_head_to_heads", faulty)
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
+
+        assert stored.rows == [] and stored.stores == 0
+        monkeypatch.setattr(bh, "challenger_head_to_heads", real)
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
+        assert _top_scorers(stored) == [(THIRD, 3)] and _row(stored, CHALLENGER).is_affine_task
 
     async def test_a_tournament_with_rows_stored_earlier_never_gains_a_prize(self, monkeypatch):
         tournament = await _quant(monkeypatch, [WIN, SMALLER, WIN, WIN, WIN, WIN, BEYOND])
@@ -564,7 +601,8 @@ class TestTheAffineTaskTopScorer:
 
         await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
 
-        assert _row(stored, THIRD).is_affine_task
+        # A place filled later has both flags False: its win on the Affine task is paid as an ordinary win.
+        assert not _row(stored, THIRD).is_affine_task
         assert _top_scorers(stored) == []
 
     async def test_the_prize_row_does_not_count_as_a_stored_place(self, monkeypatch):
@@ -581,3 +619,118 @@ class TestTheAffineTaskTopScorer:
         await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
 
         assert len(stored.of(CHALLENGER)) == 7 and len(stored.of(THIRD)) == 3
+        assert not any(row.is_affine_task for row in stored.rows if row.hotkey != OUTSIDER)
+
+
+class TestOnlyTheDecidingCallFlagsAffineTasks:
+    """The module's invariant: is_affine_task is True only on rows written by the call that decided the prize."""
+
+    async def test_a_place_filled_after_the_deciding_call_gets_both_flags_false(self, monkeypatch):
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])  # tied with 2nd on the Affine task; 2nd has no place in the first call
+        _affine_tasks(monkeypatch)
+        stored = Stored(monkeypatch)
+
+        await bh.record_boss_head_to_heads(TID, None, THIRD, None, winner=BOSS)  # 2nd left without rows
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
+
+        assert _top_scorers(stored) == [(THIRD, 3)]
+        assert not _row(stored, CHALLENGER).is_affine_task and _row(stored, CHALLENGER).is_win
+        assert not any(row.is_affine_task and not row.affine_top_scorer for row in stored.rows if row.hotkey == CHALLENGER)
+
+    async def test_a_call_that_does_not_decide_the_prize_stores_both_flags_false(self, monkeypatch):
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
+        _affine_tasks(monkeypatch)
+        stored = Stored(monkeypatch)
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS, decide_affine_prize=False)
+
+        assert len(stored.rows) == 10
+        assert not any(row.is_affine_task or row.affine_top_scorer for row in stored.rows)
+        bh.is_affine_task.assert_not_awaited()
+
+
+# An absolutely scored GRPO task (higher is better), as round 3's Affine GRPO task, in a text tournament.
+GRPO_TID = "tourn_text_affine"
+GRPO_TASK = "11111111-2222-3333-4444-0000000000aa"
+GRPO_CHALLENGER = "5Second"
+GRPO_OTHER = "5Other"
+
+
+def _grpo_result(hotkey: str, score: float):
+    from validator.scoring.models import MinerResultsText
+
+    return MinerResultsText(hotkey=hotkey, test_loss=score, synth_loss=score, is_finetune=True, task_type=TaskType.GRPOTASK)
+
+
+class TestAnAffineGrpoTask:
+    @pytest.fixture
+    def grpo(self, monkeypatch):
+        """Round 3 of a text tournament holds the Affine GRPO task; results are a mean reward, higher is better."""
+        from tests.validator.tournament import test_grpo_head_to_head_reads as grpo_reads
+
+        task = TournamentTask(tournament_id=GRPO_TID, round_id="r3", task_id=GRPO_TASK, group_id="g")
+        round_three = TournamentRoundData(round_id="r3", tournament_id=GRPO_TID, round_number=3, round_type=RoundType.GROUP)
+        outsider = grpo_reads.CHALLENGER
+        reads = grpo_reads._reads(grpo_reads._scores(0.50, 1), grpo_reads._scores(0.53, 2))
+        results = {GRPO_TASK: [*reads.results, _grpo_result(GRPO_CHALLENGER, 0.51), _grpo_result(GRPO_OTHER, 0.40)]}
+        monkeypatch.setattr(rr, "get_task_results_for_ranking", AsyncMock(side_effect=lambda task_id, _db: results[str(task_id)]))
+        monkeypatch.setattr(rr, "load_task_reads", AsyncMock(return_value=reads))
+        monkeypatch.setattr(bh, "plays_round_plan", AsyncMock(return_value=True))
+        monkeypatch.setattr(bh, "get_tournament_rounds", AsyncMock(return_value=[round_three]))
+        monkeypatch.setattr(bh, "get_tournament_tasks", AsyncMock(return_value=[task]))
+        monkeypatch.setattr(bh, "get_task", AsyncMock(return_value=grpo_reads.ABSOLUTE))
+        _affine_tasks(monkeypatch, {GRPO_TASK})
+        return SimpleNamespace(task=task, results=results, outsider=outsider)
+
+    async def test_the_top_scorer_is_the_highest_mean_reward(self, grpo):
+        assert await rr.task_top_scorers(grpo.task, None) == [grpo.outsider]
+
+    async def test_a_tie_on_the_highest_mean_reward_returns_both(self, grpo):
+        grpo.results[GRPO_TASK].append(_grpo_result(GRPO_OTHER + "2", 0.53))
+
+        assert set(await rr.task_top_scorers(grpo.task, None)) == {grpo.outsider, GRPO_OTHER + "2"}
+
+    async def test_the_boss_with_the_best_reward_is_never_the_top_scorer(self, grpo):
+        grpo.results[GRPO_TASK].append(_grpo_result(BOSS, 0.99))
+
+        assert await rr.task_top_scorers(grpo.task, None) == [grpo.outsider]
+
+    async def test_an_unplaced_top_scorer_is_read_by_the_real_round_comparison(self, grpo):
+        tournament = TournamentData(tournament_id=GRPO_TID, tournament_type=TournamentType.TEXT)
+
+        records = await bh.boss_head_to_head_records(tournament, None, None, None, winner=BOSS)
+
+        assert records == [
+            BossHeadToHeadRecord(
+                hotkey=grpo.outsider,
+                final_position=None,
+                task_id=GRPO_TASK,
+                round_number=3,
+                outcome=HeadToHeadOutcome.WIN,
+                is_affine_task=True,
+                affine_top_scorer=True,
+            )
+        ]
+        assert records[0].wins_affine_prize
+
+
+class TestCompletionExcludesADisqualifiedChallenger:
+    async def test_the_disqualified_challenger_is_excluded_from_the_prize(self, monkeypatch):
+        cup = image_crown.Cup(monkeypatch)
+        cup.recorded = AsyncMock()
+        monkeypatch.setattr(tm, "record_boss_head_to_heads", cup.recorded)
+        monkeypatch.setattr(
+            tm,
+            "resolve_stored_boss_code_review",
+            AsyncMock(return_value=SimpleNamespace(halt=False, disqualified=True, replacement_hotkey=image_crown.RUNNER_UP)),
+        )
+        monkeypatch.setattr(tm, "get_tournament_participant", AsyncMock(return_value=None))
+        cup.play([image_crown.CLEAR_WIN] * 7)
+
+        await cup.advance(cup.boss_round)
+
+        (call,) = cup.recorded.await_args_list
+        assert call.args[:2] == (image_crown.TID, image_crown.RUNNER_UP)
+        assert call.kwargs == {"winner": BOSS, "prize_excluded": [image_crown.CONTENDER]}

@@ -18,7 +18,20 @@ score on it among the miners other than the boss (round_results.task_top_scorers
 row marked ``affine_top_scorer``: a win on it earns the Affine task prize. A top scorer in 2nd or 3rd is marked on its place
 row; one outside the top three gets a row of its own for that task, with no place, its head-to-head read by the same
 function as the round's boss comparisons (round_results.round_task_boss_comparisons). A top scorer in 1st gets nothing:
-the prize would come out of its own share. The prize is decided once, by the call that stores a tournament's first rows.
+the prize would come out of its own share.
+
+The prize is decided once, by the call that stores a tournament's first rows (the deciding call), and only when the caller
+asks for it (``decide_affine_prize``; the completion path does, the backfill tool only with its opt-in flag). The invariant:
+
+    A row has ``is_affine_task`` True only if it was written by the deciding call, which also decided the top scorer of
+    every Affine task. Every row written by any other call (a place filled later, a tournament with rows already, a call
+    that does not decide the prize) has both flags False and is paid as an ordinary win.
+
+So 2nd never holds an Affine row whose top scorer was left undecided. To keep it, the deciding call stores nothing at all
+when it cannot decide: when telling whether a task is an Affine task fails, or, on a tournament with an Affine task, when
+the head-to-heads of a place or the top scorer of an Affine task cannot be read. It logs an error and the next call decides
+everything; at completion there is no next call (tournament_manager calls once, before the placements set the re-entry
+guard), so the tournament's rows wait for ops/tools/tournament/backfill_boss_head_to_heads.py with its opt-in flag.
 
 The outcomes are computed once, when the tournament completes, and stored (tournament_boss_head_to_heads); the weight setter
 and the auditors read the stored rows, so a completed tournament pays the same whatever the crown code later becomes. Only a
@@ -74,18 +87,22 @@ async def _round_tasks(tournament_id: str, psql_db: PSQLDB) -> dict[str, _RoundT
     return round_tasks
 
 
+class AffinePrizeUndecided(Exception):
+    """The deciding call cannot decide the Affine task prize; nothing is stored for the tournament."""
+
+
 async def _affine_task_ids(tournament_id: str, task_ids: Collection[str], psql_db: PSQLDB) -> set[str]:
-    """The Affine tasks among ``task_ids``. Never raises: a task whose lookup fails is logged and is not an Affine task."""
+    """The Affine tasks among ``task_ids``. Raises AffinePrizeUndecided when a lookup fails: the call cannot tell whether
+    the tournament has an Affine task."""
     affine: set[str] = set()
     for task_id in task_ids:
         try:
             if await is_affine_task(task_id, psql_db):
                 affine.add(task_id)
         except Exception as e:
-            logger.error(
-                f"Tournament {tournament_id}: could not tell whether task {task_id} is an Affine task "
-                f"({type(e).__name__}: {e}); it is stored as not one"
-            )
+            raise AffinePrizeUndecided(
+                f"could not tell whether task {task_id} is an Affine task ({type(e).__name__}: {e})"
+            ) from e
     return affine
 
 
@@ -96,10 +113,10 @@ async def _place_records(
     round_numbers: dict[str, int],
     affine_task_ids: set[str],
     psql_db: PSQLDB,
-) -> list[BossHeadToHeadRecord]:
+) -> list[BossHeadToHeadRecord] | None:
     """The records of one paid place, each marked with whether its task is an Affine task. Never raises: a task that
     cannot be decided has no record, which is a non-win, and when the head-to-heads cannot be read at all the place has
-    none."""
+    none (None, so the caller can tell a failed read from a place with no decided task)."""
     try:
         boss_round_tasks = (
             await boss_round_tasks_played_by(tournament.tournament_id, hotkey, psql_db)
@@ -110,9 +127,9 @@ async def _place_records(
     except Exception as e:
         logger.error(
             f"Tournament {tournament.tournament_id}: head-to-heads of place {final_position} {hotkey} could not be read "
-            f"({type(e).__name__}: {e}); it is paid its base share"
+            f"({type(e).__name__}: {e})"
         )
-        return []
+        return None
     if head_to_heads.faulted_task_ids:
         logger.warning(
             f"Tournament {tournament.tournament_id}: place {final_position} {hotkey} has no decided head-to-head on task(s) "
@@ -229,8 +246,8 @@ async def _with_affine_top_scorers(
     prize_excluded: Collection[str],
     psql_db: PSQLDB,
 ) -> list[BossHeadToHeadRecord]:
-    """``records`` with the top scorer of each Affine task marked, on its place record or on a record of its own. Never
-    raises: an Affine task whose top scorer cannot be decided has no prize, and it is logged."""
+    """``records`` with the top scorer of each Affine task marked, on its place record or on a record of its own. Raises
+    AffinePrizeUndecided when the top scorer of an Affine task, or its head-to-head, cannot be read."""
     records = list(records)
     for task_id in sorted(affine_task_ids):
         try:
@@ -238,11 +255,9 @@ async def _with_affine_top_scorers(
                 tournament, task_id, round_tasks[task_id], places, records, prize_excluded, psql_db
             )
         except Exception as e:
-            logger.error(
-                f"Tournament {tournament.tournament_id}: top scorer of Affine task {task_id} could not be decided "
-                f"({type(e).__name__}: {e}); no Affine task prize"
-            )
-            continue
+            raise AffinePrizeUndecided(
+                f"top scorer of Affine task {task_id} could not be decided ({type(e).__name__}: {e})"
+            ) from e
         if marked is None:
             continue
         index, record = marked
@@ -263,9 +278,13 @@ async def boss_head_to_head_records(
     prize_excluded: Collection[str] = (),
 ) -> list[BossHeadToHeadRecord]:
     """The head-to-heads against the boss of the miners in 2nd and 3rd place, from stored results, and, with
-    ``with_affine_prize``, the top scorer of each Affine task marked (``winner`` is 1st, which never takes the prize;
-    ``prize_excluded`` are miners that may not, such as a disqualified challenger). An empty place and the boss's own
-    placeholder are skipped. Nothing for a tournament that does not play the round plan."""
+    ``with_affine_prize``, the Affine tasks flagged and the top scorer of each marked (``winner`` is 1st, which never takes
+    the prize; ``prize_excluded`` are miners that may not, such as a disqualified challenger). Without
+    ``with_affine_prize`` every record has both flags False (the module's invariant). An empty place and the boss's own
+    placeholder are skipped. Nothing for a tournament that does not play the round plan.
+
+    With ``with_affine_prize``, raises AffinePrizeUndecided when the prize cannot be decided (see the module docstring);
+    otherwise a place whose head-to-heads cannot be read has no records."""
     if not await plays_round_plan(tournament, psql_db):
         logger.info(f"Tournament {tournament.tournament_id} does not play the round plan; it has no boss head-to-heads")
         return []
@@ -278,10 +297,15 @@ async def boss_head_to_head_records(
         return []
     round_tasks = await _round_tasks(tournament.tournament_id, psql_db)
     round_numbers = {task_id: round_task.round_data.round_number for task_id, round_task in round_tasks.items()}
-    affine_task_ids = await _affine_task_ids(tournament.tournament_id, round_tasks, psql_db)
+    affine_task_ids = await _affine_task_ids(tournament.tournament_id, round_tasks, psql_db) if with_affine_prize else set()
     records: list[BossHeadToHeadRecord] = []
     for position, hotkey in placed:
         place_records = await _place_records(tournament, hotkey, position, round_numbers, affine_task_ids, psql_db)
+        if place_records is None:
+            if affine_task_ids:
+                raise AffinePrizeUndecided(f"the head-to-heads of place {position} {hotkey} could not be read")
+            logger.error(f"Tournament {tournament.tournament_id}: place {position} {hotkey} is paid its base share")
+            place_records = []
         wins = sum(1 for record in place_records if record.is_win)
         logger.info(
             f"Tournament {tournament.tournament_id} boss head-to-heads: place {position} {hotkey} won {wins} of "
@@ -307,13 +331,15 @@ async def record_boss_head_to_heads(
     psql_db: PSQLDB,
     winner: str | None = None,
     prize_excluded: Collection[str] = (),
+    decide_affine_prize: bool = True,
 ) -> None:
     """Store the head-to-heads against the boss of the miners in 2nd and 3rd place, for each place that has none stored yet:
     a place's stored rows are never recomputed, and a place left without rows by an earlier failure is filled by the next
-    call. The top scorer of each Affine task is marked only by the call that stores the tournament's first rows, so a
-    tournament stored earlier never gains a prize later. ``winner`` (1st) and ``prize_excluded`` as in
-    boss_head_to_head_records. Never raises: a failure is logged and nothing is stored for the places affected, so they
-    are paid their base shares."""
+    call. The Affine task prize is decided only by the call that stores the tournament's first rows, and only with
+    ``decide_affine_prize``; every other call stores both flags False, so a tournament stored earlier never gains a prize
+    later (the module's invariant). ``winner`` (1st) and ``prize_excluded`` as in boss_head_to_head_records. Never raises:
+    a failure is logged and nothing is stored for the places affected, so they are paid their base shares; when the prize
+    cannot be decided nothing is stored for the tournament, so the next call decides everything."""
     try:
         stored = await get_boss_head_to_heads(tournament_id, psql_db)
         stored_places = {(record.final_position, record.hotkey) for record in stored}
@@ -334,11 +360,17 @@ async def record_boss_head_to_heads(
             third_place,
             psql_db,
             winner=winner,
-            with_affine_prize=not stored,
+            with_affine_prize=decide_affine_prize and not stored,
             prize_excluded=prize_excluded,
         )
         if records:
             await store_boss_head_to_heads(tournament_id, records, psql_db)
+    except AffinePrizeUndecided as e:
+        logger.error(
+            f"Tournament {tournament_id}: the Affine task prize cannot be decided ({e}); no boss head-to-heads are stored "
+            f"for it, so the next call decides everything (at completion there is none: run "
+            f"ops/tools/tournament/backfill_boss_head_to_heads.py --decide-affine-prize)"
+        )
     except Exception as e:
         logger.error(
             f"Tournament {tournament_id}: boss head-to-heads not stored ({type(e).__name__}: {e}); places 2 and 3 are paid "

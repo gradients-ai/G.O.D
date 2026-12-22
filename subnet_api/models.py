@@ -312,10 +312,11 @@ class BossHeadToHeadPublic(PublicModel):
     task_id: str
     round_number: int
     outcome: str
-    # The task is an Affine task. False on rows stored before the flag existed.
+    # The task is an Affine task. False on rows stored before the flag existed, and on rows stored after the tournament's
+    # Affine task prize was decided (a place filled later).
     is_affine_task: bool = False
     # The miner has the best score on this Affine task among the miners other than the boss; with a "win" outcome it
-    # earns the Affine task prize.
+    # earns the Affine task prize, on top of any place share, unless it holds 1st.
     affine_top_scorer: bool = False
 
 
@@ -323,12 +324,13 @@ class PaidPlaceSharePublic(PublicModel):
     # None for a miner outside the top three paid only an Affine task prize.
     position: int | None = None
     hotkey: str
+    # The miner's whole share of the tournament's pool: its place share plus any Affine task prize.
     share: float
     # Wins against the boss of this place, Affine tasks included.
     bonus_wins: int = 0
-    # How many of bonus_wins were on an Affine task.
+    # How many of bonus_wins were on an Affine task; for a tournament with the Affine task prize they add no bonus.
     affine_bonus_wins: int = 0
-    # Affine task prizes included in share.
+    # Affine task prizes included in share, each paid on top of the place share (2nd's 25% maximum does not apply to it).
     affine_prizes: int = 0
 
 

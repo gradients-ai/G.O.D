@@ -216,15 +216,16 @@ The miner in 2nd place is paid a base share plus a bonus for each task it won he
 - A task that cannot be decided, such as an image task with missing evaluation data, has no stored outcome and earns nothing.
 - A tournament that does not play the round plan has no stored outcomes and pays the base shares. So does a tournament in `_QUANT_PLACEMENT_OVERRIDES`.
 
-Each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the Affine task prize ([scoring](../scoring/README.md)).
+The Affine task prize applies from the Monday 28 December tournaments; tournaments created before 28 December are paid as before ([scoring](../scoring/README.md)). The prize is decided once, when the tournament completes, and stored with its head-to-heads: each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build; the Affine compression task counts from its first tournament, added there by its own change). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the prize.
 
 - The best score is the round ranking's order on that task alone (`task_top_scorers` in `round_results.py`). A tie goes to the miner in the better place.
 - A top scorer in 2nd or 3rd is marked on its place row. One outside the top three gets a row of its own, with no place, its outcome read by `round_task_boss_comparisons`. A top scorer in 1st gets nothing, and a disqualified challenger never takes the prize.
-- The prize is decided only by the call that stores a tournament's first rows, so a tournament stored earlier never gains one.
+- The prize is decided only by the call that stores a tournament's first rows, so a tournament stored earlier never gains one. A row is flagged `is_affine_task` only by that call; every row written later (a place filled by a later call, the backfill tool without `--decide-affine-prize`) has both flags false and is paid as an ordinary win.
+- When that call cannot decide the prize (a failed Affine task lookup, or on a tournament with an Affine task a place's head-to-heads or a top scorer that cannot be read) it stores nothing for the tournament and logs an error. Completion calls once, so such a tournament's rows are stored with the backfill tool and its `--decide-affine-prize` flag.
 
 The outcomes are computed once at completion and stored in `tournament_boss_head_to_heads`, one row per miner and task (`record_boss_head_to_heads` in `boss_head_to_heads.py`). A place that already has rows is not computed again, so a completed tournament is paid on the outcomes it completed with; a place left without rows is filled by the next call. The weight setter, the audit data (`TournamentResultsWithWinners.boss_head_to_heads`) and the tournament details endpoint all read the stored rows.
 
-`ops/tools/tournament/backfill_boss_head_to_heads.py` stores the rows of a tournament that completed without them.
+`ops/tools/tournament/backfill_boss_head_to_heads.py` stores the rows of a tournament that completed without them, with both Affine flags false unless given `--decide-affine-prize`.
 
 ### Per-contender rule
 

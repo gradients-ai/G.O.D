@@ -56,20 +56,20 @@ Until the first compression tournament completes, its share follows the latest t
 | `EMISSION_CONTENDER_SCAN_LIMIT` | 12 | Completed tournaments looked at to fill the window. |
 | `EMISSION_BALANCE_ALPHA` | 1.25 | Reaction strength. At 0 the floating share splits equally. |
 
-**How a pool is split over its places** (`place_share` in `tournaments.py`):
+**How a pool is split over its places** (`pool_split` and `place_share` in `tournaments.py`):
 
 1. 2nd place is paid its base share plus a bonus for each task it won head-to-head against the boss, up to its maximum. Where 3rd place is paid, the same on its own numbers.
-2. Under a rule with the Affine task prize (`PlaceShareRule.affine_task_prize`), a win on an Affine task earns no win bonus. The miner with the best score on that task (`affine_top_scorer`) is paid the prize when it won: inside 2nd place's share and its maximum, or as a share of its own for a miner in neither 1st nor 2nd (`affine_prize_shares`). A prize won by 1st changes nothing.
-3. 1st place is paid the rest of the pool, so the shares sum to 1.0.
-4. A place whose share goes to the boss under the [per-contender rule](../tournament/README.md#per-contender-rule) takes its whole share, bonus and prize included, to the defending champion. A prize paid outside 1st and 2nd is paid to its miner.
+2. Under a rule with the Affine task prize (`PlaceShareRule.affine_task_prize`), a win on an Affine task earns no win bonus. The miner with the best score on that task (`affine_top_scorer`) is paid the prize when it won, whatever place it holds other than 1st, on top of any place share: 2nd's maximum does not apply to it (`PoolSplit.prizes`). A prize won by 1st changes nothing.
+3. 1st place is paid the rest of the pool, so the shares sum to 1.0. The prizes together never take more than 1st has left after the other places; past that they are scaled down, so no share is negative.
+4. A place whose share goes to the boss under the [per-contender rule](../tournament/README.md#per-contender-rule) takes its whole share, bonus included, to the defending champion, and the prize of the miner holding it goes with it (`_affine_prize_recipient`). Any other prize is paid to its miner.
 
-The wins are read from the tournament's stored head-to-heads (`TournamentResultsWithWinners.boss_head_to_heads`, filled from `tournament_boss_head_to_heads`), so the split is computed from the audit data alone, with no database access. A stored head-to-head counts only for the miner that holds the place it was stored for. A tournament with no stored head-to-heads, or with an entry in `_QUANT_PLACEMENT_OVERRIDES`, pays the base shares. Which head-to-heads are stored is in [Place bonuses](../tournament/README.md#place-bonuses).
+The wins are read from the tournament's stored head-to-heads (`TournamentResultsWithWinners.boss_head_to_heads`, filled from `tournament_boss_head_to_heads`), so the split is computed from the audit data alone, with no database access. A stored win counts only for the miner that holds the place it was stored for. A prize follows its miner instead: it counts for that hotkey whatever place it holds now, except 1st, so a later placement edit moves it with the miner. A tournament with no stored head-to-heads, or with an entry in `_QUANT_PLACEMENT_OVERRIDES`, pays the base shares. Which head-to-heads are stored is in [Place bonuses](../tournament/README.md#place-bonuses).
 
 With two paid places 2nd is paid the same way and 1st takes the rest. With one, it takes the whole pool. Miners tied on score in `tournament_scores_to_weights` share the base shares of the places they jointly occupy equally.
 
 Which numbers a tournament is paid on is decided by its creation time alone (`place_share_rule`), and stays with it for as long as it is paid. The audit payload carries it as `TournamentResultsWithWinners.created_at`. A payload without it is paid the `LEGACY_` numbers.
 
-Created at or after `EMISSION_SPLIT_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place is paid 0.95 with no bonus or prize and never less than 0.65 (2nd at its maximum and a prize paid to another miner). 3rd place is not paid as a place.
+Created at or after `EMISSION_SPLIT_EFFECTIVE_FROM`: 1st place is paid 0.95 with no bonus or prize. 3rd place is not paid as a place. The Affine task prize applies from the Monday 28 December tournaments (`AFFINE_TASK_PRIZE_EFFECTIVE_FROM`, `PLACE_SHARES`): 1st is then never less than 0.65 with one Affine task (2nd at its maximum and a prize). Tournaments created before 28 December are paid as before (`PLACE_SHARES_WITHOUT_AFFINE_PRIZE`: the same numbers, a win on an Affine task a win like any other). The prize is decided once, when the tournament completes, and stored with its head-to-heads ([Place bonuses](../tournament/README.md#place-bonuses)).
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
@@ -77,7 +77,8 @@ Created at or after `EMISSION_SPLIT_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place 
 | `TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.05 | 2nd place's share with no wins. |
 | `TOURNAMENT_SECOND_PLACE_WIN_BONUS` | 0.05 | Added to 2nd place's share per win against the boss. |
 | `TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.25 | Most 2nd place is paid, reached at four wins. |
-| `TOURNAMENT_AFFINE_TASK_PRIZE_SHARE` | 0.10 | The Affine task prize: paid to the top scorer of an Affine task that won it against the boss, out of 1st place's share. |
+| `TOURNAMENT_AFFINE_TASK_PRIZE_SHARE` | 0.10 | The Affine task prize: paid to the top scorer of an Affine task that won it against the boss, on top of its place share and out of 1st place's share. |
+| `AFFINE_TASK_PRIZE_EFFECTIVE_FROM` | 2026-12-28 00:00 UTC | The creation time from which the prize is paid. |
 
 Created before it (`LEGACY_PLACE_SHARES`): 1st place is paid 0.85 with no bonuses and never less than 0.475. There is no Affine task prize: a win on an Affine task is a win like any other.
 

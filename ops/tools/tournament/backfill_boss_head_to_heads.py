@@ -4,9 +4,15 @@
 A tournament that plays the round plan stores, when it completes, the head-to-heads against the boss of the miners in 2nd
 and 3rd place (validator/tournament/boss_head_to_heads.py); each win adds a bonus to that place's share of the pool. This
 tool computes and stores the same rows for a tournament that has none, from its stored results and final positions. A
-place that already has rows is left as it is. The Affine task flags and the top scorer of each Affine task (the Affine task
-prize) are set as at completion, but only for a tournament with no rows at all: a tournament that already has rows never
-gains a prize.
+place that already has rows is left as it is.
+
+The Affine task prize is not decided by default: every row the tool stores has ``is_affine_task`` and ``affine_top_scorer``
+False, so a win on an Affine task is paid as an ordinary win and no miner gains a prize. With ``--decide-affine-prize`` the
+tool decides it as completion does (the Affine tasks flagged, the top scorer of each marked, 1st and a challenger
+disqualified by the stored boss-round code review excluded), but only for a tournament with no rows at all: a tournament
+that already has rows never gains a prize, and the places it fills get both flags False. Use the flag only for a tournament
+whose completion stored nothing because the prize could not be decided (the validator logs "the Affine task prize cannot
+be decided"), never on a tournament that completed before the prize existed.
 
 Usage
 -----
@@ -19,6 +25,9 @@ Usage
 
     # Store the rows.
     python -m ops.tools.tournament.backfill_boss_head_to_heads --apply
+
+    # Store the rows of a tournament with none, deciding the Affine task prize as completion does.
+    python -m ops.tools.tournament.backfill_boss_head_to_heads tourn_add1dc83b8fd58b0_20260831 --decide-affine-prize --apply
 
 Reads DATABASE_URL from .vali.env. Does not touch the chain or upload anything.
 """
@@ -34,11 +43,18 @@ from validator.db.database import PSQLDB
 from validator.db.sql.tournaments import get_boss_head_to_heads
 from validator.db.sql.tournaments import get_latest_completed_tournament
 from validator.db.sql.tournaments import get_tournament
+from validator.db.sql.tournaments import get_tournament_pairs
+from validator.db.sql.tournaments import get_tournament_participant
 from validator.db.sql.tournaments import get_tournament_participants
+from validator.db.sql.tournaments import get_tournament_rounds
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.tournament.boss_head_to_heads import AffinePrizeUndecided
 from validator.tournament.boss_head_to_heads import boss_head_to_head_records
 from validator.tournament.boss_head_to_heads import record_boss_head_to_heads
+from validator.tournament.challenger_code_review import resolve_stored_boss_code_review
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.models import BossHeadToHeadRecord
+from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentType
 
 
@@ -82,7 +98,29 @@ async def clear_latest_details_cache() -> None:
     print(f"Cleared the cached latest tournament details ({LATEST_TOURNAMENTS_CACHE_KEY})")
 
 
-async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) -> bool:
+async def prize_excluded(tournament: TournamentData, psql_db: PSQLDB) -> list[str] | None:
+    """The miners that may not take the Affine task prize, as tournament_manager excludes them at completion: the boss-round
+    challenger when the stored boss-round code review disqualifies it (resolve_stored_boss_code_review). None when the
+    challenger cannot be found while the review could disqualify it."""
+    final_round = next((r for r in await get_tournament_rounds(tournament.tournament_id, psql_db) if r.is_final_round), None)
+    if final_round is None:
+        return []  # ended after round 3: completion excludes nobody
+    hotkeys = {
+        hotkey for pair in await get_tournament_pairs(final_round.round_id, psql_db) for hotkey in (pair.hotkey1, pair.hotkey2)
+    }
+    challengers = [hotkey for hotkey in hotkeys if hotkey != EMISSION_BURN_HOTKEY]
+    challenger = (
+        await get_tournament_participant(tournament.tournament_id, challengers[0], psql_db) if len(challengers) == 1 else None
+    )
+    if challenger is None:
+        return [] if tournament.code_review in (None, "clean", "rejected") else None
+    decision = await resolve_stored_boss_code_review(tournament, final_round, challenger, psql_db)
+    if decision.halt:
+        return None
+    return [challenger.hotkey] if decision.disqualified else []
+
+
+async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB, decide_affine_prize: bool = False) -> bool:
     tournament = await get_tournament(tournament_id, psql_db)
     if not tournament:
         logger.error(f"[{tournament_id}] not found; skipping")
@@ -110,10 +148,27 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
         print("  nothing to backfill")
         return False
 
+    excluded: list[str] = []
+    decide = decide_affine_prize and not stored
+    if decide_affine_prize and stored:
+        print("  rows already stored: the Affine task prize is not decided, new rows get both Affine flags False")
+    if decide:
+        excluded = await prize_excluded(tournament, psql_db)
+        if excluded is None:
+            print("  -> the boss-round challenger or its code review cannot be resolved; the Affine task prize is not decided")
+            return False
+        print(f"  Affine task prize decided as at completion; excluded from it: {excluded or 'nobody'}")
+    else:
+        print("  Affine task prize not decided: every stored row has both Affine flags False")
+
     if not apply:
-        records = await boss_head_to_head_records(
-            tournament, second_place, third_place, psql_db, winner=winner, with_affine_prize=not stored
-        )
+        try:
+            records = await boss_head_to_head_records(
+                tournament, second_place, third_place, psql_db, winner=winner, with_affine_prize=decide, prize_excluded=excluded
+            )
+        except AffinePrizeUndecided as e:
+            print(f"  -> the Affine task prize cannot be decided ({e}); nothing would be stored")
+            return False
         if not records:
             print("  -> no head-to-heads to store; the places are paid their base shares")
             return False
@@ -121,7 +176,15 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
         print("  (dry run: pass --apply to store these rows)")
         return False
 
-    await record_boss_head_to_heads(tournament_id, second_place, third_place, psql_db, winner=winner)
+    await record_boss_head_to_heads(
+        tournament_id,
+        second_place,
+        third_place,
+        psql_db,
+        winner=winner,
+        prize_excluded=excluded,
+        decide_affine_prize=decide,
+    )
     stored = await get_boss_head_to_heads(tournament_id, psql_db)
     if not stored:
         print("  -> nothing stored; the places are paid their base shares")
@@ -143,6 +206,14 @@ async def main() -> None:
         action="store_true",
         help="Store the computed head-to-heads (default is a dry run).",
     )
+    parser.add_argument(
+        "--decide-affine-prize",
+        action="store_true",
+        help=(
+            "Decide the Affine task prize as completion does, for a tournament with no rows at all (default: every row "
+            "stored has both Affine flags False)."
+        ),
+    )
     args = parser.parse_args()
 
     load_dotenv(".vali.env")
@@ -163,7 +234,10 @@ async def main() -> None:
         if not args.apply:
             print("DRY RUN - no database writes. Re-run with --apply to persist.")
 
-        stored = [await backfill_tournament(tournament_id, args.apply, psql_db) for tournament_id in tournament_ids]
+        stored = [
+            await backfill_tournament(tournament_id, args.apply, psql_db, args.decide_affine_prize)
+            for tournament_id in tournament_ids
+        ]
         if any(stored):
             await clear_latest_details_cache()
     finally:

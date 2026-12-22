@@ -517,10 +517,10 @@ class BossHeadToHeadRecord(BaseModel):
 
     ``is_affine_task``: the task is an Affine task (affine_tasks.is_affine_task), decided when the record is written.
     ``affine_top_scorer``: this miner has the best score on that Affine task among the miners other than the boss. A
-    ``win`` on such a record earns the Affine task prize (scoring.tournaments.place_share), whatever place the miner
-    holds. The top scorer outside 2nd and 3rd has a record of its own for that task alone, with ``final_position`` None
-    when it holds no place. Records written before the flags existed hold False for both.
-    """
+    ``win`` on such a record earns the Affine task prize (scoring.tournaments.pool_split), whatever place the miner
+    holds other than 1st, on top of any place share. The top scorer outside 2nd and 3rd has a record of its own for that
+    task alone, with ``final_position`` None when it holds no place. Both flags are False on records written before the
+    flags existed and on records written after the tournament's prize was decided (boss_head_to_heads.py)."""
 
     hotkey: str
     # The place the record was written for: 2, 3, or, on a record written only for the Affine task prize, the miner's
@@ -552,17 +552,16 @@ class PlaceBonusWins(BaseModel):
 
     ``second`` and ``third``: every win of the miner in that place, Affine tasks included. ``second_affine`` and
     ``third_affine``: how many of those wins were on an Affine task (a subset of ``second`` and ``third``, never added to
-    them). ``second_affine_prizes``: Affine task prizes won by the miner in 2nd. ``other_affine_prizes``: Affine task
-    prizes won by a miner in neither 1st nor 2nd, by hotkey. A prize won by 1st changes nothing and is not counted.
-    How these are paid depends on the rule (scoring.tournaments.place_share).
+    them). ``affine_prizes``: Affine task prizes won, by hotkey, by miners in any place but 1st (2nd included); a prize
+    is paid on top of any place share. A prize won by 1st changes nothing and is not counted. How these are paid depends
+    on the rule (scoring.tournaments.pool_split).
     """
 
     second: int = Field(default=0, ge=0)
     third: int = Field(default=0, ge=0)
     second_affine: int = Field(default=0, ge=0)
     third_affine: int = Field(default=0, ge=0)
-    second_affine_prizes: int = Field(default=0, ge=0)
-    other_affine_prizes: dict[str, int] = Field(default_factory=dict)
+    affine_prizes: dict[str, int] = Field(default_factory=dict)
 
 
 class PaidPlaceShare(BaseModel):
@@ -570,8 +569,9 @@ class PaidPlaceShare(BaseModel):
     share is set from.
 
     ``bonus_wins``: every win of the place against the boss, Affine tasks included. ``affine_bonus_wins``: how many of
-    those were on an Affine task. ``affine_prizes``: the Affine task prizes included in ``share``. A miner paid only an
-    Affine task prize has its own entry, with ``position`` None when it holds no place."""
+    those were on an Affine task; under a rule with the Affine task prize they earn no win bonus. ``affine_prizes``: the
+    Affine task prizes included in ``share``, paid on top of the place share (2nd's maximum does not apply to them). A miner
+    paid only an Affine task prize has its own entry, with ``position`` None when it holds no place."""
 
     position: int | None
     hotkey: str
