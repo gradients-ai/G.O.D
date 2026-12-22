@@ -649,12 +649,12 @@ changes:
       Affine trains open reasoning models that people actually use, so the best result on an Affine task is the
       one we value most. Paying its winner directly rewards that result wherever the miner finishes.
     areas: [text, compression]
-    status: planned
+    status: testing
     date: 2026-12-28
     miner_action: >-
       Nothing has to change in your training script. The Affine task now pays its winner directly, so it is worth
       testing and tuning your script on it: the Affine GRPO task in text, and compressing Affine's model in
       compression.
-    prs: []
+    prs: [1576]
     docs: []
     shipped_on: null
