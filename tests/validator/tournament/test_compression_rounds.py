@@ -46,6 +46,7 @@ from validator.tournament import orchestrator
 from validator.tournament import task_creator
 from validator.tournament.boss_rank_shares import compare_with_boss
 from validator.tournament.models import INPUT_SEED_ROLES
+from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import Group
 from validator.tournament.models import GroupRound
 from validator.tournament.models import QuantRoundSpec
@@ -765,13 +766,16 @@ class _Db:
 
 
 _SCHEMA = """
-DROP TABLE IF EXISTS tournaments, tournament_rounds, tournament_seed_tasks, quant_tasks, tournament_tasks, quant_task_sources;
+DROP TABLE IF EXISTS tournaments, tournament_rounds, tournament_seed_tasks, quant_tasks, tournament_tasks, quant_task_sources,
+    quant_tournament_sources;
 CREATE TABLE tournaments (tournament_id text PRIMARY KEY, status text, winner_hotkey text);
-CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, tournament_id text, round_number int, status text);
+CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, tournament_id text, round_number int, status text,
+    is_final_round boolean DEFAULT FALSE);
 CREATE TABLE tournament_seed_tasks (
     tournament_id text, role text, attempt int, task_id uuid, status text, attached_round_id text
 );
 CREATE TABLE quant_tasks (task_id uuid PRIMARY KEY, upstream_task_id uuid);
+CREATE TABLE quant_tournament_sources (quant_tournament_id text PRIMARY KEY, source_tournament_id text);
 CREATE TABLE tournament_tasks (tournament_id text, task_id uuid);
 CREATE TABLE quant_task_sources (
     quant_task_id uuid PRIMARY KEY, quant_tournament_id text, source_task_id uuid, superseded boolean NOT NULL DEFAULT FALSE
@@ -826,12 +830,21 @@ async def test_seed_hiding_rule_per_role_before_and_after_the_deciding_round(clu
         await set_round(3, "completed")
         boss_round_seeds = {str(task_id) for role, task_id in ids.items() if role not in INPUT_SEED_ROLES}
         assert await _hidden(connection, every) == boss_round_seeds
-        # The boss round completed with no winner recorded (it can still go back to pending): nothing more is released.
-        await set_round(4, "completed")
-        assert await _hidden(connection, every) == boss_round_seeds
-        # The winner is recorded while the tournament is still active: everything is released.
+        # A winner recorded with no final round played (the boss crowned early): nothing more is released.
         await connection.execute("UPDATE tournaments SET winner_hotkey = 'w'")
-        assert await _hidden(connection, every) == set()
+        assert await _hidden(connection, every) == boss_round_seeds
+        # The final round completed with no winner recorded (it can still go back to pending): nothing more is released.
+        await connection.execute("UPDATE tournaments SET winner_hotkey = NULL")
+        await set_round(4, "completed")
+        await connection.execute("UPDATE tournament_rounds SET is_final_round = TRUE WHERE round_number = 4")
+        assert await _hidden(connection, every) == boss_round_seeds
+        # Both, before sign-off. The text roles have no compression tournament bound to them here: they wait for the sign-off.
+        await connection.execute("UPDATE tournaments SET winner_hotkey = 'w'")
+        text_seeds = {str(task_id) for role, task_id in ids.items() if role in TEXT_SEED_ROLES}
+        assert await _hidden(connection, every) == text_seeds
+        # The final round reopened: hidden again.
+        await connection.execute("UPDATE tournament_rounds SET status = 'pending' WHERE round_number = 4")
+        assert await _hidden(connection, every) == boss_round_seeds
         # Tournament completed: everything is released.
         await connection.execute("UPDATE tournaments SET status = 'completed', winner_hotkey = NULL")
         assert await _hidden(connection, every) == set()

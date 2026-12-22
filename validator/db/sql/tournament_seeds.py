@@ -328,40 +328,52 @@ async def is_seeded_text_tournament(tournament_id: str, psql_db: PSQLDB) -> bool
     return bool(await get_seed_task_history(tournament_id, psql_db))
 
 
-def _tournament_undecided_sql(alias: str) -> str:
-    """SQL for a tournament that may still play on its data: no winner recorded, and neither completed nor cancelled.
-
-    The winner is recorded once the boss round is resolved. Round statuses do not tell this: every round is completed
-    between two rounds, and a completed boss round can go back to pending.
-    """
+def _signed_off_sql(alias: str) -> str:
+    """SQL for a tournament an operator closed: completed or cancelled."""
     return (
-        f"(COALESCE({alias}.{cst.WINNER_HOTKEY}, '') = '' AND {alias}.{cst.TOURNAMENT_STATUS} "
-        f"NOT IN ('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}'))"
+        f"{alias}.{cst.TOURNAMENT_STATUS} IN ('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}')"
+    )
+
+
+def _played_out_sql(alias: str) -> str:
+    """SQL for a tournament that will play nothing more on its data: signed off, or its winner is recorded, its final round is
+    completed and no round is open.
+
+    Neither half is enough alone. Every round is also completed between two rounds, and a completed boss round can go back to
+    pending; and a round with no usable winner crowns the boss at once, which an operator may reverse and replay. A
+    tournament that ends without a final round therefore waits for the sign-off.
+    """
+    rounds = f"SELECT 1 FROM {cst.TOURNAMENT_ROUNDS_TABLE} pr WHERE pr.{cst.TOURNAMENT_ID} = {alias}.{cst.TOURNAMENT_ID}"
+    completed = f"pr.{cst.ROUND_STATUS} = '{RoundStatus.COMPLETED.value}'"
+    return (
+        f"({_signed_off_sql(alias)} OR (COALESCE({alias}.{cst.WINNER_HOTKEY}, '') <> '' "
+        f"AND EXISTS ({rounds} AND pr.{cst.IS_FINAL_ROUND} AND {completed}) "
+        f"AND NOT EXISTS ({rounds} AND {completed} IS NOT TRUE)))"
     )
 
 
 def _text_seed_hidden_condition() -> str:
     """The hidden-or-not condition for the text seed roles (replaces the generic tournament release and role arms).
 
-    A quant task chained on a text seed is trained and scored on the text task's own data and test split, so what hides the
-    text task is the quant tournament that uses it, not only the text round that attaches it:
-      * the text seed task is hidden while no round has attached it (unless its text tournament is over), and while any
-        live quant_task_sources row names it as its source and that quant tournament is not over;
-      * a quant task chained on it (via_quant_task) is hidden until its own quant tournament (its source row, else its
-        own seed row, else its tournament_tasks row; with none of them, the text tournament) is over. The text round's
-        completion releases nothing.
-    A tournament is over once it has a winner, or is completed or cancelled (_tournament_undecided_sql).
+    A quant task chained on a text seed is trained and scored on the text task's own data and test split, so the text task and
+    every quant task on it are released together. They are hidden while any of these holds:
+      * the text tournament has no winner and is not signed off;
+      * no quant tournament is bound to the text tournament yet and the text tournament is not signed off;
+      * a quant tournament bound to the text tournament, or with a live source row naming the text task, is not played out;
+      * the quant task's own tournament (its source row, else its own seed row, else its tournament_tasks row) is not.
     """
     roles = ", ".join(f"'{role.value}'" for role in sorted(TEXT_SEED_ROLES, key=lambda role: role.value))
+    bound = (
+        f"SELECT 1 FROM {cst.QUANT_TOURNAMENT_SOURCES_TABLE} b WHERE b.{cst.QUANT_SOURCE_TOURNAMENT_ID} = h.{cst.TOURNAMENT_ID}"
+    )
     return (
         f"h.{cst.SEED_ROLE} IN ({roles}) THEN "
-        f"CASE WHEN h.via_quant_task THEN CASE WHEN o.{cst.TOURNAMENT_ID} IS NOT NULL "
-        f"THEN {_tournament_undecided_sql('o')} ELSE {_tournament_undecided_sql('t')} END "
-        f"ELSE (h.{cst.SEED_ATTACHED_ROUND_ID} IS NULL AND {_tournament_undecided_sql('t')}) OR EXISTS ("
-        f"SELECT 1 FROM {cst.QUANT_TASK_SOURCES_TABLE} qs "
-        f"JOIN {cst.TOURNAMENTS_TABLE} qt_t ON qt_t.{cst.TOURNAMENT_ID} = qs.{cst.QUANT_TOURNAMENT_ID} "
-        f"WHERE qs.{cst.QUANT_SOURCE_TASK_ID} = h.{cst.TASK_ID} AND NOT qs.{cst.QUANT_SOURCE_SUPERSEDED} "
-        f"AND {_tournament_undecided_sql('qt_t')}) END"
+        f"(NOT {_signed_off_sql('t')} AND (COALESCE(t.{cst.WINNER_HOTKEY}, '') = '' OR NOT EXISTS ({bound}))) "
+        f"OR EXISTS (SELECT 1 FROM {cst.TOURNAMENTS_TABLE} qt_t WHERE NOT {_played_out_sql('qt_t')} AND ("
+        f"qt_t.{cst.TOURNAMENT_ID} = h.owner_tournament_id "
+        f"OR EXISTS ({bound} AND b.{cst.QUANT_TOURNAMENT_ID} = qt_t.{cst.TOURNAMENT_ID}) "
+        f"OR EXISTS (SELECT 1 FROM {cst.QUANT_TASK_SOURCES_TABLE} qs WHERE qs.{cst.QUANT_SOURCE_TASK_ID} = h.seed_task_id "
+        f"AND NOT qs.{cst.QUANT_SOURCE_SUPERSEDED} AND qs.{cst.QUANT_TOURNAMENT_ID} = qt_t.{cst.TOURNAMENT_ID})))"
     )
 
 
@@ -370,10 +382,8 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
 
     A seed task, and a miner round's task chained on it (it carries the seed's split), stays hidden until the last round
     using the seed completes: input_small until round 2 of its tournament, input_large until round 3, a boss-round seed
-    (the boss round's input and its two compressions) until the tournament is over: it has a winner, or is completed or
-    cancelled. A tournament that is over releases all of its seeds, except the text seed roles, which follow
-    _text_seed_hidden_condition: a text seed is hidden until a round attaches it and while a live quant task source of a
-    running quant tournament names it; a quant task chained on it is hidden until its own quant tournament is over.
+    (the boss round's input and its two compressions) until the tournament is played out (_played_out_sql), which releases
+    all of its seeds. The text seed roles, and the quant tasks chained on them, follow _text_seed_hidden_condition instead.
     Other tasks are never returned.
     """
     if not task_ids:
@@ -390,12 +400,11 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
             f"""
             WITH requested AS (SELECT unnest($1::uuid[]) AS {cst.TASK_ID}),
             seeded AS (
-                SELECT q.{cst.TASK_ID}, s.{cst.SEED_ROLE}, s.{cst.TOURNAMENT_ID}, s.{cst.SEED_ATTACHED_ROUND_ID},
-                       FALSE AS via_quant_task, NULL::text AS owner_tournament_id
+                SELECT q.{cst.TASK_ID}, s.{cst.SEED_ROLE}, s.{cst.TOURNAMENT_ID}, s.{cst.TASK_ID} AS seed_task_id,
+                       NULL::text AS owner_tournament_id
                 FROM requested q JOIN {cst.TOURNAMENT_SEED_TASKS_TABLE} s ON s.{cst.TASK_ID} = q.{cst.TASK_ID}
                 UNION
-                SELECT q.{cst.TASK_ID}, s.{cst.SEED_ROLE}, s.{cst.TOURNAMENT_ID}, s.{cst.SEED_ATTACHED_ROUND_ID},
-                       TRUE AS via_quant_task,
+                SELECT q.{cst.TASK_ID}, s.{cst.SEED_ROLE}, s.{cst.TOURNAMENT_ID}, s.{cst.TASK_ID} AS seed_task_id,
                        COALESCE(qs.{cst.QUANT_TOURNAMENT_ID}, own.{cst.TOURNAMENT_ID}, tt.{cst.TOURNAMENT_ID})
                            AS owner_tournament_id
                 FROM requested q
@@ -408,9 +417,8 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
             SELECT DISTINCT h.{cst.TASK_ID}
             FROM seeded h
             JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = h.{cst.TOURNAMENT_ID}
-            LEFT JOIN {cst.TOURNAMENTS_TABLE} o ON o.{cst.TOURNAMENT_ID} = h.owner_tournament_id
             WHERE CASE WHEN {_text_seed_hidden_condition()}
-                ELSE {_tournament_undecided_sql('t')}
+                ELSE NOT {_played_out_sql('t')}
                   AND CASE h.{cst.SEED_ROLE} {releasing_round_cases} ELSE TRUE END
             END
             """,

@@ -286,9 +286,9 @@ The 20th prep-stage rejection marks the role `failed`.
 
 **Visibility.** Seed data is hidden on public and auditing endpoints.
 
-- A tournament is over once its winner is recorded, or it is completed or cancelled.
-- A text seed is hidden until a round attaches it or its text tournament is over, and while a compression tournament that is not over has a live task on it.
-- Compression seeds, and compression tasks chained on a text seed, stay hidden until their compression tournament is over.
+- A compression tournament is played out once its winner is recorded, its final round is completed and no round is open. One that ends without a boss round waits until it is marked completed or cancelled.
+- Compression seeds stay hidden until their compression tournament is played out.
+- A text seed, and every compression task chained on it, stay hidden until the text tournament has a winner and the compression tournament bound to it is played out. With none bound, they wait until the text tournament is marked completed or cancelled.
 
 <details>
 <summary>Replacement and failure handling</summary>
