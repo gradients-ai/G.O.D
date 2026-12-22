@@ -357,8 +357,11 @@ async def reverse_tournament_round(
                     )
                     logger.info(f"Set previous round {previous_round.round_id} to active status")
 
-                # 7. Set tournament back to active if it was completed, and clear its winner
-                if tournament.status == TournamentStatus.COMPLETED:
+                # 7. Set tournament back to active if it was completed, and clear its winner. An active tournament can
+                # have a winner too (recorded before sign-off), and a recorded winner makes its task data public.
+                if tournament.status == TournamentStatus.COMPLETED or (
+                    tournament.status == TournamentStatus.ACTIVE and tournament.winner_hotkey
+                ):
                     await connection.execute(
                         f"""
                         UPDATE {cst.TOURNAMENTS_TABLE}

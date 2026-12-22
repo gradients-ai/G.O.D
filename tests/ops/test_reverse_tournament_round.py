@@ -132,6 +132,8 @@ class FakeDB:
         self.seeds: list[TournamentSeedTask] = []
         self.quant_sources: list[QuantTaskSource] = []
         self.task_status: dict[UUID, TaskStatus] = {}
+        self.tournament_status = TournamentStatus.ACTIVE
+        self.winner_hotkey: str | None = None
 
     async def connection(self) -> FakeConnectionContext:
         return FakeConnectionContext(self)
@@ -179,7 +181,7 @@ def db(monkeypatch) -> FakeDB:
     rounds = [SimpleNamespace(round_id=PREVIOUS_ROUND_ID, round_number=1), SimpleNamespace(round_id=ROUND_ID, round_number=2)]
 
     async def get_tournament(_tournament_id, _db):
-        return SimpleNamespace(status=TournamentStatus.ACTIVE)
+        return SimpleNamespace(status=fake.tournament_status, winner_hotkey=fake.winner_hotkey)
 
     async def get_tournament_rounds(_tournament_id, _db):
         return rounds
@@ -384,3 +386,22 @@ async def test_a_redis_failure_does_not_undo_the_reversal(db, log) -> None:
             raise ConnectionError("down")
 
     assert await tool.reverse_tournament_round(TOURNAMENT_ID, ROUND_ID, db, Broken()) is True
+
+
+@pytest.mark.parametrize(
+    ("status", "winner", "cleared"),
+    [
+        (TournamentStatus.ACTIVE, None, False),
+        (TournamentStatus.ACTIVE, MINER_A, True),
+        (TournamentStatus.COMPLETED, MINER_A, True),
+        (TournamentStatus.CANCELLED, MINER_A, False),
+    ],
+)
+async def test_a_recorded_winner_is_cleared_before_and_after_sign_off(db, log, status, winner, cleared) -> None:
+    db.add_round_task(uuid4())
+    db.tournament_status, db.winner_hotkey = status, winner
+
+    assert await tool.reverse_tournament_round(TOURNAMENT_ID, ROUND_ID, db) is True
+
+    resets = [args for sql, args in db.statements if "winner_hotkey = NULL" in sql]
+    assert resets == ([(TOURNAMENT_ID, TournamentStatus.ACTIVE.value)] if cleared else [])
