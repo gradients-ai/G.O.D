@@ -644,7 +644,7 @@ changes:
       crown margin. This covers the Affine GRPO task in text round 3 and the Affine compression task in the
       compression boss round, from its first tournament. The 10 points come out of 1st place's share. For 2nd
       place, every other task still adds 5 points per win. Tournaments created before 28 December are paid as
-      before.
+      before. Details: PR #1576 (https://github.com/gradients-ai/G.O.D/pull/1576), merging Friday 25 December.
     why: >-
       Affine trains open reasoning models that people actually use, so the best result on an Affine task is the
       one we value most. Paying its winner directly rewards that result wherever the miner finishes.
