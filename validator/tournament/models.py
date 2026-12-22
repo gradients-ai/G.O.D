@@ -509,18 +509,28 @@ class HeadToHeadOutcome(str, Enum):
 
 
 class BossHeadToHeadRecord(BaseModel):
-    """One stored head-to-head against the boss of a miner in a paid place (2nd or 3rd): the outcome of one task.
+    """One stored head-to-head against the boss of a miner in a tournament: the outcome of one task.
 
     Written once, when the tournament completes (boss_head_to_heads.py). 2nd has a record per task of rounds 1-3 and per
     boss-round task it played; 3rd has one per task of rounds 1-3. Each ``win`` adds a bonus to that place's share of the
     pool (scoring.tournaments.place_share); every other outcome adds nothing.
+
+    ``is_affine_task``: the task is an Affine task (affine_tasks.is_affine_task), decided when the record is written.
+    ``affine_top_scorer``: this miner has the best score on that Affine task among the miners other than the boss. A
+    ``win`` on such a record earns the Affine task prize (scoring.tournaments.place_share), whatever place the miner
+    holds. The top scorer outside 2nd and 3rd has a record of its own for that task alone, with ``final_position`` None
+    when it holds no place. Records written before the flags existed hold False for both.
     """
 
     hotkey: str
-    final_position: int
+    # The place the record was written for: 2, 3, or, on a record written only for the Affine task prize, the miner's
+    # place (None outside the top three).
+    final_position: int | None
     task_id: str
     round_number: int
     outcome: HeadToHeadOutcome
+    is_affine_task: bool = False
+    affine_top_scorer: bool = False
 
     @field_validator("task_id", mode="before")
     @classmethod
@@ -531,22 +541,44 @@ class BossHeadToHeadRecord(BaseModel):
     def is_win(self) -> bool:
         return self.outcome == HeadToHeadOutcome.WIN
 
+    @property
+    def wins_affine_prize(self) -> bool:
+        """A win by the top scorer on an Affine task: the Affine task prize."""
+        return self.is_win and self.is_affine_task and self.affine_top_scorer
+
 
 class PlaceBonusWins(BaseModel):
-    """How many head-to-heads against the boss the miners in 2nd and 3rd place won; each win is one bonus on that place."""
+    """The head-to-heads against the boss that set the shares of the paid places, from the stored records.
+
+    ``second`` and ``third``: every win of the miner in that place, Affine tasks included. ``second_affine`` and
+    ``third_affine``: how many of those wins were on an Affine task (a subset of ``second`` and ``third``, never added to
+    them). ``second_affine_prizes``: Affine task prizes won by the miner in 2nd. ``other_affine_prizes``: Affine task
+    prizes won by a miner in neither 1st nor 2nd, by hotkey. A prize won by 1st changes nothing and is not counted.
+    How these are paid depends on the rule (scoring.tournaments.place_share).
+    """
 
     second: int = Field(default=0, ge=0)
     third: int = Field(default=0, ge=0)
+    second_affine: int = Field(default=0, ge=0)
+    third_affine: int = Field(default=0, ge=0)
+    second_affine_prizes: int = Field(default=0, ge=0)
+    other_affine_prizes: dict[str, int] = Field(default_factory=dict)
 
 
 class PaidPlaceShare(BaseModel):
-    """A paid place of a tournament: the miner holding it, its share of the tournament's pool and the wins against the boss
-    that share includes a bonus for."""
+    """A miner paid from a tournament's pool: the place it holds, its share of the pool and the wins against the boss that
+    share is set from.
 
-    position: int
+    ``bonus_wins``: every win of the place against the boss, Affine tasks included. ``affine_bonus_wins``: how many of
+    those were on an Affine task. ``affine_prizes``: the Affine task prizes included in ``share``. A miner paid only an
+    Affine task prize has its own entry, with ``position`` None when it holds no place."""
+
+    position: int | None
     hotkey: str
     share: float
     bonus_wins: int = 0
+    affine_bonus_wins: int = 0
+    affine_prizes: int = 0
 
 
 class TournamentResultsWithWinners(BaseModel):

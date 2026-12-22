@@ -29,7 +29,7 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 | `continuous_sft_state`, `continuous_sft_task_chunks` | The position of each continuous-SFT lineage and the position each task was created with. |
 | `affine_grpo_task_builds` | The Affine build each Affine GRPO task was created from, and whether it was stale. |
 | `tournament_boss_rank_comparisons` | The rank comparison between the boss and each paid contender, written when a text or compression tournament completes with the boss keeping the crown. |
-| `tournament_boss_head_to_heads` | The head-to-heads against the boss of the miners in 2nd and 3rd place, one row per task, written when a tournament that plays the round plan completes. Each win adds a bonus to that place's share. |
+| `tournament_boss_head_to_heads` | The head-to-heads against the boss of the miners in 2nd and 3rd place, one row per task, written when a tournament that plays the round plan completes. Each win adds a bonus to that place's share. `is_affine_task` marks a row whose task is an Affine task and `affine_top_scorer` the row of the miner with the best score on it, which earns the Affine task prize on a win; the top scorer outside 2nd and 3rd has a row of its own (`final_position` NULL outside the top three). |
 | `trainers_gpus` | The GPUs each trainer reports. |
 | `transfers`, `coldkey_balances`, `balance_events` | Entry-fee transfers and balances. |
 

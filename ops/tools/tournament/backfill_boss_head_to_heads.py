@@ -4,7 +4,9 @@
 A tournament that plays the round plan stores, when it completes, the head-to-heads against the boss of the miners in 2nd
 and 3rd place (validator/tournament/boss_head_to_heads.py); each win adds a bonus to that place's share of the pool. This
 tool computes and stores the same rows for a tournament that has none, from its stored results and final positions. A
-place that already has rows is left as it is.
+place that already has rows is left as it is. The Affine task flags and the top scorer of each Affine task (the Affine task
+prize) are set as at completion, but only for a tournament with no rows at all: a tournament that already has rows never
+gains a prize.
 
 Usage
 -----
@@ -43,15 +45,27 @@ from validator.tournament.models import TournamentType
 logger = get_logger(__name__)
 
 
+def _affine_label(record: BossHeadToHeadRecord) -> str:
+    if not record.is_affine_task:
+        return ""
+    if record.wins_affine_prize:
+        return "  affine task, top scorer: PRIZE"
+    return "  affine task, top scorer" if record.affine_top_scorer else "  affine task"
+
+
 def _print_records(records: list[BossHeadToHeadRecord]) -> None:
     for record in records:
+        place = record.final_position if record.final_position is not None else "-"
         print(
-            f"    place {record.final_position}  {record.hotkey}  round {record.round_number}  task {record.task_id}  "
-            f"{record.outcome.value}"
+            f"    place {place}  {record.hotkey}  round {record.round_number}  task {record.task_id}  "
+            f"{record.outcome.value}{_affine_label(record)}"
         )
     for position in (2, 3):
         placed = [record for record in records if record.final_position == position]
         print(f"  place {position}: {sum(1 for record in placed if record.is_win)} win(s) of {len(placed)} head-to-head(s)")
+    for record in records:
+        if record.wins_affine_prize:
+            print(f"  affine task prize: {record.hotkey} (place {record.final_position}) on task {record.task_id}")
 
 
 # The validator's Redis, as validator/app/config.py connects to it.
@@ -78,7 +92,7 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
 
     participants = await get_tournament_participants(tournament_id, psql_db)
     by_position = {p.final_position: p.hotkey for p in participants if p.final_position is not None}
-    second_place, third_place = by_position.get(2), by_position.get(3)
+    winner, second_place, third_place = by_position.get(1), by_position.get(2), by_position.get(3)
     print(f"  position 1: {by_position.get(1)}")
     print(f"  position 2: {second_place}")
     print(f"  position 3: {third_place}")
@@ -97,7 +111,9 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
         return False
 
     if not apply:
-        records = await boss_head_to_head_records(tournament, second_place, third_place, psql_db)
+        records = await boss_head_to_head_records(
+            tournament, second_place, third_place, psql_db, winner=winner, with_affine_prize=not stored
+        )
         if not records:
             print("  -> no head-to-heads to store; the places are paid their base shares")
             return False
@@ -105,7 +121,7 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB) 
         print("  (dry run: pass --apply to store these rows)")
         return False
 
-    await record_boss_head_to_heads(tournament_id, second_place, third_place, psql_db)
+    await record_boss_head_to_heads(tournament_id, second_place, third_place, psql_db, winner=winner)
     stored = await get_boss_head_to_heads(tournament_id, psql_db)
     if not stored:
         print("  -> nothing stored; the places are paid their base shares")

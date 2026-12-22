@@ -1,4 +1,5 @@
-"""Head-to-heads against the boss of the miners in the paid places (2nd, 3rd), stored when a tournament completes.
+"""Head-to-heads against the boss of the miners in the paid places (2nd, 3rd) and of the top scorer of each Affine task,
+stored when a tournament completes.
 
 The share of a type's pool paid to 2nd and 3rd place grows with each task that miner won head-to-head against the boss
 (scoring.tournaments.place_share). A win is the crown rule's win (crown.HeadToHeadOutcome.WIN), read by the same function
@@ -12,45 +13,93 @@ the crown is decided on (round_results.challenger_head_to_heads):
 The boss itself has no rows: when the crown was taken the old boss holds 2nd and is paid the base share, and 3rd's rows are
 its head-to-heads against that old boss.
 
+Each row says whether its task is an Affine task (affine_tasks.is_affine_task). On each Affine task the miner with the best
+score on it among the miners other than the boss (round_results.task_top_scorers; a tie goes to the better place) has its
+row marked ``affine_top_scorer``: a win on it earns the Affine task prize. A top scorer in 2nd or 3rd is marked on its place
+row; one outside the top three gets a row of its own for that task, with no place, its head-to-head read by the same
+function as the round's boss comparisons (round_results.round_task_boss_comparisons). A top scorer in 1st gets nothing:
+the prize would come out of its own share. The prize is decided once, by the call that stores a tournament's first rows.
+
 The outcomes are computed once, when the tournament completes, and stored (tournament_boss_head_to_heads); the weight setter
 and the auditors read the stored rows, so a completed tournament pays the same whatever the crown code later becomes. Only a
 tournament that plays the round plan has rows. A tournament with none pays every place its base share.
 """
 
+from collections.abc import Collection
+from typing import NamedTuple
+
 from core.logging import get_logger
 from validator.db.database import PSQLDB
+from validator.db.sql.tasks import get_task
 from validator.db.sql.tournaments import get_boss_head_to_heads
 from validator.db.sql.tournaments import get_tournament
 from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
 from validator.db.sql.tournaments import store_boss_head_to_heads
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.tournament.affine_tasks import is_affine_task
 from validator.tournament.models import BossHeadToHeadRecord
+from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import TournamentData
+from validator.tournament.models import TournamentRoundData
+from validator.tournament.models import TournamentTask
 from validator.tournament.round_results import boss_round_tasks_played_by
 from validator.tournament.round_results import challenger_head_to_heads
 from validator.tournament.round_results import plays_round_plan
+from validator.tournament.round_results import round_task_boss_comparisons
+from validator.tournament.round_results import task_top_scorers
 
 
 logger = get_logger(__name__)
 
+_FIRST_PLACE = 1
 _SECOND_PLACE = 2
 _THIRD_PLACE = 3
+# Sorts a miner with no place after every placed one.
+_UNPLACED = 4
 
 
-async def _round_number_by_task(tournament_id: str, psql_db: PSQLDB) -> dict[str, int]:
-    round_numbers: dict[str, int] = {}
+class _RoundTask(NamedTuple):
+    """A task of the tournament with the round it belongs to."""
+
+    round_data: TournamentRoundData
+    task: TournamentTask
+
+
+async def _round_tasks(tournament_id: str, psql_db: PSQLDB) -> dict[str, _RoundTask]:
+    round_tasks: dict[str, _RoundTask] = {}
     for round_data in await get_tournament_rounds(tournament_id, psql_db):
         for task in await get_tournament_tasks(round_data.round_id, psql_db):
-            round_numbers[str(task.task_id)] = round_data.round_number
-    return round_numbers
+            round_tasks[str(task.task_id)] = _RoundTask(round_data, task)
+    return round_tasks
+
+
+async def _affine_task_ids(tournament_id: str, task_ids: Collection[str], psql_db: PSQLDB) -> set[str]:
+    """The Affine tasks among ``task_ids``. Never raises: a task whose lookup fails is logged and is not an Affine task."""
+    affine: set[str] = set()
+    for task_id in task_ids:
+        try:
+            if await is_affine_task(task_id, psql_db):
+                affine.add(task_id)
+        except Exception as e:
+            logger.error(
+                f"Tournament {tournament_id}: could not tell whether task {task_id} is an Affine task "
+                f"({type(e).__name__}: {e}); it is stored as not one"
+            )
+    return affine
 
 
 async def _place_records(
-    tournament: TournamentData, hotkey: str, final_position: int, round_numbers: dict[str, int], psql_db: PSQLDB
+    tournament: TournamentData,
+    hotkey: str,
+    final_position: int,
+    round_numbers: dict[str, int],
+    affine_task_ids: set[str],
+    psql_db: PSQLDB,
 ) -> list[BossHeadToHeadRecord]:
-    """The records of one paid place. Never raises: a task that cannot be decided has no record, which is a non-win, and when
-    the head-to-heads cannot be read at all the place has none."""
+    """The records of one paid place, each marked with whether its task is an Affine task. Never raises: a task that
+    cannot be decided has no record, which is a non-win, and when the head-to-heads cannot be read at all the place has
+    none."""
     try:
         boss_round_tasks = (
             await boss_round_tasks_played_by(tournament.tournament_id, hotkey, psql_db)
@@ -85,16 +134,138 @@ async def _place_records(
                 task_id=head_to_head.task_id,
                 round_number=round_number,
                 outcome=head_to_head.outcome,
+                is_affine_task=head_to_head.task_id in affine_task_ids,
             )
         )
     return records
 
 
-async def boss_head_to_head_records(
-    tournament: TournamentData, second_place: str | None, third_place: str | None, psql_db: PSQLDB
+def _pick_top_scorer(top_scorers: list[str], places: dict[str, int]) -> str | None:
+    """The top scorer of a task: of the miners tied on the best score, the one in the better place (a miner with no place
+    after every placed one), then the first in the ranking's order."""
+    if not top_scorers:
+        return None
+    return min(top_scorers, key=lambda hotkey: (places.get(hotkey, _UNPLACED), top_scorers.index(hotkey)))
+
+
+async def _affine_task_top_scorer_record(
+    tournament: TournamentData,
+    task_id: str,
+    round_task: _RoundTask,
+    places: dict[str, int],
+    records: list[BossHeadToHeadRecord],
+    prize_excluded: Collection[str],
+    psql_db: PSQLDB,
+) -> tuple[int | None, BossHeadToHeadRecord] | None:
+    """The record of the top scorer of one Affine task, marked ``affine_top_scorer``, and the index in ``records`` it
+    replaces (None for a record of its own). None when no record is marked: no miner has a valid result, the top scorer is
+    in 1st, or its head-to-head cannot be read."""
+    tournament_id = tournament.tournament_id
+    top_scorers = await task_top_scorers(round_task.task, psql_db, exclude=set(prize_excluded))
+    hotkey = _pick_top_scorer(top_scorers, places)
+    if hotkey is None:
+        logger.info(f"Tournament {tournament_id}: Affine task {task_id} has no top scorer; no Affine task prize")
+        return None
+    position = places.get(hotkey)
+    if len(top_scorers) > 1:
+        logger.info(
+            f"Tournament {tournament_id}: Affine task {task_id} top scorers {top_scorers} tie; {hotkey} has the better place"
+        )
+    if position == _FIRST_PLACE:
+        logger.info(f"Tournament {tournament_id}: Affine task {task_id} top scorer {hotkey} is 1st; the prize changes nothing")
+        return None
+    for index, record in enumerate(records):
+        if record.hotkey == hotkey and record.task_id == task_id:
+            logger.info(
+                f"Tournament {tournament_id}: Affine task {task_id} top scorer is place {position} {hotkey} "
+                f"({record.outcome.value} against the boss)"
+            )
+            return index, record.model_copy(update={"affine_top_scorer": True})
+    if position is not None:
+        logger.error(
+            f"Tournament {tournament_id}: Affine task {task_id} top scorer {hotkey} holds place {position} but has no "
+            f"decided head-to-head on it; no Affine task prize"
+        )
+        return None
+    if round_task.round_data.is_final_round:
+        logger.error(
+            f"Tournament {tournament_id}: Affine task {task_id} is a boss-round task and its top scorer {hotkey} is not the "
+            f"challenger; no Affine task prize"
+        )
+        return None
+    task_object = await get_task(task_id, psql_db)
+    if task_object is None:
+        logger.error(f"Tournament {tournament_id}: Affine task {task_id} is gone; no Affine task prize")
+        return None
+    comparisons = await round_task_boss_comparisons(tournament, task_id, task_object, [hotkey], psql_db)
+    if not comparisons:
+        logger.error(
+            f"Tournament {tournament_id}: Affine task {task_id} top scorer {hotkey} has no decided head-to-head; no Affine "
+            f"task prize"
+        )
+        return None
+    outcome = HeadToHeadOutcome(comparisons[0].outcome)
+    logger.info(
+        f"Tournament {tournament_id}: Affine task {task_id} top scorer is {hotkey}, outside the top three "
+        f"({outcome.value} against the boss)"
+    )
+    return None, BossHeadToHeadRecord(
+        hotkey=hotkey,
+        final_position=None,
+        task_id=task_id,
+        round_number=round_task.round_data.round_number,
+        outcome=outcome,
+        is_affine_task=True,
+        affine_top_scorer=True,
+    )
+
+
+async def _with_affine_top_scorers(
+    tournament: TournamentData,
+    round_tasks: dict[str, _RoundTask],
+    affine_task_ids: set[str],
+    places: dict[str, int],
+    records: list[BossHeadToHeadRecord],
+    prize_excluded: Collection[str],
+    psql_db: PSQLDB,
 ) -> list[BossHeadToHeadRecord]:
-    """The head-to-heads against the boss of the miners in 2nd and 3rd place, from stored results. An empty place and the
-    boss's own placeholder are skipped. Nothing for a tournament that does not play the round plan."""
+    """``records`` with the top scorer of each Affine task marked, on its place record or on a record of its own. Never
+    raises: an Affine task whose top scorer cannot be decided has no prize, and it is logged."""
+    records = list(records)
+    for task_id in sorted(affine_task_ids):
+        try:
+            marked = await _affine_task_top_scorer_record(
+                tournament, task_id, round_tasks[task_id], places, records, prize_excluded, psql_db
+            )
+        except Exception as e:
+            logger.error(
+                f"Tournament {tournament.tournament_id}: top scorer of Affine task {task_id} could not be decided "
+                f"({type(e).__name__}: {e}); no Affine task prize"
+            )
+            continue
+        if marked is None:
+            continue
+        index, record = marked
+        if index is None:
+            records.append(record)
+        else:
+            records[index] = record
+    return records
+
+
+async def boss_head_to_head_records(
+    tournament: TournamentData,
+    second_place: str | None,
+    third_place: str | None,
+    psql_db: PSQLDB,
+    winner: str | None = None,
+    with_affine_prize: bool = True,
+    prize_excluded: Collection[str] = (),
+) -> list[BossHeadToHeadRecord]:
+    """The head-to-heads against the boss of the miners in 2nd and 3rd place, from stored results, and, with
+    ``with_affine_prize``, the top scorer of each Affine task marked (``winner`` is 1st, which never takes the prize;
+    ``prize_excluded`` are miners that may not, such as a disqualified challenger). An empty place and the boss's own
+    placeholder are skipped. Nothing for a tournament that does not play the round plan."""
     if not await plays_round_plan(tournament, psql_db):
         logger.info(f"Tournament {tournament.tournament_id} does not play the round plan; it has no boss head-to-heads")
         return []
@@ -103,33 +274,52 @@ async def boss_head_to_head_records(
         for position, hotkey in ((_SECOND_PLACE, second_place), (_THIRD_PLACE, third_place))
         if hotkey is not None and hotkey != EMISSION_BURN_HOTKEY
     ]
-    if not placed:
+    if not placed and not with_affine_prize:
         return []
-    round_numbers = await _round_number_by_task(tournament.tournament_id, psql_db)
+    round_tasks = await _round_tasks(tournament.tournament_id, psql_db)
+    round_numbers = {task_id: round_task.round_data.round_number for task_id, round_task in round_tasks.items()}
+    affine_task_ids = await _affine_task_ids(tournament.tournament_id, round_tasks, psql_db)
     records: list[BossHeadToHeadRecord] = []
     for position, hotkey in placed:
-        place_records = await _place_records(tournament, hotkey, position, round_numbers, psql_db)
+        place_records = await _place_records(tournament, hotkey, position, round_numbers, affine_task_ids, psql_db)
         wins = sum(1 for record in place_records if record.is_win)
         logger.info(
             f"Tournament {tournament.tournament_id} boss head-to-heads: place {position} {hotkey} won {wins} of "
             f"{len(place_records)}"
         )
         records.extend(place_records)
+    if with_affine_prize and affine_task_ids:
+        places = {
+            hotkey: position
+            for position, hotkey in ((_THIRD_PLACE, third_place), (_SECOND_PLACE, second_place), (_FIRST_PLACE, winner))
+            if hotkey is not None
+        }
+        records = await _with_affine_top_scorers(
+            tournament, round_tasks, affine_task_ids, places, records, prize_excluded, psql_db
+        )
     return records
 
 
 async def record_boss_head_to_heads(
-    tournament_id: str, second_place: str | None, third_place: str | None, psql_db: PSQLDB
+    tournament_id: str,
+    second_place: str | None,
+    third_place: str | None,
+    psql_db: PSQLDB,
+    winner: str | None = None,
+    prize_excluded: Collection[str] = (),
 ) -> None:
     """Store the head-to-heads against the boss of the miners in 2nd and 3rd place, for each place that has none stored yet:
     a place's stored rows are never recomputed, and a place left without rows by an earlier failure is filled by the next
-    call. Never raises: a failure is logged and nothing is stored for the places affected, so they are paid their base
-    shares."""
+    call. The top scorer of each Affine task is marked only by the call that stores the tournament's first rows, so a
+    tournament stored earlier never gains a prize later. ``winner`` (1st) and ``prize_excluded`` as in
+    boss_head_to_head_records. Never raises: a failure is logged and nothing is stored for the places affected, so they
+    are paid their base shares."""
     try:
-        stored = {(record.final_position, record.hotkey) for record in await get_boss_head_to_heads(tournament_id, psql_db)}
-        if (_SECOND_PLACE, second_place) in stored:
+        stored = await get_boss_head_to_heads(tournament_id, psql_db)
+        stored_places = {(record.final_position, record.hotkey) for record in stored}
+        if (_SECOND_PLACE, second_place) in stored_places:
             second_place = None
-        if (_THIRD_PLACE, third_place) in stored:
+        if (_THIRD_PLACE, third_place) in stored_places:
             third_place = None
         if second_place is None and third_place is None and stored:
             logger.info(f"Tournament {tournament_id} already has its boss head-to-heads stored; they are kept")
@@ -138,7 +328,15 @@ async def record_boss_head_to_heads(
         if tournament is None:
             logger.error(f"Tournament {tournament_id} not found; no boss head-to-heads stored")
             return
-        records = await boss_head_to_head_records(tournament, second_place, third_place, psql_db)
+        records = await boss_head_to_head_records(
+            tournament,
+            second_place,
+            third_place,
+            psql_db,
+            winner=winner,
+            with_affine_prize=not stored,
+            prize_excluded=prize_excluded,
+        )
         if records:
             await store_boss_head_to_heads(tournament_id, records, psql_db)
     except Exception as e:

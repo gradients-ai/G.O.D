@@ -731,7 +731,9 @@ async def _complete_without_boss_round(
     # Like a challenger beaten in a boss round, it is out: it must not keep drawing participation weight.
     await eliminate_tournament_participants(tournament.tournament_id, completed_round.round_id, [challenger_hotkey], psql_db)
     await _record_boss_rank_comparisons(tournament.tournament_id, challenger_hotkey, third_place, psql_db)
-    await record_boss_head_to_heads(tournament.tournament_id, challenger_hotkey, third_place, psql_db)
+    await record_boss_head_to_heads(
+        tournament.tournament_id, challenger_hotkey, third_place, psql_db, winner=EMISSION_BURN_HOTKEY
+    )
     await update_tournament_placements(tournament.tournament_id, EMISSION_BURN_HOTKEY, challenger_hotkey, third_place, psql_db)
     await _complete_with_defending_champion(
         tournament,
@@ -1052,8 +1054,16 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
             if winner == EMISSION_BURN_HOTKEY and plays_plan:
                 await _record_boss_rank_comparisons(tournament.tournament_id, second_place, third_place, psql_db)
             if plays_plan:
-                # Crown taken or kept: the head-to-heads against the boss that set the bonus of places 2 and 3.
-                await record_boss_head_to_heads(tournament.tournament_id, second_place, third_place, psql_db)
+                # Crown taken or kept: the head-to-heads against the boss that set the bonus of places 2 and 3, and the
+                # Affine task prize. A disqualified challenger holds no place and never takes the prize.
+                await record_boss_head_to_heads(
+                    tournament.tournament_id,
+                    second_place,
+                    third_place,
+                    psql_db,
+                    winner=winner,
+                    prize_excluded=[challenger.hotkey] if integrity.disqualified else [],
+                )
 
             await update_tournament_placements(
                 tournament.tournament_id,

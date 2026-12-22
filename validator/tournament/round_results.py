@@ -2548,6 +2548,22 @@ async def round_task_eligible(
     return set(eligible)
 
 
+async def task_top_scorers(task: TournamentTask, psql_db: PSQLDB, exclude: set[str] | None = None) -> list[str]:
+    """The miners other than the boss with the best score on one task: first in the order the round ranking puts the
+    task's entries (_small_tournament_standings on that task alone, as round_task_eligible ranks a round's own task), with
+    exactly equal scores sharing a rank, so every miner tied on the best score is returned, best first in that order.
+    Miners in ``exclude`` are passed over. None when no miner has a valid result on the task."""
+    standings = [
+        standing
+        for standing in await _small_tournament_standings([task], psql_db, share_tied_ranks=True)
+        if not standing.has_error and standing.hotkey not in (exclude or set())
+    ]
+    if not standings:
+        return []
+    best = min(standing.average_rank for standing in standings)
+    return [standing.hotkey for standing in standings if standing.average_rank == best]
+
+
 async def planned_round_ordered_hotkeys(
     completed_round: TournamentRoundData,
     round_tasks: list[TournamentTask],
