@@ -8,6 +8,9 @@ a malformed response are refused before anything is stored, with a rate-limited 
 (storing the task or its record, the model-size lookup) holds with the same alert, deduplicated per build and kind of
 failure; a build locked out by prep failures gets one alert of its own; a task created after a hold says so. A failed
 alert send never stops creation, and no presigned url ever reaches a log line, an alert or an error.
+
+Tests run unpinned (AFFINE_GRPO_PINNED_BUILD_ID None) unless they pin a build: a pinned build is asked for by id, any
+other build in the answer is refused, and it is never stale or refused for its age.
 """
 
 import logging
@@ -98,6 +101,11 @@ def _alerts(monkeypatch):
     send = AsyncMock()
     monkeypatch.setattr(scheduler, "send_to_discord", send)
     return send
+
+
+@pytest.fixture(autouse=True)
+def _unpinned(monkeypatch):
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", None)
 
 
 def _config() -> MagicMock:
@@ -364,14 +372,15 @@ async def test_a_build_whose_tasks_keep_failing_prep_is_refused_with_a_lockout_a
         with pytest.raises(ValueError, match="failed prep"):
             await _single_attempt()(_config())
 
-    assert failures.await_args.args[0] == 17
+    assert failures.await_args.args[:2] == (17, synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS)
     add_task.assert_not_called()
     # One alert for the lockout, standing for the first hold alert; the retries send nothing more.
     _alerts.assert_awaited_once()
     message = _alerts.await_args.kwargs["message"]
     assert "build 17" in message and DS in message and "LOCKED OUT" in message
-    assert f"{synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} tasks created from it failed prep" in message
-    assert "Round 3 is HOLDING" in message and "newer Affine build" in message
+    window = synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS
+    assert f"{synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} tasks created from it in the last {window} days" in message
+    assert "Round 3 is HOLDING" in message and f"over {window} days old" in message
 
     # The hold reminder repeats on its own interval; the lockout alert does not.
     past = datetime.now(timezone.utc) - timedelta(hours=synth_cst.AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS + 0.1)
@@ -546,3 +555,62 @@ async def test_the_round_task_hold_is_alerted_once_by_the_creator_only(monkeypat
         await task_creator.create_text_round_grpo_task("tourn", "tourn_round_003", _config())
 
     seed_alert.assert_not_awaited()
+
+
+# ---- a pinned build ----
+
+
+async def test_a_pinned_build_is_asked_for_by_id(monkeypatch):
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", 17)
+    ccs, add_task = _patch(monkeypatch, _response())
+
+    await scheduler.create_affine_grpo_task(MagicMock())
+
+    assert ccs.await_args.args[0] == service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT
+    assert ccs.await_args.kwargs["params"] == {"build_id": 17}
+    assert add_task.call_args[0][0].ds == DS
+
+
+async def test_unpinned_asks_for_the_latest_build(monkeypatch):
+    ccs, _ = _patch(monkeypatch, _response())
+    await scheduler.create_affine_grpo_task(MagicMock())
+    assert ccs.await_args.kwargs["params"] is None
+
+
+async def test_a_pinned_build_is_never_stale_or_refused_for_its_age(monkeypatch, _alerts):
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", 17)
+    days = synth_cst.AFFINE_GRPO_MAX_STALE_DAYS + 6
+    _, add_task = _patch(monkeypatch, _response(built_hours_ago=days * 24 + 50, checked_hours_ago=days * 24))
+    record = AsyncMock()
+    monkeypatch.setattr(scheduler, "record_affine_grpo_task_build", record)
+
+    await scheduler.create_affine_grpo_task(_config())
+
+    add_task.assert_awaited_once()
+    stored = record.await_args.args[0]
+    assert stored.build_id == 17 and stored.stale is False and stored.check_age_hours > days * 24 - 1
+    _alerts.assert_not_awaited()
+
+
+async def test_a_pinned_build_still_needs_the_size_floors(monkeypatch):
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", 17)
+    _, add_task = _patch(monkeypatch, _response(n_test=synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS - 1))
+    with pytest.raises(ValueError, match="eligible test prompts"):
+        await _single_attempt()(_config())
+    add_task.assert_not_called()
+
+
+async def test_a_different_build_than_the_pinned_one_is_refused(monkeypatch, _alerts):
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", 8)
+    _, add_task = _patch(monkeypatch, _response())  # answers build 17
+
+    with pytest.raises(ValueError, match="answered build 17 for pinned Affine GRPO build 8"):
+        await _single_attempt()(_config())
+
+    add_task.assert_not_called()
+    message = _alerts.await_args.kwargs["message"]
+    assert "HOLDING" in message and "build 8 (pinned)" in message and "secret" not in message
+
+
+def test_the_prep_failure_window_is_shorter_than_a_week():
+    assert 0 < synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS < 7

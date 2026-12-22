@@ -46,8 +46,8 @@ async def get_affine_grpo_task_build(task_id: UUID, psql_db: PSQLDB) -> AffineGr
     return AffineGrpoTaskBuild.model_validate(dict(row)) if row is not None else None
 
 
-async def count_affine_grpo_build_prep_failures(build_id: int, psql_db: PSQLDB) -> int:
-    """How many tasks created from this build failed prep (PREP_TASK_FAILURE)."""
+async def count_affine_grpo_build_prep_failures(build_id: int, window_days: int, psql_db: PSQLDB) -> int:
+    """How many tasks created from this build in the last ``window_days`` days failed prep (PREP_TASK_FAILURE)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         return await connection.fetchval(
@@ -56,7 +56,9 @@ async def count_affine_grpo_build_prep_failures(build_id: int, psql_db: PSQLDB) 
             FROM {cst.AFFINE_GRPO_TASK_BUILDS_TABLE} b
             JOIN {cst.TASKS_TABLE} t ON t.{cst.TASK_ID} = b.{cst.TASK_ID}
             WHERE b.{cst.AFFINE_GRPO_BUILD_ID} = $1 AND t.{cst.STATUS} = $2
+              AND t.{cst.CREATED_AT} > NOW() - make_interval(days => $3)
             """,
             build_id,
             TaskStatus.PREP_TASK_FAILURE.value,
+            window_days,
         )
