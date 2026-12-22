@@ -307,7 +307,7 @@ class TournamentFinalScorePublic(PublicModel):
 
 class BossHeadToHeadPublic(PublicModel):
     hotkey: str
-    # 2 or 3; on a row stored only for the Affine task prize, the miner's place, None outside the top three.
+    # 2 or 3; None on a row stored only for the Affine task prize (always a miner outside the top three).
     final_position: int | None = None
     task_id: str
     round_number: int

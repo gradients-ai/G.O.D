@@ -30,14 +30,16 @@ asks for it (``decide_affine_prize``; the completion path does, the backfill too
 So 2nd never holds an Affine row whose top scorer was left undecided. To keep it, the deciding call stores nothing at all
 when it cannot decide: when telling whether a task is an Affine task fails, or, on a tournament with an Affine task, when
 the head-to-heads of a place or the top scorer of an Affine task cannot be read. It logs an error and the next call decides
-everything; at completion there is no next call (tournament_manager calls once, before the placements set the re-entry
-guard), so the tournament's rows wait for ops/tools/tournament/backfill_boss_head_to_heads.py with its opt-in flag.
+everything. At completion there is no next call (tournament_manager calls once, before the placements set the re-entry
+guard), so the call itself tries AFFINE_PRIZE_ATTEMPTS times; when all fail it alerts Discord and the tournament's rows wait
+for ops/tools/tournament/backfill_boss_head_to_heads.py with its opt-in flag.
 
 The outcomes are computed once, when the tournament completes, and stored (tournament_boss_head_to_heads); the weight setter
 and the auditors read the stored rows, so a completed tournament pays the same whatever the crown code later becomes. Only a
 tournament that plays the round plan has rows. A tournament with none pays every place its base share.
 """
 
+import asyncio
 from collections.abc import Collection
 from typing import NamedTuple
 
@@ -56,6 +58,7 @@ from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentTask
+from validator.tournament.notifications import send_to_discord
 from validator.tournament.round_results import boss_round_tasks_played_by
 from validator.tournament.round_results import challenger_head_to_heads
 from validator.tournament.round_results import plays_round_plan
@@ -70,6 +73,10 @@ _SECOND_PLACE = 2
 _THIRD_PLACE = 3
 # Sorts a miner with no place after every placed one.
 _UNPLACED = 4
+
+# The deciding call is made this many times in all when the Affine task prize cannot be decided, this many seconds apart.
+AFFINE_PRIZE_ATTEMPTS = 3
+AFFINE_PRIZE_RETRY_SECONDS = 5
 
 
 class _RoundTask(NamedTuple):
@@ -324,6 +331,59 @@ async def boss_head_to_head_records(
     return records
 
 
+async def _record_once(
+    tournament_id: str,
+    second_place: str | None,
+    third_place: str | None,
+    psql_db: PSQLDB,
+    winner: str | None,
+    prize_excluded: Collection[str],
+    decide_affine_prize: bool,
+) -> None:
+    """One attempt of record_boss_head_to_heads. Raises AffinePrizeUndecided (nothing stored) and any other failure."""
+    stored = await get_boss_head_to_heads(tournament_id, psql_db)
+    stored_places = {(record.final_position, record.hotkey) for record in stored}
+    if (_SECOND_PLACE, second_place) in stored_places:
+        second_place = None
+    if (_THIRD_PLACE, third_place) in stored_places:
+        third_place = None
+    if second_place is None and third_place is None and stored:
+        logger.info(f"Tournament {tournament_id} already has its boss head-to-heads stored; they are kept")
+        return
+    tournament = await get_tournament(tournament_id, psql_db)
+    if tournament is None:
+        logger.error(f"Tournament {tournament_id} not found; no boss head-to-heads stored")
+        return
+    records = await boss_head_to_head_records(
+        tournament,
+        second_place,
+        third_place,
+        psql_db,
+        winner=winner,
+        with_affine_prize=decide_affine_prize and not stored,
+        prize_excluded=prize_excluded,
+    )
+    if records:
+        await store_boss_head_to_heads(tournament_id, records, psql_db)
+
+
+async def _alert_affine_prize_undecided(tournament_id: str, error: AffinePrizeUndecided, discord_url: str | None) -> None:
+    """Tell the operators the prize was left undecided and how to decide it. Never raises."""
+    if not discord_url:
+        return
+    try:
+        await send_to_discord(
+            discord_url,
+            f"Affine task prize not decided\n"
+            f"Tournament: {tournament_id}\n"
+            f"Error: {error}\n"
+            f"No boss head-to-heads are stored, so 2nd and 3rd are paid their base shares until it is decided. Run:\n"
+            f"`python -m ops.tools.tournament.backfill_boss_head_to_heads {tournament_id} --decide-affine-prize --apply`",
+        )
+    except Exception as e:
+        logger.error(f"Tournament {tournament_id}: failed to send the Affine task prize alert ({type(e).__name__}: {e})")
+
+
 async def record_boss_head_to_heads(
     tournament_id: str,
     second_place: str | None,
@@ -332,47 +392,37 @@ async def record_boss_head_to_heads(
     winner: str | None = None,
     prize_excluded: Collection[str] = (),
     decide_affine_prize: bool = True,
+    discord_url: str | None = None,
 ) -> None:
     """Store the head-to-heads against the boss of the miners in 2nd and 3rd place, for each place that has none stored yet:
     a place's stored rows are never recomputed, and a place left without rows by an earlier failure is filled by the next
     call. The Affine task prize is decided only by the call that stores the tournament's first rows, and only with
     ``decide_affine_prize``; every other call stores both flags False, so a tournament stored earlier never gains a prize
     later (the module's invariant). ``winner`` (1st) and ``prize_excluded`` as in boss_head_to_head_records. Never raises:
-    a failure is logged and nothing is stored for the places affected, so they are paid their base shares; when the prize
-    cannot be decided nothing is stored for the tournament, so the next call decides everything."""
-    try:
-        stored = await get_boss_head_to_heads(tournament_id, psql_db)
-        stored_places = {(record.final_position, record.hotkey) for record in stored}
-        if (_SECOND_PLACE, second_place) in stored_places:
-            second_place = None
-        if (_THIRD_PLACE, third_place) in stored_places:
-            third_place = None
-        if second_place is None and third_place is None and stored:
-            logger.info(f"Tournament {tournament_id} already has its boss head-to-heads stored; they are kept")
+    a failure is logged and nothing is stored for the places affected, so they are paid their base shares. When the prize
+    cannot be decided nothing is stored for the tournament; the attempt is made AFFINE_PRIZE_ATTEMPTS times in all,
+    AFFINE_PRIZE_RETRY_SECONDS apart, and when every attempt fails an alert goes to ``discord_url`` naming the command
+    that decides it."""
+    for attempt in range(1, AFFINE_PRIZE_ATTEMPTS + 1):
+        try:
+            await _record_once(tournament_id, second_place, third_place, psql_db, winner, prize_excluded, decide_affine_prize)
             return
-        tournament = await get_tournament(tournament_id, psql_db)
-        if tournament is None:
-            logger.error(f"Tournament {tournament_id} not found; no boss head-to-heads stored")
+        except AffinePrizeUndecided as e:
+            logger.error(
+                f"Tournament {tournament_id}: the Affine task prize cannot be decided ({e}), attempt {attempt} of "
+                f"{AFFINE_PRIZE_ATTEMPTS}; no boss head-to-heads are stored for it"
+            )
+            if attempt < AFFINE_PRIZE_ATTEMPTS:
+                await asyncio.sleep(AFFINE_PRIZE_RETRY_SECONDS)
+                continue
+            logger.error(
+                f"Tournament {tournament_id}: the Affine task prize is left undecided; run "
+                f"python -m ops.tools.tournament.backfill_boss_head_to_heads {tournament_id} --decide-affine-prize --apply"
+            )
+            await _alert_affine_prize_undecided(tournament_id, e, discord_url)
+        except Exception as e:
+            logger.error(
+                f"Tournament {tournament_id}: boss head-to-heads not stored ({type(e).__name__}: {e}); places 2 and 3 are "
+                f"paid their base shares"
+            )
             return
-        records = await boss_head_to_head_records(
-            tournament,
-            second_place,
-            third_place,
-            psql_db,
-            winner=winner,
-            with_affine_prize=decide_affine_prize and not stored,
-            prize_excluded=prize_excluded,
-        )
-        if records:
-            await store_boss_head_to_heads(tournament_id, records, psql_db)
-    except AffinePrizeUndecided as e:
-        logger.error(
-            f"Tournament {tournament_id}: the Affine task prize cannot be decided ({e}); no boss head-to-heads are stored "
-            f"for it, so the next call decides everything (at completion there is none: run "
-            f"ops/tools/tournament/backfill_boss_head_to_heads.py --decide-affine-prize)"
-        )
-    except Exception as e:
-        logger.error(
-            f"Tournament {tournament_id}: boss head-to-heads not stored ({type(e).__name__}: {e}); places 2 and 3 are paid "
-            f"their base shares"
-        )

@@ -53,6 +53,11 @@ def _no_affine_task(monkeypatch):
     monkeypatch.setattr(bh, "is_affine_task", AsyncMock(return_value=False))
 
 
+@pytest.fixture(autouse=True)
+def _no_retry_pause(monkeypatch):
+    monkeypatch.setattr(bh, "AFFINE_PRIZE_RETRY_SECONDS", 0)
+
+
 def _rounds(boss_round: bool = True) -> list[TournamentRoundData]:
     rounds = [
         TournamentRoundData(round_id=f"r{n}", tournament_id=TID, round_number=n, round_type=RoundType.GROUP)
@@ -398,7 +403,7 @@ class TestCompletionRecordsTheHeadToHeads:
 
         assert cup.placements == [(image_crown.TID, BOSS, image_crown.CONTENDER, image_crown.RUNNER_UP)]
         cup.recorded.assert_awaited_once_with(
-            image_crown.TID, image_crown.CONTENDER, image_crown.RUNNER_UP, None, winner=BOSS, prize_excluded=[]
+            image_crown.TID, image_crown.CONTENDER, image_crown.RUNNER_UP, None, winner=BOSS, prize_excluded=[], discord_url=None
         )
 
     async def test_the_challenger_took_the_crown(self, cup):
@@ -408,7 +413,13 @@ class TestCompletionRecordsTheHeadToHeads:
 
         assert cup.placements == [(image_crown.TID, image_crown.CONTENDER, BOSS, image_crown.RUNNER_UP)]
         cup.recorded.assert_awaited_once_with(
-            image_crown.TID, BOSS, image_crown.RUNNER_UP, None, winner=image_crown.CONTENDER, prize_excluded=[]
+            image_crown.TID,
+            BOSS,
+            image_crown.RUNNER_UP,
+            None,
+            winner=image_crown.CONTENDER,
+            prize_excluded=[],
+            discord_url=None,
         )
 
     async def test_the_early_stop_after_round_three(self, cup):
@@ -417,7 +428,11 @@ class TestCompletionRecordsTheHeadToHeads:
         await cup.advance(cup.round_three)
 
         assert cup.placements == [(image_crown.TID, BOSS, image_crown.CONTENDER, image_crown.RUNNER_UP)]
-        cup.recorded.assert_awaited_once_with(image_crown.TID, image_crown.CONTENDER, image_crown.RUNNER_UP, None, winner=BOSS)
+        cup.recorded.assert_awaited_once_with(
+            image_crown.TID, image_crown.CONTENDER, image_crown.RUNNER_UP, None, winner=BOSS, discord_url=None
+        )
+        # Without a boss round the boss keeps the crown: the burn hotkey is 1st and never takes the Affine task prize.
+        assert cup.recorded.await_args.kwargs["winner"] == EMISSION_BURN_HOTKEY
 
     async def test_a_tournament_without_the_round_plan_records_nothing(self, monkeypatch):
         cup = image_crown.Cup(monkeypatch, planned=False)
@@ -733,4 +748,72 @@ class TestCompletionExcludesADisqualifiedChallenger:
 
         (call,) = cup.recorded.await_args_list
         assert call.args[:2] == (image_crown.TID, image_crown.RUNNER_UP)
-        assert call.kwargs == {"winner": BOSS, "prize_excluded": [image_crown.CONTENDER]}
+        assert call.kwargs == {"winner": BOSS, "prize_excluded": [image_crown.CONTENDER], "discord_url": None}
+
+
+class TestAnUndecidedPrizeIsRetriedThenAlerted:
+    """Completion calls once: the deciding attempt is made AFFINE_PRIZE_ATTEMPTS times, then the operators are alerted."""
+
+    @pytest.fixture
+    def alert(self, monkeypatch):
+        alert = AsyncMock()
+        monkeypatch.setattr(bh, "send_to_discord", alert)
+        return alert
+
+    async def test_two_failures_then_success_stores_the_rows_without_an_alert(self, monkeypatch, alert):
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
+        stored = Stored(monkeypatch)
+        attempts = {"failed": 0}
+
+        async def flaky(task_id, _db):
+            if attempts["failed"] < 2:
+                attempts["failed"] += 1
+                raise RuntimeError("connection reset")
+            return task_id == AFFINE
+
+        monkeypatch.setattr(bh, "is_affine_task", AsyncMock(side_effect=flaky))
+        sleep = AsyncMock()
+        monkeypatch.setattr(bh.asyncio, "sleep", sleep)
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS, discord_url="https://hook")
+
+        assert stored.stores == 1 and len(stored.rows) == 10 and _top_scorers(stored) == [(CHALLENGER, 2)]
+        assert sleep.await_count == 2 and sleep.await_args.args == (0,)
+        alert.assert_not_awaited()
+
+    async def test_three_failures_store_nothing_and_alert_once(self, monkeypatch, alert):
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
+        stored = Stored(monkeypatch)
+        lookup = AsyncMock(side_effect=RuntimeError("connection reset"))
+        monkeypatch.setattr(bh, "is_affine_task", lookup)
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS, discord_url="https://hook")
+
+        assert stored.rows == [] and stored.stores == 0
+        assert lookup.await_count == bh.AFFINE_PRIZE_ATTEMPTS == 3
+        alert.assert_awaited_once()
+        url, message = alert.await_args.args
+        assert url == "https://hook" and TID in message
+        assert f"python -m ops.tools.tournament.backfill_boss_head_to_heads {TID} --decide-affine-prize --apply" in message
+
+    async def test_no_discord_url_sends_nothing(self, monkeypatch, alert):
+        await _quant(monkeypatch, [WIN] * 7)
+        Stored(monkeypatch)
+        monkeypatch.setattr(bh, "is_affine_task", AsyncMock(side_effect=RuntimeError("connection reset")))
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, None, None, winner=BOSS)
+
+        alert.assert_not_awaited()
+
+    async def test_an_alert_that_fails_is_swallowed(self, monkeypatch, alert):
+        await _quant(monkeypatch, [WIN] * 7)
+        stored = Stored(monkeypatch)
+        monkeypatch.setattr(bh, "is_affine_task", AsyncMock(side_effect=RuntimeError("connection reset")))
+        alert.side_effect = RuntimeError("discord down")
+
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, None, None, winner=BOSS, discord_url="https://hook")
+
+        alert.assert_awaited_once()
+        assert stored.stores == 0

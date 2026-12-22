@@ -518,13 +518,14 @@ class BossHeadToHeadRecord(BaseModel):
     ``is_affine_task``: the task is an Affine task (affine_tasks.is_affine_task), decided when the record is written.
     ``affine_top_scorer``: this miner has the best score on that Affine task among the miners other than the boss. A
     ``win`` on such a record earns the Affine task prize (scoring.tournaments.pool_split), whatever place the miner
-    holds other than 1st, on top of any place share. The top scorer outside 2nd and 3rd has a record of its own for that
-    task alone, with ``final_position`` None when it holds no place. Both flags are False on records written before the
-    flags existed and on records written after the tournament's prize was decided (boss_head_to_heads.py)."""
+    holds other than 1st, on top of any place share. A top scorer in 2nd or 3rd is marked on its place record; one outside
+    the top three has a record of its own for that task alone, with ``final_position`` None. Both flags are False on
+    records written before the flags existed and on records written after the tournament's prize was decided
+    (boss_head_to_heads.py)."""
 
     hotkey: str
-    # The place the record was written for: 2, 3, or, on a record written only for the Affine task prize, the miner's
-    # place (None outside the top three).
+    # The place the record was written for: 2 or 3; None on a record written only for the Affine task prize (always a
+    # miner outside the top three).
     final_position: int | None
     task_id: str
     round_number: int

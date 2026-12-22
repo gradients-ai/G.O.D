@@ -237,3 +237,51 @@ async def test_a_tournament_that_ended_after_round_three_excludes_nobody(monkeyp
     monkeypatch.setattr(backfill, "get_tournament_rounds", AsyncMock(return_value=[]))
 
     assert await backfill.prize_excluded(tool.tournament, None) == []
+
+
+@pytest.mark.asyncio
+async def test_the_opt_in_without_tournament_ids_exits_and_changes_nothing(monkeypatch, capsys):
+    from unittest.mock import AsyncMock
+
+    latest = AsyncMock()
+    monkeypatch.setattr(backfill, "get_latest_completed_tournament", latest)
+
+    with pytest.raises(SystemExit) as exited:
+        await _run(monkeypatch, ["--apply", "--decide-affine-prize"], {})
+
+    assert exited.value.code != 0
+    assert "--decide-affine-prize needs explicit tournament ids" in capsys.readouterr().err
+    assert decided == []
+    latest.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply", [False, True])
+async def test_empty_second_and_third_with_the_opt_in_still_decide_the_prize(monkeypatch, apply):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    tool = _Tool(monkeypatch, stored=[])
+    winner_only = AsyncMock(return_value=[SimpleNamespace(hotkey=WINNER, final_position=1)])
+    monkeypatch.setattr(backfill, "get_tournament_participants", winner_only)
+
+    await backfill.backfill_tournament(TID, apply, None, decide_affine_prize=True)
+
+    called = tool.record if apply else tool.records
+    assert called.await_args.args[1:3] == (None, None)
+    assert called.await_args.kwargs["winner"] == WINNER
+
+
+@pytest.mark.asyncio
+async def test_empty_second_and_third_without_the_opt_in_is_nothing_to_backfill(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    tool = _Tool(monkeypatch, stored=[])
+    winner_only = AsyncMock(return_value=[SimpleNamespace(hotkey=WINNER, final_position=1)])
+    monkeypatch.setattr(backfill, "get_tournament_participants", winner_only)
+
+    assert await backfill.backfill_tournament(TID, True, None) is False
+
+    tool.record.assert_not_awaited()
+    tool.records.assert_not_awaited()

@@ -12,7 +12,10 @@ tool decides it as completion does (the Affine tasks flagged, the top scorer of 
 disqualified by the stored boss-round code review excluded), but only for a tournament with no rows at all: a tournament
 that already has rows never gains a prize, and the places it fills get both flags False. Use the flag only for a tournament
 whose completion stored nothing because the prize could not be decided (the validator logs "the Affine task prize cannot
-be decided"), never on a tournament that completed before the prize existed.
+be decided" and sends a Discord alert naming the command), never on a tournament that completed before the prize existed.
+The flag needs explicit tournament ids: without them the tool exits with an error and changes nothing. With it, a
+tournament with no rows is decided even when 2nd and 3rd are both empty, since the prize of a top scorer outside the top
+three is still decidable there.
 
 Usage
 -----
@@ -144,12 +147,12 @@ async def backfill_tournament(tournament_id: str, apply: bool, psql_db: PSQLDB, 
     if stored:
         print(f"  {len(stored)} head-to-head(s) already stored; those places are kept")
         _print_records(stored)
-    if second_place is None and third_place is None:
+    decide = decide_affine_prize and not stored
+    if second_place is None and third_place is None and not decide:
         print("  nothing to backfill")
         return False
 
     excluded: list[str] = []
-    decide = decide_affine_prize and not stored
     if decide_affine_prize and stored:
         print("  rows already stored: the Affine task prize is not decided, new rows get both Affine flags False")
     if decide:
@@ -211,10 +214,12 @@ async def main() -> None:
         action="store_true",
         help=(
             "Decide the Affine task prize as completion does, for a tournament with no rows at all (default: every row "
-            "stored has both Affine flags False)."
+            "stored has both Affine flags False). Needs explicit tournament ids."
         ),
     )
     args = parser.parse_args()
+    if args.decide_affine_prize and not args.tournament_ids:
+        parser.error("--decide-affine-prize needs explicit tournament ids; nothing was changed")
 
     load_dotenv(".vali.env")
 
