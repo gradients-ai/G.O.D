@@ -571,7 +571,8 @@ class PaidPlaceShare(BaseModel):
     ``bonus_wins``: every win of the place against the boss, Affine tasks included. ``affine_bonus_wins``: how many of
     those were on an Affine task; under a rule with the Affine task prize they earn no win bonus. ``affine_prizes``: the
     Affine task prizes included in ``share``, paid on top of the place share (2nd's maximum does not apply to them). A miner
-    paid only an Affine task prize has its own entry, with ``position`` None when it holds no place."""
+    paid only an Affine task prize has its own entry, with ``position`` None when it holds no place. Who ``share`` is paid
+    to is not resolved: when the place share goes to the boss, the prize part is still paid to the miner."""
 
     position: int | None
     hotkey: str

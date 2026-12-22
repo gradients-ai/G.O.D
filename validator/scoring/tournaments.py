@@ -3,7 +3,6 @@ import itertools
 from collections import defaultdict
 from dataclasses import dataclass
 from dataclasses import field
-from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 
@@ -324,9 +323,6 @@ PLACE_SHARES = PlaceShareRule(
     second_max=cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
     affine_task_prize=cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE,
 )
-# Created at or after EMISSION_SPLIT_EFFECTIVE_FROM but before AFFINE_TASK_PRIZE_EFFECTIVE_FROM: the same place shares,
-# with no Affine task prize.
-PLACE_SHARES_WITHOUT_AFFINE_PRIZE = replace(PLACE_SHARES, affine_task_prize=None)
 LEGACY_PLACE_SHARES = PlaceShareRule(
     paid_ranks=cts.LEGACY_TOURNAMENT_PAID_RANKS,
     second_base=cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE,
@@ -338,29 +334,20 @@ LEGACY_PLACE_SHARES = PlaceShareRule(
 )
 
 
-def _created_at_or_after(created_at: datetime | None, instant: datetime) -> bool:
+def created_under_fixed_split(created_at: datetime | None) -> bool:
+    """Whether a tournament created at ``created_at`` falls under the fixed emission split and its place shares: created at
+    or after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) does not."""
     if created_at is None:
         return False
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
-    return created_at >= instant
-
-
-def created_under_fixed_split(created_at: datetime | None) -> bool:
-    """Whether a tournament created at ``created_at`` falls under the fixed emission split and its place shares: created at
-    or after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) does not."""
-    return _created_at_or_after(created_at, cts.EMISSION_SPLIT_EFFECTIVE_FROM)
+    return created_at >= cts.EMISSION_SPLIT_EFFECTIVE_FROM
 
 
 def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
     """The place shares a tournament is paid for as long as it is paid, decided by when it was created and nothing else:
-    PLACE_SHARES at or after cts.AFFINE_TASK_PRIZE_EFFECTIVE_FROM, PLACE_SHARES_WITHOUT_AFFINE_PRIZE from
-    cts.EMISSION_SPLIT_EFFECTIVE_FROM until then, LEGACY_PLACE_SHARES before it or when unknown."""
-    if not created_under_fixed_split(created_at):
-        return LEGACY_PLACE_SHARES
-    if _created_at_or_after(created_at, cts.AFFINE_TASK_PRIZE_EFFECTIVE_FROM):
-        return PLACE_SHARES
-    return PLACE_SHARES_WITHOUT_AFFINE_PRIZE
+    PLACE_SHARES at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown."""
+    return PLACE_SHARES if created_under_fixed_split(created_at) else LEGACY_PLACE_SHARES
 
 
 def _place_bonus_share(base: float, win_bonus: float, maximum: float, wins: int, affine_wins: int, rule: PlaceShareRule) -> float:
@@ -648,17 +635,6 @@ def _positions_paid_to_boss(tournament_data: TournamentResultsWithWinners) -> se
         return set()
 
 
-def _affine_prize_recipient(
-    hotkey: str, position: int | None, paid_ranks: int, shares_to_boss: set[int], champion: str | None
-) -> str | None:
-    """Who is paid the Affine task prize won by ``hotkey`` in ``position``: the miner itself, or the champion when that
-    paid place has its share sent to the boss (_positions_paid_to_boss). A place that is not paid has no share to send."""
-    redirected = position is not None and position <= paid_ranks and position in shares_to_boss
-    # Awaiting a team decision: a redirected contender's prize goes with its place share to the boss. To pay it to the
-    # miner instead, return hotkey here.
-    return champion if redirected else hotkey
-
-
 def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | None) -> dict[str, float]:
     """Pay emissions only to the two boss-round finalists.
 
@@ -669,10 +645,9 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
     With final_positions, each paid place gets its place_share: the base share plus the bonus for
     the wins against the boss stored for the miner holding it (place_bonus_wins). A paid place
     whose stored boss rank comparison sends its share to the boss (_positions_paid_to_boss) adds
-    that place's whole share, bonus included, to the champion, exactly as the boss's own rank-1
+    that place's place share, bonus included, to the champion, exactly as the boss's own rank-1
     weight is paid; the per-type fractions still sum to 1. An Affine task prize (pool_split.prizes) is paid to its miner on
-    top of any place share and comes out of 1st's share; the prize of a contender whose place share goes to the boss goes
-    with it (_affine_prize_recipient).
+    top of any place share and comes out of 1st's share, also when that miner's place share goes to the boss.
     """
     if not tournament_data:
         return {}
@@ -700,13 +675,10 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
             if not resolved:
                 continue
             weights[resolved] = weights.get(resolved, 0.0) + place_share(paid_ranks, position, bonus_wins, rule)
-        # Each Affine task prize is paid on top of the place shares; pool_split took it out of 1st's share.
+        # Each Affine task prize is paid to its miner on top of the place shares, even when its place share went to the
+        # boss above; pool_split took it out of 1st's share.
         for hotkey, share in split.prizes.items():
-            recipient = _affine_prize_recipient(
-                hotkey, tournament_data.final_positions.get(hotkey), paid_ranks, shares_to_boss, champion
-            )
-            if recipient:
-                weights[recipient] = weights.get(recipient, 0.0) + share
+            weights[hotkey] = weights.get(hotkey, 0.0) + share
         return weights
 
     final_round = next((round_result for round_result in tournament_data.rounds if round_result.is_final_round), None)

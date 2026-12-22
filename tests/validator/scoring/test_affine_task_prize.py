@@ -12,7 +12,6 @@ import validator.scoring.constants as cts
 from validator.scoring.tournaments import _QUANT_PLACEMENT_OVERRIDES
 from validator.scoring.tournaments import LEGACY_PLACE_SHARES
 from validator.scoring.tournaments import PLACE_SHARES
-from validator.scoring.tournaments import PLACE_SHARES_WITHOUT_AFFINE_PRIZE
 from validator.scoring.tournaments import get_boss_round_pair_weights
 from validator.scoring.tournaments import get_quant_tournament_weights_from_data
 from validator.scoring.tournaments import paid_place_shares
@@ -41,10 +40,9 @@ WIN = HeadToHeadOutcome.WIN
 BEYOND = HeadToHeadOutcome.BEYOND
 SMALLER = HeadToHeadOutcome.WITHIN_SMALLER
 
-# Created on or after AFFINE_TASK_PRIZE_EFFECTIVE_FROM: PLACE_SHARES, which has the prize.
+# Created on or after EMISSION_SPLIT_EFFECTIVE_FROM: PLACE_SHARES, which has the prize.
 NEW = datetime(2026, 12, 28, tzinfo=timezone.utc)
-# Created on or after EMISSION_SPLIT_EFFECTIVE_FROM but before it: the same place shares with no prize.
-BEFORE_PRIZE = datetime(2026, 12, 21, tzinfo=timezone.utc)
+EARLIEST = datetime(2026, 12, 21, tzinfo=timezone.utc)
 # Created before it: LEGACY_PLACE_SHARES, which has none.
 OLD = datetime(2026, 12, 14, tzinfo=timezone.utc)
 
@@ -114,23 +112,11 @@ class TestTheConstant:
 
     def test_only_the_new_place_shares_pay_it(self):
         assert PLACE_SHARES.affine_task_prize == cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE
-        assert PLACE_SHARES_WITHOUT_AFFINE_PRIZE.affine_task_prize is None
         assert LEGACY_PLACE_SHARES.affine_task_prize is None
 
-    @pytest.mark.parametrize(
-        "created_at, rule",
-        [
-            (datetime(2026, 12, 28, tzinfo=timezone.utc), PLACE_SHARES),
-            (datetime(2026, 12, 28), PLACE_SHARES),  # naive is UTC
-            (datetime(2026, 12, 27, 23, 59, tzinfo=timezone.utc), PLACE_SHARES_WITHOUT_AFFINE_PRIZE),
-            (datetime(2026, 12, 21, tzinfo=timezone.utc), PLACE_SHARES_WITHOUT_AFFINE_PRIZE),
-            (datetime(2026, 12, 20, 23, 59, tzinfo=timezone.utc), LEGACY_PLACE_SHARES),
-            (None, LEGACY_PLACE_SHARES),
-        ],
-    )
-    def test_paid_from_the_28_december_tournaments(self, created_at, rule):
-        assert cts.AFFINE_TASK_PRIZE_EFFECTIVE_FROM == datetime(2026, 12, 28, tzinfo=timezone.utc)
-        assert place_share_rule(created_at) is rule
+    def test_there_is_no_date_gate_for_the_prize(self):
+        # The prize is decided at completion and stored on the rows; every tournament under PLACE_SHARES can pay it.
+        assert place_share_rule(EARLIEST) is PLACE_SHARES and place_share_rule(NEW) is PLACE_SHARES
 
 
 class TestSecondPlace:
@@ -296,15 +282,19 @@ class TestAPlaceRedirectedToTheBoss:
 
         assert weights == pytest.approx({CHAMPION: 0.90, THIRD: 0.10})
 
-    def test_seconds_own_prize_goes_with_its_share_to_the_boss(self):
-        # Today's behaviour, awaiting a team decision (validator/scoring/tournaments.py _affine_prize_recipient): when 2nd's
-        # share is redirected to the boss, the prize 2nd won goes with it.
+    def test_seconds_own_prize_stays_with_it_when_its_place_share_goes_to_the_boss(self):
         comparison = BossRankComparison(hotkey=SECOND, final_position=2, share_to_boss=True)
         records = _ordinary(SECOND, 2, 1) + [_affine(SECOND, 2)]
+        data = _kept(records, boss_rank_comparisons=[comparison])
 
-        weights = _weights(_kept(records, boss_rank_comparisons=[comparison]))
+        weights = _weights(data)
 
-        assert weights == pytest.approx({CHAMPION: 1.0})
+        # 2nd's place share (5% + one win) goes to the boss; its prize is still paid to it.
+        assert weights == pytest.approx({CHAMPION: 0.80 + 0.10, SECOND: 0.10})
+        # The place shares list 2nd's whole share (place share plus prize) under it; who is paid what is not resolved there.
+        places = paid_place_shares(TournamentType.TEXT, data)
+        assert [(p.position, p.hotkey, p.affine_prizes) for p in places] == [(1, BOSS, 0), (2, SECOND, 1)]
+        assert [p.share for p in places] == pytest.approx([0.80, 0.20])
 
     def test_a_comparison_for_an_unpaid_third_place_does_not_move_its_prize(self):
         comparison = BossRankComparison(hotkey=THIRD, final_position=3, share_to_boss=True)
@@ -332,11 +322,15 @@ class TestNothingChangesWithoutTheFlags:
         second = min(0.05 + 0.05 * wins, 0.25)
         assert weights == pytest.approx({CHAMPION: 1.0 - second, SECOND: second})
 
-    def test_a_tournament_created_before_28_december_pays_an_affine_win_as_any_win_and_no_prize(self):
-        records = _ordinary(SECOND, 2, 1) + [_affine(SECOND, 2), _affine(OUTSIDER, None)]
+    def test_unflagged_rows_on_an_affine_task_pay_its_win_as_an_ordinary_win(self):
+        # A tournament under PLACE_SHARES whose rows were stored before the prize existed (21 December): the Affine task's
+        # row holds both flags False, so 2nd's win on it adds 5 points like any other and nobody gets a prize.
+        unflagged = _affine(SECOND, 2).model_copy(update={"is_affine_task": False, "affine_top_scorer": False})
+        records = _ordinary(SECOND, 2, 1) + [unflagged]
 
-        weights = _weights(_kept(records, created_at=BEFORE_PRIZE))
+        weights = _weights(_kept(records, created_at=EARLIEST))
 
+        assert place_share_rule(EARLIEST) is PLACE_SHARES
         assert weights == pytest.approx({CHAMPION: 0.85, SECOND: 0.15})
 
     def test_the_legacy_rule_pays_an_affine_win_as_any_win_and_no_prize(self):

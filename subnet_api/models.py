@@ -324,7 +324,9 @@ class PaidPlaceSharePublic(PublicModel):
     # None for a miner outside the top three paid only an Affine task prize.
     position: int | None = None
     hotkey: str
-    # The miner's whole share of the tournament's pool: its place share plus any Affine task prize.
+    # The miner's whole share of the tournament's pool: its place share plus any Affine task prize. Who it is paid to is
+    # not resolved here: when the place share goes to the boss (the per-contender rule), the prize part is still paid to
+    # the miner.
     share: float
     # Wins against the boss of this place, Affine tasks included.
     bonus_wins: int = 0

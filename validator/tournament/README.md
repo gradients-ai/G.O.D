@@ -216,7 +216,7 @@ The miner in 2nd place is paid a base share plus a bonus for each task it won he
 - A task that cannot be decided, such as an image task with missing evaluation data, has no stored outcome and earns nothing.
 - A tournament that does not play the round plan has no stored outcomes and pays the base shares. So does a tournament in `_QUANT_PLACEMENT_OVERRIDES`.
 
-The Affine task prize applies from the Monday 28 December tournaments; tournaments created before 28 December are paid as before ([scoring](../scoring/README.md)). The prize is decided once, when the tournament completes, and stored with its head-to-heads: each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build; the Affine compression task counts from its first tournament, added there by its own change). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the prize.
+The Affine task prize applies from the Monday 28 December tournaments; tournaments created before 28 December are paid as before, because their rows were stored before the prize existed and hold both flags false ([scoring](../scoring/README.md)). There is no date in code. The prize is decided once, when the tournament completes, and stored with its head-to-heads: each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build; the Affine compression task counts from its first tournament, added there by its own change). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the prize.
 
 - The best score is the round ranking's order on that task alone (`task_top_scorers` in `round_results.py`). A tie goes to the miner in the better place.
 - A top scorer in 2nd or 3rd is marked on its place row. One outside the top three gets a row of its own, with no place, its outcome read by `round_task_boss_comparisons`. A top scorer in 1st gets nothing, and a disqualified challenger never takes the prize.
@@ -231,7 +231,7 @@ The outcomes are computed once at completion and stored in `tournament_boss_head
 
 A contender is a miner in a paid place (2nd or 3rd). When the boss keeps the crown, each contender is compared with the boss on average rank over the rounds of 1-3 that rank both.
 
-- If the boss's average rank is strictly better, that place's whole share, its bonus included, goes to the defending champion's hotkey.
+- If the boss's average rank is strictly better, that place's place share, its bonus included, goes to the defending champion's hotkey. An Affine task prize won by the miner in that place is still paid to the miner.
 - On a tie, or if the contender ranks better, the contender is paid.
 
 It is decided per contender. If the boss outranks the 3rd-place contender and not the 2nd, 2nd is paid and 3rd's share goes to the defending champion.

@@ -423,13 +423,13 @@ A win is the win of the [crown rule](../validator/tournament/README.md#seven-hea
 | 2nd won 4 tasks, 3rd won the Affine task with the best score on it | 65% | 25% | 3rd: 10% |
 
 - When the challenger takes the crown, the old boss holds 2nd and is paid the base 5%.
-- A share that goes to the defending champion under the average-rank comparison above goes whole, bonus included, and so does the Affine task prize of the miner in that place.
+- When a place's share goes to the defending champion under the average-rank comparison above, the place share with its bonuses goes to the boss; the Affine task prize is still paid to the miner.
 - A tournament with one paid place pays it the whole share.
 - A tournament that did not play rounds 1-3 against the boss pays the base shares.
 
 A tournament's place split is decided by the day it was created and stays with it for as long as it is paid.
 
-The head-to-head results are stored when the tournament completes, and the stored results set the shares for as long as the tournament is paid. `GET /tournament/{tournament_id}/details` returns them in `boss_head_to_heads`, with each place's share in `place_shares`. A row on an Affine task has `is_affine_task`, and the row of the miner with the best score on it has `affine_top_scorer`. A paid place's `share` includes its miner's prize, with `affine_prizes` 1. A prize won outside the paid places has its own entry in `place_shares`, with `position` null when the miner finished outside the top three.
+The head-to-head results are stored when the tournament completes, and the stored results set the shares for as long as the tournament is paid. `GET /tournament/{tournament_id}/details` returns them in `boss_head_to_heads`, with each place's share in `place_shares`. A row on an Affine task has `is_affine_task`, and the row of the miner with the best score on it has `affine_top_scorer`. A paid place's `share` includes its miner's prize, with `affine_prizes` 1; when that place's share goes to the defending champion, `share` is still listed under the miner, and the prize part of it is the part paid to the miner. A prize won outside the paid places has its own entry in `place_shares`, with `position` null when the miner finished outside the top three.
 
 Source: [`pool_split`](../validator/scoring/tournaments.py), [`place_share_rule`](../validator/scoring/tournaments.py), [`boss_head_to_heads.py`](../validator/tournament/boss_head_to_heads.py).
 
