@@ -932,7 +932,7 @@ async def create_new_task_of_same_type(task: RawTask, config: Config, max_num_pr
         return await recreate_chained_quant_task(config, task)
 
     if task.task_type == TaskType.GRPOTASK and getattr(task, "model_id", None) == t_cst.AFFINE_GRPO_MODEL_ID:
-        # The Affine GRPO task is the fixed model on the latest build, never a draw: redrawing a GRPO model under
+        # The Affine GRPO task is the fixed model on the latest (or pinned) build, never a draw: redrawing a GRPO model under
         # PREFERENCE_TASK_MAX_SIZE_B would replace it with a different kind of task.
         return await create_affine_grpo_task(config)
 
@@ -1421,7 +1421,9 @@ async def replace_tournament_task(
         elif is_quant_task:
             new_task = await create_new_task_of_same_type(original_task_obj, config)
         elif boss_trains_with_round:
-            logger.info("Replacing the GRPO task of a seeded text round with the GRPO task again (fixed model, latest build)")
+            logger.info(
+                "Replacing the GRPO task of a seeded text round with the GRPO task again (fixed model, latest or pinned build)"
+            )
             new_task = await create_affine_grpo_task(config)
         elif is_seeded_text_round_task:
             round_number = next(

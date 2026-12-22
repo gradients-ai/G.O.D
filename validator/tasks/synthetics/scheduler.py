@@ -8,6 +8,7 @@ from typing import Any
 from typing import AsyncGenerator
 from uuid import UUID
 
+import httpx
 from bittensor_wallet.keypair import Keypair
 
 import validator.infrastructure.service_constants as service_cst
@@ -51,6 +52,7 @@ from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
+from validator.tasks.datasets.affine_grpo_data import BUILD_GONE_STATUS_CODES
 from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
 from validator.tasks.details import retry_network_with_backoff
@@ -909,6 +911,7 @@ async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, co
     if not _AFFINE_GRPO_HOLD_LAST_ALERTED:
         return
     _AFFINE_GRPO_HOLD_LAST_ALERTED.clear()
+    _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED.discard(build.build_id)
     message = (
         f"Affine GRPO task created again: task {task.task_id} from build {build.build_id} ({build.ds}); "
         f"its round is no longer holding."
@@ -942,7 +945,15 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     try:
         pinned_build_id = synth_cst.AFFINE_GRPO_PINNED_BUILD_ID
         params = {"build_id": pinned_build_id} if pinned_build_id is not None else None
-        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair, params=params)
+        try:
+            response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair, params=params)
+        except httpx.HTTPStatusError as e:
+            if pinned_build_id is not None and e.response.status_code in BUILD_GONE_STATUS_CODES:
+                raise ValueError(
+                    f"pinned Affine GRPO build {pinned_build_id} is gone from the content service "
+                    f"(HTTP {e.response.status_code}); restore it there or change AFFINE_GRPO_PINNED_BUILD_ID"
+                ) from None
+            raise
         build = parse_affine_grpo_build(response)
         if pinned_build_id is not None and build.build_id != pinned_build_id:
             raise ValueError(
@@ -955,8 +966,8 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
         )
         if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
             refusal = ValueError(
-                f"{prep_failures} tasks created from Affine GRPO build {build.build_id} failed prep; a new task from it "
-                f"in the last {synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS} days; a new task from it would be the same "
+                f"{prep_failures} tasks created from Affine GRPO build {build.build_id} in the last "
+                f"{synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS} days failed prep; a new task from it would be the same "
                 f"task, so it waits until they age out or a newer build is used"
             )
             await _alert_affine_grpo_build_locked_out(build, prep_failures, refusal, config)

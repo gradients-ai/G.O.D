@@ -614,3 +614,18 @@ async def test_a_different_build_than_the_pinned_one_is_refused(monkeypatch, _al
 
 def test_the_prep_failure_window_is_shorter_than_a_week():
     assert 0 < synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS < 7
+
+
+@pytest.mark.parametrize("status", [404, 410])
+async def test_a_pinned_build_that_is_gone_holds_with_a_clear_refusal(monkeypatch, _alerts, status):
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", 8)
+    _, add_task = _patch(monkeypatch, _response())
+    request = httpx.Request("GET", service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT)
+    gone = httpx.HTTPStatusError("gone", request=request, response=httpx.Response(status, request=request))
+    monkeypatch.setattr(scheduler, "call_content_service", AsyncMock(side_effect=gone))
+
+    with pytest.raises(ValueError, match=f"pinned Affine GRPO build 8 is gone from the content service \\(HTTP {status}\\)"):
+        await _single_attempt()(_config())
+
+    add_task.assert_not_called()
+    assert "HOLDING" in _alerts.await_args.kwargs["message"]

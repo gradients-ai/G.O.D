@@ -124,10 +124,9 @@ MAX_NUM_REWARD_FUNCTIONS = 4
 # the data stays fixed while Affine publishes nothing new (frozen at build 8, affine-grpo:r000286:b104:build8, on
 # 2026-12-22 after Affine finished their 8B run). A pinned build is not checked for staleness. None uses the latest build.
 AFFINE_GRPO_PINNED_BUILD_ID: int | None = 8
-# A build the content service has confirmed as the newest possible (its
-# checked_at) within this many hours is fresh. built_at may be older: the service rebuilds only when Affine publishes a
-# new batch or draws a newer round. The service's worker checks every hour, so 6 h is several missed runs in a row: an
-# Affine or worker outage, not one slow run.
+# Unpinned: a build the content service has confirmed as the newest possible (its checked_at) within this many hours is
+# fresh. built_at may be older: the service rebuilds only when Affine publishes a new batch or draws a newer round. The
+# service's worker checks every hour, so 6 h is several missed runs in a row: an Affine or worker outage, not one slow run.
 AFFINE_GRPO_MAX_CHECK_AGE_HOURS = 6
 # A build checked longer ago is stale but still used, with an alert, up to this age: an Affine outage keeps the last
 # good build served, and its train file and test pool still exclude each other, so a stale build is a valid task. Past
