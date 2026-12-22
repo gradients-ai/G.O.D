@@ -360,7 +360,7 @@ Every loss is compared with the reference, the bf16 input model scored on the sa
 | Held-out split | the held-out split of the text task whose model you compress: `min(10% of rows, 1,000)` |
 | Held-out split, continuous-model tasks | up to 1,000 rows sampled from the given test split |
 | Tokenisation | once, with the input model's tokenizer, so every entry and the reference see identical token ids |
-| Scored tokens, chat rows | the tokens the text eval scores ([`axolotl_chat_labels`](../validator/evaluation/axolotl_chat_labels.py)): each assistant turn's content, plus the eos when it directly follows. The template's turn end and an empty `<think>` block are not scored when the eos is `<|endoftext|>` |
+| Scored tokens, chat rows | exactly the tokens the text eval scores, axolotl's `chat_template` rule ([`axolotl_chat_labels`](../validator/evaluation/axolotl_chat_labels.py)): each assistant turn's content, plus the first eos when it is at most 3 tokens after it. On a tokenizer whose eos is `<|endoftext|>` the turn end `<|im_end|>` and the last turn's empty `<think>` block are not scored. On templates that decorate only the last assistant turn (Qwen3), each earlier assistant turn's span is shifted by the decoration's length, as in the text eval |
 | Loss | mean over examples of each example's mean token loss |
 | Long examples | over 4,096 tokens, or at or over the model's context length, are dropped, not truncated |
 

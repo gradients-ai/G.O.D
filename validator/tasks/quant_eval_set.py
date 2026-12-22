@@ -159,6 +159,8 @@ def tokenize_chat(
         labelled = label_conversation(chat_tokenizer, turns, trained_role(role_map))
     except Exception:  # noqa: BLE001 - the template rejecting the row (system turn on gemma, None content, ...)
         return SkipReason.RENDER
+    if not labelled.input_ids:
+        return SkipReason.EMPTY  # the template rendered nothing (e.g. only roles it does not know)
     return QuantEvalExample(input_ids=labelled.input_ids, labels=labelled.labels)
 
 

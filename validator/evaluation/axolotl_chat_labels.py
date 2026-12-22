@@ -26,6 +26,10 @@ Known quirks kept on purpose, because the text eval has them too:
 * content that starts or ends with the same tokens as "[[dummy_message]]" (for example "[[...]]") loses those tokens
   from its span;
 * a turn whose span is not found still runs the eos search from index -1, as axolotl does.
+
+Not ported, because compression prep never passes them: message keys other than role and content (axolotl hands
+`reasoning_content`, `tool_calls` and other keys the template reads to the template), a `tools` column,
+`drop_system_message`, and list content (axolotl joins the parts; here the row is skipped as empty).
 """
 
 import json

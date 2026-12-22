@@ -58,7 +58,9 @@ def main() -> int:
                 continue
             row = json.loads(line)
             rows += 1
-            expected = strategy.tokenize_prompt(dict(row))
+            # As a batch of one, the path the text eval's dataset map takes.
+            batch = strategy.tokenize_prompt({key: [value] for key, value in row.items()})
+            expected = {key: values[0] for key, values in batch.items()}
             got = tokenize_chat(ours, dict(row), dataset_type)
             if isinstance(got, SkipReason):
                 if len(mismatches) < MAX_REPORTED:

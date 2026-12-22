@@ -13,7 +13,7 @@ Python and shell tools for operators, grouped by domain. Run Python tools from t
 | `god_monitor/` | Read-only tournament monitoring CLI with an interactive menu. |
 | `incoming_changes/` | Validates `docs/incoming_changes.yaml` and marks entries shipped. |
 | `observability/` | Log shipping smoke test. |
-| `quant/` | Freeform publication tools (`reconcile_freeform_publications.py`, `verify_freeform_release.py`) and `chat_label_parity.py`, which checks compression chat labels against axolotl's (run where axolotl is installed; usage in its docstring). |
+| `quant/` | Freeform publication tools (`reconcile_freeform_publications.py`, `verify_freeform_release.py`) and `chat_label_parity.py`. |
 | `scoring/` | Scoring and weight calculation inspection. |
 | `simulations/` | Scoring and training-hours simulations. |
 | `tasks/` | Task preparation probe. |
@@ -48,3 +48,9 @@ python -m ops.tools.quant.reconcile_freeform_publications --publish-decoded --to
 
 - [Freeform publications](../../validator/tournament/README.md#freeform-publications): what is published and when.
 - [Evaluations and manual tools](../../docs/developer.md#evaluations-and-manual-tools): manual evaluation commands.
+
+`quant/chat_label_parity.py` checks compression chat labels against the text eval's own axolotl labelling, row by row. Run it where axolotl is installed (the text evaluator image), from the repo root. It reads raw chat rows (JSONL, dataset columns) and a tokenizer from Hugging Face, writes nothing, prints the number of identical rows and the first mismatches, and exits 1 on any mismatch.
+
+```bash
+python -m ops.tools.quant.chat_label_parity --rows rows.jsonl --tokenizer Qwen/Qwen3-8B-Base [--chat-template tokenizer_default]
+```

@@ -11,7 +11,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `basilica.py` | Basilica backend: deploys an evaluator, polls its result, retries and cleans up. |
 | `basilica_deployments.py` | Deployment health checks, deletion and the runner source a deployment starts. |
 | `axolotl_chat_labels.py` | Compression chat labels: a port of the axolotl `chat_template` labelling the text eval uses. Pydantic only. |
-| `chat_labels.py` | The earlier chat labelling rule (every assistant turn through its turn end) and the role mapping. Standard library and pydantic only. |
+| `chat_labels.py` | The chat labelling rule copied verbatim into the miner repos (`scripts/chat_labels.py`), and the chat role mapping. Standard library and pydantic only. |
 | `chat_templates.py` | Chat template resolution by name, and the tokenizer adapter for `chat_labels` and `axolotl_chat_labels`. |
 | `common.py` | Shared text evaluation helpers: model and tokenizer loading, parameter counts. Re-exports the eval-set fingerprint. |
 | `constants.py` | Evaluation constants: GPU SKUs, engine settings, deployment timings and container env. |
