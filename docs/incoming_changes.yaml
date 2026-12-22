@@ -637,23 +637,24 @@ changes:
     shipped_on: null
 
   - id: affine-win-bonus
-    title: Double bonus for beating the boss on the Affine task
+    title: 10-point bonus for winning the Affine task
     summary: >-
-      From the Monday 28 December tournaments, 2nd place earns 10 points instead of 5 for winning an Affine task
-      head-to-head against the boss. This covers the Affine GRPO task in text round 3 and the Affine compression
-      task in the compression boss round, from its first tournament. Every other task still adds 5 points per
-      win, and nothing else about the split changes. Tournaments created before 28 December keep 5 points for
-      every task.
+      From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of
+      that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the
+      crown margin. This covers the Affine GRPO task in text round 3 and the Affine compression task in the
+      compression boss round, from its first tournament. The 10 points come out of 1st place's share. For 2nd
+      place, every other task still adds 5 points per win. Tournaments created before 28 December are paid as
+      before.
     why: >-
-      Affine trains open reasoning models that people actually use, so beating the boss on an Affine task is the
-      result we value most. A larger bonus puts more of the reward on that task.
+      Affine trains open reasoning models that people actually use, so the best result on an Affine task is the
+      one we value most. Paying its winner directly rewards that result wherever the miner finishes.
     areas: [text, compression]
     status: planned
     date: 2026-12-28
     miner_action: >-
-      Nothing has to change in your training script. If you compete for 2nd place, the Affine task now counts
-      double, so it is worth testing and tuning your script on it: the Affine GRPO task in text, and compressing
-      Affine's model in compression.
+      Nothing has to change in your training script. The Affine task now pays its winner directly, so it is worth
+      testing and tuning your script on it: the Affine GRPO task in text, and compressing Affine's model in
+      compression.
     prs: []
     docs: []
     shipped_on: null
