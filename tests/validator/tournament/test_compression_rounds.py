@@ -766,7 +766,7 @@ class _Db:
 
 _SCHEMA = """
 DROP TABLE IF EXISTS tournaments, tournament_rounds, tournament_seed_tasks, quant_tasks, tournament_tasks, quant_task_sources;
-CREATE TABLE tournaments (tournament_id text PRIMARY KEY, status text);
+CREATE TABLE tournaments (tournament_id text PRIMARY KEY, status text, winner_hotkey text);
 CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, tournament_id text, round_number int, status text);
 CREATE TABLE tournament_seed_tasks (
     tournament_id text, role text, attempt int, task_id uuid, status text, attached_round_id text
@@ -826,8 +826,14 @@ async def test_seed_hiding_rule_per_role_before_and_after_the_deciding_round(clu
         await set_round(3, "completed")
         boss_round_seeds = {str(task_id) for role, task_id in ids.items() if role not in INPUT_SEED_ROLES}
         assert await _hidden(connection, every) == boss_round_seeds
+        # The boss round completed with no winner recorded (it can still go back to pending): nothing more is released.
+        await set_round(4, "completed")
+        assert await _hidden(connection, every) == boss_round_seeds
+        # The winner is recorded while the tournament is still active: everything is released.
+        await connection.execute("UPDATE tournaments SET winner_hotkey = 'w'")
+        assert await _hidden(connection, every) == set()
         # Tournament completed: everything is released.
-        await connection.execute("UPDATE tournaments SET status = 'completed'")
+        await connection.execute("UPDATE tournaments SET status = 'completed', winner_hotkey = NULL")
         assert await _hidden(connection, every) == set()
         # Cancelled releases too.
         await connection.execute("UPDATE tournaments SET status = 'cancelled'")

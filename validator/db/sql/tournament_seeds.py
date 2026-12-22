@@ -328,27 +328,40 @@ async def is_seeded_text_tournament(tournament_id: str, psql_db: PSQLDB) -> bool
     return bool(await get_seed_task_history(tournament_id, psql_db))
 
 
+def _tournament_undecided_sql(alias: str) -> str:
+    """SQL for a tournament that may still play on its data: no winner recorded, and neither completed nor cancelled.
+
+    The winner is recorded once the boss round is resolved. Round statuses do not tell this: every round is completed
+    between two rounds, and a completed boss round can go back to pending.
+    """
+    return (
+        f"(COALESCE({alias}.{cst.WINNER_HOTKEY}, '') = '' AND {alias}.{cst.TOURNAMENT_STATUS} "
+        f"NOT IN ('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}'))"
+    )
+
+
 def _text_seed_hidden_condition() -> str:
     """The hidden-or-not condition for the text seed roles (replaces the generic tournament release and role arms).
 
     A quant task chained on a text seed is trained and scored on the text task's own data and test split, so what hides the
     text task is the quant tournament that uses it, not only the text round that attaches it:
       * the text seed task is hidden while no round has attached it (unless its text tournament is over), and while any
-        live quant_task_sources row names it as its source and that quant tournament is not completed or cancelled;
-      * a quant task chained on it (via_quant_task) is hidden until its own quant tournament (owner status: its source row,
-        else its own seed row, else its tournament_tasks row; with none of them, the text tournament) is completed or
-        cancelled. The text round's completion releases nothing.
+        live quant_task_sources row names it as its source and that quant tournament is not over;
+      * a quant task chained on it (via_quant_task) is hidden until its own quant tournament (its source row, else its
+        own seed row, else its tournament_tasks row; with none of them, the text tournament) is over. The text round's
+        completion releases nothing.
+    A tournament is over once it has a winner, or is completed or cancelled (_tournament_undecided_sql).
     """
-    over = f"('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}')"
     roles = ", ".join(f"'{role.value}'" for role in sorted(TEXT_SEED_ROLES, key=lambda role: role.value))
     return (
         f"h.{cst.SEED_ROLE} IN ({roles}) THEN "
-        f"CASE WHEN h.via_quant_task THEN COALESCE(o.{cst.TOURNAMENT_STATUS}, t.{cst.TOURNAMENT_STATUS}) NOT IN {over} "
-        f"ELSE (h.{cst.SEED_ATTACHED_ROUND_ID} IS NULL AND t.{cst.TOURNAMENT_STATUS} NOT IN {over}) OR EXISTS ("
+        f"CASE WHEN h.via_quant_task THEN CASE WHEN o.{cst.TOURNAMENT_ID} IS NOT NULL "
+        f"THEN {_tournament_undecided_sql('o')} ELSE {_tournament_undecided_sql('t')} END "
+        f"ELSE (h.{cst.SEED_ATTACHED_ROUND_ID} IS NULL AND {_tournament_undecided_sql('t')}) OR EXISTS ("
         f"SELECT 1 FROM {cst.QUANT_TASK_SOURCES_TABLE} qs "
         f"JOIN {cst.TOURNAMENTS_TABLE} qt_t ON qt_t.{cst.TOURNAMENT_ID} = qs.{cst.QUANT_TOURNAMENT_ID} "
         f"WHERE qs.{cst.QUANT_SOURCE_TASK_ID} = h.{cst.TASK_ID} AND NOT qs.{cst.QUANT_SOURCE_SUPERSEDED} "
-        f"AND qt_t.{cst.TOURNAMENT_STATUS} NOT IN {over}) END"
+        f"AND {_tournament_undecided_sql('qt_t')}) END"
     )
 
 
@@ -357,10 +370,11 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
 
     A seed task, and a miner round's task chained on it (it carries the seed's split), stays hidden until the last round
     using the seed completes: input_small until round 2 of its tournament, input_large until round 3, a boss-round seed
-    (the boss round's input and its two compressions) until the tournament. A completed or cancelled tournament releases
-    all of its seeds, except the text seed roles, which follow _text_seed_hidden_condition: a text seed is hidden until a
-    round attaches it and while a live quant task source of a running quant tournament names it; a quant task chained on it
-    is hidden until its own quant tournament is completed or cancelled. Other tasks are never returned.
+    (the boss round's input and its two compressions) until the tournament is over: it has a winner, or is completed or
+    cancelled. A tournament that is over releases all of its seeds, except the text seed roles, which follow
+    _text_seed_hidden_condition: a text seed is hidden until a round attaches it and while a live quant task source of a
+    running quant tournament names it; a quant task chained on it is hidden until its own quant tournament is over.
+    Other tasks are never returned.
     """
     if not task_ids:
         return set()
@@ -396,7 +410,7 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
             JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = h.{cst.TOURNAMENT_ID}
             LEFT JOIN {cst.TOURNAMENTS_TABLE} o ON o.{cst.TOURNAMENT_ID} = h.owner_tournament_id
             WHERE CASE WHEN {_text_seed_hidden_condition()}
-                ELSE t.{cst.TOURNAMENT_STATUS} NOT IN ('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}')
+                ELSE {_tournament_undecided_sql('t')}
                   AND CASE h.{cst.SEED_ROLE} {releasing_round_cases} ELSE TRUE END
             END
             """,
