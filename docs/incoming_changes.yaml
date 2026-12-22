@@ -635,3 +635,25 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: affine-win-bonus
+    title: Double bonus for beating the boss on the Affine task
+    summary: >-
+      From the Monday 28 December tournaments, 2nd place earns 10 points instead of 5 for winning an Affine task
+      head-to-head against the boss. This covers the Affine GRPO task in text round 3 and the Affine compression
+      task in the compression boss round, from its first tournament. Every other task still adds 5 points per
+      win, and nothing else about the split changes. Tournaments created before 28 December keep 5 points for
+      every task.
+    why: >-
+      Affine trains open reasoning models that people actually use, so beating the boss on an Affine task is the
+      result we value most. A larger bonus puts more of the reward on that task.
+    areas: [text, compression]
+    status: planned
+    date: 2026-12-28
+    miner_action: >-
+      Nothing has to change in your training script. If you compete for 2nd place, the Affine task now counts
+      double, so it is worth testing and tuning your script on it: the Affine GRPO task in text, and compressing
+      Affine's model in compression.
+    prs: []
+    docs: []
+    shipped_on: null
