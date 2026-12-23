@@ -15,7 +15,7 @@ On this page: [What miners do](#what-miners-do) Â· [Tournaments](#tournaments) Â
 
 ## What miners do
 
-Miners submit code. You publish a GitHub repository, pin a commit, and run a small miner service that tells the validator which repository to use. The validator's trainers, its GPU machines, build and run it, and the output is ranked against the other miners'.
+Miners submit code. You publish a GitHub repository, pin a commit, and run a small miner service that tells the validator which repository to use. The validator builds your image on its build server, its GPU machines (the trainers) run it, and the output is ranked against the other miners'.
 
 What you need:
 
@@ -93,6 +93,8 @@ Each file is compared line by line with this repository's `LICENSE.md` and `NOTI
 ## How your code runs
 
 Your image is built once, before your first task: when the tournament starts, from your pinned commit, on the validator's build server, with the repository root as build context. Each Dockerfile your guide names is built when present. Every task of yours in the tournament runs that exact image.
+
+The build server has no GPU. No `RUN` step can access one: a step that needs a GPU (`nvidia-smi`, a check that a GPU kernel library is usable, compiling kernels for the detected GPU) fails the build, or quietly builds a CPU-only result. CUDA base images, CUDA wheels and toolkits are fine. Check GPU things when your training starts, in the container, where the task's GPUs are.
 
 For each task the trainer does this:
 
