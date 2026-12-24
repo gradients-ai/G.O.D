@@ -147,7 +147,7 @@ The file is one JSON document ([`QuantCalibrationSet`](../core/models/quant_mode
 | `task_id`, `eval_set_fingerprint` | identity of the set |
 | `reference_model`, `reference_loss`, `reference_sku` | the model scored, its mean loss over the set, and the GPU type |
 | `examples[].input_ids` | token ids |
-| `examples[].labels` | same length, `-100` where masked |
+| `examples[].labels` | same length, `-100` where masked; set as on the scored set (see [Evaluation](#evaluation)) |
 | `examples[].reference_loss` | the reference's loss on that example; `null` for a row with no supervised token |
 
 At least 250 rows are carved, at most 1,000 and at most 10% of train, aiming at about 50,000 supervised tokens. Over-long rows and rows equal to a scored example are then dropped ([`validator/tasks/datasets/constants.py`](../validator/tasks/datasets/constants.py), [`validator/tasks/requests.py`](../validator/tasks/requests.py)).
@@ -412,6 +412,7 @@ Every loss is compared with the reference, the bf16 input model scored on the sa
 | Held-out split | the held-out split of the text task whose model you compress: `min(10% of rows, 1,000)` |
 | Held-out split, continuous-model tasks | up to 1,000 rows sampled from the given test split |
 | Tokenisation | once, with the input model's tokenizer, so every entry and the reference see identical token ids |
+| Scored tokens, chat rows | exactly the tokens the text eval scores, axolotl's `chat_template` rule ([`axolotl_chat_labels`](../validator/evaluation/axolotl_chat_labels.py)): each assistant turn's content, plus the first eos when it is at most 3 tokens after it. On a tokenizer whose eos is `<|endoftext|>` the turn end `<|im_end|>` and the last turn's empty `<think>` block are not scored. On templates that decorate only the last assistant turn (Qwen3), each earlier assistant turn's span is shifted by the decoration's length, as in the text eval |
 | Loss | mean over examples of each example's mean token loss |
 | Long examples | over 4,096 tokens, or at or over the model's context length, are dropped, not truncated |
 

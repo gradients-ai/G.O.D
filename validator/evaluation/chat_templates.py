@@ -1,4 +1,4 @@
-"""Chat template resolution and the transformers adapter for the chat labelling rule.
+"""Chat template resolution and the transformers adapter for the chat labelling rules.
 
 Template names mean what they meant in the axolotl-based eval: `tokenizer_default` (also when the task has no name) is
 the tokenizer's own template, `chatml` is the ChatML template axolotl bundled (copied byte-identical into
@@ -64,7 +64,8 @@ def resolve_chat_template(name: str | None, tokenizer: PreTrainedTokenizerBase) 
 
 
 class HfChatTokenizer:
-    """`chat_labels.ChatTokenizer` over a transformers tokenizer and a resolved template string."""
+    """`chat_labels.ChatTokenizer` and `axolotl_chat_labels.AxolotlChatTokenizer` over a transformers tokenizer and a
+    resolved template string."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, chat_template: str):
         if not getattr(tokenizer, "is_fast", False):
@@ -81,6 +82,23 @@ class HfChatTokenizer:
             add_generation_prompt=add_generation_prompt,
             chat_template=self.chat_template,
         )
+
+    @property
+    def eos_token_id(self) -> int | None:
+        return self.tokenizer.eos_token_id
+
+    def encode_chat(self, messages: list[dict], real_last_index: int | None = None) -> list[int]:
+        # As axolotl's ChatTemplatePrompter.build_prompt renders: real_last_index reaches the template only when truthy.
+        extra = {"real_last_index": real_last_index} if real_last_index else {}
+        ids = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=False,
+            chat_template=self.chat_template,
+            **extra,
+        )
+        return [int(token) for token in ids]
 
     def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         encoded = self.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
