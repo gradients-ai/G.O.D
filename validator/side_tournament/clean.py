@@ -1,0 +1,87 @@
+"""Parsing, cleaning and filtering of a miner's answers file and of the train rows the script gets."""
+
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+
+
+MAX_ANSWERS_BYTES = 500 * 1024 * 1024
+BASE64_BLOB_MIN_CHARS = 200
+HEX_BLOB_MIN_CHARS = 200
+
+_BASE64_BLOB = re.compile(rf"[A-Za-z0-9+/=]{{{BASE64_BLOB_MIN_CHARS},}}")
+_HEX_BLOB = re.compile(rf"[0-9a-fA-F]{{{HEX_BLOB_MIN_CHARS},}}")
+_ZERO_WIDTH = {"​", "‌", "‍", "‎", "‏", "⁠", "⁡", "⁢", "⁣", "⁤", "﻿", "­"}
+_KEEP = {"\n", "\t"}
+
+
+class AnswersFormatError(ValueError):
+    """The answers file is too large or not a JSON list of {"id", "completion"} objects."""
+
+
+@dataclass
+class CleanReport:
+    rows_submitted: int = 0
+    dropped_invalid_schema: int = 0
+    dropped_unknown_id: int = 0
+    dropped_duplicate_id: int = 0
+    dropped_pool: int = 0
+    dropped_blob: int = 0
+    cleaned: int = 0
+
+
+def parse_answers(raw_bytes: bytes, max_bytes: int = MAX_ANSWERS_BYTES) -> list:
+    """Enforce the byte cap and that the file is a JSON list. Row schema is checked per row by clean_answers."""
+    if len(raw_bytes) > max_bytes:
+        raise AnswersFormatError(f"answers file is {len(raw_bytes)} bytes, over the cap of {max_bytes}")
+    try:
+        data = json.loads(raw_bytes)
+    except (ValueError, RecursionError) as e:
+        raise AnswersFormatError(f"answers file is not valid JSON: {e}") from e
+    if not isinstance(data, list):
+        raise AnswersFormatError("answers file must be a JSON list")
+    return data
+
+
+def strip_hidden_chars(text: str) -> str:
+    """Remove zero-width and control characters, keeping newline and tab."""
+    return "".join(ch for ch in text if ch in _KEEP or (ch not in _ZERO_WIDTH and unicodedata.category(ch) not in ("Cc", "Cf")))
+
+
+def has_blob(text: str) -> bool:
+    return bool(_BASE64_BLOB.search(text) or _HEX_BLOB.search(text))
+
+
+def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) -> tuple[list[dict[str, str]], CleanReport]:
+    """One row per id (first kept); drops rows with bad schema, unknown ids, pool ids and blobs."""
+    report = CleanReport(rows_submitted=len(answers))
+    seen: set[str] = set()
+    cleaned: list[dict[str, str]] = []
+    for row in answers:
+        if not (isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("completion"), str)):
+            report.dropped_invalid_schema += 1
+            continue
+        question_id = row["id"]
+        if question_id in pool_ids:
+            report.dropped_pool += 1
+            continue
+        if question_id not in valid_train_ids:
+            report.dropped_unknown_id += 1
+            continue
+        if question_id in seen:
+            report.dropped_duplicate_id += 1
+            continue
+        seen.add(question_id)
+        completion = strip_hidden_chars(row["completion"])
+        if has_blob(completion):
+            report.dropped_blob += 1
+            continue
+        cleaned.append({"id": question_id, "completion": completion})
+    report.cleaned = len(cleaned)
+    return cleaned, report
+
+
+def filter_train_rows(rows: list[dict], pool_ids: set[str]) -> list[dict]:
+    """Drop the drawn pool ids from train rows (rows carry extra.task_id and the gold extra.answer)."""
+    return [row for row in rows if str((row.get("extra") or {}).get("task_id")) not in pool_ids]
