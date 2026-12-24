@@ -22,6 +22,10 @@ async def get_training_repo(task_type: TournamentType) -> TrainingRepoResponse:
         commit_hash="5f161f642cd578b829e72dedd8444a491b9bbca3",
         github_token=None,  # Optional, only if the repository is private. Leave as None if not using a private repository.
         requested_datasets=None,
+        # Affine answers side tournament only: sha256 of your answers JSON (see ops/tools/side_tournament/check_answers.py) and
+        # the URL it can be downloaded from after the deadline. Leave both unset for other tournaments.
+        answers_sha256=os.getenv("MINER_ANSWERS_SHA256") or None,
+        answers_url=os.getenv("MINER_ANSWERS_URL") or None,
     )
 
 

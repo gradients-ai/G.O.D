@@ -315,6 +315,12 @@ class TrainingRepoResponse(BaseModel):
     requested_datasets: list[str] | None = Field(
         default=None, description="Optional list of HuggingFace dataset repo IDs from the whitelist"
     )
+    answers_sha256: str | None = Field(
+        default=None, description="Affine answers side tournament only: sha256 (hex) of the answers JSON the miner commits to"
+    )
+    answers_url: str | None = Field(
+        default=None, description="Affine answers side tournament only: URL the answers file is fetched from after the deadline"
+    )
 
     @field_validator("github_repo")
     @classmethod

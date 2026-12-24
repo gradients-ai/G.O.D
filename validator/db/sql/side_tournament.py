@@ -10,15 +10,21 @@ POOL_SPLITS = ("r1", "r2", "r3", "final", "spare")
 
 
 async def insert_side_submission(
-    tournament_id: str, hotkey: str, repo: str, commit_hash: str, answers_sha256: str, psql_db: PSQLDB
+    tournament_id: str,
+    hotkey: str,
+    repo: str,
+    commit_hash: str,
+    answers_sha256: str,
+    psql_db: PSQLDB,
+    answers_url: str | None = None,
 ) -> bool:
     """Record an entrant's committed hash. False when the entrant already committed (the first commit stands)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         result = await connection.execute(
             f"""
-            INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE} (tournament_id, hotkey, repo, commit_hash, answers_sha256)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE} (tournament_id, hotkey, repo, commit_hash, answers_sha256, answers_url)
+            VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (tournament_id, hotkey) DO NOTHING
             """,
             tournament_id,
@@ -26,8 +32,38 @@ async def insert_side_submission(
             repo,
             commit_hash,
             answers_sha256,
+            answers_url,
         )
         return result.endswith(" 1")
+
+
+async def update_side_submission_url(tournament_id: str, hotkey: str, answers_url: str, psql_db: PSQLDB) -> None:
+    """The url is not bound by the committed hash; let the entrant move the file until it is revealed."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET answers_url = $3
+            WHERE tournament_id = $1 AND hotkey = $2 AND revealed_at IS NULL AND rejected_at IS NULL
+            """,
+            tournament_id,
+            hotkey,
+            answers_url,
+        )
+
+
+async def mark_side_submission_rejected(tournament_id: str, hotkey: str, reason: str, psql_db: PSQLDB) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET rejected_reason = $3, rejected_at = NOW()
+            WHERE tournament_id = $1 AND hotkey = $2
+            """,
+            tournament_id,
+            hotkey,
+            reason[:500],
+        )
 
 
 async def mark_side_submission_revealed(
