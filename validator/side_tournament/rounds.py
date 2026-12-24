@@ -155,8 +155,13 @@ async def create_side_round_task(
     if not starting:
         raise SideRoundError(f"No player can enter side round {round_number} of {tournament_id}: {left_out}")
 
+    if len(pool_builds) != 1:
+        raise SideRoundError(f"{tournament_id}'s pool comes from {len(pool_builds)} Affine builds, not one")
     task = await create_affine_grpo_task(
-        config, hours_to_complete=hours, training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND
+        config,
+        hours_to_complete=hours,
+        training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
+        pinned_build_id=next(iter(pool_builds)),
     )
     task_id = str(task.task_id)
     build = await get_affine_grpo_task_build(task.task_id, psql_db)

@@ -155,6 +155,18 @@ async def call_content_service(endpoint: str, keypair: Keypair, params: dict = N
         return response.json()
 
 
+@retry_http_with_backoff
+async def post_content_service(endpoint: str, keypair: Keypair) -> dict[str, Any]:
+    """A signed POST with no body to the content service (e.g. pinning an Affine GRPO build)."""
+    headers = _get_headers_for_signed_https_request(keypair)
+    async with httpx.AsyncClient(timeout=120) as client:
+        response = await client.post(url=endpoint, headers=headers)
+        if response.status_code != 200:
+            logger.error(f"Error in content service response. Status code: {response.status_code} and response: {response.text}")
+            response.raise_for_status()
+        return response.json()
+
+
 async def call_content_service_fast(
     endpoint: str, keypair: Keypair, params: dict = None
 ) -> dict[str, Any] | list[dict[str, Any]]:

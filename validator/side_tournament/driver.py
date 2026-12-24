@@ -116,8 +116,12 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
     from validator.tasks.datasets.preparation import download_and_load_dataset
     from validator.tasks.models import FileFormat
 
-    params = {"build_id": build_id} if build_id is not None else None
-    response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair, params=params)
+    if build_id is None:
+        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
+    else:
+        response = await call_content_service(
+            service_cst.GET_AFFINE_GRPO_PINNED_DATA_ENDPOINT, config.keypair, params={"build_id": build_id}
+        )
     build = parse_affine_grpo_build(response)
     train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
     test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
@@ -134,6 +138,14 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
                 data = extra if isinstance(extra, dict) else {}
                 candidates[qid] = pool.Candidate(id=qid, prompt=str(prompt), answer=str(data.get("answer", "")))
     return PoolSource(build_id=build.build_id, candidates=list(candidates.values()), train_ids=train_ids)
+
+
+async def pin_build(config: Config, build_id: int) -> None:
+    """Pin the pool's Affine build on the content service so retention keeps it for the round tasks (idempotent). The pin
+    is not released when the tournament ends yet: an operator unpins it (AFFINE_GRPO_UNPIN_ENDPOINT)."""
+    from validator.infrastructure.content_service import post_content_service
+
+    await post_content_service(service_cst.AFFINE_GRPO_PIN_ENDPOINT.format(build_id=build_id), config.keypair)
 
 
 async def read_object(object_key: str) -> bytes:
@@ -218,6 +230,7 @@ async def _draw_pool(run: _Run) -> bool:
     tid = run.tournament_id
     try:
         source = await load_pool_source(run.config, None)
+        await pin_build(run.config, source.build_id)
         seed = pool.derive_seed(pool.make_seed(), tid)
         splits = pool.draw_pool(source.candidates, seed)
     except Exception as e:  # noqa: BLE001 - content service down, too few questions: retried next cycle

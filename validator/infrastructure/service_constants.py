@@ -42,6 +42,11 @@ GET_CONTINUOUS_SFT_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/continuous-sft-data"
 # Latest Affine GRPO build: train and test files (rollouts, SFT traces, gold answers) at fresh presigned URLs per call.
 # Optional `build_id` query param re-reads a specific build.
 GET_AFFINE_GRPO_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/affine-grpo-data"
+# A pinned Affine GRPO build (kept by retention until unpinned), same response as GET_AFFINE_GRPO_DATA_ENDPOINT. Used by the
+# affine answers side tournament, whose pool and round tasks must all come from one build.
+GET_AFFINE_GRPO_PINNED_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/affine-grpo-pinned-data"
+AFFINE_GRPO_PIN_ENDPOINT = CONTENT_BASE_URL + "/affine-grpo-builds/{build_id}/pin"
+AFFINE_GRPO_UNPIN_ENDPOINT = CONTENT_BASE_URL + "/affine-grpo-builds/{build_id}/unpin"
 
 GET_ALL_MODELS_ID = "model_id"
 

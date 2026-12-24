@@ -785,7 +785,7 @@ _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
 _AFFINE_GRPO_HOLD_LAST_ALERTED: dict[tuple[int | None, str], datetime] = {}
 
 
-def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> float:
+def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime, pinned: bool = False) -> float:
     """The build's check age in hours, or ValueError for a build too stale or too small to make a task from.
 
     The check age is from checked_at, the last time the content service confirmed the build as the newest possible. Its
@@ -795,7 +795,8 @@ def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> float:
     """
     check_age = now - _as_utc(build.checked_at)
     check_age_hours = max(check_age.total_seconds(), 0.0) / 3600
-    if check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
+    # A pinned build is frozen on purpose (the side tournament's pool and rounds share it), so its age is never refused.
+    if not pinned and check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
         raise ValueError(
             f"Affine GRPO build {build.build_id} was last checked {check_age_hours / 24:.1f} days ago, "
             f"over the {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS}-day limit"
@@ -913,8 +914,12 @@ async def create_affine_grpo_task(
     config: Config,
     hours_to_complete: float | None = None,
     training_start_point: TrainingStartPoint = TrainingStartPoint.DEFAULT,
+    pinned_build_id: int | None = None,
 ) -> RawTask:
     """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
+
+    pinned_build_id uses that pinned build instead (the affine answers side tournament's rounds): its age is not refused
+    and it is not reported stale.
 
     hours_to_complete overrides the hours sized from the model, and training_start_point is stored on the task as given:
     the affine answers side tournament's round tasks (validator/side_tournament/rounds.py) are 2 h OWN_PREVIOUS_ROUND tasks.
@@ -936,9 +941,18 @@ async def create_affine_grpo_task(
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
     try:
-        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
+        if pinned_build_id is None:
+            response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
+        else:
+            response = await call_content_service(
+                service_cst.GET_AFFINE_GRPO_PINNED_DATA_ENDPOINT, config.keypair, params={"build_id": pinned_build_id}
+            )
         build = parse_affine_grpo_build(response)
-        check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
+        if pinned_build_id is not None and build.build_id != pinned_build_id:
+            raise ValueError(f"content service answered build {build.build_id} for pinned build {pinned_build_id}")
+        check_age_hours = _check_affine_grpo_build(
+            build, current_time.replace(tzinfo=timezone.utc), pinned=pinned_build_id is not None
+        )
         prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
         if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
             refusal = ValueError(
@@ -947,7 +961,7 @@ async def create_affine_grpo_task(
             )
             await _alert_affine_grpo_build_locked_out(build, prep_failures, refusal, config)
             raise refusal
-        stale = check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
+        stale = pinned_build_id is None and check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
         report = build.report
         logger.info(
             f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, "

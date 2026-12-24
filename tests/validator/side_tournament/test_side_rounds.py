@@ -304,7 +304,8 @@ class FakeRoundsDb:
                 raise rounds.RepositoryNotFoundError(f"{repo} missing", response=response)
             return hub[repo]
 
-        async def create_affine_grpo_task(config, hours_to_complete=None, training_start_point=None):
+        async def create_affine_grpo_task(config, hours_to_complete=None, training_start_point=None, pinned_build_id=None):
+            self.pinned_build_id = pinned_build_id
             self.writes.append(("create_task", hours_to_complete, training_start_point))
             return SimpleNamespace(task_id=self.next_task_id)
 

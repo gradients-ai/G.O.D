@@ -249,6 +249,11 @@ def world(monkeypatch):
     monkeypatch.setattr(reveal, "upload_cleaned_answers", fake_upload)
     monkeypatch.setattr(review, "review_side_submissions", fake_review)
     monkeypatch.setattr(driver, "load_pool_source", fake_load)
+
+    async def fake_pin(config, build_id):
+        w.calls.append(f"pin:{build_id}")
+
+    monkeypatch.setattr(driver, "pin_build", fake_pin)
     monkeypatch.setattr(driver, "read_object", fake_read)
     monkeypatch.setattr(driver, "run_embedding_scan_job", fake_embed)
     monkeypatch.setattr(rounds, "create_side_round_task", fake_create)
@@ -322,6 +327,7 @@ async def test_pool_is_drawn_once(world):
     await step(world)
     assert world.pool == first
     assert world.calls.count("load_pool_source") >= 1
+    assert any(c.startswith("pin:") for c in world.calls)
 
 
 async def test_clean_records_drops_and_stores_cleaned_answers(world):
