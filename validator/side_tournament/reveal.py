@@ -76,22 +76,24 @@ async def download_answers(url: str, max_bytes: int = MAX_ANSWERS_BYTES, timeout
     """Stream the file, stopping as soon as it passes the cap. Redirects are not followed."""
     await check_url_is_public(url)
     buffer = bytearray()
+
+    async def fetch() -> None:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(CONNECT_TIMEOUT_SECONDS, read=60.0), follow_redirects=False) as client:
+            async with client.stream("GET", url) as response:
+                if response.status_code != 200:
+                    raise RevealRetry(f"answers_url answered HTTP {response.status_code}")
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > max_bytes:
+                    raise RevealRejected(f"answers file is {declared} bytes, over the cap of {max_bytes}")
+                async for chunk in response.aiter_bytes(CHUNK_BYTES):
+                    buffer.extend(chunk)
+                    if len(buffer) > max_bytes:
+                        raise RevealRejected(f"answers file is over the cap of {max_bytes} bytes")
+
     try:
-        async with asyncio.timeout(timeout):
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(CONNECT_TIMEOUT_SECONDS, read=60.0), follow_redirects=False
-            ) as client:
-                async with client.stream("GET", url) as response:
-                    if response.status_code != 200:
-                        raise RevealRetry(f"answers_url answered HTTP {response.status_code}")
-                    declared = response.headers.get("content-length")
-                    if declared and declared.isdigit() and int(declared) > max_bytes:
-                        raise RevealRejected(f"answers file is {declared} bytes, over the cap of {max_bytes}")
-                    async for chunk in response.aiter_bytes(CHUNK_BYTES):
-                        buffer.extend(chunk)
-                        if len(buffer) > max_bytes:
-                            raise RevealRejected(f"answers file is over the cap of {max_bytes} bytes")
-    except (httpx.HTTPError, TimeoutError) as e:
+        # wait_for, not asyncio.timeout: the package supports Python 3.10 (pyproject requires-python >=3.10)
+        await asyncio.wait_for(fetch(), timeout)
+    except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError) as e:
         raise RevealRetry(f"download failed: {type(e).__name__}: {e}") from e
     return bytes(buffer)
 
