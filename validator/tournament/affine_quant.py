@@ -12,6 +12,7 @@ copy when its current commit is another one, so nothing pushed over the checked 
 
 import asyncio
 import random
+
 from huggingface_hub import HfApi
 
 from core.constants.credentials import HUGGINGFACE_TOKEN
@@ -20,7 +21,6 @@ from validator.app.config import Config
 from validator.tasks.datasets import constants as data_cst
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tournament import constants as t_cst
-from validator.tournament import quant_kind_draw
 from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import SeedRole
@@ -35,7 +35,7 @@ def affine_slot(tournament_id: str) -> QuantSourceSlot:
     return random.Random(f"{tournament_id}:affine_slot").choice(t_cst.AFFINE_QUANT_SLOT_CHOICES)
 
 
-async def tournament_affine_slot(tournament_id: str, config: Config) -> QuantSourceSlot | None:
+async def tournament_affine_slot(tournament_id: str, config: Config) -> QuantSourceSlot:
     """affine_slot for a stored tournament."""
     return affine_slot(tournament_id)
 

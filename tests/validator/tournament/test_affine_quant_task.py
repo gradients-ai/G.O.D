@@ -143,7 +143,7 @@ class _Affine:
         self.qw = qw
         self.calls: list = []
         self.model = model_repo
-        monkeypatch.setattr(quant_kind_draw, "_tournament_created_at", AsyncMock(return_value=AFTER))
+        monkeypatch.setattr(seed_tasks, "_tournament_created_at", AsyncMock(return_value=AFTER))
         monkeypatch.setattr(affine_quant, "affine_quant_model", AsyncMock(side_effect=lambda: self.model))
         monkeypatch.setattr(seed_tasks, "create_affine_quant_task", self._create)
         self.slot = _affine_slot_of(QUANT_TID)
@@ -183,7 +183,7 @@ class TestCreation:
         source = qw.sources.live(QUANT_TID, affine.slot)
         assert source.source_kind == QuantSourceKind.AFFINE and source.source_model_repo == KING_REPO
         assert (source.source_tournament_id, source.source_role, source.source_task_id) == (None, None, None)
-        draw = quant_kind_draw.quant_slot_draw(QUANT_TID, affine.slot, AFTER)
+        draw = quant_kind_draw.quant_slot_draw(QUANT_TID, affine.slot)
         ((task_type, _, quant_format, tournament_id, nats_budget, _),) = affine.calls
         assert (task_type, quant_format, tournament_id, nats_budget) == (
             draw.task_type,
