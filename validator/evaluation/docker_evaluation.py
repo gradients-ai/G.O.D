@@ -1,6 +1,8 @@
 import asyncio
 import json
 import random
+from collections.abc import Awaitable
+from collections.abc import Callable
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -548,12 +550,15 @@ async def run_evaluation_basilica_grpo_absolute(
     local_logging: bool | None = False,
     require_full_weights: bool = False,
     seed_key: str | None = None,
+    deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> DockerEvaluationResults:
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
     require_full_weights sets GRPO_REQUIRE_FULL_WEIGHTS=1: a LoRA adapter is the repo's failed evaluation, never merged.
     seed_key (default: the task id) is the first part of every sampling seed; the side tournament's sharded evals, which
     run with no task id, pass their own.
+    deployment_id_persister (repo, deployment id), with deployment_ids_by_repo as the resume input, lets a caller without a
+    task row (the side tournament's shards) store and re-attach deployments itself.
 
     Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
     (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
@@ -610,6 +615,7 @@ async def run_evaluation_basilica_grpo_absolute(
         persist_deployment_ids=True,
         reserve_deployment_id=True,
         requeue_infra_errors=True,
+        **({"deployment_id_persister": deployment_id_persister} if deployment_id_persister is not None else {}),
     )
 
     for raw_result in repo_results.values():

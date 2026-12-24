@@ -392,3 +392,146 @@ async def update_side_submission_code_review(
         )
     if result != "UPDATE 1":
         raise RuntimeError(f"Failed to persist code_review={status} for side submission {hotkey} in {tournament_id}")
+
+
+# Sharded eval ledger (side_eval_shards): one row per (entrant, shard) holds the shard job's GPU reservation, its
+# deployment id (re-attached after a restart) and, when it finished, its result. The reservation counts against the
+# same EVAL_MAX_GPUS cap as task evals (tasks._ACTIVE_EVAL_GPUS_SUBQUERY has a branch for this table).
+async def get_side_eval_shard(tournament_id: str, round_number: int, hotkey: str, shard: int, psql_db: PSQLDB) -> dict | None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        row = await connection.fetchrow(
+            f"""
+            SELECT * FROM {cst.SIDE_EVAL_SHARDS_TABLE}
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            shard,
+        )
+        return dict(row) if row else None
+
+
+async def reserve_side_eval_shard(
+    tournament_id: str,
+    round_number: int,
+    hotkey: str,
+    shard: int,
+    gpu_count: int,
+    revision: str,
+    set_hash: str,
+    dataset_url: str | None,
+    psql_db: PSQLDB,
+    force: bool = False,
+) -> bool:
+    """Take the shard's GPU reservation and mark it running (a new job: deployment id cleared, any older result dropped).
+    False when it does not fit under the cap. force skips the cap check, for a job that is already live (re-attach)."""
+    import validator.lifecycle.constants as lifecycle_cst
+    from core.constants.network import NETUID
+    from validator.db.sql.tasks import _ACTIVE_EVAL_GPUS_SUBQUERY
+
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            await connection.execute("SELECT pg_advisory_xact_lock($1)", NETUID)
+            if not force:
+                active = await connection.fetchval(
+                    _ACTIVE_EVAL_GPUS_SUBQUERY, NETUID, ["pending", "evaluating"], cst.PVP_STATUS_COMPLETE.value
+                )
+                if int(active or 0) + gpu_count > lifecycle_cst.EVAL_MAX_GPUS:
+                    return False
+            await connection.execute(
+                f"""
+                INSERT INTO {cst.SIDE_EVAL_SHARDS_TABLE}
+                    (tournament_id, round_number, hotkey, shard, status, gpu_count, revision, set_hash, dataset_url)
+                VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8)
+                ON CONFLICT (tournament_id, round_number, hotkey, shard) DO UPDATE
+                SET status = 'running', gpu_count = $5, deployment_id = NULL, result = NULL,
+                    revision = $6, set_hash = $7, dataset_url = $8, updated_at = NOW()
+                """,
+                tournament_id,
+                round_number,
+                hotkey,
+                shard,
+                gpu_count,
+                revision,
+                set_hash,
+                dataset_url,
+            )
+            return True
+
+
+async def hold_side_eval_shard(
+    tournament_id: str, round_number: int, hotkey: str, shard: int, gpu_count: int, psql_db: PSQLDB
+) -> None:
+    """Re-take the reservation of a running shard that is being re-attached, keeping its deployment id (no cap check:
+    the job is already live)."""
+    from core.constants.network import NETUID
+
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            await connection.execute("SELECT pg_advisory_xact_lock($1)", NETUID)
+            await connection.execute(
+                f"""
+                UPDATE {cst.SIDE_EVAL_SHARDS_TABLE} SET gpu_count = $5, updated_at = NOW()
+                WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4 AND status = 'running'
+                """,
+                tournament_id,
+                round_number,
+                hotkey,
+                shard,
+                gpu_count,
+            )
+
+
+async def set_side_eval_shard_deployment(
+    tournament_id: str, round_number: int, hotkey: str, shard: int, deployment_id: str | None, psql_db: PSQLDB
+) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_EVAL_SHARDS_TABLE} SET deployment_id = $5, updated_at = NOW()
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            shard,
+            deployment_id,
+        )
+
+
+async def release_side_eval_shard(
+    tournament_id: str, round_number: int, hotkey: str, shard: int, psql_db: PSQLDB, result: dict | None = None
+) -> None:
+    """Release the shard's reservation. With a result the shard is done (never re-run for the same revision and plan);
+    without one the row is dropped, so the next run starts the job afresh."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        if result is None:
+            await connection.execute(
+                f"""
+                DELETE FROM {cst.SIDE_EVAL_SHARDS_TABLE}
+                WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4
+                """,
+                tournament_id,
+                round_number,
+                hotkey,
+                shard,
+            )
+            return
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_EVAL_SHARDS_TABLE}
+            SET status = 'done', gpu_count = NULL, deployment_id = NULL, result = $5::jsonb, updated_at = NOW()
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            shard,
+            json.dumps(result),
+        )

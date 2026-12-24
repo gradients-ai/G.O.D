@@ -2406,6 +2406,7 @@ async def set_evaluation_deployment_id(
 # tables are summed under the same per-netuid advisory lock so the whole system respects the cap.
 # pvp_pair_results has no netuid column; on this single-netuid validator all tasks are one netuid,
 # so the PvP branch is unfiltered (add a JOIN tasks for netuid if this ever becomes multi-netuid).
+# Side tournament shard jobs (side_eval_shards, one row = one deployment) are summed as a third branch.
 # Params: $1 netuid, $2 active eval statuses, $3 terminal pvp status.
 _ACTIVE_EVAL_GPUS_SUBQUERY = f"""
     SELECT COALESCE(SUM(deployment_gpus), 0)
@@ -2426,6 +2427,12 @@ _ACTIVE_EVAL_GPUS_SUBQUERY = f"""
         WHERE {cst.STATUS} != $3
           AND {cst.GPU_COUNT} IS NOT NULL
         GROUP BY {cst.TASK_ID}, {cst.PVP_HOTKEY_A}, {cst.PVP_HOTKEY_B}
+        UNION ALL
+        SELECT
+            tournament_id || ':' || round_number::text || ':' || hotkey || ':' || shard::text,
+            COALESCE(gpu_count, 0)
+        FROM {cst.SIDE_EVAL_SHARDS_TABLE}
+        WHERE gpu_count IS NOT NULL
     ) active_deployments
 """
 

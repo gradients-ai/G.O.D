@@ -149,6 +149,7 @@ task dbup
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
 | `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the affine answers side tournament. |
 | `20261224160000_side_eval_shards.sql` | Create `side_eval_sets` (question ids per eval shard) and add question ids and fingerprints to `side_evals`. |
+| `20261224170000_side_eval_shards_ledger.sql` | Create `side_eval_shards`: per-shard GPU reservation, deployment id and result of the side tournament's sharded evals. |
 
 ## See also
 

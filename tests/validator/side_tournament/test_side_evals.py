@@ -452,3 +452,161 @@ class TestShardedDispatch:
         assert len(calls) == 1 and [row["shard"] for row in calls[0]] == [0, 1, 2, 3]
         _, vectors = combine_stored_evals(plan, calls[0])
         assert vectors["hk_a"] == pytest.approx([FAKE[qid] for qid in FINAL_IDS])
+
+
+class FakeLedger:
+    """In-memory side_eval_shards behind the side_sql ledger functions."""
+
+    def __init__(self, monkeypatch, capacity=100):
+        self.rows, self.events, self.capacity = {}, [], capacity
+        for name in ("get_side_eval_shard", "reserve_side_eval_shard", "hold_side_eval_shard", "release_side_eval_shard"):
+            monkeypatch.setattr(sharded_eval.side_sql, name, getattr(self, name))
+        monkeypatch.setattr(sharded_eval.side_sql, "set_side_eval_shard_deployment", self.set_deployment)
+
+    def held(self):
+        return sum(row["gpu_count"] or 0 for row in self.rows.values())
+
+    async def get_side_eval_shard(self, tid, rnd, hotkey, shard, db):
+        return self.rows.get((tid, rnd, hotkey, shard))
+
+    async def reserve_side_eval_shard(self, tid, rnd, hotkey, shard, gpus, revision, set_hash, url, db, force=False):
+        if self.held() + gpus > self.capacity:
+            self.events.append(("full", shard))
+            return False
+        self.events.append(("reserve", shard))
+        self.rows[(tid, rnd, hotkey, shard)] = dict(
+            status="running", gpu_count=gpus, deployment_id=None, dataset_url=url,
+            revision=revision, set_hash=set_hash, result=None,
+        )  # fmt: skip
+        return True
+
+    async def hold_side_eval_shard(self, tid, rnd, hotkey, shard, gpus, db):
+        self.events.append(("hold", shard))
+        self.rows[(tid, rnd, hotkey, shard)]["gpu_count"] = gpus
+
+    async def set_deployment(self, tid, rnd, hotkey, shard, deployment_id, db):
+        self.rows[(tid, rnd, hotkey, shard)]["deployment_id"] = deployment_id
+
+    async def release_side_eval_shard(self, tid, rnd, hotkey, shard, db, result=None):
+        self.events.append(("release", shard, result is not None))
+        key = (tid, rnd, hotkey, shard)
+        if result is None:
+            del self.rows[key]
+        else:
+            self.rows[key].update(status="done", gpu_count=None, deployment_id=None, result=json.dumps(result))
+
+
+class TestShardLedger:
+    PLAN = split_into_shards(FINAL_IDS[:1000])
+
+    @pytest.fixture
+    def run(self, monkeypatch):
+        ledger_rows = FakeLedger(monkeypatch)
+        calls = SimpleNamespace(dispatched=[], resumed={}, fail=set())
+
+        async def upload(shard, records):
+            return f"https://minio/shard{shard}.json"
+
+        async def dispatch(shard, url, deployment_id=None):
+            calls.dispatched.append(shard)
+            calls.resumed[shard] = deployment_id
+            assert ledger_rows.rows[(TOURNAMENT_ID, 1, "hk", shard)]["gpu_count"] == vcst.GRPO_EVAL_GPU_COUNT
+            if shard in calls.fail:
+                raise RuntimeError("deployment died")
+            records = _records(self.PLAN[shard])
+            return DockerEvaluationResults(results={REPO: _eval_result(records)})
+
+        async def revision(repo):
+            return "rev1"
+
+        async def sleep(seconds):
+            ledger_rows.capacity = 100  # capacity frees up
+
+        def go(**overrides):
+            ledger = sharded_eval.ShardLedger(TOURNAMENT_ID, 1, "hk", None, sleep=sleep, poll_seconds=1)
+            return sharded_eval.run_sharded_grpo_eval(
+                _task(), REPO, self.PLAN, _records(FINAL_IDS[:1000]), "side:r1",
+                dispatch=dispatch, upload=upload, resolve_revision=revision, ledger=ledger, **overrides,
+            )  # fmt: skip
+
+        return SimpleNamespace(go=go, ledger=ledger_rows, calls=calls)
+
+    async def test_each_shard_takes_and_releases_a_reservation(self, run):
+        combined = await run.go()
+
+        assert combined.question_ids == FINAL_IDS[:1000]
+        for shard in range(len(self.PLAN)):
+            assert ("reserve", shard) in run.ledger.events and ("release", shard, True) in run.ledger.events
+        assert run.ledger.held() == 0
+
+    async def test_a_failed_shard_releases_and_is_started_afresh_next_time(self, run):
+        run.calls.fail = {1}
+        with pytest.raises(ShardCombineError):
+            await run.go()
+        assert ("release", 1, False) in run.ledger.events
+        assert (TOURNAMENT_ID, 1, "hk", 1) not in run.ledger.rows and run.ledger.held() == 0
+
+        run.calls.fail = set()
+        run.calls.dispatched.clear()
+        await run.go()
+        assert run.calls.dispatched == [1]  # shard 0 finished before, only shard 1 runs
+
+    async def test_a_shard_waits_for_capacity(self, run):
+        run.ledger.capacity = 0
+
+        await run.go()
+
+        assert ("full", 0) in run.ledger.events and ("reserve", 0) in run.ledger.events
+
+    async def test_a_finished_shard_is_not_run_again(self, run):
+        await run.go()
+        run.calls.dispatched.clear()
+
+        combined = await run.go()
+
+        assert run.calls.dispatched == []
+        assert combined.question_ids == FINAL_IDS[:1000]
+
+    async def test_a_finished_shard_of_another_revision_is_run_again(self, run):
+        await run.go()
+        for row in run.ledger.rows.values():
+            row["revision"] = "old"
+        run.calls.dispatched.clear()
+
+        await run.go()
+
+        assert sorted(run.calls.dispatched) == [0, 1]
+
+    async def test_a_running_shard_is_re_attached_after_a_restart(self, run):
+        run.ledger.rows[(TOURNAMENT_ID, 1, "hk", 0)] = dict(
+            status="running", gpu_count=None, deployment_id="dep-live", dataset_url="https://minio/old0.json",
+            revision="rev1", set_hash=question_set_sha256(self.PLAN), result=None,
+        )  # fmt: skip
+
+        await run.go()
+
+        assert ("hold", 0) in run.ledger.events and ("reserve", 0) not in run.ledger.events
+        assert run.calls.resumed[0] == "dep-live" and run.calls.resumed[1] is None
+        assert run.calls.dispatched.count(0) == 1
+
+    async def test_the_default_dispatch_persists_and_resumes_the_deployment(self, monkeypatch):
+        from validator.evaluation import docker_evaluation
+
+        captured, stored = {}, []
+
+        async def fake_absolute(**kwargs):
+            captured.update(kwargs)
+            await kwargs["deployment_id_persister"](REPO, "dep-new")
+            return DockerEvaluationResults(results={})
+
+        async def set_deployment(*args):
+            stored.append(args)
+
+        monkeypatch.setattr(docker_evaluation, "run_evaluation_basilica_grpo_absolute", fake_absolute)
+        monkeypatch.setattr(sharded_eval.side_sql, "set_side_eval_shard_deployment", set_deployment)
+        ledger = sharded_eval.ShardLedger(TOURNAMENT_ID, 1, "hk", None)
+
+        await sharded_eval.default_dispatch(_task(), REPO, "side:r1", ledger)(2, "https://minio/s.json", deployment_id="dep-old")
+
+        assert captured["deployment_ids_by_repo"] == {REPO: "dep-old"} and captured["task_id"] is None
+        assert stored == [(TOURNAMENT_ID, 1, "hk", 2, "dep-new", None)]

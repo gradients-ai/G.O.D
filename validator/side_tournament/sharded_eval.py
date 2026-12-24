@@ -6,8 +6,12 @@ k=4 and the current decoding, D9), and combined by question id (evals.combine_sh
 The shard files are cut from a prepared test file (the task's, already in the evaluator's columns), one record per
 question id, so each shard is byte for byte the rows the unsharded eval would read. A shard job runs with no task id:
 the dispatch keys its deployment state, its GPU reservation and its result cache by (task, repo), and N shards of one
-repo on one task would share those. So shard jobs take no eval GPU reservation and are not re-attached after a validator
-restart; the caller bounds how many run at once (max_concurrent_shards).
+repo on one task would share those. So a shard keeps its own ledger row instead (side_eval_shards, keyed by tournament,
+round, entrant and shard; ShardLedger): the row holds the shard's eval GPU reservation (counted against the same cap as
+task evals), its deployment id and, once it finished, its result. After a validator restart a running shard is
+re-attached to its deployment instead of started again, and a finished shard (same model revision and plan) is not run
+again. Without a ledger a shard job takes no reservation and is not re-attached; the caller bounds how many run at once
+(max_concurrent_shards).
 
 Every shard's sampling seeds start with the same seed_key and the shard index, so two models evaluated on one plan with
 one seed_key get the same seed on every question.
@@ -24,6 +28,7 @@ import os
 import tempfile
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import httpx
 from huggingface_hub import HfApi
@@ -55,11 +60,34 @@ from validator.tasks.models import GrpoRawTask
 
 logger = get_logger(__name__)
 
-# (shard index, dataset url) -> the dispatch's results for the one repo.
-ShardDispatch = Callable[[int, str], Awaitable[DockerEvaluationResults]]
+# (shard index, dataset url) -> the dispatch's results for the one repo. With a ledger it is also called with
+# deployment_id=<the live deployment of the shard to re-attach to, or None>.
+ShardDispatch = Callable[..., Awaitable[DockerEvaluationResults]]
 # (shard index, records) -> url of the uploaded shard file.
 ShardUpload = Callable[[int, list[dict]], Awaitable[str]]
 RevisionResolver = Callable[[str], Awaitable[str]]
+
+
+# Seconds between tries for eval GPU capacity, and how long a shard waits for it before it fails.
+SHARD_CAPACITY_POLL_SECONDS = 30
+SHARD_CAPACITY_MAX_WAIT_SECONDS = 4 * 60 * 60
+
+
+@dataclass
+class ShardLedger:
+    """Where one entrant's shards of one round keep their reservation, deployment id and result (side_eval_shards)."""
+
+    tournament_id: str
+    round_number: int
+    hotkey: str
+    psql_db: PSQLDB
+    gpu_count: int = vcst.GRPO_EVAL_GPU_COUNT
+    poll_seconds: float = SHARD_CAPACITY_POLL_SECONDS
+    max_wait_seconds: float = SHARD_CAPACITY_MAX_WAIT_SECONDS
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+    def key(self, shard: int) -> tuple:
+        return (self.tournament_id, self.round_number, self.hotkey, shard)
 
 
 def record_question_id(record: dict) -> str | None:
@@ -126,11 +154,21 @@ def grpo_dataset_type(task: GrpoRawTask) -> GrpoDatasetType:
     )
 
 
-def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str) -> ShardDispatch:
-    """One absolute GRPO eval job of the repo on the shard file, full weights only, through the existing dispatch."""
+def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str, ledger: ShardLedger | None = None) -> ShardDispatch:
+    """One absolute GRPO eval job of the repo on the shard file, full weights only, through the existing dispatch.
+    With a ledger the job's deployment id is stored on the shard's row and a given deployment id is resumed."""
     from validator.evaluation.docker_evaluation import run_evaluation_basilica_grpo_absolute
 
-    async def dispatch(shard: int, dataset_url: str) -> DockerEvaluationResults:
+    async def dispatch(shard: int, dataset_url: str, deployment_id: str | None = None) -> DockerEvaluationResults:
+        extra = {}
+        if ledger is not None:
+
+            async def persist(_repo: str, name: str) -> None:
+                await side_sql.set_side_eval_shard_deployment(*ledger.key(shard), name, ledger.psql_db)
+
+            extra["deployment_id_persister"] = persist
+            if deployment_id:
+                extra["deployment_ids_by_repo"] = {repo: deployment_id}
         return await run_evaluation_basilica_grpo_absolute(
             dataset=dataset_url,
             models=[repo],
@@ -142,6 +180,7 @@ def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str) -> ShardDispat
             psql_db=None,
             require_full_weights=True,
             seed_key=f"{seed_key}:shard{shard}",
+            **extra,
         )
 
     return dispatch
@@ -206,6 +245,56 @@ def shard_result_from_eval(
     )
 
 
+async def run_ledgered_shard(
+    ledger: ShardLedger,
+    shard: int,
+    planned: list[str],
+    records: list[dict],
+    repo: str,
+    revision: str,
+    set_hash: str,
+    upload: ShardUpload,
+    dispatch: ShardDispatch,
+) -> ShardResult | BaseException:
+    """One shard through the ledger. A finished row of the same revision and plan is returned as is; a running one
+    (the validator restarted) re-takes its reservation and re-attaches to its deployment; otherwise the shard waits for
+    eval GPU capacity and starts. The reservation is released when the job ends, with the result when it is a good one.
+    A cancellation (shutdown) leaves the row running so the next start re-attaches."""
+    key = ledger.key(shard)
+    row = await side_sql.get_side_eval_shard(*key, ledger.psql_db)
+    same_run = row is not None and row["revision"] == revision and row["set_hash"] == set_hash
+    if same_run and row["status"] == "done" and row.get("result"):
+        stored = row["result"]
+        logger.info(f"Side eval {key}: shard already finished, not run again")
+        return ShardResult.model_validate(json.loads(stored) if isinstance(stored, str) else stored)
+
+    deployment_id = None
+    if same_run and row["status"] == "running":
+        logger.info(f"Side eval {key}: re-attaching to deployment {row.get('deployment_id')}")
+        await side_sql.hold_side_eval_shard(*key, ledger.gpu_count, ledger.psql_db)
+        url = row.get("dataset_url") or await upload(shard, records)
+        deployment_id = row.get("deployment_id")
+    else:
+        url = await upload(shard, records)
+        waited = 0.0
+        while not await side_sql.reserve_side_eval_shard(*key, ledger.gpu_count, revision, set_hash, url, ledger.psql_db):
+            if waited >= ledger.max_wait_seconds:
+                raise SideEvalError(f"Shard {shard}: no eval GPU capacity after {int(waited)} s")
+            await ledger.sleep(ledger.poll_seconds)
+            waited += ledger.poll_seconds
+
+    try:
+        evaluation = await dispatch(shard, url, deployment_id=deployment_id)
+        result = shard_result_from_eval(shard, planned, evaluation.results.get(repo), repo, revision, set_hash)
+    except Exception:
+        await side_sql.release_side_eval_shard(*key, ledger.psql_db)
+        raise
+    await side_sql.release_side_eval_shard(
+        *key, ledger.psql_db, result=result.model_dump() if isinstance(result, ShardResult) else None
+    )
+    return result
+
+
 async def run_sharded_grpo_eval(
     task: GrpoRawTask,
     repo: str,
@@ -216,13 +305,17 @@ async def run_sharded_grpo_eval(
     upload: ShardUpload | None = None,
     resolve_revision: RevisionResolver = hub_revision,
     max_concurrent_shards: int | None = None,
+    ledger: ShardLedger | None = None,
 ) -> CombinedEval:
     """Evaluate repo on every shard of the plan and combine, or raise ShardCombineError (a missing or failed shard, a
     changed revision, mismatched fingerprints). records are the prepared test file's records holding every planned
-    question. Nothing is stored here (store_sharded_eval)."""
+    question. Nothing is stored here (store_sharded_eval).
+
+    With a ledger every shard takes an eval GPU reservation (waiting for capacity), is released when its job ends, is
+    re-attached when its row says it was running (a restart) and is not run again when it already finished."""
     set_hash = question_set_sha256(plan)
     shard_files = shard_records(records, plan)
-    dispatch = dispatch or default_dispatch(task, repo, seed_key)
+    dispatch = dispatch or default_dispatch(task, repo, seed_key, ledger)
     upload = upload or default_upload(f"{task.task_id}/{set_hash[:12]}")
     revision = await resolve_revision(repo)
     semaphore = asyncio.Semaphore(max_concurrent_shards or len(plan))
@@ -230,6 +323,10 @@ async def run_sharded_grpo_eval(
     async def run_shard(shard: int) -> ShardResult | BaseException:
         async with semaphore:
             try:
+                if ledger is not None:
+                    return await run_ledgered_shard(
+                        ledger, shard, plan[shard], shard_files[shard], repo, revision, set_hash, upload, dispatch
+                    )
                 url = await upload(shard, shard_files[shard])
                 evaluation = await dispatch(shard, url)
             except Exception as error:  # a shard that cannot run fails the combine below, never the other shards
@@ -244,9 +341,7 @@ async def run_sharded_grpo_eval(
     return combine_shards(plan, dict(enumerate(results)))
 
 
-async def store_sharded_eval(
-    tournament_id: str, round_number: int, hotkey: str, combined: CombinedEval, psql_db: PSQLDB
-) -> None:
+async def store_sharded_eval(tournament_id: str, round_number: int, hotkey: str, combined: CombinedEval, psql_db: PSQLDB) -> None:
     """Store a combined eval's shards in side_evals, in one transaction."""
     await side_sql.insert_side_evals(
         [
