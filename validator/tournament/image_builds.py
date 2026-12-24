@@ -9,8 +9,9 @@ it is for.
 
 Reuse: a scope that needs an image first looks for a donor, a row of the same source and variant in any other scope,
 built from a pinned commit and created within REUSE_MAX_AGE_HOURS. A ready donor gives this scope a ready row at once
-(same image_ref, reused_from_scope set); a pending or building one makes it wait (nothing is queued); with no donor, or a
-failed one, the image is built for this scope. Code without a pinned commit (the default branch) is never reused.
+(same image_ref, reused_from_scope set); a pending one or one on its first build makes it wait (nothing is queued); with
+no donor, a failed one or one being rebuilt after a failure, the image is built for this scope. Code without a pinned
+commit (the default branch) is never reused.
 
 Prebuild (image_prebuild.py): before each text and compression tournament starts, the images of the boss and of the
 entrants of the last 4 tournaments of the type are built in the scope pre-<type>-<YYYYMMDD>, so at the start the
@@ -636,7 +637,7 @@ async def describe_failure(
 class Placement(str, Enum):
     EXISTS = "exists"  # this scope has a row already
     REUSED = "reused"  # a ready row was added from a donor's image
-    WAIT = "wait"  # a donor is still pending or building: nothing added, ask again later
+    WAIT = "wait"  # a donor is still pending or on its first build: nothing added, ask again later
     QUEUED = "queued"  # a pending row was added, to be built for this scope
 
 
@@ -677,7 +678,7 @@ async def add_tournament_images(
     tournament_id: str, tournament_type: TournamentType, config: Config
 ) -> set[tuple[str, TrainerImageVariant]]:
     """Give every participant's images a row when the tournament is active (existing rows are kept): reused from a
-    donor, or queued. A participant whose donor is still pending or building gets its row in a later cycle. Returns the
+    donor, or queued. A participant whose donor is still pending or on its first build gets its row in a later cycle. Returns the
     (source, variant) pairs waiting on a donor."""
     awaited: set[tuple[str, TrainerImageVariant]] = set()
     variants = TOURNAMENT_VARIANTS.get(tournament_type, ())
@@ -884,15 +885,15 @@ async def _handle_failed_build(
 
 
 async def _handle_successful_build(
-    row: TournamentImage, state: BuildState, settings: ImageBuildSettings, config: Config
+    row: TournamentImage, state: BuildState, settings: ImageBuildSettings, config: Config, past_deadline: bool = False
 ) -> None:
     """Record the digest the build pushed. A tag the registry still does not serve MANIFEST_GRACE_SECONDS after the build
-    finished is handled as an infra failure (rebuilt)."""
+    finished, or once the row is past its deadline (`past_deadline`), is handled as an infra failure (rebuilt)."""
     label = f"{image_tag(row)} build #{row.build_number}"
     try:
         digest = await image_digest(settings, image_tag(row))
     except Exception:
-        if state.finished and time.time() - state.finished > MANIFEST_GRACE_SECONDS:
+        if past_deadline or (state.finished and time.time() - state.finished > MANIFEST_GRACE_SECONDS):
             await _handle_failed_build(row, state, NO_MANIFEST_STATUS, settings, config)
             return
         raise
@@ -923,13 +924,7 @@ async def refresh_building_images(settings: ImageBuildSettings, config: Config) 
                 state is not None and state.created and time.time() - state.created > BUILD_DEADLINE_SECONDS
             )
             if state is not None and state.status == WOODPECKER_DONE:
-                try:
-                    await _handle_successful_build(row, state, settings, config)
-                except Exception:
-                    if not past_deadline:
-                        raise
-                    # Past the deadline a digest that still cannot be read fails the build, so it frees its slot.
-                    await _handle_failed_build(row, state, NO_MANIFEST_STATUS, settings, config)
+                await _handle_successful_build(row, state, settings, config, past_deadline)
             elif state is not None and (state.status in WOODPECKER_FAILED or state.status == MISSING_STATUS):
                 await _handle_failed_build(row, state, state.status, settings, config)
             elif past_deadline:
