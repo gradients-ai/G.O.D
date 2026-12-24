@@ -222,9 +222,9 @@ class TestTournamentPaths:
         monkeypatch.setattr(seed_tasks.task_sql, "get_task", AsyncMock(return_value=upstream))
         text_seed = SimpleNamespace(task_id=upstream.task_id, role=QUANT_SLOT_SPECS[QuantSourceSlot.R1].text_role)
         role = QUANT_SLOT_SPECS[QuantSourceSlot.R1].quant_seed_role
-        await seed_tasks.draw_compression_task(role, "tourn_0028", text_seed, MagicMock())
-        # tourn_0028 drew round 1 free with a non-zero budget.
-        assert calls == [quant_slot_draw("tourn_0028", QuantSourceSlot.R1).nats_budget] and calls[0]
+        await seed_tasks.draw_compression_task(role, "tourn_0021", text_seed, MagicMock())
+        # tourn_0021 drew round 1 free with a non-zero budget.
+        assert calls == [quant_slot_draw("tourn_0021", QuantSourceSlot.R1).nats_budget] and calls[0]
 
     async def test_the_continuous_compression_seed_takes_its_slot_budget(self, monkeypatch) -> None:
         from validator.tasks.models import ChatRawTask
@@ -243,9 +243,9 @@ class TestTournamentPaths:
         monkeypatch.setattr(seed_tasks, "get_continuous_sft_task_chunk", AsyncMock(return_value=SimpleNamespace(train_index=3)))
         slot = QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM
         text_seed = SimpleNamespace(task_id=upstream.task_id, role=QUANT_SLOT_SPECS[slot].text_role)
-        await seed_tasks.draw_compression_task(QUANT_SLOT_SPECS[slot].quant_seed_role, "tourn_0005", text_seed, MagicMock())
-        # tourn_0005 drew this slot free with a non-zero budget.
-        assert calls == [quant_slot_draw("tourn_0005", slot).nats_budget] and calls[0]
+        await seed_tasks.draw_compression_task(QUANT_SLOT_SPECS[slot].quant_seed_role, "tourn_0000", text_seed, MagicMock())
+        # tourn_0000 drew this slot free with a non-zero budget.
+        assert calls == [quant_slot_draw("tourn_0000", slot).nats_budget] and calls[0]
 
     async def test_the_round_task_without_its_seed_takes_the_slot_budget(self, monkeypatch) -> None:
         from validator.tournament import task_creator
@@ -271,9 +271,9 @@ class TestTournamentPaths:
             AsyncMock(return_value=SimpleNamespace(quant_task_id=created_id)),
         )
         monkeypatch.setattr(task_creator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=MagicMock()))
-        round_data = SimpleNamespace(round_id="tourn_0028_round_001", round_number=1)
-        await task_creator._create_round_task_without_boss(round_data, "tourn_0028", MagicMock())
-        assert calls == [quant_slot_draw("tourn_0028", QuantSourceSlot.R1).nats_budget] and calls[0]
+        round_data = SimpleNamespace(round_id="tourn_0021_round_001", round_number=1)
+        await task_creator._create_round_task_without_boss(round_data, "tourn_0021", MagicMock())
+        assert calls == [quant_slot_draw("tourn_0021", QuantSourceSlot.R1).nats_budget] and calls[0]
 
 
 class TestFablePoints:

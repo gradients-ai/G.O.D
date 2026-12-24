@@ -33,20 +33,22 @@ from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import QuantDrawKind
 from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSourceSlot
-from validator.tournament.quant_kind_draw import draw_quant_kinds
 from validator.tournament.quant_kind_draw import quant_slot_draw
 from validator.tournament.quant_nats_budget import slot_nats_budget
 
 
 TOURNAMENT_IDS = [f"tourn_{i:04d}" for i in range(600)]
 SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
-# The kinds of a tournament created when the kind draw starts. A kind that joins later (GGUF) changes the draw from its
-# own date on and is tested with its own (test_quant_gguf_draw.py), so the draws pinned here stay those tournaments'.
-DRAW_KINDS = quant_kind_draw.tournament_draw_kinds(t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM)
+# The kinds before GGUF joined. The draws pinned here are of these four kinds; GGUF's are pinned in test_quant_gguf_draw.py.
+DRAW_KINDS = tuple(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind != QuantKind.GGUF)
 KINDS = [draw_kind.kind for draw_kind in DRAW_KINDS]
 # The first tournaments whose two free slots drew the same budget, and the budgets they end up with.
 PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
-WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in t_cst.QUANT_DRAW_KINDS for option in draw_kind.options}
+WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in DRAW_KINDS for option in draw_kind.options}
+
+
+def draw_quant_kinds(tournament_id: str, kinds=DRAW_KINDS):
+    return quant_kind_draw.draw_quant_kinds(tournament_id, kinds)
 
 
 def _passes(tournament_id: str) -> list[list]:
@@ -215,7 +217,7 @@ class TestTheDraw:
             before = draw_quant_kinds(tournament_id, without_mlx)
             after = draw_quant_kinds(tournament_id, t_cst.QUANT_DRAW_KINDS)
             assert QuantKind.MLX not in {draw.kind for draw in before.values()}
-            assert QuantKind.MLX in {draw.kind for draw in list(after.values())[:4]}
+            assert QuantKind.MLX in {draw.kind for draw in list(after.values())[: len(t_cst.QUANT_DRAW_KINDS)]}
 
 
 class TestFreeSlotBudgets:
@@ -298,7 +300,7 @@ class TestQuantSlotDraw:
     def test_every_tournament_draws(self) -> None:
         for tournament_id in TOURNAMENT_IDS[:50]:
             for slot in SLOTS:
-                assert quant_slot_draw(tournament_id, slot) == draw_quant_kinds(tournament_id)[slot]
+                assert quant_slot_draw(tournament_id, slot) == quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
 
     @pytest.mark.parametrize("slot", [slot for slot in QuantSourceSlot if slot not in SLOTS])
     def test_a_slot_outside_the_draw_is_refused(self, slot) -> None:
@@ -340,7 +342,7 @@ class TestSlotWiring:
             calls.clear()
             await seed_tasks.draw_compression_task(role, tournament_id, text_seed, MagicMock())
             await seed_tasks.draw_compression_task(role, tournament_id, text_seed, MagicMock())
-            draw = draw_quant_kinds(tournament_id)[slot]
+            draw = quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)] * 2
 
     @pytest.mark.parametrize("round_number", [1, 2, 3])
@@ -370,7 +372,7 @@ class TestSlotWiring:
             calls.clear()
             round_data = SimpleNamespace(round_id=f"{tournament_id}_round_00{round_number}", round_number=round_number)
             await task_creator._create_round_task_without_boss(round_data, tournament_id, MagicMock())
-            draw = draw_quant_kinds(tournament_id)[slot]
+            draw = quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)]
 
 
@@ -389,7 +391,7 @@ class TestTheCrownOverAnyMixOfKinds:
                 deficit=0.0,
                 reason="test",
             )
-            for slot, draw in draw_quant_kinds(tournament_id).items()
+            for slot, draw in quant_kind_draw.draw_quant_kinds(tournament_id).items()
         ]
 
     def test_the_decided_task_count_is_the_same_for_every_mix(self) -> None:
