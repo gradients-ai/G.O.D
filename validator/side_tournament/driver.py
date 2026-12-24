@@ -77,7 +77,8 @@ SIDE_STAGE_GRACE_HOURS = (
 )
 SIDE_REVIEW_HOLD_HOURS = 0.0  # D11 default, waits on WanderingWeights: how long round 1 waits, after the draw, for a held review
 SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R3's evals
-SIDE_ROUND_NUMBERS = rounds.SIDE_ROUND_NUMBERS  # plan section 2 step 12: R1-R3, then the final
+# plan section 2 step 12: R1-R3 here; the final (round SIDE_FINAL_ROUND_NUMBER) is run by final.run_final_step
+SIDE_ROUND_NUMBERS = tuple(n for n in rounds.SIDE_ROUND_NUMBERS if n != evals.SIDE_FINAL_ROUND_NUMBER)
 SIDE_REVIEW_PASS = review.ALLOWED
 SIDE_REVIEW_EXCLUDED = review.EXCLUDED
 
