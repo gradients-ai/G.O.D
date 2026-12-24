@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import field_validator
+from pydantic import model_serializer
 from pydantic import model_validator
 
 from core.constants.datasets import MAX_IMAGE_TEXT_PAIRS
@@ -71,6 +72,23 @@ class TrainRequestText(TrainRequest):
     file_format: FileFormat
     use_kl: bool = False
     kl_coef: float | None = None
+    answers_url: str | None = Field(
+        default=None,
+        repr=False,
+        description=(
+            "Affine answers side tournament only: a presigned url of this miner's own answers file. The trainer places it "
+            "in this job only, read-only at trainer.constants.JOB_ANSWERS_FILE_PATH, and names it in the ANSWERS_PATH env "
+            "var. Left out of the payload when None, so every other request is unchanged; a trainer without the field "
+            "ignores it (unknown fields are ignored)."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_answers_url(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("answers_url") is None:
+            data.pop("answers_url", None)
+        return data
 
 
 class TrainRequestQuant(TrainRequest):

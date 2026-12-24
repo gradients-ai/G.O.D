@@ -89,6 +89,23 @@ async def download_text_dataset(task_id, dataset_url, file_format, dataset_dir):
     return input_data_path, file_format
 
 
+async def download_job_answers(answers_url: str, dest: str = cst.JOB_ANSWERS_FILE_PATH) -> str:
+    """The job's own answers file (side tournament rounds), written whole to dest: a partial file in the same directory,
+    renamed into place. dest is in the job's answers directory (job_answers.py), never in the shared cache. The url is
+    presigned, so it is never printed."""
+    dest_path = Path(dest)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    partial_dir = _new_partial_download_dir(dest_path)
+    try:
+        partial = Path(await download_s3_file(answers_url, str(partial_dir / dest_path.name)))
+        partial.chmod(CACHE_FILE_MODE)
+        os.replace(partial, dest_path)
+    finally:
+        shutil.rmtree(partial_dir, ignore_errors=True)
+    print(f"Answers file placed at {dest_path}", flush=True)
+    return str(dest_path)
+
+
 async def download_image_dataset(dataset_zip_url, task_id, dataset_dir):
     os.makedirs(dataset_dir, exist_ok=True)
     local_zip_path = Path(train_paths.get_image_training_zip_save_path(task_id))
@@ -688,6 +705,10 @@ async def main():
         default=ImageTrainingMode.TEXT_TO_IMAGE.value,
     )
     parser.add_argument("--anonymize", action="store_true", help="Anonymize model directory name and scrub identity")
+    parser.add_argument(
+        "--answers-url",
+        help="Side tournament jobs only: the miner's own answers file, written to the job's answers directory",
+    )
     args = parser.parse_args()
 
     if args.command == "download-miner-dataset":
@@ -836,6 +857,8 @@ async def main():
     else:
         dataset_path, _ = await download_text_dataset(args.task_id, args.dataset, args.file_format, dataset_dir)
         model_path = await download_axolotl_base_model(args.model, model_dir, anonymize=args.anonymize)
+        if args.answers_url:
+            await download_job_answers(args.answers_url)
 
     print(f"Model path: {model_path}", flush=True)
     print(f"Dataset path: {dataset_dir}", flush=True)

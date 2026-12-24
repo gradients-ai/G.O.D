@@ -18,6 +18,7 @@ Tests for the trainer service: job runtime, containers, cleanup, model prep and 
 | `test_gpu_health.py` | NVML fallback checks: ECC, NVLink and Xid. |
 | `test_gpu_monitor_startup.py` | The GPU monitor starts with the trainer app. |
 | `test_gpu_throttle.py` | Clock-throttle rules and the fault marker in training logs. |
+| `test_job_answers.py` | A request without `answers_url` runs as before; with one, the downloader writes the file to the job's own answers directory, the training container mounts it read-only with `ANSWERS_PATH`, and the directory is cleared before and after. |
 | `test_job_checkpoints_isolation.py` | Training, reclaim and upload containers mount only their job's checkpoints directory, and the cache read-only. Path-like task ids and hotkeys are refused. Checkpoints cleanup keeps live and recently written task directories. |
 | `test_job_state_started_at.py` | `started_at` is refreshed when a training container starts. |
 | `test_model_prep_quant_extractor.py` | Model-prep extractor choice for compression tasks. Marked `gpu`. |

@@ -41,6 +41,9 @@ TASKS_FILE_PATH = "trainer/task_history.json"
 CHECKPOINTS_VOLUME_NAME = "checkpoints"
 CACHE_VOLUME_NAME = "cache"
 VOLUME_NAMES = [CHECKPOINTS_VOLUME_NAME, CACHE_VOLUME_NAME]
+# Per-job answers files of the affine answers side tournament (job_answers.py), one directory per task and hotkey. Created
+# on the first job that carries an answers url; never in VOLUME_NAMES, so a trainer that never sees one has no such volume.
+JOB_ANSWERS_VOLUME_NAME = "job_answers"
 # Name prefixes of every container the trainer starts (runtime.py, containers/dataset_cache.py, quant_decode/sandbox.py).
 # cleanup.py removes stale containers under these prefixes only; anything else on the host is left alone.
 TRAINER_CONTAINER_NAME_PREFIXES = (
@@ -220,6 +223,11 @@ QUANT_MANIFEST_ERROR_MAX_CHARS = 500  # an invalid manifest's pydantic error is 
 # Environment variables
 MINER_DATASETS_DIR_ENV = "MINER_DATASETS_DIR"
 MINER_DATASETS_ENV = "MINER_DATASETS"
+# A side tournament job's own answers file: only that job's directory is mounted here (the downloader read-write, the
+# training container read-only), and ANSWERS_PATH names the file. Never under /cache, which every job mounts.
+JOB_ANSWERS_DIR = "/answers"
+JOB_ANSWERS_FILE_PATH = "/answers/answers.json"
+ANSWERS_PATH_ENV = "ANSWERS_PATH"
 
 # Observability
 VECTOR_URL = "http://localhost:8688"  # Vector http_server for logging

@@ -254,6 +254,7 @@ TASK_NODE_QUALITY_SCORE = "quality_score"
 
 EXPECTED_REPO_NAME = "expected_repo_name"
 STARTING_MODEL_REPO = "starting_model_repo"
+ANSWERS_URL = "answers_url"
 EVALUATION_STATUS = "evaluation_status"
 DEPLOYMENT_ID = "deployment_id"
 GPU_COUNT = "gpu_count"

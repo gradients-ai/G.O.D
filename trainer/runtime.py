@@ -48,6 +48,8 @@ from trainer.host import build_wandb_env
 from trainer.host import extract_container_error
 from trainer.host_resources import container_resources
 from trainer.host_resources import pinned_helper_kwargs
+from trainer.job_answers import job_answers_host_dir
+from trainer.job_answers import job_answers_volume
 from trainer.job_checkpoints import job_checkpoints_host_dir
 from trainer.job_checkpoints import job_checkpoints_volume
 from trainer.job_state import complete_task
@@ -290,7 +292,10 @@ async def run_trainer_container_text(
     quant_spec: QuantFixedSpec | None = None,
     quant_target: QuantTarget | None = None,
     extra_environment: dict[str, str] | None = None,
+    with_answers: bool = False,
 ) -> Container:
+    """with_answers (a side tournament job, its downloader wrote the answers file): mount the job's own answers directory
+    read-only and name the file in ANSWERS_PATH."""
     client: docker.DockerClient = docker.from_env()
 
     await asyncio.to_thread(ensure_internal_network)
@@ -345,6 +350,10 @@ async def run_trainer_container_text(
         **job_checkpoints_volume(client, task_id, hotkey),
         cst.CACHE_VOLUME_NAME: {"bind": cst.CACHE_ROOT_PATH, "mode": "ro"},
     }
+    if with_answers:
+        # Env only, never a flag: a miner's strict argparse would reject an unknown argument and fail the job.
+        volumes.update(job_answers_volume(client, task_id, hotkey, "ro"))
+        environment[cst.ANSWERS_PATH_ENV] = cst.JOB_ANSWERS_FILE_PATH
 
     container_name = f"text-trainer-{uuid.uuid4().hex}"
 
@@ -394,6 +403,12 @@ async def run_trainer_container_text(
                 raise
 
 
+async def _clear_job_answers(task_id: str, hotkey: str) -> None:
+    """Empty the job's answers directory (root-owned, written by its downloader) with the job-directory clear container."""
+    client = docker.from_env()
+    await clear_job_checkpoints(client, job_answers_host_dir(client, task_id, hotkey))
+
+
 def _create_volumes_sync():
     client: docker.DockerClient = docker.from_env()
     volume_names = cst.VOLUME_NAMES
@@ -421,7 +436,10 @@ def run_downloader_container(
     log_labels: dict[str, str] | None = None,
     anonymize: bool = True,
     gpu_ids: list[int] | None = None,
+    answers_url: str | None = None,
 ) -> tuple[int, Exception | None]:
+    """answers_url (text jobs of a side tournament round): also write the miner's answers file into the job's own answers
+    directory, the only extra mount. None leaves the command and mounts as they are."""
     client = docker.from_env()
 
     command = [
@@ -445,6 +463,11 @@ def run_downloader_container(
     if anonymize:
         command += ["--anonymize"]
 
+    volumes = {cst.CACHE_VOLUME_NAME: {"bind": "/cache", "mode": "rw"}}
+    if answers_url:
+        command += ["--answers-url", answers_url]
+        volumes.update(job_answers_volume(client, task_id, hotkey, "rw"))
+
     container_name = f"downloader-{task_id}-{str(uuid.uuid4())[:8]}"
     container = None
 
@@ -458,7 +481,7 @@ def run_downloader_container(
             name=container_name,
             command=command,
             labels=log_labels,
-            volumes={cst.CACHE_VOLUME_NAME: {"bind": "/cache", "mode": "rw"}},
+            volumes=volumes,
             environment=environment,
             remove=False,
             detach=True,
@@ -837,6 +860,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
         training_data = task.training_data
         success = False
         container = None
+        answers_url = None
         env_server_containers = []
         tag = None
         timeout_seconds = max(1, int(training_data.hours_to_complete * 3600))
@@ -864,6 +888,11 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
 
         model_prep_ran = training_data.baseline_stats is not None
 
+        answers_url = training_data.answers_url if isinstance(training_data, TrainRequestText) else None
+        if answers_url:
+            # A new attempt starts without whatever answers file an earlier attempt of the job left.
+            await _clear_job_answers(training_data.task_id, task.hotkey)
+
         download_status, exc = await asyncio.to_thread(
             run_downloader_container,
             task_id=training_data.task_id,
@@ -877,6 +906,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
             log_labels=log_labels,
             anonymize=model_prep_ran,
             gpu_ids=task.gpu_ids,
+            answers_url=answers_url,
         )
 
         if download_status == 0:
@@ -976,6 +1006,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
                     quant_spec=quant_spec,
                     quant_target=quant_target,
                     extra_environment=extra_environment,
+                    with_answers=bool(answers_url),
                 ),
                 timeout=60,
             )
@@ -1054,6 +1085,12 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
                     await log_task(training_data.task_id, task.hotkey, f"Error during container cleanup: {cleanup_err}")
 
             # The pulled image stays: the next job with the same image reuses it.
+
+            if answers_url:
+                try:
+                    await _clear_job_answers(training_data.task_id, task.hotkey)
+                except Exception as clear_err:
+                    logger.warning(f"Could not clear the job's answers directory: {clear_err}", extra=log_labels)
 
             if success and task_type in QUANT_TASK_TYPES:
                 try:

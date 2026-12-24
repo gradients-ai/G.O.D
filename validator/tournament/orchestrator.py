@@ -390,9 +390,11 @@ async def fetch_trainer_gpus(trainer_ip: str) -> list[GPUInfo]:
 
 def loggable_training_request(training_request: TrainerProxyRequest) -> str:
     """The request as it may be logged. A quant request is logged without its GitHub token, presigned decoder URL and URL
-    queries; any other request as it is."""
+    queries; any other request as it is, but for its answers url (a presigned url of the miner's own answers file)."""
     payload = training_request.model_dump()
     if not isinstance(training_request.training_data, TrainRequestQuant):
+        if payload["training_data"].get("answers_url"):
+            payload["training_data"]["answers_url"] = REDACTED
         return str(payload)
     if payload.get("github_token"):
         payload["github_token"] = REDACTED
@@ -1710,6 +1712,21 @@ async def _alert_quant_inputs_missing(task: AnyQuantRawTask, hotkey: str, config
     )
 
 
+async def _answers_url_for(task: AnyTypeRawTask, hotkey: str, config: Config) -> str | None:
+    """The miner's own answers file (task_nodes.answers_url) at a fresh presigned url; None when the row has none, and
+    without a lookup for any task but a side tournament round's (OWN_PREVIOUS_ROUND). Raises when one is set but cannot be
+    presigned: the miner never trains without its answers."""
+    if task.training_start_point != TrainingStartPoint.OWN_PREVIOUS_ROUND:
+        return None
+    stored = await task_sql.get_answers_url(str(task.task_id), hotkey, config.psql_db)
+    if not stored:
+        return None
+    url = await async_minio_client.get_new_presigned_url(stored)
+    if not url:
+        raise ValueError(f"The answers file of {hotkey} on task {task.task_id} could not be presigned")
+    return url
+
+
 async def _create_training_request(
     task: AnyTypeRawTask,
     hotkey: str,
@@ -1808,6 +1825,7 @@ async def _create_training_request(
             baseline_stats=baseline_stats,
             use_kl=use_kl,
             kl_coef=kl_coef,
+            answers_url=await _answers_url_for(task, hotkey, config),
         )
 
     return TrainerProxyRequest(

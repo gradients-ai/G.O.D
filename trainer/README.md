@@ -22,6 +22,7 @@ The service that takes jobs from the validator, clones miner repositories, pulls
 | `monitoring/` | GPU monitor started with the trainer. `monitor.py` posts Discord alerts, fails trainings on the bad GPU and withdraws that GPU. `blacklist.py` keeps withdrawn GPUs out for the life of the process. `fault.py` stops their containers (and the containers of trainings the validator cancels). `health.py` is the NVML ECC, NVLink and Xid fallback. `dcgm.py` parses `dcgmi health` after `ops/trainer_ops/install_dcgm.sh` installs DCGM. `throttle.py` holds the clock-throttle rules. |
 | `output_reclaim.py` | Gives a finished job's output directory to the trainer user before it is checked. |
 | `job_checkpoints.py` | Each job's own directory on the checkpoints volume, the only part of it the job's containers mount. |
+| `job_answers.py` | A side tournament job's own answers directory: written by its downloader, mounted read-only at `/answers` in its training container only (`ANSWERS_PATH=/answers/answers.json`). Used only when the request has `answers_url`. |
 | `path_names.py` | The check that a task id or hotkey is one plain directory name. |
 | `quant_calibration.py` | Fetches a task's calibration set and writes it into the cache volume for the miner. |
 | `quant_decode/` | Sandbox that runs a freeform decoder, the decoded-output check and the re-run CLI. |
