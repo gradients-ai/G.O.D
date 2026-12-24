@@ -40,9 +40,9 @@ def test_extras_capped_at_two_chosen_by_mean():
     base = np.random.default_rng(5).random(N) < 0.6
     vecs = {"top": _vec(0.95, 1), "s2": _vec(0.9, 2), "s3": _vec(0.85, 3), "cut": base.astype(float).tolist()}
     ones = np.flatnonzero(base)
-    for i in range(3):  # runners-up a few answers below the cut, with means 2, 4 and 6 answers lower
+    for i in range(3):  # runners-up a few answers below the cut, with means 1, 2 and 3 answers lower
         v = base.copy()
-        v[ones[: 2 * (i + 1)]] = False
+        v[ones[: i + 1]] = False
         vecs[f"x{i}"] = v.astype(float).tolist()
     vecs["far"] = _vec(0.1, 9)
     res = advance_round(vecs)
