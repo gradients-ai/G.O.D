@@ -100,9 +100,9 @@ The validator cleans your file before your script sees it. Rows are dropped, nev
 
 A row is dropped when any chunk is flagged. Write each completion about its own question and nothing else.
 
-**Drop counts are published.** For every miner the tournament publishes how many rows you submitted and how many were dropped, by reason: invalid, pool, unknown id, duplicate, blob, scan. Content is not published, only counts.
+**Drop counts (planned, OPEN).** The validator records how many of your rows were dropped. Publishing per-miner counts by reason (invalid, pool, unknown id, duplicate, blob, scan) is planned but not built yet. Content would never be published, only counts.
 
-**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The earliest commit wins. A flag goes to an operator, who decides. The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
+**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The earliest commit wins. A flag goes to an operator, who decides (planned: the copy check is not yet run by the tournament). The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
 
 ## What your script gets
 
