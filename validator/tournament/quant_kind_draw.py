@@ -4,7 +4,7 @@ This is the one place that decides what a slot is. quant_slot_draw gives a slot'
 only) nats budget; the slot's task type follows the kind (QuantSlotDraw.task_type). Everything is seeded by the tournament
 id, so every validator, a restart, a replacement and a round task created without its seed get the same answer.
 
-The draw (tournaments created from QUANT_KIND_DRAW_EFFECTIVE_FROM) goes through QUANT_KIND_DRAW_SLOTS in order:
+The draw applies to every compression tournament and goes through QUANT_KIND_DRAW_SLOTS in order:
 
 - Kinds are drawn without replacement: the tournament's kinds (QUANT_DRAW_KINDS) are shuffled and handed out one per slot
   until each has been used, then shuffled again for the next pass.
@@ -15,48 +15,19 @@ The draw (tournaments created from QUANT_KIND_DRAW_EFFECTIVE_FROM) goes through 
 - A slot drawn free takes its nats budget from quant_nats_budget.slot_nats_budget over the slots the draw made free: one of
   them has budget 0, the others are drawn, and a free slot never repeats the budget of another one (free_slot_budgets).
   The first pass holds every kind, so every tournament has a free slot.
-
-An earlier tournament keeps the layout it was created with (legacy_slot_draw): fixed types per slot, round 1 mixed, the
-boss round's continuous-model fixed task mixed on a seeded coin.
 """
 
 import random
-from datetime import datetime
-from datetime import timezone
 
-from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantKind
-from core.models.quant_models import quant_kind_of
-from core.models.task_models import TaskType
-from validator.app.config import Config
-from validator.db.sql import tournaments as tournament_sql
 from validator.scoring.constants import QUANT_NATS_BUDGET_CHOICES
-from validator.tasks.synthetics.scheduler import draw_quant_format_without_replacement
-from validator.tasks.synthetics.scheduler import draw_quant_mixed_format_without_replacement
 from validator.tournament import constants as t_cst
-from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import QuantDrawKind
 from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSlotDraw
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.quant_nats_budget import slot_nats_budget
 from validator.tournament.quant_nats_budget import zero_budget_slot
-
-
-def _aware(moment: datetime) -> datetime:
-    """A naive timestamp is UTC."""
-    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
-
-
-def draws_quant_kinds(tournament_created_at: datetime) -> bool:
-    """Whether a tournament draws its slots' kinds: created at or after QUANT_KIND_DRAW_EFFECTIVE_FROM."""
-    return _aware(tournament_created_at) >= t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM
-
-
-def tournament_draw_kinds(tournament_created_at: datetime) -> tuple[QuantDrawKind, ...]:
-    """The kinds a tournament draws from: those in effect when it was created, in QUANT_DRAW_KINDS order."""
-    created_at = _aware(tournament_created_at)
-    return tuple(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if created_at >= draw_kind.effective_from)
 
 
 def _open_options(draw_kind: QuantDrawKind, draw_pass: int, used_widths: set[str]) -> list[QuantKindOption]:
@@ -125,62 +96,8 @@ def free_slot_budgets(tournament_id: str, free_slots: tuple[QuantSourceSlot, ...
     return budgets
 
 
-def boss_continuous_fixed_is_mixed(tournament_id: str) -> bool:
-    """Before the kind draw: whether the boss round's continuous-model fixed task of a quant tournament is mixed precision,
-    a coin seeded by the tournament, so every validator, restart and replacement agrees."""
-    coin = random.Random(f"{tournament_id}:boss_continuous_fixed_mixed").random()
-    return coin < t_cst.QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY
-
-
-def legacy_slot_format(tournament_id: str, slot: QuantSourceSlot) -> AnyQuantFormat:
-    """Before the kind draw: the format of a fixed-track slot of a quant tournament.
-
-    Round 1 is mixed precision with the first budget of the tournament's budget draw; the boss round's continuous-model task
-    is mixed with the second budget when boss_continuous_fixed_is_mixed. Every other fixed slot (and the continuous-model one
-    when it is not mixed) takes the format at its position in QUANT_FIXED_FORMAT_SLOTS from the tournament's format draw, so
-    formats do not repeat within a tournament until all have been used, and round 2 and the boss round's round-3 task hold
-    one 2-bit and one 3-bit format."""
-    if slot == QuantSourceSlot.R1:
-        return draw_quant_mixed_format_without_replacement(tournament_id, 0)
-    if slot == QuantSourceSlot.BOSS_CONTINUOUS_FIXED and boss_continuous_fixed_is_mixed(tournament_id):
-        return draw_quant_mixed_format_without_replacement(tournament_id, 1)
-    slots = t_cst.QUANT_FIXED_FORMAT_SLOTS + t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS
-    return draw_quant_format_without_replacement(tournament_id, slots.index(slot), covering=t_cst.QUANT_FORMAT_COVERING_SLOTS)
-
-
-def legacy_slot_draw(tournament_id: str, slot: QuantSourceSlot) -> QuantSlotDraw:
-    """Before the kind draw: a slot's static layout (QUANT_SLOT_SPECS type, legacy_slot_format, FREEFORM_BUDGET_SLOTS) in
-    the shape of a draw."""
-    if QUANT_SLOT_SPECS[slot].task_type == TaskType.QUANTFREEFORMTASK:
-        return QuantSlotDraw(slot=slot, kind=QuantKind.FREE, nats_budget=slot_nats_budget(tournament_id, slot))
-    quant_format = legacy_slot_format(tournament_id, slot)
-    bit_width = next(
-        (
-            option.bit_width
-            for draw_kind in t_cst.QUANT_DRAW_KINDS
-            for option in draw_kind.options
-            if option.quant_format == quant_format
-        ),
-        None,
-    )
-    return QuantSlotDraw(slot=slot, kind=quant_kind_of(quant_format.spec()), quant_format=quant_format, bit_width=bit_width)
-
-
-def quant_slot_draw(tournament_id: str, slot: QuantSourceSlot, tournament_created_at: datetime) -> QuantSlotDraw:
-    """What a slot of a quant tournament is. A tournament created before the draw, and a slot outside the draw (the ones
-    nothing creates), keep the static layout."""
-    if not draws_quant_kinds(tournament_created_at) or slot not in t_cst.QUANT_KIND_DRAW_SLOTS:
-        return legacy_slot_draw(tournament_id, slot)
-    return draw_quant_kinds(tournament_id, tournament_draw_kinds(tournament_created_at))[slot]
-
-
-async def _tournament_created_at(tournament_id: str, config: Config) -> datetime:
-    tournament, created_at = await tournament_sql.get_tournament_with_created_at(tournament_id, config.psql_db)
-    if tournament is None or created_at is None:
-        raise ValueError(f"Tournament {tournament_id} not found; cannot draw the kinds of its compression tasks")
-    return created_at
-
-
-async def tournament_slot_draw(tournament_id: str, slot: QuantSourceSlot, config: Config) -> QuantSlotDraw:
-    """quant_slot_draw for a stored tournament, read with its creation time."""
-    return quant_slot_draw(tournament_id, slot, await _tournament_created_at(tournament_id, config))
+def quant_slot_draw(tournament_id: str, slot: QuantSourceSlot) -> QuantSlotDraw:
+    """What a slot of a quant tournament is. Only the slots in QUANT_KIND_DRAW_SLOTS have a task; any other raises."""
+    if slot not in t_cst.QUANT_KIND_DRAW_SLOTS:
+        raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")
+    return draw_quant_kinds(tournament_id)[slot]

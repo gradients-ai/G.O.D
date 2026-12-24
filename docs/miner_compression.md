@@ -278,7 +278,7 @@ A mixed-precision task (`QUANT_SPEC` with `"kind": "mixed"`, [`QuantMixedSpec`](
 
 #### How kinds are drawn
 
-From the tournament of 4 January 2027 (tournaments created on or after `QUANT_KIND_DRAW_EFFECTIVE_FROM`), every task of a compression tournament draws its kind: the three rounds, then the four boss-round tasks, in that order ([`quant_kind_draw.py`](../validator/tournament/quant_kind_draw.py)).
+Every task of every compression tournament draws its kind: the three rounds, then the four boss-round tasks, in that order ([`quant_kind_draw.py`](../validator/tournament/quant_kind_draw.py)).
 
 | Kind | Track | What is drawn with it | Bit width |
 | --- | --- | --- | --- |

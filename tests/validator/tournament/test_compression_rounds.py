@@ -26,8 +26,6 @@ import pytest
 
 import validator.tournament.round_results as rr
 from core.constants.environments import TrainingStartPoint
-from core.models.quant_models import LAUNCH_QUANT_FORMATS
-from core.models.quant_models import QuantMixedSpec
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from tests.validator.tournament.quant_source_fakes import FakeQuantSourceStore
@@ -74,26 +72,23 @@ CALIBRATION = "https://minio/seed_calibration.json"
 # --------------------------------------------------------------------------------------------- the round plan
 
 
-def test_the_plan_is_fixed_on_text_r1_then_fixed_on_text_r2_then_freeform_on_text_r3_with_cuts_8_4_1():
+def test_the_plan_is_text_r1_then_text_r2_then_text_r3_with_cuts_8_4_1():
     assert t_cst.QUANT_ROUND_PLAN == (
         QuantRoundSpec(
             round_number=1,
             slot=QuantSourceSlot.R1,
-            task_type=TaskType.QUANTFIXEDTASK,
             input_role=SeedRole.TEXT_R1,
             advance=8,
         ),
         QuantRoundSpec(
             round_number=2,
             slot=QuantSourceSlot.R2,
-            task_type=TaskType.QUANTFIXEDTASK,
             input_role=SeedRole.TEXT_R2,
             advance=4,
         ),
         QuantRoundSpec(
             round_number=3,
             slot=QuantSourceSlot.R3,
-            task_type=TaskType.QUANTFREEFORMTASK,
             input_role=SeedRole.TEXT_R3,
             advance=1,
         ),
@@ -226,20 +221,16 @@ async def _create(round_number: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("round_number", "task_type", "input_role"),
-    [
-        (1, TaskType.QUANTFIXEDTASK, SeedRole.TEXT_R1),
-        (2, TaskType.QUANTFIXEDTASK, SeedRole.TEXT_R2),
-        (3, TaskType.QUANTFREEFORMTASK, SeedRole.TEXT_R3),
-    ],
+    ("round_number", "input_role"),
+    [(1, SeedRole.TEXT_R1), (2, SeedRole.TEXT_R2), (3, SeedRole.TEXT_R3)],
 )
-async def test_each_round_creates_one_held_chained_task_on_its_seed(creation, round_number, task_type, input_role):
+async def test_each_round_creates_one_held_chained_task_on_its_seed(creation, round_number, input_role):
     await _create(round_number)
 
     (call,) = creation.register.call_args_list
     task = call.args[0]
     seed = creation.seeds[input_role]
-    assert task.task_type == task_type
+    assert task.task_type == quant_kind_draw.quant_slot_draw(TID, QuantSourceSlot(f"r{round_number}")).task_type
     assert task.status == TaskStatus.AWAITING_UPSTREAM
     assert task.upstream_task_id == seed.task_id
     assert task.model_params_count == seed.model_params_count
@@ -258,44 +249,40 @@ async def test_each_round_creates_one_held_chained_task_on_its_seed(creation, ro
     assert source.source_model_repo is None and not source.source_is_fallback
 
 
-async def test_round_two_takes_its_slot_format_from_the_tournament_draw(creation):
+@pytest.mark.parametrize("round_number", [1, 2, 3])
+async def test_a_round_takes_its_slot_kind_and_format_from_the_tournament_draw(creation, round_number):
+    await _create(round_number)
+
+    task = creation.register.call_args.args[0]
+    draw = quant_kind_draw.quant_slot_draw(TID, QuantSourceSlot(f"r{round_number}"))
+    assert task.task_type == draw.task_type
+    assert getattr(task, "quant_spec", None) == (draw.quant_format.spec() if draw.quant_format else None)
+
+
+async def test_a_fixed_track_round_takes_the_non_boss_budget(creation):
     await _create(2)
 
     task = creation.register.call_args.args[0]
-    assert task.quant_spec == quant_kind_draw.legacy_slot_format(TID, QuantSourceSlot.R2).spec()
-    expected = quant_training_hours(TaskType.QUANTFIXEDTASK, PARAMS, boss=False)
-    assert task.hours_to_complete == expected
+    assert task.task_type == TaskType.QUANTFIXEDTASK  # round 2 of TID's draw is mixed precision
+    assert task.hours_to_complete == quant_training_hours(TaskType.QUANTFIXEDTASK, PARAMS, boss=False)
 
 
-async def test_round_two_is_not_pinned_to_one_format(creation):
-    """Across tournaments round 2 draws every launch format, not a fixed one."""
-    drawn = set()
+async def test_round_two_is_not_pinned_to_one_kind_or_format(creation):
+    """Across tournaments round 2 plays what each tournament's draw gave it: every kind comes up."""
+    drawn, kinds = set(), set()
     for index in range(200):
         tournament_id = f"tourn_{index}"
         creation.register.reset_mock()
         creation.store.bind(tournament_id, f"text_{tournament_id}")
         await task_creator.create_quant_tournament_tasks(_round(2), tournament_id, MagicMock())
-        drawn.add(creation.register.call_args.args[0].quant_spec)
+        draw = quant_kind_draw.quant_slot_draw(tournament_id, QuantSourceSlot.R2)
+        spec = getattr(creation.register.call_args.args[0], "quant_spec", None)
+        assert spec == (draw.quant_format.spec() if draw.quant_format else None)
+        drawn.add(spec)
+        kinds.add(draw.kind)
 
-    assert drawn == {quant_format.spec() for quant_format in LAUNCH_QUANT_FORMATS}
-
-
-async def test_round_one_is_mixed_precision_on_the_tournaments_first_budget(creation):
-    await _create(1)
-
-    task = creation.register.call_args.args[0]
-    assert task.task_type == TaskType.QUANTFIXEDTASK
-    assert isinstance(task.quant_spec, QuantMixedSpec)
-    assert task.quant_spec == scheduler.draw_quant_mixed_format_without_replacement(TID, 0).spec()
-
-
-@pytest.mark.parametrize("round_number", [3])
-async def test_freeform_rounds_have_no_spec(creation, round_number):
-    await _create(round_number)
-
-    task = creation.register.call_args.args[0]
-    assert task.task_type == TaskType.QUANTFREEFORMTASK
-    assert not hasattr(task, "quant_spec")
+    assert kinds == {draw_kind.kind for draw_kind in t_cst.QUANT_DRAW_KINDS}
+    assert len(drawn) > len(kinds)
 
 
 async def test_rerun_with_the_round_task_present_creates_nothing(creation, monkeypatch):
@@ -478,7 +465,9 @@ async def test_replacing_a_round_task_is_an_identical_held_copy_on_the_same_seed
     assert new_task.status == TaskStatus.AWAITING_UPSTREAM
     assert new_task.upstream_task_id == original.upstream_task_id
     assert (new_task.task_type, new_task.quant_spec, new_task.ds) == (original.task_type, original.quant_spec, original.ds)
-    assert new_task.quant_spec == quant_kind_draw.legacy_slot_format(TID, QuantSourceSlot.R2).spec()  # R2 keeps its format
+    assert (
+        new_task.quant_spec == quant_kind_draw.quant_slot_draw(TID, QuantSourceSlot.R2).quant_format.spec()
+    )  # R2 keeps its format
     assert new_task.hours_to_complete == original.hours_to_complete  # still the non-boss budget
     assert register.call_args.kwargs["group_id"] == f"{TID}_round_002_group_001"
     # The slot's link moves to the replacement and the replaced task's row is superseded.
@@ -735,8 +724,15 @@ class _Cluster:
         subprocess.run(["initdb", "-D", str(self.dir / "data"), "-A", "trust", "-U", "postgres"], check=True, capture_output=True)
         subprocess.run(
             [
-                "pg_ctl", "-D", str(self.dir / "data"), "-w", "start", "-l", str(self.dir / "log"),
-                "-o", f"-c listen_addresses='' -k {self.dir} -p {self.port}",
+                "pg_ctl",
+                "-D",
+                str(self.dir / "data"),
+                "-w",
+                "start",
+                "-l",
+                str(self.dir / "log"),
+                "-o",
+                f"-c listen_addresses='' -k {self.dir} -p {self.port}",
             ],  # fmt: skip
             check=True,
             capture_output=True,
@@ -807,9 +803,7 @@ async def test_seed_hiding_rule_per_role_before_and_after_the_deciding_round(clu
         plain = uuid4()
         await connection.execute("INSERT INTO tournaments VALUES ('t', 'active')")
         for role, task_id in ids.items():
-            await connection.execute(
-                "INSERT INTO tournament_seed_tasks VALUES ('t', $1, 1, $2, 'ready')", role.value, task_id
-            )
+            await connection.execute("INSERT INTO tournament_seed_tasks VALUES ('t', $1, 1, $2, 'ready')", role.value, task_id)
         chained_on = {"r1": SeedRole.INPUT_SMALL, "r2": SeedRole.INPUT_SMALL, "r3": SeedRole.INPUT_LARGE}
         for name, role in chained_on.items():
             upstream = ids[role]

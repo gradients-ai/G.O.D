@@ -85,7 +85,7 @@ from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
-from validator.tournament.quant_kind_draw import tournament_slot_draw
+from validator.tournament.quant_kind_draw import quant_slot_draw
 from validator.tournament.task_creator import swap_seed_task_registration
 
 
@@ -387,7 +387,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
     read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
     boss budget. The slot's kind (and so the task type), format and nats budget come from the tournament's kind draw
-    (quant_kind_draw.tournament_slot_draw).
+    (quant_kind_draw.quant_slot_draw).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -395,7 +395,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     if upstream is None:
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
-    draw = await tournament_slot_draw(tournament_id, slot, config)
+    draw = quant_slot_draw(tournament_id, slot)
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")

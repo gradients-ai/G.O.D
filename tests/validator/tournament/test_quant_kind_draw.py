@@ -2,9 +2,6 @@
 
 import uuid
 from collections import Counter
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -37,9 +34,7 @@ from validator.tournament.models import QuantDrawKind
 from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.quant_kind_draw import draw_quant_kinds
-from validator.tournament.quant_kind_draw import legacy_slot_draw
 from validator.tournament.quant_kind_draw import quant_slot_draw
-from validator.tournament.quant_nats_budget import FREEFORM_BUDGET_SLOTS
 from validator.tournament.quant_nats_budget import slot_nats_budget
 
 
@@ -48,8 +43,6 @@ SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
 KINDS = [draw_kind.kind for draw_kind in t_cst.QUANT_DRAW_KINDS]
 # The first tournaments whose two free slots drew the same budget, and the budgets they end up with.
 PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
-AFTER = t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM
-BEFORE = AFTER - timedelta(seconds=1)
 WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in t_cst.QUANT_DRAW_KINDS for option in draw_kind.options}
 
 
@@ -196,8 +189,8 @@ class TestTheDraw:
     def test_a_kind_out_of_widths_is_skipped_for_the_pass(self) -> None:
         two = QuantKindOption(quant_format=QuantFormat.W2A16_ASYM_G64, bit_width=2, width_key="2")
         kinds = (
-            QuantDrawKind(kind=QuantKind.FREE, options=(QuantKindOption(),), effective_from=AFTER),
-            QuantDrawKind(kind=QuantKind.FIXED, options=(two,), effective_from=AFTER),
+            QuantDrawKind(kind=QuantKind.FREE, options=(QuantKindOption(),)),
+            QuantDrawKind(kind=QuantKind.FIXED, options=(two,)),
         )
 
         for tournament_id in TOURNAMENT_IDS[:50]:
@@ -213,15 +206,11 @@ class TestTheDraw:
 
     def test_a_new_kind_is_one_entry(self) -> None:
         # Stands in for a kind added later: its entry alone puts it in the first pass of every tournament.
-        later = AFTER + timedelta(days=7)
-        mlx_only_later = tuple(
-            draw_kind if draw_kind.kind != QuantKind.MLX else draw_kind.model_copy(update={"effective_from": later})
-            for draw_kind in t_cst.QUANT_DRAW_KINDS
-        )
+        without_mlx = tuple(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind != QuantKind.MLX)
 
         for tournament_id in TOURNAMENT_IDS[:50]:
-            before = draw_quant_kinds(tournament_id, tuple(k for k in mlx_only_later if k.effective_from <= AFTER))
-            after = draw_quant_kinds(tournament_id, mlx_only_later)
+            before = draw_quant_kinds(tournament_id, without_mlx)
+            after = draw_quant_kinds(tournament_id, t_cst.QUANT_DRAW_KINDS)
             assert QuantKind.MLX not in {draw.kind for draw in before.values()}
             assert QuantKind.MLX in {draw.kind for draw in list(after.values())[:4]}
 
@@ -302,53 +291,16 @@ class TestFreeSlotBudgets:
         assert second_budgets == set(QUANT_NATS_BUDGET_CHOICES)
 
 
-class TestTheDateGate:
-    def test_the_gate_is_before_the_first_tournament_of_the_release(self) -> None:
-        release_tournament = datetime(2027, 1, 4, 10, tzinfo=timezone.utc)
-        last_tournament_before = datetime(2026, 12, 28, 10, tzinfo=timezone.utc)
+class TestQuantSlotDraw:
+    def test_every_tournament_draws(self) -> None:
+        for tournament_id in TOURNAMENT_IDS[:50]:
+            for slot in SLOTS:
+                assert quant_slot_draw(tournament_id, slot) == draw_quant_kinds(tournament_id)[slot]
 
-        assert last_tournament_before < AFTER <= release_tournament
-
-    @pytest.mark.parametrize("slot", list(QuantSourceSlot))
-    def test_an_earlier_tournament_keeps_the_static_layout(self, slot) -> None:
-        for tournament_id in TOURNAMENT_IDS[:40]:
-            draw = quant_slot_draw(tournament_id, slot, BEFORE)
-
-            assert draw == legacy_slot_draw(tournament_id, slot)
-            assert draw.task_type == QUANT_SLOT_SPECS[slot].task_type
-            if draw.kind == QuantKind.FREE:
-                assert draw.nats_budget == slot_nats_budget(tournament_id, slot)
-                assert (draw.nats_budget is not None) == (slot in FREEFORM_BUDGET_SLOTS)
-            else:
-                assert draw.quant_format == quant_kind_draw.legacy_slot_format(tournament_id, slot)
-                assert draw.nats_budget is None
-
-    def test_the_static_layout_of_the_miner_rounds(self) -> None:
-        kinds = [
-            quant_slot_draw("tourn_1", slot, BEFORE).kind for slot in (QuantSourceSlot.R1, QuantSourceSlot.R2, QuantSourceSlot.R3)
-        ]
-
-        assert kinds == [QuantKind.MIXED, QuantKind.FIXED, QuantKind.FREE]
-
-    @pytest.mark.parametrize("created_at", [AFTER, AFTER.replace(tzinfo=None), AFTER + timedelta(days=30)])
-    def test_a_tournament_from_the_gate_on_draws(self, created_at) -> None:
-        for slot in SLOTS:
-            assert quant_slot_draw("tourn_1", slot, created_at) == draw_quant_kinds("tourn_1")[slot]
-
-    def test_a_naive_timestamp_is_utc(self) -> None:
-        assert quant_slot_draw("tourn_1", QuantSourceSlot.R1, BEFORE.replace(tzinfo=None)) == legacy_slot_draw(
-            "tourn_1", QuantSourceSlot.R1
-        )
-
-    @pytest.mark.parametrize("slot", [QuantSourceSlot.BOSS_R2_FIXED, QuantSourceSlot.BOSS_R3_FREEFORM])
-    def test_a_slot_nothing_creates_keeps_the_static_layout(self, slot) -> None:
-        assert quant_slot_draw("tourn_1", slot, AFTER) == legacy_slot_draw("tourn_1", slot)
-
-    def test_a_kind_not_yet_in_effect_is_not_drawn(self) -> None:
-        kinds = quant_kind_draw.tournament_draw_kinds(AFTER)
-
-        assert kinds == t_cst.QUANT_DRAW_KINDS
-        assert quant_kind_draw.tournament_draw_kinds(BEFORE) == ()
+    @pytest.mark.parametrize("slot", [slot for slot in QuantSourceSlot if slot not in SLOTS])
+    def test_a_slot_outside_the_draw_is_refused(self, slot) -> None:
+        with pytest.raises(ValueError):
+            quant_slot_draw("tourn_1", slot)
 
 
 def _instruct_task() -> InstructTextRawTask:
@@ -363,15 +315,9 @@ def _chat_task() -> ChatRawTask:
     return upstream
 
 
-@pytest.fixture
-def drawn_tournament(tournaments_predate_the_kind_draw):
-    """The tournament of these tests was created after the kind draw took effect."""
-    tournaments_predate_the_kind_draw.return_value = AFTER
-
-
 class TestSlotWiring:
     @pytest.mark.parametrize("slot", SLOTS)
-    async def test_a_seed_is_created_as_its_slot_was_drawn_and_a_redraw_agrees(self, monkeypatch, drawn_tournament, slot) -> None:
+    async def test_a_seed_is_created_as_its_slot_was_drawn_and_a_redraw_agrees(self, monkeypatch, slot) -> None:
         calls = []
 
         async def fake_create(config, task_type, upstream, **kwargs):
@@ -394,26 +340,8 @@ class TestSlotWiring:
             draw = draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)] * 2
 
-    async def test_a_seed_of_an_earlier_tournament_keeps_the_static_layout(self, monkeypatch) -> None:
-        calls = []
-
-        async def fake_create(config, task_type, upstream, **kwargs):
-            calls.append((task_type, kwargs["quant_format"], kwargs["nats_budget"]))
-            return SimpleNamespace(task_id=uuid.uuid4())
-
-        monkeypatch.setattr(seed_tasks, "create_chained_quant_task", fake_create)
-        upstream = _instruct_task()
-        monkeypatch.setattr(seed_tasks.task_sql, "get_task", AsyncMock(return_value=upstream))
-        text_seed = SimpleNamespace(task_id=upstream.task_id, role=QUANT_SLOT_SPECS[QuantSourceSlot.R1].text_role)
-
-        await seed_tasks.draw_compression_task(
-            QUANT_SLOT_SPECS[QuantSourceSlot.R1].quant_seed_role, "tourn_1", text_seed, MagicMock()
-        )
-
-        assert calls == [(TaskType.QUANTFIXEDTASK, quant_kind_draw.legacy_slot_format("tourn_1", QuantSourceSlot.R1), None)]
-
     @pytest.mark.parametrize("round_number", [1, 2, 3])
-    async def test_a_round_task_without_its_seed_is_what_its_seed_was(self, monkeypatch, drawn_tournament, round_number) -> None:
+    async def test_a_round_task_without_its_seed_is_what_its_seed_was(self, monkeypatch, round_number) -> None:
         calls = []
         created_id = uuid.uuid4()
 
@@ -441,15 +369,6 @@ class TestSlotWiring:
             await task_creator._create_round_task_without_boss(round_data, tournament_id, MagicMock())
             draw = draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)]
-
-    async def test_a_missing_tournament_is_an_error(self, monkeypatch) -> None:
-        monkeypatch.undo()
-        monkeypatch.setattr(
-            quant_kind_draw.tournament_sql, "get_tournament_with_created_at", AsyncMock(return_value=(None, None))
-        )
-
-        with pytest.raises(ValueError):
-            await quant_kind_draw.tournament_slot_draw("tourn_gone", QuantSourceSlot.R1, MagicMock())
 
 
 class TestTheCrownOverAnyMixOfKinds:
