@@ -200,6 +200,7 @@ async def notify_challenger_code_review_paused(
             "",
             f"The review retries by itself every {retry_delay_s // 60} min; this message repeats hourly while it fails.",
             f"To let an entrant play without a review: {command} skip {tournament_id} <hotkey>",
+            "(A skip given while that entrant's review is running is replaced by the review's result.)",
         ]
         await send_to_discord(discord_url, "\n".join(lines))
     except Exception as e:

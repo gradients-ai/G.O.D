@@ -26,6 +26,7 @@ from validator.db.sql.tournaments import get_tournament_rounds
 from validator.db.sql.tournaments import get_tournament_tasks
 from validator.db.sql.tournaments import update_participant_code_review
 from validator.infrastructure.challenger_code_review import review_challenger_code
+from validator.infrastructure.claude_sandbox import OUTAGE_WINDOW_S
 from validator.infrastructure.claude_sandbox import TransientReviewError
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
@@ -45,7 +46,8 @@ _RESOLVED_ALLOW = frozenset({"clean", "rejected"})
 _UNRESOLVED_HOLD = frozenset({"pending", "error", "needs_review"})
 
 # After a transient API error the next review waits this long, so a long outage does not re-clone a repo every cycle.
-TRANSIENT_RETRY_DELAY_S = 600
+# Kept inside the sandbox's outage window, so each retry during an outage is one quick attempt, not a full backoff.
+TRANSIENT_RETRY_DELAY_S = int(OUTAGE_WINDOW_S // 2)
 # While the API keeps failing, the operator alert is repeated at most this often per tournament.
 TRANSIENT_ALERT_INTERVAL_S = 3600
 _transient_retry_at: dict[str, float] = {}
@@ -111,6 +113,7 @@ async def evaluate_round2_code_reviews(
     }
     eliminate: set[str] = set()
     halt = False
+    reviewed_now: set[str] = set()
 
     for hotkey in cohort:
         participant = participants.get(hotkey)
@@ -159,7 +162,11 @@ async def evaluate_round2_code_reviews(
                     await notify_challenger_code_review_paused(
                         tournament.tournament_id,
                         tournament.tournament_type.value,
-                        [h for h in cohort if participants.get(h) is not None and participants[h].code_review is None],
+                        [
+                            h
+                            for h in cohort
+                            if h not in reviewed_now and participants.get(h) is not None and participants[h].code_review is None
+                        ],
                         str(exc),
                         TRANSIENT_RETRY_DELAY_S,
                         config.discord_url,
@@ -182,6 +189,7 @@ async def evaluate_round2_code_reviews(
 
         _transient_retry_at.pop(tournament.tournament_id, None)
         _transient_alerted_at.pop(tournament.tournament_id, None)
+        reviewed_now.add(hotkey)
 
         if verdict.needs_review and not verdict.flagged:
             try:

@@ -76,7 +76,10 @@ async def main() -> None:
             args.command == "skip",
         )
         if result != "UPDATE 1":
-            raise SystemExit("No pending/needs_review code review matched that tournament and hotkey.")
+            raise SystemExit(
+                "No reviewable code review (pending/needs_review/error, or not reviewed yet for skip) "
+                "matched that tournament and hotkey."
+            )
         print(f"Code review marked {status}. Round 2 will resume on the next validator cycle.")
     finally:
         await connection.close()

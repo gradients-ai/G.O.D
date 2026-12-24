@@ -76,6 +76,13 @@ def test_clean_entrant_is_kept_when_a_later_one_hits_a_transient_error(monkeypat
     assert decision.halt is True
     assert recorded == [("a", "clean")]
     assert calls == ["a", "b"]
+    assert paused[0][2] == ["b", "c"]
+
+
+def test_retry_wait_stays_inside_the_sandbox_outage_window():
+    from validator.infrastructure.claude_sandbox import OUTAGE_WINDOW_S
+
+    assert gate.TRANSIENT_RETRY_DELAY_S < OUTAGE_WINDOW_S
 
 
 def test_waits_before_retrying_and_alerts_once_per_hour(monkeypatch):
