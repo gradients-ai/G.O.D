@@ -84,6 +84,8 @@ def _import_claude_sdk():
 
 
 def _system_prompt(config: dict[str, Any], tournament_type: str) -> str:
+    if tournament_type == TournamentType.AFFINE_ANSWERS.value:
+        return f"{config['system_prompt']}\n\n{config['side_rules']}"
     if tournament_type != TournamentType.IMAGE.value:
         return config["system_prompt"]
     siblings = dict.fromkeys(

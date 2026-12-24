@@ -224,3 +224,23 @@ async def get_side_benchmarks(tournament_id: str, psql_db: PSQLDB, benchmark: st
             benchmark,
         )
         return [dict(row) for row in rows]
+
+
+async def update_side_submission_code_review(
+    tournament_id: str, hotkey: str, status: str, reason: str | None, psql_db: PSQLDB
+) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        result = await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSIONS_TABLE}
+            SET code_review = $3, code_review_reason = $4
+            WHERE tournament_id = $1 AND hotkey = $2
+            """,
+            tournament_id,
+            hotkey,
+            status,
+            reason,
+        )
+    if result != "UPDATE 1":
+        raise RuntimeError(f"Failed to persist code_review={status} for side submission {hotkey} in {tournament_id}")
