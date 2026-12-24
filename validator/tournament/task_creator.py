@@ -68,7 +68,7 @@ from validator.tournament.models import SeedStatus
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
-from validator.tournament.quant_kind_draw import tournament_slot_draw
+from validator.tournament.quant_kind_draw import quant_slot_draw
 from validator.tournament.task_results import get_task_results_for_ranking
 
 
@@ -1637,7 +1637,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
     registered instead of creating another task. The task takes its slot's kind, format and nats budget
-    (quant_kind_draw.tournament_slot_draw), the ones its seed had.
+    (quant_kind_draw.quant_slot_draw), the ones its seed had.
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
@@ -1663,7 +1663,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             raise ValueError(
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
-        draw = await tournament_slot_draw(tournament_id, spec.slot, config)
+        draw = quant_slot_draw(tournament_id, spec.slot)
         created = await create_chained_quant_task(
             config,
             draw.task_type,

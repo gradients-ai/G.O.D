@@ -189,9 +189,7 @@ class TournamentData(BaseModel):
         default=None,
         description="Stored boss-round review. The live cheat check is per participant and runs before round 2.",
     )
-    diff_report: str | None = Field(
-        default=None, description="Optional S3 URL for the winner-vs-previous-boss diff report."
-    )
+    diff_report: str | None = Field(default=None, description="Optional S3 URL for the winner-vs-previous-boss diff report.")
     winner_model_repo: str | None = Field(
         default=None, description="HF repo of the winning trained model (for next tournament's final round)"
     )
@@ -1454,48 +1452,30 @@ class QuantSourceSlot(str, Enum):
 
 
 class QuantSlotSpec(BaseModel):
-    """What a slot is made of: the text seed role whose boss model it compresses, its quant task type and the quant seed role
-    that holds its task (the boss trains every slot's task as a seed).
+    """What a slot is made of: the text seed role whose boss model it compresses and the quant seed role that holds its
+    task (the boss trains every slot's task as a seed).
 
-    task_type is the slot's type in a tournament created before the kind draw (QUANT_KIND_DRAW_EFFECTIVE_FROM). From then
-    on a slot's kind, and so its task type, is drawn per tournament (quant_kind_draw.quant_slot_draw): the slot names
-    keep their freeform / fixed suffix as stable identifiers only."""
+    A slot's kind, and so its task type, is drawn per tournament (quant_kind_draw.quant_slot_draw): the slot names keep
+    their freeform / fixed suffix as stable identifiers only."""
 
     text_role: SeedRole
-    task_type: TaskType
     quant_seed_role: SeedRole | None = None
 
 
 QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
-    QuantSourceSlot.R1: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R1
-    ),
-    QuantSourceSlot.R2: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R2
-    ),
-    QuantSourceSlot.R3: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R3, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.QUANT_R3
-    ),
-    QuantSourceSlot.BOSS_R2_FREEFORM: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.BOSS_R2_FREEFORM
-    ),
-    QuantSourceSlot.BOSS_R2_FIXED: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.BOSS_R2_FIXED
-    ),
-    QuantSourceSlot.BOSS_R3_FREEFORM: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R3, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.BOSS_R3_FREEFORM
-    ),
-    QuantSourceSlot.BOSS_R3_FIXED: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R3, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.BOSS_R3_FIXED
-    ),
+    QuantSourceSlot.R1: QuantSlotSpec(text_role=SeedRole.TEXT_R1, quant_seed_role=SeedRole.QUANT_R1),
+    QuantSourceSlot.R2: QuantSlotSpec(text_role=SeedRole.TEXT_R2, quant_seed_role=SeedRole.QUANT_R2),
+    QuantSourceSlot.R3: QuantSlotSpec(text_role=SeedRole.TEXT_R3, quant_seed_role=SeedRole.QUANT_R3),
+    QuantSourceSlot.BOSS_R2_FREEFORM: QuantSlotSpec(text_role=SeedRole.TEXT_R2, quant_seed_role=SeedRole.BOSS_R2_FREEFORM),
+    QuantSourceSlot.BOSS_R2_FIXED: QuantSlotSpec(text_role=SeedRole.TEXT_R2, quant_seed_role=SeedRole.BOSS_R2_FIXED),
+    QuantSourceSlot.BOSS_R3_FREEFORM: QuantSlotSpec(text_role=SeedRole.TEXT_R3, quant_seed_role=SeedRole.BOSS_R3_FREEFORM),
+    QuantSourceSlot.BOSS_R3_FIXED: QuantSlotSpec(text_role=SeedRole.TEXT_R3, quant_seed_role=SeedRole.BOSS_R3_FIXED),
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM: QuantSlotSpec(
         text_role=SeedRole.TEXT_CONTINUOUS,
-        task_type=TaskType.QUANTFREEFORMTASK,
         quant_seed_role=SeedRole.BOSS_CONTINUOUS_FREEFORM,
     ),
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED: QuantSlotSpec(
         text_role=SeedRole.TEXT_CONTINUOUS,
-        task_type=TaskType.QUANTFIXEDTASK,
         quant_seed_role=SeedRole.BOSS_CONTINUOUS_FIXED,
     ),
 }
@@ -1518,13 +1498,12 @@ class QuantKindOption(BaseModel):
 
 
 class QuantDrawKind(BaseModel):
-    """One kind in the kind draw: its options and the tournaments that draw it (created at or after effective_from)."""
+    """One kind in the kind draw and its options."""
 
     model_config = ConfigDict(frozen=True)
 
     kind: QuantKind
     options: tuple[QuantKindOption, ...]
-    effective_from: datetime
 
 
 class QuantSlotDraw(BaseModel):
@@ -1578,12 +1557,11 @@ class QuantTaskSource(BaseModel):
 
 
 class QuantRoundSpec(BaseModel):
-    """One miner round of a quant tournament: the quant task every entrant plays on the text boss's model of a text seed
-    role, and the cut after it."""
+    """One miner round of a quant tournament: the slot whose task every entrant plays (its kind is drawn per tournament)
+    on the text boss's model of a text seed role, and the cut after it."""
 
     round_number: int
     slot: QuantSourceSlot
-    task_type: TaskType
     input_role: SeedRole  # the TEXT seed role of the bound text tournament whose boss model the round compresses
     advance: int
 

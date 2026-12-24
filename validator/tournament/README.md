@@ -318,7 +318,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- Every slot of a compression tournament draws its kind (free, fixed, mixed precision or MLX), named format and, when free, nats budget from one draw seeded by the tournament (`quant_kind_draw.py`): the seven slots in `QUANT_KIND_DRAW_SLOTS` order, kinds without replacement until each has been used, then again without repeating a bit width already picked (`QUANT_DRAW_KINDS` holds each kind's options). The slot's task type follows the kind, so a slot named `*_freeform` can hold a fixed-track task. A redraw of a slot gets the same result. A tournament created before `QUANT_KIND_DRAW_EFFECTIVE_FROM` keeps the static layout (`legacy_slot_draw`): `QUANT_SLOT_SPECS` types, round 1 mixed precision, and the boss round's continuous-model fixed task mixed with probability `QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY`.
+- Every slot of every compression tournament draws its kind (free, fixed, mixed precision or MLX), named format and, when free, nats budget from one draw seeded by the tournament (`quant_kind_draw.py`): the seven slots in `QUANT_KIND_DRAW_SLOTS` order, kinds without replacement until each has been used, then again without repeating a bit width already picked (`QUANT_DRAW_KINDS` holds each kind's options). The slot's task type follows the kind, so a slot named `*_freeform` can hold a fixed-track task. A redraw of a slot gets the same result.
 
 </details>
 
