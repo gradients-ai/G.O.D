@@ -18,6 +18,7 @@ import validator.infrastructure.service_constants as service_cst
 import validator.scoring.constants as scoring_cst
 import validator.tournament.constants as t_cst
 from core.constants.credentials import HUGGINGFACE_TOKEN
+from core.constants.environments import TrainingStartPoint
 from core.logging import LogContext
 from core.logging import get_logger
 from core.models.dataset_models import ChatTemplateDatasetType
@@ -879,6 +880,9 @@ async def _evaluate_submissions(
             "continuous_sft_tokenizer_repo": continuous_sft_tokenizer_repo,
             "emit_per_example_losses": emit_per_example_losses,
         }
+        if task.training_start_point == TrainingStartPoint.OWN_PREVIOUS_ROUND:
+            # Side tournament rounds: each miner trained from its own previous output, so an adapter has no known base.
+            evaluation_params["require_full_weights"] = True
 
         logger.info("Starting test evaluation")
         test_results = await run_evaluation_basilica_text(dataset=task.test_data, **evaluation_params)

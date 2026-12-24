@@ -159,10 +159,12 @@ async def run_evaluation_basilica_text(
     continuous_sft_tokenizer_repo: str | None = None,
     emit_per_example_losses: bool = False,
     absolute_scoring: bool = False,
+    require_full_weights: bool = False,
 ) -> DockerEvaluationResults:
     """absolute_scoring (GRPO only) scores each repo on its own with evaluators/grpo_absolute.py instead of the
     within-batch evaluator; see run_evaluation_basilica_grpo_absolute. Ignored for the other dataset types. A GRPO task
-    that requires absolute scoring (grpo_requires_absolute_scoring) is scored that way whatever the flag says."""
+    that requires absolute scoring (grpo_requires_absolute_scoring) is scored that way whatever the flag says.
+    require_full_weights (absolute GRPO only, side tournament rounds): a LoRA adapter is the repo's failed evaluation."""
     deployment_ids_by_repo = {}
     db_deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
         lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
@@ -192,7 +194,10 @@ async def run_evaluation_basilica_text(
                 psql_db=psql_db,
                 deployment_ids_by_repo=deployment_ids_by_repo,
                 local_logging=local_logging,
+                require_full_weights=require_full_weights,
             )
+        if require_full_weights:
+            raise ValueError("require_full_weights is only enforced by the absolute GRPO evaluator")
         return await run_evaluation_basilica_grpo(
             dataset, models, original_model, dataset_type, file_format, num_gpus,
             task_id=task_id,
@@ -541,8 +546,11 @@ async def run_evaluation_basilica_grpo_absolute(
     psql_db: PSQLDB | None = None,
     deployment_ids_by_repo: dict[str, str | dict[str, str]] | None = None,
     local_logging: bool | None = False,
+    require_full_weights: bool = False,
 ) -> DockerEvaluationResults:
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
+
+    require_full_weights sets GRPO_REQUIRE_FULL_WEIGHTS=1: a LoRA adapter is the repo's failed evaluation, never merged.
 
     Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
     (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
@@ -572,6 +580,8 @@ async def run_evaluation_basilica_grpo_absolute(
         docker_cst.GRPO_EVAL_SEED_KEY_ENV: str(task_id) if task_id is not None else "",
         **vcst.HF_CONTAINER_ENV,
     }
+    if require_full_weights:
+        base_env[docker_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV] = "1"
 
     def build_env_for_repo(repo: str) -> dict[str, str]:
         return {**base_env, "MODELS": repo}

@@ -23,6 +23,7 @@ import core.constants.datasets as core_cst
 import validator.tasks.datasets.constants as cst
 import validator.tournament.constants as t_cst
 from core.constants.credentials import BUCKET_NAME
+from core.constants.environments import TrainingStartPoint
 from core.interfaces import KeypairLike
 from core.logging import get_logger
 from core.logging import redact_url_queries
@@ -36,8 +37,10 @@ from core.near_duplicate import near_duplicate_sample_indices
 from validator.db.sql.calibration import get_calibration_row_hashes
 from validator.db.sql.calibration import record_calibration_rows
 from validator.db.sql.continuous_sft import get_continuous_sft_task_chunk
+from validator.db.sql.side_tournament import get_side_round_pool_for_task
 from validator.evaluation.dataset_configs import get_default_dataset_config
 from validator.infrastructure.cache import delete_dataset_from_cache
+from validator.side_tournament.round_test_set import side_round_split
 from validator.tasks.datasets.affine_grpo_data import fresh_affine_grpo_task_data
 from validator.tasks.datasets.calibration import ROW_HASH_COLUMN
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
@@ -948,6 +951,8 @@ async def prepare_text_task(
             train_ds = train_ds.remove_columns([ROW_HASH_COLUMN])
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
     else:
+        # A side tournament round task tests on its round's pool questions: no prep until the round is registered.
+        side_round = await _side_round_pool(task, psql_db)
         # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
         affine_data = (
             await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
@@ -969,7 +974,16 @@ async def prepare_text_task(
                 task.file_format,
                 expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
             )
-            if _is_given_rollout_split(task):
+            if side_round is not None:
+                round_number, pool = side_round
+                train_ds, test_ds = side_round_split(
+                    train_ds, test_ds, round_number, pool, affine_data.build_id if affine_data is not None else None
+                )
+                logger.info(
+                    f"Task {task.task_id}: side tournament round {round_number}, {len(test_ds)} test questions, "
+                    f"{len(train_ds)} train rows after dropping the pool"
+                )
+            elif _is_given_rollout_split(task):
                 test_ds = sample_rollout_test_rows(task, test_ds)
             if carve:  # hashed on the raw rows, before standardisation, like the self-split path
                 train_ds = with_row_hashes(train_ds)
@@ -1137,6 +1151,20 @@ def sample_rollout_test_rows(task: GrpoRawTask, test_ds: Dataset) -> Dataset:
     kept = sorted(random.Random(seed).sample(range(len(test_ds)), cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS))
     logger.info(f"Task {task.task_id}: test set is {len(kept)} rows drawn from a pool of {len(test_ds)}")
     return test_ds.select(kept)
+
+
+async def _side_round_pool(task: AnyTextTypeRawTask | QuantRawTask, psql_db) -> tuple[int, list[dict]] | None:
+    """(round number, pool rows) of a side tournament round task (training_start_point OWN_PREVIOUS_ROUND); None for any
+    other task. A round task its round has not registered yet (validator/side_tournament/rounds.py registers it last) is a
+    DataFetchError: its prep is held and retried, never run on a randomly drawn test set."""
+    if getattr(task, "training_start_point", None) != TrainingStartPoint.OWN_PREVIOUS_ROUND:
+        return None
+    if not _is_given_rollout_split(task) or psql_db is None or task.task_id is None:
+        raise ValueError(f"Side tournament round task {task.task_id} must be an Affine GRPO task prepped with a database")
+    side_round = await get_side_round_pool_for_task(str(task.task_id), psql_db)
+    if side_round is None:
+        raise DataFetchError(f"Side tournament round task {task.task_id} is not registered on its round yet")
+    return side_round
 
 
 def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:

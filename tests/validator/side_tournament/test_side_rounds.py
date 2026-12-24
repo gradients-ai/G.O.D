@@ -1,0 +1,422 @@
+"""Affine answers side tournament rounds (validator/side_tournament/rounds.py) and the per-miner answers file.
+
+- A task row without an answers url builds the same training request as before; with one, the request carries it freshly
+  presigned.
+- Round 1 trains everyone from the task's model; from round 2 each player starts from its own full-weights output of the
+  round before, and a player without one is left out.
+- Round tasks skip model prep, test on the round's pool split, drop every pool question from the train file, and are
+  held in prep until their round registers them.
+- Their evaluation refuses adapters (the evaluator then never merges into the task's original model).
+"""
+
+import json
+import uuid
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import requests
+from datasets import Dataset
+
+import validator.tasks.datasets.constants as data_cst
+from core.constants.credentials import RAYONLABS_HF_USERNAME
+from core.constants.environments import TrainingStartPoint
+from core.models.dataset_models import FileFormat
+from core.models.payload_models import TrainRequestText
+from core.models.reward_models import RewardFunction
+from core.models.task_models import TaskStatus
+from core.models.task_models import TaskType
+from core.models.tournament_models import TournamentType
+from validator.lifecycle.tasks import task_needs_model_prep
+from validator.scoring import tasks as scoring_tasks
+from validator.side_tournament import rounds
+from validator.side_tournament.round_test_set import SideRoundTestSetError
+from validator.side_tournament.round_test_set import side_round_split
+from validator.tasks.datasets import preparation
+from validator.tasks.datasets.fetch import DataFetchError
+from validator.tasks.models import GrpoRawTask
+from validator.tournament import orchestrator
+from validator.tournament.models import TournamentTask
+from validator.tournament.models import generate_round_id
+
+
+TOURNAMENT_ID = "tourn_side_20261224"
+HOTKEY_A = "5Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HOTKEY_B = "5Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+BUILD_ID = 17
+STORED_ANSWERS = "s3://side/tourn_side/5Aaaa/answers.json"
+FRESH_ANSWERS = "https://minio.example/side/answers.json?X-Amz-Signature=fresh"
+
+
+def _extra(i: int) -> str:
+    return json.dumps({"answer": str(i), "task_id": f"q{i}"})
+
+
+def _train(ids) -> Dataset:
+    return Dataset.from_list(
+        [{"prompt": f"train {i}", "extra": _extra(i), "rollouts": [], "sft": []} for i in ids]
+    )
+
+
+def _test(ids) -> Dataset:
+    return Dataset.from_list([{"prompt": f"test {i}", "extra": _extra(i)} for i in ids])
+
+
+def _pool(r1=(), r2=(), final=(), build_id=BUILD_ID) -> list[dict]:
+    rows = [("r1", i) for i in r1] + [("r2", i) for i in r2] + [("final", i) for i in final]
+    return [{"question_id": f"q{i}", "split": split, "build_id": build_id} for split, i in rows]
+
+
+def _grpo_task(**overrides) -> GrpoRawTask:
+    fields = dict(
+        task_id=uuid.uuid4(),
+        model_id="gradients-io-tournaments/affine-challenge-starting-point",
+        ds="affine-grpo:r000200:b95:build17",
+        field_prompt="prompt",
+        extra_column="extra",
+        field_rollouts="rollouts",
+        field_sft="sft",
+        system_prompt="Solve the math problem.",
+        reward_functions=[
+            RewardFunction(reward_func="def f(completions, extra_data=None, **kwargs):\n    return [0.0]", reward_weight=1.0)
+        ],
+        status=TaskStatus.LOOKING_FOR_NODES,
+        is_organic=False,
+        account_id=uuid.uuid4(),
+        hours_to_complete=2.0,
+        created_at=datetime(2026, 12, 24),
+        file_format=FileFormat.S3,
+        training_data="https://content-s3/affine-grpo/train.json",
+        test_data="https://content-s3/affine-grpo/test.json",
+        training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
+    )
+    fields.update(overrides)
+    return GrpoRawTask(**fields)
+
+
+class TestTrainingRequestAnswersUrl:
+    @pytest.fixture
+    def lookups(self, monkeypatch):
+        state = SimpleNamespace(answers_url=None, presigned=FRESH_ANSWERS, presign=AsyncMock())
+        state.presign.side_effect = lambda url: state.presigned
+        state.lookup = AsyncMock(side_effect=lambda *a: state.answers_url)
+        monkeypatch.setattr(orchestrator.task_sql, "get_expected_repo_name", AsyncMock(return_value="expected-repo"))
+        monkeypatch.setattr(orchestrator.task_sql, "get_starting_model_repo", AsyncMock(return_value=None))
+        monkeypatch.setattr(orchestrator.task_sql, "get_miner_baseline_stats", AsyncMock(return_value=None))
+        monkeypatch.setattr(orchestrator.task_sql, "get_answers_url", state.lookup)
+        monkeypatch.setattr(orchestrator.async_minio_client, "get_new_presigned_url", state.presign)
+        return state
+
+    @staticmethod
+    async def _request(task: GrpoRawTask):
+        return await orchestrator._create_training_request(
+            task,
+            hotkey=HOTKEY_A,
+            available_gpu_ids=[0, 1],
+            training_repo="https://github.com/miner/repo",
+            training_commit_hash="abc123",
+            github_token=None,
+            requested_datasets=None,
+            config=SimpleNamespace(psql_db=None),
+            prebuilt_image="registry.example:5000/god/trainers@sha256:abc",
+        )
+
+    async def test_any_other_task_is_not_looked_up_and_its_payload_is_unchanged(self, lookups):
+        lookups.answers_url = STORED_ANSWERS  # never read
+        request = await self._request(_grpo_task(training_start_point=TrainingStartPoint.DEFAULT))
+
+        assert isinstance(request.training_data, TrainRequestText)
+        assert request.training_data.answers_url is None
+        assert "answers_url" not in request.model_dump()["training_data"]
+        lookups.lookup.assert_not_awaited()
+        lookups.presign.assert_not_awaited()
+
+    async def test_a_round_task_row_without_an_answers_url_sends_none(self, lookups):
+        request = await self._request(_grpo_task())
+
+        assert "answers_url" not in request.model_dump()["training_data"]
+        lookups.lookup.assert_awaited_once()
+        lookups.presign.assert_not_awaited()
+
+    async def test_the_stored_answers_url_is_sent_freshly_presigned_and_never_logged(self, lookups):
+        lookups.answers_url = STORED_ANSWERS
+
+        request = await self._request(_grpo_task())
+
+        assert request.training_data.answers_url == FRESH_ANSWERS
+        lookups.presign.assert_awaited_once_with(STORED_ANSWERS)
+        assert FRESH_ANSWERS not in orchestrator.loggable_training_request(request)
+
+    async def test_an_answers_file_that_cannot_be_presigned_is_not_trained_without(self, lookups):
+        lookups.answers_url, lookups.presigned = STORED_ANSWERS, None
+
+        with pytest.raises(ValueError, match="could not be presigned"):
+            await self._request(_grpo_task())
+
+
+class TestRoundSplit:
+    def test_the_test_set_is_exactly_the_round_split_and_the_pool_leaves_the_train_file(self):
+        pool = _pool(r1=[11, 12, 3], r2=[13], final=[4])
+        train, test = side_round_split(_train(range(0, 10)), _test(range(10, 20)), 1, pool, BUILD_ID)
+
+        assert sorted(json.loads(extra)["task_id"] for extra in test["extra"]) == ["q11", "q12", "q3"]
+        assert test.column_names == ["prompt", "extra"]
+        # q3 came from the train file, as a test row (prompt and extra only).
+        assert "train 3" in test["prompt"]
+        train_ids = {json.loads(extra)["task_id"] for extra in train["extra"]}
+        assert train_ids == {f"q{i}" for i in range(10)} - {"q3", "q4"}
+
+    def test_a_question_in_both_files_is_taken_once_from_the_test_pool(self):
+        _, test = side_round_split(_train([1, 2]), _test([1, 2]), 1, _pool(r1=[1]), BUILD_ID)
+
+        assert test["prompt"] == ["test 1"]
+
+    def test_a_missing_question_or_another_build_is_refused(self):
+        with pytest.raises(SideRoundTestSetError, match="neither build file"):
+            side_round_split(_train([1]), _test([2]), 1, _pool(r1=[1, 9]), BUILD_ID)
+        with pytest.raises(SideRoundTestSetError, match="build"):
+            side_round_split(_train([1]), _test([2]), 1, _pool(r1=[1], build_id=3), BUILD_ID)
+        with pytest.raises(SideRoundTestSetError, match="no r2 questions"):
+            side_round_split(_train([1]), _test([2]), 2, _pool(r1=[1]), BUILD_ID)
+
+
+class TestPrep:
+    @pytest.fixture
+    def seams(self, monkeypatch):
+        state = SimpleNamespace(uploads={}, registered=(1, _pool(r1=[5, 6, 150], final=[7])))
+
+        async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
+            return _train(range(0, 100)) if "train" in name else _test(range(100, 200))
+
+        async def upload(path, bucket, object_name):
+            with open(path) as f:
+                state.uploads[object_name.split("_", 1)[1]] = json.load(f)
+            return f"https://minio/{object_name}?sig=secret"
+
+        async def registered(task_id, psql_db):
+            return state.registered
+
+        monkeypatch.setattr(preparation, "download_and_load_dataset", download)
+        monkeypatch.setattr(preparation, "upload_file_to_minio", upload)
+        monkeypatch.setattr(preparation, "reject_near_duplicate_dataset", AsyncMock())
+        monkeypatch.setattr(preparation, "get_side_round_pool_for_task", registered)
+        return state
+
+    async def test_a_round_task_tests_on_its_split_and_trains_without_the_pool(self, seams):
+        await preparation.prepare_text_task(_grpo_task(status=TaskStatus.PREPARING_DATA), keypair=None, psql_db="db")
+
+        test = seams.uploads["test_data.json"]
+        assert sorted(json.loads(row[data_cst.STANDARD_GRPO_EXTRA_COLUMN])["task_id"] for row in test) == ["q150", "q5", "q6"]
+        train_ids = {json.loads(row[data_cst.STANDARD_GRPO_EXTRA_COLUMN])["task_id"] for row in seams.uploads["train_data.json"]}
+        assert not train_ids & {"q5", "q6", "q7"}
+        assert len(train_ids) == 97
+
+    async def test_an_unregistered_round_task_is_held_not_prepped(self, seams):
+        seams.registered = None
+
+        with pytest.raises(DataFetchError, match="not registered"):
+            await preparation.prepare_text_task(_grpo_task(status=TaskStatus.PREPARING_DATA), keypair=None, psql_db="db")
+        assert seams.uploads == {}
+
+    async def test_any_other_affine_task_still_draws_its_test_set(self, seams):
+        seams.registered = AssertionError("never looked up")
+        task = _grpo_task(status=TaskStatus.PREPARING_DATA, training_start_point=TrainingStartPoint.DEFAULT)
+
+        await preparation.prepare_text_task(task, keypair=None, psql_db="db")
+
+        assert len(seams.uploads["test_data.json"]) == 100
+
+    def test_round_tasks_skip_model_prep_and_others_do_not(self):
+        assert task_needs_model_prep(_grpo_task()) is False
+        assert task_needs_model_prep(_grpo_task(training_start_point=TrainingStartPoint.DEFAULT)) is True
+
+
+class TestEvaluationRequiresFullWeights:
+    @pytest.fixture
+    def dispatched(self, monkeypatch):
+        captured: dict = {}
+
+        async def run_text(**kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after dispatch")
+
+        monkeypatch.setattr(scoring_tasks, "run_evaluation_basilica_text", run_text)
+        return captured
+
+    @pytest.mark.parametrize(
+        "start_point,expected",
+        [(TrainingStartPoint.OWN_PREVIOUS_ROUND, True), (TrainingStartPoint.DEFAULT, None)],
+    )
+    async def test_only_round_tasks_ask_for_full_weights(self, dispatched, start_point, expected):
+        task = _grpo_task(status=TaskStatus.EVALUATING, training_start_point=start_point)
+
+        with pytest.raises(RuntimeError, match="stop after dispatch"):
+            await scoring_tasks._evaluate_submissions(task, ["org/miner-output"], num_gpus=2)
+
+        assert dispatched.get("require_full_weights") is expected
+        assert dispatched["original_model"] == task.model_id
+
+
+class FakeRoundsDb:
+    """The SQL the round creation uses, recording every write in order."""
+
+    def __init__(self):
+        self.writes: list[tuple] = []
+        self.round_tasks: dict[str, list[TournamentTask]] = {}
+        self.expected_repos: dict[tuple[str, str], str] = {}
+        self.rounds: list[SimpleNamespace] = []
+        self.next_task_id = uuid.uuid4()
+        self.task_build = BUILD_ID
+
+    def install(self, monkeypatch, pool, hub: dict[str, str | None]):
+        async def get_tournament(tournament_id, psql_db):
+            return SimpleNamespace(tournament_id=tournament_id, tournament_type=TournamentType.AFFINE_ANSWERS)
+
+        async def get_tournament_tasks(round_id, psql_db):
+            return self.round_tasks.get(round_id, [])
+
+        async def get_side_pool(tournament_id, psql_db, split=None):
+            return [row for row in pool if split is None or row["split"] == split]
+
+        async def get_expected_repo_name(task_id, hotkey, psql_db):
+            return self.expected_repos.get((str(task_id), hotkey))
+
+        async def full_model_rejection(repo):
+            if repo not in hub:
+                response = requests.Response()
+                response.status_code = 404
+                raise rounds.RepositoryNotFoundError(f"{repo} missing", response=response)
+            return hub[repo]
+
+        async def create_affine_grpo_task(config, hours_to_complete=None, training_start_point=None):
+            self.writes.append(("create_task", hours_to_complete, training_start_point))
+            return SimpleNamespace(task_id=self.next_task_id)
+
+        async def get_build(task_id, psql_db):
+            return SimpleNamespace(build_id=self.task_build)
+
+        async def get_rounds(tournament_id, psql_db):
+            return self.rounds
+
+        async def insert_round(round_data, psql_db):
+            self.rounds.append(round_data)
+            self.writes.append(("round", round_data.round_id))
+
+        async def node(hotkey, psql_db):
+            return SimpleNamespace(hotkey=hotkey)
+
+        def recorder(name):
+            async def record(*args):
+                self.writes.append((name, *[arg.hotkey if hasattr(arg, "hotkey") else arg for arg in args if arg != "db"]))
+
+            return record
+
+        async def add_tournament_tasks(tasks, psql_db):
+            self.writes.append(("tournament_task", tasks[0].round_id, tasks[0].task_id))
+
+        async def delete_task(task_id, psql_db):
+            self.writes.append(("delete_task", str(task_id)))
+
+        monkeypatch.setattr(rounds.tournament_sql, "get_tournament", get_tournament)
+        monkeypatch.setattr(rounds.tournament_sql, "get_tournament_tasks", get_tournament_tasks)
+        monkeypatch.setattr(rounds.tournament_sql, "get_tournament_rounds", get_rounds)
+        monkeypatch.setattr(rounds.tournament_sql, "insert_tournament_round", insert_round)
+        monkeypatch.setattr(rounds.tournament_sql, "add_tournament_tasks", add_tournament_tasks)
+        monkeypatch.setattr(rounds.side_sql, "get_side_pool", get_side_pool)
+        monkeypatch.setattr(rounds.task_sql, "get_expected_repo_name", get_expected_repo_name)
+        monkeypatch.setattr(rounds.task_sql, "assign_node_to_task", recorder("assign"))
+        monkeypatch.setattr(rounds.task_sql, "set_expected_repo_name", recorder("expected_repo"))
+        monkeypatch.setattr(rounds.task_sql, "set_starting_model_repo", recorder("starting_model"))
+        monkeypatch.setattr(rounds.task_sql, "delete_task", delete_task)
+        monkeypatch.setattr(rounds, "full_model_rejection", full_model_rejection)
+        monkeypatch.setattr(rounds, "create_affine_grpo_task", create_affine_grpo_task)
+        monkeypatch.setattr(rounds, "get_affine_grpo_task_build", get_build)
+        monkeypatch.setattr(rounds, "get_node_by_hotkey", node)
+
+
+class TestCreateSideRoundTask:
+    CONFIG = SimpleNamespace(psql_db="db")
+
+    async def test_round_one_trains_everyone_from_the_task_model_and_registers_the_task_last(self, monkeypatch):
+        db = FakeRoundsDb()
+        db.install(monkeypatch, _pool(r1=[1, 2]), hub={})
+
+        created = await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A, HOTKEY_B], self.CONFIG)
+
+        task_id = str(db.next_task_id)
+        round_id = generate_round_id(TOURNAMENT_ID, 1)
+        assert created.players == {HOTKEY_A: None, HOTKEY_B: None}
+        assert db.writes[0] == ("create_task", rounds.SIDE_ROUND_HOURS, TrainingStartPoint.OWN_PREVIOUS_ROUND)
+        assert rounds.SIDE_ROUND_HOURS == 2.0
+        assert not [write for write in db.writes if write[0] == "starting_model"]
+        assert db.writes[-1] == ("tournament_task", round_id, task_id)
+        expected_a = ("expected_repo", task_id, HOTKEY_A, rounds.side_round_expected_repo_name(TOURNAMENT_ID, task_id, HOTKEY_A))
+        assert expected_a in db.writes
+
+    async def test_round_two_starts_each_player_from_its_own_round_one_output(self, monkeypatch):
+        db = FakeRoundsDb()
+        r1_task = str(uuid.uuid4())
+        db.round_tasks[generate_round_id(TOURNAMENT_ID, 1)] = [
+            TournamentTask(tournament_id=TOURNAMENT_ID, round_id=generate_round_id(TOURNAMENT_ID, 1), task_id=r1_task)
+        ]
+        repo_a = rounds.side_round_expected_repo_name(TOURNAMENT_ID, r1_task, HOTKEY_A)
+        repo_b = rounds.side_round_expected_repo_name(TOURNAMENT_ID, r1_task, HOTKEY_B)
+        db.expected_repos = {(r1_task, HOTKEY_A): repo_a, (r1_task, HOTKEY_B): repo_b}
+        db.install(
+            monkeypatch,
+            _pool(r1=[1], r2=[2]),
+            hub={f"{RAYONLABS_HF_USERNAME}/{repo_a}": None, f"{RAYONLABS_HF_USERNAME}/{repo_b}": "has adapter_config.json"},
+        )
+
+        created = await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A, HOTKEY_B], self.CONFIG)
+
+        task_id = str(db.next_task_id)
+        assert created.players == {HOTKEY_A: f"{RAYONLABS_HF_USERNAME}/{repo_a}"}
+        assert "not full weights" in created.left_out[HOTKEY_B]
+        starting = [write for write in db.writes if write[0] == "starting_model"]
+        assert starting == [("starting_model", task_id, HOTKEY_A, f"{RAYONLABS_HF_USERNAME}/{repo_a}")]
+        # The starting model is set before the tournament task row releases prep (and so training).
+        assert db.writes.index(starting[0]) < db.writes.index(("tournament_task", generate_round_id(TOURNAMENT_ID, 2), task_id))
+        assert not [write for write in db.writes if write[0] == "assign" and HOTKEY_B in write]
+
+    async def test_a_player_without_a_round_one_repo_is_left_out(self, monkeypatch):
+        db = FakeRoundsDb()
+        r1_task = str(uuid.uuid4())
+        db.round_tasks[generate_round_id(TOURNAMENT_ID, 1)] = [
+            TournamentTask(tournament_id=TOURNAMENT_ID, round_id=generate_round_id(TOURNAMENT_ID, 1), task_id=r1_task)
+        ]
+        repo_a = rounds.side_round_expected_repo_name(TOURNAMENT_ID, r1_task, HOTKEY_A)
+        db.expected_repos = {(r1_task, HOTKEY_A): repo_a, (r1_task, HOTKEY_B): "never-uploaded"}
+        db.install(monkeypatch, _pool(r2=[2]), hub={f"{RAYONLABS_HF_USERNAME}/{repo_a}": None})
+
+        created = await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A, HOTKEY_B], self.CONFIG)
+
+        assert list(created.players) == [HOTKEY_A]
+        assert "does not exist" in created.left_out[HOTKEY_B]
+
+    async def test_a_task_on_another_build_than_the_pool_is_deleted(self, monkeypatch):
+        db = FakeRoundsDb()
+        db.task_build = BUILD_ID + 1
+        db.install(monkeypatch, _pool(r1=[1]), hub={})
+
+        with pytest.raises(rounds.SideRoundError, match="not the pool's"):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
+
+        assert db.writes[-1] == ("delete_task", str(db.next_task_id))
+        assert not [write for write in db.writes if write[0] in ("assign", "tournament_task")]
+
+    async def test_a_round_is_not_created_twice_nor_without_its_pool_split(self, monkeypatch):
+        db = FakeRoundsDb()
+        db.install(monkeypatch, _pool(r2=[1]), hub={})
+        with pytest.raises(rounds.SideRoundError, match="no r1 questions"):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
+
+        round_id = generate_round_id(TOURNAMENT_ID, 2)
+        db.round_tasks[round_id] = [TournamentTask(tournament_id=TOURNAMENT_ID, round_id=round_id, task_id=str(uuid.uuid4()))]
+        with pytest.raises(rounds.SideRoundError, match="already has its task"):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A], self.CONFIG)
+        assert db.writes == []
+
+    def test_round_tasks_are_grpo_tasks(self):
+        assert _grpo_task().task_type == TaskType.GRPOTASK

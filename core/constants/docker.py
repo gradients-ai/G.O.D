@@ -49,6 +49,10 @@ DECODED_MODEL_URLS_ENV = "DECODED_MODEL_URLS"
 # GRPO_BASE_REFERENCE_RESULT_KEY (validator/evaluation/constants.py) next to the repos' results.
 GRPO_EVAL_SEED_KEY_ENV = "GRPO_EVAL_SEED_KEY"
 GRPO_SCORE_BASE_MODEL_ENV = "GRPO_SCORE_BASE_MODEL"
+# "1": a LoRA adapter submission is the miner's failed evaluation, never merged. Set by the dispatcher for affine answers
+# side tournament round tasks (OWN_PREVIOUS_ROUND), where each miner trains from its own previous output, so the task's
+# original model is not the base an adapter was trained on.
+GRPO_REQUIRE_FULL_WEIGHTS_ENV = "GRPO_REQUIRE_FULL_WEIGHTS"
 # Written last by the decode job, so its presence marks a complete upload.
 DECODED_MODEL_INDEX_NAME = "index.json"
 

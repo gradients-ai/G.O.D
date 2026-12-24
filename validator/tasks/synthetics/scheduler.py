@@ -909,8 +909,15 @@ async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, co
 
 
 @retry_network_with_backoff
-async def create_affine_grpo_task(config: Config) -> RawTask:
+async def create_affine_grpo_task(
+    config: Config,
+    hours_to_complete: float | None = None,
+    training_start_point: TrainingStartPoint = TrainingStartPoint.DEFAULT,
+) -> RawTask:
     """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
+
+    hours_to_complete overrides the hours sized from the model, and training_start_point is stored on the task as given:
+    the affine answers side tournament's round tasks (validator/side_tournament/rounds.py) are 2 h OWN_PREVIOUS_ROUND tasks.
 
     The train file holds one row per math prompt with its gold answer (extra), Affine's crowned rollouts and SFT traces;
     the test file holds the pool of eligible test prompts with their answers (Affine's active pool minus every prompt in
@@ -950,7 +957,11 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
             f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
             f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
         )
-        number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
+        number_of_hours = (
+            hours_to_complete
+            if hours_to_complete is not None
+            else get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
+        )
         task = GrpoRawTask(
             model_id=t_cst.AFFINE_GRPO_MODEL_ID,
             ds=build.ds,
@@ -971,6 +982,7 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
             account_id=service_cst.NULL_ACCOUNT_ID,
             yarn_factor=None,
             augmentation_config=None,
+            training_start_point=training_start_point,
         )
         task = await add_task(task, config.psql_db)
         try:

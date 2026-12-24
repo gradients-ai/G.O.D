@@ -1,8 +1,9 @@
 """GRPO absolute scoring: each model is scored on its own, through vLLM, with the task's reward functions.
 
 Env: as evaluators/grpo.py (DATASET or DATASET_URL, ORIGINAL_MODEL, DATASET_TYPE, FILE_FORMAT, MODELS), plus
-GRPO_EVAL_SEED_KEY (the first part of every sampling seed; the task id) and GRPO_SCORE_BASE_MODEL ("1" also scores
-ORIGINAL_MODEL, written under GRPO_BASE_REFERENCE_RESULT_KEY).
+GRPO_EVAL_SEED_KEY (the first part of every sampling seed; the task id), GRPO_SCORE_BASE_MODEL ("1" also scores
+ORIGINAL_MODEL, written under GRPO_BASE_REFERENCE_RESULT_KEY) and GRPO_REQUIRE_FULL_WEIGHTS ("1": a LoRA adapter is the
+repo's failed evaluation, never merged into ORIGINAL_MODEL).
 
 Per repo: GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt (single_grpo_absolute.py, one process per repo), the
 text after each sample's last </think> (or the whole sample) graded by every reward function in worker processes, then
@@ -186,6 +187,7 @@ def evaluate_repo(
     seed_key: str,
     generate: Generate,
     grade: Grade,
+    require_full_weights: bool = False,
 ) -> dict | str:
     """The repo's results-file entry: a GrpoEvalSuccess dump, an error string (the repo's failed evaluation: only a
     generation failure the submission caused) or an evaluation-error entry (not the miner's fault: an outage, our own
@@ -198,6 +200,7 @@ def evaluate_repo(
         system_prompt=dataset_type.system_prompt,
         seed_key=seed_key,
         settings=settings,
+        require_full_weights=require_full_weights,
     )
     outcome = generate(job)
     if isinstance(outcome, GrpoGenerationFailure):
@@ -339,6 +342,7 @@ def main() -> None:
     models_str = os.environ.get("MODELS", "")
     seed_key = os.environ.get(core_cst.GRPO_EVAL_SEED_KEY_ENV, "")
     score_base = os.environ.get(core_cst.GRPO_SCORE_BASE_MODEL_ENV, "").strip() == "1"
+    require_full_weights = os.environ.get(core_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV, "").strip() == "1"
     if not dataset and dataset_url:
         dataset = _download_dataset(dataset_url)
 
@@ -371,7 +375,15 @@ def main() -> None:
             continue
         try:
             results[key] = evaluate_repo(
-                model, original_model, rows, dataset_type, loaded, seed_key, generate_in_subprocess, grade
+                model,
+                original_model,
+                rows,
+                dataset_type,
+                loaded,
+                seed_key,
+                generate_in_subprocess,
+                grade,
+                require_full_weights=require_full_weights,
             )
         except Exception as e:
             # evaluate_repo turns every fault of the submission into its result, so whatever escapes is ours.

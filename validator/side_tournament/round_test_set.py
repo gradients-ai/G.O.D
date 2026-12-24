@@ -1,0 +1,86 @@
+"""The train and test split of a side tournament round task, from the rows of its Affine GRPO build.
+
+Every row's question id is the `task_id` in its `extra` JSON (the content service's build). The round's test set is its
+pool split's questions (r1, r2, r3: 500 each), taken from the build's test pool or its train file (the pool is drawn
+from both). Every pool question, of any split, is dropped from the train file the miner gets: its train rows carry the
+gold answer.
+"""
+
+import json
+
+from datasets import Dataset
+from datasets import concatenate_datasets
+
+from validator.db.sql.side_tournament import POOL_SPLITS
+
+
+EXTRA_COLUMN = "extra"
+QUESTION_ID_KEY = "task_id"
+
+
+class SideRoundTestSetError(ValueError):
+    """The build does not hold every question of the round's split, or the pool is not one build's."""
+
+
+def round_split(round_number: int) -> str:
+    """The pool split a round tests on: r1, r2 or r3."""
+    split = f"r{round_number}"
+    if split not in POOL_SPLITS:
+        raise SideRoundTestSetError(f"Side tournament round {round_number} has no test split")
+    return split
+
+
+def question_id(extra: object) -> str | None:
+    """The question id in a row's extra column (a JSON object or its string); None when it has none."""
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(extra, dict):
+        return None
+    value = extra.get(QUESTION_ID_KEY)
+    return str(value) if value is not None else None
+
+
+def _ids(ds: Dataset) -> list[str | None]:
+    return [question_id(extra) for extra in ds[EXTRA_COLUMN]]
+
+
+def side_round_split(
+    train_ds: Dataset, test_ds: Dataset, round_number: int, pool: list[dict], build_id: int | None
+) -> tuple[Dataset, Dataset]:
+    """(train, test) of the round: train without any pool question, test exactly the round split's questions (the test
+    pool's row first when a question is in both files, in file order: test pool rows, then train rows).
+
+    pool is the tournament's side_pool rows (question_id, split, build_id). Raises SideRoundTestSetError when the round's
+    split is empty, the pool was drawn from another build than the task's, or a question of the split is in neither file.
+    """
+    split = round_split(round_number)
+    round_ids = {row["question_id"] for row in pool if row["split"] == split}
+    if not round_ids:
+        raise SideRoundTestSetError(f"The side pool has no {split} questions")
+    pool_builds = {row["build_id"] for row in pool}
+    if build_id is not None and pool_builds != {build_id}:
+        raise SideRoundTestSetError(f"The side pool is from build(s) {sorted(pool_builds)}, the task from build {build_id}")
+    pool_ids = {row["question_id"] for row in pool}
+
+    taken: set[str] = set()
+
+    def pick(ids: list[str | None]) -> list[int]:
+        kept = []
+        for index, qid in enumerate(ids):
+            if qid in round_ids and qid not in taken:
+                taken.add(qid)
+                kept.append(index)
+        return kept
+
+    train_ids = _ids(train_ds)
+    from_test = test_ds.select(pick(_ids(test_ds)))
+    from_train = train_ds.select(pick(train_ids)).select_columns(test_ds.column_names)
+    missing = round_ids - taken
+    if missing:
+        raise SideRoundTestSetError(f"{len(missing)} of the {len(round_ids)} {split} questions are in neither build file")
+    test = concatenate_datasets([from_test, from_train.cast(from_test.features)]) if len(from_train) else from_test
+    train = train_ds.select([index for index, qid in enumerate(train_ids) if qid not in pool_ids])
+    return train, test

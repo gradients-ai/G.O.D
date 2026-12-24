@@ -211,6 +211,15 @@ async def _hold_prep(original: AnyTypeRawTask, error: Exception, config: Config)
     await notify_evaluation_exception(config, task_id=task_id, task_type=original.task_type, context=context, error=error)
 
 
+def task_needs_model_prep(task: AnyTypeRawTask) -> bool:
+    """Whether a prepped task goes on to model prep. Never for a side tournament round task (OWN_PREVIOUS_ROUND): its miners
+    start from different models, and a task-level prep would measure one of them, or the task's model, for all of them."""
+    if task.training_start_point == core_cst.TrainingStartPoint.OWN_PREVIOUS_ROUND:
+        return False
+    type_enabled = prep_cst.MODEL_PREP_ENABLED_BY_TASK_TYPE.get(task.task_type, False)
+    return type_enabled and not (task.is_organic and not prep_cst.BASELINE_STATS_ENABLED_ORGANIC)
+
+
 async def _prep_task(task: AnyTypeRawTask, config: Config):
     with LogContext(task_id=str(task.task_id)):
         original = task.model_copy(deep=True)
@@ -221,8 +230,7 @@ async def _prep_task(task: AnyTypeRawTask, config: Config):
             task = await get_task_config(task).task_prep_function(task, config.keypair, config.psql_db)
             logger.info(f"THE TASK HAS BEEN PREPPED {task}")
 
-            type_enabled = prep_cst.MODEL_PREP_ENABLED_BY_TASK_TYPE.get(task.task_type, False)
-            needs_model_prep = type_enabled and not (task.is_organic and not prep_cst.BASELINE_STATS_ENABLED_ORGANIC)
+            needs_model_prep = task_needs_model_prep(task)
 
             if needs_model_prep:
                 task.status = TaskStatus.AWAITING_MODEL_PREP

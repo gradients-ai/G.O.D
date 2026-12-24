@@ -12,6 +12,7 @@ Tests for the validator package, one directory per tested validator subpackage.
 | `lifecycle/` | Evaluation error handling, compression reference checks at finalisation and deployment cleanup. |
 | `nodes/` | Node refresh. |
 | `scoring/` | Task and tournament scoring. |
+| `side_tournament/` | Affine answers side tournament rounds: per-miner answers url, starting models, round test sets, no model prep, full weights at evaluation. |
 | `tasks/` | Task preparation: dataset splits, the calibration carve, compression eval sets and training hours. |
 | `tournament/` | Tournament rounds, boss rounds, the crown and weights. |
 

@@ -21,7 +21,9 @@ Whose fault a failure is. The miner is charged only for properties of the submis
   loads, or any weight of the submission is NaN or infinite (for a LoRA, any weight of the merged model);
 - a LoRA adapter that cannot be loaded onto the original model or merged into it;
 - a submission that is not a fine-tune of the original model (model_checks.model_is_a_finetune) fails to start in the
-  engine.
+  engine;
+- a LoRA adapter on a job that requires full weights (GrpoGenerationJob.require_full_weights: affine answers side
+  tournament rounds, where each miner trains from its own previous output, never the original model).
 
 Everything else is ours (evaluation_error=True): hub outages, the original model (loading it for a merge included), saving
 the merged model, the test set (a prompt longer than the original model's context), and an engine that fails to start on
@@ -505,6 +507,9 @@ def _model_to_serve(job: GrpoGenerationJob, original_config: dict, max_model_len
     listing = _fetch_from_submission("repo could not be listed", lambda: _list_repo(job.repo))
     if LORA_CONFIG_FILE not in listing.files:
         return _full_model(job, listing, original_config, max_model_len, work_dir)
+    if job.require_full_weights:
+        # The miner trained from its own starting model, not original_model: merging there would score another model.
+        raise SubmissionUnusable(f"{LORA_CONFIG_FILE} found: this task takes full weights only, not a LoRA adapter")
     merged_dir = _merge_lora(job.repo, listing.sha, job.original_model, work_dir)
     original_tensors, _ = _remote_tensors(job.original_model, None)
     _check_merged_weights(merged_dir, original_tensors, original_config)

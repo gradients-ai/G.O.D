@@ -112,6 +112,33 @@ async def get_side_pool(tournament_id: str, psql_db: PSQLDB, split: str | None =
         return [dict(row) for row in rows]
 
 
+async def get_side_round_pool_for_task(task_id: str, psql_db: PSQLDB) -> tuple[int, list[dict]] | None:
+    """(round number, every pool row of its tournament) for a task registered on a side tournament round; None when the
+    task is on no tournament round yet. The rows are dicts with question_id, split and build_id, ordered by question id."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        round_row = await connection.fetchrow(
+            f"""
+            SELECT tt.{cst.TOURNAMENT_ID}, tr.{cst.ROUND_NUMBER}
+            FROM {cst.TOURNAMENT_TASKS_TABLE} tt
+            JOIN {cst.TOURNAMENT_ROUNDS_TABLE} tr ON tr.{cst.ROUND_ID} = tt.{cst.ROUND_ID}
+            WHERE tt.{cst.TASK_ID}::TEXT = $1
+            """,
+            str(task_id),
+        )
+        if round_row is None:
+            return None
+        rows = await connection.fetch(
+            f"""
+            SELECT question_id, split, build_id FROM {cst.SIDE_POOL_TABLE}
+            WHERE tournament_id = $1
+            ORDER BY question_id
+            """,
+            round_row[cst.TOURNAMENT_ID],
+        )
+        return round_row[cst.ROUND_NUMBER], [dict(row) for row in rows]
+
+
 async def insert_side_eval(
     tournament_id: str,
     round_number: int,

@@ -421,6 +421,29 @@ def test_lora_is_merged_into_the_original_model_and_the_merged_dir_served(sga, h
     assert hub.snapshots == []
 
 
+def test_lora_is_refused_unmerged_when_full_weights_are_required(sga, hub):
+    """Side tournament rounds: the adapter's base is the miner's own previous model, not the original, so it is never merged."""
+    hub.repos[SUBMISSION] = {"adapter_config.json": b"{}", "adapter_model.safetensors": b""}
+
+    evaluation_error, error = failure(sga.generate(job().model_copy(update={"require_full_weights": True})))
+
+    assert evaluation_error is False
+    assert "full weights only" in error
+    assert FakeSampler.instances == []
+
+
+def test_full_weights_are_checked_against_the_original_model_when_required(sga, hub):
+    """Full weights descend from the original model through every round, so the fine-tune check and the tensor checks
+    still compare against it."""
+    hub.repos[SUBMISSION] = full_model_files()
+
+    result = sga.generate(job().model_copy(update={"require_full_weights": True}))
+
+    assert isinstance(result, GrpoGenerationOutput)
+    assert result.is_finetune is True
+    assert FakeSampler.instances[0].args[1:] == (ORIGINAL, 22, 1)
+
+
 def test_lora_that_cannot_be_merged_is_the_miners(sga, hub, monkeypatch):
     hub.repos[SUBMISSION] = {"adapter_config.json": b"{}"}
     monkeypatch.setattr(FakePeftModel, "error", RuntimeError("size mismatch for lora_A"))

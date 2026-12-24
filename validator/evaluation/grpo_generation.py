@@ -85,6 +85,8 @@ class GrpoGenerationJob(BaseModel):
     settings: GrpoGenerationSettings
     # Wall-clock time (Unix seconds) at which every engine stops and its unfinished samples score 0; None: no limit.
     deadline_unix: float | None = None
+    # A LoRA adapter is refused (the submission's fault) instead of merged into original_model (GRPO_REQUIRE_FULL_WEIGHTS).
+    require_full_weights: bool = False
 
 
 class GrpoGenerationOutput(BaseModel):

@@ -678,3 +678,15 @@ def test_a_grading_failure_escaping_the_repo_is_an_evaluation_error(monkeypatch,
 
     assert EVALUATION_ERROR_RESULT_KEY in results[REPO]
     assert "GradingFailed" in results[REPO][EVALUATION_ERROR_RESULT_KEY]
+
+
+@pytest.mark.parametrize("env_value,required", [(None, False), ("1", True)])
+def test_main_asks_for_full_weights_only_when_the_dispatcher_says_so(monkeypatch, tmp_path, env_value, required):
+    if env_value is None:
+        monkeypatch.delenv(core_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(core_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV, env_value)
+
+    _, generate = _run_main(monkeypatch, tmp_path, _dataset_type((ANSWER_FN, 1.0)), [REPO])
+
+    assert [job.require_full_weights for job in generate.jobs] == [required]

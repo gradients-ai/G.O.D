@@ -399,3 +399,22 @@ def test_the_within_batch_evaluator_refuses_a_rollout_task_before_any_work():
     with pytest.raises(ValueError, match="requires absolute scoring"):
         refuse_within_batch_grpo(GrpoDatasetType.model_validate_json(ROLLOUT_DATASET_TYPE.model_dump_json()))
     refuse_within_batch_grpo(DATASET_TYPE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_full_weights", [False, True])
+async def test_full_weights_are_required_only_when_asked(monkeypatch, require_full_weights):
+    raw = {REPO: {REPO: _complete_result(0.75)}, OTHER: {OTHER: _complete_result(0.25)}}
+    kwargs = {"require_full_weights": True} if require_full_weights else {}
+
+    _, captured, _, _ = await _dispatch(monkeypatch, raw, absolute_scoring=True, **kwargs)
+
+    env = captured["build_env_for_repo"](REPO)
+    assert (env.get(docker_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV) == "1") is require_full_weights
+    assert env["ORIGINAL_MODEL"] == BASE
+
+
+@pytest.mark.asyncio
+async def test_full_weights_cannot_be_asked_of_the_within_batch_evaluator(monkeypatch):
+    with pytest.raises(ValueError, match="require_full_weights"):
+        await _dispatch(monkeypatch, {}, require_full_weights=True)
