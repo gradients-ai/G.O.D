@@ -426,7 +426,7 @@ class TestBossSideAfterAnEarlyStop:
         world = SeedWorld(monkeypatch, decided=False)
         created: list[SeedRole] = []
 
-        async def create(role, _tid, _attempt, _live, _config):
+        async def create(role, _tid, _attempt, _live, _config, **_kwargs):
             created.append(role)
 
         monkeypatch.setattr(seed_tasks, "_create_seed", create)
