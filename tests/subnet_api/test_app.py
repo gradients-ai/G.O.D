@@ -416,5 +416,35 @@ async def test_tournament_details_pass_the_place_shares_and_boss_head_to_heads_t
     async with client(validator) as api:
         body = (await api.get("/tournament/tourn_abc/details")).json()
 
-    assert body["place_shares"][1] == {"position": 2, "hotkey": "b", "share": 0.25, "bonus_wins": 3}
-    assert body["boss_head_to_heads"] == details["boss_head_to_heads"]
+    assert body["place_shares"][1] == {
+        "position": 2, "hotkey": "b", "share": 0.25, "bonus_wins": 3, "affine_bonus_wins": 0, "affine_prizes": 0,
+    }  # fmt: skip
+    assert body["boss_head_to_heads"] == [
+        details["boss_head_to_heads"][0] | {"is_affine_task": False, "affine_top_scorer": False}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tournament_details_pass_the_affine_task_prize_through() -> None:
+    affine_row = {
+        "hotkey": "d", "final_position": None, "task_id": TASK_ID, "round_number": 3, "outcome": "win",
+        "is_affine_task": True, "affine_top_scorer": True,
+    }  # fmt: skip
+    details = DETAILS | {
+        "place_shares": [
+            {"position": 1, "hotkey": HOTKEY, "share": 0.75, "bonus_wins": 0},
+            {"position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 3, "affine_bonus_wins": 1, "affine_prizes": 0},
+            {"position": None, "hotkey": "d", "share": 0.10, "affine_prizes": 1},
+        ],
+        "boss_head_to_heads": [affine_row],
+    }
+    validator = FakeValidator()
+    validator.respond("/v1/tournaments/tourn_abc/details", json=details)
+    async with client(validator) as api:
+        body = (await api.get("/tournament/tourn_abc/details")).json()
+
+    assert body["boss_head_to_heads"] == [affine_row]
+    assert body["place_shares"][1]["affine_bonus_wins"] == 1
+    assert body["place_shares"][2] == {
+        "position": None, "hotkey": "d", "share": 0.10, "bonus_wins": 0, "affine_bonus_wins": 0, "affine_prizes": 1,
+    }  # fmt: skip

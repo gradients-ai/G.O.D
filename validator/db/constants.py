@@ -374,7 +374,10 @@ BOSS_AVERAGE_RANK = "boss_average_rank"
 COMPARED_ROUND_NUMBERS = "compared_round_numbers"
 SHARE_TO_BOSS = "share_to_boss"
 
-# Boss head-to-heads: each task a miner in a paid place (2nd, 3rd) played against the boss, with its outcome
+# Boss head-to-heads: each task a miner in a paid place (2nd, 3rd) played against the boss, with its outcome, and the
+# head-to-head of the top scorer of each Affine task (the Affine task prize)
 # (see validator/tournament/boss_head_to_heads.py)
 TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE = "tournament_boss_head_to_heads"
 HEAD_TO_HEAD_OUTCOME = "outcome"
+HEAD_TO_HEAD_IS_AFFINE_TASK = "is_affine_task"
+HEAD_TO_HEAD_AFFINE_TOP_SCORER = "affine_top_scorer"

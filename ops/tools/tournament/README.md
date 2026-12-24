@@ -7,7 +7,7 @@ Manual tournament control and inspection. Each tool states its usage in its modu
 | Path | Purpose |
 | --- | --- |
 | `approve_task_failure_review.py` | Lists and approves tasks held for review because more than half their trainings failed. |
-| `backfill_boss_head_to_heads.py` | Stores the boss head-to-heads of completed tournaments that have none. Dry run by default; `--apply` writes. |
+| `backfill_boss_head_to_heads.py` | Stores the boss head-to-heads of completed tournaments that have none. Dry run by default; `--apply` writes. Rows are stored with both Affine flags false (no Affine task prize) unless `--decide-affine-prize` is given, which decides the prize as completion does, for a tournament with no rows at all, even when 2nd and 3rd are both empty. The flag needs explicit tournament ids; without them the tool exits with an error and changes nothing, and it refuses a tournament with no winner yet. Use it only for a tournament whose completion stored nothing because the prize could not be decided (the validator alerts Discord with the command). |
 | `backfill_third_place.py` | Sets third place on completed tournaments that record only first and second. |
 | `code_review.py` | Shows or resolves a round 2 challenger code review (`show`, `agree`, `skip`). |
 | `complete_tournament.py` | Marks a finished tournament `completed`. |
