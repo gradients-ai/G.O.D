@@ -44,7 +44,7 @@ async def main() -> None:
                 """
                 SELECT hotkey, code_review
                 FROM tournament_participants
-                WHERE tournament_id = $1 AND code_review IS NOT NULL
+                WHERE tournament_id = $1
                 ORDER BY hotkey
                 """,
                 args.tournament_id,
@@ -53,7 +53,7 @@ async def main() -> None:
                 print("no round-2 code reviews")
                 return
             for row in rows:
-                print(f"{row['hotkey']}\t{row['code_review']}")
+                print(f"{row['hotkey']}\t{row['code_review'] or 'not reviewed'}")
             return
 
         status = "accepted" if args.command == "agree" else "rejected"
@@ -65,15 +65,21 @@ async def main() -> None:
             """
             UPDATE tournament_participants
             SET code_review = $3
-            WHERE tournament_id = $1 AND hotkey = $2 AND code_review = ANY($4::text[])
+            WHERE tournament_id = $1 AND hotkey = $2
+              AND (code_review = ANY($4::text[]) OR ($5 AND code_review IS NULL))
             """,
             args.tournament_id,
             args.hotkey,
             status,
             reviewable_statuses,
+            # skip may also cover an entrant not reviewed yet (e.g. while the review API is down)
+            args.command == "skip",
         )
         if result != "UPDATE 1":
-            raise SystemExit("No pending/needs_review code review matched that tournament and hotkey.")
+            raise SystemExit(
+                "No reviewable code review (pending/needs_review/error, or not reviewed yet for skip) "
+                "matched that tournament and hotkey."
+            )
         print(f"Code review marked {status}. Round 2 will resume on the next validator cycle.")
     finally:
         await connection.close()
