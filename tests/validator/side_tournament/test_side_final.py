@@ -54,6 +54,7 @@ class World:
         self.verdict: dict | None = None
         self.payout: dict | None = None
         self.evaluated: list[str] = []
+        self.ledgers: list[tuple] = []
 
     def install(self, monkeypatch):
         db = SimpleNamespace()
@@ -103,7 +104,8 @@ class World:
         async def eval_sets(tid, number, _):
             return [{"question_ids": ids}]
 
-        async def run_eval(task, repo, plan, records, seed_key):
+        async def run_eval(task, repo, plan, records, seed_key, ledger=None):
+            world.ledgers.append((ledger.tournament_id, ledger.round_number, ledger.hotkey))
             hotkey = next(h for h in world.vectors if repo.endswith(h[:8]))
             world.evaluated.append(hotkey)
             return hotkey
@@ -156,6 +158,12 @@ class World:
         monkeypatch.setattr(final.sharded_eval, "fetch_test_records", fetch)
         monkeypatch.setattr(final.sharded_eval, "record_question_id", lambda record: record["id"])
         monkeypatch.setattr(final.sharded_eval, "run_sharded_grpo_eval", run_eval)
+        monkeypatch.setattr(
+            final.sharded_eval,
+            "ShardLedger",
+            lambda tid, number, hotkey, db: SimpleNamespace(tournament_id=tid, round_number=number, hotkey=hotkey),
+            raising=False,
+        )
         monkeypatch.setattr(final.sharded_eval, "store_sharded_eval", store_eval)
         monkeypatch.setattr(final.evals, "get_round_vectors", round_vectors)
 
@@ -285,6 +293,7 @@ async def test_each_call_is_one_step_and_a_recorded_verdict_is_final(monkeypatch
     gate_calls, created, evaluated = list(world.gate_calls), world.created, list(world.evaluated)
     assert await final.run_final_step(TID, [A, B], config) is True
     assert (world.verdict, world.gate_calls, world.created, world.evaluated) == (first, gate_calls, created, evaluated)
+    assert sorted(world.ledgers) == sorted((TID, 4, h) for h in world.evaluated)  # one ledger per model, round 4
     assert len(set(world.evaluated)) == 3  # the boss and both finalists, each once
 
 

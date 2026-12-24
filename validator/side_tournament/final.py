@@ -115,7 +115,9 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
         plan = expected
     hotkey = todo[0]
     repo = _repo(await task_sql.get_expected_repo_name(UUID(task_id), hotkey, db))
-    combined = await sharded_eval.run_sharded_grpo_eval(task, repo, plan, records, seed_key=tournament_id)
+    # One ledger per model keeps the finished shards of its eval, so a retry of this step reruns only the missing ones.
+    ledger = sharded_eval.ShardLedger(tournament_id, SIDE_FINAL_ROUND_NUMBER, hotkey, db)
+    combined = await sharded_eval.run_sharded_grpo_eval(task, repo, plan, records, seed_key=tournament_id, ledger=ledger)
     await sharded_eval.store_sharded_eval(tournament_id, SIDE_FINAL_ROUND_NUMBER, hotkey, combined, db)
     logger.info(f"Side final {tournament_id}: evaluated {hotkey[:8]} ({len(todo) - 1} left)")
     return len(todo) == 1
