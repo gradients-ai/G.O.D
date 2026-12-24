@@ -672,6 +672,35 @@ async def mark_side_submission_scanned(tournament_id: str, hotkey: str, rows_dro
         )
 
 
+async def record_side_copy_check(tournament_id: str, results: dict[str, dict], holds: dict[str, str], psql_db: PSQLDB) -> None:
+    """Store the copy check's result for every checked miner (hotkey -> JSON-able dict) and mark it run, in one transaction.
+    holds (hotkey -> reason) sets code_review = needs_review with that reason, only where the code review passed the miner
+    ('clean'): a hold or an operator's decision of the review is never overwritten."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            for hotkey, result in results.items():
+                await connection.execute(
+                    f"""
+                    UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET copy_checked_at = NOW(), copy_check = $3::JSONB
+                    WHERE tournament_id = $1 AND hotkey = $2
+                    """,
+                    tournament_id,
+                    hotkey,
+                    json.dumps(result),
+                )
+            for hotkey, reason in holds.items():
+                await connection.execute(
+                    f"""
+                    UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET code_review = 'needs_review', code_review_reason = $3
+                    WHERE tournament_id = $1 AND hotkey = $2 AND code_review = 'clean'
+                    """,
+                    tournament_id,
+                    hotkey,
+                    reason,
+                )
+
+
 async def get_side_pool_drawn_at(tournament_id: str, psql_db: PSQLDB):
     """When the pool was drawn (None when it has not been)."""
     async with await psql_db.connection() as connection:

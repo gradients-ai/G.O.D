@@ -19,6 +19,7 @@ import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 from core.models.tournament_models import TournamentType
+from validator.side_tournament import copy_stage
 from validator.side_tournament import driver
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
@@ -72,6 +73,8 @@ class World:
         self.final_done = False
         self.embed_available = True
         self.embed_flags: dict[str, list[str]] = {}
+        self.rollouts: dict[str, list[str]] = {}  # public rollouts per question id
+        self.rollouts_fail = False
 
     def add(self, hotkey, answers):
         raw = json.dumps(answers).encode()
@@ -80,6 +83,7 @@ class World:
             committed_at=CREATED, answers_object_key=None, revealed_at=None, rejected_at=None, rejected_reason=None,
             rows_submitted=None, rows_dropped_pool=None, rows_dropped_scan=None, rows_dropped_clean=None,
             code_review=None, code_review_reason=None, cleaned_at=None, scanned_at=None,
+            copy_checked_at=None, copy_check=None,
         )  # fmt: skip
         self.objects[f"pending/{hotkey}"] = raw
 
@@ -156,6 +160,20 @@ def world(monkeypatch):
     async def mark_scanned(tid, hotkey, dropped_scan, db):
         w.submissions[hotkey].update(scanned_at=w.clock.now, rows_dropped_scan=dropped_scan)
 
+    async def record_copy_check(tid, results, holds, db):
+        w.calls.append("copy_check")
+        for hotkey, result in results.items():
+            w.submissions[hotkey].update(copy_checked_at=w.clock.now, copy_check=result)
+        for hotkey, reason in holds.items():
+            if w.submissions[hotkey]["code_review"] == "clean":  # the same condition as the real UPDATE
+                w.submissions[hotkey].update(code_review="needs_review", code_review_reason=reason)
+
+    async def fake_rollout_chunks(config, build_id, ids):
+        w.calls.append(f"rollouts:{build_id}")
+        if w.rollouts_fail:
+            raise OSError("train file unavailable")
+        return iter([{q: t for q, t in w.rollouts.items() if q in ids}] if w.rollouts else [])
+
     async def evaluated_at(tid, n, db):
         return w.evals_at.get(n)
 
@@ -179,6 +197,8 @@ def world(monkeypatch):
         (side_sql, "mark_side_submission_rejected", reject),
         (side_sql, "mark_side_submission_cleaned", mark_cleaned),
         (side_sql, "mark_side_submission_scanned", mark_scanned),
+        (copy_stage, "record_side_copy_check", record_copy_check),
+        (driver, "load_rollout_chunks", fake_rollout_chunks),
         (side_sql, "get_side_evals", get_side_evals),
         (side_sql, "get_side_round_evaluated_at", evaluated_at),
     ]:
@@ -569,3 +589,144 @@ async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
     world.clock.now = AFTER + timedelta(hours=driver.SIDE_FINAL_STAGE_HOURS, minutes=1)
     assert await step(world) == "final-needs-operator"
     assert len(world.final_calls) == 1 and world.status == TournamentStatus.ACTIVE
+
+
+# --- The copy check ---------------------------------------------------------------------------------------------------------
+
+
+def _long(tag, step=3):
+    """Answers of 25 words each, unique to the tag, so two miners with the same tag are exact copies."""
+    return [{"id": f"q{i}", "completion": " ".join(f"{tag}{i}x{k}" for k in range(25))} for i in range(0, N_QUESTIONS, step)]
+
+
+def _later(hotkey, world, minutes=5):
+    world.submissions[hotkey]["committed_at"] = CREATED + timedelta(minutes=minutes)
+
+
+async def _to_round_one(world):
+    await step(world)  # pool
+    return await step(world)
+
+
+def _players(world, n=1):
+    return set(next(c for c in world.calls if c.startswith(f"create:{n}")).split(":")[2].split(","))
+
+
+async def test_copied_pair_holds_the_later_miner_only(world, monkeypatch):
+    sent = []
+
+    async def fake_send(url, message):
+        sent.append(message)
+
+    monkeypatch.setattr(review, "send_to_discord", fake_send)
+    world.config.discord_url = "http://discord"
+    world.add(A, _long("same"))
+    world.add(B, _long("same"))
+    world.add(C, _long("own"))
+    _later(B, world)
+    _later(C, world, 9)
+    assert await _to_round_one(world) == "round1-created"
+    assert _players(world) == {A, C}
+    assert world.submissions[B]["code_review"] == "needs_review"
+    assert world.submissions[B]["code_review_reason"].startswith("copy check: 100% near-copies of hotkey-")
+    assert world.submissions[A]["code_review"] == "clean" and world.submissions[C]["code_review"] == "clean"
+    assert world.submissions[B]["copy_check"]["held"] and world.submissions[A]["copy_check"]["held"] is None
+    assert all(s["copy_checked_at"] for s in world.submissions.values())
+    assert len(sent) == 1 and B in sent[0] and "code_review --side agree" in sent[0]
+
+
+async def test_tie_on_commit_time_holds_both(world):
+    world.add(A, _long("same"))
+    world.add(B, _long("same"))
+    world.add(C, _long("own"))
+    assert await _to_round_one(world) == "round1-created"
+    assert _players(world) == {C}
+    assert world.submissions[A]["code_review"] == world.submissions[B]["code_review"] == "needs_review"
+    assert "same commit time" in world.submissions[A]["code_review_reason"]
+
+
+async def test_copying_public_rollouts_holds_that_miner(world):
+    world.add(A, _long("own"))
+    world.add(B, _long("pub"))
+    world.rollouts = {f"q{i}": [" ".join(f"pub{i}x{k}" for k in range(25))] for i in range(0, N_QUESTIONS, 3)}
+    assert await _to_round_one(world) == "round1-created"
+    assert _players(world) == {A}
+    assert world.submissions[B]["code_review"] == "needs_review"
+    assert "public Affine rollouts" in world.submissions[B]["code_review_reason"]
+    assert world.submissions[B]["copy_check"]["rollouts"]["flagged"]
+
+
+async def test_no_flags_lets_everyone_play(world):
+    world.add(A, _long("a"))
+    world.add(B, _long("b"))
+    world.rollouts = {"q0": ["unrelated rollout " * 20]}
+    assert await _to_round_one(world) == "round1-created"
+    assert _players(world) == {A, B}
+    assert all(s["copy_checked_at"] and s["copy_check"]["held"] is None for s in world.submissions.values())
+
+
+async def test_copy_check_runs_once_across_cycles(world):
+    world.add(A, _long("same"))
+    world.add(B, _long("same"))
+    _later(B, world)
+    await _to_round_one(world)
+    for _ in range(3):
+        await step(world)
+    assert world.calls.count("copy_check") == 1 and sum(c.startswith("rollouts:") for c in world.calls) == 1
+    world.submissions[B]["code_review"] = "rejected"  # the operator skipped the flag: the check does not hold B again
+    await step(world)
+    assert world.calls.count("copy_check") == 1 and world.submissions[B]["code_review"] == "rejected"
+
+
+async def test_review_does_not_clear_a_copy_hold_and_a_review_hold_is_kept(world):
+    world.add(A, _long("same"))
+    world.add(B, _long("same"))
+    world.add(C, _long("same"))
+    _later(B, world)
+    _later(C, world, 9)
+    world.review_status = {C: "needs_review"}
+    await _to_round_one(world)
+    assert world.submissions[B]["code_review"] == "needs_review" and "copy check" in world.submissions[B]["code_review_reason"]
+    assert world.submissions[C]["code_review"] == "needs_review"
+    assert world.submissions[C]["code_review_reason"] is None  # the review's hold and reason stand, the flag is in copy_check
+    assert world.submissions[C]["copy_check"]["held"]
+
+
+async def test_unreadable_rollouts_hold_round_one_and_retry(world):
+    world.add(A, _long("a"))
+    world.rollouts_fail = True
+    await step(world)
+    assert await step(world) == "prepare"
+    assert not world.submissions[A]["copy_checked_at"]
+    world.rollouts_fail = False
+    assert await step(world) == "round1-created"
+    assert world.submissions[A]["copy_checked_at"]
+
+
+async def test_the_real_review_leaves_a_copy_hold_alone(monkeypatch):
+    row = dict(
+        hotkey=B,
+        code_review="needs_review",
+        code_review_reason="copy check: 80% near-copies of hotkey-a",
+        repo="r",
+        commit_hash="c",
+    )
+    updates = []
+
+    async def subs(tid, db):
+        return [row]
+
+    async def participants(tid, db):
+        return []
+
+    async def update(*args):
+        updates.append(args)
+
+    async def never(participant, kind):
+        raise AssertionError("a held miner is not reviewed again")
+
+    monkeypatch.setattr(review, "get_side_submissions", subs)
+    monkeypatch.setattr(review, "get_tournament_participants", participants)
+    monkeypatch.setattr(review, "update_side_submission_code_review", update)
+    result = await review.review_side_submissions(TID, object(), None, never)
+    assert result.held == {B: row["code_review_reason"]} and not updates

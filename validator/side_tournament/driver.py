@@ -13,6 +13,8 @@ Stages, in order (what in the database says the stage is done):
   scan         scan.py n-gram stage here, the embedding stage through run_embedding_scan_job (a GPU pod, embed_job.py).
                                                                                     done: side_submissions.scanned_at
   review       review.review_side_submissions; a miner under review is held, the others go on.  done: code_review resolved
+  copy check   copy_stage.run_copy_check once, after the review: the later commit of a copying pair (both on a tie) and a miner
+               copying public rollouts is held like a review hold (needs_review). done: side_submissions.copy_checked_at
   R1, R2, R3   rounds.create_side_round_task (R2 and R3 with the advancers of the round before) -> wait for the round's
                trainings and evaluations -> evals.collect_round_evals -> advance.advance_round.
                                                                           done: the round's task and its side_evals rows
@@ -26,8 +28,10 @@ columns of side_submissions are written after clean (pool, clean) and scan (scan
 """
 
 import asyncio
+import json
 import os
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
@@ -46,6 +50,7 @@ from validator.db.database import PSQLDB
 from validator.infrastructure.minio_client import async_minio_client
 from validator.side_tournament import advance
 from validator.side_tournament import clean
+from validator.side_tournament import copy_stage
 from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
@@ -108,15 +113,9 @@ class PoolSource:
 # --- Injectable edges: the parts that need the network, a GPU or the bucket. Tests replace them. ----------------------------
 
 
-async def load_pool_source(config: Config, build_id: int | None = None) -> PoolSource:
-    """The latest Affine build (or build_id) with its train and test rows (D1 default: draw from train plus the eligible test
-    pool). The pool and the round tasks must come from the same build; rounds.create_side_round_task refuses a task whose
-    build differs, so a build that moved on between the draw and round 1 holds the tournament (retried each cycle)."""
+async def _fetch_build(config: Config, build_id: int | None):
     from validator.infrastructure.content_service import call_content_service
-    from validator.side_tournament.round_test_set import question_id
     from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
-    from validator.tasks.datasets.preparation import download_and_load_dataset
-    from validator.tasks.models import FileFormat
 
     if build_id is None:
         response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
@@ -124,7 +123,56 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
         response = await call_content_service(
             service_cst.GET_AFFINE_GRPO_PINNED_DATA_ENDPOINT, config.keypair, params={"build_id": build_id}
         )
-    build = parse_affine_grpo_build(response)
+    return parse_affine_grpo_build(response)
+
+
+async def load_rollout_chunks(
+    config: Config, build_id: int, ids: set[str], chunk_rows: int = 500
+) -> Iterator[dict[str, list[str]]]:
+    """The public rollouts (the train file's "rollouts" column, a list of {output, reward, round}) of the question ids in `ids`,
+    as an iterator of {question id: [output, ...]} dicts of at most chunk_rows ids each, read from the memory-mapped train file
+    a slice at a time, so the whole column is never held. The build is the pool's pinned one."""
+    from validator.side_tournament.round_test_set import question_id
+    from validator.tasks.datasets.preparation import download_and_load_dataset
+    from validator.tasks.models import FileFormat
+
+    build = await _fetch_build(config, build_id)
+    train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
+
+    def chunks() -> Iterator[dict[str, list[str]]]:
+        out: dict[str, list[str]] = {}
+        for start in range(0, len(train_ds), 1000):
+            batch = train_ds[start : start + 1000]
+            for extra, rollouts in zip(batch["extra"], batch["rollouts"], strict=True):
+                qid = question_id(extra)
+                if qid is None or qid not in ids:
+                    continue
+                if isinstance(rollouts, str):
+                    try:
+                        rollouts = json.loads(rollouts)
+                    except json.JSONDecodeError:
+                        continue
+                texts = [str(r["output"]) for r in rollouts or [] if isinstance(r, dict) and r.get("output")]
+                if texts:
+                    out.setdefault(qid, []).extend(texts)
+                if len(out) >= chunk_rows:
+                    yield out
+                    out = {}
+        if out:
+            yield out
+
+    return chunks()
+
+
+async def load_pool_source(config: Config, build_id: int | None = None) -> PoolSource:
+    """The latest Affine build (or build_id) with its train and test rows (D1 default: draw from train plus the eligible test
+    pool). The pool and the round tasks must come from the same build; rounds.create_side_round_task refuses a task whose
+    build differs, so a build that moved on between the draw and round 1 holds the tournament (retried each cycle)."""
+    from validator.side_tournament.round_test_set import question_id
+    from validator.tasks.datasets.preparation import download_and_load_dataset
+    from validator.tasks.models import FileFormat
+
+    build = await _fetch_build(config, build_id)
     train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
     test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
     candidates: dict[str, pool.Candidate] = {}
@@ -206,6 +254,11 @@ class _Run:
             build_ids = {row["build_id"] for row in self.pool_rows}
             self._source = await load_pool_source(self.config, next(iter(build_ids)) if len(build_ids) == 1 else None)
         return self._source
+
+    async def rollout_chunks(self, ids: set[str]) -> Iterator[dict[str, list[str]]]:
+        """The public rollouts of these question ids, from the pool's build (see load_rollout_chunks)."""
+        build_ids = {row["build_id"] for row in self.pool_rows}
+        return await load_rollout_chunks(self.config, next(iter(build_ids)), ids)
 
     async def index(self) -> scan.PoolIndex:
         if self._index is None:
@@ -315,6 +368,13 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
     if any(s.get("scanned_at") for s in live):
         await review.review_side_submissions(tid, run.db, run.config.discord_url)
         live = _live(await side_sql.get_side_submissions(tid, run.db))
+        if not copy_stage.already_run(live):
+            try:
+                await copy_stage.run_copy_check(tid, live, run.db, read_object, run.rollout_chunks, run.config.discord_url)
+            except Exception as e:  # noqa: BLE001 - answers or rollouts unreadable: nobody plays unchecked, retried next cycle
+                logger.warning(f"Side tournament {tid}: the copy check could not run, retrying later: {e}")
+                return None
+            live = _live(await side_sql.get_side_submissions(tid, run.db))
     held = [s for s in live if s.get("scanned_at") and s.get("code_review") not in SIDE_REVIEW_PASS | SIDE_REVIEW_EXCLUDED]
     if held and now < drawn_at + timedelta(hours=SIDE_REVIEW_HOLD_HOURS):
         return None

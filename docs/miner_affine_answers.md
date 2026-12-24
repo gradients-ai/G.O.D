@@ -102,7 +102,7 @@ A row is dropped when any chunk is flagged. Write each completion about its own 
 
 **Drop counts (planned, OPEN).** The validator records how many of your rows were dropped. Publishing per-miner counts by reason (invalid, pool, unknown id, duplicate, blob, scan) is planned but not built yet. Content would never be published, only counts.
 
-**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The earliest commit wins. A flag goes to an operator, who decides (planned: the copy check is not yet run by the tournament). The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
+**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The check runs once per tournament, after the scan and the code review and before round 1. The earliest commit wins: in a flagged pair the later commit is held, and both are held when the commit times are equal. A miner whose completions copy the public rollouts is held too. A held miner sits out round 1 like a miner held in code review, and an operator is told and decides: agree excludes the miner, skip lets it play. The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
 
 ## What your script gets
 

@@ -58,13 +58,20 @@ def _failure_reason(exc: Exception, has_token: bool) -> str:
     return f"Code review failed: {exc}"[:MAX_REASON_CHARS]
 
 
-async def _notify(tournament_id: str, hotkey: str, status: str, reason: str, discord_url: str | None) -> None:
+async def _notify(
+    tournament_id: str,
+    hotkey: str,
+    status: str,
+    reason: str,
+    discord_url: str | None,
+    source: str = "Side tournament code review",
+) -> None:
     if not discord_url:
         return
     command = "python -m ops.tools.tournament.code_review --side"
     message = "\n".join(
         [
-            f"Side tournament code review held a miner before round 1 ({status}). The tournament and other miners go on.",
+            f"{source} held a miner before round 1 ({status}). The tournament and other miners go on.",
             f"Tournament: {tournament_id} ({TournamentType.AFFINE_ANSWERS.value})",
             f"Miner: {hotkey}",
             f"Reason: {reason}",
