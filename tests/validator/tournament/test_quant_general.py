@@ -1,13 +1,12 @@
 """General compression tasks: the slots of a quant tournament that compress a public base model on general web text.
 
-From QUANT_GENERAL_EFFECTIVE_FROM, round 2 and the boss round's round-2 slot have no text seed: their task is created
+Round 2 and the boss round's round-2 slot have no text seed: their task is created
 PENDING on a model of the slot's size band, with a source row of kind `general`. The kind, format and nats budget still come
 from the kind draw. A replacement keeps the model and the kind and takes the next attempt of the corpus draw.
 """
 
 import math
 from datetime import datetime
-from datetime import timedelta
 from datetime import timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -44,8 +43,6 @@ from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 
 
-AFTER = t_cst.QUANT_GENERAL_EFFECTIVE_FROM + timedelta(days=1)
-BEFORE = t_cst.QUANT_GENERAL_EFFECTIVE_FROM - timedelta(seconds=1)
 GENERAL_ROLES = {SeedRole.QUANT_R2, SeedRole.BOSS_R2_FREEFORM}
 
 
@@ -71,15 +68,12 @@ def _general_task(task_type, *, model_id, ds, quant_format, boss, nats_budget, m
 
 
 class GeneralWorld(QuantWorld):
-    """QuantWorld whose quant tournament was created after general tasks (and so after the kind draw) took effect."""
+    """QuantWorld with general tasks in their slots."""
 
     def __init__(self, env, monkeypatch) -> None:  # noqa: F811
         super().__init__(env, monkeypatch)
         self.general: list = []
         self.incompatible: set[str] = set()
-        created_at = AsyncMock(return_value=AFTER)
-        monkeypatch.setattr(quant_general, "_tournament_created_at", created_at)
-        monkeypatch.setattr(quant_kind_draw, "_tournament_created_at", created_at)
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
         # No slot is the Affine task here (its own tests cover it): the five other slots stay chained on their text seed.
@@ -124,31 +118,28 @@ def _round(round_number: int) -> GroupRound:
 
 
 class TestWhichSlotsAreGeneral:
-    @pytest.mark.parametrize("slot", list(QuantSourceSlot))
-    def test_no_slot_is_general_before_the_date(self, slot):
-        assert quant_general.is_general_slot(slot, BEFORE) is False
-
-    def test_from_the_date_exactly_round_two_and_the_boss_round_two_slot_are_general(self):
-        general = {slot for slot in QuantSourceSlot if quant_general.is_general_slot(slot, t_cst.QUANT_GENERAL_EFFECTIVE_FROM)}
+    def test_round_two_and_the_boss_round_two_slot_are_general(self):
+        general = {slot for slot in QuantSourceSlot if quant_general.is_general_slot(slot)}
 
         assert general == {QuantSourceSlot.R2, QuantSourceSlot.BOSS_R2_FREEFORM}
 
-    def test_a_naive_creation_time_is_read_as_utc(self):
-        naive = t_cst.QUANT_GENERAL_EFFECTIVE_FROM.replace(tzinfo=None)
-
-        assert quant_general.is_general_slot(QuantSourceSlot.R2, naive) is True
-        assert quant_general.is_general_slot(QuantSourceSlot.R2, naive - timedelta(seconds=1)) is False
-
-    def test_general_tasks_start_after_the_kind_draw_and_every_general_slot_draws_a_kind(self):
-        assert t_cst.QUANT_GENERAL_EFFECTIVE_FROM >= t_cst.QUANT_KIND_DRAW_EFFECTIVE_FROM
+    def test_every_general_slot_draws_a_kind_and_has_a_model_band(self):
         assert set(t_cst.QUANT_GENERAL_SLOTS) <= set(t_cst.QUANT_KIND_DRAW_SLOTS)
         assert set(t_cst.QUANT_GENERAL_MODEL_BANDS_B) == set(t_cst.QUANT_GENERAL_SLOTS)
 
-    async def test_a_slot_that_is_never_general_does_not_read_the_tournament(self, monkeypatch):
-        created_at = AsyncMock(side_effect=AssertionError("read"))
-        monkeypatch.setattr(quant_general, "_tournament_created_at", created_at)
+    async def test_a_slot_that_is_never_general_does_not_read_the_database(self, monkeypatch):
+        monkeypatch.setattr(quant_general.sources_sql, "list_quant_task_sources", AsyncMock(side_effect=AssertionError("read")))
 
         assert await quant_general.tournament_slot_is_general(QUANT_TID, QuantSourceSlot.R1, SimpleNamespace()) is False
+
+    @pytest.mark.parametrize("superseded", [False, True])
+    async def test_a_general_slot_that_had_a_text_seed_task_stays_text_seed(self, monkeypatch, superseded):
+        row = SimpleNamespace(slot=QuantSourceSlot.R2, source_kind=QuantSourceKind.TEXT_SEED, superseded=superseded)
+        monkeypatch.setattr(quant_general.sources_sql, "list_quant_task_sources", AsyncMock(return_value=[row]))
+        config = SimpleNamespace(psql_db=None)
+
+        assert await quant_general.tournament_slot_is_general(QUANT_TID, QuantSourceSlot.R2, config) is False
+        assert await quant_general.tournament_slot_is_general(QUANT_TID, QuantSourceSlot.BOSS_R2_FREEFORM, config) is True
 
 
 class TestModels:
@@ -222,7 +213,7 @@ class TestSeeds:
 
         for role in GENERAL_ROLES:
             slot = QUANT_SLOT_BY_SEED_ROLE[role]
-            draw = quant_kind_draw.quant_slot_draw(QUANT_TID, slot, AFTER)
+            draw = quant_kind_draw.quant_slot_draw(QUANT_TID, slot)
             task = gw.env.tasks[seeds[role].task_id]
             assert (task.task_type, task.quant_format, task.nats_budget) == (draw.task_type, draw.quant_format, draw.nats_budget)
 
@@ -255,13 +246,20 @@ class TestSeeds:
 
         assert len(gw.general) == 2 and len(gw.sources.sources) == 7
 
-    async def test_a_tournament_created_before_the_date_has_no_general_seed(self, gw, monkeypatch):
-        monkeypatch.setattr(quant_general, "_tournament_created_at", AsyncMock(return_value=BEFORE))
+    async def test_a_tournament_running_at_the_deploy_keeps_text_seeds_in_its_general_slots(self, gw, monkeypatch):
+        """Its seeds were created on text seeds before general tasks were deployed; a replacement after it stays text seed."""
+        real_rule = quant_general.tournament_slot_is_general
+        monkeypatch.setattr(quant_general, "tournament_slot_is_general", AsyncMock(return_value=False))
+        await gw.create_seeds()
+        monkeypatch.setattr(quant_general, "tournament_slot_is_general", real_rule)
+        old = gw.quant_seed(SeedRole.QUANT_R2)
+        gw.env.tasks[old.task_id].status = TaskStatus.PREP_TASK_FAILURE
 
-        seeds = await gw.create_seeds()
+        new = await seed_tasks.replace_seed(old, "prep failed", gw.config)
 
-        assert not gw.general and len(seeds) == 7
-        assert all(source.source_kind == QuantSourceKind.TEXT_SEED for source in gw.sources.sources)
+        assert not gw.general and new.task_id != old.task_id
+        assert gw.sources.live(QUANT_TID, QuantSourceSlot.R2).source_kind == QuantSourceKind.TEXT_SEED
+        assert await quant_general.tournament_slot_is_general(QUANT_TID, QuantSourceSlot.R2, gw.config) is False
 
 
 class TestReplacement:
@@ -377,7 +375,7 @@ def saved(monkeypatch):
 
     monkeypatch.setattr(scheduler, "add_task", AsyncMock(side_effect=add_task))
     monkeypatch.setattr(scheduler, "get_model_num_params", lambda model_id: 3_000_000_000)
-    created = AsyncMock(return_value=(SimpleNamespace(tournament_id=QUANT_TID), AFTER))
+    created = AsyncMock(return_value=(SimpleNamespace(tournament_id=QUANT_TID), datetime(2027, 1, 11, tzinfo=timezone.utc)))
     monkeypatch.setattr(scheduler.tournament_sql, "get_tournament_with_created_at", created)
     return SimpleNamespace(psql_db=None)
 
@@ -511,11 +509,6 @@ def test_the_source_row_of_a_general_task_needs_no_text_seed_and_a_text_seed_row
         ).source_kind
         == QuantSourceKind.TEXT_SEED
     )
-
-
-def test_the_effective_date_is_before_the_launch_tournament_and_after_the_one_before_it():
-    assert datetime(2027, 1, 4, 12, tzinfo=timezone.utc) < t_cst.QUANT_GENERAL_EFFECTIVE_FROM
-    assert t_cst.QUANT_GENERAL_EFFECTIVE_FROM < datetime(2027, 1, 11, tzinfo=timezone.utc)
 
 
 def test_creation_hours_use_the_listed_size_without_asking_the_hub(monkeypatch):
