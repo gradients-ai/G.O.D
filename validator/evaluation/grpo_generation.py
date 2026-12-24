@@ -118,6 +118,8 @@ class GrpoShardOutput(BaseModel):
 
 class GrpoShardStage(str, Enum):
     ENGINE_START = "engine_start"
+    # The engine started but what it loaded breaks the task's quant spec (quant grade mode only: quant_grade_shard.py).
+    LAYER_CHECK = "layer_check"
     GENERATION = "generation"
     # Killed because another engine of the same evaluation failed first.
     STOPPED = "stopped"

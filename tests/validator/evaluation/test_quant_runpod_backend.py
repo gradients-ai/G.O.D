@@ -112,6 +112,45 @@ async def test_basilica_backend_drops_runpod_instance_types(monkeypatch):
     assert captured == {"repos": ["org/a"]}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", [None, "god-eval-ref-"], ids=["default", "long-reference"])
+async def test_both_backends_pass_the_deployment_name_prefix_through(monkeypatch, prefix):
+    captured = []
+
+    async def fake_run_single(**kwargs):
+        captured.append(kwargs["deployment_name_prefix"])
+        return {"eval_loss": 1.0}
+
+    monkeypatch.setattr(runpod, "_run_single_runpod_eval_repo", fake_run_single)
+    monkeypatch.setattr(basilica, "_run_single_basilica_eval_repo", fake_run_single)
+    common = dict(
+        repos=["org/a"],
+        model_name="org/base",
+        task_type="InstructTextDatasetType",
+        image="eval:test",
+        source="print('runner')",
+        build_env_for_repo=lambda repo: {"MODELS": repo},
+        gpu_count=1,
+        gpu_models=["H100"],
+        task_id=None,
+        psql_db=None,
+        repo_to_hotkey={},
+        persist_deployment_ids=False,
+        deployment_name_prefix=prefix,
+    )
+
+    await runpod.run_runpod_eval_repos(**common)
+    await basilica.run_basilica_eval_repos(min_gpu_memory_gb=None, **common)
+
+    assert captured == [prefix, prefix]
+
+
+def test_a_runpod_run_name_takes_the_given_prefix():
+    assert runpod.generate_runpod_run_name().startswith(runpod.RUNPOD_RUN_NAME_PREFIX)
+    name = runpod.generate_runpod_run_name("god-eval-ref-")
+    assert name.startswith("god-eval-ref-") and len(name) <= 63
+
+
 def _http_status_error(status_code: int) -> httpx.HTTPStatusError:
     request = httpx.Request("POST", "http://dstack/api/project/main/runs/get")
     return httpx.HTTPStatusError("err", request=request, response=httpx.Response(status_code, request=request))

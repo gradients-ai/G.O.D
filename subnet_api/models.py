@@ -278,9 +278,11 @@ class TournamentTaskScorePublic(PublicModel):
     pvp_individual_scores: list[TournamentPvPIndividualScore] | None = None
     paired_example_wins: PairedExampleWinsPublic | None = None
     boss_comparisons: list[BossComparisonPublic] | None = None
-    # A freeform compression task's loss rule, in the unit it was set in ("ratio" or "nats"); None on other tasks.
+    # A freeform compression task's loss rule, in the unit it was set in ("ratio", "nats" or "pass_rate"); None on other tasks.
     # Ratio: ln P = penalty_curvature x max(0, test_loss / reference_loss - knee)^2, out above cap.
     # Nats: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2, out above cap_nats.
+    # Pass rate (the Affine task): out only when a paired per-question test against the reference is
+    # pass_rate_test_confidence sure (one-sided) that the pass rate is more than allowed_pass_rate_drop below the reference's.
     penalty_unit: str | None = None
     knee: float | None = None
     cap: float | None = None
@@ -288,6 +290,8 @@ class TournamentTaskScorePublic(PublicModel):
     budget_nats: float | None = None
     cap_nats: float | None = None
     penalty_curvature_nats: float | None = None
+    allowed_pass_rate_drop: float | None = None
+    pass_rate_test_confidence: float | None = None
 
 
 class TournamentRoundPublic(PublicModel):

@@ -486,6 +486,31 @@ QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
 )
 
+# The slots the Affine task is picked from (seeded by the tournament id), in a pinned order: written out, never derived, so
+# the pick of a running tournament never changes. BOSS_R2_FREEFORM is not one of them.
+AFFINE_QUANT_SLOT_CHOICES: tuple[QuantSourceSlot, ...] = (
+    QuantSourceSlot.BOSS_R3_FIXED,
+    QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
+    QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
+)
+# The model every Affine task compresses: Affine's published Affine-I-9B at a pinned commit (bf16, multimodal), as a
+# text-only bf16 copy in the team org (vision tensors dropped, model.language_model.* renamed model.*, lm_head kept, every
+# kept tensor byte-equal to the source; source.json in the repo lists the source files and their sha256). The task refuses
+# the copy at any other commit (affine_quant.affine_quant_model).
+AFFINE_QUANT_SOURCE_REPO = "affine-sn120/Affine-I-9B"
+AFFINE_QUANT_SOURCE_REVISION = "0936636dd1b478cb2e2fd3782b942d7a957be07d"
+AFFINE_QUANT_MODEL_REPO = "gradients-io-tournaments/affine-i-9b-text-0936636d"
+AFFINE_QUANT_MODEL_REVISION = "d16c6a27f5476a0d15867c0ada59243284fa067d"
+# The Affine slot falls back to its normal compression task (a text boss model on the slot's text seed) when its Affine task
+# cannot be created (the content service's build or the model is unavailable) this long after the tournament was created.
+# Before that a failed draw is retried every cycle. Once the slot holds a normal task it stays normal for the tournament.
+AFFINE_QUANT_FALLBACK_AFTER_SECONDS = 6 * 3600
+# ... and only once the draw keeps failing: at least this many failed draws in a row, the first at least
+# AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS ago, so one blip never drops the Affine task. Counted per process: a restart
+# starts the count again (a later fallback, never an earlier one).
+AFFINE_QUANT_FALLBACK_MIN_FAILURES = 3
+AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS = 3600
+
 
 def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:
     """An option of a whole-bit kind: its width is shared with every other whole-bit kind (2, 3 or 4)."""
@@ -561,6 +586,9 @@ QUANT_REFERENCE_EVAL_RETRIES = 1
 # --- Own-model quant reference pre-pass (validator/tournament/quant_reference_prepass.py) ----------------------
 # Concurrent bf16 reference measurements (one Basilica deployment each) across all (task, hotkey) pairs.
 QUANT_REFERENCE_PREPASS_CONCURRENCY = 4
+# Concurrent graded (Affine compression) reference measurements. Each runs for hours on 2 GPUs, so they run as their own
+# background tasks, outside QUANT_REFERENCE_PREPASS_CONCURRENCY, and never hold up the other references.
+QUANT_AFFINE_REFERENCE_PREPASS_CONCURRENCY = 2
 # A human is pinged at every this-many-th consecutive infra failure of one (task, hotkey) measurement; it retries every
 # cycle until it succeeds, and the miner's training waits for it.
 QUANT_REFERENCE_PREPASS_FAILURES_BEFORE_ALERT = 3

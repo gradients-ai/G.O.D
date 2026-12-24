@@ -1,6 +1,7 @@
 import os
 
 from validator.tasks.datasets.constants import GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+from validator.tasks.datasets.constants import QUANT_CALIBRATION_MIN_ROWS
 
 
 PERCENTAGE_OF_TASKS_THAT_SHOULD_BE_INSTRUCT_TEXT = 0.75
@@ -145,6 +146,9 @@ AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD = 2
 AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS = 5
 # The eligible test pool must hold at least a full test sample, so every task scores the same number of prompts.
 AFFINE_GRPO_MIN_TEST_PROMPTS = GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+# An Affine compression task draws its test sample and, from the rest of the pool, at least QUANT_CALIBRATION_MIN_ROWS
+# calibration prompts (preparation.affine_quant_calibration_indices), so its build needs a pool of both.
+AFFINE_QUANT_MIN_TEST_PROMPTS = AFFINE_GRPO_MIN_TEST_PROMPTS + QUANT_CALIBRATION_MIN_ROWS
 # Prompts whose rollouts have both passing and failing rewards carry the GRPO learning signal (an all-pass or all-fail
 # group has zero advantage). The floor sits well under the ~6,200 a full build has, so it refuses a broken build (a failed
 # answer join or a missing batch archive collapses the count), not an ordinary dip.

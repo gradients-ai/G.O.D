@@ -79,6 +79,7 @@ def plan_eval_reconcile(
     orphan_grace: datetime.timedelta,
     ghost_grace: datetime.timedelta,
     managed_deployment_names: set[str] | None = None,
+    long_reference_names: set[str] | None = None,
 ) -> ReconcilePlan:
     """Pure decision function (no I/O) so the reconcile logic is unit-testable.
 
@@ -98,6 +99,10 @@ def plan_eval_reconcile(
 
     `active` are the `evaluations` rows carrying a deployment id (individual evals); `pvp_reservations`
     are the per-pair reservations on `pvp_pair_results` (PvP evals).
+
+    `long_reference_names` are live deployments of a graded reference measurement (the quant reference pre-pass of an
+    Affine compression task): no row backs them and they run for hours, so they are orphans only once older than
+    EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS (or `orphan_grace`, if longer).
     """
     live_names = {dep.name for dep in live}
     managed_deployment_names = live_names if managed_deployment_names is None else managed_deployment_names
@@ -106,7 +111,7 @@ def plan_eval_reconcile(
         for dep in live
         if dep.name in managed_deployment_names
         and dep.name not in backed_ids
-        and (now - dep.created_at) >= orphan_grace
+        and (now - dep.created_at) >= _orphan_grace_for(dep.name, orphan_grace, long_reference_names)
     }
     ghosts = {
         row.deployment_id
@@ -121,6 +126,15 @@ def plan_eval_reconcile(
         and (now - r.updated_at) >= (ghost_grace if r.verified else orphan_grace)
     )
     return ReconcilePlan(orphan_deployments=orphans, ghost_deployment_ids=ghosts, ghost_pvp_pairs=ghost_pvp)
+
+
+def _orphan_grace_for(
+    name: str, orphan_grace: datetime.timedelta, long_reference_names: set[str] | None
+) -> datetime.timedelta:
+    """The age a live deployment with no backing must reach before it is reaped."""
+    if long_reference_names and name in long_reference_names:
+        return max(orphan_grace, datetime.timedelta(seconds=vcst.EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS))
+    return orphan_grace
 
 
 def _parse_created_at(value) -> datetime.datetime | None:
@@ -154,6 +168,7 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
     observed_at = datetime.datetime.now(datetime.timezone.utc)
     live: list[LiveDeployment] = []
     managed_deployment_names: set[str] = set()
+    long_reference_names: set[str] = set()
     for dep in raw_deployments:
         name = getattr(dep, "name", None)
         created_at = _parse_created_at(getattr(dep, "created_at", None))
@@ -167,6 +182,11 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
                 and friendly_name.startswith(vcst.EVAL_BASILICA_DEPLOYMENT_NAME_PREFIX)
             ):
                 managed_deployment_names.add(name)
+            if name.startswith(vcst.EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX) or (
+                isinstance(friendly_name, str)
+                and friendly_name.startswith(vcst.EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX)
+            ):
+                long_reference_names.add(name)
 
     runpod_available = False
     if load_dstack_config(required=False) is not None:
@@ -181,6 +201,8 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
                     )
                 )
                 managed_deployment_names.add(deployment.deployment_id)
+                if deployment.run_name.startswith(vcst.EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX):
+                    long_reference_names.add(deployment.deployment_id)
         except Exception as e:
             logger.warning(f"eval reconcile: could not list Runpod deployments: {e}")
 
@@ -241,6 +263,7 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
         orphan_grace,
         ghost_grace,
         managed_deployment_names,
+        long_reference_names,
     )
     runpod_orphan_grace = datetime.timedelta(seconds=vcst.EVAL_RUNPOD_ORPHAN_GRACE_SECONDS)
     runpod_orphans = {
@@ -249,7 +272,7 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
         if is_runpod_deployment_id(deployment.name)
         and deployment.name in managed_deployment_names
         and deployment.name not in backed_ids
-        and (now - deployment.created_at) >= runpod_orphan_grace
+        and (now - deployment.created_at) >= _orphan_grace_for(deployment.name, runpod_orphan_grace, long_reference_names)
     }
     if runpod_orphans - plan.orphan_deployments:
         plan = ReconcilePlan(
@@ -314,3 +337,35 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
             f"{len(pvp_reservations)} pvp reservation(s), nothing to reconcile"
         )
     return plan
+
+
+async def stop_live_deployments_named(prefix: str) -> set[str]:
+    """Delete every live eval deployment, Basilica or Runpod, whose name starts with prefix; returns the names found.
+
+    Best-effort (a provider that cannot be listed is skipped and logged). Used by the reference pre-pass to stop a graded
+    measurement of a task that the process which started it can no longer collect (it restarted)."""
+    found: set[str] = set()
+    try:
+        deployments = await asyncio.to_thread(basilica.BasilicaClient().list)
+        names = set()
+        for dep in deployments:
+            name = getattr(dep, "name", None)
+            friendly_name = getattr(dep, "friendly_name", None)
+            if name and (
+                name.startswith(prefix) or (isinstance(friendly_name, str) and friendly_name.startswith(prefix))
+            ):
+                names.add(name)
+        if names:
+            await cleanup_basilica_deployments_by_name(names)
+        found |= names
+    except Exception as e:
+        logger.warning(f"could not list Basilica deployments named {prefix}*: {e}")
+    if load_dstack_config(required=False) is not None:
+        try:
+            ids = {d.deployment_id for d in await list_live_runpod_eval_deployments() if d.run_name.startswith(prefix)}
+            if ids:
+                await cleanup_runpod_deployments_by_id(ids)
+            found |= ids
+        except Exception as e:
+            logger.warning(f"could not list Runpod deployments named {prefix}*: {e}")
+    return found

@@ -29,6 +29,7 @@ from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
 from validator.tasks.models import RawTask
+from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.requests import get_model_num_params
@@ -46,6 +47,7 @@ from validator.tasks.synthetics.scheduler import create_continuous_sft_task
 from validator.tasks.synthetics.scheduler import create_synthetic_dpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_grpo_task
 from validator.tasks.synthetics.scheduler import create_synthetic_instruct_text_task
+from validator.tasks.synthetics.scheduler import recreate_affine_quant_task
 from validator.tasks.synthetics.scheduler import recreate_chained_quant_task
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import constants as t_cst
@@ -62,6 +64,7 @@ from validator.tournament.models import ImageRoundSpec
 from validator.tournament.models import ImageTaskSpec
 from validator.tournament.models import KnockoutRound
 from validator.tournament.models import QuantRoundSpec
+from validator.tournament.models import QuantSourceKind
 from validator.tournament.models import Round
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
@@ -923,6 +926,9 @@ async def create_new_task_of_same_type(task: RawTask, config: Config, max_num_pr
         )
 
     if task.task_type in QUANT_TASK_TYPES:
+        if is_affine_quant_task(task):
+            # Self-contained: the same Affine model, kind and spec on the current Affine build.
+            return await recreate_affine_quant_task(config, task)
         if not is_chained(task):
             raise ValueError(f"Quant task {task.task_id} is not chained; every tournament quant task is chained on a seed")
         # Pinned to its upstream and data (a compression task to its continuous chunk): the replacement is an identical held copy.
@@ -1484,7 +1490,13 @@ async def replace_tournament_task(
                 original_source.model_copy(
                     update={
                         "quant_task_id": UUID(str(new_task.task_id)),
-                        "source_model_repo": None,
+                        # A text_seed row is released again onto its text task's model; any other kind keeps the
+                        # model it was created on (the replacement compresses the same one).
+                        "source_model_repo": (
+                            original_source.source_model_repo
+                            if original_source.source_kind != QuantSourceKind.TEXT_SEED
+                            else None
+                        ),
                         "source_is_fallback": False,
                         "superseded": False,
                     }
@@ -1812,32 +1824,45 @@ async def _create_boss_round_task_without_boss(
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
     registered instead of drawing another task. Raises MissingBossRoundSeeds while the quant tournament is not bound or the
     slot's text seed has no final row (a text replacement is pending), so the round stays PENDING, alerted once, and is
-    retried.
+    retried. The tournament's Affine slot (seed_tasks.affine_slot_in_play) needs neither: it draws an Affine task again, on
+    the failed seed's model, or the slot's normal task when that cannot be had (seed_tasks.draw_affine_or_fall_back).
     """
-    # seed_tasks imports this module, so the draw is imported here.
+    # seed_tasks imports this module, so the draws are imported here.
+    from validator.tournament.seed_tasks import affine_slot_in_play
+    from validator.tournament.seed_tasks import draw_affine_or_fall_back
     from validator.tournament.seed_tasks import draw_compression_task
 
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     text_role = QUANT_SLOT_SPECS[slot].text_role
-    binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
-    if binding is None:
-        raise MissingBossRoundSeeds(tournament_id, [text_role.value])
+    live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
+    is_affine = await affine_slot_in_play(slot, tournament_id, live, config)
+    binding = None
+    if not is_affine:
+        binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
+        if binding is None:
+            raise MissingBossRoundSeeds(tournament_id, [text_role.value])
     task = None
     replacing_task_id = None
-    live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
     if live is not None:
         if await seeds_sql.get_seed_task_by_task_id(live.quant_task_id, config.psql_db) is None:
             task = await task_sql.get_task(live.quant_task_id, config.psql_db)
         else:
             replacing_task_id = live.quant_task_id
     if task is None:
-        text_seed = await quant_sources.slot_text_seed(binding, slot, config)
-        if text_seed is None:
-            raise MissingBossRoundSeeds(tournament_id, [text_role.value])
-        created = await draw_compression_task(role, tournament_id, text_seed, config)
-        source = await quant_sources.record_new_quant_task(
-            quant_sources.new_task_source(UUID(str(created.task_id)), binding, slot, text_seed), config, replacing_task_id
-        )
+        created = await draw_affine_or_fall_back(role, tournament_id, config, replacing_task_id) if is_affine else None
+        if created is not None:
+            new_source = quant_sources.new_affine_task_source(UUID(str(created.task_id)), tournament_id, slot, created.model_id)
+        else:
+            if binding is None:
+                binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
+                if binding is None:
+                    raise MissingBossRoundSeeds(tournament_id, [text_role.value])
+            text_seed = await quant_sources.slot_text_seed(binding, slot, config)
+            if text_seed is None:
+                raise MissingBossRoundSeeds(tournament_id, [text_role.value])
+            created = await draw_compression_task(role, tournament_id, text_seed, config)
+            new_source = quant_sources.new_task_source(UUID(str(created.task_id)), binding, slot, text_seed)
+        source = await quant_sources.record_new_quant_task(new_source, config, replacing_task_id)
         is_ours = source.quant_task_id == UUID(str(created.task_id))
         task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
         if task is None:
