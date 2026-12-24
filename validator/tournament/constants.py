@@ -553,10 +553,9 @@ QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
 )
 
 # ---- General compression tasks (quant_general.py) ----
-# A quant tournament created at or after this instant plays QUANT_GENERAL_SLOTS as general tasks: a base model from
-# GENERAL_QUANT_MODELS on general web text (validator/tasks/general_corpus.py) instead of the text boss's model on the text
-# task's data. The slot keeps the kind, format and nats budget the kind draw gives it. An earlier tournament is unchanged.
-QUANT_GENERAL_EFFECTIVE_FROM = datetime(2027, 1, 9, tzinfo=timezone.utc)
+# These slots of a quant tournament play general tasks: a base model from GENERAL_QUANT_MODELS on general web text
+# (validator/tasks/general_corpus.py) instead of the text boss's model on the text task's data. The slot keeps the kind,
+# format and nats budget the kind draw gives it. A slot that already had a text-seed task keeps text seeds.
 QUANT_GENERAL_SLOTS: tuple[QuantSourceSlot, ...] = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R2_FREEFORM)
 # The size band in B params each general slot draws its model from: lower bound included, upper bound excluded for the
 # round and included for the boss round.

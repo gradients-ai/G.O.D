@@ -1,8 +1,9 @@
 """General compression tasks: the slots of a quant tournament that compress a public base model on general web text.
 
-A general slot (QUANT_GENERAL_SLOTS, in a tournament created from QUANT_GENERAL_EFFECTIVE_FROM) has no text seed behind
-it. Its kind, format and nats budget still come from the tournament's kind draw (quant_kind_draw.py): general is a
-property of the slot, laid over whatever kind the draw gives it. This module decides which slots are general, draws the
+A general slot (QUANT_GENERAL_SLOTS) has no text seed behind it, unless the slot already had a text-seed task (a
+tournament that was running when general tasks were deployed keeps its text seeds). Its kind, format and nats budget
+still come from the tournament's kind draw (quant_kind_draw.py): general is a property of the slot, laid over whatever
+kind the draw gives it. This module decides which slots are general, draws the
 slot's model and creates its task with its source row (source_kind general), so the slot never has two live tasks and the
 task never exists without its row.
 
@@ -14,14 +15,11 @@ and a new test set.
 
 import random
 from collections.abc import AsyncGenerator
-from datetime import datetime
-from datetime import timezone
 from uuid import UUID
 
 from core.logging import get_logger
 from validator.app.config import Config
 from validator.db.sql import quant_sources as sources_sql
-from validator.db.sql import tournaments as tournament_sql
 from validator.tasks import general_corpus
 from validator.tasks.models import RawTask
 from validator.tasks.quant_shapes import filter_quant_compatible
@@ -37,26 +35,19 @@ from validator.tournament.quant_kind_draw import quant_slot_draw
 logger = get_logger(__name__)
 
 
-def is_general_slot(slot: QuantSourceSlot, tournament_created_at: datetime) -> bool:
-    """Whether a slot of a tournament created at tournament_created_at (a naive time is UTC) is a general task."""
-    created_at = tournament_created_at
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    return slot in t_cst.QUANT_GENERAL_SLOTS and created_at >= t_cst.QUANT_GENERAL_EFFECTIVE_FROM
-
-
-async def _tournament_created_at(tournament_id: str, config: Config) -> datetime:
-    tournament, created_at = await tournament_sql.get_tournament_with_created_at(tournament_id, config.psql_db)
-    if tournament is None or created_at is None:
-        raise ValueError(f"Tournament {tournament_id} not found; cannot tell whether its compression slots are general")
-    return created_at
+def is_general_slot(slot: QuantSourceSlot) -> bool:
+    """Whether the slot plays general tasks (QUANT_GENERAL_SLOTS)."""
+    return slot in t_cst.QUANT_GENERAL_SLOTS
 
 
 async def tournament_slot_is_general(tournament_id: str, slot: QuantSourceSlot, config: Config) -> bool:
-    """is_general_slot for a stored tournament. A slot outside QUANT_GENERAL_SLOTS never reads the tournament."""
-    if slot not in t_cst.QUANT_GENERAL_SLOTS:
+    """Whether the slot of a stored tournament draws a general task: it is a general slot and has never had a text-seed
+    task. A text-seed row (superseded or not) means its tasks were created before general tasks were deployed, or that
+    the slot fell back to a text seed; its replacements stay text seed. A slot outside QUANT_GENERAL_SLOTS reads nothing."""
+    if not is_general_slot(slot):
         return False
-    return is_general_slot(slot, await _tournament_created_at(tournament_id, config))
+    rows = await sources_sql.list_quant_task_sources(tournament_id, config.psql_db)
+    return not any(row.slot == slot and row.source_kind == QuantSourceKind.TEXT_SEED for row in rows)
 
 
 def general_model_candidates(tournament_id: str, slot: QuantSourceSlot) -> list[str]:
@@ -111,8 +102,7 @@ async def general_slot_model(tournament_id: str, slot: QuantSourceSlot, config: 
 async def create_general_slot_task(tournament_id: str, slot: QuantSourceSlot, config: Config, *, boss: bool) -> RawTask:
     """A new general task for a slot: the slot's model, the kind, format and nats budget of the tournament's kind draw,
     and the next attempt of the slot's corpus draw. boss selects the boss-round hours budget."""
-    created_at = await _tournament_created_at(tournament_id, config)
-    draw = quant_slot_draw(tournament_id, slot, created_at)
+    draw = quant_slot_draw(tournament_id, slot)
     primary, secondary = general_corpus.pick_corpora(tournament_id, slot.value)
     ds = general_corpus.GeneralQuantDs(
         primary=primary,
