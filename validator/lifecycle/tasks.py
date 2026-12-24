@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 import core.constants.environments as core_cst
 import validator.db.sql.nodes as nodes_sql
+import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as tasks_sql
 import validator.db.sql.tournament_seeds as seeds_sql
 import validator.db.sql.tournaments as tournament_sql
@@ -38,6 +39,7 @@ from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.tasks import evaluate_and_score_hotkeys
 from validator.scoring.tasks import finalize_task_scores_from_raw_losses
+from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.tasks.config import get_task_config
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.fetch import DataFetchError
@@ -276,6 +278,12 @@ async def _processing_pending_tasks(config: Config):
     clean_all_hf_datasets_cache()
 
 
+async def _is_side_final_task(task: AnyTypeRawTask, config: Config) -> bool:
+    """The affine answers side tournament's final task: final.py evaluates it itself (sharded, on its 2k questions), so the
+    lifecycle never seeds or runs its evaluation, and its task is SUCCESS once its training has settled."""
+    return await side_sql.is_side_final_task(str(task.task_id), SIDE_FINAL_ROUND_NUMBER, config.psql_db)
+
+
 async def _seed_task_evaluations_for_evaluation(config: Config) -> None:
     preevaluation_tasks = await tasks_sql.get_tasks_with_status(
         TaskStatus.PREEVALUATION, psql_db=config.psql_db, tournament_filter="all", benchmark_filter="include"
@@ -284,6 +292,10 @@ async def _seed_task_evaluations_for_evaluation(config: Config) -> None:
     for task in preevaluation_tasks:
         try:
             assert task.task_id is not None
+            if await _is_side_final_task(task, config):
+                task.status = TaskStatus.SUCCESS
+                await tasks_sql.update_task(task, config.psql_db)
+                continue
             await tasks_sql.add_task_evaluation_pairs(task.task_id, config.psql_db, include_failed_training=False)
             task.status = TaskStatus.EVALUATING
             add_context_tag("status", task.status.value)
@@ -702,6 +714,8 @@ async def _get_tasks_ready_for_evaluation(config: Config) -> list[RawTask]:
     )
     for task_id in tournament_task_ids:
         task = await tasks_sql.get_task(task_id, config.psql_db)
+        if task and await _is_side_final_task(task, config):
+            continue
         if task and await _seed_evaluation_deferred(task, config):
             continue
         if task:
@@ -710,7 +724,7 @@ async def _get_tasks_ready_for_evaluation(config: Config) -> list[RawTask]:
     completed_training_task_ids = await tournament_sql.get_tasks_with_all_training_completed(config.psql_db)
     for task_id in completed_training_task_ids:
         task = await tasks_sql.get_task(task_id, config.psql_db)
-        if task and not await _held_boss_round_seed(task, config):
+        if task and not await _held_boss_round_seed(task, config) and not await _is_side_final_task(task, config):
             tasks_by_id[str(task.task_id)] = task
 
     return list(tasks_by_id.values())

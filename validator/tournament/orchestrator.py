@@ -54,6 +54,7 @@ from validator.app.config import Config
 from validator.app.config import load_config
 from validator.db.sql import gpu_costs as gpu_cost_sql
 from validator.db.sql import quant_sources as quant_sources_sql
+from validator.db.sql import side_tournament as side_sql
 from validator.db.sql import submissions_and_scoring as submissions_and_scoring_sql
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournament_seeds as seeds_sql
@@ -73,6 +74,7 @@ from validator.infrastructure.trainer_auth import trainer_auth_headers
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import QuantSkuReference
 from validator.scoring.tasks import _get_dataset_type
+from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.tasks.details import try_db_connections
 from validator.tasks.models import AnyQuantRawTask
 from validator.tasks.models import AnyTypeRawTask
@@ -2199,6 +2201,8 @@ async def seed_tournament_evaluations_from_training(config: Config):
 
             for task in training_tasks:
                 try:
+                    if await side_sql.is_side_final_task(str(task.task_id), SIDE_FINAL_ROUND_NUMBER, config.psql_db):
+                        continue
                     await task_sql.add_task_evaluation_pairs(task.task_id, config.psql_db)
                 except Exception as e:
                     logger.error(f"Error seeding evaluation rows for task {task.task_id}: {str(e)}", exc_info=True)
@@ -2240,6 +2244,12 @@ async def _move_completed_tasks_to_preevaluation(config: Config):
                     logger.info(f"Holding seed {task.task_id} before PREEVALUATION: unattached or unfinished")
                     continue
                 if task.task_type == TaskType.QUANTFREEFORMTASK and not await _freeform_decodes_settled(task, config):
+                    continue
+                if await side_sql.is_side_final_task(str(task.task_id), SIDE_FINAL_ROUND_NUMBER, config.psql_db):
+                    # The side final is evaluated by validator/side_tournament/final.py, not the lifecycle: no evaluation.
+                    task.status = TaskStatus.SUCCESS
+                    await task_sql.update_task(task, config.psql_db)
+                    logger.info(f"Moved side final task {task.task_id} from training to success; no lifecycle evaluation")
                     continue
                 task.status = TaskStatus.PREEVALUATION
                 await task_sql.update_task(task, config.psql_db)

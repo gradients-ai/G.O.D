@@ -690,3 +690,27 @@ async def get_side_round_evaluated_at(tournament_id: str, round_number: int, psq
             tournament_id,
             round_number,
         )
+
+
+async def is_side_final_task(task_id: str, final_round_number: int, psql_db: PSQLDB) -> bool:
+    """Whether the task is the final's (the given round of an affine answers tournament). The lifecycle does not evaluate
+    it: validator/side_tournament/final.py evaluates the final itself, sharded."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        return bool(
+            await connection.fetchval(
+                f"""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM {cst.TOURNAMENT_TASKS_TABLE} tt
+                    JOIN {cst.TOURNAMENT_ROUNDS_TABLE} tr ON tr.{cst.ROUND_ID} = tt.{cst.ROUND_ID}
+                    JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = tt.{cst.TOURNAMENT_ID}
+                    WHERE tt.{cst.TASK_ID}::TEXT = $1
+                      AND tr.{cst.ROUND_NUMBER} = $2
+                      AND t.{cst.TOURNAMENT_TYPE} = 'affine_answers'
+                )
+                """,
+                str(task_id),
+                final_round_number,
+            )
+        )
