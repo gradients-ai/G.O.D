@@ -181,6 +181,31 @@ async def notify_tournament_dedup_resolved(
         logger.error(f"Failed to send Discord notification for R2 dedup resolution: {e}")
 
 
+async def notify_challenger_code_review_paused(
+    tournament_id: str,
+    tournament_type: str,
+    unreviewed: list[str],
+    error: str,
+    retry_delay_s: int,
+    discord_url: str,
+):
+    """Round-2 code review is waiting out a transient API outage; nothing is recorded for the entrants."""
+    try:
+        command = "python -m ops.tools.tournament.code_review"
+        lines = [
+            "Round-2 code review paused: the review API keeps failing (temporary error). Round 2 waits.",
+            f"Tournament: {tournament_id} ({tournament_type})",
+            f"Not yet reviewed: {', '.join(unreviewed) or 'none'}",
+            f"Error: {error}",
+            "",
+            f"The review retries by itself every {retry_delay_s // 60} min; this message repeats hourly while it fails.",
+            f"To let an entrant play without a review: {command} skip {tournament_id} <hotkey>",
+        ]
+        await send_to_discord(discord_url, "\n".join(lines))
+    except Exception as e:
+        logger.error(f"Failed to send Discord code review pause notice: {e}")
+
+
 async def notify_challenger_code_review(
     tournament_id: str,
     tournament_type: str,
