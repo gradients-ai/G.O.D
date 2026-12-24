@@ -10,6 +10,8 @@ from core.models.payload_models import ModelPrepRequest
 from core.models.payload_models import ModelPrepResponse
 from core.models.payload_models import TrainerCancelRequest
 from core.models.payload_models import TrainerJob
+from core.models.payload_models import TrainerPrepullRequest
+from core.models.payload_models import TrainerPrepullResponse
 from core.models.payload_models import TrainerProxyRequest
 from core.models.payload_models import TrainerTaskLog
 from core.models.task_models import TaskStatus
@@ -20,6 +22,7 @@ from trainer.containers.dataset_cache import download_whitelisted_datasets
 from trainer.host import are_gpus_available
 from trainer.host import clone_repo
 from trainer.host import get_gpu_info
+from trainer.image_prepull import get_prepuller
 from trainer.job_state import _start_model_prep_unlocked
 from trainer.job_state import _start_task_unlocked
 from trainer.job_state import _task_lock
@@ -41,6 +44,7 @@ from validator.infrastructure.service_constants import GET_GPU_AVAILABILITY_ENDP
 from validator.infrastructure.service_constants import GET_RECENT_TASKS_ENDPOINT
 from validator.infrastructure.service_constants import MODEL_PREP_ENDPOINT
 from validator.infrastructure.service_constants import MODEL_PREP_STATUS_ENDPOINT
+from validator.infrastructure.service_constants import PREPULL_IMAGES_ENDPOINT
 from validator.infrastructure.service_constants import PROXY_TRAINING_IMAGE_ENDPOINT
 from validator.infrastructure.service_constants import TASK_DETAILS_ENDPOINT
 
@@ -226,6 +230,11 @@ async def cancel_training(req: TrainerCancelRequest) -> JSONResponse:
     return JSONResponse(content={"cancelled": True})
 
 
+async def prepull_images(req: TrainerPrepullRequest) -> TrainerPrepullResponse:
+    """Pull prebuilt tournament images in the background (trainer/image_prepull.py). Returns at once."""
+    return TrainerPrepullResponse(statuses=get_prepuller().request(req.image_refs))
+
+
 def factory_router() -> APIRouter:
     router = APIRouter(tags=["Proxy Trainer"])
     router.add_api_route(
@@ -242,6 +251,9 @@ def factory_router() -> APIRouter:
     )
     router.add_api_route(
         CANCEL_TRAINING_ENDPOINT, cancel_training, methods=["POST"], dependencies=[Depends(verify_orchestrator_ip)]
+    )
+    router.add_api_route(
+        PREPULL_IMAGES_ENDPOINT, prepull_images, methods=["POST"], dependencies=[Depends(verify_orchestrator_ip)]
     )
     router.add_api_route(TASK_DETAILS_ENDPOINT, get_task_details, methods=["GET"], dependencies=[Depends(verify_orchestrator_ip)])
     router.add_api_route(

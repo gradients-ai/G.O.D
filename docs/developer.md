@@ -105,6 +105,7 @@ Written by `task config`:
 | `IMAGE_BUILD_WOODPECKER_URL`, `IMAGE_BUILD_WOODPECKER_TOKEN`, `IMAGE_BUILD_WOODPECKER_REPO_ID` | `validator/tournament/image_builds.py` | Required, with the five below: training images are built on the [image build box](../ops/image_builder/README.md). Without all eight, no image is built and tournament training waits. `https://<box>`, its Woodpecker API token, and the repo id `setup.sh configure-repo` prints. |
 | `IMAGE_BUILD_SNAPSHOT_REPO`, `IMAGE_BUILD_SNAPSHOT_TOKEN` | `validator/tournament/image_builds.py` | The private snapshot repo (`https://github.com/<owner>/<repo>.git`) and a token with read and write on it (contents only; it needs no `workflow` permission, because CI config is removed from every snapshot). Keep GitHub Actions disabled on the snapshot repo. |
 | `IMAGE_BUILD_REGISTRY`, `IMAGE_BUILD_REGISTRY_USERNAME`, `IMAGE_BUILD_REGISTRY_PASSWORD` | `validator/tournament/image_builds.py` | `<box>:5000`, and the read-only `trainer` login (`state/trainer.pass` on the box), to read image digests. |
+| `IMAGE_BUILD_MAX_OUTSTANDING` | `validator/tournament/image_builds.py` | Optional, default `3`: images building at once. Set it to the box's `IMAGE_BUILD_CONCURRENCY`, so the validator, not Woodpecker, holds the queue and decides the order. |
 
 Added by hand:
 
@@ -151,6 +152,8 @@ Added by hand:
 | `MODEL_HASH_SALT` | `trainer/model_artifacts.py` | Salt for the anonymous model cache directory names. Keep it secret and stable. |
 | `S3_SECURE` | `validator/infrastructure/minio_client.py` | Same value as on the validator. |
 | `QUANT_DECODE_UPLOAD_RETRY_WINDOW_SECONDS` | `trainer/constants.py` | Optional. How long a decoded upload that fails on network errors is retried in the background before it counts as an infra error. Default `7200`; `0` turns the retry off. See [Pending uploads](../trainer/quant_decode/README.md#pending-uploads). |
+| `PREPULL_MIN_FREE_DISK_GB` | `trainer/constants.py` | Optional. A pre-pull of a tournament image is skipped while the Docker root has less than this free. Default `100`. See [Images](../trainer/README.md#images). |
+| `PREPULL_DOCKER_ROOT` | `trainer/constants.py` | Optional. The directory whose free space `PREPULL_MIN_FREE_DISK_GB` is checked against. Default: `DockerRootDir` from `docker info`. |
 | `QUANT_DECODE_UPLOAD_RETRY_MIN_FREE_DISK_GB` | `trainer/constants.py` | Optional. Decoded files are kept for an upload retry only while the decode work root has this much disk free. Default `50`. |
 | `QUANT_DECODE_UPLOAD_PART_BYTES`, `QUANT_DECODE_UPLOAD_PARALLEL`, `QUANT_DECODE_UPLOAD_SEND_SLICE_BYTES`, `QUANT_DECODE_UPLOAD_HTTP_*`, `QUANT_DECODE_UPLOAD_MIN_BYTES_PER_SECOND` | `trainer/constants.py` | Optional. Tuning of decoded-file uploads for a slow or lossy link. Defaults and meaning: [`trainer/quant_decode/README.md`](../trainer/quant_decode/README.md#decode-job). |
 | `LOKI_ENDPOINT`, `LOKI_USERNAME`, `LOKI_PASSWORD` | `task deploy-trainer-logs` | Log shipping. See [Observability](#observability). |
