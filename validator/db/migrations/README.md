@@ -147,6 +147,7 @@ task dbup
 | `20261207120000_quant_freeform_nats_budget.sql` | Add `quant_tasks.penalty_unit` (`ratio` or `nats`), the unit a freeform task's penalty constants are set in. |
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
+| `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the affine answers side tournament. |
 
 ## See also
 

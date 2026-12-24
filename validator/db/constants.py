@@ -84,6 +84,12 @@ AFFINE_GRPO_CHECKED_AT = "checked_at"
 AFFINE_GRPO_CHECK_AGE_HOURS = "check_age_hours"
 AFFINE_GRPO_STALE = "stale"
 
+# Affine answers side tournament
+SIDE_SUBMISSIONS_TABLE = "side_submissions"
+SIDE_POOL_TABLE = "side_pool"
+SIDE_EVALS_TABLE = "side_evals"
+SIDE_BENCHMARKS_TABLE = "side_benchmarks"
+
 # PvP Pair Results Table Columns
 PVP_HOTKEY_A = "hotkey_a"
 PVP_HOTKEY_B = "hotkey_b"
