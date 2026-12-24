@@ -7,6 +7,7 @@ catch paraphrases the n-gram stage misses. A row is dropped when any chunk is fl
 Rows are streamed one at a time; only the n-gram index (a set of ints) and the dropped ids are kept in memory.
 """
 
+import hashlib
 import re
 import unicodedata
 from collections.abc import Iterable
@@ -67,15 +68,20 @@ def chunk_texts(text: str, chunk_words: int = CHUNK_WORDS, overlap: int = CHUNK_
     return [" ".join(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap)]
 
 
+def _phrase_hash(toks) -> int:
+    """Stable 64-bit hash of a word sequence, the same in every process."""
+    return int.from_bytes(hashlib.blake2b("\x1f".join(toks).encode("utf-8"), digest_size=8).digest(), "big")
+
+
 def _windows(toks: list[str], n: int) -> Iterator[int]:
     for i in range(len(toks) - n + 1):
-        yield hash(tuple(toks[i : i + n]))
+        yield _phrase_hash(toks[i : i + n])
 
 
 class PoolIndex:
     """Hashed word n-grams of the pool questions and gold answers.
 
-    Hashes use Python's per-process hash, so an index is valid only inside the process that built it.
+    Hashes are stable blake2b digests, so an index built in one process is valid in another.
     """
 
     def __init__(self, ngram: int = NGRAM):
@@ -91,12 +97,12 @@ class PoolIndex:
         self.n_questions += 1
         q = words(question)
         a = words(answer)
-        fragments = frozenset(_windows(q, FRAGMENT_WORDS)) if len(q) >= FRAGMENT_WORDS else frozenset({hash(tuple(q))})
+        fragments = frozenset(_windows(q, FRAGMENT_WORDS)) if len(q) >= FRAGMENT_WORDS else frozenset({_phrase_hash(q)})
         for toks in (q, a):
             if len(toks) >= self.ngram:
                 self._long.update(_windows(toks, self.ngram))
         if MIN_SHORT_QUESTION_WORDS <= len(q) < self.ngram:
-            self._short.setdefault(len(q), set()).add(hash(tuple(q)))
+            self._short.setdefault(len(q), set()).add(_phrase_hash(q))
         if 0 < len(a) < self.ngram:
             self._answers.setdefault(a[0], []).append((tuple(a), fragments))
 
