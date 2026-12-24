@@ -96,10 +96,17 @@ def _system_prompt(config: dict[str, Any], tournament_type: str) -> str:
     return f"{config['system_prompt']}\n\n{image_rules}"
 
 
+def _user_prompt_template(config: dict[str, Any], tournament_type: str) -> str:
+    """The side review runs before round 1, so it has its own wording; every other type keeps the round-2 text."""
+    if tournament_type == TournamentType.AFFINE_ANSWERS.value:
+        return config["side_user_prompt_template"]
+    return config["user_prompt_template"]
+
+
 async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[str]) -> IntegrityVerdict:
     ClaudeAgentOptions, ResultMessage, query = _import_claude_sdk()
     config = _load_config()
-    prompt = config["user_prompt_template"].format(
+    prompt = _user_prompt_template(config, tournament_type).format(
         tournament_type=tournament_type,
         requested_datasets=", ".join(requested_datasets) if requested_datasets else "none",
     )

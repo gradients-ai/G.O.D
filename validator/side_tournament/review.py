@@ -20,6 +20,7 @@ from core.models.tournament_models import TournamentType
 from validator.db.database import PSQLDB
 from validator.db.sql.side_tournament import get_side_submissions
 from validator.db.sql.side_tournament import update_side_submission_code_review
+from validator.db.sql.tournaments import get_tournament_participants
 from validator.infrastructure.challenger_code_review import review_challenger_code
 from validator.tournament.models import IntegrityVerdict
 from validator.tournament.models import TournamentParticipant
@@ -47,6 +48,14 @@ def _stored_reason(verdict: IntegrityVerdict) -> str:
     if verdict.evidence:
         text += " | evidence: " + "; ".join(verdict.evidence[:8])
     return text[:MAX_REASON_CHARS]
+
+
+def _failure_reason(exc: Exception, has_token: bool) -> str:
+    """The stored reason of a review that crashed. A failed clone is a repo the validator cannot read."""
+    if "Failed to clone repository" in str(exc):
+        detail = "the miner's GitHub token was refused" if has_token else "no GitHub token on file"
+        return f"Private repo, no read access ({detail}): {exc}"[:MAX_REASON_CHARS]
+    return f"Code review failed: {exc}"[:MAX_REASON_CHARS]
 
 
 async def _notify(tournament_id: str, hotkey: str, status: str, reason: str, discord_url: str | None) -> None:
@@ -79,6 +88,8 @@ async def review_side_submissions(
 ) -> SideReviewResult:
     """Review every enrolled entrant whose review is not resolved yet. Returns where each miner stands."""
     result = SideReviewResult()
+    # The miner's GitHub token (private repos) is stored with its participant row at enrolment, as in the main tournaments.
+    tokens = {p.hotkey: p.github_token for p in await get_tournament_participants(tournament_id, psql_db)}
     for submission in await get_side_submissions(tournament_id, psql_db):
         hotkey = submission["hotkey"]
         status = submission.get("code_review")
@@ -98,11 +109,12 @@ async def review_side_submissions(
             hotkey=hotkey,
             training_repo=submission["repo"],
             training_commit_hash=submission["commit_hash"],
+            github_token=tokens.get(hotkey),
         )
         try:
             verdict = await reviewer(participant, TournamentType.AFFINE_ANSWERS.value)
         except Exception as exc:  # noqa: BLE001 - a failed review holds that miner, never the others
-            new_status, reason = "error", f"Code review failed: {exc}"[:MAX_REASON_CHARS]
+            new_status, reason = "error", _failure_reason(exc, bool(participant.github_token))
         else:
             reason = _stored_reason(verdict)
             if verdict.flagged:
