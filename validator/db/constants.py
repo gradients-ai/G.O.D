@@ -88,6 +88,7 @@ AFFINE_GRPO_STALE = "stale"
 SIDE_SUBMISSIONS_TABLE = "side_submissions"
 SIDE_POOL_TABLE = "side_pool"
 SIDE_EVALS_TABLE = "side_evals"
+SIDE_EVAL_SETS_TABLE = "side_eval_sets"
 SIDE_BENCHMARKS_TABLE = "side_benchmarks"
 
 # PvP Pair Results Table Columns

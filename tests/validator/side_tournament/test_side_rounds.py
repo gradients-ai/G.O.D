@@ -31,6 +31,7 @@ from core.models.tournament_models import TournamentType
 from validator.lifecycle.tasks import task_needs_model_prep
 from validator.scoring import tasks as scoring_tasks
 from validator.side_tournament import rounds
+from validator.side_tournament.evals import question_set_sha256
 from validator.side_tournament.round_test_set import SideRoundTestSetError
 from validator.side_tournament.round_test_set import side_round_split
 from validator.tasks.datasets import preparation
@@ -184,7 +185,7 @@ class TestRoundSplit:
 class TestPrep:
     @pytest.fixture
     def seams(self, monkeypatch):
-        state = SimpleNamespace(uploads={}, registered=(1, _pool(r1=[5, 6, 150], final=[7])))
+        state = SimpleNamespace(uploads={}, registered=(1, _pool(r1=[5, 6, 150], final=[7])), eval_sets=[])
 
         async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
             return _train(range(0, 100)) if "train" in name else _test(range(100, 200))
@@ -200,7 +201,12 @@ class TestPrep:
         monkeypatch.setattr(preparation, "download_and_load_dataset", download)
         monkeypatch.setattr(preparation, "upload_file_to_minio", upload)
         monkeypatch.setattr(preparation, "reject_near_duplicate_dataset", AsyncMock())
+        async def record_eval_set(task_id, question_ids, set_hash, psql_db):
+            state.eval_sets.append((task_id, question_ids, set_hash))
+            return True
+
         monkeypatch.setattr(preparation, "get_side_round_pool_for_task", registered)
+        monkeypatch.setattr(preparation, "record_side_round_eval_set", record_eval_set)
         return state
 
     async def test_a_round_task_tests_on_its_split_and_trains_without_the_pool(self, seams):
@@ -211,6 +217,14 @@ class TestPrep:
         train_ids = {json.loads(row[data_cst.STANDARD_GRPO_EXTRA_COLUMN])["task_id"] for row in seams.uploads["train_data.json"]}
         assert not train_ids & {"q5", "q6", "q7"}
         assert len(train_ids) == 97
+
+    async def test_the_round_records_its_test_question_ids_in_test_file_order(self, seams):
+        task = _grpo_task(status=TaskStatus.PREPARING_DATA)
+
+        await preparation.prepare_text_task(task, keypair=None, psql_db="db")
+
+        file_order = [json.loads(row[data_cst.STANDARD_GRPO_EXTRA_COLUMN])["task_id"] for row in seams.uploads["test_data.json"]]
+        assert seams.eval_sets == [(str(task.task_id), file_order, question_set_sha256([file_order]))]
 
     async def test_an_unregistered_round_task_is_held_not_prepped(self, seams):
         seams.registered = None
@@ -226,6 +240,7 @@ class TestPrep:
         await preparation.prepare_text_task(task, keypair=None, psql_db="db")
 
         assert len(seams.uploads["test_data.json"]) == 100
+        assert seams.eval_sets == []
 
     def test_round_tasks_skip_model_prep_and_others_do_not(self):
         assert task_needs_model_prep(_grpo_task()) is False

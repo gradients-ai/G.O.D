@@ -28,7 +28,7 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 | `quant_sku_references` | The uncompressed reference loss per task, hotkey and evaluation GPU type. |
 | `continuous_sft_state`, `continuous_sft_task_chunks` | The position of each continuous-SFT lineage and the position each task was created with. |
 | `affine_grpo_task_builds` | The Affine build each Affine GRPO task was created from, and whether it was stale. |
-| `side_submissions`, `side_pool`, `side_evals`, `side_benchmarks` | The affine answers side tournament: committed and revealed answers, the drawn question pool, per-round evals and benchmark runs. |
+| `side_submissions`, `side_pool`, `side_eval_sets`, `side_evals`, `side_benchmarks` | The affine answers side tournament: committed and revealed answers, the drawn question pool, the question ids of each eval shard, per-round evals (per-question vectors with their ids and fingerprints) and benchmark runs. |
 | `tournament_boss_rank_comparisons` | The rank comparison between the boss and each paid contender, written when a text or compression tournament completes with the boss keeping the crown. |
 | `tournament_boss_head_to_heads` | The head-to-heads against the boss of the miners in 2nd and 3rd place, one row per task, written when a tournament that plays the round plan completes. Each win adds a bonus to that place's share. |
 | `trainers_gpus` | The GPUs each trainer reports. |

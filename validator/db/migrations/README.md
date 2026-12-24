@@ -148,6 +148,7 @@ task dbup
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
 | `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the affine answers side tournament. |
+| `20261224160000_side_eval_shards.sql` | Create `side_eval_sets` (question ids per eval shard) and add question ids and fingerprints to `side_evals`. |
 
 ## See also
 

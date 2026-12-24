@@ -47,6 +47,16 @@ def _ids(ds: Dataset) -> list[str | None]:
     return [question_id(extra) for extra in ds[EXTRA_COLUMN]]
 
 
+def test_question_ids(test_ds: Dataset) -> list[str]:
+    """The question id of every row of a round's test set, in row order: the order its per-question vector comes in."""
+    ids = _ids(test_ds)
+    if any(qid is None for qid in ids):
+        raise SideRoundTestSetError(f"{sum(qid is None for qid in ids)} test rows have no question id")
+    if len(set(ids)) != len(ids):
+        raise SideRoundTestSetError("The round's test set holds a question twice")
+    return ids
+
+
 def side_round_split(
     train_ds: Dataset, test_ds: Dataset, round_number: int, pool: list[dict], build_id: int | None
 ) -> tuple[Dataset, Dataset]:

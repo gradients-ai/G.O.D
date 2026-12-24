@@ -547,10 +547,13 @@ async def run_evaluation_basilica_grpo_absolute(
     deployment_ids_by_repo: dict[str, str | dict[str, str]] | None = None,
     local_logging: bool | None = False,
     require_full_weights: bool = False,
+    seed_key: str | None = None,
 ) -> DockerEvaluationResults:
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
     require_full_weights sets GRPO_REQUIRE_FULL_WEIGHTS=1: a LoRA adapter is the repo's failed evaluation, never merged.
+    seed_key (default: the task id) is the first part of every sampling seed; the side tournament's sharded evals, which
+    run with no task id, pass their own.
 
     Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
     (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
@@ -577,7 +580,7 @@ async def run_evaluation_basilica_grpo_absolute(
         "DATASET_TYPE": dataset_type.model_dump_json(),
         "FILE_FORMAT": _effective_remote_file_format(dataset, file_format).value,
         "DATASET_URL": dataset,
-        docker_cst.GRPO_EVAL_SEED_KEY_ENV: str(task_id) if task_id is not None else "",
+        docker_cst.GRPO_EVAL_SEED_KEY_ENV: seed_key if seed_key is not None else (str(task_id) if task_id is not None else ""),
         **vcst.HF_CONTAINER_ENV,
     }
     if require_full_weights:

@@ -183,23 +183,135 @@ async def insert_side_eval(
     example_scores: list[float],
     psql_db: PSQLDB,
     shard: int = 0,
+    question_ids: list[str] | None = None,
+    eval_set_fingerprint: str | None = None,
+    test_set_sha256: str | None = None,
+    run_fingerprint: str | None = None,
 ) -> None:
+    await insert_side_evals(
+        [
+            dict(
+                tournament_id=tournament_id,
+                round_number=round_number,
+                hotkey=hotkey,
+                shard=shard,
+                score=score,
+                example_scores=example_scores,
+                question_ids=question_ids,
+                eval_set_fingerprint=eval_set_fingerprint,
+                test_set_sha256=test_set_sha256,
+                run_fingerprint=run_fingerprint,
+            )
+        ],
+        psql_db,
+    )
+
+
+SIDE_EVAL_COLUMNS = (
+    "tournament_id",
+    "round_number",
+    "hotkey",
+    "shard",
+    "score",
+    "example_scores",
+    "question_ids",
+    "eval_set_fingerprint",
+    "test_set_sha256",
+    "run_fingerprint",
+)
+
+
+async def insert_side_evals(rows: list[dict], psql_db: PSQLDB) -> None:
+    """Upsert side_evals rows (dicts with SIDE_EVAL_COLUMNS; the optional ones may be missing) in one transaction, so
+    the shards of one model's eval are stored together or not at all."""
+    if not rows:
+        return
+    optional = ("question_ids", "eval_set_fingerprint", "test_set_sha256", "run_fingerprint")
+    values = [tuple(row.get(column) if column in optional else row[column] for column in SIDE_EVAL_COLUMNS) for row in rows]
     async with await psql_db.connection() as connection:
         connection: Connection
-        await connection.execute(
+        async with connection.transaction():
+            await connection.executemany(
+                f"""
+                INSERT INTO {cst.SIDE_EVALS_TABLE} ({", ".join(SIDE_EVAL_COLUMNS)})
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (tournament_id, round_number, hotkey, shard)
+                DO UPDATE SET score = EXCLUDED.score, example_scores = EXCLUDED.example_scores,
+                    question_ids = EXCLUDED.question_ids, eval_set_fingerprint = EXCLUDED.eval_set_fingerprint,
+                    test_set_sha256 = EXCLUDED.test_set_sha256, run_fingerprint = EXCLUDED.run_fingerprint,
+                    created_at = NOW()
+                """,
+                values,
+            )
+
+
+async def record_side_round_eval_set(task_id: str, question_ids: list[str], test_set_sha256: str, psql_db: PSQLDB) -> bool:
+    """Store a side round task's test question ids, in test file order, as shard 0 of its round's eval set. The tournament
+    and round are the task's tournament round. False when the task is on no tournament round (nothing stored)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        result = await connection.execute(
             f"""
-            INSERT INTO {cst.SIDE_EVALS_TABLE} (tournament_id, round_number, hotkey, shard, score, example_scores)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (tournament_id, round_number, hotkey, shard)
-            DO UPDATE SET score = EXCLUDED.score, example_scores = EXCLUDED.example_scores
+            INSERT INTO {cst.SIDE_EVAL_SETS_TABLE} (tournament_id, round_number, shard, task_id, question_ids, test_set_sha256)
+            SELECT tt.{cst.TOURNAMENT_ID}, tr.{cst.ROUND_NUMBER}, 0, tt.{cst.TASK_ID}, $2, $3
+            FROM {cst.TOURNAMENT_TASKS_TABLE} tt
+            JOIN {cst.TOURNAMENT_ROUNDS_TABLE} tr ON tr.{cst.ROUND_ID} = tt.{cst.ROUND_ID}
+            WHERE tt.{cst.TASK_ID}::TEXT = $1
+            ON CONFLICT (tournament_id, round_number, shard)
+            DO UPDATE SET task_id = EXCLUDED.task_id, question_ids = EXCLUDED.question_ids,
+                test_set_sha256 = EXCLUDED.test_set_sha256, created_at = NOW()
+            """,
+            str(task_id),
+            question_ids,
+            test_set_sha256,
+        )
+        return not result.endswith(" 0")
+
+
+async def replace_side_eval_sets(
+    tournament_id: str,
+    round_number: int,
+    shards: list[list[str]],
+    test_set_sha256: str,
+    psql_db: PSQLDB,
+    task_id: str | None = None,
+) -> None:
+    """Store a sharded eval set (shard i holds shards[i], in order), replacing any earlier plan of the round."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            await connection.execute(
+                f"DELETE FROM {cst.SIDE_EVAL_SETS_TABLE} WHERE tournament_id = $1 AND round_number = $2",
+                tournament_id,
+                round_number,
+            )
+            await connection.executemany(
+                f"""
+                INSERT INTO {cst.SIDE_EVAL_SETS_TABLE}
+                    (tournament_id, round_number, shard, task_id, question_ids, test_set_sha256)
+                VALUES ($1, $2, $3, $4::UUID, $5, $6)
+                """,
+                [
+                    (tournament_id, round_number, shard, task_id, question_ids, test_set_sha256)
+                    for shard, question_ids in enumerate(shards)
+                ],
+            )
+
+
+async def get_side_eval_sets(tournament_id: str, round_number: int, psql_db: PSQLDB) -> list[dict]:
+    """The round's eval set, one dict per shard (shard, task_id, question_ids, test_set_sha256), by shard."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT * FROM {cst.SIDE_EVAL_SETS_TABLE}
+            WHERE tournament_id = $1 AND round_number = $2
+            ORDER BY shard
             """,
             tournament_id,
             round_number,
-            hotkey,
-            shard,
-            score,
-            example_scores,
         )
+        return [dict(row) for row in rows]
 
 
 async def get_side_evals(tournament_id: str, round_number: int, psql_db: PSQLDB) -> list[dict]:

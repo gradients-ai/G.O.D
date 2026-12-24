@@ -418,3 +418,28 @@ async def test_full_weights_are_required_only_when_asked(monkeypatch, require_fu
 async def test_full_weights_cannot_be_asked_of_the_within_batch_evaluator(monkeypatch):
     with pytest.raises(ValueError, match="require_full_weights"):
         await _dispatch(monkeypatch, {}, require_full_weights=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed_key", [None, "side_1:final:shard2"])
+async def test_the_seed_key_is_the_task_id_unless_one_is_given(monkeypatch, seed_key):
+    captured = {}
+
+    async def fake_load_eval_pair_state_for_models(*_args, **_kwargs):
+        return {}, {}
+
+    async def fake_run_remote_eval_repos(**remote_kwargs):
+        captured.update(remote_kwargs)
+        return {REPO: {REPO: _complete_result(0.5)}}
+
+    monkeypatch.setattr(docker_evaluation, "load_eval_pair_state_for_models", fake_load_eval_pair_state_for_models)
+    monkeypatch.setattr(docker_evaluation, "run_remote_eval_repos", fake_run_remote_eval_repos)
+    task_id = uuid4()
+    kwargs = {"seed_key": seed_key} if seed_key is not None else {}
+
+    await docker_evaluation.run_evaluation_basilica_grpo_absolute(
+        DATASET, [REPO], BASE, DATASET_TYPE, FileFormat.JSON, 2, task_id=task_id, psql_db=object(), **kwargs
+    )
+
+    env = captured["build_env_for_repo"](REPO)
+    assert env[docker_cst.GRPO_EVAL_SEED_KEY_ENV] == (seed_key if seed_key is not None else str(task_id))
