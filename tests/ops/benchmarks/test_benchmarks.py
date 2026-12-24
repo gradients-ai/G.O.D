@@ -1,0 +1,210 @@
+import httpx
+import pytest
+
+from ops.tools.benchmarks import ifeval
+from ops.tools.benchmarks import lcb
+from ops.tools.benchmarks import maths
+from ops.tools.benchmarks import tb2
+from ops.tools.benchmarks.common import BenchmarkConfig
+from ops.tools.benchmarks.common import BenchmarkItem
+from ops.tools.benchmarks.common import OpenAICompatClient
+from ops.tools.benchmarks.common import benchmark_seed
+from ops.tools.benchmarks.common import select_items
+from ops.tools.benchmarks.gates import aa_noise
+from ops.tools.benchmarks.gates import gate_verdict
+from ops.tools.benchmarks.gates import run_benchmark_gates
+
+
+# ---- scorers
+
+
+def test_maths_scorer():
+    assert maths.score_completions(["so \\boxed{204}", "\\boxed{205}", "no box"], "204") == pytest.approx(1 / 3)
+    assert maths.score_completions(["<think>\\boxed{1}</think> \\boxed{\\frac{1}{2}}"], "0.5") == 1.0
+    assert maths.score_completions([], "1") == 0.0
+
+
+def test_lcb_extract_and_run():
+    reply = "<think>x</think>Here:\n```python\nprint(int(input())*2)\n```"
+    assert lcb.extract_code(reply) == "print(int(input())*2)"
+    assert lcb.extract_code("no code") is None
+    tests = [{"input": "2\n", "output": "4\n"}, {"input": "5\n", "output": "10"}]
+    assert lcb.score_completion(reply, tests) == 1.0
+    assert lcb.score_completion("```python\nprint(1)\n```", tests) == 0.0
+    assert lcb.score_completion("```python\nraise SystemExit(1)\n```", tests) == 0.0
+
+
+def test_lcb_timeout():
+    assert lcb.run_tests("while True: pass", [{"input": "", "output": ""}], timeout_s=1.0) is False
+
+
+def test_ifeval_scorer():
+    ok = ifeval.score_response
+    assert ok("hello world", ["punctuation:no_comma"], [{}]) == 1.0
+    assert ok("hello, world", ["punctuation:no_comma"], [{}]) == 0.0
+    assert ok("a b c d e", ["length_constraints:number_words"], [{"num_words": 5, "relation": "at least"}]) == 1.0
+    assert ok("a b c", ["length_constraints:number_words"], [{"num_words": 5, "relation": "at least"}]) == 0.0
+    assert ok("HELLO", ["change_case:english_capital"], [{}]) == 1.0
+    assert ok("Hello", ["change_case:english_capital"], [{}]) == 0.0
+    assert ok("Is it ok?", ["startend:end_checker"], [{"end_phrase": "Is it ok?"}]) == 1.0
+    assert ok("- a\n- b", ["detectable_format:number_bullet_lists"], [{"num_bullets": 2}]) == 1.0
+    assert ok("<<Title>> x", ["detectable_format:title"], [{}]) == 1.0
+    assert ok('{"a": 1}', ["detectable_format:json_format"], [{}]) == 1.0
+    assert ok("x\nP.S. y", ["detectable_content:postscript"], [{"postscript_marker": "P.S."}]) == 1.0
+    assert ok("has apple", ["keywords:existence", "punctuation:no_comma"], [{"keywords": ["apple"]}, {}]) == 1.0
+    assert ok("has apple,", ["keywords:existence", "punctuation:no_comma"], [{"keywords": ["apple"]}, {}]) == 0.0
+    assert ok("x", ["keywords:existence"], [{}]) == 0.0  # malformed kwargs fail, never raise
+    assert ok("  ", ["punctuation:no_comma"], [{}]) == 0.0
+
+
+def test_ifeval_supported_filter():
+    good = BenchmarkItem("1", "p", {"instruction_ids": ["punctuation:no_comma"], "kwargs": [{}]})
+    bad = BenchmarkItem("2", "p", {"instruction_ids": ["language:response_language"], "kwargs": [{}]})
+    assert ifeval.supported(good) and not ifeval.supported(bad)
+
+
+def test_tb2_score_runs():
+    assert tb2.score_runs([1.0, 0.0, 1.0, 1.0, 0.0]) == pytest.approx(0.6)
+    assert tb2.score_runs([]) == 0.0
+
+
+# ---- gate math
+
+
+def test_identical_vectors_pass():
+    v = [1.0, 0.0, 1.0, 0.5] * 15
+    out = gate_verdict(v, list(v), 0.02)
+    assert out["passed"] and out["lower_bound"] == 0.0 and out["n_items"] == 60
+
+
+def test_clearly_worse_fails():
+    boss = [1.0] * 60
+    chal = [1.0] * 30 + [0.0] * 30
+    out = gate_verdict(chal, boss, 0.03)
+    assert not out["passed"] and out["lower_bound"] < -0.03
+
+
+def test_worse_within_margin_passes():
+    boss = [1.0] * 1000
+    chal = [1.0] * 995 + [0.0] * 5  # 0.5 point worse, tight bound
+    out = gate_verdict(chal, boss, 0.03)
+    assert out["passed"] and -0.03 < out["lower_bound"] < 0
+
+
+def test_empty_and_mismatch():
+    assert not gate_verdict([], [], 0.02)["passed"]
+    with pytest.raises(ValueError):
+        gate_verdict([1.0], [1.0, 0.0], 0.02)
+
+
+# ---- seeded selection, same items, orchestration
+
+
+def _pool(n=50):
+    return [BenchmarkItem(f"q{i}", f"prompt {i}", {"answer": str(i)}) for i in range(n)]
+
+
+def test_select_items_seeded():
+    pool = _pool()
+    a = select_items(pool, 10, benchmark_seed(1, "maths"))
+    assert a == select_items(list(reversed(pool)), 10, benchmark_seed(1, "maths"))
+    assert a != select_items(pool, 10, benchmark_seed(2, "maths"))
+    assert len(select_items(pool, 500, 0)) == 50
+
+
+class FakeClient:
+    """Answers \\boxed{answer} with a model-specific accuracy; records which items each model saw."""
+
+    def __init__(self, accuracy: dict[str, float]):
+        self.accuracy = accuracy
+        self.seen: dict[str, list[str]] = {}
+
+    async def complete(self, model_repo, prompt, *, n, temperature, max_tokens):
+        self.seen.setdefault(model_repo, []).append(prompt)
+        idx = int(prompt.split()[1])
+        correct = int(n * self.accuracy[model_repo])
+        return [f"\\boxed{{{idx}}}" if i < correct else "\\boxed{-1}" for i in range(n)]
+
+
+def _config(client, **kw):
+    pool = [BenchmarkItem(f"q{i}", f"prompt {i}", {"answer": str(i)}) for i in range(50)]
+    return BenchmarkConfig(
+        client=client,
+        loaders={"maths": lambda: pool},
+        enabled=("maths",),
+        sizes={"maths": 20},
+        maths_samples=4,
+        **kw,
+    )
+
+
+async def test_gates_same_items_and_pass():
+    client = FakeClient({"boss": 1.0, "chal": 1.0})
+    result = await run_benchmark_gates("chal", "boss", _config(client, seed=7))
+    assert result.passed
+    entry = result.per_benchmark["maths"]
+    assert entry["n_items"] == 20 and entry["passed"] and entry["margin"] == 0.02 and entry["seed"]
+    assert sorted(client.seen["chal"]) == sorted(client.seen["boss"])
+    again = await run_benchmark_gates("chal", "boss", _config(FakeClient({"boss": 1.0, "chal": 1.0}), seed=7))
+    assert again.per_benchmark["maths"]["items_sha256"] == entry["items_sha256"]
+    other = await run_benchmark_gates("chal", "boss", _config(FakeClient({"boss": 1.0, "chal": 1.0}), seed=8))
+    assert other.per_benchmark["maths"]["items_sha256"] != entry["items_sha256"]
+
+
+async def test_gates_worse_fails():
+    result = await run_benchmark_gates("chal", "boss", _config(FakeClient({"boss": 1.0, "chal": 0.5})))
+    assert not result.passed and result.per_benchmark["maths"]["lower_bound"] < -0.02
+
+
+async def test_gates_fail_closed_without_runner_or_loader():
+    cfg = BenchmarkConfig(client=None, loaders={"tb2": lambda: _pool(5)}, enabled=("tb2", "lcb"))
+    result = await run_benchmark_gates("c", "b", cfg)
+    assert not result.passed
+    assert "remote runner" in result.per_benchmark["tb2"]["error"]
+    assert "no item loader" in result.per_benchmark["lcb"]["error"]
+
+
+async def test_tb2_run_with_mock_runner():
+    class Runner:
+        async def run_task(self, model_repo, task_id, run_index):
+            return 1.0 if run_index < 2 else 0.0
+
+    cfg = BenchmarkConfig(tb2_runner=Runner(), tb2_runs=5)
+    assert await tb2.run("m", tb2.load_items(["a", "b"]), cfg) == [0.4, 0.4]
+
+
+async def test_lcb_and_ifeval_run_with_mock_client():
+    class Client:
+        async def complete(self, model_repo, prompt, *, n, temperature, max_tokens):
+            return ["```python\nprint(input())\n```"] if "code" in prompt else ["no commas here"]
+
+    cfg = BenchmarkConfig(client=Client())
+    code = BenchmarkItem("c", "code", {"tests": [{"input": "hi\n", "output": "hi"}]})
+    ife = BenchmarkItem("i", "write", {"instruction_ids": ["punctuation:no_comma"], "kwargs": [{}]})
+    assert await lcb.run("m", [code], cfg) == [1.0]
+    assert await ifeval.run("m", [ife], cfg) == [1.0]
+
+
+async def test_openai_compat_client_shape():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = request.read()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "a"}}, {"message": {"content": "b"}}]})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = OpenAICompatClient({"org/m": "http://box:8000/"}, http=http)
+    assert await client.complete("org/m", "hi", n=2, temperature=0.5, max_tokens=8) == ["a", "b"]
+    assert seen["url"] == "http://box:8000/v1/chat/completions" and b'"n":2' in seen["body"].replace(b" ", b"")
+
+
+# ---- A/A noise
+
+
+def test_aa_noise_reports_spread():
+    probs = [0.1, 0.5, 0.9, 0.3] * 15
+    out = aa_noise(probs, samples_per_item=16, margin=0.02, trials=30, seed=1)
+    assert out["lb_std"] > 0 and out["lb_min"] <= out["lb_p01"] <= out["lb_mean"] < 0.01
+    assert 0.0 <= out["false_fail_rate"] <= 1.0
+    assert out == aa_noise(probs, samples_per_item=16, margin=0.02, trials=30, seed=1)
