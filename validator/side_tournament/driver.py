@@ -168,6 +168,7 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
     """The latest Affine build (or build_id) with its train and test rows (D1 default: draw from train plus the eligible test
     pool). The pool and the round tasks must come from the same build; rounds.create_side_round_task refuses a task whose
     build differs, so a build that moved on between the draw and round 1 holds the tournament (retried each cycle)."""
+    from validator.side_tournament.round_test_set import extra_dict
     from validator.side_tournament.round_test_set import question_id
     from validator.tasks.datasets.preparation import download_and_load_dataset
     from validator.tasks.models import FileFormat
@@ -185,8 +186,8 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
             if name == "train":
                 train_ids.add(qid)
             if qid not in candidates:
-                data = extra if isinstance(extra, dict) else {}
-                candidates[qid] = pool.Candidate(id=qid, prompt=str(prompt), answer=str(data.get("answer", "")))
+                answer = extra_dict(extra).get("answer", "")
+                candidates[qid] = pool.Candidate(id=qid, prompt=str(prompt), answer=str(answer))
     return PoolSource(build_id=build.build_id, candidates=list(candidates.values()), train_ids=train_ids)
 
 

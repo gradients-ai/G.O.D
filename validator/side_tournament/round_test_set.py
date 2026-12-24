@@ -31,16 +31,19 @@ def round_split(round_number: int) -> str:
     return split
 
 
-def question_id(extra: object) -> str | None:
-    """The question id in a row's extra column (a JSON object or its string); None when it has none."""
+def extra_dict(extra: object) -> dict:
+    """A row's extra column as a dict (it is a JSON object or its string); {} when it is neither."""
     if isinstance(extra, str):
         try:
             extra = json.loads(extra)
         except json.JSONDecodeError:
-            return None
-    if not isinstance(extra, dict):
-        return None
-    value = extra.get(QUESTION_ID_KEY)
+            return {}
+    return extra if isinstance(extra, dict) else {}
+
+
+def question_id(extra: object) -> str | None:
+    """The question id in a row's extra column (a JSON object or its string); None when it has none."""
+    value = extra_dict(extra).get(QUESTION_ID_KEY)
     return str(value) if value is not None else None
 
 

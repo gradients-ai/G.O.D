@@ -730,3 +730,24 @@ async def test_the_real_review_leaves_a_copy_hold_alone(monkeypatch):
     monkeypatch.setattr(review, "update_side_submission_code_review", update)
     result = await review.review_side_submissions(TID, object(), None, never)
     assert result.held == {B: row["code_review_reason"]} and not updates
+
+
+async def test_load_pool_source_reads_answers_from_string_extra(monkeypatch):
+    """Affine builds store extra as a JSON string: the gold answer must still reach the scan index."""
+    import validator.tasks.datasets.preparation as preparation
+
+    build = SimpleNamespace(build_id=8, train_s3_url="train", train_sha256="t", test_s3_url="test", test_sha256="s")
+
+    async def fake_fetch(config, build_id):
+        return build
+
+    async def fake_download(url, file_format, expected_sha256=None):
+        if url == "test":
+            return {"prompt": ["q1"], "extra": [json.dumps({"task_id": "1", "answer": "42"})]}
+        return {"prompt": ["q2"], "extra": [{"task_id": "2", "answer": "7"}]}
+
+    monkeypatch.setattr(driver, "_fetch_build", fake_fetch)
+    monkeypatch.setattr(preparation, "download_and_load_dataset", fake_download)
+    source = await driver.load_pool_source(SimpleNamespace())
+    assert {c.id: c.answer for c in source.candidates} == {"1": "42", "2": "7"}
+    assert source.train_ids == {"2"}
