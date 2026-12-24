@@ -33,6 +33,7 @@ from validator.app.config import Config
 from validator.db.database import PSQLDB
 from validator.db.sql.affine_grpo import get_affine_grpo_task_build
 from validator.db.sql.nodes import get_node_by_hotkey
+from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.round_test_set import round_split
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
@@ -46,7 +47,7 @@ from validator.tournament.models import generate_round_id
 logger = get_logger(__name__)
 
 SIDE_ROUND_HOURS = 2.0
-SIDE_ROUND_NUMBERS = (1, 2, 3)
+SIDE_ROUND_NUMBERS = (1, 2, 3, SIDE_FINAL_ROUND_NUMBER)
 
 
 class SideRoundError(RuntimeError):
@@ -111,11 +112,20 @@ async def _ensure_round_row(tournament_id: str, round_number: int, psql_db: PSQL
     return round_id
 
 
-async def create_side_round_task(tournament_id: str, round_number: int, hotkeys: list[str], config: Config) -> SideRoundTask:
+async def create_side_round_task(
+    tournament_id: str,
+    round_number: int,
+    hotkeys: list[str],
+    config: Config,
+    hours: float = SIDE_ROUND_HOURS,
+    fresh_start_hotkeys: frozenset[str] = frozenset(),
+) -> SideRoundTask:
     """Create round round_number's task of a side tournament for hotkeys (the players entering it), or raise SideRoundError.
 
     Round 1 trains everyone from the task's model; later rounds each player from its own previous output (see the module
-    docstring for what that needs). The task's build must be the one the pool was drawn from, else the task is deleted.
+    docstring for what that needs), except fresh_start_hotkeys, who always start from the task's model (the final's boss).
+    hours is the task's training time (the final: SIDE_FINAL_HOURS, which also puts it on 8xH100, gpu_requirements). The
+    task's build must be the one the pool was drawn from, else the task is deleted.
     """
     psql_db = config.psql_db
     if round_number not in SIDE_ROUND_NUMBERS:
@@ -134,7 +144,7 @@ async def create_side_round_task(tournament_id: str, round_number: int, hotkeys:
     starting: dict[str, str | None] = {}
     left_out: dict[str, str] = {}
     for hotkey in dict.fromkeys(hotkeys):
-        if round_number == 1:
+        if round_number == 1 or hotkey in fresh_start_hotkeys:
             starting[hotkey] = None
             continue
         repo, reason = await previous_round_output(tournament_id, round_number, hotkey, psql_db)
@@ -146,7 +156,7 @@ async def create_side_round_task(tournament_id: str, round_number: int, hotkeys:
         raise SideRoundError(f"No player can enter side round {round_number} of {tournament_id}: {left_out}")
 
     task = await create_affine_grpo_task(
-        config, hours_to_complete=SIDE_ROUND_HOURS, training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND
+        config, hours_to_complete=hours, training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND
     )
     task_id = str(task.task_id)
     build = await get_affine_grpo_task_build(task.task_id, psql_db)

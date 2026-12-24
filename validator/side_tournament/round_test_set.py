@@ -12,6 +12,7 @@ from datasets import Dataset
 from datasets import concatenate_datasets
 
 from validator.db.sql.side_tournament import POOL_SPLITS
+from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 
 
 EXTRA_COLUMN = "extra"
@@ -23,8 +24,8 @@ class SideRoundTestSetError(ValueError):
 
 
 def round_split(round_number: int) -> str:
-    """The pool split a round tests on: r1, r2 or r3."""
-    split = f"r{round_number}"
+    """The pool split a round tests on: r1, r2 or r3; the final (round 4) tests on the final's 2,000 questions."""
+    split = "final" if round_number == SIDE_FINAL_ROUND_NUMBER else f"r{round_number}"
     if split not in POOL_SPLITS:
         raise SideRoundTestSetError(f"Side tournament round {round_number} has no test split")
     return split

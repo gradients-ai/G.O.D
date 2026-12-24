@@ -19,6 +19,26 @@ TOURNAMENT_GPU_THRESHOLD_FOR_8X_H100 = 40.0
 TOURNAMENT_DPO_GPU_MULTIPLIER = 3
 TOURNAMENT_GRPO_GPU_MULTIPLIER = 2
 TOURNAMENT_KL_GPU_MULTIPLIER = 2
+# The affine answers side tournament's final task (validator/side_tournament/final.py): 4 h on 8xH100, for the boss and every
+# finalist. A side round task (2 h) stays on 2xH100; the hours tell them apart as the task carries nothing else.
+SIDE_FINAL_HOURS = 4.0  # D4/D6 default, waits on WanderingWeights
+SIDE_FINAL_GPU_REQUIREMENT = GpuRequirement.H100_8X
+
+
+def is_side_final_task(
+    task_type: TaskType,
+    model_id: str | None,
+    training_start_point: TrainingStartPoint | None,
+    hours_to_complete: float | None,
+) -> bool:
+    """Whether a task is the side tournament's final: the Affine GRPO task on OWN_PREVIOUS_ROUND of SIDE_FINAL_HOURS or more."""
+    return (
+        task_type == TaskType.GRPOTASK
+        and model_id == AFFINE_GRPO_MODEL_ID
+        and training_start_point == TrainingStartPoint.OWN_PREVIOUS_ROUND
+        and hours_to_complete is not None
+        and hours_to_complete >= SIDE_FINAL_HOURS
+    )
 
 
 def get_tournament_gpu_requirement(
@@ -29,6 +49,7 @@ def get_tournament_gpu_requirement(
     use_kl: bool = False,
     training_start_point: TrainingStartPoint | None = None,
     environment_count: int | None = None,
+    hours_to_complete: float | None = None,
 ) -> GpuRequirement:
     """Compute GPU requirement based on model size, task type, and optional multiplier.
 
@@ -42,6 +63,9 @@ def get_tournament_gpu_requirement(
     """
     if training_start_point == TrainingStartPoint.CONTINUOUS_SFT:
         return GpuRequirement.H100_2X
+
+    if is_side_final_task(task_type, model_id, training_start_point, hours_to_complete):
+        return SIDE_FINAL_GPU_REQUIREMENT
 
     if task_type == TaskType.GRPOTASK and model_id == AFFINE_GRPO_MODEL_ID:
         return GpuRequirement.H100_2X
@@ -94,5 +118,6 @@ def get_task_gpu_requirement(task: AnyTypeRawTask) -> GpuRequirement:
         task.model_id,
         use_kl=task.use_kl if isinstance(task, InstructTextRawTask) else False,
         training_start_point=task.training_start_point,
+        hours_to_complete=task.hours_to_complete,
         environment_count=len(task.environment_names) if isinstance(task, EnvRawTask) else None,
     )
