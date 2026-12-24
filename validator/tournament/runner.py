@@ -2,6 +2,7 @@ import asyncio
 
 from core.logging import get_logger
 from validator.app.config import load_config
+from validator.side_tournament.driver import process_side_tournaments
 from validator.tasks.details import try_db_connections
 from validator.tournament.tournament_manager import process_active_tournaments
 from validator.tournament.tournament_manager import process_freeform_publications
@@ -31,6 +32,8 @@ async def cycle():
         process_freeform_publications(config),
         # this auto-creates tournaments on schedule
         process_tournament_scheduling(config),
+        # the affine answers side tournament; idles unless SIDE_TOURNAMENT_ENABLED=true (default off)
+        process_side_tournaments(config),
     )
 
 

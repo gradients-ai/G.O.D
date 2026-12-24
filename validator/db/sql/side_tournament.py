@@ -634,3 +634,59 @@ async def get_side_payout(tournament_id: str, psql_db: PSQLDB) -> dict | None:
         connection: Connection
         row = await connection.fetchrow(f"SELECT * FROM {SIDE_PAYOUTS_TABLE} WHERE tournament_id = $1", tournament_id)
         return dict(row) if row else None
+
+
+# --- Side tournament driver (validator/side_tournament/driver.py) -------------------------------------------------------
+
+
+async def mark_side_submission_cleaned(
+    tournament_id: str, hotkey: str, rows_dropped_pool: int, rows_dropped_clean: int, psql_db: PSQLDB
+) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSIONS_TABLE}
+            SET cleaned_at = NOW(), rows_dropped_pool = $3, rows_dropped_clean = $4
+            WHERE tournament_id = $1 AND hotkey = $2
+            """,
+            tournament_id,
+            hotkey,
+            rows_dropped_pool,
+            rows_dropped_clean,
+        )
+
+
+async def mark_side_submission_scanned(tournament_id: str, hotkey: str, rows_dropped_scan: int, psql_db: PSQLDB) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSIONS_TABLE}
+            SET scanned_at = NOW(), rows_dropped_scan = $3
+            WHERE tournament_id = $1 AND hotkey = $2
+            """,
+            tournament_id,
+            hotkey,
+            rows_dropped_scan,
+        )
+
+
+async def get_side_pool_drawn_at(tournament_id: str, psql_db: PSQLDB):
+    """When the pool was drawn (None when it has not been)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        return await connection.fetchval(
+            f"SELECT MIN(created_at) FROM {cst.SIDE_POOL_TABLE} WHERE tournament_id = $1", tournament_id
+        )
+
+
+async def get_side_round_evaluated_at(tournament_id: str, round_number: int, psql_db: PSQLDB):
+    """When the round's evals were first stored (None when they have not been): the start of the stage after it."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        return await connection.fetchval(
+            f"SELECT MIN(created_at) FROM {cst.SIDE_EVALS_TABLE} WHERE tournament_id = $1 AND round_number = $2",
+            tournament_id,
+            round_number,
+        )
