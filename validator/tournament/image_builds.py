@@ -641,7 +641,8 @@ class Placement(str, Enum):
 
 
 async def place_image(wanted: TournamentImage, config: Config, prebuild_prefix: str | None = None) -> Placement:
-    """Give `wanted` a row in its scope: reuse a donor's image when there is one, otherwise queue a build.
+    """Give `wanted` a row in its scope: reuse a donor's ready image, wait for a donor still on its first build, otherwise
+    queue a build (also when the donor is being rebuilt after a failure, which can take several BUILD_DEADLINE_SECONDS).
 
     prebuild_prefix: when set and a build is queued, log if this hotkey's prebuild (a scope with that prefix) had other
     code, so its prebuilt image went unused."""
@@ -650,11 +651,14 @@ async def place_image(wanted: TournamentImage, config: Config, prebuild_prefix: 
     if wanted.commit_hash is not None:
         donor = await images_sql.get_reusable_image(wanted.source, wanted.variant, REUSE_MAX_AGE_HOURS, config.psql_db)
         if donor is not None and donor.scope != wanted.scope:
-            if donor.status != TournamentImageStatus.READY:
+            if donor.status == TournamentImageStatus.READY:
+                if await images_sql.add_reused_image(wanted, donor, config.psql_db):
+                    logger.info(f"Image {image_tag(wanted)} reuses the image built for scope {donor.scope}")
+                return Placement.REUSED
+            if donor.rebuild_attempts == 0:
                 return Placement.WAIT
-            if await images_sql.add_reused_image(wanted, donor, config.psql_db):
-                logger.info(f"Image {image_tag(wanted)} reuses the image built for scope {donor.scope}")
-            return Placement.REUSED
+            # A donor already being rebuilt after a failure can take hours more: build for this scope instead.
+            logger.info(f"Image {image_tag(wanted)} not waiting on scope {donor.scope}: its build is being rebuilt")
     await images_sql.add_pending_images([wanted], config.psql_db)
     if prebuild_prefix and wanted.hotkey:
         await _log_unused_prebuild(wanted, prebuild_prefix, config)
@@ -915,13 +919,20 @@ async def refresh_building_images(settings: ImageBuildSettings, config: Config) 
         except Exception as e:
             logger.warning(f"Could not refresh {label}: {type(e).__name__}: {e}")
         try:
+            past_deadline = (row.scope, row.source, row.variant) in stale or bool(
+                state is not None and state.created and time.time() - state.created > BUILD_DEADLINE_SECONDS
+            )
             if state is not None and state.status == WOODPECKER_DONE:
-                await _handle_successful_build(row, state, settings, config)
+                try:
+                    await _handle_successful_build(row, state, settings, config)
+                except Exception:
+                    if not past_deadline:
+                        raise
+                    # Past the deadline a digest that still cannot be read fails the build, so it frees its slot.
+                    await _handle_failed_build(row, state, NO_MANIFEST_STATUS, settings, config)
             elif state is not None and (state.status in WOODPECKER_FAILED or state.status == MISSING_STATUS):
                 await _handle_failed_build(row, state, state.status, settings, config)
-            elif (row.scope, row.source, row.variant) in stale or (
-                state is not None and state.created and time.time() - state.created > BUILD_DEADLINE_SECONDS
-            ):
+            elif past_deadline:
                 await _handle_failed_build(row, state or BuildState(status="unknown"), DEADLINE_STATUS, settings, config)
         except Exception as e:
             logger.warning(f"Could not settle {label}: {type(e).__name__}: {e}")

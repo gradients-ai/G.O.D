@@ -29,6 +29,9 @@ class FakeImageStore:
             "get_stale_building_images",
             "mark_image_ready",
             "mark_image_failed",
+            "claim_rebuild",
+            "release_rebuild",
+            "record_rebuild",
         ):
             monkeypatch.setattr(images_sql, name, getattr(self, name))
         return self
@@ -112,7 +115,29 @@ class FakeImageStore:
     async def mark_image_ready(self, image, image_ref, _db):
         key = self._key(image)
         self.rows[key] = self.rows[key].model_copy(update={"status": TournamentImageStatus.READY, "image_ref": image_ref})
+        return True
 
-    async def mark_image_failed(self, image, error, _db):
+    async def mark_image_failed(self, image, error, failure_class, _db):
         key = self._key(image)
-        self.rows[key] = self.rows[key].model_copy(update={"status": TournamentImageStatus.FAILED, "error": error})
+        self.rows[key] = self.rows[key].model_copy(
+            update={"status": TournamentImageStatus.FAILED, "error": error, "failure_class": failure_class}
+        )
+        return True
+
+    async def claim_rebuild(self, image, error, _db):
+        key = self._key(image)
+        self.rows[key] = self.rows[key].model_copy(
+            update={"rebuild_attempts": self.rows[key].rebuild_attempts + 1, "error": error}
+        )
+        return True
+
+    async def release_rebuild(self, image, _db):
+        key = self._key(image)
+        self.rows[key] = self.rows[key].model_copy(update={"rebuild_attempts": image.rebuild_attempts})
+        return True
+
+    async def record_rebuild(self, image, build_number, _db):
+        key = self._key(image)
+        self.rows[key] = self.rows[key].model_copy(update={"build_number": build_number})
+        self.age_hours[key] = 0.0
+        return True

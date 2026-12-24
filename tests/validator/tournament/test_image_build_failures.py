@@ -289,6 +289,7 @@ class Builds:
         created = created if created is not None else int(datetime.now().timestamp())
         state = BuildState(status=status, created=created, finished=finished, steps=(STEP,))
         monkeypatch.setattr(images_sql, "get_images_with_status", AsyncMock(return_value=[row]))
+        monkeypatch.setattr(images_sql, "get_stale_building_images", AsyncMock(return_value=[]))
         monkeypatch.setattr(image_builds, "build_state", AsyncMock(return_value=state))
         self.step_log_tail = AsyncMock(return_value=log if log is not None else [])
         monkeypatch.setattr(image_builds, "step_log_tail", self.step_log_tail)
@@ -687,6 +688,7 @@ async def test_rows_read_back_with_their_failure_fields():
         cst.IMAGE_BUILD_ATTEMPTS: 0,
         cst.IMAGE_REF: None,
         cst.IMAGE_ERROR: "[infra] x",
+        cst.IMAGE_REUSED_FROM_SCOPE: None,
         cst.IMAGE_DOCKERFILE: DOCKERFILE,
         cst.IMAGE_REBUILD_ATTEMPTS: 2,
         cst.IMAGE_FAILURE_CLASS: "infra",

@@ -60,6 +60,15 @@ async def test_unfinished_donor_adds_nothing_and_waits(store, status):
     assert store.scope_rows(TOURNAMENT) == []
 
 
+async def test_a_donor_being_rebuilt_is_not_waited_on(store):
+    donor = _donor(store, TournamentImageStatus.BUILDING)
+    store.put(donor.model_copy(update={"rebuild_attempts": 1}), age_hours=1.0)
+    wanted = wanted_image(TOURNAMENT, REPO, COMMIT, None, "hk1", TEXT)
+
+    assert await place_image(wanted, CONFIG) == Placement.QUEUED
+    assert store.rows[(TOURNAMENT, wanted.source, TEXT.value)].status == TournamentImageStatus.PENDING
+
+
 @pytest.mark.parametrize(
     "donor_kwargs",
     [
