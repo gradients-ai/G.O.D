@@ -148,6 +148,7 @@ task dbup
 | `20261221120000_tournament_image_reuse.sql` | Add `tournament_images.reused_from_scope` and an index on (`source`, `variant`): a recent image built for one scope is reused by another. |
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
+| `20261221130000_tournament_image_failure_class.sql` | Add `dockerfile`, `rebuild_attempts` and `failure_class` to `tournament_images`: failed builds are classified and rebuilt from the same snapshot. |
 | `20261222120000_boss_head_to_head_affine_prize.sql` | Add `is_affine_task` and `affine_top_scorer` to `tournament_boss_head_to_heads` and allow a NULL `final_position` (the Affine task prize). |
 
 ## See also

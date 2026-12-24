@@ -111,7 +111,7 @@ The held-out split used for scoring is never given to your container.
 
 | Limit | Value |
 | --- | --- |
-| Image build | 45 minute limit, up to three attempts, on a build server with no GPU. If every attempt fails, your tasks that need the image fail. Base images are pulled fresh and layers are cached on the build server: a step is reused when the layer below it and the instruction (for `COPY` and `ADD`, the file contents) are unchanged. Pin versions if a step must not reuse an earlier result. |
+| Image build | 45 minute limit, up to three attempts. A build that fails on the build server's side (network, registry, disk) is run again, up to twice. If your Dockerfile or one of its steps fails, your tasks that need the image fail. The build server has no GPU: a build step that needs one (a CUDA, Triton or kernel check) fails. Base images are pulled fresh and layers are cached on the build server: a step is reused when the layer below it and the instruction (for `COPY` and `ADD`, the file contents) are unchanged. Pin versions if a step must not reuse an earlier result. |
 | GPUs | H100s, and only those assigned to the task. Counts are in the guides. |
 | Memory | An equal share of the host's RAM per GPU, after a reserve for the host (10%, at least 16 GB). |
 | CPU | An equal share of the host's physical cores per GPU, pinned (`cpuset`), local to the GPU where the host reports it. A small reserve stays with the host. No other job runs on these cores. |
