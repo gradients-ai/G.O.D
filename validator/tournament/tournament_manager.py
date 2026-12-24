@@ -1792,6 +1792,13 @@ async def process_pending_tournaments(config: Config) -> list[str]:
                             )
                             continue
 
+                        if tournament.tournament_type == TournamentType.AFFINE_ANSWERS:
+                            logger.info(
+                                f"Skipping affine answers tournament {tournament.tournament_id}; "
+                                f"it is run by the side tournament driver"
+                            )
+                            continue
+
                         logger.info(f"Processing pending tournament {tournament.tournament_id}")
 
                         if tournament.tournament_type == TournamentType.QUANT:
@@ -1895,6 +1902,10 @@ async def process_pending_rounds(config: Config):
                     try:
                         tournament = await get_tournament(round_data.tournament_id, config.psql_db)
                         logger.info(f"Found tournament {tournament.tournament_id} with status {tournament.status}")
+
+                        if tournament.tournament_type == TournamentType.AFFINE_ANSWERS:
+                            logger.info(f"Skipping round {round_data.round_id} of affine answers tournament")
+                            continue
 
                         if round_data.round_type == RoundType.GROUP:
                             logger.info("Processing GROUP round")
@@ -2001,6 +2012,13 @@ async def process_active_tournaments(config: Config):
                             logger.info(
                                 f"Skipping environment tournament {tournament.tournament_id}; "
                                 f"environment tournaments are retired"
+                            )
+                            continue
+
+                        if tournament.tournament_type == TournamentType.AFFINE_ANSWERS:
+                            logger.info(
+                                f"Skipping affine answers tournament {tournament.tournament_id}; "
+                                f"it is run by the side tournament driver"
                             )
                             continue
 

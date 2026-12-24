@@ -989,6 +989,7 @@ class BossRoundOrderHold:
                 tournament
                 for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE)
                 for tournament in await tournament_sql.get_tournaments_with_status(status, psql_db)
+                if getattr(tournament, "tournament_type", None) != TournamentType.AFFINE_ANSWERS
             ]
             active = []
             for tournament in tournaments:
