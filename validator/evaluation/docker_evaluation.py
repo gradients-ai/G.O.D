@@ -627,6 +627,48 @@ async def run_evaluation_basilica_grpo_absolute(
     return require_grpo_absolute_outputs(process_evaluation_results(evaluation_results, is_image=False))
 
 
+async def run_embedding_scan_basilica(
+    job_json: str,
+    label: str,
+    deployment_id: str | None = None,
+    deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
+) -> dict:
+    """Run the side tournament's embedding scan (ops/tools/side_tournament/scan_embed.py) as one pod on the GRPO evaluator
+    image, on the same backends and the same GPU family as the absolute GRPO evals, and return the job's result file.
+
+    job_json carries presigned urls: never logged. label names the pod's log lines. A deployment_id re-attaches to a live pod;
+    deployment_id_persister (label, deployment id) lets the caller store it. A pod that fails, or a result that is not a
+    dict, raises: the caller retries later (it is never a miner's verdict).
+    """
+    command = ["python", "-m", "ops.tools.side_tournament.scan_embed", "--from-env"]
+    repo_results = await run_remote_eval_repos(
+        repos=[label],
+        model_name=vcst.SIDE_EMBED_SCAN_TASK_TYPE,
+        task_type=vcst.SIDE_EMBED_SCAN_TASK_TYPE,
+        image=docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE,
+        source=create_basilica_eval_runner_source(command, CONTAINER_EVAL_RESULTS_PATH),
+        build_env_for_repo=lambda _repo: {docker_cst.SIDE_EMBED_SCAN_JOB_ENV: job_json, **vcst.HF_CONTAINER_ENV},
+        gpu_count=vcst.SIDE_EMBED_SCAN_GPU_COUNT,
+        gpu_models=vcst.GRPO_EVAL_GPU_MODELS,
+        runpod_instance_types=vcst.GRPO_EVAL_RUNPOD_INSTANCE_TYPES,
+        min_gpu_memory_gb=vcst.BASILICA_SGLANG_MIN_GPU_MEMORY_GB,
+        storage=False,
+        task_id=None,
+        psql_db=None,
+        repo_to_hotkey={},
+        deployment_ids_by_repo={label: deployment_id} if deployment_id else {},
+        local_logging=False,
+        persist_deployment_ids=deployment_id_persister is not None,
+        reserve_deployment_id=False,
+        requeue_infra_errors=True,
+        **({"deployment_id_persister": deployment_id_persister} if deployment_id_persister is not None else {}),
+    )
+    result = repo_results.get(label)
+    if not isinstance(result, dict):
+        raise RuntimeError(f"The embedding scan pod gave no result: {str(result)[:200]}")
+    return result
+
+
 async def run_evaluation_basilica_image(
     test_split_url: str,
     original_model_repo: str,

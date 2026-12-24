@@ -231,24 +231,23 @@ def iter_chunks(rows: Iterable[dict]) -> Iterator[tuple[str, str]]:
             yield row["id"], text
 
 
-def embed_scan(
+def embed_scan_scores(
     rows: Iterable[dict],
     embedder: Embedder,
     question_emb: np.ndarray,
-    threshold: float = EMBED_THRESHOLD,
     batch_size: int = EMBED_BATCH_SIZE,
-) -> list[str]:
-    """Ids of rows with at least one chunk at or above the threshold. Embeds chunks in batches, streaming."""
-    flagged: dict[str, None] = {}
+) -> dict[str, float]:
+    """Per row id, the highest cosine similarity of any of its chunks to any pool question. Embeds chunks in batches,
+    streaming; a row with no chunk (empty completion) has no entry."""
+    scores: dict[str, float] = {}
     batch: list[tuple[str, str]] = []
 
     def flush() -> None:
         if not batch:
             return
-        emb = embedder.embed([t for _, t in batch])
-        for (row_id, _), hit in zip(batch, flag_near_duplicates(emb, question_emb, threshold), strict=True):
-            if hit:
-                flagged[row_id] = None
+        sims = max_cosine(embedder.embed([t for _, t in batch]), question_emb)
+        for (row_id, _), sim in zip(batch, sims, strict=True):
+            scores[row_id] = max(float(sim), scores.get(row_id, -1.0))
         batch.clear()
 
     for item in iter_chunks(rows):
@@ -256,7 +255,18 @@ def embed_scan(
         if len(batch) >= batch_size:
             flush()
     flush()
-    return list(flagged)
+    return scores
+
+
+def embed_scan(
+    rows: Iterable[dict],
+    embedder: Embedder,
+    question_emb: np.ndarray,
+    threshold: float = EMBED_THRESHOLD,
+    batch_size: int = EMBED_BATCH_SIZE,
+) -> list[str]:
+    """Ids of rows with at least one chunk at or above the threshold."""
+    return [row_id for row_id, score in embed_scan_scores(rows, embedder, question_emb, batch_size).items() if score >= threshold]
 
 
 @dataclass(frozen=True)

@@ -40,6 +40,11 @@ assert f(['so \\\\boxed{4}'], extra_data=[{'answer': '4'}]) == [1.0]"
 RUN cc --version >/dev/null && python -c "import os, sysconfig; \
 assert os.path.exists(os.path.join(sysconfig.get_paths()['include'], 'Python.h')), 'Python.h missing'"
 
+# The side tournament's embedding scan (ops/tools/side_tournament/scan_embed.py, validator/side_tournament/embed_job.py) runs
+# on this image: it needs only torch and transformers, which are above, and the repo copied in. The embedder weights
+# (PLACEHOLDER BAAI/bge-m3, D5) are downloaded at run time through the pod's HF env, not baked in.
+RUN python -c "import ops.tools.side_tournament.scan_embed as m; assert m.TransformersEmbedder and m.run_job"
+
 ENV MODELS=""
 ENV ORIGINAL_MODEL=""
 ENV DATASET_URL=""

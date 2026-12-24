@@ -10,7 +10,7 @@ Stages, in order (what in the database says the stage is done):
                An entrant not revealed SIDE_REVEAL_GRACE_HOURS after the deadline is rejected.            rejected
   pool         pool.draw_pool with a seed made only now, after the last reveal.     done: side_pool has rows
   clean        clean.clean_answers, then reveal.upload_cleaned_answers.             done: side_submissions.cleaned_at
-  scan         scan.py n-gram stage here, the embedding stage through run_embedding_scan_job (a GPU job, see the TODO there).
+  scan         scan.py n-gram stage here, the embedding stage through run_embedding_scan_job (a GPU pod, embed_job.py).
                                                                                     done: side_submissions.scanned_at
   review       review.review_side_submissions; a miner under review is held, the others go on.  done: code_review resolved
   R1, R2, R3   rounds.create_side_round_task (R2 and R3 with the advancers of the round before) -> wait for the round's
@@ -42,9 +42,11 @@ from core.logging import LogContext
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
+from validator.db.database import PSQLDB
 from validator.infrastructure.minio_client import async_minio_client
 from validator.side_tournament import advance
 from validator.side_tournament import clean
+from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
 from validator.side_tournament import pool
@@ -156,14 +158,21 @@ async def read_object(object_key: str) -> bytes:
             return f.read()
 
 
-async def run_embedding_scan_job(tournament_id: str, hotkey: str, rows: list[dict], pool_questions: list[dict]) -> list[str]:
+async def run_embedding_scan_job(
+    tournament_id: str, hotkey: str, rows: list[dict], pool_questions: list[dict], psql_db: PSQLDB | None = None
+) -> list[str]:
     """Ids of rows whose chunks embed near a pool question (stage 2 of the scan). rows are the n-gram survivors,
     pool_questions a list of {"id", "question"}.
 
-    TODO: this is a GPU job (ops/tools/side_tournament/scan_embed.py, scan.embed_scan) and cannot run in the validator
-    process. Wire it to a rented box (ship pool_questions and the rows, read back flagged_ids). Until then it raises, the miner
-    stays unscanned and, after SIDE_STAGE_GRACE_HOURS, is dropped from the tournament: it fails closed, never open."""
-    raise EmbeddingScanUnavailable("the embedding scan job is not wired to a GPU box yet")
+    Runs ops/tools/side_tournament/scan_embed.py as a pod on the GRPO evaluator image, holding an eval GPU reservation
+    (embed_job.py). Any failure (no capacity, pod error, unusable result) raises EmbeddingScanUnavailable: the miner stays
+    unscanned, is retried next cycle and, after SIDE_STAGE_GRACE_HOURS, is dropped from the tournament. Fails closed."""
+    if psql_db is None:
+        raise EmbeddingScanUnavailable("no database for the embedding scan ledger")
+    try:
+        return await embed_job.run_embedding_scan(tournament_id, hotkey, rows, pool_questions, psql_db)
+    except embed_job.EmbedJobError as e:
+        raise EmbeddingScanUnavailable(str(e)) from e
 
 
 # --- Helpers ---------------------------------------------------------------------------------------------------------
@@ -263,7 +272,7 @@ async def _scan_one(run: _Run, submission: dict) -> None:
     source = await run.source()
     ids = {row["question_id"] for row in run.pool_rows}
     questions = [{"id": c.id, "question": c.prompt} for c in source.candidates if c.id in ids]
-    scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions))
+    scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions, run.db))
     if report.dropped_scan:
         await reveal.upload_cleaned_answers(tid, hotkey, list(scan.keep_rows(rows, report)), run.db)
     await side_sql.mark_side_submission_scanned(tid, hotkey, report.dropped_scan, run.db)

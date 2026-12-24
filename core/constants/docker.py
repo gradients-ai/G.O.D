@@ -4,6 +4,9 @@ VALIDATOR_DOCKER_IMAGE_QUANT = "gradientsio/quant-evaluator:basilica"
 VALIDATOR_DOCKER_IMAGE_DIFFUSION_TOOLKIT = "gradientsio/image-evaluator-toolkit:basilica"
 # GRPO absolute scoring (validator/evaluation/evaluators/grpo_absolute.py): vLLM generation plus the reward libraries.
 GRPO_EVALUATOR_DOCKER_IMAGE = "gradientsio/grpo-evaluator:basilica"
+# Affine answers side tournament: the JSON job of the embedding scan (ops/tools/side_tournament/scan_embed.py), which runs on
+# the GRPO evaluator image.
+SIDE_EMBED_SCAN_JOB_ENV = "SIDE_EMBED_SCAN_JOB"
 
 # Env vars used to signal KL-regularized instruct training to miner containers and evaluators.
 USE_KL_ENV = "USE_KL"

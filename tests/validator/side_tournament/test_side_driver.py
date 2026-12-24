@@ -218,7 +218,7 @@ def world(monkeypatch):
             raise OSError("bucket down")
         return w.objects[key]
 
-    async def fake_embed(tid, hotkey, rows, pool_questions):
+    async def fake_embed(tid, hotkey, rows, pool_questions, db=None):
         if not w.embed_available:
             raise driver.EmbeddingScanUnavailable("no gpu")
         return w.embed_flags.get(hotkey, [])

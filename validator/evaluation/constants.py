@@ -120,6 +120,9 @@ GRPO_BASE_REFERENCE_RESULT_KEY = "grpo_base_reference"
 # Task-type string the absolute GRPO evaluation reports to the remote backends. It differs from "grpo" so Runpod's
 # SEQUENTIAL_EVAL_TASK_TYPES (the within-batch evaluator's one-pod-at-a-time rule) does not apply.
 GRPO_ABSOLUTE_EVAL_TASK_TYPE = "grpo_absolute"
+# Task-type string of the side tournament's embedding scan pod (one GPU, the GRPO evaluator image).
+SIDE_EMBED_SCAN_TASK_TYPE = "side_embed_scan"
+SIDE_EMBED_SCAN_GPU_COUNT = 1
 # Set in-process before vLLM is imported. FlashInfer's top-k/top-p sampler JIT-compiles with nvcc, which the image lacks.
 GRPO_VLLM_ENV = {
     "VLLM_USE_FLASHINFER_SAMPLER": "0",
