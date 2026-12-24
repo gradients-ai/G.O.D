@@ -70,7 +70,6 @@ from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
 from validator.tournament import affine_quant
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
-from validator.tournament import quant_kind_draw
 from validator.tournament import quant_sources
 from validator.tournament.models import ANY_BOSS_COMPRESSION_SEED_ROLES
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
@@ -440,9 +439,9 @@ async def draw_affine_compression_task(
 ) -> RawTask:
     """A new Affine compression task for the quant seed role whose slot is the tournament's Affine task: self-contained
     (no text seed, nothing to wait for), on Affine's model (affine_quant.affine_quant_model), with the slot's kind, format
-    and nats budget (quant_kind_draw.tournament_slot_draw). A replacement of an Affine task keeps the replaced task's model."""
+    and nats budget (quant_kind_draw.quant_slot_draw). A replacement of an Affine task keeps the replaced task's model."""
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
-    draw = await tournament_slot_draw(tournament_id, slot, config)
+    draw = quant_slot_draw(tournament_id, slot)
     replaced = await task_sql.get_task(replacing_task_id, config.psql_db) if replacing_task_id is not None else None
     if replaced is not None and is_affine_quant_task(replaced):
         model_id, params = replaced.model_id, replaced.model_params_count or None
@@ -481,6 +480,14 @@ class _AffineDrawFailures:
 _AFFINE_DRAW_FAILURES: dict[tuple[str, QuantSourceSlot], _AffineDrawFailures] = {}
 
 
+async def _tournament_created_at(tournament_id: str, config: Config) -> datetime:
+    """When the tournament was created (UTC): how long its Affine draw may keep failing before the slot falls back."""
+    tournament, created_at = await tournament_sql.get_tournament_with_created_at(tournament_id, config.psql_db)
+    if tournament is None or created_at is None:
+        raise ValueError(f"Tournament {tournament_id} not found")
+    return created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+
+
 async def draw_affine_or_fall_back(
     role: SeedRole, tournament_id: str, config: Config, replacing_task_id: UUID | None = None
 ) -> RawTask | None:
@@ -496,8 +503,7 @@ async def draw_affine_or_fall_back(
         now = datetime.now(timezone.utc)
         failures = _AFFINE_DRAW_FAILURES.setdefault(key, _AffineDrawFailures(first_failed_at=now))
         failures.count += 1
-        created_at = await quant_kind_draw._tournament_created_at(tournament_id, config)
-        created_at = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+        created_at = await _tournament_created_at(tournament_id, config)
         age = now - created_at
         failing_for = now - failures.first_failed_at
         keeps_failing = failures.count >= t_cst.AFFINE_QUANT_FALLBACK_MIN_FAILURES and failing_for >= timedelta(
