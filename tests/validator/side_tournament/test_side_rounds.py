@@ -281,6 +281,7 @@ class FakeRoundsDb:
         self.round_tasks: dict[str, list[TournamentTask]] = {}
         self.expected_repos: dict[tuple[str, str], str] = {}
         self.rounds: list[SimpleNamespace] = []
+        self.groups: dict[str, list[str]] = {}
         self.next_task_id = uuid.uuid4()
         self.task_build = BUILD_ID
 
@@ -331,6 +332,14 @@ class FakeRoundsDb:
         async def add_tournament_tasks(tasks, psql_db):
             self.writes.append(("tournament_task", tasks[0].round_id, tasks[0].task_id))
 
+        async def get_groups(round_id, psql_db):
+            return [SimpleNamespace(group_id=g) for g in self.groups.get(round_id, [])]
+
+        async def insert_groups(round_id, round_structure, psql_db):
+            members = [g.member_ids for g in round_structure.groups]
+            self.groups.setdefault(round_id, []).append(rounds.side_round_group_id(round_id))
+            self.writes.append(("group", round_id, *members))
+
         async def delete_task(task_id, psql_db):
             self.writes.append(("delete_task", str(task_id)))
 
@@ -339,6 +348,8 @@ class FakeRoundsDb:
         monkeypatch.setattr(rounds.tournament_sql, "get_tournament_rounds", get_rounds)
         monkeypatch.setattr(rounds.tournament_sql, "insert_tournament_round", insert_round)
         monkeypatch.setattr(rounds.tournament_sql, "add_tournament_tasks", add_tournament_tasks)
+        monkeypatch.setattr(rounds.tournament_sql, "get_tournament_groups", get_groups)
+        monkeypatch.setattr(rounds.tournament_sql, "insert_tournament_groups_with_members", insert_groups)
         monkeypatch.setattr(rounds.side_sql, "get_side_pool", get_side_pool)
         monkeypatch.setattr(rounds.task_sql, "get_expected_repo_name", get_expected_repo_name)
         monkeypatch.setattr(rounds.task_sql, "assign_node_to_task", recorder("assign"))
@@ -367,8 +378,12 @@ class TestCreateSideRoundTask:
         assert rounds.SIDE_ROUND_HOURS == 2.0
         assert not [write for write in db.writes if write[0] == "starting_model"]
         assert db.writes[-1] == ("tournament_task", round_id, task_id)
+        # tournament_tasks.group_id references tournament_groups: the group row with the players comes first, once.
+        assert db.writes[-2] == ("group", round_id, [HOTKEY_A, HOTKEY_B])
         expected_a = ("expected_repo", task_id, HOTKEY_A, rounds.side_round_expected_repo_name(TOURNAMENT_ID, task_id, HOTKEY_A))
         assert expected_a in db.writes
+        await rounds._ensure_group_row(round_id, [HOTKEY_A, HOTKEY_B], "db")
+        assert [w for w in db.writes if w[0] == "group"] == [("group", round_id, [HOTKEY_A, HOTKEY_B])]
 
     async def test_round_two_starts_each_player_from_its_own_round_one_output(self, monkeypatch):
         db = FakeRoundsDb()

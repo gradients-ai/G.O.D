@@ -38,6 +38,8 @@ from validator.side_tournament.round_test_set import round_split
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.synthetics.scheduler import create_affine_grpo_task
+from validator.tournament.models import Group
+from validator.tournament.models import GroupRound
 from validator.tournament.models import RoundType
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentTask
@@ -110,6 +112,16 @@ async def _ensure_round_row(tournament_id: str, round_number: int, psql_db: PSQL
             psql_db,
         )
     return round_id
+
+
+async def _ensure_group_row(round_id: str, hotkeys: list[str], psql_db: PSQLDB) -> str:
+    """The round's one group (tournament_tasks.group_id references tournament_groups), with the players as members."""
+    group_id = side_round_group_id(round_id)
+    if not any(group.group_id == group_id for group in await tournament_sql.get_tournament_groups(round_id, psql_db)):
+        await tournament_sql.insert_tournament_groups_with_members(
+            round_id, GroupRound(round_id=round_id, groups=[Group(member_ids=hotkeys)]), psql_db
+        )
+    return group_id
 
 
 async def create_side_round_task(
@@ -189,10 +201,10 @@ async def create_side_round_task(
         await task_sql.delete_task(task.task_id, psql_db)
         raise SideRoundError(f"No player of side round {round_number} of {tournament_id} has a node: {left_out}; task deleted")
 
+    group_id = await _ensure_group_row(round_id, list(players), psql_db)
     # Last: this row releases the task's prep (preparation._side_round_pool).
     await tournament_sql.add_tournament_tasks(
-        [TournamentTask(tournament_id=tournament_id, round_id=round_id, task_id=task_id, group_id=side_round_group_id(round_id))],
-        psql_db,
+        [TournamentTask(tournament_id=tournament_id, round_id=round_id, task_id=task_id, group_id=group_id)], psql_db
     )
     for hotkey, reason in left_out.items():
         logger.warning(f"Side round {round_number} of {tournament_id}: {hotkey[:8]} left out: {reason}")
