@@ -38,6 +38,9 @@ QUANT_REFERENCE_ONLY_ENV = "QUANT_REFERENCE_ONLY"
 # evaluator scores the reference on them too, with the model it already loaded, and writes that result under
 # QUANT_CALIBRATION_REFERENCE_RESULT_KEY. Set on any other run, the evaluator exits non-zero.
 QUANT_CALIBRATION_DATASET_URL_ENV = "QUANT_CALIBRATION_DATASET_URL"
+# "1" scores the job in grade mode (validator/evaluation/evaluators/quant_grade.py): set by the dispatcher for an Affine
+# compression task (a quant task whose DATASET_TYPE is a GrpoDatasetType), whose repos are scored on graded generations.
+QUANT_GRADE_MODE_ENV = "QUANT_GRADE_MODE"
 # Test boxes only, never set by the dispatcher: "1" lets the evaluator score on a GPU outside
 # QUANT_EVAL_ALLOWED_SKUS (logged loudly, recorded as eval_gpu.override). Unset, any other GPU fails the container.
 QUANT_EVAL_ALLOW_ANY_GPU_ENV = "QUANT_EVAL_ALLOW_ANY_GPU"

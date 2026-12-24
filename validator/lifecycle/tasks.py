@@ -45,6 +45,7 @@ from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import RawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tasks.models import is_affine_quant_task
 from validator.tasks.requests import get_model_num_params
 
 
@@ -770,8 +771,9 @@ async def _run_and_cleanup(
 
 def compute_required_gpus(task: RawTask) -> int:
     """GPUs one evaluation deployment of the task gets, and reserves against EVAL_MAX_GPUS. A GRPO task scored per
-    model always gets GRPO_EVAL_GPU_COUNT: its evaluator runs one engine per GPU, data parallel."""
-    if is_absolutely_scored_grpo(task):
+    model and an Affine compression task (scored on graded generations by the quant evaluator's grade mode) always get
+    GRPO_EVAL_GPU_COUNT: their evaluators run one engine per GPU, data parallel."""
+    if is_absolutely_scored_grpo(task) or is_affine_quant_task(task):
         return vcst.GRPO_EVAL_GPU_COUNT
     model = task.model_id
     num_params = task.model_params_count

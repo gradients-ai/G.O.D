@@ -150,6 +150,7 @@ task dbup
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
 | `20261221130000_tournament_image_failure_class.sql` | Add `dockerfile`, `rebuild_attempts` and `failure_class` to `tournament_images`: failed builds are classified and rebuilt from the same snapshot. |
 | `20261222120000_boss_head_to_head_affine_prize.sql` | Add `is_affine_task` and `affine_top_scorer` to `tournament_boss_head_to_heads` and allow a NULL `final_position` (the Affine task prize). |
+| `20261226120000_quant_task_sources_affine.sql` | Add `quant_task_sources.source_kind` (`text_seed` or `affine`); the text seed columns become nullable, required for `text_seed` rows. |
 
 ## See also
 

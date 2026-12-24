@@ -33,6 +33,7 @@ from validator.evaluation.quant_loss import quant_eval_set_fingerprint
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
 from validator.tasks.datasets.calibration import shared_split_seed
 from validator.tasks.datasets.fetch import DataFetchError
+from validator.tasks.datasets.preparation import prepare_affine_quant_task
 from validator.tasks.datasets.preparation import prepare_image_task
 from validator.tasks.datasets.preparation import prepare_text_task
 from validator.tasks.details import save_json_to_temp_file
@@ -44,6 +45,7 @@ from validator.tasks.models import DpoRawTask
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import ImageRawTask
 from validator.tasks.models import InstructTextRawTask
+from validator.tasks.models import is_affine_quant_task
 from validator.tasks.prep.yarn import prepare_yarn_extended_model
 from validator.tasks.quant_eval_set import QuantEvalSetBuild
 from validator.tasks.quant_eval_set import QuantTokenizer
@@ -332,8 +334,11 @@ async def run_quant_task_prep(
     model's: augmentation never touches it and augmented_model_id is not set until model prep.
     The raw JSON test split is dropped: nothing reads it, and the rows are reproducible from ds + seed.
     Raises CalibrationUnavailableError when no calibration set can be published; the task is then left unchanged
-    (every field is set only after the last step that can fail).
+    (every field is set only after the last step that can fail). An Affine compression task takes its own path
+    (_run_affine_quant_task_prep).
     """
+    if is_affine_quant_task(task):
+        return await _run_affine_quant_task_prep(task, keypair, psql_db, tokenizer_loader)
     split = await prepare_text_task(task, keypair=keypair, psql_db=psql_db)
     if not split.calibration_url:
         raise CalibrationUnavailableError(f"Compression task {task.task_id} on {task.ds} has no calibration rows after data prep")
@@ -364,6 +369,50 @@ async def run_quant_task_prep(
     task.synthetic_data = None
     task.status = TaskStatus.LOOKING_FOR_NODES
     logger.info("Quant data creation is complete - now time to find some miners")
+    return task
+
+
+def affine_calibration_dataset_type() -> ChatTemplateDatasetType:
+    """The columns of an Affine compression task's raw calibration rows (preparation.affine_calibration_chat_row), under the
+    base model's own chat template."""
+    return ChatTemplateDatasetType(
+        chat_template="tokenizer_default",
+        chat_column=cst.AFFINE_QUANT_CALIBRATION_CHAT_COLUMN,
+        chat_role_field="role",
+        chat_content_field="content",
+        chat_user_reference="user",
+        chat_assistant_reference="assistant",
+    )
+
+
+async def _run_affine_quant_task_prep(
+    task: AnyQuantRawTask,
+    keypair: KeypairLike | None,
+    psql_db,
+    tokenizer_loader: Callable[[str], QuantTokenizer] | None,
+) -> AnyQuantRawTask:
+    """run_quant_task_prep for an Affine compression task (preparation.prepare_affine_quant_task): train is the build's
+    rollouts file, test the sampled GRPO eval rows (graded by generation, so not tokenised), and the calibration prompts are
+    tokenised and published like every compression task's calibration set (_publish_quant_calibration_set). The
+    dataset_type stays the GRPO columns, which name the train and test files' own columns. The task is changed only once
+    every step has succeeded."""
+    split = await prepare_affine_quant_task(task, keypair, psql_db)
+    tokenizer = (tokenizer_loader or _default_tokenizer_loader())(task.model_id)
+    max_sequence_len = quant_eval_max_sequence_len(tokenizer.context_len, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN)
+    calibration = await _publish_quant_calibration_set(
+        split.calibration_url, affine_calibration_dataset_type(), tokenizer, max_sequence_len, []
+    )
+    task.training_data = split.train_url
+    task.test_data = split.test_url
+    task.calibration_data = calibration.url
+    task.calibration_fingerprint = calibration.fingerprint
+    task.calibration_n_examples = calibration.n_examples
+    task.synthetic_data = None
+    task.status = TaskStatus.LOOKING_FOR_NODES
+    logger.info(
+        f"Affine compression task {task.task_id}: {split.n_test} test rows, {calibration.n_examples} calibration examples "
+        f"- now time to find some miners"
+    )
     return task
 
 

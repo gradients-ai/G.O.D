@@ -24,6 +24,7 @@ from validator.db import constants as db_cst
 from validator.db.sql import gpu_costs
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.scoring.affine_quant_ranking import freeform_policy
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.emission_balance import get_emission_base_weights
 from validator.scoring.tournaments import calculate_tournament_type_scores_from_data
@@ -32,7 +33,6 @@ from validator.scoring.weights import get_tournament_burn_details
 from validator.scoring.weights import stored_boss_head_to_heads
 from validator.scoring.weights import stored_boss_rank_comparisons
 from validator.tasks.models import QuantFreeformRawTask
-from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_TTL
@@ -449,7 +449,7 @@ async def get_tournament_details(
                         ] or None
 
                     rule = (
-                        QuantFreeformRule.of(freeform_penalty_policy(task_details))
+                        QuantFreeformRule.of(freeform_policy(task_details))
                         if isinstance(task_details, QuantFreeformRawTask)
                         else QuantFreeformRule()
                     )

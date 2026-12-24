@@ -593,7 +593,9 @@ class TestSql:
             None,
             False,
             False,
+            "text_seed",
         )
+        assert "source_kind" in flat
         assert result.inserted is True and result.source.quant_task_id == source.quant_task_id
 
     async def test_a_slot_conflict_returns_the_existing_live_row_instead_of_succeeding_with_a_second_task(self):

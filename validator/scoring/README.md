@@ -12,6 +12,7 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 | `emission_balance.py` | The emission split over the tournaments: the fixed split with its switch, and the participation-driven split paid until then. |
 | `models.py` | Scoring models for task and tournament results. |
 | `organic.py` | Database-free evaluation of a single organic training result. |
+| `affine_quant_ranking.py` | The ranking and crown rule of an Affine compression task, and the freeform policy every reader uses. |
 | `quant_ranking.py` | Compression rank keys, the normalised loss and the freeform effective-size penalty. |
 | `scorecard.py` | The public scorecard of a freeform result. |
 | `tasks.py` | Miner result scoring and task result processing. |
@@ -174,6 +175,7 @@ Compression evaluations run on more than one H100 SKU ([Compression eval GPU SKU
 - **Raced deployments.** If two deployments measure one SKU, the stored row is kept. A mismatch between them is logged and alerted, since per-SKU kernels are deterministic.
 - **Missing at finalisation.** Rows with a finite loss and no reference on their SKU are reset to pending so their re-dispatch measures it, up to `QUANT_REFERENCE_EVAL_RETRIES`. After that a non-seed task is swapped (`PREP_TASK_FAILURE`). A seed task is held and alerted once.
 - **Paired alignment.** Used by the fixed head-to-heads with the boss, the emission projection and the paired analytics view. In a head-to-head the anchor is the boss.
+- **Affine compression tasks.** The reference is a pass rate, measured once by the pre-pass on an H100 SKU and cached under every entry SKU (`reference_skus`). Two identical references cancel, so the paired alignment leaves the vector unchanged.
 - **Why multiply back.** Each side is normalised by the reference of the SKU it ran on, then multiplied by the anchor's, so the dead zone and mean-gap floor stay in nats. Two rows on one SKU are compared unchanged.
 - **No reference to align on.** The boss keeps the task.
 - **Freeform.** The freeform head-to-head is decided on `passed_bar` and effective size, both stored per row.

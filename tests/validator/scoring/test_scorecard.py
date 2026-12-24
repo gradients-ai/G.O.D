@@ -114,6 +114,14 @@ class TestBuild:
         assert card.quality.test_loss is None
         assert card.bytes.artifact_bytes == 4_001_519
 
+    def test_a_reference_of_zero_has_an_excess_but_no_ratio(self) -> None:
+        """An Affine king that passes every prompt: reference_loss 0 (1 - pass rate)."""
+        card = build_quant_scorecard(_row(test_loss=0.02), _participant(), reference_loss=0.0)
+
+        assert card.quality.ratio is None
+        assert card.quality.excess_nats == pytest.approx(0.02)
+        assert card.quality.reference_loss == 0.0
+
     def test_over_cap_row_has_no_penalty_and_plain_effective_bytes(self) -> None:
         card = build_quant_scorecard(_row(passed_bar=False, freeform_penalty=None), _participant(), reference_loss=1.0)
 

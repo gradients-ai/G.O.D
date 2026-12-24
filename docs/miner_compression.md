@@ -77,6 +77,8 @@ Source: [`QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`seed_
 - Both players get the same kind and format on a task. See [How kinds are drawn](#how-kinds-are-drawn).
 - A task drawn free is the freeform track (the format is yours); every other kind is a fixed-track task.
 
+**The Affine task.** One of the four tasks in every tournament is the Affine task instead: task 2, 3 or 4, picked per tournament, never task 1 (`AFFINE_QUANT_SLOT_CHOICES`). Its kind and format are drawn as for any other task. The input model is Affine's Affine-I-9B (a text-only copy, `AFFINE_QUANT_MODEL_REPO`), the train split is the Affine maths rollouts (`--dataset-type` is `GrpoTask` columns, see [Dataset type](miner_text.md#dataset-type)), and the calibration rows are maths questions with short answers, without reference losses (see [The calibration set](#the-calibration-set)). Your model is graded on held-out maths questions by its pass rate, sampled and graded like the text GRPO task, except that generation has 4 hours on 2 H100s (`AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS`); an answer unfinished at the limit scores 0. Stored as a loss, `1 - pass rate`. Free: your model is compared with the uncompressed model question by question. It is out only when that paired test is 99% sure (one-sided, `pass_rate_test_confidence`) that your pass rate is more than the task's drawn budget below the uncompressed model's, in pass-rate points (`allowed_pass_rate_drop`). Otherwise it qualifies, and among qualifying entries fewest bytes wins; the nats penalty curve is not used. With a budget of 0 you are out only when the test is sure you are worse than the uncompressed model; a result a little below it by chance still qualifies. Fixed, mixed and MLX: the fixed rule, on `1 - pass rate`.
+
 ## What your code receives
 
 Every task runs one Docker image, built from `ops/docker/standalone-text-trainer.dockerfile` in your repository at your pinned commit ([`TEXT_DOCKERFILE_PATHS`](../core/constants/docker.py)). The shared container contract (limits, no network, the shared arguments and variables, paths, the deadline) is in [How your code runs](miner.md#how-your-code-runs). This section covers what is specific to compression.
@@ -121,9 +123,12 @@ Every task sets `QUANT_TARGET`.
 | Field | Meaning |
 | --- | --- |
 | `reference_model` | the bf16 model you were given |
-| `reference_loss` | its loss on the task's eval set |
+| `reference_loss` | its loss on the task's eval set (on the Affine task, `1 - reference_pass_rate`) |
+| `reference_pass_rate` | Affine task only: the bf16 model's pass rate on the held-out questions |
 | `reference_sku` | the GPU type that loss was measured on |
-| `penalty_unit` | freeform only: `nats` when the task's budget is set in nats per token, as described under [Freeform](#freeform) |
+| `penalty_unit` | freeform only: `nats` when the task's budget is set in nats per token, as described under [Freeform](#freeform); `pass_rate` on the Affine task |
+| `allowed_pass_rate_drop`, `pass_rate_test_confidence` | free Affine task only: you are out only when a paired per-question test against the bf16 model is `pass_rate_test_confidence` sure (0.99, one-sided) that your pass rate is more than `allowed_pass_rate_drop` below the bf16 model's |
+| `min_pass_rate` | free Affine task only: `reference_pass_rate - allowed_pass_rate_drop`, a guide, not the rule: a pass rate somewhat below it can still qualify when the test cannot tell. `knee_loss`, `cap_loss` and `bar` are `1 - min_pass_rate`; there are no ratio or nats fields |
 | `budget_nats`, `cap_nats` | freeform `nats` tasks only: the extra loss per token, over the reference loss, that is unpenalised (the budget) and above which an entry ranks behind every entry at or under it (the cap) |
 | `penalty_curvature_nats` | freeform `nats` tasks only: curvature of the penalty, per nat squared |
 | `knee_loss`, `cap_loss` | freeform only: the budget and the cap as absolute losses, `reference_loss + budget_nats` and `reference_loss + cap_nats` |
@@ -134,9 +139,11 @@ A freeform task whose `penalty_unit` is `ratio` has no nats fields: its budget i
 
 ### The calibration set
 
-The calibration set is tokenised rows, each with the bf16 input model's loss on it. Your input model has never trained on them: they are carved from the train side of the text task that trains it, continuous task included, and held out of that task's training. When the input is the text task's base model instead, which never trained on the task's data, the rows are carved from the train side of the compression task's own data. They are disjoint from your train split and from the scored set, and are never scored.
+The calibration set is tokenised rows, each with the bf16 input model's loss on it. Outside the Affine task, your input model has never trained on them: they are carved from the train side of the text task that trains it, continuous task included, and held out of that task's training. When the input is the text task's base model instead, which never trained on the task's data, the rows are carved from the train side of the compression task's own data. They are disjoint from your train split and from the scored set, and are never scored.
 
-The file holds 100 to 1,000 rows. Every task sets `QUANT_CALIBRATION_PATH`, and every row carries the reference's loss, `null` for a row with no supervised token.
+The file holds 100 to 1,000 rows. Every task sets `QUANT_CALIBRATION_PATH`, and every row carries the reference's loss, `null` for a row with no supervised token. On the Affine task the reference fields and every row's `reference_loss` are `null`.
+
+On the Affine task the rows are maths questions from the same pool as the scored ones, never a scored question. Each row is the task's system prompt and a question, answered only by the gold answer as `\boxed{answer}`; those few tokens are the supervised ones. When graded, your model writes a long reasoning answer instead, so these rows show the prompts it sees, not the text it produces.
 
 <details>
 <summary>File format and how the rows are chosen</summary>
@@ -236,7 +243,7 @@ A mixed-precision task (`QUANT_SPEC` with `"kind": "mixed"`, [`QuantMixedSpec`](
 - Each layer may take any integer format with 2, 3 or 4 weight bits, group size 32, 64 or 128, symmetric or asymmetric, and bf16 activations (18 formats). The budget is `max_bits_per_weight`: 2.5, 3.0 or 3.5.
 - Average bits per weight = the stored bits of every quantised linear layer (`weight_packed` and `weight_zero_point` at 32 bits per word, `weight_scale` at 16 bits per value) divided by those layers' weight count (`out x in`). `weight_shape` is not counted. Embeddings and `lm_head` stay bf16 and are not counted.
 - Example: 2-bit symmetric g128 is 2 + 16/128 = 2.125 bits per weight; 4-bit symmetric g128 is 4.125; 2-bit asymmetric g32 is 2.5625. On a 3.0 budget you could put about 44% of the weights in 4-bit symmetric g128 and the rest in 2-bit symmetric g128.
-- Layers vLLM fuses share one format: `q_proj`, `k_proj` and `v_proj` of a layer, and `gate_proj` and `up_proj`.
+- Layers vLLM fuses share one format: `q_proj`, `k_proj` and `v_proj` of a layer, and `gate_proj` and `up_proj`. In linear-attention layers (the Affine model), `in_proj_qkv` and `in_proj_z` share one format, and so do `in_proj_b` and `in_proj_a`. Their `conv1d` is not a linear layer: leave it unquantised.
 - Every linear layer is quantised. A bf16 linear layer is a scored fail.
 - Over the budget, split fused layers, or a `config.json` that does not match the stored weights are scored fails, found from the shard headers before any GPU is used ([`check_mixed_submission`](../validator/evaluation/quant_structure.py), [`mixed_layer_formats`](../validator/evaluation/quant_config_check.py)).
 

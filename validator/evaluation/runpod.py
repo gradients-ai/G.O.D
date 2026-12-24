@@ -72,10 +72,10 @@ def is_runpod_deployment_id(deployment_id: str | None) -> bool:
     return decode_runpod_deployment_id(deployment_id) is not None
 
 
-def generate_runpod_run_name() -> str:
+def generate_runpod_run_name(prefix: str = RUNPOD_RUN_NAME_PREFIX) -> str:
     # dstack names must start with a letter and contain only lowercase
-    # alphanumerics/hyphens. This is 41 characters, below its 63-char limit.
-    return f"{RUNPOD_RUN_NAME_PREFIX}{uuid.uuid4().hex}"
+    # alphanumerics/hyphens. This is 41 characters (45 with the long-reference prefix), below its 63-char limit.
+    return f"{prefix}{uuid.uuid4().hex}"
 
 
 def _control_token(run_name: str) -> str:
@@ -167,6 +167,7 @@ def _build_service_plan(
     gpu_count: int,
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     instance_types: list[str] | None = None,
+    max_duration_seconds: int | None = None,
 ) -> dict:
     configuration: dict = {
         "type": "service",
@@ -188,7 +189,8 @@ def _build_service_plan(
             # rejects otherwise-matching Runpod offers with larger disks.
             "disk": {"size": {"min": os.getenv("EVAL_RUNPOD_DISK_SIZE", "150GB")}},
         },
-        "max_duration": vcst.EVAL_RUNPOD_MAX_DURATION_SECONDS,
+        # A longer limit for an evaluation that needs one (an Affine compression task's 4 h generation).
+        "max_duration": max_duration_seconds or vcst.EVAL_RUNPOD_MAX_DURATION_SECONDS,
     }
     regions = [part.strip() for part in os.getenv("EVAL_RUNPOD_REGIONS", "").split(",") if part.strip()]
     if regions:
@@ -343,6 +345,7 @@ async def _create_or_recover_run(
     gpu_count: int,
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     instance_types: list[str] | None = None,
+    max_duration_seconds: int | None = None,
 ) -> RunpodDeployment:
     control_token = env["EVAL_RUNNER_CONTROL_TOKEN"]
     if "public_sglang" in source and not env.get("SWE_INFINITE_MODEL_BASE_URL"):
@@ -370,6 +373,7 @@ async def _create_or_recover_run(
                 gpu_count=gpu_count,
                 gpu_models=gpu_models,
                 instance_types=instance_types,
+                max_duration_seconds=max_duration_seconds,
             )
         )
     except Exception as apply_exc:
@@ -538,6 +542,8 @@ async def _run_single_runpod_eval_repo(
     gpu_count: int | None,
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     instance_types: list[str] | None = None,
+    max_duration_seconds: int | None = None,
+    deployment_name_prefix: str | None = None,
     task_id: UUID | None,
     psql_db: PSQLDB | None,
     repo_to_hotkey: dict[str, str],
@@ -682,7 +688,7 @@ async def _run_single_runpod_eval_repo(
 
     last_error: Exception | None = None
     for attempt in range(1, vcst.EVAL_BASILICA_MAX_RETRIES + 1):
-        run_name = generate_runpod_run_name()
+        run_name = generate_runpod_run_name(deployment_name_prefix or RUNPOD_RUN_NAME_PREFIX)
         deployment_id = encode_runpod_deployment_id(run_name)
         control_token = _control_token(run_name)
         run_env = {**env, "EVAL_RUNNER_CONTROL_TOKEN": control_token}
@@ -754,6 +760,7 @@ async def _run_single_runpod_eval_repo(
                 gpu_count=requested_gpus,
                 gpu_models=gpu_models,
                 instance_types=instance_types,
+                max_duration_seconds=max_duration_seconds,
             )
             deployment = await _wait_ready(client, deployment, ctx)
             update_environment_logger_labels(
@@ -909,6 +916,8 @@ async def run_runpod_eval_repos(
     propagate_retryable: bool = True,
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     runpod_instance_types: list[str] | None = None,
+    max_duration_seconds: int | None = None,
+    deployment_name_prefix: str | None = None,
     requeue_infra_errors: bool = False,
     **_ignored,
 ) -> dict[str, dict | str | EvaluationRetryableError]:
@@ -932,6 +941,8 @@ async def run_runpod_eval_repos(
             gpu_count=gpu_count,
             gpu_models=gpu_models,
             instance_types=runpod_instance_types,
+            max_duration_seconds=max_duration_seconds,
+            deployment_name_prefix=deployment_name_prefix,
             task_id=task_id,
             psql_db=psql_db,
             repo_to_hotkey=repo_to_hotkey,

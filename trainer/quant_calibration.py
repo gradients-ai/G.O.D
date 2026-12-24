@@ -1,9 +1,9 @@
 """Hand a compression miner its calibration set as a file in the cache volume (QUANT_CALIBRATION_PATH).
 
 The host has network, the training container does not, so the trainer fetches the validator's tokenised JSONL, checks
-it is the set the request names, zips it with the bf16 reference's per-example losses into a QuantCalibrationSet and
-writes it next to baseline_stats. Every attempt that fails logs the type only (the URL is presigned); when all of them
-fail the error is raised, so a job never starts its container without the calibration file.
+it is the set the request names, zips it with the bf16 reference's per-example losses (none on an Affine compression
+task) into a QuantCalibrationSet and writes it next to baseline_stats. Every attempt that fails logs the type only (the URL
+is presigned); when all of them fail the error is raised, so a job never starts its container without the calibration file.
 """
 
 import asyncio
@@ -42,17 +42,19 @@ def build_calibration_set(task_id: str, request: QuantCalibrationRequest, jsonl:
     if quant_eval_set_fingerprint(examples) != request.eval_set_fingerprint:
         raise ValueError("calibration file fingerprint does not match the request")
     reference = request.reference
-    if len(reference.per_example_losses) != len(examples):
+    if reference is not None and len(reference.per_example_losses) != len(examples):
         raise ValueError("calibration reference has a loss count that does not match the examples")
+    # No reference on an Affine compression task (graded by pass rate): the rows go out without reference losses.
+    losses = reference.per_example_losses if reference is not None else [None] * len(examples)
     return QuantCalibrationSet(
         task_id=task_id,
         eval_set_fingerprint=request.eval_set_fingerprint,
-        reference_model=reference.model,
-        reference_loss=reference.loss,
-        reference_sku=reference.sku,
+        reference_model=reference.model if reference is not None else None,
+        reference_loss=reference.loss if reference is not None else None,
+        reference_sku=reference.sku if reference is not None else None,
         examples=[
             QuantCalibrationExample(input_ids=example.input_ids, labels=example.labels, reference_loss=loss)
-            for example, loss in zip(examples, reference.per_example_losses)
+            for example, loss in zip(examples, losses)
         ],
     )
 

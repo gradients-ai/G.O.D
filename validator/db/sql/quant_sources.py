@@ -1,5 +1,6 @@
 """SQL for quant_tournament_sources and quant_task_sources: which text tournament feeds a quant tournament, and which text
-seed task and boss model each quant task came from (see validator/tournament/quant_sources.py)."""
+seed task and boss model each quant task came from, or that it is an Affine task with no text seed (see
+validator/tournament/quant_sources.py)."""
 
 from uuid import UUID
 
@@ -18,9 +19,9 @@ logger = get_logger(__name__)
 
 _TOURNAMENT_SOURCE_COLUMNS = f"{cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_TOURNAMENT_ID}, {cst.CREATED_AT}"
 _TASK_SOURCE_COLUMNS = (
-    f"{cst.QUANT_TASK_ID}, {cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}, {cst.QUANT_SOURCE_TOURNAMENT_ID}, "
-    f"{cst.QUANT_SOURCE_ROLE}, {cst.QUANT_SOURCE_TASK_ID}, {cst.QUANT_SOURCE_MODEL_REPO}, {cst.QUANT_SOURCE_IS_FALLBACK}, "
-    f"{cst.QUANT_SOURCE_SUPERSEDED}, {cst.CREATED_AT}, {cst.UPDATED_AT}"
+    f"{cst.QUANT_TASK_ID}, {cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}, {cst.QUANT_SOURCE_KIND}, "
+    f"{cst.QUANT_SOURCE_TOURNAMENT_ID}, {cst.QUANT_SOURCE_ROLE}, {cst.QUANT_SOURCE_TASK_ID}, {cst.QUANT_SOURCE_MODEL_REPO}, "
+    f"{cst.QUANT_SOURCE_IS_FALLBACK}, {cst.QUANT_SOURCE_SUPERSEDED}, {cst.CREATED_AT}, {cst.UPDATED_AT}"
 )
 
 
@@ -119,8 +120,8 @@ async def insert_quant_task_source(
                 INSERT INTO {cst.QUANT_TASK_SOURCES_TABLE}
                     ({cst.QUANT_TASK_ID}, {cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}, {cst.QUANT_SOURCE_TOURNAMENT_ID},
                      {cst.QUANT_SOURCE_ROLE}, {cst.QUANT_SOURCE_TASK_ID}, {cst.QUANT_SOURCE_MODEL_REPO},
-                     {cst.QUANT_SOURCE_IS_FALLBACK}, {cst.QUANT_SOURCE_SUPERSEDED})
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     {cst.QUANT_SOURCE_IS_FALLBACK}, {cst.QUANT_SOURCE_SUPERSEDED}, {cst.QUANT_SOURCE_KIND})
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 ON CONFLICT ({cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}) WHERE NOT {cst.QUANT_SOURCE_SUPERSEDED}
                 DO NOTHING
                 RETURNING {_TASK_SOURCE_COLUMNS}
@@ -129,11 +130,12 @@ async def insert_quant_task_source(
                 source.quant_tournament_id,
                 source.slot.value,
                 source.source_tournament_id,
-                source.source_role.value,
+                source.source_role.value if source.source_role is not None else None,
                 source.source_task_id,
                 source.source_model_repo,
                 source.source_is_fallback,
                 source.superseded,
+                source.source_kind.value,
             )
             if inserted is not None:
                 return QuantTaskSourceInsert(source=_task_source_from_row(inserted), inserted=True)
