@@ -1,8 +1,8 @@
 """Quant-task evaluator: scores each repo's test loss from vLLM prompt logprobs.
 
 Env: ORIGINAL_MODEL, MODELS (comma list), DATASET or DATASET_URL (tokenised JSONL, see quant_loss),
-QUANT_SPEC (QuantFixedSpec or QuantMixedSpec JSON, fixed track only), QUANT_FORMAT (QuantFormat or QuantMixedFormat value,
-optional) and
+QUANT_SPEC (QuantFixedSpec, QuantMixedSpec or QuantMlxSpec JSON, fixed track only), QUANT_FORMAT (the named format's
+value, optional) and
 DECODED_MODEL_URLS (freeform only: the decoded bf16 model per repo, scored instead of the HF artifact),
 QUANT_REFERENCE_MODEL (the task's bf16 reference) and QUANT_CACHED_REFERENCES (JSON {reference_key: loss}).
 
@@ -12,6 +12,10 @@ that fails to load,
 a linear layer that is unquantised or loaded in another format or kernel, and a non-finite loss are
 scored fails (eval_loss None plus quant_failure), not evaluation errors; so is a decoded model that
 fails to download or does not match its index.
+
+A kind vLLM cannot load (QUANT_DECODED_KINDS: MLX) is decoded here first, by its entry in LOCAL_DECODERS: the upload is
+downloaded, held to its layout check and rebuilt as a bf16 model dir, which is then scored like any bf16 model, on the
+same rows. An upload that is not the task's format is a scored fail; a failed download is an evaluation error.
 
 Before any model is loaded, the container reads its GPU (quant_gpu.py, in a subprocess) and exits
 non-zero unless its device name and SM count match one of QUANT_EVAL_ALLOWED_SKUS (H100 SXM or PCIe):
@@ -38,6 +42,7 @@ per-repo logic here is testable on CPU; single_quant.py wires in the vLLM engine
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import urllib.error
@@ -57,9 +62,10 @@ import validator.evaluation.constants as vcst
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantEvalSku
-from core.models.quant_models import QuantFormat
-from core.models.quant_models import QuantMixedFormat
+from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantTaskSpec
+from core.models.quant_models import parse_quant_format
+from core.models.quant_models import quant_kind_of
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.errors import is_infra_error
 from validator.evaluation.quant_artifacts import DecodedModelCorrupt
@@ -81,14 +87,6 @@ logger = logging.getLogger(__name__)
 MODEL_PARAMS_COUNT_KEY = "model_params_count"
 _CACHED_REFERENCES = TypeAdapter(dict[str, float])
 _QUANT_TASK_SPEC = TypeAdapter(QuantTaskSpec)
-
-
-def parse_quant_format(value: str) -> AnyQuantFormat:
-    """A QUANT_FORMAT value: a single format or a mixed-precision budget."""
-    try:
-        return QuantFormat(value)
-    except ValueError:
-        return QuantMixedFormat(value)
 
 
 class QuantEvaluationArgs(BaseModel):
@@ -405,6 +403,49 @@ def _materialise_for_repo(
         return None
 
 
+class SubmissionNotDecodable(Exception):
+    """An upload of a decoded kind is not in the task's format: the miner's scored fail, with the reason."""
+
+
+def _decode_mlx(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Path) -> str:
+    # Imported here: the decode needs torch, which this module otherwise stays free of.
+    from validator.evaluation.quant_mlx_decode import MlxSubmissionInvalid
+    from validator.evaluation.quant_mlx_decode import materialise_mlx_model
+
+    download_dir, dest = workdir / "upload", workdir / "decoded"
+    download_dir.mkdir()
+    dest.mkdir()
+    try:
+        return str(materialise_mlx_model(original_model, repo, spec, download_dir, dest, os.environ.get("HUGGINGFACE_TOKEN")))
+    except MlxSubmissionInvalid as e:
+        raise SubmissionNotDecodable(str(e)) from e
+    finally:
+        shutil.rmtree(download_dir, ignore_errors=True)
+
+
+# How each decoded kind (QUANT_DECODED_KINDS) becomes a local bf16 model dir: (input model, repo, spec, empty work dir)
+# -> the model dir. Raises SubmissionNotDecodable for an upload that is not the task's format.
+LOCAL_DECODERS: dict[QuantKind, Callable[[str, str, QuantTaskSpec, Path], str]] = {
+    QuantKind.MLX: _decode_mlx,
+}
+
+
+def _decode_for_repo(original_model: str, repo: str, spec: QuantTaskSpec, eval_gpu: QuantEvalGpu) -> str | None:
+    """Local bf16 model dir of a decoded-kind repo, or None after recording why it could not be built: a scored fail
+    when the upload is not the task's format, an evaluation error for anything else (the hub, the input model)."""
+    workdir = Path(tempfile.mkdtemp(prefix="quant-decode-"))
+    try:
+        return LOCAL_DECODERS[quant_kind_of(spec)](original_model, repo, spec, workdir)
+    except SubmissionNotDecodable as e:
+        logger.info(f"{repo} is not a {spec.name} upload: {e}")
+        _record_scored_fail(repo, str(e), eval_gpu)
+    except Exception as e:
+        logger.error(f"Could not decode {repo}: {e}", exc_info=True)
+        _record_evaluation_error(repo, e)
+    shutil.rmtree(workdir, ignore_errors=True)
+    return None
+
+
 def _allow_any_gpu() -> bool:
     """Only the literal "1" turns the override on, so a stray or empty value fails closed."""
     return os.environ.get(core_cst.QUANT_EVAL_ALLOW_ANY_GPU_ENV, "").strip() == "1"
@@ -534,10 +575,15 @@ def main():
             )
         )
 
+    decoded_here = quant_kind_of(quant_spec) in vcst.QUANT_DECODED_KINDS
     for repo in repos:
         model_path = None
         if repo in decoded_model_urls:
             model_path = _materialise_for_repo(original_model, repo, decoded_model_urls[repo], eval_gpu)
+            if model_path is None:
+                continue
+        elif decoded_here:
+            model_path = _decode_for_repo(original_model, repo, quant_spec, eval_gpu)
             if model_path is None:
                 continue
         evaluation_args = QuantEvaluationArgs(
@@ -552,6 +598,9 @@ def main():
             calibration_dataset=calibration_dataset,
         )
         _run_single(evaluation_args)
+        if decoded_here:
+            # Scored once: free its disk before the next repo is decoded.
+            shutil.rmtree(Path(model_path).parent, ignore_errors=True)
 
     if measure_reference and reference_model in repos:
         _copy_reference_result(reference_model)

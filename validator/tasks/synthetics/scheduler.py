@@ -31,7 +31,6 @@ from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
-from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import QuantWorkload
@@ -1108,39 +1107,6 @@ async def create_synthetic_instruct_text_task(
 def draw_quant_format(rng: random.Random) -> QuantFormat:
     """Fixed-track format for one task. Callers seed rng from the round so a resumed round redraws the same one."""
     return rng.choice(LAUNCH_QUANT_FORMATS)
-
-
-def draw_quant_format_without_replacement(seed: str, position: int, covering: int = 0) -> QuantFormat:
-    """The format at position in seed's draw sequence: LAUNCH_QUANT_FORMATS shuffled, then shuffled afresh each time
-    every format has been used. Positions in one pass never repeat a format; the same seed and position always give
-    the same format.
-
-    The first `covering` positions of a pass hold one format of every weight bit-width on the list (of as many widths as
-    fit), each picked at random among the formats of its width; the other positions take the remaining formats at random.
-    """
-    draw_pass, index = divmod(position, len(LAUNCH_QUANT_FORMATS))
-    rng = random.Random(f"{seed}:quant_format_pass:{draw_pass}")
-    pool = list(LAUNCH_QUANT_FORMATS)
-    rng.shuffle(pool)
-    first_of_width: dict[int, QuantFormat] = {}
-    for quant_format in pool:
-        first_of_width.setdefault(quant_format.spec().weight_bits, quant_format)
-    head = list(first_of_width.values())[:covering]
-    rest = [quant_format for quant_format in pool if quant_format not in head]
-    fill = max(covering - len(head), 0)
-    head += rest[:fill]
-    rng.shuffle(head)
-    return (head + rest[fill:])[index]
-
-
-def draw_quant_mixed_format_without_replacement(seed: str, position: int) -> QuantMixedFormat:
-    """The mixed-precision budget at position in seed's draw sequence: QuantMixedFormat shuffled, then shuffled afresh
-    each time every budget has been used. Positions in one pass never repeat a budget; the same seed and position always
-    give the same budget."""
-    draw_pass, index = divmod(position, len(QuantMixedFormat))
-    pool = list(QuantMixedFormat)
-    random.Random(f"{seed}:quant_mixed_format_pass:{draw_pass}").shuffle(pool)
-    return pool[index]
 
 
 async def create_synthetic_quant_task(
