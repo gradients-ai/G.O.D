@@ -715,7 +715,7 @@ class TestMigration:
     def test_the_kind_column_and_its_named_check(self):
         assert "ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'text_seed'" in self.flat
         check = re.search(r"ADD CONSTRAINT quant_task_sources_source_kind_check CHECK \(source_kind IN \((.*?)\)\)", self.flat)
-        # general is admitted by the later 20261221120000_quant_task_sources_general.sql.
+        # general is admitted by the later 20261227130000_quant_task_sources_general.sql.
         assert check and set(re.findall(r"'(\w+)'", check.group(1))) == {"text_seed", "affine"}
 
     def test_the_text_seed_columns_are_nullable_but_required_for_text_seed_rows(self):
