@@ -1782,8 +1782,6 @@ class _CreationSeams:
             return {"train_s3_url": "https://minio/train?sig=1", "test_s3_url": "https://minio/test?sig=2", "ds": "label-x"}
 
         monkeypatch.setattr(scheduler, "add_task", add_task)
-        created = AsyncMock(return_value=(MagicMock(), datetime(2026, 1, 1)))
-        monkeypatch.setattr(scheduler.tournament_sql, "get_tournament_with_created_at", created)
         monkeypatch.setattr(scheduler, "call_content_service", content_service)
         monkeypatch.setattr(scheduler.create_chained_continuous_quant_task.retry, "wait", wait_none())
 

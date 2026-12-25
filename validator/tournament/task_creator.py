@@ -1700,7 +1700,6 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             upstream,
             quant_format=quant_format,
             boss=False,
-            tournament_id=tournament_id,
             nats_budget=slot_nats_budget(tournament_id, spec.slot),
         )
         source = await quant_sources.record_new_quant_task(
