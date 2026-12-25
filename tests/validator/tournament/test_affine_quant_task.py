@@ -436,6 +436,26 @@ class TestFallbackWhenTheAffineTaskCannotBeCreated:
         assert qw.sources.live(QUANT_TID, unavailable.slot).source_kind == QuantSourceKind.TEXT_SEED
 
 
+
+class TestFallbackWhenAffineTasksKeepFailingPrep:
+    async def test_after_repeated_prep_failures_the_replacement_is_the_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+        alert = AsyncMock()
+        monkeypatch.setattr(seed_tasks, "alert_seed_issue", alert)
+        seeds = await qw.create_seeds()
+        seed = seeds[affine.role]
+        for _ in range(t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES - 1):
+            qw.env.tasks[seed.task_id].status = TaskStatus.PREP_TASK_FAILURE
+            seed = await seed_tasks.replace_seed(seed, "prep failed", qw.config)
+            assert is_affine_quant_task(qw.env.tasks[seed.task_id])
+        qw.env.tasks[seed.task_id].status = TaskStatus.PREP_TASK_FAILURE
+
+        seed = await seed_tasks.replace_seed(seed, "prep failed", qw.config)
+
+        assert not is_affine_quant_task(qw.env.tasks[seed.task_id])
+        assert len(affine.calls) == t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES
+        assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+        assert alert.await_args.args[0].endswith(":affine_prep_fallback")
+
 async def _seeds_from_before_the_deploy(qw, monkeypatch) -> dict:  # noqa: F811
     """Seeds created by a validator without the Affine task: the tournament's Affine slot holds its normal task."""
     real = seed_tasks.affine_slot_in_play
