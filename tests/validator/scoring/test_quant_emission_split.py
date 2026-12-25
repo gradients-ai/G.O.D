@@ -1,6 +1,5 @@
-"""Three-way emission split (text / quant / image): guaranteed minimums plus a participation-driven flex pool."""
+"""Three-way emission split (text / quant / image): the compression pool, its fallback to text placements, and fees."""
 
-from itertools import product
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -10,9 +9,6 @@ import pytest
 import validator.scoring.constants as cts
 from core.models.tournament_models import TournamentType
 from validator.endpoints.transfer_balances import get_tournament_fees
-from validator.scoring.emission_balance import compute_dynamic_base_weights
-from validator.scoring.emission_balance import get_dynamic_base_weights
-from validator.scoring.emission_balance import max_weight_by_type
 from validator.scoring.tournaments import place_share
 from validator.scoring.weights import apply_quant_tournament_weights
 from validator.scoring.weights import build_tournament_audit_data
@@ -31,72 +27,21 @@ TEXT = TournamentType.TEXT
 QUANT = TournamentType.QUANT
 IMAGE = TournamentType.IMAGE
 
-ENTRANTS = [None, 3, 10, 25, 35, 100, 1000]
 BURN = "burn_hotkey"
 
 
-def test_minimums_and_flex_constants():
-    assert cts.TOURNAMENT_TEXT_WEIGHT == 0.225
-    assert cts.TOURNAMENT_QUANT_WEIGHT == 0.175
-    assert cts.TOURNAMENT_IMAGE_WEIGHT == 0.155
-    assert cts.EMISSION_FLEX_POOL == pytest.approx(0.445)
-    assert cts.MAX_TEXT_TOURNAMENT_WEIGHT == pytest.approx(0.225 + 0.445)
-    assert cts.MAX_QUANT_TOURNAMENT_WEIGHT == pytest.approx(0.175 + 0.445)
-    assert cts.MAX_IMAGE_TOURNAMENT_WEIGHT == pytest.approx(0.155 + 0.445)
-
-
-@pytest.mark.parametrize("text,quant,image", list(product(ENTRANTS, repeat=3)))
-def test_bases_sum_to_one_and_stay_within_minimum_plus_flex(text, quant, image):
-    weights = compute_dynamic_base_weights({TEXT: text, QUANT: quant, IMAGE: image})
-
-    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
-    assert cts.TOURNAMENT_TEXT_WEIGHT <= weights[TEXT] <= cts.MAX_TEXT_TOURNAMENT_WEIGHT
-    assert cts.TOURNAMENT_QUANT_WEIGHT <= weights[QUANT] <= cts.MAX_QUANT_TOURNAMENT_WEIGHT
-    assert cts.TOURNAMENT_IMAGE_WEIGHT <= weights[IMAGE] <= cts.MAX_IMAGE_TOURNAMENT_WEIGHT
-
-
-def test_equal_contenders_split_flex_equally():
-    weights = compute_dynamic_base_weights({TEXT: 30, QUANT: 30, IMAGE: 30})
-
-    for tournament_type, minimum in ((TEXT, 0.225), (QUANT, 0.175), (IMAGE, 0.155)):
-        assert weights[tournament_type] == pytest.approx(minimum + cts.EMISSION_FLEX_POOL / 3)
-
-
-def test_max_weight_by_type_returns_the_plain_caps():
-    assert max_weight_by_type() == {
-        TEXT: cts.MAX_TEXT_TOURNAMENT_WEIGHT,
-        QUANT: cts.MAX_QUANT_TOURNAMENT_WEIGHT,
-        IMAGE: cts.MAX_IMAGE_TOURNAMENT_WEIGHT,
-    }
-
-
 @pytest.mark.asyncio
-async def test_minimums_apply_after_the_phase_in_with_no_completed_quant_tournament():
-    with patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])):
-        weights = await get_dynamic_base_weights(MagicMock())
-
-    assert sum(weights.values()) == pytest.approx(1.0)
-    assert weights[QUANT] >= cts.TOURNAMENT_QUANT_WEIGHT
-    assert weights[TEXT] < cts.TOURNAMENT_TEXT_WEIGHT + cts.EMISSION_FLEX_POOL + 1e-9
-    assert weights[IMAGE] < cts.TOURNAMENT_IMAGE_WEIGHT + cts.EMISSION_FLEX_POOL + 1e-9
-
-
-@pytest.mark.asyncio
-async def test_burn_details_without_a_quant_tournament_still_reserve_quants_base():
+async def test_burn_details_without_a_quant_tournament_still_reserve_quants_share():
     async def latest(psql_db, tournament_type, exclude_tournament_id=None):
         return None
 
-    with (
-        patch("validator.scoring.weights.get_latest_completed_tournament", latest),
-        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
-        patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
-    ):
+    with patch("validator.scoring.weights.get_latest_completed_tournament", latest):
         burn = await get_tournament_burn_details(MagicMock())
 
-    assert burn.quant_tournament_weight >= cts.TOURNAMENT_QUANT_WEIGHT
-    assert burn.text_tournament_weight < cts.TOURNAMENT_TEXT_WEIGHT + cts.EMISSION_FLEX_POOL + 1e-9
-    assert burn.text_tournament_weight + burn.quant_tournament_weight + burn.image_tournament_weight == pytest.approx(1.0)
-    assert burn.burn_weight == 0.0
+    assert burn.quant_tournament_weight == cts.EMISSION_QUANT_SHARE
+    assert burn.text_tournament_weight == cts.EMISSION_TEXT_SHARE
+    total = burn.text_tournament_weight + burn.quant_tournament_weight + burn.image_tournament_weight + burn.burn_weight
+    assert total == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio
@@ -106,16 +51,15 @@ async def test_audit_data_without_a_quant_tournament_keeps_quants_pool():
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
-        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.weights.get_active_tournament_participants", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_weekly_task_participation_data", AsyncMock(return_value=[])),
-        patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
     ):
         audit = await build_tournament_audit_data(MagicMock())
 
     assert audit.quant_tournament_data is None
-    assert audit.quant_tournament_weight >= cts.TOURNAMENT_QUANT_WEIGHT
-    assert audit.text_tournament_weight + audit.quant_tournament_weight + audit.image_tournament_weight == pytest.approx(1.0)
+    assert audit.quant_tournament_weight == cts.EMISSION_QUANT_SHARE
+    total = audit.text_tournament_weight + audit.quant_tournament_weight + audit.image_tournament_weight + audit.burn_weight
+    assert total == pytest.approx(1.0)
 
 
 def test_old_audit_payloads_without_quant_fields_still_validate():
@@ -244,14 +188,12 @@ async def _audit_with(completed: list[TournamentData]) -> TournamentAuditData:
 
     with (
         patch("validator.scoring.weights.get_latest_completed_tournament", latest),
-        patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest),
         patch("validator.scoring.weights.get_tournament_full_results", results),
         patch("validator.scoring.weights.get_tournament_participants", participants),
         patch("validator.scoring.weights.get_boss_rank_comparisons", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_boss_head_to_heads", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_active_tournament_participants", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_weekly_task_participation_data", AsyncMock(return_value=[])),
-        patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
     ):
         return await build_tournament_audit_data(MagicMock())
 

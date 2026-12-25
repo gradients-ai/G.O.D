@@ -351,16 +351,10 @@ A champion defends without doing anything. The boss is entered from the publishe
 
 The top two of a tournament are paid. The validator sets a weight on the hotkey that entered, and that weight is the hotkey's share of the subnet's miner emission. It is paid from the moment the tournament completes until the next tournament of its kind completes.
 
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/payouts-dark.svg"><img src="assets/readme/payouts-light.svg" alt="Each tournament's share of the miner emission between its base minimum and its maximum, and the split over three paid places. The numbers are in the tables below." width="100%"></picture>
-</p>
-
-The figure shows tournaments created before 21 December 2026. The numbers for both are in the tables below.
-
 Keep that hotkey registered on the subnet. A share whose hotkey is not registered is burned.
 
 > [!IMPORTANT]
-> The shares and places below apply to tournaments created from Monday 21 December 2026, 00:00 UTC ([`EMISSION_SPLIT_EFFECTIVE_FROM`](../validator/scoring/constants.py)). Tournaments created before that date keep the earlier numbers for as long as they are paid: see [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026).
+> The places below apply to tournaments created from Monday 21 December 2026, 00:00 UTC ([`PLACE_SHARES_EFFECTIVE_FROM`](../validator/scoring/constants.py)). A tournament created before that date was paid the earlier places, and its details are shown with them: see [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026).
 
 ### Who holds each place
 
@@ -388,9 +382,7 @@ Shares are fractions of the subnet's miner emission. They are fixed: participati
 
 The burned share is set as weight on the burn hotkey, with every share that is not paid out.
 
-**When these shares start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from 21 December 2026. Until both have completed, every tournament's share, the image champion's included, is the one in [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026), and nothing is burned. The date the validator code is deployed changes nothing.
-
-Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
+Source: [`fixed_split`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
 
 ### Split over the paid places
 
@@ -435,7 +427,7 @@ Source: [`pool_split`](../validator/scoring/tournaments.py), [`place_share_rule`
 
 ### Tournaments created before 21 December 2026
 
-A tournament created before 21 December 2026, 00:00 UTC pays three places. Which miner is third is in [Placements](../validator/tournament/README.md#placements).
+A tournament created before 21 December 2026, 00:00 UTC was paid three places. Which miner is third is in [Placements](../validator/tournament/README.md#placements).
 
 | Place | Base | Bonus per win against the boss | Tasks that count | Maximum |
 | --- | --- | --- | --- | --- |
@@ -444,16 +436,6 @@ A tournament created before 21 December 2026, 00:00 UTC pays three places. Which
 | 3rd | 5% | +2.5 points | Rounds 1-3 | 12.5% |
 
 1st is paid what 2nd and 3rd leave, never less than 47.5%. 3rd is compared with the boss on average rank as 2nd is. With no third-place miner, 2nd is paid as above and 1st takes the rest.
-
-Until the fixed shares above start, each tournament's share is a base minimum plus a part of a floating 0.445:
-
-| Tournament | Base minimum | Maximum |
-| --- | --- | --- |
-| Text | 0.225 | 0.67 |
-| Image | 0.155 | 0.60 |
-| Compression | 0.175 | 0.62 |
-
-A tournament with fewer contenders gets more of the floating part. A contender is a miner that ranked above the boss in round 1. How it is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
 
 ### Other rules
 

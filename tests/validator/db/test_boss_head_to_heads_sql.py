@@ -8,8 +8,8 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
-from tests.validator.db.test_emission_contender_counts import _Cluster
-from tests.validator.db.test_emission_contender_counts import _Db
+from tests.validator.db.test_recent_completed_tournament_ids import _Cluster
+from tests.validator.db.test_recent_completed_tournament_ids import _Db
 from validator.db.sql.tournaments import get_boss_head_to_heads
 from validator.db.sql.tournaments import store_boss_head_to_heads
 from validator.tournament.models import BossHeadToHeadRecord

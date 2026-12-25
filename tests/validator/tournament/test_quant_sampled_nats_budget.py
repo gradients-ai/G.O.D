@@ -1,4 +1,4 @@
-"""Each freeform compression task of a nats tournament takes a drawn budget: its rule, the draw and its creation paths."""
+"""Each freeform compression task takes a drawn budget in nats: its rule, the draw and its creation paths."""
 
 import math
 import uuid
@@ -162,24 +162,16 @@ def scheduler_seams(monkeypatch):
     monkeypatch.setattr(scheduler, "get_model_num_params", lambda model_id: 1_500_000_000)
 
 
-def _tournament_created(monkeypatch, created_at: datetime) -> None:
-    monkeypatch.setattr(
-        scheduler.tournament_sql, "get_tournament_with_created_at", AsyncMock(return_value=(MagicMock(), created_at))
-    )
-
-
 class TestCreation:
     @pytest.mark.parametrize("budget", QUANT_NATS_BUDGET_CHOICES)
     async def test_a_nats_task_pins_its_budgets_rule_and_a_replacement_keeps_it(
         self, scheduler_seams, monkeypatch, budget
     ) -> None:
-        _tournament_created(monkeypatch, datetime(2026, 12, 21))
         task = await scheduler.create_chained_quant_task(
             MagicMock(),
             TaskType.QUANTFREEFORMTASK,
             _instruct_task(),
             quant_format=None,
-            tournament_id="tourn",
             nats_budget=budget,
         )
         expected = nats_penalty_for_budget(budget)
@@ -192,25 +184,23 @@ class TestCreation:
                 expected.cap,
             )
 
-    async def test_a_ratio_tournament_ignores_the_budget(self, scheduler_seams, monkeypatch) -> None:
-        _tournament_created(monkeypatch, datetime(2026, 12, 7))
+    async def test_a_nats_task_without_a_budget_keeps_the_default_rule(self, scheduler_seams) -> None:
         task = await scheduler.create_chained_quant_task(
-            MagicMock(),
-            TaskType.QUANTFREEFORMTASK,
-            _instruct_task(),
-            quant_format=None,
-            tournament_id="tourn",
-            nats_budget=0.0,
+            MagicMock(), TaskType.QUANTFREEFORMTASK, _instruct_task(), quant_format=None
         )
-        assert task.penalty_unit == QuantPenaltyUnit.RATIO
+        assert task.penalty_unit == QuantPenaltyUnit.NATS
         assert (task.penalty_knee, task.penalty_curvature, task.bar_cap) == (0.04, 2500.0, 0.08)
 
-    async def test_a_nats_task_without_a_budget_keeps_the_default_rule(self, scheduler_seams, monkeypatch) -> None:
-        _tournament_created(monkeypatch, datetime(2026, 12, 21))
-        task = await scheduler.create_chained_quant_task(
-            MagicMock(), TaskType.QUANTFREEFORMTASK, _instruct_task(), quant_format=None, tournament_id="tourn"
+    async def test_a_replacement_of_an_old_ratio_task_stays_a_ratio_task(self, scheduler_seams) -> None:
+        nats = await scheduler.create_chained_quant_task(
+            MagicMock(), TaskType.QUANTFREEFORMTASK, _instruct_task(), quant_format=None
         )
-        assert (task.penalty_knee, task.penalty_curvature, task.bar_cap) == (0.04, 2500.0, 0.08)
+        ratio = nats.model_copy(update={"penalty_unit": QuantPenaltyUnit.RATIO})
+
+        replacement = await scheduler.recreate_chained_quant_task(MagicMock(), ratio)
+
+        assert replacement.penalty_unit == QuantPenaltyUnit.RATIO
+        assert (replacement.penalty_knee, replacement.penalty_curvature, replacement.bar_cap) == (0.04, 2500.0, 0.08)
 
 
 class TestTournamentPaths:
@@ -311,16 +301,3 @@ class TestFablePoints:
         assert (target.budget_nats, target.cap_nats) == (0.0, 0.01)
         assert target.knee == 1.0
         assert target.cap_loss == pytest.approx(1.51)
-
-    async def test_a_nats_tournament_from_before_the_draw_keeps_the_default_rule(self, scheduler_seams, monkeypatch) -> None:
-        _tournament_created(monkeypatch, datetime(2026, 12, 14, 12))
-        task = await scheduler.create_chained_quant_task(
-            MagicMock(),
-            TaskType.QUANTFREEFORMTASK,
-            _instruct_task(),
-            quant_format=None,
-            tournament_id="tourn",
-            nats_budget=0.0,
-        )
-        assert task.penalty_unit == QuantPenaltyUnit.NATS
-        assert (task.penalty_knee, task.penalty_curvature, task.bar_cap) == (0.04, 2500.0, 0.08)

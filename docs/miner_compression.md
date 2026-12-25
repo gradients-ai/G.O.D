@@ -429,7 +429,7 @@ Entries with `extra` at or under `cap_nats` rank first, by lowest effective size
 
 Each task carries its own `budget_nats`, `cap_nats` and `penalty_curvature_nats`, pinned at creation and published in `QUANT_TARGET`; read them from there, never hard-code them. A budget of 0.04 nats means the compressed model's perplexity is at most about 4% above the reference's.
 
-From the tournament of 21 December 2026 (tournaments created on or after `QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM`), every freeform task draws its budget from 0, 0.01, 0.02, 0.03, 0.04 and 0.05 nats per token ([`quant_nats_budget.py`](../validator/tournament/quant_nats_budget.py)). Every tournament has at least one task at 0, on any freeform slot including the boss round; the others are drawn at random, and a replacement task keeps the budget of the task it replaces. The cap is twice the budget (0.01 for a budget of 0), and the curvature is set so an entry right at the cap pays ln P = 4, a multiplier of x54.6, at every budget ([`nats_penalty_for_budget`](../validator/tasks/models.py)):
+Every freeform task draws its budget from 0, 0.01, 0.02, 0.03, 0.04 and 0.05 nats per token ([`quant_nats_budget.py`](../validator/tournament/quant_nats_budget.py)). Every tournament has at least one task at 0, on any freeform slot including the boss round; the others are drawn at random, and a replacement task keeps the budget of the task it replaces. The cap is twice the budget (0.01 for a budget of 0), and the curvature is set so an entry right at the cap pays ln P = 4, a multiplier of x54.6, at every budget ([`nats_penalty_for_budget`](../validator/tasks/models.py)):
 
 | `budget_nats` | `cap_nats` | `penalty_curvature_nats` |
 | --- | --- | --- |
