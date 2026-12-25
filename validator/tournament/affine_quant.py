@@ -17,13 +17,10 @@ from huggingface_hub import HfApi
 
 from core.constants.credentials import HUGGINGFACE_TOKEN
 from core.logging import get_logger
-from validator.app.config import Config
 from validator.tasks.datasets import constants as data_cst
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tournament import constants as t_cst
-from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QuantSourceSlot
-from validator.tournament.models import SeedRole
 
 
 logger = get_logger(__name__)
@@ -33,17 +30,6 @@ def affine_slot(tournament_id: str) -> QuantSourceSlot:
     """The slot of a quant tournament that is its Affine task. Seeded by the tournament id, so every validator, restart and
     replacement agrees."""
     return random.Random(f"{tournament_id}:affine_slot").choice(t_cst.AFFINE_QUANT_SLOT_CHOICES)
-
-
-async def tournament_affine_slot(tournament_id: str, config: Config) -> QuantSourceSlot:
-    """affine_slot for a stored tournament."""
-    return affine_slot(tournament_id)
-
-
-async def is_affine_role(role: SeedRole, tournament_id: str, config: Config) -> bool:
-    """Whether a quant seed role's slot is the tournament's Affine task."""
-    slot = QUANT_SLOT_BY_SEED_ROLE.get(role)
-    return slot is not None and slot == await tournament_affine_slot(tournament_id, config)
 
 
 # --- the model -----------------------------------------------------------------------------------------------------

@@ -459,12 +459,10 @@ async def draw_affine_compression_task(
     )
 
 
-async def affine_slot_in_play(
-    slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None, config: Config
-) -> bool:
-    """Whether the slot draws an Affine task: it is the tournament's Affine slot (affine_quant.tournament_affine_slot) and
-    has not fallen back to its normal task (draw_affine_or_fall_back), which shows as a live text-seed source row."""
-    if slot != await affine_quant.tournament_affine_slot(tournament_id, config):
+def affine_slot_in_play(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None) -> bool:
+    """Whether the slot draws an Affine task: it is the tournament's Affine slot (affine_quant.affine_slot) and has no live
+    text-seed source row: neither fell back to its normal task (draw_affine_or_fall_back) nor got one before the deploy."""
+    if slot != affine_quant.affine_slot(tournament_id):
         return False
     return live is None or live.source_kind == QuantSourceKind.AFFINE
 
@@ -503,7 +501,11 @@ async def draw_affine_or_fall_back(
         now = datetime.now(timezone.utc)
         failures = _AFFINE_DRAW_FAILURES.setdefault(key, _AffineDrawFailures(first_failed_at=now))
         failures.count += 1
-        created_at = await _tournament_created_at(tournament_id, config)
+        try:
+            created_at = await _tournament_created_at(tournament_id, config)
+        except Exception as lookup_error:
+            logger.warning(f"Tournament {tournament_id}: could not read its age for the Affine fallback ({lookup_error})")
+            raise e from lookup_error
         age = now - created_at
         failing_for = now - failures.first_failed_at
         keeps_failing = failures.count >= t_cst.AFFINE_QUANT_FALLBACK_MIN_FAILURES and failing_for >= timedelta(
@@ -544,7 +546,7 @@ async def _acquire_compression_task(
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
-    is_affine = await affine_slot_in_play(slot, tournament_id, live, config)
+    is_affine = affine_slot_in_play(slot, tournament_id, live)
     binding = None
     if not is_affine:
         binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)

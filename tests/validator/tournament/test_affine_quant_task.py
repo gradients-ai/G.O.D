@@ -45,6 +45,8 @@ from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 
 
+pytestmark = pytest.mark.usefixtures("affine_slot_on")
+
 MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261220120000_quant_task_sources_affine.sql"
 AFTER = datetime(2027, 1, 4, 10, 0, tzinfo=timezone.utc)
 KING_REPO = t_cst.AFFINE_QUANT_MODEL_REPO
@@ -432,6 +434,61 @@ class TestFallbackWhenTheAffineTaskCannotBeCreated:
 
         assert not is_affine_quant_task(task) and task.task_id in qw.registered
         assert qw.sources.live(QUANT_TID, unavailable.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+
+async def _seeds_from_before_the_deploy(qw, monkeypatch) -> dict:  # noqa: F811
+    """Seeds created by a validator without the Affine task: the tournament's Affine slot holds its normal task."""
+    real = seed_tasks.affine_slot_in_play
+    monkeypatch.setattr(seed_tasks, "affine_slot_in_play", lambda slot, tournament_id, live: False)
+    seeds = await qw.create_seeds()
+    monkeypatch.setattr(seed_tasks, "affine_slot_in_play", real)
+    return seeds
+
+
+class TestASlotFromBeforeTheDeployStaysNormal:
+    async def test_its_replacement_is_its_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+        seeds = await _seeds_from_before_the_deploy(qw, monkeypatch)
+        old = qw.env.tasks[seeds[affine.role].task_id]
+        assert not is_affine_quant_task(old)
+        old.status = TaskStatus.PREP_TASK_FAILURE
+
+        new_seed = await seed_tasks.replace_seed(seeds[affine.role], "prep failed", qw.config)
+
+        assert not is_affine_quant_task(qw.env.tasks[new_seed.task_id]) and affine.calls == []
+        assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+    async def test_its_retry_is_its_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+        await _seeds_from_before_the_deploy(qw, monkeypatch)
+        old = qw.quant_seed(affine.role)
+        qw.env.tasks[old.task_id].status = TaskStatus.PREP_TASK_FAILURE
+        old.status = SeedStatus.REPLACED  # retired with no live attempt; its source row still holds the slot
+
+        await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
+
+        new = qw.quant_seed(affine.role)
+        assert new.attempt == old.attempt + 1 and not is_affine_quant_task(qw.env.tasks[new.task_id])
+        assert affine.calls == [] and qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+    async def test_a_failed_role_plays_its_normal_task_without_the_boss(self, qw, affine, monkeypatch):  # noqa: F811
+        seeds = await _seeds_from_before_the_deploy(qw, monkeypatch)
+        for row in qw.env.store.rows:
+            if row.task_id == seeds[affine.role].task_id:
+                row.status = SeedStatus.FAILED
+
+        task = await task_creator._create_boss_round_task_without_boss(
+            affine.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
+        )
+
+        assert not is_affine_quant_task(task) and task.task_id in qw.registered and affine.calls == []
+        assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+
+class TestTheAgeLookupDoesNotHideTheDrawError:
+    async def test_the_draw_error_is_raised(self, qw, unavailable, monkeypatch):  # noqa: F811
+        monkeypatch.setattr(seed_tasks, "_tournament_created_at", AsyncMock(side_effect=ValueError("Tournament not found")))
+
+        with pytest.raises(ValueError, match="commit"):
+            await seed_tasks.draw_affine_or_fall_back(unavailable.role, QUANT_TID, qw.config)
 
 
 _real_same_type = task_creator.create_new_task_of_same_type

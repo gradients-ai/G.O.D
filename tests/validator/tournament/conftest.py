@@ -3,8 +3,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from validator.tournament import boss_head_to_heads
-from validator.tournament import affine_quant
 from validator.tournament import orchestrator
+from validator.tournament import seed_tasks
 from validator.tournament.image_builds import ImageGate
 
 
@@ -23,10 +23,16 @@ def no_pause_between_affine_prize_attempts(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(boss_head_to_heads, "AFFINE_PRIZE_RETRY_SECONDS", 0)
 
 
+@pytest.fixture
+def affine_slot_on():
+    """Opt-in for tests about the Affine task: the tournament's Affine slot is the real seeded pick
+    (validator/tournament/affine_quant.py). Request it, or mark a module with pytest.mark.usefixtures("affine_slot_on")."""
+
+
 @pytest.fixture(autouse=True)
 def no_affine_slot(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    """Compression tests that are not about the Affine task run without one: no slot is the Affine slot
-    (validator/tournament/affine_quant.py). The Affine test files keep the real seeded pick."""
-    if request.node.path.name.startswith("test_affine_"):
+    """Compression tests that are not about the Affine task run without one: no slot draws an Affine task
+    (seed_tasks.affine_slot_in_play), unless the test asks for affine_slot_on."""
+    if "affine_slot_on" in request.fixturenames:
         return
-    monkeypatch.setattr(affine_quant, "tournament_affine_slot", AsyncMock(return_value=None))
+    monkeypatch.setattr(seed_tasks, "affine_slot_in_play", lambda slot, tournament_id, live: False)
