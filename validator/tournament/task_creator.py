@@ -1835,7 +1835,7 @@ async def _create_boss_round_task_without_boss(
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     text_role = QUANT_SLOT_SPECS[slot].text_role
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
-    is_affine = await affine_slot_in_play(slot, tournament_id, live, config)
+    is_affine = affine_slot_in_play(slot, tournament_id, live)
     binding = None
     if not is_affine:
         binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
