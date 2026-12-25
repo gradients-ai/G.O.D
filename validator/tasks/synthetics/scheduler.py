@@ -1629,7 +1629,7 @@ async def _store_affine_quant_task(
     return task
 
 
-@retry_with_backoff
+@retry_network_with_backoff
 async def create_affine_quant_task(
     config: Config,
     task_type: TaskType,
@@ -1673,6 +1673,7 @@ async def create_affine_quant_task(
     return task
 
 
+@retry_network_with_backoff
 async def recreate_affine_quant_task(config: Config, task: QuantFixedRawTask | QuantFreeformRawTask) -> RawTask:
     """A fresh Affine compression task in place of a replaced one: the same model, kind, spec or penalty and size, on
     the current Affine build (the old task's urls are never copied)."""

@@ -483,6 +483,22 @@ class TestASlotFromBeforeTheDeployStaysNormal:
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
 
 
+    async def test_it_stays_normal_when_a_failed_replacement_left_it_no_live_source_row(self, qw, affine, monkeypatch):  # noqa: F811
+        """A replacement whose seed insert failed deletes its task and source row, leaving only the superseded text-seed
+        row: the slot held its normal task, so the retry is its normal task, not an Affine one."""
+        await _seeds_from_before_the_deploy(qw, monkeypatch)
+        old = qw.quant_seed(affine.role)
+        qw.env.tasks[old.task_id].status = TaskStatus.PREP_TASK_FAILURE
+        old.status = SeedStatus.REPLACED
+        qw.sources.live(QUANT_TID, affine.slot).superseded = True
+        assert qw.sources.live(QUANT_TID, affine.slot) is None
+
+        await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
+
+        new = qw.quant_seed(affine.role)
+        assert new.attempt == old.attempt + 1 and not is_affine_quant_task(qw.env.tasks[new.task_id])
+        assert affine.calls == [] and qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
 class TestTheAgeLookupDoesNotHideTheDrawError:
     async def test_the_draw_error_is_raised(self, qw, unavailable, monkeypatch):  # noqa: F811
         monkeypatch.setattr(seed_tasks, "_tournament_created_at", AsyncMock(side_effect=ValueError("Tournament not found")))

@@ -74,7 +74,8 @@ def is_runpod_deployment_id(deployment_id: str | None) -> bool:
 
 def generate_runpod_run_name(prefix: str = RUNPOD_RUN_NAME_PREFIX) -> str:
     # dstack names must start with a letter and contain only lowercase
-    # alphanumerics/hyphens. This is 41 characters (45 with the long-reference prefix), below its 63-char limit.
+    # alphanumerics/hyphens. This is 41 characters with the default prefix and under
+    # 63 with the long-reference prefix (EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX + task id part), dstack's limit.
     return f"{prefix}{uuid.uuid4().hex}"
 
 
