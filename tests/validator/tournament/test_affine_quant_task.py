@@ -47,7 +47,7 @@ from validator.tournament.models import SeedStatus
 
 pytestmark = pytest.mark.usefixtures("affine_slot_on")
 
-MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261220120000_quant_task_sources_affine.sql"
+MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261226120000_quant_task_sources_affine.sql"
 AFTER = datetime(2027, 1, 4, 10, 0, tzinfo=timezone.utc)
 KING_REPO = t_cst.AFFINE_QUANT_MODEL_REPO
 NEWER_KING_REPO = "gradients-io-tournaments/affine-i-9b-text-newer"
@@ -550,11 +550,11 @@ class TestSourceRow:
     async def test_only_affine_grpo_tasks_count_against_a_builds_prep_failures(self):
         conn = _Conn(fetchval=[1])
 
-        assert await affine_grpo_sql.count_affine_grpo_build_prep_failures(7, _Db(conn)) == 1
+        assert await affine_grpo_sql.count_affine_grpo_build_prep_failures(7, 3, _Db(conn)) == 1
 
         ((_, query, args),) = conn.calls
-        assert "t.task_type = $3" in query
-        assert args == (7, TaskStatus.PREP_TASK_FAILURE.value, TaskType.GRPOTASK.value)
+        assert "t.task_type = $3" in query and "make_interval(days => $4)" in query
+        assert args == (7, TaskStatus.PREP_TASK_FAILURE.value, TaskType.GRPOTASK.value, 3)
 
 
 class TestMigration:

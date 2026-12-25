@@ -39,6 +39,7 @@ from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.synthetics import scheduler
+from validator.tournament import affine_tasks
 from validator.tournament.gpu_requirements import get_task_gpu_requirement
 
 
@@ -78,7 +79,9 @@ def _task(task_type=TaskType.QUANTFIXEDTASK, **overrides):
 # ----------------------------------------------------------------------------------------------------- creation
 
 
-def _patch_creation(monkeypatch, response=None):
+def _patch_creation(monkeypatch, response=None, pinned_build_id=None):
+    """Unpinned unless a test pins a build: _response answers build 17, which a pinned build 8 would refuse."""
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", pinned_build_id)
     seams = SimpleNamespace(
         ccs=AsyncMock(return_value=response or _response()),
         add_task=AsyncMock(side_effect=_assign_task_id),
@@ -193,6 +196,54 @@ class TestCreation:
         assert (fresh.model_id, fresh.quant_spec, fresh.model_params_count) == (KING, old.quant_spec, NINE_B)
         assert (fresh.training_data, fresh.test_data, fresh.ds) == (TRAIN_URL, TEST_URL, "affine-grpo:r000305:b96:build18")
         assert seams.record.await_args.args[0].build_id == 18
+
+    async def test_a_pinned_build_is_asked_for_by_id_and_never_recorded_stale(self, monkeypatch):
+        """Like the Affine GRPO task, an Affine compression task takes the pinned build (the content service's worker
+        that keeps the latest build fresh is off), and a pinned build is never refused or marked stale for its age."""
+        days = synth_cst.AFFINE_GRPO_MAX_STALE_DAYS + 6
+        seams = _patch_creation(monkeypatch, _response(checked_hours_ago=days * 24), pinned_build_id=17)
+
+        task = await _once(scheduler.create_affine_quant_task)(
+            MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT
+        )
+
+        assert is_affine_quant_task(task)
+        assert seams.ccs.await_args.kwargs["params"] == {"build_id": 17}
+        record = seams.record.await_args.args[0]
+        assert record.build_id == 17 and record.stale is False and record.check_age_hours > days * 24 - 1
+
+    async def test_unpinned_a_build_checked_long_ago_is_recorded_stale(self, monkeypatch):
+        hours = synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS + 5
+        seams = _patch_creation(monkeypatch, _response(checked_hours_ago=hours))
+
+        await _once(scheduler.create_affine_quant_task)(
+            MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT
+        )
+
+        assert seams.ccs.await_args.kwargs["params"] is None
+        assert seams.record.await_args.args[0].stale is True
+
+    async def test_a_build_other_than_the_pinned_one_creates_nothing(self, monkeypatch):
+        seams = _patch_creation(monkeypatch, pinned_build_id=8)  # answers build 17
+
+        with pytest.raises(ValueError, match="answered build 17 for pinned Affine GRPO build 8"):
+            await _once(scheduler.create_affine_quant_task)(
+                MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT
+            )
+        assert not seams.add_task.called
+
+    async def test_an_affine_compression_task_is_an_affine_task_for_the_prize(self, monkeypatch):
+        """The Affine task prize (scoring.tournaments.place_share) goes by is_affine_task, whose marker is the build
+        record: the record an Affine compression task stores makes it an Affine task."""
+        seams = _patch_creation(monkeypatch)
+        task = await _once(scheduler.create_affine_quant_task)(
+            MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT
+        )
+        stored = {seams.record.await_args.args[0].task_id: seams.record.await_args.args[0]}
+        monkeypatch.setattr(affine_tasks, "get_affine_grpo_task_build", AsyncMock(side_effect=lambda tid, _db: stored.get(tid)))
+
+        assert await affine_tasks.is_affine_task(task.task_id, MagicMock())
+        assert not await affine_tasks.is_affine_task(uuid.uuid4(), MagicMock())
 
 
 # ------------------------------------------------------------------------------------------------- the split
