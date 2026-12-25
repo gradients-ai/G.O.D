@@ -26,7 +26,7 @@ Task models, dataset preparation, model prep, reward functions and synthetic tas
 | Data | How labels are set |
 | --- | --- |
 | Instruct | Prompt and completion are tokenised apart. Only completion tokens are labelled. |
-| Chat | `validator/evaluation/chat_labels.label_chat`: every assistant turn plus the template's turn end. |
+| Chat | `validator/evaluation/axolotl_chat_labels`: the tokens the text eval scores; the rule is in the [miner guide](../../docs/miner_compression.md#evaluation). |
 
 Empty, over-long and unrenderable rows are skipped and counted. An out-of-vocabulary id raises. `validator/evaluation/quant_loss.quant_eval_set_fingerprint` hashes ids and labels, so sets built under different tokenisation never compare as equal. A prep that yields fewer than `QUANT_EVAL_MIN_EXAMPLES` examples fails.
 

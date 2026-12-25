@@ -13,7 +13,7 @@ Tests for the validator package, one directory per tested validator subpackage.
 | `nodes/` | Node refresh. |
 | `scoring/` | Task and tournament scoring. |
 | `tasks/` | Task preparation: dataset splits, the calibration carve, compression eval sets and training hours. |
-| `tournament/` | Tournament rounds, boss rounds, the crown and weights. |
+| `tournament/` | Tournament rounds, boss rounds, the crown and weights, trainer image builds. |
 
 ## See also
 

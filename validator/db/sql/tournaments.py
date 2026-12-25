@@ -885,7 +885,8 @@ async def get_boss_rank_comparisons(tournament_id: str, psql_db: PSQLDB) -> list
 
 
 async def store_boss_head_to_heads(tournament_id: str, records: list[BossHeadToHeadRecord], psql_db: PSQLDB) -> None:
-    """Add the tournament's boss head-to-heads (one row per miner and task). A row already stored is left as it is."""
+    """Add the tournament's boss head-to-heads (one row per miner and task), with their Affine task flags. A row already
+    stored is left as it is."""
     async with await psql_db.connection() as connection:
         async with connection.transaction():
             for record in records:
@@ -893,8 +894,8 @@ async def store_boss_head_to_heads(tournament_id: str, records: list[BossHeadToH
                     f"""
                     INSERT INTO {cst.TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE}
                         ({cst.TOURNAMENT_ID}, {cst.HOTKEY}, {cst.FINAL_POSITION}, {cst.TASK_ID}, {cst.ROUND_NUMBER},
-                         {cst.HEAD_TO_HEAD_OUTCOME})
-                    VALUES ($1, $2, $3, $4, $5, $6)
+                         {cst.HEAD_TO_HEAD_OUTCOME}, {cst.HEAD_TO_HEAD_IS_AFFINE_TASK}, {cst.HEAD_TO_HEAD_AFFINE_TOP_SCORER})
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                     ON CONFLICT ({cst.TOURNAMENT_ID}, {cst.HOTKEY}, {cst.TASK_ID}) DO NOTHING
                     """,
                     tournament_id,
@@ -903,6 +904,8 @@ async def store_boss_head_to_heads(tournament_id: str, records: list[BossHeadToH
                     record.task_id,
                     record.round_number,
                     record.outcome.value,
+                    record.is_affine_task,
+                    record.affine_top_scorer,
                 )
     logger.info(f"Stored {len(records)} boss head-to-head(s) for tournament {tournament_id}")
 
@@ -911,10 +914,11 @@ async def get_boss_head_to_heads(tournament_id: str, psql_db: PSQLDB) -> list[Bo
     async with await psql_db.connection() as connection:
         rows = await connection.fetch(
             f"""
-            SELECT {cst.HOTKEY}, {cst.FINAL_POSITION}, {cst.TASK_ID}, {cst.ROUND_NUMBER}, {cst.HEAD_TO_HEAD_OUTCOME}
+            SELECT {cst.HOTKEY}, {cst.FINAL_POSITION}, {cst.TASK_ID}, {cst.ROUND_NUMBER}, {cst.HEAD_TO_HEAD_OUTCOME},
+                   {cst.HEAD_TO_HEAD_IS_AFFINE_TASK}, {cst.HEAD_TO_HEAD_AFFINE_TOP_SCORER}
             FROM {cst.TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE}
             WHERE {cst.TOURNAMENT_ID} = $1
-            ORDER BY {cst.FINAL_POSITION}, {cst.ROUND_NUMBER}, {cst.TASK_ID}
+            ORDER BY {cst.FINAL_POSITION} NULLS LAST, {cst.ROUND_NUMBER}, {cst.TASK_ID}
             """,
             tournament_id,
         )
@@ -925,6 +929,8 @@ async def get_boss_head_to_heads(tournament_id: str, psql_db: PSQLDB) -> list[Bo
             task_id=row[cst.TASK_ID],
             round_number=row[cst.ROUND_NUMBER],
             outcome=row[cst.HEAD_TO_HEAD_OUTCOME],
+            is_affine_task=row[cst.HEAD_TO_HEAD_IS_AFFINE_TASK],
+            affine_top_scorer=row[cst.HEAD_TO_HEAD_AFFINE_TOP_SCORER],
         )
         for row in rows
     ]

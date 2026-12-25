@@ -9,7 +9,8 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | Path | Purpose |
 | --- | --- |
 | `benchmark_utils.py` | Benchmark task copies for a tournament winner. |
-| `boss_head_to_heads.py` | Place bonuses: the stored head-to-heads against the boss of the miners in 2nd and 3rd place. |
+| `affine_tasks.py` | Which tasks are Affine tasks (`is_affine_task`), for the Affine task prize. |
+| `boss_head_to_heads.py` | Place bonuses: the stored head-to-heads against the boss of the miners in 2nd and 3rd place, and of the top scorer of each Affine task. |
 | `boss_round_order.py` | The boss round's play order, one task at a time, its early close and its cancels, as pure functions ([Boss round order](#boss-round-order)). |
 | `boss_round_cancel.py` | Cancels the boss-round tasks still training once the crown is out of reach: closed as unplayed, runs stopped on the trainers ([Boss round order](#boss-round-order)). |
 | `boss_rank_shares.py` | Per-contender rule: each paid contender's average rank against the boss's. |
@@ -25,7 +26,8 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `freeform_release.py` | Public release of the champion's decoder and the boss-round decoded models. |
 | `github_validation.py` | Repository, licence, commit and obfuscation checks at enrolment. |
 | `gpu_requirements.py` | GPU requirement calculation for tournament tasks. Continuous tasks and GRPO tasks on `AFFINE_GRPO_MODEL_ID` take a fixed 2x H100. |
-| `image_builds.py` | Images for every training row, built before training on the image build box (trainers never build): submission snapshots, Woodpecker builds, the scheduler's image gate. See [ops/image_builder/README.md](../../ops/image_builder/README.md). |
+| `image_builds.py` | Images for every training row, built before training on the image build box (trainers never build): submission snapshots, Woodpecker builds, classification and rebuilds of failed builds, the scheduler's image gate, reuse of an image built in another scope, the build start order. See [ops/image_builder/README.md](../../ops/image_builder/README.md). |
+| `image_prebuild.py` | Images built before a text or compression tournament starts, in a prebuild scope the tournament reuses. Every cycle in the prebuild window it sends the scope's ready images to every trainer to pre-pull ([trainer/README.md](../../trainer/README.md#images)); a trainer without the endpoint (404 or 405) is warned about once per scope. |
 | `models.py` | Tournament schemas: rounds, seeds, source links, rank comparisons, responses. |
 | `notifications.py` | Discord notifications. |
 | `obfuscation_detection/` | Bundled detector binary used by repository validation. |
@@ -82,7 +84,7 @@ The image tournament has no seed tasks: the boss trains each round's task in the
 
 1. **Binding.** The compression tournament binds to one text tournament ([Sources](#sources)). Until one qualifies it waits.
 2. **Seeds.** When the first round is created, the seven compression seeds are created. Each is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
-3. **Round 1.** A freeform task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
+3. **Round 1.** A fixed mixed-precision task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
 4. **Entry gates.** As in the text flow, before round 2 is built.
 5. **Round 2.** A fixed task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
 6. **Round 3.** A freeform task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
@@ -215,15 +217,24 @@ The miner in 2nd place is paid a base share plus a bonus for each task it won he
 - A task that cannot be decided, such as an image task with missing evaluation data, has no stored outcome and earns nothing.
 - A tournament that does not play the round plan has no stored outcomes and pays the base shares. So does a tournament in `_QUANT_PLACEMENT_OVERRIDES`.
 
+The Affine task prize applies from the Monday 28 December tournaments; tournaments created before 28 December are paid as before, because their rows were stored before the prize existed and hold both flags false ([scoring](../scoring/README.md)). There is no date in code. The prize is decided once, when the tournament completes, and stored with its head-to-heads: each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build; the Affine compression task counts from its first tournament, added there by its own change). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the prize.
+
+- The best score is the round ranking's order on that task alone (`task_top_scorers` in `round_results.py`). A tie goes to the miner in the better place.
+- A top scorer in 2nd or 3rd is marked on its place row. One outside the top three gets a row of its own, with no place, its outcome read by `round_task_boss_comparisons`. A top scorer in 1st gets nothing, and a disqualified challenger never takes the prize.
+- The prize is decided only by the call that stores a tournament's first rows, so a tournament stored earlier never gains one. A row is flagged `is_affine_task` only by that call; every row written later (a place filled by a later call, the backfill tool without `--decide-affine-prize`) has both flags false and is paid as an ordinary win.
+- When that call cannot decide the prize (a failed Affine task lookup, or on a tournament with an Affine task a place's head-to-heads or a top scorer that cannot be read) it stores nothing for the tournament and logs an error. Completion makes the attempt three times in all, a few seconds apart (`AFFINE_PRIZE_ATTEMPTS`, `AFFINE_PRIZE_RETRY_SECONDS`), on any failure; when every attempt fails it sends a Discord alert naming the tournament and the command that stores its rows with the backfill tool and its `--decide-affine-prize` flag, to run once the tournament shows its winner (the tool refuses a tournament without one).
+- When the boss-round challenger is disqualified it is passed over on every Affine task, so the prize goes to the next-best scorer, under the same rules as any top scorer.
+- A miner removed from its place after completion keeps its stored prize row unless the row is unflagged or deleted by hand.
+
 The outcomes are computed once at completion and stored in `tournament_boss_head_to_heads`, one row per miner and task (`record_boss_head_to_heads` in `boss_head_to_heads.py`). A place that already has rows is not computed again, so a completed tournament is paid on the outcomes it completed with; a place left without rows is filled by the next call. The weight setter, the audit data (`TournamentResultsWithWinners.boss_head_to_heads`) and the tournament details endpoint all read the stored rows.
 
-`ops/tools/tournament/backfill_boss_head_to_heads.py` stores the rows of a tournament that completed without them.
+`ops/tools/tournament/backfill_boss_head_to_heads.py` stores the rows of a tournament that completed without them, with both Affine flags false unless given `--decide-affine-prize`.
 
 ### Per-contender rule
 
 A contender is a miner in a paid place (2nd or 3rd). When the boss keeps the crown, each contender is compared with the boss on average rank over the rounds of 1-3 that rank both.
 
-- If the boss's average rank is strictly better, that place's whole share, its bonus included, goes to the defending champion's hotkey.
+- If the boss's average rank is strictly better, that place's place share, its bonus included, goes to the defending champion's hotkey. An Affine task prize won by the miner in that place is still paid to the miner.
 - On a tie, or if the contender ranks better, the contender is paid.
 
 It is decided per contender. If the boss outranks the 3rd-place contender and not the 2nd, 2nd is paid and 3rd's share goes to the defending champion.
@@ -268,7 +279,7 @@ A seed is a task the boss trains with its pinned repo and commit, created when t
 | `boss_r3_fixed` | compression | compression of the `text_r3` model | boss round |
 | `boss_continuous_freeform`, `boss_continuous_fixed` | compression | compression of the `text_continuous` model | boss round |
 
-**Text round 3.** Round 3 has no seed in `TEXT_ROUND_PLAN` (`constants.py`). When the round is created it creates the GRPO task on `AFFINE_GRPO_MODEL_ID` from the content service's latest build, and the boss and the round's miners are assigned to that one task: the same train data, the same held-out prompts and the same eval-set fingerprint. The boss's training row is created with the miners', with its pinned repo and commit, and every entry's per-prompt results are stored for the head-to-head. A boss run that fails there is the boss's failed entry. While the task cannot be created the round waits in `PENDING` and retries every cycle; it never plays another kind of task. One Discord alert stream reports the hold, for every failure to create the task, repeated at most every `AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS` per build and kind of failure. A GRPO task that fails prep is created again from the latest build and keeps the boss; a replacement that would only repeat a failed task on the same build is capped, and past the cap the round holds instead, with an alert naming the locked-out build. The task needs the content service's Affine worker (`ENABLE_AFFINE_ROLLOUTS_WORKER` in its crawler config, off by default): without it no new build is made and the round holds once the last build is too stale ([Affine GRPO task](../tasks/synthetics/README.md#affine-grpo-task)).
+**Text round 3.** Round 3 has no seed in `TEXT_ROUND_PLAN` (`constants.py`). When the round is created it creates the GRPO task on `AFFINE_GRPO_MODEL_ID` from the content service's latest build (or the pinned build, `AFFINE_GRPO_PINNED_BUILD_ID`), and the boss and the round's miners are assigned to that one task: the same train data, the same held-out prompts and the same eval-set fingerprint. The boss's training row is created with the miners', with its pinned repo and commit, and every entry's per-prompt results are stored for the head-to-head. A boss run that fails there is the boss's failed entry. While the task cannot be created the round waits in `PENDING` and retries every cycle; it never plays another kind of task. One Discord alert stream reports the hold, for every failure to create the task, repeated at most every `AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS` per build and kind of failure. A GRPO task that fails prep is created again from the latest (or pinned) build and keeps the boss; a replacement that would only repeat a failed task on the same build is capped, and past the cap the round holds instead, with an alert naming the locked-out build. The task needs the content service's Affine worker (`ENABLE_AFFINE_ROLLOUTS_WORKER` in its crawler config, off by default): without it no new build is made and, unless a build is pinned, the round holds once the last build is too stale ([Affine GRPO task](../tasks/synthetics/README.md#affine-grpo-task)).
 
 The boss round reads what round 3 played. After a GRPO round 3 it attaches `text_r3`. After a round 3 that played the `text_r3` seed (a tournament whose round 3 was created under a plan that gave it that seed), the boss round draws a GRPO task in that slot, which the boss and the challenger both train. Change `TEXT_ROUND_PLAN` only between tournaments.
 
@@ -306,7 +317,7 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- Each fixed-track slot of a compression tournament (round 2 and the two fixed boss-round tasks, `QUANT_FIXED_FORMAT_SLOTS`) takes the format at its position in a sequence seeded by the tournament: `LAUNCH_QUANT_FORMATS` shuffled, reshuffled once every format has been used. No format repeats within a tournament until all have been drawn, the three slots together hold at least one format of every weight bit-width on the list (one 2-bit and one 3-bit), and a redraw of a slot gets the same format.
+- Each fixed-track slot of a compression tournament takes its format from draws seeded by the tournament (`quant_slot_format`), so a redraw of a slot gets the same format. Round 1 is mixed precision with the first budget of `QuantMixedFormat` shuffled. Round 2 and the boss round's round-3 fixed task (the first two of `QUANT_FIXED_FORMAT_SLOTS`) take the first two formats of `LAUNCH_QUANT_FORMATS` shuffled, which hold one 2-bit and one 3-bit format. The boss round's continuous-model fixed task is mixed precision on the second budget with probability `QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY`, else the third format. No format or budget repeats within a tournament.
 
 </details>
 

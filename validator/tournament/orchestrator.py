@@ -107,6 +107,7 @@ from validator.tournament.gpu_requirements import get_task_gpu_requirement
 from validator.tournament.image_builds import ImageGate
 from validator.tournament.image_builds import image_for_training
 from validator.tournament.image_builds import process_tournament_image_builds
+from validator.tournament.image_prebuild import process_image_prebuilds
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import ATTACHED_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
@@ -1154,9 +1155,19 @@ async def schedule_tasks_for_training(pending_training_tasks: list[TournamentTas
             if gate == ImageGate.WAIT:
                 waiting_for_image.append(pending_training_tasks.pop())
                 continue
+            image_failure = (gate_detail or "").split("\n", 1)[0]
+            if gate == ImageGate.HELD:
+                # A failure that may be ours: the row waits while a person can retry the image (delete its row). Info, not
+                # warning: this is logged on every scheduler pass; the failure itself is a warning in the build cycle.
+                logger.info(
+                    f"Image build failed for hotkey {oldest_task_training.hotkey} ({image_failure}), holding its row on "
+                    f"task {task.task_id} for a retry"
+                )
+                waiting_for_image.append(pending_training_tasks.pop())
+                continue
             if gate == ImageGate.FAILED:
                 logger.warning(
-                    f"Image build failed for hotkey {oldest_task_training.hotkey} ({gate_detail}), marking task "
+                    f"Image build failed for hotkey {oldest_task_training.hotkey} ({image_failure}), marking task "
                     f"{task.task_id} as failed"
                 )
                 await tournament_sql.update_tournament_task_training_status(
@@ -3937,6 +3948,7 @@ async def run_tournament_orchestrator_cycles():
         process_seed_adapter_merges(config),
         measure_quant_references_cycle(config),
         process_tournament_image_builds(config),
+        process_image_prebuilds(config),
     )
 
 

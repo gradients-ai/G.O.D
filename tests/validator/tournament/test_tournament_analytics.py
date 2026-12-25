@@ -3,6 +3,7 @@ import json
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 from datetime import datetime
+from datetime import timezone
 from uuid import UUID
 from uuid import uuid4
 
@@ -518,6 +519,38 @@ async def test_the_details_show_the_stored_boss_head_to_heads_and_the_place_shar
         (3, third, 2),
     ]
     assert [place.share for place in details.place_shares] == pytest.approx([0.80, 0.10, 0.10])
+
+
+@pytest.mark.asyncio
+async def test_the_details_show_the_affine_task_prize_of_a_miner_outside_the_paid_places(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    """Under the place shares with the Affine task prize, 3rd is not a paid place; its prize shows as its own share."""
+    mock_tournament_sql.get_tournament = AsyncMock(
+        return_value=MOCK_TOURNAMENT.model_copy(update={"created_at": datetime(2026, 12, 28, tzinfo=timezone.utc)})
+    )
+    third = MOCK_PARTICIPANTS[2].hotkey
+    records = [
+        BossHeadToHeadRecord(
+            hotkey=third,
+            final_position=3,
+            task_id="task-3",
+            round_number=3,
+            outcome=HeadToHeadOutcome.WIN,
+            is_affine_task=True,
+            affine_top_scorer=True,
+        )
+    ]
+    with patch("validator.endpoints.tournament_analytics.stored_boss_head_to_heads", AsyncMock(return_value=records)):
+        details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+
+    assert details.boss_head_to_heads == records
+    assert [(place.position, place.hotkey, place.affine_prizes) for place in details.place_shares] == [
+        (1, MOCK_TOURNAMENT.winner_hotkey, 0),
+        (2, MOCK_TOURNAMENT.base_winner_hotkey, 0),
+        (3, third, 1),
+    ]
+    assert [place.share for place in details.place_shares] == pytest.approx([0.85, 0.05, 0.10])
 
 
 @pytest.mark.asyncio

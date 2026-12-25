@@ -1,5 +1,7 @@
 import logging
+import re
 from datetime import datetime
+from enum import Enum
 from typing import Literal
 from uuid import UUID
 from uuid import uuid4
@@ -34,10 +36,10 @@ from core.models.quant_artifact_models import QuantDecodeResult
 from core.models.quant_models import QuantCalibrationReference
 from core.models.quant_models import QuantCalibrationRequest
 from core.models.quant_models import QuantEvalGpu
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantFreeformRule
 from core.models.quant_models import QuantReferenceScore
 from core.models.quant_models import QuantTarget
+from core.models.quant_models import QuantTaskSpec
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import MinerTaskResult
@@ -85,7 +87,9 @@ class TrainRequestQuant(TrainRequest):
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType
     file_format: FileFormat
     task_type: TaskType
-    quant_spec: QuantFixedSpec | None = Field(None, description="Required format for fixed-track tasks; None for freeform")
+    quant_spec: QuantTaskSpec | None = Field(
+        None, description="Fixed track only: one format for all layers, or mixed precision under a bits budget; None for freeform"
+    )
     decode: QuantDecodeRequest | None = Field(
         None, description="Freeform only: decode the uploaded artifact on the trainer; None skips the decode"
     )
@@ -250,6 +254,46 @@ class TrainerCancelRequest(BaseModel):
     task_id: str
     hotkey: str
     reason: str
+
+
+# A prebuilt tournament image as the validator hands it out: `<host[:port]>/god/trainers@sha256:<digest>` (the one
+# registry repository of validator/tournament/image_builds.py, REGISTRY_REPOSITORY).
+PREBUILT_TRAINER_IMAGE_PATTERN = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?/god/trainers@sha256:[0-9a-f]{64}")
+TRAINER_PREPULL_MAX_IMAGES = 80
+
+
+class TrainerPrepullStatus(str, Enum):
+    QUEUED = "queued"
+    PULLING = "pulling"
+    PULLED = "pulled"
+    FAILED = "failed"  # the pull failed; queued again by the next request that names it
+    SKIPPED_DISK = "skipped_disk"  # too little free space on the Docker root; queued again by the next request
+
+
+class TrainerPrepullRequest(BaseModel):
+    """The validator asks a trainer to pull prebuilt tournament images ahead of the start, so a job finds its image
+    on the host. Idempotent: a ref already queued, pulling or pulled is left alone."""
+
+    image_refs: list[str] = Field(
+        ...,
+        max_length=TRAINER_PREPULL_MAX_IMAGES,
+        description="Images to pull, each `<host[:port]>/god/trainers@sha256:<64 hex>`.",
+        examples=[["registry.example:5000/god/trainers@sha256:" + "0" * 64]],
+    )
+
+    @field_validator("image_refs")
+    @classmethod
+    def _refs_are_prebuilt_images(cls, refs: list[str]) -> list[str]:
+        for ref in refs:
+            if not PREBUILT_TRAINER_IMAGE_PATTERN.fullmatch(ref):
+                raise ValueError(f"{ref!r} is not a prebuilt image ref (<host[:port]>/god/trainers@sha256:<64 hex>)")
+        return list(dict.fromkeys(refs))
+
+
+class TrainerPrepullResponse(BaseModel):
+    """The state of each requested ref after the request (the pulls run in the background)."""
+
+    statuses: dict[str, TrainerPrepullStatus]
 
 
 class TrainerTaskLog(TrainerJob):
@@ -754,7 +798,7 @@ class QuantFixedTaskDetails(TaskDetails):
 
     task_type: TaskType = TaskType.QUANTFIXEDTASK
     base_model_repository: str
-    quant_spec: QuantFixedSpec
+    quant_spec: QuantTaskSpec
 
     model_config = ConfigDict(protected_namespaces=())
 

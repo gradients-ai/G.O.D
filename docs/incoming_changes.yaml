@@ -334,7 +334,7 @@ changes:
       Not every layer is equally sensitive to quantisation. Letting the bit budget go where it matters most gives
       better models at the same size, and every layer still runs on vLLM's optimised kernels.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2026-12-28
     miner_action: >-
       Handle a mixed spec: QUANT_SPEC / --quant-spec can now be {"kind": "mixed", "max_bits_per_weight": ...} with
@@ -342,13 +342,13 @@ changes:
       the average stored bits per weight (packed weights and zero points at 32 bits per word, bf16 scales at 16,
       embedding and lm_head left out) is at or under max_bits_per_weight. Give q/k/v one format and gate/up one
       format, and quantise every linear layer. Write a compressed-tensors pack-quantized config with one config
-      group per format: targets are "Linear" (one default group at most), exact layer names or "re:" patterns, and
-      no layer may be named by two groups. The config must match the weights you upload. Check the result loads in
+      group per format: targets are "Linear" (one default group at most) or exact layer names, not "re:" patterns,
+      and no layer may be named twice. The config must match the weights you upload. Check the result loads in
       vLLM. Round 1 is now ranked on loss, not size. Full rules: the Mixed precision section of
       docs/miner_compression.md in PR #1519, merging Friday 25 December.
     prs: [1519]
     docs: [docs/miner_compression.md]
-    shipped_on: null
+    shipped_on: 2026-12-25
 
   - id: base-emission-rebalance
     title: Rebalanced base emissions between tracks
@@ -649,7 +649,7 @@ changes:
       Affine trains open reasoning models that people actually use, so the best result on an Affine task is the
       one we value most. Paying its winner directly rewards that result wherever the miner finishes.
     areas: [text, compression]
-    status: testing
+    status: shipped
     date: 2026-12-28
     miner_action: >-
       Nothing has to change in your training script. The Affine task now pays its winner directly, so it is worth
@@ -657,4 +657,4 @@ changes:
       compression.
     prs: [1576]
     docs: []
-    shipped_on: null
+    shipped_on: 2026-12-25

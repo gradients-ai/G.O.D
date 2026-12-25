@@ -81,15 +81,23 @@ EMISSION_BURN_SHARE = 1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSI
 # Shares of a type's pool paid to its places, for a tournament created at or after EMISSION_SPLIT_EFFECTIVE_FROM. Two
 # places are paid. 2nd starts on its base share and gains a bonus for each task it won head-to-head against the boss
 # (crown.HeadToHeadOutcome.WIN) over rounds 1-3 and the boss-round tasks it played, capped at its maximum. 1st is paid
-# the rest of the pool, so the bonus comes out of 1st and the shares always sum to 1.0. 3rd place is not paid.
+# the rest of the pool, so the bonus comes out of 1st and the shares always sum to 1.0. 3rd place is not paid as a place.
 # See validator.scoring.tournaments.place_share.
 TOURNAMENT_PAID_RANKS = 2
 TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.05
 TOURNAMENT_SECOND_PLACE_WIN_BONUS = 0.05
 TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins
+# The Affine task prize, under the same place shares: on each Affine task (validator.tournament.affine_tasks), the miner
+# with the best score on it among the miners other than the boss is paid this share if it won its head-to-head against
+# the boss on that task, whatever place it holds other than 1st. It comes out of 1st and is paid on top of any place
+# share, 2nd's maximum included. A win on an Affine task earns no win bonus for 2nd. A prize won by 1st changes nothing.
+# It is decided at completion and stored on the head-to-heads: rows stored before it existed hold both flags False and
+# pay as before. See validator.scoring.tournaments.pool_split.
+TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.10
 
 # Place shares of a tournament created before EMISSION_SPLIT_EFFECTIVE_FROM: three places are paid, 3rd with its own base
-# share, bonus (wins over rounds 1-3) and maximum.
+# share, bonus (wins over rounds 1-3) and maximum. There is no Affine task prize: a win on an Affine task is a win like any
+# other.
 LEGACY_TOURNAMENT_PAID_RANKS = 3
 LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.10
 LEGACY_TOURNAMENT_THIRD_PLACE_BASE_SHARE = 0.05

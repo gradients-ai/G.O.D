@@ -62,6 +62,10 @@ IMAGE_BUILD_NUMBER = "build_number"
 IMAGE_BUILD_ATTEMPTS = "build_attempts"
 IMAGE_REF = "image_ref"
 IMAGE_ERROR = "error"
+IMAGE_REUSED_FROM_SCOPE = "reused_from_scope"
+IMAGE_DOCKERFILE = "dockerfile"
+IMAGE_REBUILD_ATTEMPTS = "rebuild_attempts"
+IMAGE_FAILURE_CLASS = "failure_class"
 
 # Continuous-SFT lineage state (one row per lineage slug): the monotonic train_index cursor passed
 # to the content service + the carried-forward winner repo. Chunk data itself lives in the service.
@@ -373,7 +377,10 @@ BOSS_AVERAGE_RANK = "boss_average_rank"
 COMPARED_ROUND_NUMBERS = "compared_round_numbers"
 SHARE_TO_BOSS = "share_to_boss"
 
-# Boss head-to-heads: each task a miner in a paid place (2nd, 3rd) played against the boss, with its outcome
+# Boss head-to-heads: each task a miner in a paid place (2nd, 3rd) played against the boss, with its outcome, and the
+# head-to-head of the top scorer of each Affine task (the Affine task prize)
 # (see validator/tournament/boss_head_to_heads.py)
 TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE = "tournament_boss_head_to_heads"
 HEAD_TO_HEAD_OUTCOME = "outcome"
+HEAD_TO_HEAD_IS_AFFINE_TASK = "is_affine_task"
+HEAD_TO_HEAD_AFFINE_TOP_SCORER = "affine_top_scorer"

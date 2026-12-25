@@ -2,6 +2,7 @@
 import itertools
 from collections import defaultdict
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import datetime
 from datetime import timezone
 
@@ -300,8 +301,10 @@ def calculate_tournament_type_scores_from_data(
 
 @dataclass(frozen=True)
 class PlaceShareRule:
-    """How a type's pool is split over its paid places: how many places are paid, and the base share, the bonus per win
-    against the boss and the maximum share of 2nd and of 3rd place. 1st is paid the rest."""
+    """How a type's pool is split over its paid places: how many places are paid, the base share, the bonus per win
+    against the boss and the maximum share of 2nd and of 3rd place, and the Affine task prize. 1st is paid the rest.
+
+    ``affine_task_prize`` None: no prize, and a win on an Affine task is a win like any other."""
 
     paid_ranks: int
     second_base: float
@@ -310,6 +313,7 @@ class PlaceShareRule:
     third_base: float = 0.0
     third_win_bonus: float = 0.0
     third_max: float = 0.0
+    affine_task_prize: float | None = None
 
 
 PLACE_SHARES = PlaceShareRule(
@@ -317,6 +321,7 @@ PLACE_SHARES = PlaceShareRule(
     second_base=cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE,
     second_win_bonus=cts.TOURNAMENT_SECOND_PLACE_WIN_BONUS,
     second_max=cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
+    affine_task_prize=cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE,
 )
 LEGACY_PLACE_SHARES = PlaceShareRule(
     paid_ranks=cts.LEGACY_TOURNAMENT_PAID_RANKS,
@@ -345,54 +350,125 @@ def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
     return PLACE_SHARES if created_under_fixed_split(created_at) else LEGACY_PLACE_SHARES
 
 
-def place_share(
-    paid_ranks: int, position: int, bonus_wins: PlaceBonusWins | None = None, rule: PlaceShareRule | None = None
-) -> float:
-    """Share of a type's pool paid to ``position`` when ``paid_ranks`` places are paid under ``rule``.
+def _place_bonus_share(base: float, win_bonus: float, maximum: float, wins: int, affine_wins: int, rule: PlaceShareRule) -> float:
+    """A place's own share: its base plus a bonus per win against the boss, at most its maximum. Under a rule with the
+    Affine task prize a win on an Affine task earns no bonus here; the prize is paid apart from the place share and on top of
+    its maximum (pool_split)."""
+    ordinary_wins = wins if rule.affine_task_prize is None else wins - affine_wins
+    return min(base + ordinary_wins * win_bonus, maximum)
+
+
+@dataclass(frozen=True)
+class PoolSplit:
+    """A type's pool split over its paid places and the Affine task prizes; the four always sum to 1.0.
+
+    ``prizes``: the Affine task prizes by hotkey, paid to miners in any place but 1st, 2nd included, on top of their place
+    share."""
+
+    first: float = 0.0
+    second: float = 0.0
+    third: float = 0.0
+    prizes: dict[str, float] = field(default_factory=dict)
+
+
+def _capped_prizes(
+    bonus_wins: PlaceBonusWins, rule: PlaceShareRule, available: float, tournament_id: str | None
+) -> dict[str, float]:
+    """The Affine task prizes by hotkey, scaled down together when they would add up to more than ``available`` (what 1st
+    has left after the other places), so 1st's share is never negative."""
+    if rule.affine_task_prize is None:
+        return {}
+    prizes = {hotkey: count * rule.affine_task_prize for hotkey, count in bonus_wins.affine_prizes.items() if count}
+    total = sum(prizes.values())
+    available = max(available, 0.0)
+    if total > available:
+        logger.warning(
+            f"Tournament {tournament_id}: Affine task prizes of {total:.4f} exceed the {available:.4f} 1st place has left; "
+            f"they are scaled down to it"
+        )
+        prizes = {hotkey: share * available / total for hotkey, share in prizes.items()}
+    return prizes
+
+
+def pool_split(
+    paid_ranks: int,
+    bonus_wins: PlaceBonusWins | None = None,
+    rule: PlaceShareRule | None = None,
+    tournament_id: str | None = None,
+) -> PoolSplit:
+    """How a type's pool is split when ``paid_ranks`` places are paid under ``rule``.
 
     2nd is paid the rule's base share plus its bonus for each of its wins against the boss, at most its maximum; 3rd the
-    same on its own numbers, which are 0 in a rule that does not pay 3rd. 1st is paid the rest of the pool, so the bonuses
-    come out of 1st and the paid places always sum to 1.0. ``bonus_wins`` None pays the base shares. ``rule`` None is
-    LEGACY_PLACE_SHARES, what a tournament with no known creation time is paid (place_share_rule).
+    same on its own numbers, which are 0 in a rule that does not pay 3rd. Under a rule with the Affine task prize, each
+    prize (bonus_wins.affine_prizes) is paid to its miner, whatever place but 1st it holds, on top of its place share. 1st
+    is paid the rest, so bonuses and prizes come out of 1st and everything sums to 1.0. The prizes together never take more
+    than 1st has left after 2nd and 3rd: past that they are scaled down, so no share is negative. ``bonus_wins`` None pays
+    the base shares. ``rule`` None is LEGACY_PLACE_SHARES, what a tournament with no known creation time is paid
+    (place_share_rule).
 
-    With fewer paid places the pool is still paid in full: one place takes all of it, and with two 2nd is paid as above
-    and 1st takes the rest, the share a 3rd place would have had included. Positions outside the paid places, or beyond
-    the places the rule pays, get 0.
+    With fewer paid places the pool is still paid in full: one place takes all of it (less any prize), and with two 2nd is
+    paid as above and 1st takes the rest, the share a 3rd place would have had included.
     """
     rule = rule or LEGACY_PLACE_SHARES
     paid_ranks = min(paid_ranks, rule.paid_ranks)
-    if position < 1 or position > paid_ranks:
-        return 0.0
-    if paid_ranks == 1:
-        return 1.0
+    if paid_ranks < 1:
+        return PoolSplit()
     wins = bonus_wins or PlaceBonusWins()
-    second = min(rule.second_base + wins.second * rule.second_win_bonus, rule.second_max)
-    third = 0.0
+    second = third = 0.0
+    if paid_ranks > 1:
+        second = _place_bonus_share(
+            rule.second_base, rule.second_win_bonus, rule.second_max, wins.second, wins.second_affine, rule
+        )
     if paid_ranks > 2:
-        third = min(rule.third_base + wins.third * rule.third_win_bonus, rule.third_max)
-    if position == 2:
-        return second
-    if position == 3:
-        return third
-    return 1.0 - second - third
+        third = _place_bonus_share(rule.third_base, rule.third_win_bonus, rule.third_max, wins.third, wins.third_affine, rule)
+    prizes = _capped_prizes(wins, rule, 1.0 - second - third, tournament_id)
+    first = max(1.0 - second - third - sum(prizes.values()), 0.0)
+    return PoolSplit(first=first, second=second, third=third, prizes=prizes)
+
+
+def place_share(
+    paid_ranks: int, position: int, bonus_wins: PlaceBonusWins | None = None, rule: PlaceShareRule | None = None
+) -> float:
+    """Share of a type's pool paid to ``position`` as a place when ``paid_ranks`` places are paid under ``rule``
+    (pool_split); an Affine task prize is not included. Positions outside the paid places, or beyond the places the rule
+    pays, get 0."""
+    rule = rule or LEGACY_PLACE_SHARES
+    if position < 1 or position > min(paid_ranks, rule.paid_ranks):
+        return 0.0
+    split = pool_split(paid_ranks, bonus_wins, rule)
+    return {1: split.first, 2: split.second, 3: split.third}[position]
 
 
 def place_bonus_wins(tournament_data: TournamentResultsWithWinners) -> PlaceBonusWins:
-    """The wins against the boss that earn 2nd and 3rd place their bonus, from the tournament's stored head-to-heads.
+    """The wins against the boss that set the shares of 2nd and 3rd place, and the Affine task prizes won, from the
+    tournament's stored head-to-heads.
 
-    A stored head-to-head counts only for the miner that still holds the place it was stored for, and the boss's own
-    placeholder never earns a bonus: when the crown was taken the old boss in 2nd is paid the base share. A tournament with
-    no stored head-to-heads pays the base shares. Never raises: on any error the base shares are paid.
+    An ordinary win counts only for the miner that still holds the place it was stored for. A prize follows its miner,
+    not the place it was stored for: it counts for that hotkey whatever place it holds now (a later placement edit moves
+    it with the miner), except when the miner now holds 1st, where it would come out of its own share. The boss's own
+    placeholder never earns a bonus or a prize: when the crown was taken the old boss in 2nd is paid the base share. A
+    tournament with no stored head-to-heads pays the base shares. Never raises: on any error the base shares are paid.
     """
     try:
         wins = {2: 0, 3: 0}
+        affine_wins = {2: 0, 3: 0}
+        prizes: dict[str, int] = {}
         for record in tournament_data.boss_head_to_heads:
-            held = tournament_data.final_positions.get(record.hotkey) == record.final_position
-            if not held or record.final_position not in wins or record.hotkey == cts.EMISSION_BURN_HOTKEY:
+            if record.hotkey == cts.EMISSION_BURN_HOTKEY:
                 continue
-            if record.is_win:
+            position = tournament_data.final_positions.get(record.hotkey)
+            if record.final_position in wins and position == record.final_position and record.is_win:
                 wins[record.final_position] += 1
-        return PlaceBonusWins(second=wins[2], third=wins[3])
+                affine_wins[record.final_position] += record.is_affine_task
+            if record.wins_affine_prize and position != 1:
+                prizes[record.hotkey] = prizes.get(record.hotkey, 0) + 1
+        return PlaceBonusWins(
+            second=wins[2],
+            third=wins[3],
+            second_affine=affine_wins[2],
+            third_affine=affine_wins[3],
+            affine_prizes=prizes,
+        )
     except Exception as e:
         logger.warning(
             f"Tournament {tournament_data.tournament_id}: boss head-to-heads could not be applied "
@@ -470,9 +546,11 @@ def tournament_scores_to_weights(
 def paid_place_shares(
     tournament_type: TournamentType, tournament_data: TournamentResultsWithWinners | None
 ) -> list[PaidPlaceShare]:
-    """Each paid place of a tournament with final positions: the hotkey stored in it, its share of the pool and the wins
-    its bonus is paid for, exactly as get_boss_round_pair_weights splits the pool (a quant placement override applied).
-    Who a share is paid to (the boss's placeholder, a place redirected to the boss) is not resolved here."""
+    """Each miner paid from a tournament with final positions: each paid place with the hotkey stored in it, its share
+    being its place share plus any Affine task prize it won, then each miner paid only an Affine task prize; with the wins
+    against the boss and prizes that share is set from, exactly as get_boss_round_pair_weights splits the pool (a quant
+    placement override applied). Who a share is paid to (the boss's placeholder, a place redirected to the boss) is not
+    resolved here."""
     if tournament_type == TournamentType.QUANT:
         tournament_data = _apply_quant_placement_override(tournament_data)
     if not tournament_data or not tournament_data.final_positions:
@@ -480,18 +558,38 @@ def paid_place_shares(
     rule = place_share_rule(tournament_data.created_at)
     paid_ranks = min(len(tournament_data.final_positions), rule.paid_ranks)
     bonus_wins = place_bonus_wins(tournament_data)
+    split = pool_split(paid_ranks, bonus_wins, rule, tournament_data.tournament_id)
+    shares_by_position = {1: split.first, 2: split.second, 3: split.third}
     wins_by_position = {2: bonus_wins.second, 3: bonus_wins.third}
+    affine_wins_by_position = {2: bonus_wins.second_affine, 3: bonus_wins.third_affine}
+
+    def prizes_of(hotkey: str) -> int:
+        return bonus_wins.affine_prizes.get(hotkey, 0) if hotkey in split.prizes else 0
+
     places = [
         PaidPlaceShare(
             position=position,
             hotkey=hotkey,
-            share=place_share(paid_ranks, position, bonus_wins, rule),
+            share=shares_by_position[position] + split.prizes.get(hotkey, 0.0),
             bonus_wins=wins_by_position.get(position, 0),
+            affine_bonus_wins=affine_wins_by_position.get(position, 0),
+            affine_prizes=prizes_of(hotkey),
         )
         for hotkey, position in tournament_data.final_positions.items()
         if 1 <= position <= paid_ranks
     ]
-    return sorted(places, key=lambda place: place.position)
+    placed = {place.hotkey for place in places}
+    places.extend(
+        PaidPlaceShare(
+            position=tournament_data.final_positions.get(hotkey),
+            hotkey=hotkey,
+            share=share,
+            affine_prizes=prizes_of(hotkey),
+        )
+        for hotkey, share in split.prizes.items()
+        if hotkey not in placed
+    )
+    return sorted(places, key=lambda place: (place.position is None, place.position or 0))
 
 
 # The final_positions-empty fallback below has no positional data at all - it derives
@@ -547,8 +645,9 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
     With final_positions, each paid place gets its place_share: the base share plus the bonus for
     the wins against the boss stored for the miner holding it (place_bonus_wins). A paid place
     whose stored boss rank comparison sends its share to the boss (_positions_paid_to_boss) adds
-    that place's whole share, bonus included, to the champion, exactly as the boss's own rank-1
-    weight is paid; the per-type fractions still sum to 1.
+    that place's place share, bonus included, to the champion, exactly as the boss's own rank-1
+    weight is paid; the per-type fractions still sum to 1. An Affine task prize (pool_split.prizes) is paid to its miner on
+    top of any place share and comes out of 1st's share, also when that miner's place share goes to the boss.
     """
     if not tournament_data:
         return {}
@@ -567,6 +666,7 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
         paid_ranks = min(len(tournament_data.final_positions), rule.paid_ranks)
         shares_to_boss = _positions_paid_to_boss(tournament_data)
         bonus_wins = place_bonus_wins(tournament_data)
+        split = pool_split(paid_ranks, bonus_wins, rule, tournament_data.tournament_id)
         weights: dict[str, float] = {}
         for hotkey, position in tournament_data.final_positions.items():
             if position > rule.paid_ranks:
@@ -575,6 +675,10 @@ def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | 
             if not resolved:
                 continue
             weights[resolved] = weights.get(resolved, 0.0) + place_share(paid_ranks, position, bonus_wins, rule)
+        # Each Affine task prize is paid to its miner on top of the place shares, even when its place share went to the
+        # boss above; pool_split took it out of 1st's share.
+        for hotkey, share in split.prizes.items():
+            weights[hotkey] = weights.get(hotkey, 0.0) + share
         return weights
 
     final_round = next((round_result for round_result in tournament_data.rounds if round_result.is_final_round), None)

@@ -8,6 +8,7 @@ from typing import Any
 from typing import AsyncGenerator
 from uuid import UUID
 
+import httpx
 from bittensor_wallet.keypair import Keypair
 
 import validator.infrastructure.service_constants as service_cst
@@ -27,10 +28,12 @@ from core.models.payload_models import ImageModelInfo
 from core.models.payload_models import ImageModelsResponse
 from core.models.payload_models import InstructTextDatasetColumnsResponse
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
-from core.models.quant_models import QuantFixedSpec
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
+from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import QuantWorkload
 from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
@@ -51,6 +54,7 @@ from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
+from validator.tasks.datasets.affine_grpo_data import BUILD_GONE_STATUS_CODES
 from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
 from validator.tasks.details import retry_network_with_backoff
@@ -785,17 +789,18 @@ _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
 _AFFINE_GRPO_HOLD_LAST_ALERTED: dict[tuple[int | None, str], datetime] = {}
 
 
-def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> float:
+def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime, pinned: bool = False) -> float:
     """The build's check age in hours, or ValueError for a build too stale or too small to make a task from.
 
     The check age is from checked_at, the last time the content service confirmed the build as the newest possible. Its
     built_at is not checked: the service rebuilds only when Affine publishes something newer, so a current build can be
     days old. A check age over AFFINE_GRPO_MAX_CHECK_AGE_HOURS is stale but used (the caller alerts); over
-    AFFINE_GRPO_MAX_STALE_DAYS it is refused.
+    AFFINE_GRPO_MAX_STALE_DAYS it is refused. A pinned build (AFFINE_GRPO_PINNED_BUILD_ID) is never refused for its age:
+    it is used on purpose, not as the newest possible.
     """
     check_age = now - _as_utc(build.checked_at)
     check_age_hours = max(check_age.total_seconds(), 0.0) / 3600
-    if check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
+    if not pinned and check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
         raise ValueError(
             f"Affine GRPO build {build.build_id} was last checked {check_age_hours / 24:.1f} days ago, "
             f"over the {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS}-day limit"
@@ -857,9 +862,15 @@ async def _alert_affine_grpo_hold(build_id: int | None, error: Exception, config
     and kind of failure. A ValueError is the build being refused; anything else (the database, the model-size lookup, an
     outage) is a failure to create a task from a usable build."""
     if isinstance(error, ValueError):
+        pinned = synth_cst.AFFINE_GRPO_PINNED_BUILD_ID
+        which = (
+            f"Needs content service build {pinned} (pinned),"
+            if pinned is not None
+            else f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days,"
+        )
         needs = (
-            f"Needs a content service build checked within {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS} days, over the size floors "
-            f"and with fewer than {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} failed preps."
+            f"{which} over the size floors and with fewer than {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD} failed "
+            f"preps in the last {synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS} days."
         )
     else:
         needs = f"Creating the task failed with {type(error).__name__}, not a refusal of the build."
@@ -885,9 +896,11 @@ async def _alert_affine_grpo_build_locked_out(
     if build.build_id in _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED:
         return
     message = (
-        f"Affine GRPO build {build.build_id} ({build.ds}) is LOCKED OUT: {prep_failures} tasks created from it failed prep "
-        f"(the limit is {synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD}). Round 3 is HOLDING: its GRPO task waits until "
-        f"the content service has a newer Affine build, after Affine publishes a new batch. Check the failed tasks' prep."
+        f"Affine GRPO build {build.build_id} ({build.ds}) is LOCKED OUT: {prep_failures} tasks created from it in the last "
+        f"{synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS} days failed prep (the limit is "
+        f"{synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD}). Round 3 is HOLDING: its GRPO task waits until those "
+        f"failures are over {synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS} days old or a newer build is used. "
+        f"Check the failed tasks' prep."
     )
     logger.error(message)
     if await _send_affine_grpo_alert(message, config):
@@ -900,6 +913,7 @@ async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, co
     if not _AFFINE_GRPO_HOLD_LAST_ALERTED:
         return
     _AFFINE_GRPO_HOLD_LAST_ALERTED.clear()
+    _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED.discard(build.build_id)
     message = (
         f"Affine GRPO task created again: task {task.task_id} from build {build.build_id} ({build.ds}); "
         f"its round is no longer holding."
@@ -910,7 +924,8 @@ async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, co
 
 @retry_network_with_backoff
 async def create_affine_grpo_task(config: Config) -> RawTask:
-    """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
+    """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build, or on
+    AFFINE_GRPO_PINNED_BUILD_ID when it is set (a different build in the answer is refused).
 
     The train file holds one row per math prompt with its gold answer (extra), Affine's crowned rollouts and SFT traces;
     the test file holds the pool of eligible test prompts with their answers (Affine's active pool minus every prompt in
@@ -920,33 +935,52 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     the errors raised here carry them.
 
     A stale build (checked over AFFINE_GRPO_MAX_CHECK_AGE_HOURS ago, within AFFINE_GRPO_MAX_STALE_DAYS) is used with an
-    alert, sent once the task is stored. Any failure raises with a hold alert (_alert_affine_grpo_hold): the caller's
-    round holds and retries. That covers a build that cannot be fetched or is refused, and a task or build record that
-    cannot be stored. A build whose tasks already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is refused the
+    alert, sent once the task is stored; a pinned build is never stale. Any failure raises with a hold alert
+    (_alert_affine_grpo_hold): the caller's round holds and retries. That covers a build that cannot be fetched or is
+    refused, and a task or build record that cannot be stored. A build whose tasks created in the last
+    AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS already failed prep AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD times is refused the
     same way, with an alert of its own once per build: a new task from it would be the identical task. Only a network or
     HTTP error is retried within the call. The build each task used is recorded in affine_grpo_task_builds.
     """
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
     try:
-        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
+        pinned_build_id = synth_cst.AFFINE_GRPO_PINNED_BUILD_ID
+        params = {"build_id": pinned_build_id} if pinned_build_id is not None else None
+        try:
+            response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair, params=params)
+        except httpx.HTTPStatusError as e:
+            if pinned_build_id is not None and e.response.status_code in BUILD_GONE_STATUS_CODES:
+                raise ValueError(
+                    f"pinned Affine GRPO build {pinned_build_id} is gone from the content service "
+                    f"(HTTP {e.response.status_code}); restore it there or change AFFINE_GRPO_PINNED_BUILD_ID"
+                ) from None
+            raise
         build = parse_affine_grpo_build(response)
-        check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
-        prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
+        if pinned_build_id is not None and build.build_id != pinned_build_id:
+            raise ValueError(
+                f"the content service answered build {build.build_id} for pinned Affine GRPO build {pinned_build_id}"
+            )
+        pinned = pinned_build_id is not None
+        check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc), pinned=pinned)
+        prep_failures = await count_affine_grpo_build_prep_failures(
+            build.build_id, synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS, config.psql_db
+        )
         if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
             refusal = ValueError(
-                f"{prep_failures} tasks created from Affine GRPO build {build.build_id} failed prep; a new task from it "
-                f"would be the same task, so it waits for a newer build"
+                f"{prep_failures} tasks created from Affine GRPO build {build.build_id} in the last "
+                f"{synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS} days failed prep; a new task from it would be the same "
+                f"task, so it waits until they age out or a newer build is used"
             )
             await _alert_affine_grpo_build_locked_out(build, prep_failures, refusal, config)
             raise refusal
-        stale = check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
+        stale = not pinned and check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
         report = build.report
         logger.info(
             f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, "
             f"{build.n_batches} batches, built {_as_utc(build.built_at).isoformat()}, "
             f"checked {_as_utc(build.checked_at).isoformat()}, "
-            f"{'STALE' if stale else 'fresh'}): "
+            f"{'pinned' if pinned else 'STALE' if stale else 'fresh'}): "
             f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
             f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
         )
@@ -1099,13 +1133,23 @@ def draw_quant_format_without_replacement(seed: str, position: int, covering: in
     return (head + rest[fill:])[index]
 
 
+def draw_quant_mixed_format_without_replacement(seed: str, position: int) -> QuantMixedFormat:
+    """The mixed-precision budget at position in seed's draw sequence: QuantMixedFormat shuffled, then shuffled afresh
+    each time every budget has been used. Positions in one pass never repeat a budget; the same seed and position always
+    give the same budget."""
+    draw_pass, index = divmod(position, len(QuantMixedFormat))
+    pool = list(QuantMixedFormat)
+    random.Random(f"{seed}:quant_mixed_format_pass:{draw_pass}").shuffle(pool)
+    return pool[index]
+
+
 async def create_synthetic_quant_task(
     config: Config,
     task_type: TaskType,
     models: AsyncGenerator[str, None] | None,
     datasets: AsyncGenerator[Dataset, None] | None,
     *,
-    quant_format: QuantFormat | None = None,
+    quant_format: AnyQuantFormat | None = None,
     model_id_override: str | None = None,
     ds_override: tuple[str, InstructTextDatasetType, int] | None = None,
     prepped_split: QuantPreppedSplit | None = None,
@@ -1147,7 +1191,7 @@ async def _create_synthetic_quant_task_pinned(
     models: AsyncGenerator[str, None] | None,
     datasets: AsyncGenerator[Dataset, None] | None,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     model_id_override: str | None,
     ds_override: tuple[str, InstructTextDatasetType, int] | None,
     prepped_split: QuantPreppedSplit | None = None,
@@ -1248,7 +1292,7 @@ async def create_chained_quant_task(
     task_type: TaskType,
     upstream: InstructTextRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     boss: bool = True,
     tournament_id: str | None = None,
     nats_budget: float | None = None,
@@ -1294,7 +1338,7 @@ async def create_own_upstream_quant_task(
     task_type: TaskType,
     upstream: InstructTextRawTask | ChatRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     train_index: int | None = None,
     tournament_id: str | None = None,
 ) -> RawTask:
@@ -1353,7 +1397,7 @@ async def create_chained_continuous_quant_task(
     task_type: TaskType,
     upstream: ChatRawTask,
     *,
-    quant_format: QuantFormat | None,
+    quant_format: AnyQuantFormat | None,
     train_index: int,
     tournament_id: str,
     nats_budget: float | None = None,
@@ -1570,7 +1614,7 @@ def _new_quant_task(
     ds: str,
     dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
     hours_to_complete: float,
-    quant_spec: QuantFixedSpec | None = None,
+    quant_spec: QuantTaskSpec | None = None,
     bar_cap: float = QUANT_BAR_CAP,
     penalty_knee: float | None = QUANT_PENALTY_KNEE,
     penalty_curvature: float | None = QUANT_PENALTY_CURVATURE,

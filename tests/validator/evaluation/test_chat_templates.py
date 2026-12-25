@@ -97,3 +97,25 @@ def test_hf_chat_tokenizer_encodes_without_special_tokens_and_returns_offsets():
 def test_hf_chat_tokenizer_rejects_slow_tokenizers():
     with pytest.raises(TypeError, match="fast tokenizer"):
         HfChatTokenizer(FakeTokenizer(is_fast=False), "TEMPLATE")
+
+
+class TokenizingFakeTokenizer(FakeTokenizer):
+    eos_token_id = 9
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        return [3, 4]
+
+
+def test_hf_chat_tokenizer_encode_chat_tokenizes_as_axolotl_builds_a_prompt():
+    tokenizer = TokenizingFakeTokenizer()
+    adapter = HfChatTokenizer(tokenizer, "TEMPLATE")
+    messages = [{"role": "user", "content": "hi"}]
+
+    assert adapter.encode_chat(messages) == [3, 4]
+    assert adapter.encode_chat(messages, real_last_index=0) == [3, 4]
+    assert adapter.encode_chat(messages, real_last_index=2) == [3, 4]
+    assert adapter.eos_token_id == 9
+    base = {"tokenize": True, "return_dict": False, "add_generation_prompt": False, "chat_template": "TEMPLATE"}
+    # real_last_index reaches the template only when truthy, as in axolotl's ChatTemplatePrompter.build_prompt.
+    assert tokenizer.calls == [(messages, base), (messages, base), (messages, {**base, "real_last_index": 2})]

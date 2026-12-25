@@ -13,6 +13,7 @@ from core.models.task_models import TaskType
 from validator.scoring.models import QuantCalibrationReferenceRecord
 from validator.scoring.models import QuantSkuReference
 from validator.tournament import orchestrator
+from validator.tournament.image_builds import ImageGate
 from validator.tournament.seed_tasks import INPUT_SMALL_SEED_TRAINING_RANK
 from validator.tournament.seed_tasks import NON_SEED_TRAINING_RANK
 
@@ -301,3 +302,25 @@ class TestATextRowThatRaises:
 
         with pytest.raises(RuntimeError, match="reference lookup blew up"):
             await orchestrator.schedule_tasks_for_training([text], CONFIG)
+
+
+class TestAFailedImage:
+    async def test_a_held_image_keeps_the_row_pending(self, scheduling, monkeypatch):
+        text = _row(TaskType.INSTRUCTTEXTTASK)
+        monkeypatch.setattr(orchestrator, "image_for_training", AsyncMock(return_value=(ImageGate.HELD, "[infra] x\ntail")))
+
+        all_held = await orchestrator.schedule_tasks_for_training([text], CONFIG)
+
+        assert all_held
+        assert scheduling.built == []
+        orchestrator.tournament_sql.update_tournament_task_training_status.assert_not_awaited()
+
+    async def test_a_failed_image_fails_the_row(self, scheduling, monkeypatch):
+        text = _row(TaskType.INSTRUCTTEXTTASK)
+        monkeypatch.setattr(orchestrator, "image_for_training", AsyncMock(return_value=(ImageGate.FAILED, "[code] x")))
+
+        await orchestrator.schedule_tasks_for_training([text], CONFIG)
+
+        assert scheduling.built == []
+        status = orchestrator.tournament_sql.update_tournament_task_training_status.await_args.args[2]
+        assert status == orchestrator.TrainingStatus.FAILURE

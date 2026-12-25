@@ -39,8 +39,8 @@ from core.models.payload_models import TrainRequestQuant
 from core.models.payload_models import TrainRequestText
 from core.models.quant_artifact_models import QuantDecodeResult
 from core.models.quant_models import QuantCalibrationRequest
-from core.models.quant_models import QuantFixedSpec
 from core.models.quant_models import QuantTarget
+from core.models.quant_models import QuantTaskSpec
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskType
 from trainer import constants as cst
@@ -120,8 +120,43 @@ def pull_prebuilt_image(image_ref: str, log_labels: dict[str, str] | None = None
         message = f"Pulling prebuilt image {image_ref} failed: {e}"
         logger.error(message, extra=log_labels)
         return None, message
+    finally:
+        client.close()
     logger.info("Prebuilt image pulled.", extra=log_labels)
     return image_ref, None
+
+
+# Job-time pulls of prebuilt images in progress, counted on the event loop. The pre-pull worker (image_prepull.py) starts
+# no new pull while any is running, so a job's pull never shares the link with a pre-pull. Nothing here blocks a job.
+_job_pulls_running = 0
+_job_pulls_idle_waiters: list[asyncio.Future] = []
+
+
+def _job_pull_done(_future: asyncio.Future) -> None:
+    global _job_pulls_running
+    _job_pulls_running -= 1
+    if _job_pulls_running == 0:
+        for waiter in _job_pulls_idle_waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        _job_pulls_idle_waiters.clear()
+
+
+def start_job_pull(image_ref: str, log_labels: dict[str, str] | None = None) -> asyncio.Future:
+    """Start a job's pull of its prebuilt image in a thread; await the result for pull_prebuilt_image's tuple."""
+    global _job_pulls_running
+    _job_pulls_running += 1
+    future = asyncio.ensure_future(asyncio.to_thread(pull_prebuilt_image, image_ref, log_labels))
+    future.add_done_callback(_job_pull_done)
+    return future
+
+
+async def wait_for_no_job_pulls() -> None:
+    """Return once no job-time pull is running (at once if none is)."""
+    while _job_pulls_running > 0:
+        waiter = asyncio.get_running_loop().create_future()
+        _job_pulls_idle_waiters.append(waiter)
+        await waiter
 
 
 def flag_large_build_context_files(context_path: str, log_labels: dict[str, str] | None = None) -> str | None:
@@ -287,7 +322,7 @@ async def run_trainer_container_text(
     miner_datasets: list[str] | None = None,
     use_kl: bool = False,
     kl_coef: float | None = None,
-    quant_spec: QuantFixedSpec | None = None,
+    quant_spec: QuantTaskSpec | None = None,
     quant_target: QuantTarget | None = None,
     extra_environment: dict[str, str] | None = None,
 ) -> Container:
@@ -857,7 +892,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
         }
 
         # The image was built before the job (validator/tournament/image_builds.py): pull it while the data downloads.
-        prebuilt_pull = asyncio.ensure_future(asyncio.to_thread(pull_prebuilt_image, task.prebuilt_image, log_labels))
+        prebuilt_pull = start_job_pull(task.prebuilt_image, log_labels)
 
         logger.info("Running Cache Download Container", extra=log_labels)
         await log_task(training_data.task_id, task.hotkey, "Downloading data")
