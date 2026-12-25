@@ -70,13 +70,17 @@ services:
       retries: 3
 
   # The only way in to the training Loki. Push needs the trainers' LOKI_USERNAME/LOKI_PASSWORD
-  # (.htpasswd, written by `task deploy-observability-server`); the public may only run queries.
+  # (.htpasswd, written by `task deploy-observability-server`); the public may only run queries, and
+  # grafana-training reads through the internal GET-only listener on 3102.
   loki-gateway:
     container_name: god-loki-gateway
     image: nginx:1.27-alpine
     restart: always
     ports:
       - "3101:3101"
+    # 3102: GET-only reads for grafana-training; not published.
+    expose:
+      - "3102"
     volumes:
       - ../observability/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ../observability/nginx/.htpasswd:/etc/nginx/.htpasswd:ro
