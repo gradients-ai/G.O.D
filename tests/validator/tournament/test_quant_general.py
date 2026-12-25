@@ -27,7 +27,6 @@ from validator.tasks import general_corpus
 from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.synthetics import scheduler
-from validator.tournament import affine_quant
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_general
 from validator.tournament import quant_kind_draw
@@ -76,8 +75,6 @@ class GeneralWorld(QuantWorld):
         self.incompatible: set[str] = set()
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
-        # No slot is the Affine task here (its own tests cover it): the five other slots stay chained on their text seed.
-        monkeypatch.setattr(affine_quant, "tournament_affine_slot", AsyncMock(return_value=None))
 
     async def _general(
         self, config, task_type, *, model_id, ds, quant_format, boss, tournament_id, nats_budget=None, model_params_count=0
@@ -536,7 +533,7 @@ def test_the_general_migration_admits_every_source_kind_after_the_affine_one():
     from pathlib import Path
 
     migrations = Path(__file__).parents[3] / "validator/db/migrations"
-    migration = migrations / "20261221120000_quant_task_sources_general.sql"
+    migration = migrations / "20261227130000_quant_task_sources_general.sql"
     up, down = migration.read_text().split("-- migrate:down")
     flat = " ".join(up.split())
     check = re.search(r"ADD CONSTRAINT quant_task_sources_source_kind_check CHECK \(source_kind IN \((.*?)\)\)", flat)
@@ -549,4 +546,4 @@ def test_the_general_migration_admits_every_source_kind_after_the_affine_one():
         slot.value for slot in t_cst.QUANT_GENERAL_SLOTS
     }
     names = sorted(p.name for p in migrations.glob("*.sql"))
-    assert names.index(migration.name) > names.index("20261220120000_quant_task_sources_affine.sql")
+    assert names.index(migration.name) > names.index("20261226120000_quant_task_sources_affine.sql")
