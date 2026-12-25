@@ -510,6 +510,10 @@ AFFINE_QUANT_FALLBACK_AFTER_SECONDS = 6 * 3600
 # starts the count again (a later fallback, never an earlier one).
 AFFINE_QUANT_FALLBACK_MIN_FAILURES = 3
 AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS = 3600
+# The slot also falls back once this many of its Affine tasks failed prep in the tournament: a prep failure that repeats
+# (the model's tokenizer, too few calibration prompts, a hash mismatch) would otherwise replace Affine with Affine until the
+# seed runs out of replacements.
+AFFINE_QUANT_FALLBACK_PREP_FAILURES = 2
 
 
 def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:

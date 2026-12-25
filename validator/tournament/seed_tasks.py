@@ -497,15 +497,38 @@ async def _tournament_created_at(tournament_id: str, config: Config) -> datetime
     return created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
 
 
+async def _affine_prep_failures(slot: QuantSourceSlot, tournament_id: str, config: Config) -> int:
+    """How many of the slot's Affine tasks in this tournament failed prep (PREP_TASK_FAILURE)."""
+    rows = await quant_sources_sql.list_quant_task_sources(tournament_id, config.psql_db)
+    failed = 0
+    for row in rows:
+        if row.slot != slot or row.source_kind != QuantSourceKind.AFFINE:
+            continue
+        task = await task_sql.get_task(row.quant_task_id, config.psql_db)
+        if task is not None and task.status == TaskStatus.PREP_TASK_FAILURE:
+            failed += 1
+    return failed
+
+
 async def draw_affine_or_fall_back(
     role: SeedRole, tournament_id: str, config: Config, replacing_task_id: UUID | None = None
 ) -> RawTask | None:
     """draw_affine_compression_task, or None once it keeps failing: AFFINE_QUANT_FALLBACK_AFTER_SECONDS or more after the
     tournament was created, and at least AFFINE_QUANT_FALLBACK_MIN_FAILURES failed draws in a row spanning
-    AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS. The caller then draws the slot's normal compression task (logged and
+    AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS; or at once when AFFINE_QUANT_FALLBACK_PREP_FAILURES of the slot's Affine
+    tasks failed prep. The caller then draws the slot's normal compression task (logged and
     alerted). Any other failure raises, so the draw is retried next cycle."""
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     key = (tournament_id, slot)
+    prep_failures = await _affine_prep_failures(slot, tournament_id, config)
+    if prep_failures >= t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES:
+        message = (
+            f"Tournament {tournament_id}: {prep_failures} Affine tasks of slot {slot.value} failed prep; the slot takes its "
+            "normal compression task instead, for the rest of the tournament"
+        )
+        await alert_seed_issue(f"{tournament_id}:{slot.value}:affine_prep_fallback", message, config)
+        _AFFINE_DRAW_FAILURES.pop(key, None)
+        return None
     try:
         task = await draw_affine_compression_task(role, tournament_id, config, replacing_task_id)
     except Exception as e:
