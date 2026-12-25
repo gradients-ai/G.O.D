@@ -152,9 +152,8 @@ task dbup
 | `20261222120000_boss_head_to_head_affine_prize.sql` | Add `is_affine_task` and `affine_top_scorer` to `tournament_boss_head_to_heads` and allow a NULL `final_position` (the Affine task prize). |
 | `20261226120000_quant_task_sources_affine.sql` | Add `quant_task_sources.source_kind` (`text_seed` or `affine`); the text seed columns become nullable, required for `text_seed` rows. |
 | `20261226130000_quant_affine_fallbacks.sql` | Create `quant_affine_fallbacks`: the Affine slots that fell back to their normal compression task. |
-| `20261216120000_quant_general_draws.sql` | Create `quant_general_draws`: the documents each general compression task drew. |
-| `20261220120000_quant_task_sources_affine.sql` | Add `quant_task_sources.source_kind` (`text_seed` or `affine`); the text seed columns become nullable, required for `text_seed` rows. |
-| `20261221120000_quant_task_sources_general.sql` | Allow `quant_task_sources.source_kind` `general` (a general compression task, no text task). |
+| `20261227120000_quant_general_draws.sql` | Create `quant_general_draws`: the documents each general compression task drew. |
+| `20261227130000_quant_task_sources_general.sql` | Allow `quant_task_sources.source_kind` `general` (a general compression task, no text task). |
 
 ## See also
 
