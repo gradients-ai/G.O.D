@@ -154,15 +154,15 @@ TOURN_DEDUP_CONCURRENCY = 8
 TEXT_TASKS_PER_GROUP = 1
 IMAGE_TASKS_PER_GROUP = 1
 
-# Image R1 has one smaller text-to-image task for each family. Thirty source
-# pairs map to at most three test images and at most 0.75 competition hours.
-ROUND_ONE_IMAGE_MODEL_TYPES = (
+# The smaller text-to-image slots: image round 2 of a planned tournament (round 1 of the older three-task format). Thirty
+# source pairs map to at most 0.75 competition hours.
+SMALL_IMAGE_MODEL_TYPES = (
     ImageModelType.Z_IMAGE,
     ImageModelType.FLUX2_KLEIN_4B,
     ImageModelType.MOSS_IMAGE_BASE,
 )
-ROUND_ONE_IMAGE_TRAINING_MODE = ImageTrainingMode.TEXT_TO_IMAGE
-ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS = 30
+SMALL_IMAGE_TRAINING_MODE = ImageTrainingMode.TEXT_TO_IMAGE
+SMALL_IMAGE_PAIR_CAP = 30
 
 # Text R1 instruct tasks keep the throughput-based hours formula unchanged.
 # A draw longer than this is discarded and another task is created (creation
@@ -170,15 +170,17 @@ ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS = 30
 # shortened to fit.
 ROUND_ONE_TEXT_MAX_TRAINING_HOURS = 2.5
 
-ROUND_TWO_IMAGE_MODEL_TYPES = (
+# The larger slots, text-to-image and edit at the default task size: image round 1 of a planned tournament (round 2 of
+# the older knockout format).
+LARGE_IMAGE_MODEL_TYPES = (
     ImageModelType.QWEN_IMAGE,
     ImageModelType.KREA2,
     ImageModelType.QWEN_IMAGE_EDIT_2511,
     ImageModelType.HIDREAM_O1,
 )
-ROUND_TWO_IMAGE_TASK_SPECS: tuple[tuple[ImageModelType, ImageTrainingMode], ...] = tuple(
+LARGE_IMAGE_TASK_SPECS: tuple[tuple[ImageModelType, ImageTrainingMode], ...] = tuple(
     (model_type, mode)
-    for model_type in ROUND_TWO_IMAGE_MODEL_TYPES
+    for model_type in LARGE_IMAGE_MODEL_TYPES
     for mode in sorted(IMAGE_MODEL_CAPABILITIES[model_type], key=lambda value: value.value)
 )
 
@@ -667,16 +669,16 @@ TEXT_ROUND_PLAN = (
 # Rounds 1-3 of an image tournament are one task each, in one group: the boss trains the task alongside the miners and is
 # ranked in the round but never takes an advancement slot. Round 1 advances on its task; rounds 2 and 3 on average rank
 # over every round played so far, among the remaining miners. Each round's task is one random draw from its slots: round 1
-# from the round-one families (text-to-image, at most ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS pairs), round 2 from
-# ROUND_TWO_IMAGE_TASK_SPECS, round 3 from FINAL_ROUND_IMAGE_TASK_SPECS.
+# from LARGE_IMAGE_TASK_SPECS, round 2 from the small families (text-to-image, at most SMALL_IMAGE_PAIR_CAP
+# pairs), round 3 from FINAL_ROUND_IMAGE_TASK_SPECS.
 IMAGE_ROUND_PLAN = (
+    ImageRoundSpec(round_number=1, task_specs=LARGE_IMAGE_TASK_SPECS, advance=8),
     ImageRoundSpec(
-        round_number=1,
-        task_specs=tuple((model_type, ROUND_ONE_IMAGE_TRAINING_MODE) for model_type in ROUND_ONE_IMAGE_MODEL_TYPES),
-        max_num_prompts=ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS,
-        advance=8,
+        round_number=2,
+        task_specs=tuple((model_type, SMALL_IMAGE_TRAINING_MODE) for model_type in SMALL_IMAGE_MODEL_TYPES),
+        max_num_prompts=SMALL_IMAGE_PAIR_CAP,
+        advance=4,
     ),
-    ImageRoundSpec(round_number=2, task_specs=ROUND_TWO_IMAGE_TASK_SPECS, advance=4),
     ImageRoundSpec(round_number=3, task_specs=FINAL_ROUND_IMAGE_TASK_SPECS, advance=1),
 )
 
