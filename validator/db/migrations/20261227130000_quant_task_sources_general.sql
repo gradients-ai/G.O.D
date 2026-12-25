@@ -1,6 +1,6 @@
 -- migrate:up
 -- A general compression task (a public base model on general web text) fills a slot of a quant tournament without a text
--- seed behind it, like an Affine task (20261220120000_quant_task_sources_affine.sql, which added source_kind and made the
+-- seed behind it, like an Affine task (20261226120000_quant_task_sources_affine.sql, which added source_kind and made the
 -- text seed columns nullable). This only admits the third kind:
 --   general    no text tournament, role or task; source_model_repo is the base model the task was created on.
 ALTER TABLE quant_task_sources DROP CONSTRAINT IF EXISTS quant_task_sources_source_kind_check;
