@@ -467,6 +467,17 @@ def affine_slot_in_play(slot: QuantSourceSlot, tournament_id: str, live: QuantTa
     return live is None or live.source_kind == QuantSourceKind.AFFINE
 
 
+
+async def affine_slot_drawn(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None, psql_db) -> bool:
+    """affine_slot_in_play, and the slot never had a text-seed source row, live or superseded: once it held its normal task
+    (a fallback, or a task from before the deploy) it stays normal, even when a failed replacement left it no live row."""
+    if not affine_slot_in_play(slot, tournament_id, live):
+        return False
+    if live is not None:
+        return True
+    rows = await quant_sources_sql.list_quant_task_sources(tournament_id, psql_db)
+    return not any(row.slot == slot and row.source_kind == QuantSourceKind.TEXT_SEED for row in rows)
+
 @dataclass
 class _AffineDrawFailures:
     first_failed_at: datetime
@@ -541,12 +552,12 @@ async def _acquire_compression_task(
     drawing another task. replacing_task_id is the task of the attempt being replaced: its
     source row is superseded together with the insert of the new one. Nothing is created while the quant tournament is not
     bound to a text tournament or the text role's replacement is pending. The slot that is the tournament's Affine task
-    (affine_slot_in_play) needs neither: it draws a self-contained Affine task (draw_affine_compression_task), or its normal
+    (affine_slot_drawn) needs neither: it draws a self-contained Affine task (draw_affine_compression_task), or its normal
     task when that cannot be had (draw_affine_or_fall_back).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
-    is_affine = affine_slot_in_play(slot, tournament_id, live)
+    is_affine = await affine_slot_drawn(slot, tournament_id, live, config.psql_db)
     binding = None
     if not is_affine:
         binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)

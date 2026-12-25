@@ -1824,18 +1824,18 @@ async def _create_boss_round_task_without_boss(
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
     registered instead of drawing another task. Raises MissingBossRoundSeeds while the quant tournament is not bound or the
     slot's text seed has no final row (a text replacement is pending), so the round stays PENDING, alerted once, and is
-    retried. The tournament's Affine slot (seed_tasks.affine_slot_in_play) needs neither: it draws an Affine task again, on
+    retried. The tournament's Affine slot (seed_tasks.affine_slot_drawn) needs neither: it draws an Affine task again, on
     the failed seed's model, or the slot's normal task when that cannot be had (seed_tasks.draw_affine_or_fall_back).
     """
     # seed_tasks imports this module, so the draws are imported here.
-    from validator.tournament.seed_tasks import affine_slot_in_play
+    from validator.tournament.seed_tasks import affine_slot_drawn
     from validator.tournament.seed_tasks import draw_affine_or_fall_back
     from validator.tournament.seed_tasks import draw_compression_task
 
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     text_role = QUANT_SLOT_SPECS[slot].text_role
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
-    is_affine = affine_slot_in_play(slot, tournament_id, live)
+    is_affine = await affine_slot_drawn(slot, tournament_id, live, config.psql_db)
     binding = None
     if not is_affine:
         binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
