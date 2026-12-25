@@ -20,4 +20,3 @@ def every_training_image_is_ready(monkeypatch: pytest.MonkeyPatch):
 def no_pause_between_affine_prize_attempts(monkeypatch: pytest.MonkeyPatch):
     """Completion without a database retries the deciding call of the boss head-to-heads; tests do not wait between tries."""
     monkeypatch.setattr(boss_head_to_heads, "AFFINE_PRIZE_RETRY_SECONDS", 0)
-
