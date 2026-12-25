@@ -61,24 +61,21 @@ TOURNAMENT_PARTICIPATION_WEIGHT = 0.0001
 # (weights.get_node_weights_from_tournament_audit_data). It only absorbs float rounding: it is far below one participation
 # weight, and unpaid participation weights are accounted for exactly.
 WEIGHT_SUM_TOLERANCE = 1e-6
-# Emission split and place shares from this instant on (2026-12-21 00:00 UTC, the Monday the first tournaments under them
-# open). Nothing switches on the deploy date:
-# - Pools: the fixed split below is paid once BOTH the latest completed text tournament and the latest completed
-#   compression tournament were created at or after this instant (validator.scoring.emission_balance.fixed_split_active).
-#   Until then the minimums, the flex pool and the image pool are paid exactly as before.
-# - Place shares: a tournament created at or after this instant is paid the shares below, an earlier one the LEGACY_
-#   shares for as long as it is paid (validator.scoring.tournaments.place_share_rule).
-# Remove the gate, the LEGACY_ place shares and the balancer once no tournament created before it is paid.
-EMISSION_SPLIT_EFFECTIVE_FROM = datetime(2026, 12, 21, tzinfo=timezone.utc)
+# The place shares of the era a tournament was created in: a tournament created at or after this instant
+# (2026-12-21 00:00 UTC) is paid PLACE_SHARES (the shares below), an earlier one the LEGACY_ shares
+# (validator.scoring.tournaments.place_share_rule). Every tournament paid now was created after it; the LEGACY_ shares stay
+# because past tournaments are shown with the shares they were paid under (the tournament details endpoint), and a payload
+# without a creation time is paid them.
+PLACE_SHARES_EFFECTIVE_FROM = datetime(2026, 12, 21, tzinfo=timezone.utc)
 
-# Fixed share of miner emissions per tournament type once the switch above is on. Participation moves nothing. The rest,
-# EMISSION_BURN_SHARE, is burned: it is paid to EMISSION_BURN_HOTKEY with the undistributed weight.
+# Fixed share of miner emissions per tournament type (validator.scoring.emission_balance). Participation moves nothing.
+# The rest, EMISSION_BURN_SHARE, is burned: it is paid to EMISSION_BURN_HOTKEY with the undistributed weight.
 EMISSION_TEXT_SHARE = 0.375
 EMISSION_QUANT_SHARE = 0.325
 EMISSION_IMAGE_SHARE = 0.0  # image tournaments are paused (validator.tournament.constants.PAUSED_TOURNAMENT_TYPES)
 EMISSION_BURN_SHARE = 1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSION_IMAGE_SHARE)  # 0.30
 
-# Shares of a type's pool paid to its places, for a tournament created at or after EMISSION_SPLIT_EFFECTIVE_FROM. Two
+# Shares of a type's pool paid to its places, for a tournament created at or after PLACE_SHARES_EFFECTIVE_FROM. Two
 # places are paid. 2nd starts on its base share and gains a bonus for each task it won head-to-head against the boss
 # (crown.HeadToHeadOutcome.WIN) over rounds 1-3 and the boss-round tasks it played, capped at its maximum. 1st is paid
 # the rest of the pool, so the bonus comes out of 1st and the shares always sum to 1.0. 3rd place is not paid as a place.
@@ -95,7 +92,7 @@ TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins
 # pay as before. See validator.scoring.tournaments.pool_split.
 TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.10
 
-# Place shares of a tournament created before EMISSION_SPLIT_EFFECTIVE_FROM: three places are paid, 3rd with its own base
+# Place shares of a tournament created before PLACE_SHARES_EFFECTIVE_FROM: three places are paid, 3rd with its own base
 # share, bonus (wins over rounds 1-3) and maximum. There is no Affine task prize: a win on an Affine task is a win like any
 # other.
 LEGACY_TOURNAMENT_PAID_RANKS = 3
@@ -105,29 +102,6 @@ LEGACY_TOURNAMENT_SECOND_PLACE_WIN_BONUS = 0.05
 LEGACY_TOURNAMENT_THIRD_PLACE_WIN_BONUS = 0.025
 LEGACY_TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.40  # reached at 6 wins
 LEGACY_TOURNAMENT_THIRD_PLACE_MAX_SHARE = 0.125  # reached at 3 wins
-
-# The split paid until the switch above. Guaranteed minimum share per tournament type (text / quant / image). Each type
-# always receives at least this much of the emission pie; the remainder (EMISSION_FLEX_POOL) is split between the
-# types by participation. Also the fallback split's floor when a type has no completed history.
-TOURNAMENT_TEXT_WEIGHT = 0.225
-TOURNAMENT_QUANT_WEIGHT = 0.175
-TOURNAMENT_IMAGE_WEIGHT = 0.155
-EMISSION_FLEX_POOL = 1.0 - (TOURNAMENT_TEXT_WEIGHT + TOURNAMENT_QUANT_WEIGHT + TOURNAMENT_IMAGE_WEIGHT)  # 0.445
-
-# Upper bound of any single tournament type's pool: its minimum plus the whole flex pool, i.e. the
-# most participation alone can ever hand it. The dynamic base always lies within [minimum, this].
-MAX_TEXT_TOURNAMENT_WEIGHT = TOURNAMENT_TEXT_WEIGHT + EMISSION_FLEX_POOL  # 0.67
-MAX_QUANT_TOURNAMENT_WEIGHT = TOURNAMENT_QUANT_WEIGHT + EMISSION_FLEX_POOL  # 0.62
-MAX_IMAGE_TOURNAMENT_WEIGHT = TOURNAMENT_IMAGE_WEIGHT + EMISSION_FLEX_POOL  # 0.60
-
-# Participation-driven auto-balancer for the flex pool. Each cycle the flex pool is split from the
-# rolling contender counts of the last N completed tournaments of each type (a contender
-# ranked above the boss in round 1; see emission_balance.tournament_contenders), on raw counts: a type with more
-# contenders cedes flex toward one with fewer. Minimums are never touched. See validator.scoring.emission_balance.
-EMISSION_BALANCE_ALPHA = 1.25            # rate of change: 0 = flex split equally, higher = sharper reaction
-EMISSION_BALANCE_ROLLING_WINDOW = 4      # last N completed tournaments of each type, the latest included
-EMISSION_MIN_ENTRANTS_FOR_BALANCE = 3    # ignore degenerate tournaments below this contender count
-EMISSION_CONTENDER_SCAN_LIMIT = 12       # completed tournaments of a type looked at to fill the window
 
 # Burn and emission weight dynamics
 BURN_REDUCTION_RATE = 5.0

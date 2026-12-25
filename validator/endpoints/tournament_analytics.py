@@ -12,7 +12,6 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 
-import validator.scoring.constants as cts
 import validator.tournament.constants as tourn_cst
 from core.logging import get_logger
 from core.models.quant_models import QuantFreeformRule
@@ -25,7 +24,7 @@ from validator.db.sql import gpu_costs
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournaments as tournament_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.scoring.emission_balance import get_emission_base_weights
+from validator.scoring.emission_balance import fixed_split
 from validator.scoring.tournaments import calculate_tournament_type_scores_from_data
 from validator.scoring.tournaments import paid_place_shares
 from validator.scoring.weights import get_tournament_burn_details
@@ -72,6 +71,10 @@ from validator.transfers.tao_price import get_tao_price_usd
 
 
 logger = get_logger(__name__)
+
+# The display weight of a retired tournament type (environment), which has no pool in the split: the image minimum of the
+# split paid when environment tournaments were retired, kept so their historical scores read as before.
+RETIRED_TOURNAMENT_DISPLAY_WEIGHT = 0.155
 
 
 def _participants_without_github_tokens(participants: list[TournamentParticipant]) -> list[TournamentParticipant]:
@@ -331,9 +334,8 @@ async def get_tournament_details(
         tournament_type = TournamentType(tournament.tournament_type)
         is_environment_tournament = tournament_type == TournamentType.ENVIRONMENT
 
-        # The live pools the weight setter is using (the participation-driven split, or the fixed split once it is on),
-        # so the reported figures match what actually gets set on chain.
-        base_weights, _ = await get_emission_base_weights(config.psql_db)
+        # The live pools the weight setter is using, so the reported figures match what actually gets set on chain.
+        base_weights = fixed_split()
 
         detailed_rounds = []
         for round_data in rounds:
@@ -493,10 +495,9 @@ async def get_tournament_details(
             # The same stored head-to-heads the weight setter reads, so the place shares show as they are set.
             boss_head_to_heads=await stored_boss_head_to_heads(tournament.tournament_id, config.psql_db),
         )
-        # Environment tournaments are retired from weight setting, so the dynamic split no longer
-        # carries an environment base. Historical environment tournaments are still scored for
-        # display using the (equivalent) image anchor as a stable stand-in weight.
-        type_weight = base_weights.get(tournament_type, cts.TOURNAMENT_IMAGE_WEIGHT)
+        # Environment tournaments are retired from weight setting, so the split carries no environment pool. Historical
+        # environment tournaments are still scored for display with a stable stand-in weight.
+        type_weight = base_weights.get(tournament_type, RETIRED_TOURNAMENT_DISPLAY_WEIGHT)
         tournament_type_result = calculate_tournament_type_scores_from_data(
             tournament_type, tournament_results_with_winners, type_weight
         )

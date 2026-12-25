@@ -14,13 +14,11 @@ pytest tests/validator/scoring
 
 | Path | Covers |
 | --- | --- |
-| `test_emission_balance.py` | The participation-driven allocator of the floating share. |
-| `test_emission_split_switch.py` | The switch to the fixed split with a burn: before, mixed and after, sums never above 1.0, vectors refused for a lost burn or a wrong sum, the mixed-state warning, place shares by creation date, and the auditor's rebuild from the uploaded payload. |
-| `test_quant_emission_split.py` | The three-way split: minimums, caps, a tournament with no completed run, compression payouts to nodes, and the entry fees. |
-| `test_tournament_pools.py` | Each type's pool is its dynamic base share, a burn-hotkey win adds nothing, and the pools and what they pay add up to 1.0. |
+| `test_emission_split.py` | The fixed split with a burn: prod's current pools and node weights, sums never above 1.0, vectors refused for a lost burn or a wrong sum, place shares by creation date, and the auditor's rebuild from the uploaded payload. |
+| `test_quant_emission_split.py` | The compression pool: a tournament with no completed run, the fallback to text placements, compression payouts to nodes, and the entry fees. |
+| `test_tournament_pools.py` | Each type's pool is its share of the split, a burn-hotkey win adds nothing, and the pools and what they pay add up to 1.0. |
 | `test_boss_rank_shares.py` | Paid places when the boss keeps the crown, through rank weights and node weights. |
 | `test_place_shares.py` | The share of each paid place: base shares, the bonus per stored win against the boss, redirected places, and weights rebuilt from the audit data alone. |
-| `test_emission_contenders.py` | A tournament's contender count: challengers ranked above the boss in round 1, with the round-1 completer fallback. |
 | `test_boss_round_non_finite_scores.py` | A failed-but-scored compression entry has an infinite loss and reports no boss-round performance difference. |
 | `test_tournament_scoring_pipeline.py` | Pairwise outcomes to points to weights, boss-round winner determination, and boss-round pair weights with third place. |
 | `test_rank_weighted_scoring.py` | Rank-normalised score combination and pairwise results to win rates. |
