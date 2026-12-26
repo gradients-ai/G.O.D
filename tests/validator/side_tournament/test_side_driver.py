@@ -487,10 +487,10 @@ async def test_full_run_through_the_rounds_to_the_final_and_idempotent_steps(wor
     world.settle_round(2, {"h1": [1.0] * 20, "h2": [0.0] * 20})
     assert await step(world) == "round2-evals"
     assert await step(world) == "round3-created"
-    world.settle_round(3, {"h1": [1.0] * 20})
+    world.settle_round(3, {"h1": [1.0] * 20, "h2": [0.0] * 20})
     assert await step(world) == "round3-evals"
     assert await step(world) == "final"
-    assert world.final_calls == [(TID, ["h1"])]
+    assert world.final_calls == [(TID, ["h1", "h2"])]
     assert world.status == TournamentStatus.ACTIVE
     world.final_done = True
     assert await step(world) == "completed"

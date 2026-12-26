@@ -19,7 +19,7 @@ Stages, in order (what in the database says the stage is done):
                trainings and evaluations -> evals.collect_round_evals.    done: the round's task and its side_evals rows
   cut          extensions.round_cut before the next round (or the final) starts: 8 -> 4 -> 1. An undecided cut adds 500
                reserve questions per cycle (planned, then evaluated) until decided.  done: the cut is decided or by mean
-  final        final.run_final_step each cycle with the R3 advancers until it returns True; the tournament is then completed.
+  final        final.run_final_step each cycle with [R3 winner, runner-up] until it returns True; then the tournament completes.
                SIDE_FINAL_STAGE_HOURS after R3's evals were stored it is no longer called: the tournament needs an operator.
 Round tasks go through the normal task evaluation of the lifecycle (their per-question losses are what collect_round_evals
 reads), so lifecycle is deliberately not told to skip them.
@@ -485,7 +485,8 @@ async def _rounds_and_final(run: _Run, r1_hotkeys: list[str] | None, final_step,
     cut = await _round_cut(run, last)
     if cut is None:
         return f"round{last}-extension"
-    finalists = cut.advanced
+    # run_final_step takes the round 3 placings, best first: [winner, runner-up]; the runner-up is 2nd by mean (cut.runner_up).
+    finalists = cut.advanced[:1] + ([cut.runner_up] if cut.advanced and cut.runner_up else [])
     if not finalists:
         logger.error(f"Side tournament {tid}: nobody reached the final")
         return "final-empty"
