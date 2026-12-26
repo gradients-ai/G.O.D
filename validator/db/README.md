@@ -25,6 +25,7 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 | `tournament_seed_tasks` | The tasks a boss trains ahead of the round that uses them. |
 | `tournament_images` | The trainer image of each participant's code and Dockerfile variant, per tournament (or prebuild) scope, its build state, and the scope it was reused from. |
 | `quant_tournament_sources`, `quant_task_sources` | Which text tournament and text task each compression tournament and task takes its model from; `source_kind` `affine` marks an Affine task, which has no text task. |
+| `quant_affine_fallbacks` | The Affine slots of compression tournaments that fell back to their normal compression task, and why. |
 | `quant_sku_references` | The uncompressed reference loss per task, hotkey and evaluation GPU type. |
 | `continuous_sft_state`, `continuous_sft_task_chunks` | The position of each continuous-SFT lineage and the position each task was created with. |
 | `affine_grpo_task_builds` | The Affine build each Affine GRPO task was created from, and whether it was stale. |

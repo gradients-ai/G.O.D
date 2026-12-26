@@ -1,6 +1,6 @@
 """SQL for quant_tournament_sources and quant_task_sources: which text tournament feeds a quant tournament, and which text
 seed task and boss model each quant task came from, or that it is an Affine task with no text seed (see
-validator/tournament/quant_sources.py)."""
+validator/tournament/quant_sources.py); and quant_affine_fallbacks: the Affine slots that fell back to their normal task."""
 
 from uuid import UUID
 
@@ -255,3 +255,35 @@ async def repoint_quant_task_source(quant_task_id: UUID | str, new_source_task_i
             UUID(str(quant_task_id)),
             UUID(str(new_source_task_id)),
         )
+
+
+async def record_affine_fallback(quant_tournament_id: str, slot: QuantSourceSlot, reason: str, psql_db: PSQLDB) -> None:
+    """Record that the quant tournament's Affine slot fell back to its normal compression task (the first reason stays)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            INSERT INTO {cst.QUANT_AFFINE_FALLBACKS_TABLE} ({cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT},
+                {cst.QUANT_AFFINE_FALLBACK_REASON})
+            VALUES ($1, $2, $3)
+            ON CONFLICT ({cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}) DO NOTHING
+            """,
+            quant_tournament_id,
+            slot.value,
+            reason,
+        )
+
+
+async def affine_slot_fell_back(quant_tournament_id: str, slot: QuantSourceSlot, psql_db: PSQLDB) -> bool:
+    """Whether the quant tournament's Affine slot fell back to its normal compression task (record_affine_fallback)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        found = await connection.fetchval(
+            f"""
+            SELECT 1 FROM {cst.QUANT_AFFINE_FALLBACKS_TABLE}
+            WHERE {cst.QUANT_TOURNAMENT_ID} = $1 AND {cst.QUANT_SOURCE_SLOT} = $2
+            """,
+            quant_tournament_id,
+            slot.value,
+        )
+    return found is not None

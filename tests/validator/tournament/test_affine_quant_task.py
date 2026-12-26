@@ -27,6 +27,7 @@ from tests.validator.tournament.test_quant_text_linkage import qw  # noqa: F401 
 from tests.validator.tournament.test_seed_tasks import env  # noqa: F401  (fixture)
 from validator.db.sql import affine_grpo as affine_grpo_sql
 from validator.db.sql import quant_sources as sources_sql
+from validator.db.sql import tournament_seeds as seeds_sql
 from validator.tasks.datasets.constants import HF_MODEL_INFO_TIMEOUT_SECONDS
 from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import is_affine_quant_task
@@ -48,6 +49,7 @@ from validator.tournament.models import SeedStatus
 pytestmark = pytest.mark.usefixtures("affine_slot_on")
 
 MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261226120000_quant_task_sources_affine.sql"
+FALLBACK_MIGRATION = MIGRATION.parent / "20261226130000_quant_affine_fallbacks.sql"
 AFTER = datetime(2027, 1, 4, 10, 0, tzinfo=timezone.utc)
 KING_REPO = t_cst.AFFINE_QUANT_MODEL_REPO
 NEWER_KING_REPO = "gradients-io-tournaments/affine-i-9b-text-newer"
@@ -435,26 +437,90 @@ class TestFallbackWhenTheAffineTaskCannotBeCreated:
         assert not is_affine_quant_task(task) and task.task_id in qw.registered
         assert qw.sources.live(QUANT_TID, unavailable.slot).source_kind == QuantSourceKind.TEXT_SEED
 
+    async def test_the_fallback_holds_when_its_normal_task_is_discarded_before_its_seed_row(
+        self,
+        qw,  # noqa: F811
+        unavailable,
+        monkeypatch,
+    ):
+        """The normal task of a fallback whose seed row cannot be written is deleted with its source row; the recorded
+        fallback still keeps the slot normal, so the retry is the normal task even with Affine back."""
+        _past_the_fallback()
+        draw = lambda: seed_tasks._acquire_compression_task(unavailable.role, QUANT_TID, 1, None, qw.config)  # noqa: E731
+        await _failed_draws(draw, t_cst.AFFINE_QUANT_FALLBACK_MIN_FAILURES - 1)
+        real_insert = seeds_sql.insert_seed_task
+
+        async def failing_insert(seed, db):
+            if seed.role == unavailable.role:
+                raise ConnectionError("db down")
+            return await real_insert(seed, db)
+
+        monkeypatch.setattr(seeds_sql, "insert_seed_task", failing_insert)
+        seeds = await qw.create_seeds()
+        assert unavailable.role not in seeds and qw.sources.live(QUANT_TID, unavailable.slot) is None
+        assert not any(row.slot == unavailable.slot for row in qw.sources.sources)
+        assert qw.sources.affine_fallbacks == {(QUANT_TID, unavailable.slot): seed_tasks.AFFINE_FALLBACK_DRAW_FAILURES}
+        monkeypatch.setattr(seeds_sql, "insert_seed_task", real_insert)
+        monkeypatch.setattr(affine_quant, "affine_quant_model", AsyncMock(return_value=KING_REPO))
+
+        seeds = await qw.create_seeds()
+
+        assert not is_affine_quant_task(qw.env.tasks[seeds[unavailable.role].task_id]) and unavailable.calls == []
+        assert qw.sources.live(QUANT_TID, unavailable.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+
+async def _fail_affine_seed_prep(qw, affine, times: int):  # noqa: F811
+    """The Affine seed fails prep `times` times; returns the last seed row (None once the role is out of replacements)."""
+    seed = (await qw.create_seeds())[affine.role]
+    for _ in range(times):
+        assert is_affine_quant_task(qw.env.tasks[seed.task_id])
+        qw.env.tasks[seed.task_id].status = TaskStatus.PREP_TASK_FAILURE
+        seed = await seed_tasks.replace_seed(seed, "prep failed", qw.config)
+    return seed
 
 
 class TestFallbackWhenAffineTasksKeepFailingPrep:
-    async def test_after_repeated_prep_failures_the_replacement_is_the_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+    async def test_after_the_seeds_attempts_fail_prep_the_round_plays_the_normal_task_without_the_boss(
+        self,
+        qw,  # noqa: F811
+        affine,
+        monkeypatch,
+    ):
+        """Every attempt of the seed (SEED_MAX_REPLACEMENTS + 1) failing prep reaches the fallback count, so the boss round's
+        task for the failed role (_create_boss_round_task_without_boss) is the slot's normal task, not another Affine one."""
         alert = AsyncMock()
         monkeypatch.setattr(seed_tasks, "alert_seed_issue", alert)
-        seeds = await qw.create_seeds()
-        seed = seeds[affine.role]
-        for _ in range(t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES - 1):
-            qw.env.tasks[seed.task_id].status = TaskStatus.PREP_TASK_FAILURE
-            seed = await seed_tasks.replace_seed(seed, "prep failed", qw.config)
-            assert is_affine_quant_task(qw.env.tasks[seed.task_id])
-        qw.env.tasks[seed.task_id].status = TaskStatus.PREP_TASK_FAILURE
+        assert t_cst.SEED_MAX_REPLACEMENTS + 1 == t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES
 
-        seed = await seed_tasks.replace_seed(seed, "prep failed", qw.config)
+        assert await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES) is None
+        task = await task_creator._create_boss_round_task_without_boss(
+            affine.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
+        )
 
-        assert not is_affine_quant_task(qw.env.tasks[seed.task_id])
+        assert not is_affine_quant_task(task) and task.task_id in qw.registered
         assert len(affine.calls) == t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
         assert alert.await_args.args[0].endswith(":affine_prep_fallback")
+        assert qw.sources.affine_fallbacks == {(QUANT_TID, affine.slot): seed_tasks.AFFINE_FALLBACK_PREP_FAILURES}
+
+    async def test_a_seed_replacement_past_the_count_is_the_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+        monkeypatch.setattr(seed_tasks, "alert_seed_issue", AsyncMock())
+        monkeypatch.setattr(t_cst, "AFFINE_QUANT_FALLBACK_PREP_FAILURES", 2)
+
+        seed = await _fail_affine_seed_prep(qw, affine, 2)
+
+        assert not is_affine_quant_task(qw.env.tasks[seed.task_id]) and len(affine.calls) == 2
+        assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+    async def test_fewer_prep_failures_keep_the_affine_task(self, qw, affine, monkeypatch):  # noqa: F811
+        monkeypatch.setattr(seed_tasks, "alert_seed_issue", AsyncMock())
+
+        seed = await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES - 1)
+
+        assert t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES == 3
+        assert is_affine_quant_task(qw.env.tasks[seed.task_id]) and qw.sources.affine_fallbacks == {}
+        seed_tasks.alert_seed_issue.assert_not_awaited()
+
 
 async def _seeds_from_before_the_deploy(qw, monkeypatch) -> dict:  # noqa: F811
     """Seeds created by a validator without the Affine task: the tournament's Affine slot holds its normal task."""
@@ -615,9 +681,40 @@ class TestMigration:
         assert "DROP CONSTRAINT IF EXISTS quant_task_sources_source_kind_check" in flat
         assert "DROP COLUMN IF EXISTS source_kind" in flat
 
-    def test_it_is_the_newest_migration(self):
+    def test_they_are_the_newest_migrations(self):
         names = sorted(p.name for p in MIGRATION.parent.glob("*.sql"))
-        assert names[-1] == MIGRATION.name
+        assert names[-2:] == [MIGRATION.name, FALLBACK_MIGRATION.name]
+
+    def test_the_fallbacks_table_has_one_row_per_tournament_and_slot(self):
+        up, down = FALLBACK_MIGRATION.read_text().split("-- migrate:down")
+        flat = _flat(up)
+        assert "CREATE TABLE IF NOT EXISTS quant_affine_fallbacks" in flat
+        assert "PRIMARY KEY (quant_tournament_id, slot)" in flat
+        check = re.search(r"reason TEXT NOT NULL CHECK \(reason IN \((.*?)\)\)", flat)
+        assert check and set(re.findall(r"'(\w+)'", check.group(1))) == {
+            seed_tasks.AFFINE_FALLBACK_PREP_FAILURES,
+            seed_tasks.AFFINE_FALLBACK_DRAW_FAILURES,
+        }
+        assert "DROP TABLE IF EXISTS quant_affine_fallbacks" in _flat(down)
+
+
+class TestFallbackRecord:
+    async def test_a_fallback_is_inserted_once_per_tournament_and_slot(self):
+        conn = _Conn()
+
+        await sources_sql.record_affine_fallback(QUANT_TID, QuantSourceSlot.BOSS_R3_FIXED, "prep_failures", _Db(conn))
+
+        ((kind, query, args),) = conn.calls
+        assert kind == "execute" and "INSERT INTO quant_affine_fallbacks" in _flat(query)
+        assert "ON CONFLICT (quant_tournament_id, slot) DO NOTHING" in _flat(query)
+        assert args == (QUANT_TID, "boss_r3_fixed", "prep_failures")
+
+    @pytest.mark.parametrize("found, fell_back", [(1, True), (None, False)])
+    async def test_a_slot_fell_back_when_it_has_a_row(self, found, fell_back):
+        conn = _Conn(fetchval=[found])
+
+        assert await sources_sql.affine_slot_fell_back(QUANT_TID, QuantSourceSlot.BOSS_R3_FIXED, _Db(conn)) is fell_back
+        assert conn.calls[0][2] == (QUANT_TID, "boss_r3_fixed")
 
 
 # --------------------------------------------------------------------------------------------- the interface
