@@ -146,13 +146,13 @@ def test_w4a8_fp8_layers_match_their_spec(quant_vllm):
 
 
 def test_right_format_on_an_unexpected_kernel_fails(quant_vllm):
-    marlin = {
+    exllama = {
         "model.layers.0.mlp.down_proj": fake_vllm.quantised(
-            name="CompressedTensorsWNA16", kernel="MarlinLinearKernel", bits=4, group_size=128, symmetric=True
+            name="CompressedTensorsWNA16", kernel="ExllamaLinearKernel", bits=4, group_size=128, symmetric=True
         )
     }
 
-    assert "unexpected kernels" in _mismatch(quant_vllm, marlin, spec=W4A16, expected=MACHETE)
+    assert "unexpected kernels" in _mismatch(quant_vllm, exllama, spec=W4A16, expected=MACHETE)
 
 
 def test_unknown_scheme_is_an_offender_not_a_crash(quant_vllm):
@@ -185,8 +185,8 @@ def test_kernels_are_read_through_public_apply_model(quant_vllm):
 
 def test_launch_formats_map_to_expected_kernels(quant_vllm):
     assert {f: quant_vllm.expected_kernels_for(f.spec()) for f in QuantFormat} == {
-        QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
-        QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
+        QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
+        QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel", "HummingLinearKernel"}),
         QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
         QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
         QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
@@ -202,9 +202,7 @@ def test_every_quant_format_has_an_expected_kernel(quant_vllm):
 
 
 def test_honest_w2a16_layers_pass(quant_vllm):
-    w2 = fake_vllm.quantised(
-        name="CompressedTensorsWNA16", kernel="HummingLinearKernel", bits=2, group_size=64, symmetric=False
-    )
+    w2 = fake_vllm.quantised(name="CompressedTensorsWNA16", kernel="HummingLinearKernel", bits=2, group_size=64, symmetric=False)
     modules = _model(**{name: w2 for name in _model() if name != "lm_head"})
 
     assert quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), W2A16, HUMMING)
@@ -246,9 +244,7 @@ def _mixed_model(**overrides):
 
 
 def test_mixed_layers_loaded_as_configured_pass(quant_vllm):
-    kernels = quant_vllm.checked_kernel_classes(
-        fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: DOWN_IN_4
-    )
+    kernels = quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: DOWN_IN_4)
 
     assert kernels["model.layers.0.mlp.down_proj"] == "MacheteLinearKernel"
     assert kernels["model.layers.0.self_attn.qkv_proj"] == "HummingLinearKernel"
@@ -505,3 +501,31 @@ def test_every_launch_format_passes_on_humming_and_rejects_a_neighbour(quant_vll
     for neighbour in (layer(symmetric=not spec.symmetric), layer(group_size=spec.group_size * 2)):
         mutated = {**modules, "model.layers.0.mlp.down_proj": neighbour}
         assert "1 of 8" in _mismatch(quant_vllm, mutated, spec=spec, expected=HUMMING)
+
+
+def test_linear_attention_conv1d_is_not_checked(quant_vllm):
+    # Gated DeltaNet blocks (Affine / Qwen3.5 hybrid): vLLM loads the short conv as a Linear layer, left bf16.
+    model = _model(**{"model.layers.0.linear_attn.conv1d": fake_vllm.unquantised()})
+
+    layers = quant_vllm.collect_linear_layers(fake_vllm.FakeLLM(model))
+
+    assert "model.layers.0.linear_attn.conv1d" not in layers
+    quant_vllm.assert_layers_match(layers, W3A16, HUMMING)
+
+
+def test_an_unquantised_projection_still_fails(quant_vllm):
+    model = _model(**{"model.layers.0.linear_attn.in_proj_qkvz": fake_vllm.unquantised()})
+
+    with pytest.raises(QuantKernelMismatch, match="1 of 9 linear layers"):
+        quant_vllm.assert_layers_match(quant_vllm.collect_linear_layers(fake_vllm.FakeLLM(model)), W3A16, HUMMING)
+
+
+def test_gated_deltanet_fused_layers_unfuse_to_their_checkpoint_shards(quant_vllm):
+    assert quant_vllm.unfused_names("m.layers.0.linear_attn.in_proj_qkvz") == [
+        "m.layers.0.linear_attn.in_proj_qkv",
+        "m.layers.0.linear_attn.in_proj_z",
+    ]
+    assert quant_vllm.unfused_names("m.layers.0.linear_attn.in_proj_ba") == [
+        "m.layers.0.linear_attn.in_proj_b",
+        "m.layers.0.linear_attn.in_proj_a",
+    ]

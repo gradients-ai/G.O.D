@@ -41,11 +41,18 @@ ENV VLLM_ENABLE_V1_MULTIPROCESSING=0 \
     HUMMING_TMP_DIR=/opt/humming-tmp \
     LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/nvidia/cu13/lib:${LD_LIBRARY_PATH}
 
-# Catch dependency skew at build time, before a deployment spends GPU time discovering it.
+# Catch dependency skew at build time, before a deployment spends GPU time discovering it. quant_mlx_decode is the MLX
+# decode (torch + safetensors), imported only when an MLX repo is scored.
 RUN python -c "import vllm, humming.tune; \
 assert vllm.__version__ == '0.31.0', vllm.__version__; \
 assert hasattr(humming.tune, '_get_heuristics_config'), 'stream-K patch target missing'; \
-import validator.evaluation.quant_vllm, validator.evaluation.evaluators.single_quant"
+import validator.evaluation.quant_vllm, validator.evaluation.evaluators.single_quant; \
+import validator.evaluation.quant_mlx_decode; \
+import math_verify, validator.evaluation.evaluators.quant_grade, validator.evaluation.evaluators.single_quant_grade, \
+validator.evaluation.evaluators.quant_grade_shard"
+# Grade mode grades with the math answer reward function: a known pair must grade 1.0, so a broken math-verify fails the build.
+RUN python -c "from validator.tasks.rewards.math_answer import math_boxed_answer_reward as f; \
+assert f(['so \\\\boxed{4}'], extra_data=[{'answer': '4'}]) == [1.0]"
 # compressed-tensors is exactly vLLM's pin, and vLLM allocates the dense packed layout the structural
 # pre-check (quant_structure.packed_layout) accepts, for every launch format. CPU only.
 RUN python ops/docker/scripts/check_quant_packed_layout.py
@@ -58,5 +65,6 @@ ENV ORIGINAL_MODEL=""
 ENV DATASET_URL=""
 ENV QUANT_SPEC=""
 ENV QUANT_FORMAT=""
+ENV QUANT_GRADE_MODE=""
 
 RUN mkdir /aplp

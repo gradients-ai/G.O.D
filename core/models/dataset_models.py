@@ -26,6 +26,16 @@ class InstructTextDatasetType(BaseModel):
     field: str | None = None
 
 
+def is_raw_text(dataset_type: object) -> bool:
+    """The raw-text (completion) convention: an instruct type that names a text column in `field_instruction` and no
+    output column. core/training_config turns it into axolotl's `completion` type on that column."""
+    return (
+        isinstance(dataset_type, InstructTextDatasetType)
+        and bool(dataset_type.field_instruction)
+        and not dataset_type.field_output
+    )
+
+
 class GrpoDatasetType(BaseModel):
     field_prompt: str | None = None
     reward_functions: list[RewardFunction] | None = Field(default_factory=list)

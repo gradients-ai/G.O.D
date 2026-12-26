@@ -2,6 +2,7 @@ from core.constants.datasets import GRPO_DEFAULT_FIELD_PROMPT
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantEvalSku
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantKind
 
 
 DIFFUSION_TEXT_GUIDED_EVAL_WEIGHT = 0.5
@@ -101,6 +102,18 @@ GRPO_EVAL_STOP_GRACE_SECONDS = 30
 # Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS and GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
 # (checked by a test): pod start, the dataset download and self-test before, grading and writing the result after.
 GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1500
+# The generation time limit of an Affine compression task's evaluation (the quant evaluator's grade mode,
+# evaluators/quant_grade.py), 4 h instead of GRPO_EVAL_GENERATION_TIMEOUT_SECONDS: a quantised model generates more
+# slowly than bf16 (measured on 2x H100 SXM, Affine king r000303, 500 prompts x 4 at the 32k cap: bf16 11,110 s, W4A16
+# 12,623 s with 171 of 2000 samples cut at 12,600 s), and a sample cut by the limit scores 0.
+AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS = 14400
+# The backend limit (Runpod max_duration, Basilica timeout) of an Affine compression task's evaluation: its generation
+# limit, kill grace and margin, as the 4 h limits are for every other evaluation (checked by a test).
+AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS = (
+    AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS
+    + GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+    + GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS
+)
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
 # Share of the self-test rows whose own gold answer, boxed, may fail to grade 1.0 before the evaluation stops. A broken
@@ -205,10 +218,13 @@ QUANT_FAILURE_REASON_MAX_CHARS = 350
 # A repo's config.json over this size is not parsed (an honest one is a few KB; a huge one is a memory and disk
 # attack on the shared eval container, so it is a scored fail before json.loads sees it).
 QUANT_CONFIG_MAX_BYTES = 1 << 20
-# vLLM 0.31.0 kernel classes each fixed-track format must load through on H100.
+# vLLM 0.31.0 kernel classes each fixed-track format must load through on H100. W4A16 runs Machete, except layers whose
+# shape Machete does not take, which vLLM gives to Marlin (the Affine model's linear-attention in_proj_ba, 64 outputs;
+# measured on H100, 20 Dec): the same 4-bit pair mixed precision allows. W4A8 runs CUTLASS, and vLLM gives the same
+# in_proj_ba layers to Humming (measured on H100, 21 Dec).
 QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
-    QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
-    QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
+    QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
+    QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel", "HummingLinearKernel"}),
     QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
     QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
@@ -228,7 +244,25 @@ QUANT_MIXED_EXPECTED_KERNEL_CLASSES: dict[int, frozenset[str]] = {
 QUANT_FUSED_LINEAR_SHARDS: dict[str, tuple[str, ...]] = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
     "gate_up_proj": ("gate_proj", "up_proj"),
+    # Qwen3.5 Gated DeltaNet (the Affine model): vLLM 0.31.0 qwen3_5.py packed_modules_mapping.
+    "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
+    "in_proj_ba": ("in_proj_b", "in_proj_a"),
 }
+# Modules vLLM builds as Linear layers that checkpoints store as something else and no quantiser targets: the causal
+# short convolution of linear-attention (Gated DeltaNet) blocks, stored as a Conv1d weight [channels, 1, kernel]. They
+# stay bf16 and are left out of the fixed and mixed layer checks (the Affine model has 24 of them).
+QUANT_UNQUANTISABLE_LINEAR_LEAVES: frozenset[str] = frozenset({"conv1d"})
+# ---- MLX (quant_mlx.py, quant_mlx_decode.py) ----
+# Kinds whose upload vLLM cannot load: the evaluator checks the upload's layout, decodes it to a bf16 model dir and scores
+# that like any bf16 model (no compressed-tensors config or kernel check). A new such kind adds itself here and its
+# decoder to evaluators/quant.py LOCAL_DECODERS.
+QUANT_DECODED_KINDS: frozenset[QuantKind] = frozenset({QuantKind.MLX})
+# The decoded bf16 model is written in shards of at most this many bytes.
+QUANT_MLX_DECODED_SHARD_BYTES = 4 << 30
+# An MLX upload's safetensors files may hold at most the base stored bf16 times this, plus the slack (headers): every
+# format is smaller, so more is padding the evaluator would download for nothing.
+QUANT_MLX_UPLOAD_BYTES_HEADROOM = 1.05
+QUANT_MLX_UPLOAD_BYTES_SLACK = 64 << 20
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
 QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {
@@ -303,6 +337,7 @@ def __getattr__(name: str):
         return hf_container_env(enable_hf_transfer=False)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 # Eval-deployment reconciler: a live Basilica deployment with no backing eval row, or an
 # active eval row whose deployment is gone, must be older/staler than this grace window
 # before the reconciler acts on it. Protects the brief reserve -> deploy -> persist window
@@ -318,7 +353,25 @@ EVAL_ORPHAN_GRACE_SECONDS = 7200
 EVAL_GHOST_GRACE_SECONDS = 240
 
 EVAL_RUNPOD_ORPHAN_GRACE_SECONDS = 2100
+# Deployment name prefix of a reference-only Affine compression measurement (the quant reference pre-pass in grade
+# mode). It runs with no evaluations row behind it and for hours, so the reconciler gives a deployment with this prefix
+# EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS instead of the usual orphan grace. It starts with the Basilica and Runpod eval
+# prefixes, so it is still listed as validator-owned and reaped once older than that.
+EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX = "god-eval-ref-"
+# A measurement's deployments are named EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX + the first
+# EVAL_LONG_REFERENCE_TASK_ID_CHARS hex characters of its task id + "-" (long_reference_name_prefix), so a restarted
+# pre-pass can find and stop a measurement of the same task left running by the process before it.
+EVAL_LONG_REFERENCE_TASK_ID_CHARS = 12
+# The longest such a measurement can live: the ready wait and start-up margin of a Runpod pod plus its backend limit.
+EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS = AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS + EVAL_RUNPOD_ORPHAN_GRACE_SECONDS
 # Runpod's hard limit on one eval pod's life (its max_duration): a pod whose evaluator hangs is stopped and billed no
 # further. 4 h covers the longest evaluation, a GRPO absolute one (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, its kill grace and its
 # margin, checked by a test).
 EVAL_RUNPOD_MAX_DURATION_SECONDS = 14400
+
+
+def long_reference_name_prefix(task_id) -> str:
+    """The deployment name prefix of a graded reference measurement of task_id (see EVAL_LONG_REFERENCE_TASK_ID_CHARS)."""
+    if task_id is None:
+        return EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX
+    return f"{EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX}{task_id.hex[:EVAL_LONG_REFERENCE_TASK_ID_CHARS]}-"

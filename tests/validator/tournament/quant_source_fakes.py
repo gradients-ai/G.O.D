@@ -1,5 +1,6 @@
-"""In-memory stand-in for validator.db.sql.quant_sources, with the constraints the tables have: one text tournament feeds at most
-one quant tournament, and a (quant tournament, slot) has at most one live (not superseded) task."""
+"""In-memory stand-in for validator.db.sql.quant_sources (the Affine fallbacks included), with the constraints the tables
+have: one text tournament feeds at most one quant tournament, and a (quant tournament, slot) has at most one live (not
+superseded) task."""
 
 from uuid import UUID
 
@@ -16,6 +17,7 @@ class FakeQuantSourceStore:
         self.bindings: dict[str, QuantTournamentSource] = {}
         self.sources: list[QuantTaskSource] = []
         self.deleted: list[UUID] = []
+        self.affine_fallbacks: dict[tuple[str, QuantSourceSlot], str] = {}
 
     def install(self, monkeypatch) -> "FakeQuantSourceStore":
         for name in (
@@ -29,6 +31,8 @@ class FakeQuantSourceStore:
             "set_quant_task_source_model",
             "mark_quant_task_source_superseded",
             "repoint_quant_task_source",
+            "record_affine_fallback",
+            "affine_slot_fell_back",
         ):
             monkeypatch.setattr(quant_sources_sql, name, getattr(self, name))
         monkeypatch.setattr(task_sql, "delete_task", self.delete_task)
@@ -98,3 +102,9 @@ class FakeQuantSourceStore:
         row = await self.get_quant_task_source(quant_task_id, _db)
         if row is not None and row.source_model_repo is None:
             row.source_task_id = UUID(str(new_source_task_id))
+
+    async def record_affine_fallback(self, quant_tournament_id, slot, reason, _db):
+        self.affine_fallbacks.setdefault((quant_tournament_id, slot), reason)
+
+    async def affine_slot_fell_back(self, quant_tournament_id, slot, _db):
+        return (quant_tournament_id, slot) in self.affine_fallbacks

@@ -264,7 +264,7 @@ async def run_evaluation_basilica_quant(
     dataset: str,
     models: list[str],
     original_model: str,
-    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
+    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType | GrpoDatasetType,
     file_format: FileFormat,
     num_gpus: int,
     quant_spec: QuantTaskSpec | None,
@@ -294,9 +294,21 @@ async def run_evaluation_basilica_quant(
     own-model task, the common one otherwise) and cached_references repo -> {reference_key: loss} already
     measured for that reference: a deployment whose SKU is missing scores its reference too, and it comes back
     as that repo's result.quant_reference.
+
+    A GrpoDatasetType (an Affine compression task, tasks.models.is_affine_quant_task) runs the evaluator in grade mode
+    (QUANT_GRADE_MODE, evaluators/quant_grade.py): each repo is scored on graded generations, eval_loss = 1 - pass rate,
+    on GRPO_EVAL_GPU_COUNT GPUs whatever num_gpus says (one engine per GPU), always on an H100 SKU (a reference-only run
+    too: the generation time limit is sized on H100), with no calibration set, and with the backend limit
+    AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS (its 4 h generation limit plus kill grace and margin).
     """
+    grade_mode = isinstance(dataset_type, GrpoDatasetType)
     if calibration_dataset and not reference_only:
         raise ValueError("a calibration dataset is only scored on a reference-only run")
+    if calibration_dataset and grade_mode:
+        raise ValueError("a calibration dataset is not scored in grade mode (an Affine compression task)")
+    if grade_mode and num_gpus != vcst.GRPO_EVAL_GPU_COUNT:
+        logger.warning(f"Quant grade mode runs on {vcst.GRPO_EVAL_GPU_COUNT} GPUs, not the {num_gpus} asked for")
+        num_gpus = vcst.GRPO_EVAL_GPU_COUNT
     deployment_ids_by_repo, repo_to_hotkey = await _db_read_with_retry(
         lambda: load_eval_pair_state_for_models(task_id, psql_db, models),
         "load_eval_pair_state_for_models",
@@ -314,6 +326,9 @@ async def run_evaluation_basilica_quant(
     }
     if reference_only:
         base_env[docker_cst.QUANT_REFERENCE_ONLY_ENV] = "1"
+    if grade_mode:
+        base_env[docker_cst.QUANT_GRADE_MODE_ENV] = "1"
+        base_env[docker_cst.GRPO_EVAL_SEED_KEY_ENV] = str(task_id) if task_id is not None else ""
     if calibration_dataset:
         base_env[docker_cst.QUANT_CALIBRATION_DATASET_URL_ENV] = calibration_dataset
     if quant_spec is not None:
@@ -342,9 +357,11 @@ async def run_evaluation_basilica_quant(
         source=create_basilica_eval_runner_source(command, CONTAINER_EVAL_RESULTS_PATH),
         build_env_for_repo=build_env_for_repo,
         gpu_count=max(1, num_gpus),
-        gpu_models=vcst.QUANT_REFERENCE_GPU_MODELS if reference_only else vcst.QUANT_EVAL_GPU_MODELS,
+        gpu_models=vcst.QUANT_REFERENCE_GPU_MODELS if reference_only and not grade_mode else vcst.QUANT_EVAL_GPU_MODELS,
         runpod_instance_types=(
-            vcst.QUANT_REFERENCE_RUNPOD_INSTANCE_TYPES if reference_only else vcst.QUANT_EVAL_RUNPOD_INSTANCE_TYPES
+            vcst.QUANT_REFERENCE_RUNPOD_INSTANCE_TYPES
+            if reference_only and not grade_mode
+            else vcst.QUANT_EVAL_RUNPOD_INSTANCE_TYPES
         ),
         min_gpu_memory_gb=vcst.BASILICA_SGLANG_MIN_GPU_MEMORY_GB,
         storage=False,
@@ -356,6 +373,10 @@ async def run_evaluation_basilica_quant(
         persist_deployment_ids=True,
         reserve_deployment_id=True,
         requeue_infra_errors=True,
+        max_duration_seconds=vcst.AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS if grade_mode else None,
+        # A graded reference has no evaluations row behind it and runs for hours: its prefix gets the reconciler's long
+        # orphan grace, and names its task so a restarted pre-pass can stop a run it no longer owns.
+        deployment_name_prefix=vcst.long_reference_name_prefix(task_id) if reference_only and grade_mode else None,
     )
 
     references = {repo: _pop_quant_reference(repo, raw, reference_models.get(repo)) for repo, raw in repo_results.items()}

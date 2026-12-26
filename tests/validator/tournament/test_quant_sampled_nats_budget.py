@@ -25,13 +25,15 @@ from validator.tasks.models import nats_penalty_for_budget
 from validator.tasks.synthetics import scheduler
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import QuantSourceSlot
-from validator.tournament.quant_nats_budget import FREEFORM_BUDGET_SLOTS
+from validator.tournament.quant_kind_draw import quant_slot_draw
 from validator.tournament.quant_nats_budget import slot_nats_budget
 from validator.tournament.quant_nats_budget import zero_budget_slot
 
 
 GPU = QuantEvalGpu(name="NVIDIA H100 80GB HBM3", sm_count=132, sku="H100 SXM")
 TOURNAMENT_IDS = [f"tourn_{i:04d}" for i in range(400)]
+# A set of free slots as a kind draw might give them (quant_kind_draw passes the slots it made free).
+FREE_SLOTS = (QuantSourceSlot.R3, QuantSourceSlot.BOSS_R2_FREEFORM, QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM)
 
 
 def _nats_task(budget: float) -> QuantFreeformRawTask:
@@ -103,33 +105,25 @@ class TestZeroBudgetScoring:
 
 
 class TestDraw:
-    def test_the_freeform_slots_are_the_three_created_ones(self) -> None:
-        assert set(FREEFORM_BUDGET_SLOTS) == {
-            QuantSourceSlot.R3,
-            QuantSourceSlot.BOSS_R2_FREEFORM,
-            QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
-        }
-        assert all(QUANT_SLOT_SPECS[slot].task_type == TaskType.QUANTFREEFORMTASK for slot in FREEFORM_BUDGET_SLOTS)
-
     @pytest.mark.parametrize("tournament_id", TOURNAMENT_IDS)
     def test_every_tournament_has_a_zero_and_only_listed_budgets(self, tournament_id) -> None:
-        budgets = {slot: slot_nats_budget(tournament_id, slot) for slot in FREEFORM_BUDGET_SLOTS}
-        assert budgets[zero_budget_slot(tournament_id)] == 0.0
+        budgets = {slot: slot_nats_budget(tournament_id, slot, FREE_SLOTS) for slot in FREE_SLOTS}
+        assert budgets[zero_budget_slot(tournament_id, FREE_SLOTS)] == 0.0
         assert set(budgets.values()) <= set(QUANT_NATS_BUDGET_CHOICES)
 
     def test_the_draw_is_stable(self) -> None:
-        first = [slot_nats_budget(tid, slot) for tid in TOURNAMENT_IDS for slot in FREEFORM_BUDGET_SLOTS]
-        again = [slot_nats_budget(tid, slot) for tid in TOURNAMENT_IDS for slot in FREEFORM_BUDGET_SLOTS]
+        first = [slot_nats_budget(tid, slot, FREE_SLOTS) for tid in TOURNAMENT_IDS for slot in FREE_SLOTS]
+        again = [slot_nats_budget(tid, slot, FREE_SLOTS) for tid in TOURNAMENT_IDS for slot in FREE_SLOTS]
         assert first == again
 
     def test_the_zero_moves_between_slots_and_every_budget_is_drawn(self) -> None:
-        assert {zero_budget_slot(tid) for tid in TOURNAMENT_IDS} == set(FREEFORM_BUDGET_SLOTS)
-        drawn = {slot_nats_budget(tid, slot) for tid in TOURNAMENT_IDS for slot in FREEFORM_BUDGET_SLOTS}
+        assert {zero_budget_slot(tid, FREE_SLOTS) for tid in TOURNAMENT_IDS} == set(FREE_SLOTS)
+        drawn = {slot_nats_budget(tid, slot, FREE_SLOTS) for tid in TOURNAMENT_IDS for slot in FREE_SLOTS}
         assert drawn == set(QUANT_NATS_BUDGET_CHOICES)
 
-    @pytest.mark.parametrize("slot", [s for s in QuantSourceSlot if s not in FREEFORM_BUDGET_SLOTS])
+    @pytest.mark.parametrize("slot", [s for s in QuantSourceSlot if s not in FREE_SLOTS])
     def test_a_non_freeform_slot_has_no_budget(self, slot) -> None:
-        assert slot_nats_budget("tourn_0001", slot) is None
+        assert slot_nats_budget("tourn_0001", slot, FREE_SLOTS) is None
 
 
 def _instruct_task() -> InstructTextRawTask:
@@ -228,8 +222,9 @@ class TestTournamentPaths:
         monkeypatch.setattr(seed_tasks.task_sql, "get_task", AsyncMock(return_value=upstream))
         text_seed = SimpleNamespace(task_id=upstream.task_id, role=QUANT_SLOT_SPECS[QuantSourceSlot.R1].text_role)
         role = QUANT_SLOT_SPECS[QuantSourceSlot.R1].quant_seed_role
-        await seed_tasks.draw_compression_task(role, "tourn_0007", text_seed, MagicMock())
-        assert calls == [slot_nats_budget("tourn_0007", QuantSourceSlot.R1)]
+        await seed_tasks.draw_compression_task(role, "tourn_0028", text_seed, MagicMock())
+        # tourn_0028 drew round 1 free with a non-zero budget.
+        assert calls == [quant_slot_draw("tourn_0028", QuantSourceSlot.R1).nats_budget] and calls[0]
 
     async def test_the_continuous_compression_seed_takes_its_slot_budget(self, monkeypatch) -> None:
         from validator.tasks.models import ChatRawTask
@@ -248,8 +243,9 @@ class TestTournamentPaths:
         monkeypatch.setattr(seed_tasks, "get_continuous_sft_task_chunk", AsyncMock(return_value=SimpleNamespace(train_index=3)))
         slot = QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM
         text_seed = SimpleNamespace(task_id=upstream.task_id, role=QUANT_SLOT_SPECS[slot].text_role)
-        await seed_tasks.draw_compression_task(QUANT_SLOT_SPECS[slot].quant_seed_role, "tourn_0007", text_seed, MagicMock())
-        assert calls == [slot_nats_budget("tourn_0007", slot)]
+        await seed_tasks.draw_compression_task(QUANT_SLOT_SPECS[slot].quant_seed_role, "tourn_0005", text_seed, MagicMock())
+        # tourn_0005 drew this slot free with a non-zero budget.
+        assert calls == [quant_slot_draw("tourn_0005", slot).nats_budget] and calls[0]
 
     async def test_the_round_task_without_its_seed_takes_the_slot_budget(self, monkeypatch) -> None:
         from validator.tournament import task_creator
@@ -275,16 +271,16 @@ class TestTournamentPaths:
             AsyncMock(return_value=SimpleNamespace(quant_task_id=created_id)),
         )
         monkeypatch.setattr(task_creator.tournament_sql, "get_tournament_task_by_task_id", AsyncMock(return_value=MagicMock()))
-        round_data = SimpleNamespace(round_id="tourn_0007_round_001", round_number=1)
-        await task_creator._create_round_task_without_boss(round_data, "tourn_0007", MagicMock())
-        assert calls == [slot_nats_budget("tourn_0007", QuantSourceSlot.R1)]
+        round_data = SimpleNamespace(round_id="tourn_0028_round_001", round_number=1)
+        await task_creator._create_round_task_without_boss(round_data, "tourn_0028", MagicMock())
+        assert calls == [quant_slot_draw("tourn_0028", QuantSourceSlot.R1).nats_budget] and calls[0]
 
 
 class TestFablePoints:
     def test_known_draws_never_move(self) -> None:
         # Pinned: a change here moves the budget of tasks in running tournaments.
-        assert [slot_nats_budget("tourn_a", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.0, 0.05, 0.05]
-        assert [slot_nats_budget("tourn_b", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.02, 0.03, 0.0]
+        assert [slot_nats_budget("tourn_a", slot, FREE_SLOTS) for slot in FREE_SLOTS] == [0.0, 0.05, 0.05]
+        assert [slot_nats_budget("tourn_b", slot, FREE_SLOTS) for slot in FREE_SLOTS] == [0.02, 0.03, 0.0]
 
     def test_zero_budget_penalty_inside_the_cap(self) -> None:
         policy = freeform_penalty_policy(_nats_task(0.0))

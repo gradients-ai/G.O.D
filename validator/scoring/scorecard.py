@@ -90,8 +90,9 @@ def build_quant_scorecard(
     )
     ln_penalty = row.freeform_penalty
     effective_bytes = _effective_bytes(total_bytes, ln_penalty)
-    has_loss = _usable(row.test_loss) and _usable(reference_loss) and reference_loss > 0
-    ratio = row.test_loss / reference_loss if has_loss else None
+    has_loss = _usable(row.test_loss) and _usable(reference_loss) and reference_loss >= 0
+    # A reference of 0 (an Affine bf16 model that passes every prompt) has an excess but no ratio.
+    ratio = row.test_loss / reference_loss if has_loss and reference_loss > 0 else None
     excess_nats = row.test_loss - reference_loss if has_loss else None
 
     release = None

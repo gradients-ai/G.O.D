@@ -20,6 +20,7 @@ from core.logging import get_logger
 from core.logging import redact_url_queries
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import FileFormat
+from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.image_models import ImageModelType
 from core.models.model_prep_models import AugmentationConfig
@@ -31,7 +32,6 @@ from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantHoursBreakdown
-from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import QuantWorkload
@@ -54,6 +54,7 @@ from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
+from validator.tasks import general_corpus
 from validator.tasks.datasets.affine_grpo_data import BUILD_GONE_STATUS_CODES
 from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
@@ -70,6 +71,7 @@ from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import QuantPreppedSplit
 from validator.tasks.models import RawTask
+from validator.tasks.models import is_affine_quant_task
 from validator.tasks.models import nats_penalty_for_budget
 from validator.tasks.models import quant_draws_nats_budget
 from validator.tasks.models import quant_penalty_unit_for
@@ -493,16 +495,20 @@ def quant_training_hours(task_type: TaskType, model_params_count: int, boss: boo
 
 
 def quant_hours_after_prep(task, baseline_stats, boss: bool) -> float:
-    """Post-prep hours of a quant task from its own stats; the task's current hours when the stats are unusable."""
+    """Post-prep hours of a quant task from its own stats; the task's current hours when the stats are unusable, and always
+    on an Affine compression task (the flat boss-round budget it was created with: its stats are of rollout rows)."""
+    if is_affine_quant_task(task):
+        return task.hours_to_complete
     params = task.model_params_count or get_model_num_params(task.model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
     if not _has_usable_quant_stats(baseline_stats):
         return task.hours_to_complete
     return quant_training_hours(task.task_type, int(params), boss, baseline_stats)
 
 
-def _quant_creation_hours(task_type: TaskType, model_id: str, boss: bool) -> float:
-    """Hours at creation: the flat role budget for the model's size (prep resizes from the task's own stats)."""
-    params = get_model_num_params(model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
+def _quant_creation_hours(task_type: TaskType, model_id: str, boss: bool, model_params_count: int | None = None) -> float:
+    """Hours at creation: the flat role budget for the model's size (prep resizes from the task's own stats). A known
+    size (model_params_count) is used as is; otherwise the hub is asked."""
+    params = model_params_count or get_model_num_params(model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
     return quant_flat_hours(task_type, int(params), boss)
 
 
@@ -789,8 +795,36 @@ _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
 _AFFINE_GRPO_HOLD_LAST_ALERTED: dict[tuple[int | None, str], datetime] = {}
 
 
-def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime, pinned: bool = False) -> float:
+async def _fetch_affine_grpo_build(config: Config) -> tuple[AffineGrpoBuild, bool]:
+    """The Affine GRPO build tasks are made from, and whether it is pinned: AFFINE_GRPO_PINNED_BUILD_ID when set (ValueError
+    when the content service no longer has it or answers another build), else the content service's current build."""
+    pinned_build_id = synth_cst.AFFINE_GRPO_PINNED_BUILD_ID
+    params = {"build_id": pinned_build_id} if pinned_build_id is not None else None
+    try:
+        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair, params=params)
+    except httpx.HTTPStatusError as e:
+        if pinned_build_id is not None and e.response.status_code in BUILD_GONE_STATUS_CODES:
+            raise ValueError(
+                f"pinned Affine GRPO build {pinned_build_id} is gone from the content service "
+                f"(HTTP {e.response.status_code}); restore it there or change AFFINE_GRPO_PINNED_BUILD_ID"
+            ) from None
+        raise
+    build = parse_affine_grpo_build(response)
+    if pinned_build_id is not None and build.build_id != pinned_build_id:
+        raise ValueError(f"the content service answered build {build.build_id} for pinned Affine GRPO build {pinned_build_id}")
+    return build, pinned_build_id is not None
+
+
+def _check_affine_grpo_build(
+    build: AffineGrpoBuild,
+    now: datetime,
+    min_test_rows: int = synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS,
+    pinned: bool = False,
+) -> float:
     """The build's check age in hours, or ValueError for a build too stale or too small to make a task from.
+
+    min_test_rows is the eligible test pool the task needs: AFFINE_GRPO_MIN_TEST_PROMPTS for the Affine GRPO task,
+    AFFINE_QUANT_MIN_TEST_PROMPTS (test and calibration) for an Affine compression task.
 
     The check age is from checked_at, the last time the content service confirmed the build as the newest possible. Its
     built_at is not checked: the service rebuilds only when Affine publishes something newer, so a current build can be
@@ -806,10 +840,10 @@ def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime, pinned: bool
             f"over the {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS}-day limit"
         )
     report = build.report
-    if report.test_rows < synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS:
+    if report.test_rows < min_test_rows:
         raise ValueError(
             f"Affine GRPO build {build.build_id} has {report.test_rows} eligible test prompts, "
-            f"under the floor of {synth_cst.AFFINE_GRPO_MIN_TEST_PROMPTS}"
+            f"under the floor of {min_test_rows}"
         )
     if report.prompts_mixed_rewards < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
         raise ValueError(
@@ -945,23 +979,7 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
     try:
-        pinned_build_id = synth_cst.AFFINE_GRPO_PINNED_BUILD_ID
-        params = {"build_id": pinned_build_id} if pinned_build_id is not None else None
-        try:
-            response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair, params=params)
-        except httpx.HTTPStatusError as e:
-            if pinned_build_id is not None and e.response.status_code in BUILD_GONE_STATUS_CODES:
-                raise ValueError(
-                    f"pinned Affine GRPO build {pinned_build_id} is gone from the content service "
-                    f"(HTTP {e.response.status_code}); restore it there or change AFFINE_GRPO_PINNED_BUILD_ID"
-                ) from None
-            raise
-        build = parse_affine_grpo_build(response)
-        if pinned_build_id is not None and build.build_id != pinned_build_id:
-            raise ValueError(
-                f"the content service answered build {build.build_id} for pinned Affine GRPO build {pinned_build_id}"
-            )
-        pinned = pinned_build_id is not None
+        build, pinned = await _fetch_affine_grpo_build(config)
         check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc), pinned=pinned)
         prep_failures = await count_affine_grpo_build_prep_failures(
             build.build_id, synth_cst.AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS, config.psql_db
@@ -1108,39 +1126,6 @@ async def create_synthetic_instruct_text_task(
 def draw_quant_format(rng: random.Random) -> QuantFormat:
     """Fixed-track format for one task. Callers seed rng from the round so a resumed round redraws the same one."""
     return rng.choice(LAUNCH_QUANT_FORMATS)
-
-
-def draw_quant_format_without_replacement(seed: str, position: int, covering: int = 0) -> QuantFormat:
-    """The format at position in seed's draw sequence: LAUNCH_QUANT_FORMATS shuffled, then shuffled afresh each time
-    every format has been used. Positions in one pass never repeat a format; the same seed and position always give
-    the same format.
-
-    The first `covering` positions of a pass hold one format of every weight bit-width on the list (of as many widths as
-    fit), each picked at random among the formats of its width; the other positions take the remaining formats at random.
-    """
-    draw_pass, index = divmod(position, len(LAUNCH_QUANT_FORMATS))
-    rng = random.Random(f"{seed}:quant_format_pass:{draw_pass}")
-    pool = list(LAUNCH_QUANT_FORMATS)
-    rng.shuffle(pool)
-    first_of_width: dict[int, QuantFormat] = {}
-    for quant_format in pool:
-        first_of_width.setdefault(quant_format.spec().weight_bits, quant_format)
-    head = list(first_of_width.values())[:covering]
-    rest = [quant_format for quant_format in pool if quant_format not in head]
-    fill = max(covering - len(head), 0)
-    head += rest[:fill]
-    rng.shuffle(head)
-    return (head + rest[fill:])[index]
-
-
-def draw_quant_mixed_format_without_replacement(seed: str, position: int) -> QuantMixedFormat:
-    """The mixed-precision budget at position in seed's draw sequence: QuantMixedFormat shuffled, then shuffled afresh
-    each time every budget has been used. Positions in one pass never repeat a budget; the same seed and position always
-    give the same budget."""
-    draw_pass, index = divmod(position, len(QuantMixedFormat))
-    pool = list(QuantMixedFormat)
-    random.Random(f"{seed}:quant_mixed_format_pass:{draw_pass}").shuffle(pool)
-    return pool[index]
 
 
 async def create_synthetic_quant_task(
@@ -1330,6 +1315,66 @@ async def create_chained_quant_task(
     task = await add_task(task, config.psql_db)
     logger.info(f"QUANT_TASK: Task saved to database with ID: {task.task_id}")
     return task
+
+
+@retry_with_backoff
+async def create_general_quant_task(
+    config: Config,
+    task_type: TaskType,
+    *,
+    model_id: str,
+    ds: str,
+    quant_format: AnyQuantFormat | None,
+    boss: bool,
+    tournament_id: str,
+    nats_budget: float | None = None,
+    model_params_count: int = 0,
+) -> RawTask:
+    """Create a general compression task: a public base model on general web text, with no upstream task.
+
+    ds is a general-quant label (general_corpus.GeneralQuantDs): prep draws the train rows and the test and calibration
+    windows from it, so nothing is fetched or stored here. The task is PENDING from creation (it waits for no model) and
+    its rows are raw text (GENERAL_DATASET_TYPE). Hours are the flat budget for the model's size; prep resizes them from
+    the task's own stats. model_params_count is the listed size of the model, so hours and the GPU tier need no hub lookup.
+    The format is drawn by the caller; a freeform task takes the tournament's unit and nats_budget
+    like any other.
+    """
+    quant_spec = quant_format.spec() if task_type == TaskType.QUANTFIXEDTASK else None
+    task = _new_quant_task(
+        task_type,
+        model_id=model_id,
+        ds=ds,
+        dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
+        hours_to_complete=_quant_creation_hours(task_type, model_id, boss, model_params_count),
+        quant_spec=quant_spec,
+        model_params_count=model_params_count,
+        **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
+    )
+    logger.info(f"QUANT_TASK: general {task_type.value} on {model_id} with {ds}, spec={quant_spec.name if quant_spec else None}")
+    task = await add_task(task, config.psql_db)
+    logger.info(f"QUANT_TASK: Task saved to database with ID: {task.task_id}")
+    return task
+
+
+async def recreate_general_quant_task(config: Config, task: QuantFixedRawTask | QuantFreeformRawTask) -> RawTask:
+    """A fresh copy of a general compression task: same model, spec or penalty rule and hours, and the next attempt of its
+    draw (ds attempt + 1), so the replacement gets new train rows and a new test set from the same corpora."""
+    ds = general_corpus.parse_general_quant_ds(task.ds).next_attempt().label()
+    fresh = _new_quant_task(
+        task.task_type,
+        model_id=task.model_id,
+        ds=ds,
+        dataset_type=general_corpus.GENERAL_DATASET_TYPE.model_copy(),
+        hours_to_complete=task.hours_to_complete,
+        quant_spec=getattr(task, "quant_spec", None),
+        bar_cap=getattr(task, "bar_cap", QUANT_BAR_CAP),
+        penalty_knee=getattr(task, "penalty_knee", None),
+        penalty_curvature=getattr(task, "penalty_curvature", None),
+        penalty_unit=getattr(task, "penalty_unit", QuantPenaltyUnit.RATIO),
+        model_params_count=task.model_params_count,
+    )
+    logger.info(f"QUANT_TASK: recreating general {task.task_type.value} {task.task_id} on {task.model_id} with {ds}")
+    return await add_task(fresh, config.psql_db)
 
 
 @retry_with_backoff
@@ -1595,6 +1640,127 @@ async def recreate_quant_task(
     return await add_task(fresh, config.psql_db)
 
 
+def affine_quant_dataset_type() -> GrpoDatasetType:
+    """The columns of an Affine compression task: the Affine GRPO build's train and test files, graded by the math answer
+    reward with Affine's instruction as the system prompt (the Affine GRPO task's columns)."""
+    return GrpoDatasetType(
+        field_prompt="prompt",
+        extra_column="extra",
+        field_rollouts="rollouts",
+        field_sft="sft",
+        system_prompt=synth_cst.AFFINE_GRPO_SYSTEM_PROMPT,
+        reward_functions=[math_answer_reward_function(reward_weight=1.0)],
+    )
+
+
+async def _current_affine_build(config: Config) -> tuple[AffineGrpoBuild, float, bool]:
+    """The Affine GRPO build an Affine compression task is made from (_fetch_affine_grpo_build: the pinned build when
+    AFFINE_GRPO_PINNED_BUILD_ID is set, as for the Affine GRPO task), its check age in hours and whether it is stale (a
+    pinned build never is: it is used on purpose); ValueError for a refused build (one whose test pool cannot give an
+    Affine compression task both its test and its calibration prompts, among others)."""
+    build, pinned = await _fetch_affine_grpo_build(config)
+    check_age_hours = _check_affine_grpo_build(
+        build, datetime.now(timezone.utc), synth_cst.AFFINE_QUANT_MIN_TEST_PROMPTS, pinned=pinned
+    )
+    return build, check_age_hours, not pinned and check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
+
+
+async def _store_affine_quant_task(
+    task: RawTask, build: AffineGrpoBuild, check_age_hours: float, stale: bool, config: Config
+) -> RawTask:
+    """Store an Affine compression task with its build record; prep reads the record to fetch the data again, so a task
+    whose record cannot be stored is deleted and the error raised."""
+    task = await add_task(task, config.psql_db)
+    try:
+        await record_affine_grpo_task_build(
+            AffineGrpoTaskBuild(
+                task_id=task.task_id,
+                build_id=build.build_id,
+                ds=build.ds,
+                built_at=_as_utc(build.built_at),
+                checked_at=_as_utc(build.checked_at),
+                check_age_hours=check_age_hours,
+                stale=stale,
+            ),
+            config.psql_db,
+        )
+    except Exception:
+        logger.error(f"AFFINE_QUANT: recording the build of task {task.task_id} failed; deleting the task")
+        await delete_task(task.task_id, config.psql_db)
+        raise
+    return task
+
+
+@retry_network_with_backoff
+async def create_affine_quant_task(
+    config: Config,
+    task_type: TaskType,
+    *,
+    model_id: str,
+    quant_format: AnyQuantFormat | None,
+    tournament_id: str | None = None,
+    nats_budget: float | None = None,
+    model_params_count: int | None = None,
+) -> RawTask:
+    """Create an Affine compression task (PENDING: no upstream, nothing to wait for): model_id is the Affine model copy,
+    the data the content service's current Affine GRPO build (train = the rollouts file, test = the eligible test pool,
+    from which prep draws the test set and the calibration prompts). The build is recorded in affine_grpo_task_builds, so
+    prep fetches it again at fresh urls with its hashes. Hours are the flat boss-round budget for the model's size; a
+    fixed task plays quant_format, a freeform one is set in its tournament's unit (and nats_budget's rule).
+    """
+    build, check_age_hours, stale = await _current_affine_build(config)
+    params = model_params_count or get_model_num_params(model_id)
+    if not params:
+        raise ValueError(f"Could not read the size of the Affine model {model_id}")
+    quant_spec = quant_format.spec() if task_type == TaskType.QUANTFIXEDTASK else None
+    task = _new_quant_task(
+        task_type,
+        model_id=model_id,
+        ds=build.ds,
+        dataset_type=affine_quant_dataset_type(),
+        hours_to_complete=quant_flat_hours(task_type, params, boss=True),
+        quant_spec=quant_spec,
+        **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
+        file_format=FileFormat.S3,
+        training_data=build.train_s3_url,
+        test_data=build.test_s3_url,
+        model_params_count=params,
+    )
+    task = await _store_affine_quant_task(task, build, check_age_hours, stale, config)
+    logger.info(
+        f"AFFINE_QUANT: {task_type.value} task {task.task_id} on {model_id} ({params / 1e9:.2f}B), build {build.build_id} "
+        f"({build.ds}, checked {check_age_hours:.1f} h ago), spec={quant_spec.name if quant_spec else None}, "
+        f"hours={task.hours_to_complete}"
+    )
+    return task
+
+
+@retry_network_with_backoff
+async def recreate_affine_quant_task(config: Config, task: QuantFixedRawTask | QuantFreeformRawTask) -> RawTask:
+    """A fresh Affine compression task in place of a replaced one: the same model, kind, spec or penalty and size, on
+    the current Affine build (the old task's urls are never copied)."""
+    build, check_age_hours, stale = await _current_affine_build(config)
+    fresh = _new_quant_task(
+        task.task_type,
+        model_id=task.model_id,
+        ds=build.ds,
+        dataset_type=affine_quant_dataset_type(),
+        hours_to_complete=task.hours_to_complete,
+        quant_spec=getattr(task, "quant_spec", None),
+        bar_cap=getattr(task, "bar_cap", QUANT_BAR_CAP),
+        penalty_knee=getattr(task, "penalty_knee", None),
+        penalty_curvature=getattr(task, "penalty_curvature", None),
+        penalty_unit=getattr(task, "penalty_unit", QuantPenaltyUnit.RATIO),
+        file_format=FileFormat.S3,
+        training_data=build.train_s3_url,
+        test_data=build.test_s3_url,
+        model_params_count=task.model_params_count,
+    )
+    fresh = await _store_affine_quant_task(fresh, build, check_age_hours, stale, config)
+    logger.info(f"AFFINE_QUANT: recreated {task.task_type.value} {task.task_id} as {fresh.task_id} on {task.model_id}")
+    return fresh
+
+
 def _prepped_split_fields(prepped_split: QuantPreppedSplit | None) -> dict[str, Any]:
     """_new_quant_task's data kwargs for a reused split: S3 files, so prep takes the given-split path."""
     if prepped_split is None:
@@ -1612,7 +1778,7 @@ def _new_quant_task(
     *,
     model_id: str,
     ds: str,
-    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType,
+    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType | GrpoDatasetType,
     hours_to_complete: float,
     quant_spec: QuantTaskSpec | None = None,
     bar_cap: float = QUANT_BAR_CAP,

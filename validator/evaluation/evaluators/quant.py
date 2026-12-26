@@ -1,8 +1,8 @@
 """Quant-task evaluator: scores each repo's test loss from vLLM prompt logprobs.
 
 Env: ORIGINAL_MODEL, MODELS (comma list), DATASET or DATASET_URL (tokenised JSONL, see quant_loss),
-QUANT_SPEC (QuantFixedSpec or QuantMixedSpec JSON, fixed track only), QUANT_FORMAT (QuantFormat or QuantMixedFormat value,
-optional) and
+QUANT_SPEC (QuantFixedSpec, QuantMixedSpec or QuantMlxSpec JSON, fixed track only), QUANT_FORMAT (the named format's
+value, optional) and
 DECODED_MODEL_URLS (freeform only: the decoded bf16 model per repo, scored instead of the HF artifact),
 QUANT_REFERENCE_MODEL (the task's bf16 reference) and QUANT_CACHED_REFERENCES (JSON {reference_key: loss}).
 
@@ -13,10 +13,18 @@ a linear layer that is unquantised or loaded in another format or kernel, and a 
 scored fails (eval_loss None plus quant_failure), not evaluation errors; so is a decoded model that
 fails to download or does not match its index.
 
+A kind vLLM cannot load (QUANT_DECODED_KINDS: MLX) is decoded here first, by its entry in LOCAL_DECODERS: the upload is
+downloaded, held to its layout check and rebuilt as a bf16 model dir, which is then scored like any bf16 model, on the
+same rows. An upload that is not the task's format is a scored fail; a failed download is an evaluation error.
+
 Before any model is loaded, the container reads its GPU (quant_gpu.py, in a subprocess) and exits
 non-zero unless its device name and SM count match one of QUANT_EVAL_ALLOWED_SKUS (H100 SXM or PCIe):
 scoring on another GPU is an evaluation error, never a scored fail. QUANT_EVAL_ALLOW_ANY_GPU=1 (test
 boxes only) admits any GPU with a loud warning. Every result records the GPU and SKU it was scored on.
+QUANT_GRADE_MODE=1 (an Affine compression task, whose DATASET_TYPE is a GrpoDatasetType) scores each repo by
+generating answers and grading them instead of by test loss: evaluators/quant_grade.py, which states its result
+convention (eval_loss = 1 - pass rate).
+
 QUANT_REFERENCE_ONLY=1 (set by the dispatcher for a bare bf16 reference measurement) widens the list to
 QUANT_REFERENCE_ALLOWED_SKUS (adds 80 GB A100s), and only when MODELS is exactly QUANT_REFERENCE_MODEL with no
 QUANT_SPEC and no DECODED_MODEL_URLS; otherwise the container exits non-zero (QuantReferenceOnlyMisuse).
@@ -38,6 +46,7 @@ per-repo logic here is testable on CPU; single_quant.py wires in the vLLM engine
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import urllib.error
@@ -57,9 +66,10 @@ import validator.evaluation.constants as vcst
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantEvalSku
-from core.models.quant_models import QuantFormat
-from core.models.quant_models import QuantMixedFormat
+from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantTaskSpec
+from core.models.quant_models import parse_quant_format
+from core.models.quant_models import quant_kind_of
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.errors import is_infra_error
 from validator.evaluation.quant_artifacts import DecodedModelCorrupt
@@ -81,14 +91,6 @@ logger = logging.getLogger(__name__)
 MODEL_PARAMS_COUNT_KEY = "model_params_count"
 _CACHED_REFERENCES = TypeAdapter(dict[str, float])
 _QUANT_TASK_SPEC = TypeAdapter(QuantTaskSpec)
-
-
-def parse_quant_format(value: str) -> AnyQuantFormat:
-    """A QUANT_FORMAT value: a single format or a mixed-precision budget."""
-    try:
-        return QuantFormat(value)
-    except ValueError:
-        return QuantMixedFormat(value)
 
 
 class QuantEvaluationArgs(BaseModel):
@@ -235,6 +237,28 @@ def _config_failure(
     return None if reason is None else f"config differs from the input model: {reason}"
 
 
+def fixed_config_verdict(
+    repo: str,
+    quant_spec: QuantTaskSpec,
+    config_check: FixedConfigCheck,
+    config_loader: Callable[[str], object] = load_hub_config,
+    eval_gpu: QuantEvalGpu | None = None,
+) -> dict | None:
+    """The fixed-track config check of one repo: None when it passes, else the repo's results-file entry (a scored fail
+    for the submission's config, an evaluation error when the hub could not be read). Raises LocalEntryNotFoundError (the
+    hub unreachable with nothing cached) and any failure on the input model's side: both are ours."""
+    try:
+        reason = _config_failure(repo, quant_spec, config_loader, config_check)
+    except LocalEntryNotFoundError:
+        raise
+    except Exception as e:
+        if is_infra_error(e):
+            logger.error(f"Could not read the config of {repo}: {e}", exc_info=True)
+            return evaluation_error_result(e)
+        raise
+    return None if reason is None else _scored_fail(repo, reason, eval_gpu)
+
+
 def evaluate_repo(
     repo: str,
     examples: list[QuantEvalExample],
@@ -261,17 +285,9 @@ def evaluate_repo(
     if quant_spec is not None:
         if config_check is None:
             raise ValueError("the fixed-track config check needs the input model (config_check)")
-        try:
-            reason = _config_failure(repo, quant_spec, config_loader, config_check)
-        except LocalEntryNotFoundError:
-            raise
-        except Exception as e:
-            if is_infra_error(e):
-                logger.error(f"Could not read the config of {repo}: {e}", exc_info=True)
-                return evaluation_error_result(e)
-            raise
-        if reason is not None:
-            return _scored_fail(repo, reason, eval_gpu)
+        verdict = fixed_config_verdict(repo, quant_spec, config_check, config_loader, eval_gpu)
+        if verdict is not None:
+            return verdict
 
     try:
         engine = engine_factory(model_path or repo)
@@ -405,9 +421,118 @@ def _materialise_for_repo(
         return None
 
 
+class SubmissionNotDecodable(Exception):
+    """An upload of a decoded kind is not in the task's format: the miner's scored fail, with the reason."""
+
+
+def _decode_mlx(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Path) -> str:
+    # Imported here: the decode needs torch, which this module otherwise stays free of.
+    from validator.evaluation.quant_mlx_decode import MlxSubmissionInvalid
+    from validator.evaluation.quant_mlx_decode import materialise_mlx_model
+
+    download_dir, dest = workdir / "upload", workdir / "decoded"
+    download_dir.mkdir()
+    dest.mkdir()
+    try:
+        return str(materialise_mlx_model(original_model, repo, spec, download_dir, dest, os.environ.get("HUGGINGFACE_TOKEN")))
+    except MlxSubmissionInvalid as e:
+        raise SubmissionNotDecodable(str(e)) from e
+    finally:
+        shutil.rmtree(download_dir, ignore_errors=True)
+
+
+# How each decoded kind (QUANT_DECODED_KINDS) becomes a local bf16 model dir: (input model, repo, spec, empty work dir)
+# -> the model dir. Raises SubmissionNotDecodable for an upload that is not the task's format.
+LOCAL_DECODERS: dict[QuantKind, Callable[[str, str, QuantTaskSpec, Path], str]] = {
+    QuantKind.MLX: _decode_mlx,
+}
+
+
+def _decode_for_repo(original_model: str, repo: str, spec: QuantTaskSpec, eval_gpu: QuantEvalGpu) -> str | None:
+    """Local bf16 model dir of a decoded-kind repo, or None after recording why it could not be built: a scored fail
+    when the upload is not the task's format, an evaluation error for anything else (the hub, the input model)."""
+    workdir = Path(tempfile.mkdtemp(prefix="quant-decode-"))
+    try:
+        return LOCAL_DECODERS[quant_kind_of(spec)](original_model, repo, spec, workdir)
+    except SubmissionNotDecodable as e:
+        logger.info(f"{repo} is not a {spec.name} upload: {e}")
+        _record_scored_fail(repo, str(e), eval_gpu)
+    except Exception as e:
+        logger.error(f"Could not decode {repo}: {e}", exc_info=True)
+        _record_evaluation_error(repo, e)
+    shutil.rmtree(workdir, ignore_errors=True)
+    return None
+
+
+def fixed_spec(quant_spec: QuantTaskSpec | None, quant_format: AnyQuantFormat | None) -> QuantTaskSpec | None:
+    """The spec every layer must match, or None on the freeform track."""
+    if quant_format is None:
+        return quant_spec
+    if quant_spec is not None and quant_format.spec() != quant_spec:
+        raise ValueError(f"QUANT_FORMAT {quant_format.value} does not match QUANT_SPEC {quant_spec.name}")
+    return quant_format.spec()
+
+
+def loaded_spec(
+    quant_spec: QuantTaskSpec | None, quant_format: AnyQuantFormat | None, model_path: str | None
+) -> QuantTaskSpec | None:
+    """The spec the model vLLM loads is checked against (its config and every layer's format and kernel).
+
+    None on the freeform track and for a kind decoded before scoring (QUANT_DECODED_KINDS): its upload was held to its
+    format when it was decoded (_decode_for_repo), and what is loaded is the decoded bf16 model.
+    """
+    spec = fixed_spec(quant_spec, quant_format)
+    if spec is None or quant_kind_of(spec) not in vcst.QUANT_DECODED_KINDS:
+        return spec
+    if model_path is None:
+        raise ValueError(f"a {spec.name} repo is scored from its decoded model, but no model_path was given")
+    return None
+
+
+class LocalModel(BaseModel):
+    """What to load for one repo: proceed is False when the repo's result is already recorded (it could not be
+    materialised); model_path is the local model dir, or None to load the repo itself."""
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    proceed: bool
+    model_path: str | None = None
+    decoded_here: bool = False
+
+
+def local_model_for(
+    repo: str,
+    original_model: str,
+    quant_spec: QuantTaskSpec | None,
+    decoded_model_urls: dict,
+    eval_gpu: QuantEvalGpu,
+) -> LocalModel:
+    """Materialise repo as scoring loads it: a freeform repo's decoded model from object storage (DECODED_MODEL_URLS), a
+    decoded kind (QUANT_DECODED_KINDS: MLX) rebuilt here by LOCAL_DECODERS, anything else loaded from the hub as is.
+    A repo that cannot be materialised has its scored fail or evaluation error recorded and proceed False."""
+    if repo in decoded_model_urls:
+        model_path = _materialise_for_repo(original_model, repo, decoded_model_urls[repo], eval_gpu)
+        return LocalModel(proceed=model_path is not None, model_path=model_path)
+    if quant_kind_of(quant_spec) in vcst.QUANT_DECODED_KINDS:
+        model_path = _decode_for_repo(original_model, repo, quant_spec, eval_gpu)
+        return LocalModel(proceed=model_path is not None, model_path=model_path, decoded_here=True)
+    return LocalModel(proceed=True)
+
+
+def release_local_model(local: LocalModel) -> None:
+    """Free a model decoded here once it is scored, before the next repo is decoded."""
+    if local.decoded_here and local.model_path is not None:
+        shutil.rmtree(Path(local.model_path).parent, ignore_errors=True)
+
+
 def _allow_any_gpu() -> bool:
     """Only the literal "1" turns the override on, so a stray or empty value fails closed."""
     return os.environ.get(core_cst.QUANT_EVAL_ALLOW_ANY_GPU_ENV, "").strip() == "1"
+
+
+def grade_mode_requested() -> bool:
+    """QUANT_GRADE_MODE: only the literal "1" turns grade mode on (evaluators/quant_grade.py)."""
+    return os.environ.get(core_cst.QUANT_GRADE_MODE_ENV, "").strip() == "1"
 
 
 def _reference_only() -> bool:
@@ -422,13 +547,21 @@ def allowed_skus_for_run(
     quant_spec: QuantTaskSpec | None,
     decoded_model_urls: dict,
     calibration_dataset_url: str | None = None,
+    grade_mode: bool = False,
 ) -> tuple[QuantEvalSku, ...]:
     """The SKUs this container may run on: entries always get QUANT_EVAL_ALLOWED_SKUS.
 
     A reference-only run (one bf16 model that is its own reference, nothing quantised or decoded) may also use
     QUANT_REFERENCE_ALLOWED_SKUS; reference-only on anything else raises, so the flag can never move an entry's score
     onto another GPU class. A calibration set is scored on a reference-only run alone, so it raises on any other.
+
+    Grade mode (QUANT_GRADE_MODE) keeps a reference-only run on QUANT_EVAL_ALLOWED_SKUS too: the generation time limit is
+    sized on H100 throughput, and a reference cut short by it would be a wrong reference. It scores no calibration set.
     """
+    if grade_mode and calibration_dataset_url:
+        raise QuantReferenceOnlyMisuse(
+            f"{core_cst.QUANT_CALIBRATION_DATASET_URL_ENV} is not scored in grade mode ({core_cst.QUANT_GRADE_MODE_ENV}=1)"
+        )
     if not reference_only:
         if calibration_dataset_url:
             raise QuantReferenceOnlyMisuse(
@@ -442,7 +575,7 @@ def allowed_skus_for_run(
             f"reference={reference_model}, quant_spec={'set' if quant_spec else 'none'}, "
             f"decoded={'set' if decoded_model_urls else 'none'}"
         )
-    return vcst.QUANT_REFERENCE_ALLOWED_SKUS
+    return vcst.QUANT_EVAL_ALLOWED_SKUS if grade_mode else vcst.QUANT_REFERENCE_ALLOWED_SKUS
 
 
 def _checked_gpu(allowed: tuple[QuantEvalSku, ...] = vcst.QUANT_EVAL_ALLOWED_SKUS) -> QuantEvalGpu:
@@ -510,10 +643,31 @@ def main():
     cached_references = parse_cached_references(os.environ.get(core_cst.QUANT_CACHED_REFERENCES_ENV))
     calibration_dataset_url = os.environ.get(core_cst.QUANT_CALIBRATION_DATASET_URL_ENV, "").strip() or None
     # Uncaught on a mismatch or a misused reference-only flag: the container exits non-zero before any model is loaded.
+    grade_mode = grade_mode_requested()
     allowed = allowed_skus_for_run(
-        _reference_only(), repos, reference_model, quant_spec, decoded_model_urls, calibration_dataset_url
+        _reference_only(), repos, reference_model, quant_spec, decoded_model_urls, calibration_dataset_url, grade_mode
     )
     eval_gpu = _checked_gpu(allowed)
+    if grade_mode:
+        # Imported here: grade mode pulls in the GRPO generation and grading stack, which loss scoring never needs.
+        from validator.evaluation.evaluators.quant_grade import QuantGradeRun
+        from validator.evaluation.evaluators.quant_grade import run_grade_mode
+
+        run_grade_mode(
+            QuantGradeRun(
+                dataset=dataset,
+                original_model=original_model,
+                repos=repos,
+                quant_spec=quant_spec,
+                quant_format=quant_format,
+                decoded_model_urls=decoded_model_urls,
+                reference_model=reference_model,
+                cached_references=cached_references,
+                eval_gpu=eval_gpu,
+            )
+        )
+        logger.info("=== QUANT EVALUATION SCRIPT COMPLETED (grade mode) ===")
+        return
     calibration_dataset = (
         _download_dataset(calibration_dataset_url, tempfile.mkdtemp(prefix="calibration-"))
         if calibration_dataset_url
@@ -535,23 +689,22 @@ def main():
         )
 
     for repo in repos:
-        model_path = None
-        if repo in decoded_model_urls:
-            model_path = _materialise_for_repo(original_model, repo, decoded_model_urls[repo], eval_gpu)
-            if model_path is None:
-                continue
+        local = local_model_for(repo, original_model, quant_spec, decoded_model_urls, eval_gpu)
+        if not local.proceed:
+            continue
         evaluation_args = QuantEvaluationArgs(
             dataset=dataset,
             original_model=original_model,
             repo=repo,
             quant_spec=quant_spec,
             quant_format=quant_format,
-            model_path=model_path,
+            model_path=local.model_path,
             eval_gpu=eval_gpu,
             # Only ever set on a reference-only run, whose single repo is the bf16 reference itself.
             calibration_dataset=calibration_dataset,
         )
         _run_single(evaluation_args)
+        release_local_model(local)
 
     if measure_reference and reference_model in repos:
         _copy_reference_result(reference_model)
