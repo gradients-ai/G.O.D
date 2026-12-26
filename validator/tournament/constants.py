@@ -515,9 +515,10 @@ AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS = 3600
 # fails prep on a missing build record, too few calibration prompts in the build's test pool, any error loading the
 # model's tokenizer or publishing the calibration set, or a data fetch that kept failing for
 # validator/lifecycle/constants.py AFFINE_QUANT_PREP_FETCH_MAX_FAILURES attempts. A shorter fetch failure (a hash mismatch
-# included) only holds the task PENDING. Three, so one brief tokenizer-load failure does not cost the slot its Affine task.
+# included) only holds the task PENDING. Two, below the seed's SEED_MAX_REPLACEMENTS + 1 attempts, so the seed's last
+# attempt is the normal task and the boss still plays the round.
 # The fallback is recorded (quant_affine_fallbacks), so the slot stays normal even if its normal task is then discarded.
-AFFINE_QUANT_FALLBACK_PREP_FAILURES = 3
+AFFINE_QUANT_FALLBACK_PREP_FAILURES = 2
 
 
 def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:

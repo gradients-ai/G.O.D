@@ -505,11 +505,11 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
         affine,
         monkeypatch,
     ):
-        """Every attempt of the seed (SEED_MAX_REPLACEMENTS + 1) failing prep reaches the fallback count, so the boss round's
-        task for the failed role (_create_boss_round_task_without_boss) is the slot's normal task, not another Affine one."""
+        """With a count equal to the seed's attempts (SEED_MAX_REPLACEMENTS + 1), every attempt failing prep reaches it, so the
+        boss round's task for the failed role (_create_boss_round_task_without_boss) is the slot's normal task, not Affine."""
         alert = AsyncMock()
         monkeypatch.setattr(seed_tasks, "alert_seed_issue", alert)
-        assert t_cst.SEED_MAX_REPLACEMENTS + 1 == t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES
+        monkeypatch.setattr(t_cst, "AFFINE_QUANT_FALLBACK_PREP_FAILURES", t_cst.SEED_MAX_REPLACEMENTS + 1)
 
         assert await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES) is None
         task = await task_creator._create_boss_round_task_without_boss(
@@ -523,12 +523,14 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
         assert qw.sources.affine_fallbacks == {(QUANT_TID, affine.slot): seed_tasks.AFFINE_FALLBACK_PREP_FAILURES}
 
     async def test_a_seed_replacement_past_the_count_is_the_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+        """The count is below the seed's attempts, so the seed's last attempt is the normal task and the boss plays it."""
         monkeypatch.setattr(seed_tasks, "alert_seed_issue", AsyncMock())
-        monkeypatch.setattr(t_cst, "AFFINE_QUANT_FALLBACK_PREP_FAILURES", 2)
+        count = t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES
+        assert count < t_cst.SEED_MAX_REPLACEMENTS + 1
 
-        seed = await _fail_affine_seed_prep(qw, affine, 2)
+        seed = await _fail_affine_seed_prep(qw, affine, count)
 
-        assert not is_affine_quant_task(qw.env.tasks[seed.task_id]) and len(affine.calls) == 2
+        assert not is_affine_quant_task(qw.env.tasks[seed.task_id]) and len(affine.calls) == count
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
 
     async def test_a_round_task_replacement_past_the_count_is_the_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
@@ -563,7 +565,7 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
 
         seed = await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES - 1)
 
-        assert t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES == 3
+        assert t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES == 2
         assert is_affine_quant_task(qw.env.tasks[seed.task_id]) and qw.sources.affine_fallbacks == {}
         seed_tasks.alert_seed_issue.assert_not_awaited()
 
