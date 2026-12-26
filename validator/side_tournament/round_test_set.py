@@ -78,23 +78,29 @@ def side_round_split(
     if build_id is not None and pool_builds != {build_id}:
         raise SideRoundTestSetError(f"The side pool is from build(s) {sorted(pool_builds)}, the task from build {build_id}")
     pool_ids = {row["question_id"] for row in pool}
+    test = question_rows(train_ds, test_ds, round_ids, what=f"{split} questions")
+    train_ids = _ids(train_ds)
+    train = train_ds.select([index for index, qid in enumerate(train_ids) if qid not in pool_ids])
+    return train, test
 
+
+def question_rows(train_ds: Dataset, test_ds: Dataset, ids: set[str], what: str = "questions") -> Dataset:
+    """One row per question id of ids, in the test file's columns: the test pool's row first when a question is in both
+    files, in file order (test pool rows, then train rows). A round's test set and its extension questions
+    (side_tournament.extensions) are cut the same way. Raises SideRoundTestSetError when a question is in neither file."""
     taken: set[str] = set()
 
-    def pick(ids: list[str | None]) -> list[int]:
+    def pick(row_ids: list[str | None]) -> list[int]:
         kept = []
-        for index, qid in enumerate(ids):
-            if qid in round_ids and qid not in taken:
+        for index, qid in enumerate(row_ids):
+            if qid in ids and qid not in taken:
                 taken.add(qid)
                 kept.append(index)
         return kept
 
-    train_ids = _ids(train_ds)
     from_test = test_ds.select(pick(_ids(test_ds)))
-    from_train = train_ds.select(pick(train_ids)).select_columns(test_ds.column_names)
-    missing = round_ids - taken
+    from_train = train_ds.select(pick(_ids(train_ds))).select_columns(test_ds.column_names)
+    missing = ids - taken
     if missing:
-        raise SideRoundTestSetError(f"{len(missing)} of the {len(round_ids)} {split} questions are in neither build file")
-    test = concatenate_datasets([from_test, from_train.cast(from_test.features)]) if len(from_train) else from_test
-    train = train_ds.select([index for index, qid in enumerate(train_ids) if qid not in pool_ids])
-    return train, test
+        raise SideRoundTestSetError(f"{len(missing)} of the {len(ids)} {what} are in neither build file")
+    return concatenate_datasets([from_test, from_train.cast(from_test.features)]) if len(from_train) else from_test

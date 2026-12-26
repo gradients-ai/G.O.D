@@ -125,8 +125,12 @@ Your script runs as in [miner_text.md](miner_text.md) on the Affine GRPO task, w
 
 - Scoring is the accuracy of the model on the test questions, 4 samples per question (proposed, not final).
 - **Full weights from round 2.** Your model after each round must be full weights. No adapters. A model that is not full weights is left out of the next round. The proposal is full weights every round (**OPEN**, D10).
-- **Who advances.** Rank by mean accuracy. The top half advance, rounded up. Any miner who cannot be told apart from the last qualifier also advances, with at most 2 extra (proposed, not final). "Cannot be told apart" means the paired 99% lower bound of (last qualifier minus you) is not above zero. The comparison is paired over the same questions, with a bootstrap. There is no dead zone and no point floor. **OPEN**, D3.
-- Ties at 99% are therefore kept, up to the cap.
+- **Who advances.** The field is cut to 8 after round 1, to 4 after round 2 and to 1 after round 3. Round 3's winner plays the final; the second by mean is recorded as runner-up. Rank by mean accuracy.
+- **When the cut is decided.** The validator compares the last miner kept with the first miner dropped. The comparison is paired over the same questions, with a bootstrap, and has no dead zone and no point floor. The cut is decided when the one-sided lower bound of (last kept minus first dropped) is above zero.
+- **More questions when it is not.** If the cut is not decided, the same round's trained models are scored on 500 more pool questions that were never scored in this tournament. The cut is then tested again on all of that round's questions so far. This repeats until the cut is decided or the reserve is used up. Then the top by mean go through anyway.
+- **The reserve.** It is the spare split (1,500 questions), handed out in a fixed order. The final split is kept for the final.
+- **The test level.** One round can be tested several times, so each test is stricter than 99%. Each test runs at 1 - 1% / L, where L is the most tests that round can have (its own questions plus one test per 500 reserve questions still unused when the round starts). So the chance of a wrong cut stays about 1% per round.
+- If a round has no more miners than it keeps, everyone advances with no test. A round 3 with one miner: that miner wins.
 
 ## The final
 
@@ -177,7 +181,7 @@ Review is an LLM check and is a floor, not the full rule. See [Policy](miner.md#
 | --- | --- | --- |
 | D1 | Where the 5,000 pool questions come from | Train data plus the eligible test pool, and drawn ids are removed from the train file |
 | D2 | Who may write the answers | Any model, including APIs. No declaration, since it cannot be checked |
-| D3 | Advancement | Top half by mean, plus anyone not separable at paired 99%, at most 2 extra |
+| D3 | Advancement | Cut 8, 4, 1 (WanderingWeights, 26 Dec); 500 more questions while a cut is not separable at paired 99% |
 | D4 | The boss | The current text champion's script, no answers file |
 | D5 | Scan embedder and threshold | Open embedder, at most 1% false drops. Threshold TBD |
 | D6 | Benchmarks, sizes, margins | As in the table above |

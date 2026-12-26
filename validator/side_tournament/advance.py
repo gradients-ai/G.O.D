@@ -4,10 +4,10 @@ Scores are accuracies (higher is better), one per-question vector per miner over
 validator.tournament.thresholds.compare_paired_losses is loss based: its gap is boss_loss - challenger_loss, positive when
 the challenger is better. Passing the negated accuracies as the losses makes that gap challenger_acc - boss_acc, so a
 positive gap and a positive bootstrap lower bound mean the "challenger" is more accurate. The rule is a 99% one-sided bound
-with no dead zone and no point floor.
+with no dead zone and no point floor; a round's cut runs it at a per-look level (look_confidence).
 """
 
-import math
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -25,30 +25,64 @@ ACCURACY_RULE = PairedTestRule(
     confidence=t_cst.BOSS_ROUND_BOOTSTRAP_CONFIDENCE,
     unit="pass_rate",
 )
-MAX_EXTRA_ADVANCERS = 2
+# The field kept after each round (D3, WanderingWeights 26 Dec): 8 after round 1, 4 after round 2, 1 winner after round 3
+# (the runner-up is recorded as 2nd).
+ROUND_KEEP: dict[int, int] = {1: 8, 2: 4, 3: 1}
+# The chance of a wrong cut, over every look of one round (looks: see look_confidence).
+CUT_FAMILY_ERROR = 1.0 - ACCURACY_RULE.confidence
+
+CutStatus = Literal["no_test", "decided", "undecided", "by_mean"]
+
+
+def look_confidence(max_looks: int, family_error: float = CUT_FAMILY_ERROR) -> float:
+    """The one-sided confidence of each look at a cut when the round may be looked at up to max_looks times.
+
+    An undecided cut adds questions and tests again on all of them, so one round can be tested several times; stopping at
+    the first look that separates would make a wrong cut more likely than family_error. Bonferroni: each look runs at
+    1 - family_error / max_looks, so the chance that any look separates two equal miners stays at most family_error
+    (about 1% overall). max_looks is fixed per round before its first look (extensions.max_looks), never by how many looks
+    were actually needed, so the level does not move between looks."""
+    if max_looks < 1:
+        raise ValueError(f"max_looks must be at least 1, got {max_looks}")
+    if not 0.0 < family_error < 1.0:
+        raise ValueError(f"family_error must be in (0, 1), got {family_error}")
+    return 1.0 - family_error / max_looks
 
 
 class MinerAdvance(BaseModel):
     hotkey: str
     mean: float
-    rank: int
+    rank: int  # 1 = best mean
     advanced: bool
-    reason: str  # top_half | not_separable | not_separable_cap | separated
-    # 99% lower bound of (last qualifier - this miner); None for the qualifiers themselves. <= 0 means not separable.
-    lower_bound_vs_cut: float | None
 
 
-class AdvanceResult(BaseModel):
-    miners: list[MinerAdvance]  # best first
+class CutResult(BaseModel):
+    """One look at a round's cut. status:
+    no_test    the field is already at most keep: everyone advances, nothing is tested;
+    decided    the paired test separates the last kept miner from the first dropped one: the top keep advance;
+    undecided  it does not, and more questions may still be added: nobody advances yet (advanced is empty);
+    by_mean    it does not and no question is left to add: the top keep by mean advance anyway."""
+
+    miners: list[MinerAdvance]  # best mean first
     advanced: list[str]
-    cut_hotkey: str  # the last top-half qualifier
+    keep: int
+    status: CutStatus
+    confidence: float | None  # the per-look confidence used; None when nothing was tested
+    lower_bound: float | None  # one-sided lower bound of mean(last kept - first dropped); None when nothing was tested
+    n_questions: int
+    runner_up: str | None  # with keep == 1: the 2nd by mean (None in a field of one)
+
+    @property
+    def decided(self) -> bool:
+        return self.status != "undecided"
 
 
-def accuracy_gap_lower_bound(better_vec: list[float], worse_vec: list[float]) -> float:
-    """99% one-sided bootstrap lower bound of mean(better_vec - worse_vec) over the paired questions."""
-    result = compare_paired_losses(
-        boss_losses=[-x for x in worse_vec], challenger_losses=[-x for x in better_vec], rule=ACCURACY_RULE
-    )
+def accuracy_gap_lower_bound(
+    better_vec: list[float], worse_vec: list[float], confidence: float = ACCURACY_RULE.confidence
+) -> float:
+    """One-sided bootstrap lower bound of mean(better_vec - worse_vec) over the paired questions (99% by default)."""
+    rule = ACCURACY_RULE.model_copy(update={"confidence": confidence})
+    result = compare_paired_losses(boss_losses=[-x for x in worse_vec], challenger_losses=[-x for x in better_vec], rule=rule)
     return result.mean_gap_lower_bound
 
 
@@ -56,37 +90,48 @@ def _mean(vec: list[float]) -> float:
     return sum(vec) / len(vec) if vec else 0.0
 
 
-def advance_round(vectors: dict[str, list[float]]) -> AdvanceResult:
-    """Top half by mean (ceil), plus anyone not separable from the last qualifier, at most MAX_EXTRA_ADVANCERS more."""
+def cut_round(vectors: dict[str, list[float]], keep: int, confidence: float, last_look: bool) -> CutResult:
+    """One look at the cut to the top keep by mean accuracy (ties by hotkey).
+
+    The cut is decided when the paired one-sided lower bound (at confidence) of mean(last kept - first dropped) is above 0.
+    When it is not and last_look is False the result is undecided and nobody advances: the caller adds questions and looks
+    again. On the last look the top keep by mean advance even without separation. A field of at most keep all advance
+    with no test (a round 3 field of one wins)."""
+    if keep < 1:
+        raise ValueError(f"keep must be at least 1, got {keep}")
     if not vectors:
         raise ValueError("No miners to rank")
     sizes = {len(v) for v in vectors.values()}
     if len(sizes) != 1:
         raise ValueError(f"Per-question vectors must have equal length, got {sorted(sizes)}")
+    n_questions = next(iter(sizes))
     ranked = sorted(vectors, key=lambda h: (-_mean(vectors[h]), h))
-    n_top = math.ceil(len(ranked) / 2)
-    cut = ranked[n_top - 1]
+    runner_up = ranked[1] if keep == 1 and len(ranked) > 1 else None
 
-    rows: dict[str, MinerAdvance] = {}
-    for rank, hotkey in enumerate(ranked[:n_top], start=1):
-        rows[hotkey] = MinerAdvance(
-            hotkey=hotkey, mean=_mean(vectors[hotkey]), rank=rank, advanced=True, reason="top_half", lower_bound_vs_cut=None
+    def result(n_advanced: int, status: CutStatus, lower_bound: float | None, tested: bool) -> CutResult:
+        miners = [
+            MinerAdvance(hotkey=h, mean=_mean(vectors[h]), rank=rank, advanced=rank <= n_advanced)
+            for rank, h in enumerate(ranked, start=1)
+        ]
+        return CutResult(
+            miners=miners,
+            advanced=ranked[:n_advanced],
+            keep=keep,
+            status=status,
+            confidence=confidence if tested else None,
+            lower_bound=lower_bound,
+            n_questions=n_questions,
+            runner_up=runner_up,
         )
-    extras = 0
-    for rank, hotkey in enumerate(ranked[n_top:], start=n_top + 1):
-        lb = accuracy_gap_lower_bound(vectors[cut], vectors[hotkey])
-        if lb > 0:
-            advanced, reason = False, "separated"
-        elif extras < MAX_EXTRA_ADVANCERS:  # ranked by mean already, so extras are chosen by mean
-            advanced, reason = True, "not_separable"
-            extras += 1
-        else:
-            advanced, reason = False, "not_separable_cap"
-        rows[hotkey] = MinerAdvance(
-            hotkey=hotkey, mean=_mean(vectors[hotkey]), rank=rank, advanced=advanced, reason=reason, lower_bound_vs_cut=lb
-        )
-    miners = [rows[h] for h in ranked]
-    return AdvanceResult(miners=miners, advanced=[m.hotkey for m in miners if m.advanced], cut_hotkey=cut)
+
+    if len(ranked) <= keep:
+        return result(len(ranked), "no_test", None, tested=False)
+    lower_bound = accuracy_gap_lower_bound(vectors[ranked[keep - 1]], vectors[ranked[keep]], confidence)
+    if lower_bound > 0:
+        return result(keep, "decided", lower_bound, tested=True)
+    if last_look:
+        return result(keep, "by_mean", lower_bound, tested=True)
+    return result(0, "undecided", lower_bound, tested=True)
 
 
 class FinalVerdict(BaseModel):

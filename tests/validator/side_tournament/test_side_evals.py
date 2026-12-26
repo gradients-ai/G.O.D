@@ -24,7 +24,7 @@ from validator.evaluation.evaluators.grpo_absolute import generation_settings
 from validator.evaluation.grpo_scoring import canonical_settings_json
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
-from validator.side_tournament.advance import advance_round
+from validator.side_tournament.advance import cut_round
 from validator.side_tournament.evals import EvalFingerprint
 from validator.side_tournament.evals import ShardCombineError
 from validator.side_tournament.evals import ShardResult
@@ -180,7 +180,7 @@ class TestAlignment:
         assert order == FINAL_IDS
         assert vectors["hk_a"] == [FAKE[qid] for qid in FINAL_IDS]
         assert vectors["hk_b"] == [other[qid] for qid in FINAL_IDS]
-        assert {miner.hotkey for miner in advance_round(vectors).miners} == {"hk_a", "hk_b"}
+        assert {miner.hotkey for miner in cut_round(vectors, 1, 0.99, last_look=True).miners} == {"hk_a", "hk_b"}
 
     def test_a_miner_with_a_missing_stored_shard_fails(self):
         plan = split_into_shards(FINAL_IDS)

@@ -75,6 +75,8 @@ class World:
         self.embed_flags: dict[str, list[str]] = {}
         self.rollouts: dict[str, list[str]] = {}  # public rollouts per question id
         self.rollouts_fail = False
+        self.eval_sets: dict[int, list[list[str]]] = {}  # eval key -> plan (extensions only here)
+        self.ext_scores = None  # (hotkey, n questions) -> an extension vector
 
     def add(self, hotkey, answers):
         raw = json.dumps(answers).encode()
@@ -180,6 +182,13 @@ def world(monkeypatch):
     async def get_side_evals(tid, n, db):
         return w.evals.get(n, [])
 
+    async def get_eval_sets(tid, key, db):
+        return [dict(shard=i, question_ids=ids) for i, ids in enumerate(w.eval_sets.get(key, []))]
+
+    async def replace_eval_sets(tid, key, plan, set_hash, db, task_id=None):
+        w.calls.append(f"plan:{key}:{task_id}")
+        w.eval_sets[key] = plan
+
     for module, name, fn in [
         (tournament_sql, "get_tournament", get_tournament),
         (tournament_sql, "get_tournaments_with_status", get_by_status),
@@ -201,6 +210,8 @@ def world(monkeypatch):
         (driver, "load_rollout_chunks", fake_rollout_chunks),
         (side_sql, "get_side_evals", get_side_evals),
         (side_sql, "get_side_round_evaluated_at", evaluated_at),
+        (side_sql, "get_side_eval_sets", get_eval_sets),
+        (side_sql, "replace_side_eval_sets", replace_eval_sets),
     ]:
         monkeypatch.setattr(module, name, fn)
 
@@ -490,7 +501,75 @@ async def test_full_run_through_the_rounds_to_the_final_and_idempotent_steps(wor
 def advance_hotkeys(world, n):
     from validator.side_tournament import advance
 
-    return advance.advance_round(world.vectors[n]).advanced
+    return advance.cut_round(world.vectors[n], advance.ROUND_KEEP[n], 0.99, last_look=True).advanced
+
+
+def _near_tie_round_one(n=500):
+    """Ten miners whose 8th and 9th by mean are one answer apart on the round's questions."""
+    import numpy as np
+
+    base = np.random.default_rng(5).random(n) < 0.6
+    vectors = {f"top{i}": (np.random.default_rng(i).random(n) < 0.97).astype(float).tolist() for i in range(7)}
+    vectors["cut"] = base.astype(float).tolist()
+    worse = base.copy()
+    worse[np.flatnonzero(base)[:1]] = False
+    vectors["next"] = worse.astype(float).tolist()
+    vectors["low"] = (np.random.default_rng(9).random(n) < 0.1).astype(float).tolist()
+    return vectors
+
+
+async def test_an_undecided_round_one_cut_runs_an_extension_eval_then_advances(world, monkeypatch):
+    from validator.side_tournament import extensions
+    from validator.side_tournament import sharded_eval
+
+    vectors = _near_tie_round_one()
+    for h in vectors:
+        world.add(h, _good_answers())
+    assert await step(world) == "pool"
+    assert await step(world) == "round1-created"
+    task_id = world.tasks[rid(1)]
+
+    loaded, ran = [], []
+
+    async def get_task(task_uuid, db):
+        return SimpleNamespace(task_id=str(task_uuid))
+
+    async def repo_name(task_uuid, hotkey, db):
+        return f"tournament-{TID}-{task_uuid}-{hotkey[:8]}"
+
+    async def load_records(config, build_id, task, question_ids):
+        loaded.append((build_id, task.task_id, list(question_ids)))
+        return [{"extra": {"task_id": qid}} for qid in question_ids]
+
+    async def run_eval(task, repo, plan, records, seed_key, ledger=None, **kwargs):
+        ran.append((repo, ledger.round_number, ledger.hotkey, seed_key))
+        n = sum(len(shard) for shard in plan)
+        return SimpleNamespace(scores=world.ext_scores(ledger.hotkey, n))
+
+    async def store(tid, key, hotkey, combined, db):
+        world.vectors.setdefault(key, {})[hotkey] = combined.scores
+
+    monkeypatch.setattr(task_sql, "get_task", get_task)
+    monkeypatch.setattr(task_sql, "get_expected_repo_name", repo_name)
+    monkeypatch.setattr(driver, "load_extension_records", load_records)
+    monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run_eval)
+    monkeypatch.setattr(sharded_eval, "store_sharded_eval", store)
+    world.ext_scores = lambda h, n: [0.0 if h in ("next", "low") else 1.0] * n
+
+    world.settle_round(1, vectors)
+    assert await step(world) == "round1-evals"
+    key = extensions.extension_key(1, 1)
+    assert await step(world) == "round1-extension"  # undecided: 500 spare questions planned
+    spare = sorted(r["question_id"] for r in world.pool if r["split"] == "spare")
+    assert world.eval_sets[key] == [spare[:500]] and f"plan:{key}:{task_id}" in world.calls
+    assert not ran
+    assert await step(world) == "round1-extension"  # every round 1 model evaluated on them
+    assert sorted(h for _, _, h, _ in ran) == sorted(vectors) and {k for _, k, _, _ in ran} == {key}
+    assert loaded == [(7, task_id, spare[:500])]
+    assert await step(world) == "round2-created"
+    created = next(c for c in world.calls if c.startswith("create:2:")).split(":")[2].split(",")
+    assert len(created) == 8 and "cut" in created and "next" not in created and "low" not in created
+    assert len(ran) == 10 and sum(c.startswith("plan:") for c in world.calls) == 1  # nothing re-run or re-planned
 
 
 async def test_a_failed_training_drops_that_player_only(world):

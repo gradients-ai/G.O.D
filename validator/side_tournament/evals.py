@@ -3,7 +3,7 @@ public aggregates.
 
 Scores here are accuracies, higher is better: 1 - the GRPO absolute evaluator's per-prompt loss (grpo_scoring: the loss is
 1 - the prompt's mean sample score over GRPO_EVAL_SAMPLES_PER_PROMPT samples, D9). The vectors go to
-advance.advance_round and advance.final_beats_boss, which pair them question by question.
+advance.cut_round and advance.final_beats_boss, which pair them question by question.
 
 Eval sets (side_eval_sets). A round's set is its task's test file, one shard: prep records its question ids in file
 order (preparation: record_side_round_eval_set), the order the evaluator returns the vector in. The final's 2,000
@@ -302,7 +302,7 @@ def combine_stored_evals(plan: list[list[str]], rows: list[dict]) -> tuple[list[
 
 async def get_round_vectors(tournament_id: str, round_number: int, psql_db: PSQLDB) -> dict[str, list[float]]:
     """{hotkey: per-question accuracy vector} of a round (or the final, SIDE_FINAL_ROUND_NUMBER), every vector over the
-    same question ids in the same order: the input of advance.advance_round."""
+    same question ids in the same order: the input of advance.cut_round."""
     plan, _ = _plan(await side_sql.get_side_eval_sets(tournament_id, round_number, psql_db))
     _, vectors = combine_stored_evals(plan, await side_sql.get_side_evals(tournament_id, round_number, psql_db))
     return vectors

@@ -16,8 +16,9 @@ Stages, in order (what in the database says the stage is done):
   copy check   copy_stage.run_copy_check once, after the review: the later commit of a copying pair (both on a tie) and a miner
                copying public rollouts is held like a review hold (needs_review). done: side_submissions.copy_checked_at
   R1, R2, R3   rounds.create_side_round_task (R2 and R3 with the advancers of the round before) -> wait for the round's
-               trainings and evaluations -> evals.collect_round_evals -> advance.advance_round.
-                                                                          done: the round's task and its side_evals rows
+               trainings and evaluations -> evals.collect_round_evals.    done: the round's task and its side_evals rows
+  cut          extensions.round_cut before the next round (or the final) starts: 8 -> 4 -> 1. An undecided cut adds 500
+               reserve questions per cycle (planned, then evaluated) until decided.  done: the cut is decided or by mean
   final        final.run_final_step each cycle with the R3 advancers until it returns True; the tournament is then completed.
                SIDE_FINAL_STAGE_HOURS after R3's evals were stored it is no longer called: the tournament needs an operator.
 Round tasks go through the normal task evaluation of the lifecycle (their per-question losses are what collect_round_evals
@@ -54,6 +55,7 @@ from validator.side_tournament import copy_stage
 from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
+from validator.side_tournament import extensions
 from validator.side_tournament import pool
 from validator.side_tournament import reveal
 from validator.side_tournament import review
@@ -84,6 +86,9 @@ SIDE_STAGE_GRACE_HOURS = (
 )
 SIDE_REVIEW_HOLD_HOURS = 0.0  # D11 default, waits on WanderingWeights: how long round 1 waits, after the draw, for a held review
 SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R3's evals
+# Whether an undecided cut may also use the pool's final split once the spare split is used up (extensions.reserve_ids).
+# False holds the final split out for the final against the boss; week 1 has no boss and may set it (not wired yet).
+SIDE_FINAL_SPLIT_FOR_EXTENSIONS = False
 # plan section 2 step 12: R1-R3 here; the final (round SIDE_FINAL_ROUND_NUMBER) is run by final.run_final_step
 SIDE_ROUND_NUMBERS = tuple(n for n in rounds.SIDE_ROUND_NUMBERS if n != evals.SIDE_FINAL_ROUND_NUMBER)
 SIDE_REVIEW_PASS = review.ALLOWED
@@ -197,6 +202,24 @@ async def pin_build(config: Config, build_id: int) -> None:
     from validator.infrastructure.content_service import post_content_service
 
     await post_content_service(service_cst.AFFINE_GRPO_PIN_ENDPOINT.format(build_id=build_id), config.keypair)
+
+
+async def load_extension_records(config: Config, build_id: int, task, question_ids: list[str]) -> list[dict]:
+    """The test records of an extension's questions, cut from the pool's build and written as prep writes a round task's
+    test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format)."""
+    from validator.side_tournament.round_test_set import question_rows
+    from validator.tasks.datasets.preparation import change_to_json_format
+    from validator.tasks.datasets.preparation import columns_for_split
+    from validator.tasks.datasets.preparation import download_and_load_dataset
+    from validator.tasks.datasets.preparation import pick_columns_to_sample
+    from validator.tasks.datasets.preparation import standardize_grpo_column_names
+    from validator.tasks.models import FileFormat
+
+    build = await _fetch_build(config, build_id)
+    train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
+    test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
+    rows = standardize_grpo_column_names(question_rows(train_ds, test_ds, set(question_ids), "extension questions"), task)
+    return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
 
 async def read_object(object_key: str) -> bytes:
@@ -404,9 +427,17 @@ async def _round_settled(task_id: str, db) -> bool:
     return succeeded <= done
 
 
-async def _advancers(tid: str, round_number: int, db) -> list[str]:
-    vectors = await evals.get_round_vectors(tid, round_number, db)
-    return advance.advance_round(vectors).advanced if vectors else []
+async def _round_cut(run: _Run, round_number: int) -> advance.CutResult | None:
+    """The round's settled cut, or None while an extension of it is planned or evaluated (extensions.round_cut)."""
+    task_id = await _round_task_id(run.tournament_id, round_number, run.db)
+    return await extensions.round_cut(
+        run.tournament_id,
+        round_number,
+        task_id,
+        run.config,
+        load_records=load_extension_records,
+        final_split_available=SIDE_FINAL_SPLIT_FOR_EXTENSIONS,
+    )
 
 
 async def _start_round(run: _Run, round_number: int, hotkeys: list[str]) -> str:
@@ -429,7 +460,13 @@ async def _rounds_and_final(run: _Run, r1_hotkeys: list[str] | None, final_step,
     for n in SIDE_ROUND_NUMBERS:
         task_id = await _round_task_id(tid, n, db)
         if task_id is None:
-            hotkeys = r1_hotkeys if n == 1 else await _advancers(tid, n - 1, db)
+            if n == 1:
+                hotkeys = r1_hotkeys
+            else:
+                cut = await _round_cut(run, n - 1)
+                if cut is None:
+                    return f"round{n - 1}-extension"
+                hotkeys = cut.advanced
             if not hotkeys:
                 logger.error(f"Side tournament {tid}: nobody to play round {n}")
                 return f"round{n}-empty"
@@ -444,11 +481,16 @@ async def _rounds_and_final(run: _Run, r1_hotkeys: list[str] | None, final_step,
                 return f"round{n}-hold"
             await tournament_sql.update_round_status(generate_round_id(tid, n), RoundStatus.COMPLETED, db)
             return f"round{n}-evals"
-    finalists = await _advancers(tid, SIDE_ROUND_NUMBERS[-1], db)
+    last = SIDE_ROUND_NUMBERS[-1]
+    cut = await _round_cut(run, last)
+    if cut is None:
+        return f"round{last}-extension"
+    finalists = cut.advanced
     if not finalists:
         logger.error(f"Side tournament {tid}: nobody reached the final")
         return "final-empty"
-    started = await side_sql.get_side_round_evaluated_at(tid, SIDE_ROUND_NUMBERS[-1], db)
+    # The final's clock starts when round 3's last eval set (its last extension, if any) was first stored.
+    started = await side_sql.get_side_round_evaluated_at(tid, await extensions.last_eval_key(tid, last, db), db)
     if started is not None and now > _utc(started) + timedelta(hours=SIDE_FINAL_STAGE_HOURS):
         # run_final_step retries failed training, evals and gates for ever: past the deadline an operator takes over.
         message = (
