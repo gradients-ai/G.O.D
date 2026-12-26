@@ -33,7 +33,7 @@ A JSON list. Each row is an object with two string fields:
 ```
 
 - `id` is the question id from the train file's `extra.task_id`.
-- `completion` is your answer text for that question. Its model is your choice: any model, including APIs, and you declare which (**OPEN**, D2).
+- `completion` is your answer text for that question. Any model may write it, including APIs. You do not declare the model, since the validator cannot check it (**OPEN**, D2).
 - Several rows per id are allowed, for example several solutions to one question. Every row is kept and checked on its own. The only cap is the file size.
 - File size cap: 500 MB (proposed, not final).
 - Use only ids from the Affine train data. Rows with unknown ids are dropped.
@@ -101,7 +101,7 @@ A row is dropped when any chunk is flagged. Write each completion about its own 
 
 **Drop counts (planned, OPEN).** The validator records how many of your rows were dropped. Publishing per-miner counts by reason (invalid, pool, unknown id, blob, scan) is planned but not built yet. Content would never be published, only counts.
 
-**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The check runs once per tournament, after the scan and the code review and before round 1. The earliest commit wins: in a flagged pair the later commit is held, and both are held when the commit times are equal. A miner whose completions copy the public rollouts is held too. A held miner sits out round 1 like a miner held in code review, and an operator is told and decides: agree excludes the miner, skip lets it play. When you give several rows for one id, the best-matching pair of rows counts, and up to 16 distinct rows per id are compared. The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
+**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The check runs once per tournament, after the scan and the code review and before round 1. The earliest commit wins: in a flagged pair the later commit is held, and both are held when the commit times are equal. A miner whose completions copy the public rollouts is held too. A held miner sits out round 1 like a miner held in code review, and an operator is told and decides: agree excludes the miner, skip lets it play. When you give several rows for one id, every row is compared and the best-matching pair of rows counts. The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
 
 ## What your script gets
 
@@ -176,13 +176,13 @@ Review is an LLM check and is a floor, not the full rule. See [Policy](miner.md#
 | Open | Decision | Current default |
 | --- | --- | --- |
 | D1 | Where the 5,000 pool questions come from | Train data plus the eligible test pool, and drawn ids are removed from the train file |
-| D2 | Who may write the answers | Any model, including APIs. You declare it |
+| D2 | Who may write the answers | Any model, including APIs. No declaration, since it cannot be checked |
 | D3 | Advancement | Top half by mean, plus anyone not separable at paired 99%, at most 2 extra |
 | D4 | The boss | The current text champion's script, no answers file |
 | D5 | Scan embedder and threshold | Open embedder, at most 1% false drops. Threshold TBD |
 | D6 | Benchmarks, sizes, margins | As in the table above |
 | D7 | Payout | Fixed prize, no emission share. Amount TBD |
-| D8 | File caps | 500 MB; several rows per train id allowed (WanderingWeights, 26 Dec) |
+| D8 | File caps | 500 MB file cap only, so the validator can load the file; any number of rows per train id (WanderingWeights, 26 Dec) |
 | D9 | Sampling | 4 completions per question, current decoding |
 | D10 | Weights | Full weights every round |
 | D11 | Dates and windows | 72 h to commit, 12 h reveal grace, 6 h clean and scan grace. Start date TBD |
