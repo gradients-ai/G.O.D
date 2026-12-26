@@ -479,6 +479,25 @@ async def _fail_affine_seed_prep(qw, affine, times: int):  # noqa: F811
     return seed
 
 
+class TestAFailedRoundDrawAlerts:
+    async def test_a_failed_affine_draw_for_a_failed_role_alerts_and_raises(self, qw, unavailable, monkeypatch):  # noqa: F811
+        monkeypatch.setattr(affine_quant, "affine_quant_model", AsyncMock(return_value=KING_REPO))
+        seeds = await qw.create_seeds()
+        for row in qw.env.store.rows:
+            if row.task_id == seeds[unavailable.role].task_id:
+                row.status = SeedStatus.FAILED
+        monkeypatch.setattr(seed_tasks, "create_affine_quant_task", AsyncMock(side_effect=ValueError("no build")))
+
+        with pytest.raises(ValueError, match="no build"):
+            await task_creator._create_boss_round_task_without_boss(
+                unavailable.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
+            )
+
+        (key, message, _), _ = seed_tasks.alert_seed_issue.await_args
+        assert key == f"{QUANT_TID}:{unavailable.slot.value}:affine_round_draw"
+        assert "no build" in message and "retried every cycle" in message
+
+
 class TestFallbackWhenAffineTasksKeepFailingPrep:
     async def test_after_the_seeds_attempts_fail_prep_the_round_plays_the_normal_task_without_the_boss(
         self,
@@ -511,6 +530,33 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
 
         assert not is_affine_quant_task(qw.env.tasks[seed.task_id]) and len(affine.calls) == 2
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
+    async def test_a_round_task_replacement_past_the_count_is_the_normal_task(self, qw, affine, monkeypatch):  # noqa: F811
+        """replace_tournament_task applies the same count as the seed path: the Affine task that takes the slot past it is
+        replaced by the slot's normal task on its text seed, alerted and recorded, never recreated as Affine."""
+        alert = AsyncMock()
+        monkeypatch.setattr(seed_tasks, "alert_seed_issue", alert)
+        seed = await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES - 1)
+        original = qw.env.tasks[seed.task_id]
+        original.status = TaskStatus.PREP_TASK_FAILURE
+        _ReplaceHarness(qw, monkeypatch, original)
+        monkeypatch.setattr(task_creator, "create_new_task_of_same_type", _real_same_type)  # the harness fakes it
+        recreate = AsyncMock()
+        monkeypatch.setattr(task_creator, "recreate_affine_quant_task", recreate)
+
+        new_id = await task_creator.replace_tournament_task(
+            str(original.task_id), QUANT_TID, f"{QUANT_TID}_round_004", None, f"{QUANT_TID}_round_004_pair_001", qw.config
+        )
+
+        recreate.assert_not_awaited()
+        new = qw.env.tasks[new_id]
+        assert not is_affine_quant_task(new) and new.status == TaskStatus.AWAITING_UPSTREAM
+        live = qw.sources.live(QUANT_TID, affine.slot)
+        assert live.quant_task_id == new.task_id and live.source_kind == QuantSourceKind.TEXT_SEED
+        assert live.source_role == QUANT_SLOT_SPECS[affine.slot].text_role and live.source_model_repo is None
+        assert next(row for row in qw.sources.sources if row.quant_task_id == original.task_id).superseded
+        assert alert.await_args.args[0].endswith(":affine_prep_fallback")
+        assert qw.sources.affine_fallbacks == {(QUANT_TID, affine.slot): seed_tasks.AFFINE_FALLBACK_PREP_FAILURES}
 
     async def test_fewer_prep_failures_keep_the_affine_task(self, qw, affine, monkeypatch):  # noqa: F811
         monkeypatch.setattr(seed_tasks, "alert_seed_issue", AsyncMock())
@@ -568,7 +614,6 @@ class TestASlotFromBeforeTheDeployStaysNormal:
         assert not is_affine_quant_task(task) and task.task_id in qw.registered and affine.calls == []
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
 
-
     async def test_it_stays_normal_when_a_failed_replacement_left_it_no_live_source_row(self, qw, affine, monkeypatch):  # noqa: F811
         """A replacement whose seed insert failed deletes its task and source row, leaving only the superseded text-seed
         row: the slot held its normal task, so the retry is its normal task, not an Affine one."""
@@ -584,6 +629,7 @@ class TestASlotFromBeforeTheDeployStaysNormal:
         new = qw.quant_seed(affine.role)
         assert new.attempt == old.attempt + 1 and not is_affine_quant_task(qw.env.tasks[new.task_id])
         assert affine.calls == [] and qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
+
 
 class TestTheAgeLookupDoesNotHideTheDrawError:
     async def test_the_draw_error_is_raised(self, qw, unavailable, monkeypatch):  # noqa: F811

@@ -65,6 +65,8 @@ from validator.tournament.models import ImageTaskSpec
 from validator.tournament.models import KnockoutRound
 from validator.tournament.models import QuantRoundSpec
 from validator.tournament.models import QuantSourceKind
+from validator.tournament.models import QuantTaskSource
+from validator.tournament.models import QuantTournamentSource
 from validator.tournament.models import Round
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
@@ -1416,13 +1418,18 @@ async def replace_tournament_task(
     # that task; nothing new is created.
     adopted = await _live_quant_replacement(original_task_id, config) if is_quant_task else None
     resumed = adopted is not None  # the new task is one an earlier pass created: it may be registered or assigned already
+    fallback_source: QuantTaskSource | None = None  # the source row of an Affine slot's normal task (_affine_round_task_fallback)
 
     try:
         if adopted is not None:
             logger.warning(f"Task {original_task_id} was already replaced by {adopted.task_id}; completing that replacement")
             new_task = adopted
         elif is_quant_task:
-            new_task = await create_new_task_of_same_type(original_task_obj, config)
+            fallback = await _affine_round_task_fallback(original_task_obj, tournament_id, config)
+            if fallback is not None:
+                new_task, fallback_source = fallback
+            else:
+                new_task = await create_new_task_of_same_type(original_task_obj, config)
         elif boss_trains_with_round:
             logger.info(
                 "Replacing the GRPO task of a seeded text round with the GRPO task again (fixed model, latest or pinned build)"
@@ -1487,7 +1494,8 @@ async def replace_tournament_task(
         original_source = await quant_sources_sql.get_quant_task_source(original_task_id, config.psql_db)
         if original_source is not None:
             linked = await quant_sources.record_new_quant_task(
-                original_source.model_copy(
+                fallback_source
+                or original_source.model_copy(
                     update={
                         "quant_task_id": UUID(str(new_task.task_id)),
                         # A text_seed row is released again onto its text task's model; any other kind keeps the
@@ -1829,8 +1837,8 @@ async def _create_boss_round_task_without_boss(
     """
     # seed_tasks imports this module, so the draws are imported here.
     from validator.tournament.seed_tasks import affine_slot_drawn
+    from validator.tournament.seed_tasks import alert_seed_issue
     from validator.tournament.seed_tasks import draw_affine_or_fall_back
-    from validator.tournament.seed_tasks import draw_compression_task
 
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     text_role = QUANT_SLOT_SPECS[slot].text_role
@@ -1849,19 +1857,21 @@ async def _create_boss_round_task_without_boss(
         else:
             replacing_task_id = live.quant_task_id
     if task is None:
-        created = await draw_affine_or_fall_back(role, tournament_id, config, replacing_task_id) if is_affine else None
+        created = None
+        if is_affine:
+            try:
+                created = await draw_affine_or_fall_back(role, tournament_id, config, replacing_task_id)
+            except Exception as e:
+                message = redact_url_queries(
+                    f"Boss round {round_id}: the Affine task of slot {slot.value} (seed {role.value} failed) could not be "
+                    f"created: {e}. The round waits; it is retried every cycle."
+                )
+                await alert_seed_issue(f"{tournament_id}:{slot.value}:affine_round_draw", message, config)
+                raise
         if created is not None:
             new_source = quant_sources.new_affine_task_source(UUID(str(created.task_id)), tournament_id, slot, created.model_id)
         else:
-            if binding is None:
-                binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
-                if binding is None:
-                    raise MissingBossRoundSeeds(tournament_id, [text_role.value])
-            text_seed = await quant_sources.slot_text_seed(binding, slot, config)
-            if text_seed is None:
-                raise MissingBossRoundSeeds(tournament_id, [text_role.value])
-            created = await draw_compression_task(role, tournament_id, text_seed, config)
-            new_source = quant_sources.new_task_source(UUID(str(created.task_id)), binding, slot, text_seed)
+            created, new_source = await _draw_slot_normal_task(role, tournament_id, binding, config)
         source = await quant_sources.record_new_quant_task(new_source, config, replacing_task_id)
         is_ours = source.quant_task_id == UUID(str(created.task_id))
         task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
@@ -1871,6 +1881,53 @@ async def _create_boss_round_task_without_boss(
         await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
     logger.warning(f"Boss round {round_id}: seed {role.value} failed; plays its own task {task.task_id} (no boss entry)")
     return task
+
+
+async def _draw_slot_normal_task(
+    role: SeedRole, tournament_id: str, binding: QuantTournamentSource | None, config: Config
+) -> tuple[RawTask, QuantTaskSource]:
+    """The normal compression task of a quant seed role's slot (seed_tasks.draw_compression_task on the slot's text seed)
+    and its source row, not yet recorded. Raises MissingBossRoundSeeds while the quant tournament is not bound or the slot's
+    text seed has no final row."""
+    # seed_tasks imports this module, so the draw is imported here.
+    from validator.tournament.seed_tasks import draw_compression_task
+
+    slot = QUANT_SLOT_BY_SEED_ROLE[role]
+    text_role = QUANT_SLOT_SPECS[slot].text_role
+    if binding is None:
+        binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
+        if binding is None:
+            raise MissingBossRoundSeeds(tournament_id, [text_role.value])
+    text_seed = await quant_sources.slot_text_seed(binding, slot, config)
+    if text_seed is None:
+        raise MissingBossRoundSeeds(tournament_id, [text_role.value])
+    created = await draw_compression_task(role, tournament_id, text_seed, config)
+    return created, quant_sources.new_task_source(UUID(str(created.task_id)), binding, slot, text_seed)
+
+
+async def _affine_round_task_fallback(
+    task: RawTask, tournament_id: str, config: Config
+) -> tuple[RawTask, QuantTaskSource] | None:
+    """The replacement of an Affine round task whose slot fell back, already (quant_affine_fallbacks) or now that enough of
+    its Affine tasks failed prep (seed_tasks.affine_prep_fallback, which records and alerts): the slot's normal compression
+    task and its source row (_draw_slot_normal_task). None for any other task, or while the slot stays Affine: the
+    replacement is then create_new_task_of_same_type's."""
+    # seed_tasks imports this module, so the check is imported here.
+    from validator.tournament.seed_tasks import affine_prep_fallback
+
+    if not is_affine_quant_task(task):
+        return None
+    source = await quant_sources_sql.get_quant_task_source(task.task_id, config.psql_db)
+    if source is None or source.source_kind != QuantSourceKind.AFFINE:
+        return None
+    role = QUANT_SLOT_SPECS[source.slot].quant_seed_role
+    if role is None:
+        return None
+    fell_back = await quant_sources_sql.affine_slot_fell_back(tournament_id, source.slot, config.psql_db)
+    if not fell_back and not await affine_prep_fallback(source.slot, tournament_id, config):
+        return None
+    logger.warning(f"Tournament {tournament_id}: Affine task {task.task_id} of {source.slot.value} is replaced by a normal task")
+    return await _draw_slot_normal_task(role, tournament_id, None, config)
 
 
 async def _create_quant_boss_round_tasks(tournament_id: str, round_id: str, config: Config) -> list[RawTask]:

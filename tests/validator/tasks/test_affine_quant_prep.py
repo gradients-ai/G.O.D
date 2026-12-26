@@ -447,7 +447,9 @@ class TestPrep:
             await preparation._copy_checked_file("https://fresh/train", "0" * 64, "x.json", "Affine train file")
         assert not upload.called
         good = preparation._file_sha256(str(source))
-        assert await preparation._copy_checked_file("https://fresh/train", good, "x.json", "Affine train file") == "https://minio/x"
+        assert (
+            await preparation._copy_checked_file("https://fresh/train", good, "x.json", "Affine train file") == "https://minio/x"
+        )
 
     def test_a_grpo_task_is_not_an_affine_quant_task(self):
         grpo = GrpoRawTask(
