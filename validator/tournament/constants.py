@@ -510,10 +510,14 @@ AFFINE_QUANT_FALLBACK_AFTER_SECONDS = 6 * 3600
 # starts the count again (a later fallback, never an earlier one).
 AFFINE_QUANT_FALLBACK_MIN_FAILURES = 3
 AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS = 3600
-# The slot also falls back once this many of its Affine tasks failed prep in the tournament: a prep failure that repeats
-# (the model's tokenizer, too few calibration prompts, a hash mismatch) would otherwise replace Affine with Affine until the
-# seed runs out of replacements.
-AFFINE_QUANT_FALLBACK_PREP_FAILURES = 2
+# The slot also falls back once this many of its Affine tasks failed prep (PREP_TASK_FAILURE) in the tournament: a prep
+# failure that repeats would otherwise replace Affine with Affine until the seed runs out of replacements. An Affine task
+# fails prep on a missing build record, too few calibration prompts in the build's test pool, any error loading the
+# model's tokenizer or publishing the calibration set, or a data fetch that kept failing for
+# validator/lifecycle/constants.py AFFINE_QUANT_PREP_FETCH_MAX_FAILURES attempts. A shorter fetch failure (a hash mismatch
+# included) only holds the task PENDING. Three, so one brief tokenizer-load failure does not cost the slot its Affine task.
+# The fallback is recorded (quant_affine_fallbacks), so the slot stays normal even if its normal task is then discarded.
+AFFINE_QUANT_FALLBACK_PREP_FAILURES = 3
 
 
 def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:

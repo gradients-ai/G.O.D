@@ -174,12 +174,16 @@ async def _hold_prep(original: AnyTypeRawTask, error: Exception, config: Config)
     (_is_prep_setup_fault). It is neither failed nor replaced: a redraw would hit the same service or the same install, and
     for a tournament seed it would spend a replacement on our own fault. The failure that reaches the alert count
     (PREP_FETCH_FAILURES_BEFORE_ALERT, or PREP_SETUP_FAULT_FAILURES_BEFORE_ALERT for a setup fault) alerts once; the retries
-    go on at the capped backoff for as long as the failure lasts.
+    go on at the capped backoff for as long as the failure lasts. An Affine compression task whose fetch keeps failing is
+    failed instead once it reaches AFFINE_QUANT_PREP_FETCH_MAX_FAILURES (_fail_held_affine_prep).
     """
     task_id = str(original.task_id)
     setup_fault = _is_prep_setup_fault(error)
     previous = _PREP_FETCH_BACKOFF.get(task_id)
     failures = previous.failures + 1 if previous else 1
+    if not setup_fault and is_affine_quant_task(original) and failures >= lifecycle_cst.AFFINE_QUANT_PREP_FETCH_MAX_FAILURES:
+        await _fail_held_affine_prep(original, error, failures, config)
+        return
     delay = prep_fetch_retry_delay_seconds(failures)
     _PREP_FETCH_BACKOFF[task_id] = PrepFetchBackoff(failures=failures, retry_at=time.monotonic() + delay)
     original.status = TaskStatus.PENDING
@@ -210,6 +214,31 @@ async def _hold_prep(original: AnyTypeRawTask, error: Exception, config: Config)
             f"Data prep could not fetch the task's data {failures} times in a row. {retry_note} until the data can be fetched."
         )
     await notify_evaluation_exception(config, task_id=task_id, task_type=original.task_type, context=context, error=error)
+
+
+async def _fail_held_affine_prep(original: AnyTypeRawTask, error: Exception, failures: int, config: Config) -> None:
+    """An Affine compression task whose data fetch failed AFFINE_QUANT_PREP_FETCH_MAX_FAILURES times in a row: it ends
+    PREP_TASK_FAILURE (as it was before prep), so it is replaced like any prep failure and counts towards its slot's
+    fallback to the normal compression task."""
+    task_id = str(original.task_id)
+    _PREP_FETCH_BACKOFF.pop(task_id, None)
+    original.status = TaskStatus.PREP_TASK_FAILURE
+    add_context_tag("status", original.status.value)
+    await tasks_sql.update_task(original, config.psql_db)
+    logger.error(
+        f"Affine compression task {task_id}: data prep could not fetch its data {failures} times in a row: {error}; "
+        f"marked {TaskStatus.PREP_TASK_FAILURE.value}"
+    )
+    await notify_evaluation_exception(
+        config,
+        task_id=task_id,
+        task_type=original.task_type,
+        context=(
+            f"Data prep of an Affine compression task could not fetch its data {failures} times in a row. The task is failed "
+            "and replaced like any prep failure; repeated prep failures move its slot to the normal compression task."
+        ),
+        error=error,
+    )
 
 
 async def _prep_task(task: AnyTypeRawTask, config: Config):
