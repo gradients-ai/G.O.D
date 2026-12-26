@@ -183,6 +183,12 @@ GRPO_EVAL_RUNPOD_INSTANCE_TYPES = QUANT_EVAL_RUNPOD_INSTANCE_TYPES
 QUANT_VLLM_MAX_NUM_SEQS = 1
 QUANT_VLLM_LOGPROBS_MODE = "raw_logprobs"
 QUANT_VLLM_SEED = 0
+# The quant engine scores one prompt at a time, so its KV cache is sized for one sequence (bf16 K and V for every
+# layer over max_model_len + slack tokens, times headroom) instead of vLLM's default share of the GPU
+# (gpu_memory_utilization 0.92). The default left under 1 GiB free for the prompt-logprob tensors of a 2-bit
+# kernel at 17k tokens on an H100. The KV size does not enter the loss math.
+QUANT_VLLM_KV_SLACK_TOKENS = 1024
+QUANT_VLLM_KV_HEADROOM = 1.25
 # What the quant engine reads besides the repo's weights and config.json (see quant_vllm): the HF tokenizer, as
 # quant prep used; HF-format config only, never params.json; safetensors only, so consolidated*.safetensors cannot
 # switch the loader to Mistral format; and no sampling defaults from the repo's generation_config.json.

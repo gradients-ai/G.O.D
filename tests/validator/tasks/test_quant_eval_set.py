@@ -306,3 +306,12 @@ class TestQuantEvalMaxSequenceLen:
         assert len(build.examples) == 1
         assert build.n_skipped_long == 1
         assert all(len(example.input_ids) + 1 <= 12 for example in build.examples)
+
+
+def test_the_prod_cap_keeps_32k_rows_and_still_yields_to_a_shorter_context():
+    from validator.tasks.prep import constants as prep_cst
+
+    assert prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN == 32768
+    assert quant_eval_max_sequence_len(None, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN) == 32768
+    assert quant_eval_max_sequence_len(32768, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN) == 32767
+    assert quant_eval_max_sequence_len(8192, prep_cst.QUANT_EVAL_MAX_SEQUENCE_LEN) == 8191
