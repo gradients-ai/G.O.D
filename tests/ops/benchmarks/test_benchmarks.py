@@ -13,6 +13,7 @@ from ops.tools.benchmarks.common import select_items
 from ops.tools.benchmarks.gates import aa_noise
 from ops.tools.benchmarks.gates import gate_verdict
 from ops.tools.benchmarks.gates import run_benchmark_gates
+from ops.tools.benchmarks.gates import uplift_rule
 
 
 # ---- scorers
@@ -138,10 +139,10 @@ def _config(client, **kw):
     )
 
 
-async def test_gates_same_items_and_pass():
+async def test_gates_same_items_and_a_tie_does_not_pass():
     client = FakeClient({"boss": 1.0, "chal": 1.0})
     result = await run_benchmark_gates("chal", "boss", _config(client, seed=7))
-    assert result.passed
+    assert not result.passed and result.rule["reason"] == "the average uplift is not above 0"
     entry = result.per_benchmark["maths"]
     assert entry["n_items"] == 20 and entry["passed"] and entry["margin"] == 0.02 and entry["seed"]
     assert sorted(client.seen["chal"]) == sorted(client.seen["boss"])
@@ -149,6 +150,11 @@ async def test_gates_same_items_and_pass():
     assert again.per_benchmark["maths"]["items_sha256"] == entry["items_sha256"]
     other = await run_benchmark_gates("chal", "boss", _config(FakeClient({"boss": 1.0, "chal": 1.0}), seed=8))
     assert other.per_benchmark["maths"]["items_sha256"] != entry["items_sha256"]
+
+
+async def test_gates_better_passes():
+    result = await run_benchmark_gates("chal", "boss", _config(FakeClient({"boss": 0.5, "chal": 1.0})))
+    assert result.passed and result.rule["uplifts"] == {"maths": 0.5}
 
 
 async def test_gates_worse_fails():
@@ -197,6 +203,55 @@ async def test_openai_compat_client_shape():
     client = OpenAICompatClient({"org/m": "http://box:8000/"}, http=http)
     assert await client.complete("org/m", "hi", n=2, temperature=0.5, max_tokens=8) == ["a", "b"]
     assert seen["url"] == "http://box:8000/v1/chat/completions" and b'"n":2' in seen["body"].replace(b" ", b"")
+
+
+# ---- the final gate rule (D6)
+
+
+def _scores(**uplifts):
+    return {name: {"challenger_mean": 0.5 + uplift, "boss_mean": 0.5} for name, uplift in uplifts.items()}
+
+
+ALLOW = {"tb2": 0.045, "lcb": 0.02, "maths": 0.02, "ifeval": 0.02}
+
+
+def test_uplift_rule_passes_on_a_positive_average_with_no_regression():
+    out = uplift_rule(_scores(tb2=0.01, lcb=0.0, maths=0.03, ifeval=0.01), allowances=ALLOW)
+    assert out.passed and out.regressed == [] and out.average_uplift == pytest.approx(0.0125)
+
+
+def test_uplift_rule_allows_one_regression_within_its_allowance():
+    out = uplift_rule(_scores(tb2=-0.04, lcb=0.02, maths=0.05, ifeval=0.01), allowances=ALLOW)
+    assert out.passed and out.regressed == ["tb2"]
+
+
+def test_uplift_rule_fails_one_regression_beyond_its_allowance():
+    out = uplift_rule(_scores(tb2=0.2, lcb=0.02, maths=-0.03, ifeval=0.01), allowances=ALLOW)
+    assert not out.passed and out.reason == "maths regresses beyond its allowance"
+
+
+def test_uplift_rule_fails_two_regressions_even_when_small():
+    out = uplift_rule(_scores(tb2=0.2, lcb=-0.001, maths=-0.001, ifeval=0.01), allowances=ALLOW)
+    assert not out.passed and out.regressed == ["lcb", "maths"]
+
+
+def test_uplift_rule_fails_a_zero_or_negative_average():
+    assert not uplift_rule(_scores(tb2=0.0, lcb=0.0, maths=0.0, ifeval=0.0), allowances=ALLOW).passed
+    out = uplift_rule(_scores(tb2=-0.04, lcb=0.01, maths=0.01, ifeval=0.01), allowances=ALLOW)
+    assert not out.passed and out.reason == "the average uplift is not above 0"
+
+
+def test_uplift_rule_fails_closed_on_a_missing_or_errored_benchmark():
+    scores = _scores(tb2=0.1, lcb=0.1, maths=0.1)
+    assert uplift_rule(scores, allowances=ALLOW).reason == "ifeval has no result"
+    scores["ifeval"] = {"error": "boom", "challenger_mean": 1.0, "boss_mean": 0.0}
+    assert not uplift_rule(scores, allowances=ALLOW).passed
+    assert not uplift_rule({}, benchmarks=(), allowances=ALLOW).passed
+
+
+def test_uplift_rule_defaults_to_the_four_benchmarks_and_their_allowances():
+    out = uplift_rule(_scores(tb2=0.01, lcb=0.01, maths=0.01, ifeval=0.01))
+    assert out.passed and set(out.allowances) == {"tb2", "lcb", "maths", "ifeval"}
 
 
 # ---- A/A noise

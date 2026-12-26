@@ -1,8 +1,9 @@
-"""The final's benchmark gates: the challenger must be "no worse" than the boss on each benchmark.
+"""The final's benchmark gates.
 
-Same items for both models (one seeded draw per benchmark). Per item score vectors are compared with the repo's paired
-99% bootstrap (validator.side_tournament.advance.accuracy_gap_lower_bound): the gate passes when the lower bound of
-mean(challenger - boss) is above -margin.
+Same items for both models (one seeded draw per benchmark). Per benchmark, the per-item score vectors are compared with the
+repo's paired 99% bootstrap (validator.side_tournament.advance.accuracy_gap_lower_bound) and the lower bound is recorded next
+to its margin. Whether the challenger passes is uplift_rule (D6): average uplift above 0, at most one regression, within that
+benchmark's allowance (constants.BENCHMARK_ALLOWANCES).
 """
 
 import asyncio
@@ -22,6 +23,7 @@ from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import items_digest
 from ops.tools.benchmarks.common import select_items
+from ops.tools.benchmarks.constants import BENCHMARK_ALLOWANCES
 from validator.side_tournament.advance import accuracy_gap_lower_bound
 
 
@@ -30,9 +32,57 @@ RUNNERS: dict[str, RunFn] = {"tb2": tb2.run, "lcb": lcb.run, "maths": maths.run,
 
 
 class GateResults(BaseModel):
-    passed: bool
-    # name -> {lower_bound, margin, n_items, passed, seed, items_sha256, challenger_mean, boss_mean, error}
+    passed: bool  # uplift_rule over every enabled benchmark
+    # name -> {lower_bound, margin, n_items, passed, seed, items_sha256, challenger_mean, boss_mean, error}; the per-benchmark
+    # passed is the lower bound against its margin, for the record only
     per_benchmark: dict[str, dict] = Field(default_factory=dict)
+    rule: dict = Field(default_factory=dict)  # uplift_rule(...).model_dump()
+
+
+class UpliftVerdict(BaseModel):
+    passed: bool
+    reason: str
+    average_uplift: float | None = None  # mean over the benchmarks of (challenger mean - boss mean), in score units
+    uplifts: dict[str, float] = Field(default_factory=dict)
+    allowances: dict[str, float] = Field(default_factory=dict)
+    regressed: list[str] = Field(default_factory=list)  # benchmarks with an uplift below 0
+
+
+def uplift_rule(
+    per_benchmark: dict[str, dict],
+    benchmarks: tuple[str, ...] | None = None,
+    allowances: dict[str, float] | None = None,
+) -> UpliftVerdict:
+    """The final gate (D6), pure.
+
+    per_benchmark[name] holds challenger_mean and boss_mean (scores in [0, 1]), as run_benchmark_gates or the gate pod reports
+    them. Passes when the average uplift (challenger - boss) over `benchmarks` (default: every benchmark with an allowance) is
+    above 0, at most one benchmark regresses, and that one by no more than its allowance. A benchmark that is missing, has an
+    error or has no scores fails the gate (fail closed)."""
+    allowances = BENCHMARK_ALLOWANCES if allowances is None else allowances
+    names = tuple(allowances) if benchmarks is None else tuple(benchmarks)
+    if not names:
+        return UpliftVerdict(passed=False, reason="no benchmark")
+    uplifts: dict[str, float] = {}
+    for name in names:
+        row = per_benchmark.get(name) or {}
+        challenger, boss = row.get("challenger_mean"), row.get("boss_mean")
+        if row.get("error") or challenger is None or boss is None:
+            return UpliftVerdict(passed=False, reason=f"{name} has no result")
+        if name not in allowances:
+            return UpliftVerdict(passed=False, reason=f"{name} has no allowance")
+        uplifts[name] = float(challenger) - float(boss)
+    average = float(np.mean(list(uplifts.values())))
+    regressed = sorted(name for name, uplift in uplifts.items() if uplift < 0)
+    used = {name: allowances[name] for name in names}
+    verdict = dict(average_uplift=average, uplifts=uplifts, allowances=used, regressed=regressed)
+    if len(regressed) > 1:
+        return UpliftVerdict(passed=False, reason=f"{len(regressed)} benchmarks regress", **verdict)
+    if regressed and -uplifts[regressed[0]] > used[regressed[0]]:
+        return UpliftVerdict(passed=False, reason=f"{regressed[0]} regresses beyond its allowance", **verdict)
+    if not average > 0:
+        return UpliftVerdict(passed=False, reason="the average uplift is not above 0", **verdict)
+    return UpliftVerdict(passed=True, reason="passed", **verdict)
 
 
 def gate_verdict(challenger: list[float], boss: list[float], margin: float) -> dict:
@@ -73,13 +123,12 @@ async def _gate_one(name: str, challenger_repo: str, boss_repo: str, config: Ben
 
 
 async def run_benchmark_gates(challenger_repo: str, boss_repo: str, config: BenchmarkConfig) -> GateResults:
-    """Run every enabled benchmark for both models. Fails closed on any error."""
+    """Run every enabled benchmark for both models; passed is uplift_rule over them. Fails closed on any error."""
     names = list(config.enabled)
     verdicts = await asyncio.gather(*(_gate_one(n, challenger_repo, boss_repo, config) for n in names))
     per_benchmark = dict(zip(names, verdicts, strict=True))
-    return GateResults(
-        passed=bool(per_benchmark) and all(v["passed"] for v in per_benchmark.values()), per_benchmark=per_benchmark
-    )
+    rule = uplift_rule(per_benchmark, tuple(names))
+    return GateResults(passed=rule.passed, per_benchmark=per_benchmark, rule=rule.model_dump())
 
 
 def aa_noise(
