@@ -1,0 +1,95 @@
+"""The GGUF kind in the kind draw: one named file type per task, by width class."""
+
+import pytest
+
+from core.models.quant_models import QuantGgufFormat
+from core.models.quant_models import QuantKind
+from core.models.task_models import TaskType
+from validator.tournament import constants as t_cst
+from validator.tournament.quant_kind_draw import draw_quant_kinds
+from validator.tournament.quant_kind_draw import quant_slot_draw
+
+
+TOURNAMENT_IDS = [f"tourn_{i:04d}" for i in range(300)]
+SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
+GGUF_KIND = next(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind == QuantKind.GGUF)
+PINNED_TOURN_1 = [
+    ("mixed", "mixed-3.5bpw"),
+    ("free", None),
+    ("gguf", "gguf-IQ2_XS"),
+    ("mlx", "mlx-2bit-g64"),
+    ("fixed", "W2A16-asym-g32"),
+    ("mixed", "mixed-3.0bpw"),
+    ("gguf", "gguf-IQ3_M"),
+]
+
+
+class TestTheEntry:
+    def test_gguf_is_the_last_kind(self) -> None:
+        assert t_cst.QUANT_DRAW_KINDS[-1] == GGUF_KIND
+
+    def test_every_file_type_is_an_option_with_its_width_class(self) -> None:
+        options = {option.quant_format: (option.bit_width, option.width_key) for option in GGUF_KIND.options}
+
+        assert list(options) == list(QuantGgufFormat)
+        assert options[QuantGgufFormat.GGUF_Q2_K] == options[QuantGgufFormat.GGUF_IQ2_M] == (2, "2")
+        assert options[QuantGgufFormat.GGUF_Q3_K_M] == options[QuantGgufFormat.GGUF_IQ3_XXS] == (3, "3")
+        assert options[QuantGgufFormat.GGUF_Q4_K_M] == options[QuantGgufFormat.GGUF_IQ4_XS] == (4, "4")
+
+    def test_there_are_enough_slots_for_every_kind_in_the_first_pass(self) -> None:
+        assert len(SLOTS) >= len(t_cst.QUANT_DRAW_KINDS)
+
+
+class TestQuantSlotDraw:
+    def test_every_tournament_draws_gguf(self) -> None:
+        for tournament_id in TOURNAMENT_IDS[:50]:
+            draws = [quant_slot_draw(tournament_id, slot) for slot in SLOTS]
+            assert draws == list(draw_quant_kinds(tournament_id).values())
+            assert QuantKind.GGUF in {draw.kind for draw in draws}
+
+
+class TestTheDraw:
+    @pytest.mark.parametrize("tournament_id", TOURNAMENT_IDS[:100])
+    def test_every_tournament_has_each_kind_in_its_first_pass(self, tournament_id) -> None:
+        draws = list(draw_quant_kinds(tournament_id).values())
+
+        assert {draw.kind for draw in draws[: len(t_cst.QUANT_DRAW_KINDS)]} == set(QuantKind)
+
+    @pytest.mark.parametrize("tournament_id", TOURNAMENT_IDS[:100])
+    def test_a_gguf_slot_is_a_fixed_track_task_with_one_named_file_type(self, tournament_id) -> None:
+        gguf = [draw for draw in draw_quant_kinds(tournament_id).values() if draw.kind == QuantKind.GGUF]
+
+        assert gguf
+        for draw in gguf:
+            assert isinstance(draw.quant_format, QuantGgufFormat)
+            assert draw.task_type == TaskType.QUANTFIXEDTASK
+            assert draw.bit_width == draw.quant_format.spec().bits
+            assert draw.nats_budget is None
+
+    def test_a_repeat_never_takes_a_width_the_tournament_already_used(self) -> None:
+        widths = {option.quant_format: option.width_key for kind in t_cst.QUANT_DRAW_KINDS for option in kind.options}
+        n_kinds = len(t_cst.QUANT_DRAW_KINDS)
+
+        for tournament_id in TOURNAMENT_IDS:
+            draws = list(draw_quant_kinds(tournament_id).values())
+            used = {widths[draw.quant_format] for draw in draws[:n_kinds]}
+            for draw in draws[n_kinds:]:
+                if draw.quant_format is not None:
+                    assert widths[draw.quant_format] not in used
+                    used.add(widths[draw.quant_format])
+
+    def test_every_file_type_is_drawn(self) -> None:
+        drawn = {
+            draw.quant_format
+            for tournament_id in TOURNAMENT_IDS
+            for draw in draw_quant_kinds(tournament_id).values()
+            if draw.kind == QuantKind.GGUF
+        }
+
+        assert drawn == set(QuantGgufFormat)
+
+    def test_known_draws_never_move(self) -> None:
+        # Pinned: a change here moves the tasks of running tournaments.
+        draws = draw_quant_kinds("tourn_1")
+
+        assert [(draw.kind.value, draw.quant_format and draw.quant_format.value) for draw in draws.values()] == PINNED_TOURN_1

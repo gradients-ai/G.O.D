@@ -26,6 +26,7 @@ from core.models.quant_models import QuantTarget
 from core.models.task_models import TaskType
 from trainer.runtime import get_task_type
 from validator.evaluation.quant_artifacts import decoded_model_prefix
+from validator.scoring import affine_quant_ranking
 from validator.scoring.models import QuantCalibrationReferenceRecord
 from validator.scoring.models import QuantSkuReference
 from validator.tasks.models import InstructTextRawTask
@@ -725,3 +726,66 @@ class TestMissingQuantInputsBackstop:
 
         assert caplog.text.count("HELD and NOT dispatched") == 2 * every  # the ERROR is logged every time
         assert quant_inputs_alert.await_count == 3  # held row 1, row `every`, row `2 * every`
+
+
+def _affine_task(cls=_freeform_task, budget=0.03, **overrides):
+    from core.models.quant_models import QuantPenaltyUnit
+    from validator.tasks.models import nats_penalty_for_budget
+    from validator.tasks.synthetics.scheduler import affine_quant_dataset_type
+
+    fields = dict(dataset_type=affine_quant_dataset_type())
+    if cls is _freeform_task:
+        penalty = nats_penalty_for_budget(budget)
+        fields.update(
+            penalty_unit=QuantPenaltyUnit.NATS,
+            penalty_knee=penalty.knee,
+            penalty_curvature=penalty.curvature,
+            bar_cap=penalty.cap,
+        )
+    return cls(**{**fields, **overrides})
+
+
+class TestAffineRequest:
+    """An Affine compression task (GRPO columns, graded by pass rate) is dispatched like any compression task: the
+    calibration rows without a reference loss, and a target stated in pass rate."""
+
+    async def test_the_rows_go_out_without_a_reference_and_no_calibration_reference_is_needed(
+        self, calibration_store, sku_store
+    ):
+        task = _affine_task()
+        sku_store[task.task_id] = [_sku_reference(task, "", loss=0.75)]  # 1 - the king's pass rate
+        calibration_store.records[task.task_id] = {}
+
+        request = (await _request(task)).training_data
+
+        assert request.calibration == QuantCalibrationRequest(
+            examples_url=CAL_FRESH_URL, eval_set_fingerprint=CAL_FINGERPRINT, n_examples=3, reference=None
+        )
+        assert request.dataset_type == task.dataset_type
+
+    async def test_a_free_affine_target_is_a_pass_rate_floor_not_nats(self):
+        task = _affine_task(budget=0.03)
+
+        target = orchestrator.quant_target_from_reference(task, _sku_reference(task, "", loss=0.75))
+
+        assert target.penalty_unit.value == "pass_rate"
+        assert target.reference_pass_rate == pytest.approx(0.25)
+        assert target.allowed_pass_rate_drop == pytest.approx(0.03)
+        assert target.min_pass_rate == pytest.approx(0.22)
+        # Qualification is the paired per-question test at this confidence; min_pass_rate is the indicative line.
+        assert target.pass_rate_test_confidence == affine_quant_ranking.AFFINE_FREE_QUALIFY_CONFIDENCE == 0.99
+        assert target.knee_loss == target.cap_loss == target.bar == pytest.approx(0.78)
+        assert (target.budget_nats, target.cap_nats, target.knee, target.cap, target.bar_cap) == (None,) * 5
+
+    @pytest.mark.parametrize("cls", [_fixed_task, _freeform_task])
+    async def test_a_king_that_passes_every_prompt_still_publishes_a_target(self, cls):
+        task = _affine_task(cls)
+
+        target = orchestrator.quant_target_from_reference(task, _sku_reference(task, "", loss=0.0))
+
+        assert (target.reference_loss, target.reference_pass_rate) == (0.0, 1.0)
+        if cls is _freeform_task:
+            assert target.min_pass_rate == pytest.approx(0.97)
+
+    async def test_a_text_fixed_target_has_no_pass_rate(self):
+        assert _target_of(_fixed_task()).reference_pass_rate is None

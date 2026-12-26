@@ -74,6 +74,15 @@ async def test_file_is_written_with_zipped_losses_and_the_env_var_points_at_it(s
     assert [(e.input_ids, e.labels) for e in written.examples] == [(x.input_ids, x.labels) for x in EXAMPLES]
 
 
+async def test_an_affine_request_without_a_reference_writes_the_rows_without_losses(served, tmp_path):
+    await quant_calibration.write_quant_calibration_file(TASK_ID, HOTKEY, _request(reference=None), str(tmp_path))
+
+    written = QuantCalibrationSet.model_validate(json.loads((tmp_path / "quant_calibration_task-123_5HotkeyL.json").read_text()))
+    assert (written.reference_model, written.reference_loss, written.reference_sku) == (None, None, None)
+    assert [e.reference_loss for e in written.examples] == [None, None, None]
+    assert [(e.input_ids, e.labels) for e in written.examples] == [(x.input_ids, x.labels) for x in EXAMPLES]
+
+
 @pytest.mark.parametrize(
     "request_kwargs",
     [

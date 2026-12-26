@@ -33,10 +33,10 @@ from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import BaselineStats
 from core.models.quant_artifact_models import QuantDecodeRequest
 from core.models.quant_artifact_models import QuantDecodeResult
-from core.models.quant_models import QuantCalibrationReference
 from core.models.quant_models import QuantCalibrationRequest
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantFreeformRule
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantReferenceScore
 from core.models.quant_models import QuantTarget
 from core.models.quant_models import QuantTaskSpec
@@ -51,8 +51,20 @@ from core.models.task_models import TaskType
 logger = logging.getLogger(__name__)
 
 FREEFORM_TARGET_FIELDS = ("bar_cap", "bar", "knee", "knee_loss", "penalty_curvature", "cap", "cap_loss")
+# A free Affine compression task's target (penalty_unit "pass_rate") states its line as a loss and a pass rate, and no ratio.
+PASS_RATE_TARGET_FIELDS = (
+    "bar", "knee_loss", "cap_loss", "allowed_pass_rate_drop", "min_pass_rate", "pass_rate_test_confidence"
+)
 # Freeform-only target fields a freeform target may leave unset (a ratio task states no nats budget).
-FREEFORM_OPTIONAL_TARGET_FIELDS = ("penalty_unit", "budget_nats", "cap_nats", "penalty_curvature_nats")
+FREEFORM_OPTIONAL_TARGET_FIELDS = (
+    "penalty_unit",
+    "budget_nats",
+    "cap_nats",
+    "penalty_curvature_nats",
+    "allowed_pass_rate_drop",
+    "min_pass_rate",
+    "pass_rate_test_confidence",
+)
 
 
 class TrainRequest(BaseModel):
@@ -83,12 +95,16 @@ class TrainRequestQuant(TrainRequest):
         description="Path to the dataset file or Hugging Face dataset name",
         min_length=1,
     )
-    # The held-out loss is read like instruct/chat text.
-    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType
+    # The held-out loss is read like instruct/chat text; an Affine compression task carries the Affine GRPO columns.
+    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType | GrpoDatasetType
     file_format: FileFormat
     task_type: TaskType
     quant_spec: QuantTaskSpec | None = Field(
-        None, description="Fixed track only: one format for all layers, or mixed precision under a bits budget; None for freeform"
+        None,
+        description=(
+            "Fixed track only: one format for all layers, mixed precision under a bits budget (kind=mixed), one MLX "
+            "format (kind=mlx) or one GGUF file type (kind=gguf); None for freeform"
+        ),
     )
     decode: QuantDecodeRequest | None = Field(
         None, description="Freeform only: decode the uploaded artifact on the trainer; None skips the decode"
@@ -97,7 +113,11 @@ class TrainRequestQuant(TrainRequest):
         ..., description="The miner's published reference bar (bar fields freeform only); every compression task has one"
     )
     calibration: QuantCalibrationRequest = Field(
-        ..., description="The calibration rows the trainer hands the miner; every compression task has them"
+        ...,
+        description=(
+            "The calibration rows the trainer hands the miner; every compression task has them, with the reference's losses "
+            "on them except on an Affine compression task (GRPO columns, graded by pass rate)"
+        ),
     )
 
     @field_validator("task_type")
@@ -126,9 +146,23 @@ class TrainRequestQuant(TrainRequest):
             raise ValueError(
                 f"QuantFixedTask quant_target must not set {', '.join(FREEFORM_TARGET_FIELDS + FREEFORM_OPTIONAL_TARGET_FIELDS)}"
             )
-        if self.task_type == TaskType.QUANTFREEFORMTASK and any(value is None for value in freeform_values):
-            raise ValueError(f"QuantFreeformTask quant_target requires {', '.join(FREEFORM_TARGET_FIELDS)}")
+        if self.task_type != TaskType.QUANTFREEFORMTASK:
+            return self
+        required = PASS_RATE_TARGET_FIELDS if target.penalty_unit == QuantPenaltyUnit.PASS_RATE else FREEFORM_TARGET_FIELDS
+        if any(getattr(target, name) is None for name in required):
+            raise ValueError(f"QuantFreeformTask quant_target requires {', '.join(required)}")
         return self
+
+    @model_validator(mode="after")
+    def validate_calibration_reference(self) -> "TrainRequestQuant":
+        """The reference's losses on the calibration rows are required on every compression task scored on loss; an
+        Affine compression task (GRPO columns) is graded by pass rate and has none."""
+        calibration = self.calibration
+        if calibration is None or calibration.reference is not None or isinstance(self.dataset_type, GrpoDatasetType):
+            return self
+        if isinstance(self, StoredTrainRequestQuant):  # an old job stored without reference losses
+            return self
+        raise ValueError("calibration.reference is required on a compression task that is not an Affine compression task")
 
 
 class TrainRequestGrpo(TrainRequest):
@@ -172,8 +206,6 @@ class TrainRequestImage(TrainRequest):
 class StoredQuantCalibrationRequest(QuantCalibrationRequest):
     """A calibration request as read back from the trainer's task history: an old job's may have no reference."""
 
-    reference: QuantCalibrationReference | None = Field(None, description="None on a job stored without reference losses")
-
 
 class StoredTrainRequestQuant(TrainRequestQuant):
     """A quant request as read back from the trainer's task history: older jobs may have no calibration, no calibration
@@ -185,12 +217,15 @@ class StoredTrainRequestQuant(TrainRequestQuant):
 
 
 def _stored_quant_request_is_complete(training_data: dict) -> bool:
-    """Whether a stored quant job carries the target, the calibration and the calibration reference, so it validates strict."""
+    """Whether a stored quant job carries the target, the calibration and the calibration reference (none on an Affine
+    compression task, whose dataset_type is GRPO columns), so it validates strict."""
     calibration = training_data.get("calibration")
+    dataset_type = training_data.get("dataset_type")
+    is_affine = isinstance(dataset_type, dict) and "reward_functions" in dataset_type
     return (
         training_data.get("quant_target") is not None
         and isinstance(calibration, dict)
-        and calibration.get("reference") is not None
+        and (calibration.get("reference") is not None or is_affine)
     )
 
 

@@ -5,17 +5,12 @@ from types import SimpleNamespace
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from validator.tournament import constants as t_cst
+from validator.tournament.models import BOSS_ROUND_SEED_ROLES
 
 
 class TestQuantFinalRoundComposition:
-    def test_distribution_is_two_freeform_and_two_fixed(self):
-        assert t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION == {
-            TaskType.QUANTFREEFORMTASK: 2,
-            TaskType.QUANTFIXEDTASK: 2,
-        }
-
-    def test_final_round_total_is_the_sum_of_the_distribution(self):
-        assert t_cst.FINAL_ROUND_QUANT_TASKS == sum(t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION.values()) == 4
+    def test_the_final_round_is_one_task_per_boss_round_seed_role(self):
+        assert t_cst.FINAL_ROUND_QUANT_TASKS == len(BOSS_ROUND_SEED_ROLES) == 4
 
     def test_expected_boss_round_task_count_per_type(self):
         assert t_cst.expected_boss_round_task_count(TournamentType.QUANT) == 4
@@ -25,10 +20,6 @@ class TestQuantFinalRoundComposition:
         assert t_cst.CROWN_TASKS == len(t_cst.QUANT_ROUND_PLAN) + t_cst.FINAL_ROUND_QUANT_TASKS == 7
         assert t_cst.QUANT_FREEFORM_BOSS_BYTE_MARGIN == 0.03
         assert t_cst.QUANT_FIXED_BOSS_MIN_IMPROVEMENT == 0.01
-
-    def test_no_instruct_chat_or_dpo_in_the_quant_boss_round(self):
-        for task_type in (TaskType.INSTRUCTTEXTTASK, TaskType.CHATTASK, TaskType.DPOTASK, TaskType.GRPOTASK):
-            assert task_type not in t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION
 
     def test_only_fixed_quant_is_paired(self):
         assert t_cst.QUANT_PAIRED_TASK_TYPES == (TaskType.QUANTFIXEDTASK,)

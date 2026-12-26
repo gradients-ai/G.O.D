@@ -1,5 +1,6 @@
 """The own-model quant reference pre-pass: candidate selection, previous-round copy, measurement and failure handling."""
 
+import asyncio
 import uuid
 from datetime import datetime
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import validator.db.constants as db_cst
 import validator.tournament.constants as t_cst
 from core.constants.environments import TrainingStartPoint
 from core.models.dataset_models import FileFormat
+from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.payload_models import EvaluationResultText
 from core.models.quant_models import QuantEvalGpu
@@ -23,6 +25,7 @@ from validator.scoring.models import QuantCalibrationReferenceRecord
 from validator.scoring.models import QuantSkuReference
 from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
+from validator.tasks.rewards.math_answer import math_answer_reward_function
 from validator.tournament import quant_reference_prepass as prepass
 from validator.tournament.models import TournamentTask
 
@@ -902,3 +905,122 @@ class TestSharedDeployment:
 
         evaluator.assert_not_called()
         assert len(db.added) == 1 and len(db.calibration_added) == 1
+
+
+AFFINE_TYPE = GrpoDatasetType(field_prompt="prompt", extra_column="extra", reward_functions=[math_answer_reward_function(1.0)])
+
+
+def _affine_task():
+    return _task(
+        QuantFixedRawTask,
+        dataset_type=AFFINE_TYPE,
+        training_start_point=TrainingStartPoint.DEFAULT,
+        model_id=REPO,
+    )
+
+
+class TestGradedReferencesRunInTheBackground:
+    """A graded (Affine) reference takes hours: the cycle starts it in the background and keeps measuring the others."""
+
+    @pytest.fixture(autouse=True)
+    def no_background(self, monkeypatch):
+        self.stopped = AsyncMock(return_value=set())
+        monkeypatch.setattr(prepass, "stop_live_deployments_named", self.stopped)
+        prepass._BACKGROUND.clear()
+        yield
+        for task in set(prepass._BACKGROUND.values()):
+            task.cancel()
+        prepass._BACKGROUND.clear()
+
+    @pytest.fixture
+    def gated(self, monkeypatch):
+        """An evaluator whose graded runs wait for release; loss references return at once."""
+        release = asyncio.Event()
+        calls = []
+
+        async def run(**kwargs):
+            calls.append(kwargs["dataset_type"])
+            if isinstance(kwargs["dataset_type"], GrpoDatasetType):
+                await release.wait()
+            return SimpleNamespace(results={REPO: _result()})
+
+        monkeypatch.setattr(prepass, "run_evaluation_basilica_quant", run)
+        return SimpleNamespace(release=release, calls=calls)
+
+    async def test_a_running_graded_reference_does_not_hold_up_a_later_one(self, db, gated):
+        affine = _affine_task()
+        db.put(affine, hotkeys=())
+        await asyncio.wait_for(prepass.measure_missing_quant_references(CONFIG), timeout=5)
+        await asyncio.sleep(0)
+        assert len(prepass._BACKGROUND) == 1
+
+        later = _task()
+        db.put(later)
+        await asyncio.wait_for(prepass.measure_missing_quant_references(CONFIG), timeout=5)
+
+        assert [ref.task_id for ref in db.added] == [later.task_id]
+        # The graded one is still running and is not started a second time.
+        assert sum(isinstance(t, GrpoDatasetType) for t in gated.calls) == 1
+
+        gated.release.set()
+        await asyncio.gather(*set(prepass._BACKGROUND.values()))
+        assert affine.task_id in {ref.task_id for ref in db.added}
+        assert prepass._BACKGROUND == {} and prepass._IN_PROGRESS == set()
+
+    async def test_graded_references_have_their_own_concurrency_limit(self, db, gated, monkeypatch):
+        monkeypatch.setattr(t_cst, "QUANT_AFFINE_REFERENCE_PREPASS_CONCURRENCY", 2)
+        for _ in range(3):
+            task = _affine_task()
+            db.put(task, hotkeys=())
+
+        await prepass.measure_missing_quant_references(CONFIG)
+        await asyncio.sleep(0)
+
+        assert len(set(prepass._BACKGROUND.values())) == 2
+        gated.release.set()
+        await asyncio.gather(*set(prepass._BACKGROUND.values()))
+        await prepass.measure_missing_quant_references(CONFIG)
+        await asyncio.gather(*set(prepass._BACKGROUND.values()))
+        assert len({ref.task_id for ref in db.added}) == 3
+
+    async def test_a_graded_reference_past_its_time_limit_is_stopped_and_counted_as_a_failure(
+        self, db, gated, monkeypatch
+    ):
+        monkeypatch.setattr(prepass, "AFFINE_REFERENCE_PREPASS_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(prepass, "notify_evaluation_exception", AsyncMock())
+        affine = _affine_task()
+        db.put(affine, hotkeys=())
+
+        await prepass.measure_missing_quant_references(CONFIG)
+        await asyncio.gather(*set(prepass._BACKGROUND.values()))
+
+        assert db.added == []
+        assert prepass._CONSECUTIVE_FAILURES == {(str(affine.task_id), ""): 1}
+        assert prepass._BACKGROUND == {} and prepass._IN_PROGRESS == set()
+
+
+    async def test_a_measurement_left_running_by_a_restart_is_stopped_before_a_new_one(self, db, gated):
+        affine = _affine_task()
+        db.put(affine, hotkeys=())
+        order = []
+        self.stopped.side_effect = lambda prefix: order.append(("stop", prefix)) or {"runpod:old"}
+        gated.release.set()
+
+        await prepass.measure_missing_quant_references(CONFIG)
+        await asyncio.gather(*set(prepass._BACKGROUND.values()))
+
+        (stop,) = order
+        assert stop == ("stop", f"god-eval-ref-{affine.task_id.hex[:12]}-")
+        assert [ref.task_id for ref in db.added] == [affine.task_id]
+
+    async def test_a_measurement_this_process_runs_is_never_stopped(self, db, gated):
+        affine = _affine_task()
+        db.put(affine, hotkeys=())
+        await prepass.measure_missing_quant_references(CONFIG)
+        await asyncio.sleep(0)
+
+        await prepass.measure_missing_quant_references(CONFIG)  # still running: not started, nothing stopped again
+
+        assert self.stopped.await_count == 1
+        gated.release.set()
+        await asyncio.gather(*set(prepass._BACKGROUND.values()))

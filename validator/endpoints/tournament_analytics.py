@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -24,6 +25,7 @@ from validator.db import constants as db_cst
 from validator.db.sql import gpu_costs
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.scoring.affine_quant_ranking import freeform_policy
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.emission_balance import get_emission_base_weights
 from validator.scoring.tournaments import calculate_tournament_type_scores_from_data
@@ -31,8 +33,8 @@ from validator.scoring.tournaments import paid_place_shares
 from validator.scoring.weights import get_tournament_burn_details
 from validator.scoring.weights import stored_boss_head_to_heads
 from validator.scoring.weights import stored_boss_rank_comparisons
+from validator.tasks import general_corpus
 from validator.tasks.models import QuantFreeformRawTask
-from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_TTL
@@ -132,6 +134,29 @@ async def _get_paired_example_wins(
             unit=PASS_RATE_RULE.unit,
         )
     return await summarise_paired_examples(task_id, eligible[0], eligible[1], psql_db)
+
+
+# exp() of a larger loss says nothing as a perplexity (and overflows past ~709): such an entry reports none.
+_MAX_LOSS_FOR_PERPLEXITY = 50.0
+
+
+def _general_task_fields(task_details, participant_scores: list[dict]) -> dict:
+    """The analytics fields of a general compression task: its two corpora and each scored entry's perplexity,
+    exp(test loss). Empty for any other task."""
+    ds = getattr(task_details, "ds", None)
+    if task_details is None or task_details.task_type not in QUANT_TASK_TYPES or not general_corpus.is_general_quant_ds(ds):
+        return {}
+    label = general_corpus.parse_general_quant_ds(ds)
+    perplexities = {}
+    for score in participant_scores:
+        loss = score.get(db_cst.TEST_LOSS)
+        if loss is not None and math.isfinite(loss) and 0 <= loss <= _MAX_LOSS_FOR_PERPLEXITY:
+            perplexities[str(score[db_cst.HOTKEY])] = math.exp(loss)
+    return dict(
+        general_primary_corpus=label.primary.value,
+        general_secondary_corpus=label.secondary.value,
+        perplexities=perplexities or None,
+    )
 
 
 def _group_round_split_scores(task_details, participant_scores: list[dict]) -> list[dict] | None:
@@ -449,7 +474,7 @@ async def get_tournament_details(
                         ] or None
 
                     rule = (
-                        QuantFreeformRule.of(freeform_penalty_policy(task_details))
+                        QuantFreeformRule.of(freeform_policy(task_details))
                         if isinstance(task_details, QuantFreeformRawTask)
                         else QuantFreeformRule()
                     )
@@ -466,6 +491,7 @@ async def get_tournament_details(
                         paired_example_wins=paired_wins_results[i],
                         boss_comparisons=boss_comparisons,
                         **rule.model_dump(),
+                        **_general_task_fields(task_details, participant_scores),
                     )
                     detailed_tasks.append(detailed_task)
 

@@ -4,12 +4,21 @@ from core.constants.environments import TrainingStartPoint
 from core.models.image_models import IMAGE_MODEL_CAPABILITIES
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
+from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import AnyQuantFormat
+from core.models.quant_models import QuantGgufFormat
+from core.models.quant_models import QuantKind
+from core.models.quant_models import QuantMixedFormat
+from core.models.quant_models import QuantMlxFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
+from validator.tournament.models import BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import ChunkScheme
 from validator.tournament.models import ImageRoundSpec
+from validator.tournament.models import QuantDrawKind
+from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantRoundSpec
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import SeedRole
@@ -376,6 +385,7 @@ PAIRED_BOSS_ROUND_TASK_TYPES = (TaskType.INSTRUCTTEXTTASK, TaskType.DPOTASK, Tas
 # with no dead zone between the two sides. A GRPO task scored within its batch stores no such vector.
 GRPO_PAIRED_TASK_TYPES = (TaskType.GRPOTASK,)
 
+
 def expected_boss_round_task_count(tournament_type: TournamentType) -> int:
     """How many tasks a boss round is built with, for the types that can draw. 0 for the rest.
 
@@ -425,21 +435,18 @@ QUANT_ROUND_PLAN = (
     QuantRoundSpec(
         round_number=1,
         slot=QuantSourceSlot.R1,
-        task_type=QUANT_SLOT_SPECS[QuantSourceSlot.R1].task_type,
         input_role=QUANT_SLOT_SPECS[QuantSourceSlot.R1].text_role,
         advance=8,
     ),
     QuantRoundSpec(
         round_number=2,
         slot=QuantSourceSlot.R2,
-        task_type=QUANT_SLOT_SPECS[QuantSourceSlot.R2].task_type,
         input_role=QUANT_SLOT_SPECS[QuantSourceSlot.R2].text_role,
         advance=4,
     ),
     QuantRoundSpec(
         round_number=3,
         slot=QuantSourceSlot.R3,
-        task_type=QUANT_SLOT_SPECS[QuantSourceSlot.R3].task_type,
         input_role=QUANT_SLOT_SPECS[QuantSourceSlot.R3].text_role,
         advance=1,
     ),
@@ -453,35 +460,148 @@ QUANT_INPUT_LISTING_RETRY_DELAY_SECONDS = 5
 # Every validator derives the same seed from the round id; bump the version to reshuffle all rounds.
 R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 
-# The quant boss round is four compression tasks: the text boss's round-2 model freeform, its round-3 model fixed, and its
-# continuous model freeform and fixed. The quant boss trains its four entries as soon as each source model has landed (they
-# are seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
-# over these four and rounds 1-3 (crown.py).
-FINAL_ROUND_QUANT_TASK_DISTRIBUTION: dict[TaskType, int] = {
-    TaskType.QUANTFREEFORMTASK: 2,
-    TaskType.QUANTFIXEDTASK: 2,
-}
-FINAL_ROUND_QUANT_TASKS = sum(FINAL_ROUND_QUANT_TASK_DISTRIBUTION.values())
+# The quant boss round is four compression tasks: the text boss's round-2 model, its round-3 model, and its continuous model
+# twice (BOSS_ROUND_SEED_ROLES). The quant boss trains its four entries as soon as each source model has landed (they are
+# seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
+# over these four and rounds 1-3 (crown.py). Each task draws its kind (quant_kind_draw), so the freeform / fixed split varies
+# by tournament; the crown rule decides each task by its own type.
+FINAL_ROUND_QUANT_TASKS = len(BOSS_ROUND_SEED_ROLES)
 
 # A tournament type with no completed tournament of its own takes its first boss from the latest completed tournament of the
 # mapped type. After its first completed tournament the mapping is never consulted again.
 BOSS_SEED_TOURNAMENT_TYPE: dict[TournamentType, TournamentType] = {TournamentType.QUANT: TournamentType.TEXT}
 
-# The single-format fixed-track slots of a quant tournament, in draw order. Each takes the format at its position in the
-# tournament's draw sequence (scheduler.draw_quant_format_without_replacement over LAUNCH_QUANT_FORMATS): no format repeats
-# within a tournament until every format has been drawn, and a restart or a replacement of a slot's task gets the same
-# format. The first QUANT_FORMAT_COVERING_SLOTS of them (round 2 and the boss round's round-3 task) hold one format of each
-# weight bit-width on the list: one 2-bit and one 3-bit. The boss round's continuous-model task takes the next one when it is
-# not mixed precision (QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY).
-QUANT_FIXED_FORMAT_SLOTS = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
-QUANT_FORMAT_COVERING_SLOTS = 2
-# The fixed slot nothing creates. It draws after the slots above, so that a row of it can still be replaced.
-QUANT_UNCREATED_FIXED_FORMAT_SLOTS = (QuantSourceSlot.BOSS_R2_FIXED,)
-# Mixed precision (QuantMixedFormat: a bits-per-weight budget). Round 1 is always mixed and takes the first budget of the
-# tournament's budget draw (scheduler.draw_quant_mixed_format_without_replacement). The boss round's continuous-model fixed
-# task is mixed with this probability, seeded by the tournament, and then takes the second budget (one round 1 did not get).
-QUANT_MIXED_FORMAT_SLOTS = (QuantSourceSlot.R1, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
-QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY = 0.5
+# ---- Kind draw (quant_kind_draw.py) ----
+# Every compression tournament draws the kind of every compression slot (free, fixed, mixed, MLX or GGUF) per tournament.
+# The slots that draw a kind: every slot a quant tournament creates a task for, in draw order (rounds 1-3, then the boss
+# round). Written out, never derived: the draw goes slot by slot, so reordering would change the tasks of running
+# tournaments. Add new slots at the end. There are at least as many slots as kinds, so the first pass of the draw gives
+# every tournament each kind once, and so at least one free task.
+QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
+    QuantSourceSlot.R1,
+    QuantSourceSlot.R2,
+    QuantSourceSlot.R3,
+    QuantSourceSlot.BOSS_R2_FREEFORM,
+    QuantSourceSlot.BOSS_R3_FIXED,
+    QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
+    QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
+)
+
+# The slots the Affine task is picked from (seeded by the tournament id), in a pinned order: written out, never derived, so
+# the pick of a running tournament never changes. BOSS_R2_FREEFORM is not one of them.
+AFFINE_QUANT_SLOT_CHOICES: tuple[QuantSourceSlot, ...] = (
+    QuantSourceSlot.BOSS_R3_FIXED,
+    QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
+    QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
+)
+# The model every Affine task compresses: Affine's published Affine-I-9B at a pinned commit (bf16, multimodal), as a
+# text-only bf16 copy in the team org (vision tensors dropped, model.language_model.* renamed model.*, lm_head kept, every
+# kept tensor byte-equal to the source; source.json in the repo lists the source files and their sha256). The task refuses
+# the copy at any other commit (affine_quant.affine_quant_model).
+AFFINE_QUANT_SOURCE_REPO = "affine-sn120/Affine-I-9B"
+AFFINE_QUANT_SOURCE_REVISION = "0936636dd1b478cb2e2fd3782b942d7a957be07d"
+AFFINE_QUANT_MODEL_REPO = "gradients-io-tournaments/affine-i-9b-text-0936636d"
+AFFINE_QUANT_MODEL_REVISION = "d16c6a27f5476a0d15867c0ada59243284fa067d"
+# The Affine slot falls back to its normal compression task (a text boss model on the slot's text seed) when its Affine task
+# cannot be created (the content service's build or the model is unavailable) this long after the tournament was created.
+# Before that a failed draw is retried every cycle. Once the slot holds a normal task it stays normal for the tournament.
+AFFINE_QUANT_FALLBACK_AFTER_SECONDS = 6 * 3600
+# ... and only once the draw keeps failing: at least this many failed draws in a row, the first at least
+# AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS ago, so one blip never drops the Affine task. Counted per process: a restart
+# starts the count again (a later fallback, never an earlier one).
+AFFINE_QUANT_FALLBACK_MIN_FAILURES = 3
+AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS = 3600
+# The slot also falls back once this many of its Affine tasks failed prep (PREP_TASK_FAILURE) in the tournament: a prep
+# failure that repeats would otherwise replace Affine with Affine until the seed runs out of replacements. An Affine task
+# fails prep on a missing build record, too few calibration prompts in the build's test pool, any error loading the
+# model's tokenizer or publishing the calibration set, or a data fetch that kept failing for
+# validator/lifecycle/constants.py AFFINE_QUANT_PREP_FETCH_MAX_FAILURES attempts. A shorter fetch failure (a hash mismatch
+# included) only holds the task PENDING. Two, below the seed's SEED_MAX_REPLACEMENTS + 1 attempts, so the seed's last
+# attempt is the normal task and the boss still plays the round.
+# The fallback is recorded (quant_affine_fallbacks), so the slot stays normal even if its normal task is then discarded.
+AFFINE_QUANT_FALLBACK_PREP_FAILURES = 2
+
+
+def _whole_bit_option(quant_format: AnyQuantFormat, bits: int) -> QuantKindOption:
+    """An option of a whole-bit kind: its width is shared with every other whole-bit kind (2, 3 or 4)."""
+    return QuantKindOption(quant_format=quant_format, bit_width=bits, width_key=str(bits))
+
+
+# The kinds the draw picks from and what each can be drawn as: (named format, bit width). Plain data: a new kind is one
+# entry here, nothing else in the draw changes. free has one option with no width.
+# The draw is recomputed from these lists (replacements included), so adding, removing or reordering a kind's options
+# changes the draws of running tournaments: do it only between tournaments (a test pins the lists).
+# A mixed-precision budget is a width of its own (mixed 3.0 does not use up 3-bit).
+QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
+    QuantDrawKind(kind=QuantKind.FREE, options=(QuantKindOption(),)),
+    QuantDrawKind(
+        kind=QuantKind.FIXED,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().weight_bits) for quant_format in LAUNCH_QUANT_FORMATS),
+    ),
+    QuantDrawKind(
+        kind=QuantKind.MIXED,
+        options=tuple(
+            QuantKindOption(
+                quant_format=quant_format, bit_width=quant_format.spec().max_bits_per_weight, width_key=quant_format.value
+            )
+            for quant_format in QuantMixedFormat
+        ),
+    ),
+    QuantDrawKind(
+        kind=QuantKind.MLX,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantMlxFormat),
+    ),
+    QuantDrawKind(
+        kind=QuantKind.GGUF,
+        options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantGgufFormat),
+    ),
+)
+
+# ---- General compression tasks (quant_general.py) ----
+# These slots of a quant tournament play general tasks: a base model from GENERAL_QUANT_MODELS on general web text
+# (validator/tasks/general_corpus.py) instead of the text boss's model on the text task's data. The slot keeps the kind,
+# format and nats budget the kind draw gives it. A slot that already had a text-seed task keeps text seeds.
+QUANT_GENERAL_SLOTS: tuple[QuantSourceSlot, ...] = (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R2_FREEFORM)
+# The size band in B params each general slot draws its model from: lower bound included, upper bound excluded for the
+# round and included for the boss round.
+QUANT_GENERAL_MODEL_BANDS_B: dict[QuantSourceSlot, tuple[float, float]] = {
+    QuantSourceSlot.R2: (1.5, 4.0),
+    QuantSourceSlot.BOSS_R2_FREEFORM: (4.0, 8.25),
+}
+# The models a general task is drawn from, with their size in B params (hub safetensors totals). Public base and general
+# instruct models with standard architectures; each draw still passes the quant shape check, so a model that stops passing
+# is skipped. No gated repos: Llama and Gemma come from their ungated unsloth copies. Published in docs/miner_compression.md.
+GENERAL_QUANT_MODELS: dict[str, float] = {
+    "Qwen/Qwen2.5-1.5B": 1.54,
+    "Qwen/Qwen2.5-1.5B-Instruct": 1.54,
+    "Qwen/Qwen3-1.7B-Base": 1.72,
+    "ibm-granite/granite-3.3-2b-base": 2.53,
+    "ibm-granite/granite-3.3-2b-instruct": 2.53,
+    "unsloth/gemma-2-2b": 2.61,
+    "unsloth/gemma-2-2b-it": 2.61,
+    "HuggingFaceTB/SmolLM3-3B-Base": 3.08,
+    "HuggingFaceTB/SmolLM3-3B": 3.08,
+    "Qwen/Qwen2.5-3B": 3.09,
+    "Qwen/Qwen2.5-3B-Instruct": 3.09,
+    "unsloth/Llama-3.2-3B": 3.21,
+    "unsloth/Llama-3.2-3B-Instruct": 3.21,
+    "tiiuae/Falcon3-3B-Base": 3.23,
+    "Qwen/Qwen3-4B-Base": 4.02,
+    "Qwen/Qwen3-4B": 4.02,
+    "mistralai/Mistral-7B-v0.3": 7.25,
+    "mistralai/Mistral-7B-Instruct-v0.3": 7.25,
+    "allenai/OLMo-2-1124-7B": 7.30,
+    "allenai/OLMo-2-1124-7B-Instruct": 7.30,
+    "tiiuae/Falcon3-7B-Base": 7.46,
+    "Qwen/Qwen2.5-7B": 7.62,
+    "Qwen/Qwen2.5-7B-Instruct": 7.62,
+    "unsloth/Llama-3.1-8B": 8.03,
+    "unsloth/Llama-3.1-8B-Instruct": 8.03,
+    "ibm-granite/granite-3.3-8b-base": 8.17,
+    "ibm-granite/granite-3.3-8b-instruct": 8.17,
+    "Qwen/Qwen3-8B-Base": 8.19,
+    "Qwen/Qwen3-8B": 8.19,
+}
 
 # quant_failure for every player of a chained task when no upstream instruct output is usable.
 UPSTREAM_FAILURE_REASON = "upstream instruct run failed"
@@ -526,6 +646,9 @@ QUANT_REFERENCE_EVAL_RETRIES = 1
 # --- Own-model quant reference pre-pass (validator/tournament/quant_reference_prepass.py) ----------------------
 # Concurrent bf16 reference measurements (one Basilica deployment each) across all (task, hotkey) pairs.
 QUANT_REFERENCE_PREPASS_CONCURRENCY = 4
+# Concurrent graded (Affine compression) reference measurements. Each runs for hours on 2 GPUs, so they run as their own
+# background tasks, outside QUANT_REFERENCE_PREPASS_CONCURRENCY, and never hold up the other references.
+QUANT_AFFINE_REFERENCE_PREPASS_CONCURRENCY = 2
 # A human is pinged at every this-many-th consecutive infra failure of one (task, hotkey) measurement; it retries every
 # cycle until it succeeds, and the miner's training waits for it.
 QUANT_REFERENCE_PREPASS_FAILURES_BEFORE_ALERT = 3
@@ -533,8 +656,9 @@ QUANT_REFERENCE_PREPASS_FAILURES_BEFORE_ALERT = 3
 # --- Quant registration build lint (validator/tournament/registration_lint.py) -------------------------------
 # Immutable-dependency rule: hash-pinned pip, SHA-pinned git, no fetch of miner-controlled URLs.
 # True excludes a violating entrant from the quant tournament; False is warn-only (violations are logged with
-# their reasons and the entrant is enrolled).
-QUANT_REGISTRATION_LINT_ENFORCE = False
+# their reasons and the entrant is enrolled). Enforced: general tasks run on public base models, so a build that could
+# fetch anything at build time could fetch pre-computed weights.
+QUANT_REGISTRATION_LINT_ENFORCE = True
 # Base images a quant Dockerfile may name by tag. These namespaces belong to their publishers, so a miner cannot
 # move the tag; any other image must be digest-pinned (image@sha256:...). A bare name ("python") is a Docker
 # official image and always trusted.

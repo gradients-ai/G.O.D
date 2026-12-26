@@ -497,6 +497,14 @@ class TestQuantHoursAfterPrep:
         assert quant_hours_after_prep(task, stats, boss=True) == quant_hours_after_prep(task, stats, boss=False)
         assert quant_hours_after_prep(task, stats, boss=True) <= 1.25 + 1.0  # no training component on top
 
+    @pytest.mark.parametrize("task_type", [FIXED, FREEFORM])
+    def test_an_affine_task_keeps_its_flat_boss_hours(self, task_type):
+        from validator.tasks.synthetics.scheduler import affine_quant_dataset_type
+
+        task = _quant_task(task_type, PARAMS_FA, 3.5, dataset_type=affine_quant_dataset_type())
+
+        assert quant_hours_after_prep(task, _fa_stats(), boss=True) == 3.5
+
     def test_missing_stats_keep_the_creation_hours(self):
         task = _quant_task(TaskType.QUANTFIXEDTASK, 3e9, 3.5)
 

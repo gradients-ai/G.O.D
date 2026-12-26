@@ -364,9 +364,13 @@ QUANT_SOURCE_TOURNAMENT_ID = "source_tournament_id"
 QUANT_SOURCE_SLOT = "slot"
 QUANT_SOURCE_ROLE = "source_role"
 QUANT_SOURCE_TASK_ID = "source_task_id"
+QUANT_SOURCE_KIND = "source_kind"
 QUANT_SOURCE_MODEL_REPO = "source_model_repo"
 QUANT_SOURCE_IS_FALLBACK = "source_is_fallback"
 QUANT_SOURCE_SUPERSEDED = "superseded"
+# The Affine slots that fell back to their normal compression task (validator/tournament/seed_tasks.py)
+QUANT_AFFINE_FALLBACKS_TABLE = "quant_affine_fallbacks"
+QUANT_AFFINE_FALLBACK_REASON = "reason"
 
 
 # Boss rank comparisons: a paid contender of a tournament the boss kept, compared with the boss on average round rank
@@ -384,3 +388,8 @@ TOURNAMENT_BOSS_HEAD_TO_HEADS_TABLE = "tournament_boss_head_to_heads"
 HEAD_TO_HEAD_OUTCOME = "outcome"
 HEAD_TO_HEAD_IS_AFFINE_TASK = "is_affine_task"
 HEAD_TO_HEAD_AFFINE_TOP_SCORER = "affine_top_scorer"
+
+# quant_general_draws: the corpus documents each general compression task drew (validator/tasks/general_corpus.py)
+QUANT_GENERAL_DRAWS_TABLE = "quant_general_draws"
+QUANT_GENERAL_DRAW_DS = "ds"
+QUANT_GENERAL_DRAW_DOCUMENT_HASHES = "document_hashes"

@@ -271,11 +271,21 @@ class QuantRawTask(RawTask):
     Fields shared by both quant tracks, stored in the quant_tasks table. Not itself a task type.
     """
 
-    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType
+    # Instruct or chat data for a task judged on loss; GRPO columns for an Affine compression task (is_affine_quant_task),
+    # which is graded by generation on held-out Affine maths prompts.
+    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType | GrpoDatasetType
     file_format: FileFormat = FileFormat.HF
     # The text seed task whose boss output this chained task compresses (set at release).
     upstream_task_id: UUID | None = None
     synthetic_data: str | None = None
+
+
+def is_affine_quant_task(task) -> bool:
+    """An Affine compression task: a quant task whose dataset_type is a GrpoDatasetType (Affine's model, the Affine rollouts
+    as train data, graded by generation on held-out Affine maths prompts). Every other quant task is on instruct or chat data."""
+    return getattr(task, "task_type", None) in QUANT_TASK_TYPES and isinstance(
+        getattr(task, "dataset_type", None), GrpoDatasetType
+    )
 
 
 class ContinuousChunk(BaseModel):
