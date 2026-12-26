@@ -1,4 +1,5 @@
 import random
+import time
 from datetime import datetime
 from datetime import timedelta
 
@@ -93,10 +94,52 @@ def test_several_rows_per_id_best_pair_counts():
     assert find_copy_pairs({"a": a, "c": honest}, {}) == []
 
 
-def test_rows_beyond_the_per_id_cap_not_compared():
-    a = _answers(1)
+def test_copy_hidden_behind_many_padding_rows_found():
+    a = _answers(1, n=60)
     rng = random.Random(5)
-    hidden = [{"id": r["id"], "completion": _text(rng)} for r in a for _ in range(2)] + _tweak(a)
-    flags = find_copy_pairs({"a": a, "b": sorted(hidden, key=lambda r: r["id"])}, {}, max_rows_per_id=2)
-    assert flags == []
-    assert len(find_copy_pairs({"a": a, "b": hidden}, {}, max_rows_per_id=3)) == 1
+    rows = []
+    for r in a:
+        rows += [{"id": r["id"], "completion": _text(rng, 30)} for _ in range(50)]
+        rows += _tweak([r])
+        rows += [{"id": r["id"], "completion": _text(rng, 30)} for _ in range(50)]
+    flags = find_copy_pairs({"a": a, "b": rows}, {"a": T0})
+    assert len(flags) == 1 and (flags[0].earlier, flags[0].later) == ("a", "b")
+    assert flags[0].shared_ids == 60 and flags[0].near_copy_ids == 60 and flags[0].mean_similarity > 0.9
+
+
+def test_honest_multi_row_answers_not_flagged():
+    rng = random.Random(11)
+    answers = {h: [{"id": str(i), "completion": _text(rng)} for i in range(100) for _ in range(5)] for h in "abcd"}
+    assert find_copy_pairs(answers, {}) == []
+
+
+def test_near_copy_share_and_best_pair_similarity():
+    a = _answers(1, n=100)
+    rng = random.Random(3)
+    # b copies 40 ids: a weaker copy (half the words changed) and a close copy; the close one sets the similarity
+    b = []
+    for i, r in enumerate(a):
+        b.append({"id": r["id"], "completion": _text(rng)})
+        if i < 40:
+            words = r["completion"].split()
+            b.append({"id": r["id"], "completion": " ".join(words[:30] + [_text(rng, 30)])})
+            b.append({"id": r["id"], "completion": r["completion"]})
+    flags = find_copy_pairs({"a": a, "b": b}, {})
+    assert len(flags) == 1
+    assert flags[0].shared_ids == 100 and flags[0].near_copy_ids == 40 and flags[0].mean_similarity == 1.0
+
+
+def test_scales_to_many_rows_and_a_flooding_miner():
+    rng = random.Random(21)
+    n_ids = 200
+    answers = {f"m{i}": [{"id": str(j % n_ids), "completion": _text(rng, 30)} for j in range(2000)] for i in range(20)}
+    # one miner floods one id with 20k near-identical rows (one word changed each), on top of copying m0
+    base = _text(rng, 30).split()
+    flood = [{"id": "0", "completion": " ".join(base[:-1] + [f"x{k}"])} for k in range(20000)]
+    answers["flood"] = flood + _tweak(answers["m0"])
+    answers["m1"] += [{"id": "0", "completion": " ".join(base)}]  # m1 shares one bucket with all flood rows
+    t = time.perf_counter()
+    flags = find_copy_pairs(answers, {"m0": T0})
+    elapsed = time.perf_counter() - t
+    assert [(f.earlier, f.later) for f in flags] == [("m0", "flood")]
+    assert elapsed < 10, elapsed

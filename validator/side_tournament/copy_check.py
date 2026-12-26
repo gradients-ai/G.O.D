@@ -1,16 +1,16 @@
 """Copy check between miners' cleaned answers, and against public reference rollouts. Flags only, never drops.
 
 Each completion is normalised and cut into word 8-gram shingles; the shingle set is reduced to a fixed-size MinHash signature
-(numpy, deterministic), so comparing two completions is a vector comparison instead of a set intersection. For one question id
-all miners' signatures are compared as one matrix. A miner may give several rows for one id: two miners count as a near-copy
-on an id when their best-matching pair of rows is one. Per miner and id, identical signatures count once and at most
-MAX_ROWS_PER_ID distinct ones are compared (the first ones in the file), so the cost is bounded by
-ids x (miners x MAX_ROWS_PER_ID)^2 x SIGNATURE_SIZE integer compares.
+(numpy, deterministic), so comparing two completions is a vector comparison instead of a set intersection. A miner may give any
+number of rows for one id: two miners count as a near-copy on an id when any pair of their rows is one, and the best-matching
+pair's similarity is the id's similarity. Identical signatures of one miner and id count once.
+
+Rows are not compared all against all. MinHash LSH banding picks candidate row pairs (same id, different miners) and only those
+are verified with the full signature, so time and memory stay roughly linear in the number of rows; see find_copy_pairs.
 """
 
 import hashlib
 import re
-from collections import defaultdict
 from datetime import datetime
 from itertools import combinations
 
@@ -24,8 +24,14 @@ SIMILARITY_THRESHOLD = 0.8  # estimated Jaccard of two completions' shingle sets
 MIN_WORDS = 20  # shorter completions (a bare number, a letter) are skipped: independent answers legitimately coincide
 MIN_SHARED_IDS = 50  # a pair with fewer comparable ids is not judged
 PAIR_SHARE_THRESHOLD = 0.3  # a pair is flagged when MORE than this share of its comparable ids are near-copies
-MAX_ROWS_PER_ID = 16  # distinct rows per miner and id compared between miners; later rows of that id are not compared
 ROLLOUT_SHARE_THRESHOLD = 0.3  # a miner is flagged when MORE than this share of its comparable rows copy a public rollout
+# LSH banding: the signature is cut into LSH_BANDS bands of LSH_ROWS values; two rows become a candidate pair when all values
+# of at least one band agree. For rows at Jaccard s, P(candidate) = 1 - (1 - s**LSH_ROWS) ** LSH_BANDS. With 21 x 6 (126 of
+# the 128 values): s = 0.8 gives 1 - (1 - 0.262) ** 21 = 0.998 (>= 0.99; 7 x 18 would give only 0.986), s = 0.5 gives 0.28 and
+# s = 0.3 gives 0.015, so unrelated rows rarely cost a verification. Candidates are verified with the full signature.
+LSH_BANDS = 21
+LSH_ROWS = 6
+_VERIFY_CHUNK = 200_000  # candidate pairs verified per numpy step, bounds the (chunk, SIGNATURE_SIZE) compare buffer
 _SEED = 20261224
 _MASK = (1 << 64) - 1
 _NON_WORD = re.compile(r"[^\w\s]|_", re.UNICODE)
@@ -82,20 +88,74 @@ class RolloutFlag(BaseModel):
     flagged: bool
 
 
-def _signatures(answers: dict[str, list[dict]], max_rows_per_id: int = MAX_ROWS_PER_ID) -> dict[str, dict[str, np.ndarray]]:
-    """Per miner and id, the stacked distinct signatures of its rows, shape (k, SIGNATURE_SIZE) with k <= max_rows_per_id."""
-    out: dict[str, dict[str, np.ndarray]] = {}
-    for hotkey, rows in answers.items():
-        sigs: dict[str, dict[bytes, np.ndarray]] = defaultdict(dict)
-        for row in rows:
-            qid = str(row["id"])
-            if len(sigs[qid]) >= max_rows_per_id:
-                continue
+def _signatures(answers: dict[str, list[dict]]) -> tuple[list[str], list[str], np.ndarray, np.ndarray, np.ndarray]:
+    """Every distinct (miner, id, signature) row: (hotkeys, qids, sigs (N, SIGNATURE_SIZE), owner (N,), qid index (N,))."""
+    hotkeys = sorted(answers)
+    qid_index: dict[str, int] = {}
+    sigs: list[np.ndarray] = []
+    owner: list[int] = []
+    qid_of: list[int] = []
+    for m, hotkey in enumerate(hotkeys):
+        seen: set[tuple[str, bytes]] = set()
+        for row in answers[hotkey]:
             sig = signature(row.get("completion") or "")
-            if sig is not None:
-                sigs[qid].setdefault(sig.tobytes(), sig)
-        out[hotkey] = {qid: np.stack(list(found.values())) for qid, found in sigs.items() if found}
-    return out
+            if sig is None:
+                continue
+            qid = str(row["id"])
+            key = (qid, sig.tobytes())
+            if key in seen:
+                continue
+            seen.add(key)
+            sigs.append(sig)
+            owner.append(m)
+            qid_of.append(qid_index.setdefault(qid, len(qid_index)))
+    stack = np.stack(sigs) if sigs else np.zeros((0, SIGNATURE_SIZE), dtype=np.uint64)
+    return hotkeys, list(qid_index), stack, np.array(owner, dtype=np.int64), np.array(qid_of, dtype=np.int64)
+
+
+def _band_keys(sigs: np.ndarray, qid_of: np.ndarray, band: int) -> np.ndarray:
+    """One uint64 per row for (id, band values). Hash collisions only add candidates; verification removes them."""
+    with np.errstate(over="ignore"):
+        key = qid_of.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+        for col in range(band * LSH_ROWS, (band + 1) * LSH_ROWS):
+            key = (key ^ sigs[:, col]) * np.uint64(0x100000001B3)
+            key ^= key >> np.uint64(29)
+    return key
+
+
+def _band_candidates(sigs: np.ndarray, owner: np.ndarray, qid_of: np.ndarray, band: int) -> np.ndarray:
+    """Candidate row pairs (P, 2) of one band: rows in one bucket with different owners.
+
+    Per bucket and miner only the first row is the miner's representative: every row of the bucket is paired with the
+    representative of each OTHER miner in the bucket, never with rows of its own miner. A bucket of k rows from g miners yields
+    k * (g - 1) pairs, so one miner with 100k near-identical rows in a bucket costs 100k pairs per other miner there, not 100k^2.
+    A near-copy row pair is missed in a band only when both of its rows are non-representatives there; it is caught in any of
+    the other bands it shares.
+    """
+    key = _band_keys(sigs, qid_of, band)
+    order = np.lexsort((owner, key))
+    k, o = key[order], owner[order]
+    n = len(order)
+    new_bucket = np.ones(n, dtype=bool)
+    new_bucket[1:] = k[1:] != k[:-1]
+    new_run = new_bucket.copy()  # a run is one (bucket, miner)
+    new_run[1:] |= o[1:] != o[:-1]
+    run_of = np.cumsum(new_run) - 1
+    bucket_of = np.cumsum(new_bucket) - 1
+    run_rep = order[new_run]  # representative row of every run
+    run_bucket = bucket_of[new_run]
+    runs_per_bucket = np.bincount(run_bucket)
+    first_run = np.concatenate(([0], np.cumsum(runs_per_bucket)[:-1]))
+    g = runs_per_bucket[bucket_of]
+    multi = g > 1
+    if not multi.any():
+        return np.zeros((0, 2), dtype=np.int64)
+    rows, runs, buckets, g = order[multi], run_of[multi], bucket_of[multi], g[multi]
+    rows_rep = np.repeat(rows, g)
+    offsets = np.arange(len(rows_rep)) - np.repeat(np.cumsum(g) - g, g)
+    target_run = np.repeat(first_run[buckets], g) + offsets
+    keep = target_run != np.repeat(runs, g)
+    return np.stack([rows_rep[keep], run_rep[target_run[keep]]], axis=1)
 
 
 def _order(a: str, b: str, committed_at: dict[str, datetime]) -> tuple[str, str, bool]:
@@ -113,39 +173,51 @@ def find_copy_pairs(
     threshold: float = SIMILARITY_THRESHOLD,
     share_threshold: float = PAIR_SHARE_THRESHOLD,
     min_shared_ids: int = MIN_SHARED_IDS,
-    max_rows_per_id: int = MAX_ROWS_PER_ID,
 ) -> list[PairFlag]:
     """Flag miner pairs whose answers are near-copies on more than share_threshold of the ids both answered."""
-    sigs = _signatures(answers, max_rows_per_id)
-    hotkeys = sorted(sigs)
-    index = {h: i for i, h in enumerate(hotkeys)}
-    by_id: dict[str, list[str]] = defaultdict(list)
-    for hotkey in hotkeys:
-        for qid in sigs[hotkey]:
-            by_id[qid].append(hotkey)
-
+    hotkeys, qids, sigs, owner, qid_of = _signatures(answers)
     n = len(hotkeys)
     shared = np.zeros((n, n), dtype=np.int64)
     copies = np.zeros((n, n), dtype=np.int64)
     sim_sum = np.zeros((n, n), dtype=np.float64)
-    for qid, owners in by_id.items():
-        if len(owners) < 2:
-            continue
-        idx = np.array([index[h] for h in owners])
-        blocks = [sigs[h][qid] for h in owners]
-        starts = np.cumsum([0] + [len(b) for b in blocks[:-1]])
-        stack = np.concatenate(blocks)
-        row_sims = (stack[:, None, :] == stack[None, :, :]).mean(axis=2)
-        # best-matching pair of rows for every pair of owners
-        sims = np.maximum.reduceat(np.maximum.reduceat(row_sims, starts, axis=0), starts, axis=1)
-        near = sims >= threshold
-        grid = np.ix_(idx, idx)
-        shared[grid] += 1
-        copies[grid] += near
-        sim_sum[grid] += np.where(near, sims, 0.0)
+
+    owners_by_id: list[set[int]] = [set() for _ in qids]
+    for q, m in zip(qid_of.tolist(), owner.tolist()):
+        owners_by_id[q].add(m)
+    for owners in owners_by_id:
+        if len(owners) > 1:
+            idx = np.array(sorted(owners))
+            shared[np.ix_(idx, idx)] += 1
+
+    pairs = np.concatenate([_band_candidates(sigs, owner, qid_of, b) for b in range(LSH_BANDS)] or [np.zeros((0, 2), np.int64)])
+    lo, hi = np.minimum(pairs[:, 0], pairs[:, 1]), np.maximum(pairs[:, 0], pairs[:, 1])
+    flat = np.unique(lo * len(sigs) + hi)  # each row pair once, whatever bands it came from
+    pairs = np.stack([flat // max(len(sigs), 1), flat % max(len(sigs), 1)], axis=1)
+    pairs = pairs[(qid_of[pairs[:, 0]] == qid_of[pairs[:, 1]]) & (owner[pairs[:, 0]] != owner[pairs[:, 1]])]
+    sims = np.concatenate(
+        [np.zeros(0)]
+        + [
+            (sigs[c[:, 0]] == sigs[c[:, 1]]).mean(axis=1)
+            for c in np.split(pairs, range(_VERIFY_CHUNK, len(pairs), _VERIFY_CHUNK))
+        ]
+    )
+    near = sims >= threshold
+    pairs, sims = pairs[near], sims[near]
+    if len(pairs):
+        # best-matching row pair per (id, miner pair)
+        a = np.minimum(owner[pairs[:, 0]], owner[pairs[:, 1]])
+        b = np.maximum(owner[pairs[:, 0]], owner[pairs[:, 1]])
+        group = (qid_of[pairs[:, 0]] * n + a) * n + b
+        order = np.lexsort((-sims, group))
+        group, a, b, sims = group[order], a[order], b[order], sims[order]
+        first = np.ones(len(group), dtype=bool)
+        first[1:] = group[1:] != group[:-1]
+        a, b, best = a[first], b[first], sims[first]
+        np.add.at(copies, (a, b), 1)
+        np.add.at(sim_sum, (a, b), best)
 
     flags = []
-    for i, j in combinations(range(n), 2):
+    for i, j in combinations(range(n), 2):  # copies/sim_sum are filled for i < j only
         if shared[i, j] < min_shared_ids:
             continue
         share = copies[i, j] / shared[i, j]
