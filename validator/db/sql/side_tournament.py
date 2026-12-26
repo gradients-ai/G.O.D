@@ -596,44 +596,79 @@ async def get_side_final_verdict(tournament_id: str, psql_db: PSQLDB) -> dict | 
 
 
 async def record_side_final_verdict(
-    tournament_id: str, winner_hotkey: str | None, verdict_text: str, payout_amount: float, psql_db: PSQLDB
+    tournament_id: str,
+    winner_hotkey: str | None,
+    verdict_text: str,
+    payouts: list[tuple[int, str, float]],
+    champion_hotkey: str,
+    champion_tournament_id: str,
+    week_one: bool,
+    psql_db: PSQLDB,
 ) -> bool:
-    """Store the verdict and, when there is a winner, its payout row, in one transaction. False when a verdict is already
-    recorded (nothing is written then)."""
+    """Store the verdict, the champion it leaves (the next edition's boss) and its payout rows (place, hotkey, amount), in one
+    transaction. False when a verdict is already recorded (nothing is written then)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         async with connection.transaction():
             result = await connection.execute(
                 f"""
-                INSERT INTO {SIDE_FINAL_VERDICTS_TABLE} (tournament_id, winner_hotkey, boss_holds, verdict_text)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO {SIDE_FINAL_VERDICTS_TABLE}
+                    (tournament_id, winner_hotkey, boss_holds, verdict_text, week_one, champion_hotkey, champion_tournament_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (tournament_id) DO NOTHING
                 """,
                 tournament_id,
                 winner_hotkey,
                 winner_hotkey is None,
                 verdict_text,
+                week_one,
+                champion_hotkey,
+                champion_tournament_id,
             )
             if result != "INSERT 0 1":
                 return False
-            if winner_hotkey is not None:
+            for place, hotkey, amount in payouts:
                 await connection.execute(
                     f"""
-                    INSERT INTO {SIDE_PAYOUTS_TABLE} (tournament_id, hotkey, amount) VALUES ($1, $2, $3)
-                    ON CONFLICT (tournament_id) DO NOTHING
+                    INSERT INTO {SIDE_PAYOUTS_TABLE} (tournament_id, place, hotkey, amount) VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (tournament_id, place) DO NOTHING
                     """,
                     tournament_id,
-                    winner_hotkey,
-                    payout_amount,
+                    place,
+                    hotkey,
+                    amount,
                 )
             return True
 
 
-async def get_side_payout(tournament_id: str, psql_db: PSQLDB) -> dict | None:
+async def get_previous_side_champion(tournament_id: str, psql_db: PSQLDB) -> dict | None:
+    """The champion left by the latest verdict of an affine answers tournament created before this one (champion_hotkey,
+    champion_tournament_id, tournament_id of that verdict); None when there is none (week 1: no boss yet)."""
     async with await psql_db.connection() as connection:
         connection: Connection
-        row = await connection.fetchrow(f"SELECT * FROM {SIDE_PAYOUTS_TABLE} WHERE tournament_id = $1", tournament_id)
+        row = await connection.fetchrow(
+            f"""
+            SELECT v.tournament_id, v.champion_hotkey, v.champion_tournament_id
+            FROM {SIDE_FINAL_VERDICTS_TABLE} v
+            JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = v.tournament_id
+            WHERE v.tournament_id <> $1 AND v.champion_hotkey IS NOT NULL
+              AND t.{cst.CREATED_AT} < (SELECT {cst.CREATED_AT} FROM {cst.TOURNAMENTS_TABLE} WHERE {cst.TOURNAMENT_ID} = $1)
+            ORDER BY t.{cst.CREATED_AT} DESC
+            LIMIT 1
+            """,
+            tournament_id,
+        )
         return dict(row) if row else None
+
+
+async def get_side_payouts(tournament_id: str, psql_db: PSQLDB) -> list[dict]:
+    """The payout rows of a verdict, 1st then 2nd. Nothing reads them into weights yet (see final.SIDE_PRIZE_SHARE)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"SELECT * FROM {SIDE_PAYOUTS_TABLE} WHERE tournament_id = $1 ORDER BY place", tournament_id
+        )
+        return [dict(row) for row in rows]
 
 
 # --- Side tournament driver (validator/side_tournament/driver.py) -------------------------------------------------------

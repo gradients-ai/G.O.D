@@ -134,26 +134,40 @@ Your script runs as in [miner_text.md](miner_text.md) on the Affine GRPO task, w
 
 ## The final
 
-The finalists play a boss.
+The round 3 winner plays a boss. The round 3 runner-up does not play the final; it can still be paid 2nd (see Payout).
 
-- **Boss.** In the first edition the boss is the current text champion's GRPO script. It gets no answers file. It trains under the same rules. Later editions: the previous winner (**OPEN**, D4).
-- **Questions.** Each finalist and the boss are evaluated on the 2,000 final questions. A finalist beats the boss when the paired 99% lower bound of (finalist minus boss) is above zero.
-- **Benchmark gates.** A finalist that beats the boss must also be no worse than the boss on four benchmarks. "No worse" means the paired 99% lower bound of (finalist minus boss) is above minus the margin. All four must pass.
+- **Boss.** From the second edition the boss is the previous edition's champion: that miner's script at the commit it won with. It gets no answers file and trains under the same rules, from the original base model. If the boss holds, it stays the champion and is the boss again next time.
+- **First edition.** There is no champion yet, so nobody has to beat a boss. The current text champion's GRPO script is still trained and evaluated, only to record a baseline. The round 3 winner wins and becomes the boss of the next edition.
+- **Questions.** The round 3 winner and the boss are evaluated on the 2,000 final questions. The winner beats the boss when the paired 99% lower bound of (winner minus boss) is above zero.
+- **Benchmark gate.** From the second edition, a winner that beats the boss on the questions is also compared with the boss on four benchmarks. The uplift on a benchmark is the winner's score minus the boss's score. The gate passes when all three hold:
+  1. the average uplift over the four benchmarks is above zero;
+  2. at most one benchmark goes down (has an uplift below zero);
+  3. that one goes down by no more than its allowance.
 
-| Benchmark | Size | Margin |
+  A benchmark that fails to run fails the gate. Running the benchmarks is not built yet (planned: a Runpod pod through the remote eval launch). Until it is, a final that reaches the gate waits for an operator.
+
+| Benchmark | Size | Allowance |
 | --- | --- | --- |
-| Terminal-Bench 2 (TB2) | 30 tasks, 5 runs each | 3 points |
-| Maths (AIME-style) | 60 problems, 16 samples each | 2 points |
-| LiveCodeBench | 100 problems, newest window | 2 points |
-| IFEval | 300 prompts | 2 points |
+| Terminal-Bench 2 (TB2) | 30 tasks, 5 runs each | 4.5 points (worked out from the published run-to-run spread, not yet measured on this setup) |
+| Maths (AIME-style) | 60 problems, 16 samples each | 2 points (placeholder, noise not yet measured) |
+| LiveCodeBench | 100 problems, newest window | 2 points (placeholder, noise not yet measured) |
+| IFEval | 300 prompts | 2 points (placeholder, noise not yet measured) |
 
-All sizes and margins are (proposed, not final), **OPEN**, D6. The IFEval benchmark may be swapped for IFBench.
+An allowance is set just above that benchmark's run-to-run noise. All sizes are (proposed, not final). The IFEval benchmark may be swapped for IFBench. The values are in `ops/tools/benchmarks/constants.py`.
 
-The winner is the best finalist, by lower bound, that beats the boss and passes every gate. If none does, the boss holds and nobody is paid. The verdict lists the lower bounds and gate results, not the model outputs.
+From the second edition the round 3 winner wins when it beats the boss on the questions and passes the benchmark gate. Otherwise the boss holds. The verdict lists the lower bound and the uplift per benchmark, not the model outputs or scores.
 
 ## Payout
 
-A fixed prize for the winner, no share of emissions, in the first edition (proposed, not final, **OPEN**, D7). The amount is TBD. The prize is recorded by the validator. How it is transferred is TBD.
+Two places are paid a fixed share of emissions, split 95% to 1st and 5% to 2nd, like the other tournaments. For now the side tournament is funded from the 30% burn share. The final value is decided later.
+
+| Result | 1st | 2nd |
+| --- | --- | --- |
+| First edition | Round 3 winner | Round 3 runner-up |
+| The winner beats the boss | Round 3 winner | Round 3 runner-up |
+| The boss holds | The champion who owns the boss | Round 3 winner (proposed, not final) |
+
+The validator records these payouts. Weight setting does not read them yet (planned), so nothing is paid on chain until it does.
 
 ## Code review
 
@@ -182,10 +196,10 @@ Review is an LLM check and is a floor, not the full rule. See [Policy](miner.md#
 | D1 | Where the 5,000 pool questions come from | Train data plus the eligible test pool, and drawn ids are removed from the train file |
 | D2 | Who may write the answers | Any model, including APIs. No declaration, since it cannot be checked |
 | D3 | Advancement | Cut 8, 4, 1 (WanderingWeights, 26 Dec); 500 more questions while a cut is not separable at paired 99% |
-| D4 | The boss | The current text champion's script, no answers file |
+| D4 | The boss | Decided (WanderingWeights, 26 Dec): the previous champion; in the first edition a baseline only |
 | D5 | Scan embedder and threshold | Open embedder, at most 1% false drops. Threshold TBD |
-| D6 | Benchmarks, sizes, margins | As in the table above |
-| D7 | Payout | Fixed prize, no emission share. Amount TBD |
+| D6 | Benchmarks, sizes, allowances | Gate rule decided (26 Dec). Allowances as in the table above; three are placeholders |
+| D7 | Payout | Decided (26 Dec): 95/5 to 1st and 2nd from the burn share for now. 2nd when the boss holds is our default. Value TBD |
 | D8 | File caps | 500 MB file cap only, so the validator can load the file; any number of rows per train id (WanderingWeights, 26 Dec) |
 | D9 | Sampling | 4 completions per question, current decoding |
 | D10 | Weights | Full weights every round |
