@@ -467,16 +467,20 @@ def affine_slot_in_play(slot: QuantSourceSlot, tournament_id: str, live: QuantTa
     return live is None or live.source_kind == QuantSourceKind.AFFINE
 
 
-
 async def affine_slot_drawn(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None, psql_db) -> bool:
-    """affine_slot_in_play, and the slot never had a text-seed source row, live or superseded: once it held its normal task
-    (a fallback, or a task from before the deploy) it stays normal, even when a failed replacement left it no live row."""
+    """affine_slot_in_play, the slot never fell back (quant_affine_fallbacks, recorded when the fallback is decided, so it
+    holds even if the normal task is discarded before anything else records it), and it never had a text-seed source row,
+    live or superseded: once it held its normal task (a fallback, or a task from before the deploy) it stays normal, even
+    when a failed replacement left it no live row."""
     if not affine_slot_in_play(slot, tournament_id, live):
+        return False
+    if await quant_sources_sql.affine_slot_fell_back(tournament_id, slot, psql_db):
         return False
     if live is not None:
         return True
     rows = await quant_sources_sql.list_quant_task_sources(tournament_id, psql_db)
     return not any(row.slot == slot and row.source_kind == QuantSourceKind.TEXT_SEED for row in rows)
+
 
 @dataclass
 class _AffineDrawFailures:
@@ -484,6 +488,9 @@ class _AffineDrawFailures:
     count: int = 0
 
 
+# Why an Affine slot fell back to its normal compression task (quant_affine_fallbacks.reason).
+AFFINE_FALLBACK_PREP_FAILURES = "prep_failures"
+AFFINE_FALLBACK_DRAW_FAILURES = "draw_failures"
 # (tournament id, slot) -> the current run of failed Affine draws; cleared by a successful draw. Process-local on purpose:
 # a restart only delays a fallback.
 _AFFINE_DRAW_FAILURES: dict[tuple[str, QuantSourceSlot], _AffineDrawFailures] = {}
@@ -510,24 +517,42 @@ async def _affine_prep_failures(slot: QuantSourceSlot, tournament_id: str, confi
     return failed
 
 
+async def _fall_back_to_normal_task(
+    slot: QuantSourceSlot, tournament_id: str, reason: str, alert_key: str, message: str, config: Config
+) -> None:
+    """Record the slot's fallback to its normal compression task (quant_affine_fallbacks: affine_slot_drawn is False from
+    then on) and alert. The record comes first: when it cannot be written nothing is alerted and the caller raises."""
+    await quant_sources_sql.record_affine_fallback(tournament_id, slot, reason, config.psql_db)
+    _AFFINE_DRAW_FAILURES.pop((tournament_id, slot), None)
+    await alert_seed_issue(f"{tournament_id}:{slot.value}:{alert_key}", message, config)
+
+
+async def affine_prep_fallback(slot: QuantSourceSlot, tournament_id: str, config: Config) -> bool:
+    """Whether the Affine slot takes its normal compression task because AFFINE_QUANT_FALLBACK_PREP_FAILURES of its Affine
+    tasks in the tournament failed prep; the fallback is then recorded and alerted (_fall_back_to_normal_task). Used by every
+    path that replaces an Affine task: a seed (draw_affine_or_fall_back) and a round task (task_creator)."""
+    prep_failures = await _affine_prep_failures(slot, tournament_id, config)
+    if prep_failures < t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES:
+        return False
+    message = (
+        f"Tournament {tournament_id}: {prep_failures} Affine tasks of slot {slot.value} failed prep; the slot takes its "
+        "normal compression task instead, for the rest of the tournament"
+    )
+    await _fall_back_to_normal_task(slot, tournament_id, AFFINE_FALLBACK_PREP_FAILURES, "affine_prep_fallback", message, config)
+    return True
+
+
 async def draw_affine_or_fall_back(
     role: SeedRole, tournament_id: str, config: Config, replacing_task_id: UUID | None = None
 ) -> RawTask | None:
     """draw_affine_compression_task, or None once it keeps failing: AFFINE_QUANT_FALLBACK_AFTER_SECONDS or more after the
     tournament was created, and at least AFFINE_QUANT_FALLBACK_MIN_FAILURES failed draws in a row spanning
     AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS; or at once when AFFINE_QUANT_FALLBACK_PREP_FAILURES of the slot's Affine
-    tasks failed prep. The caller then draws the slot's normal compression task (logged and
-    alerted). Any other failure raises, so the draw is retried next cycle."""
+    tasks failed prep (affine_prep_fallback). The fallback is recorded and alerted (_fall_back_to_normal_task) and the
+    caller draws the slot's normal compression task. Any other failure raises, so the draw is retried next cycle."""
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     key = (tournament_id, slot)
-    prep_failures = await _affine_prep_failures(slot, tournament_id, config)
-    if prep_failures >= t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES:
-        message = (
-            f"Tournament {tournament_id}: {prep_failures} Affine tasks of slot {slot.value} failed prep; the slot takes its "
-            "normal compression task instead, for the rest of the tournament"
-        )
-        await alert_seed_issue(f"{tournament_id}:{slot.value}:affine_prep_fallback", message, config)
-        _AFFINE_DRAW_FAILURES.pop(key, None)
+    if await affine_prep_fallback(slot, tournament_id, config):
         return None
     try:
         task = await draw_affine_compression_task(role, tournament_id, config, replacing_task_id)
@@ -557,8 +582,7 @@ async def draw_affine_or_fall_back(
             f"{age.total_seconds() / 3600:.1f} h old; last error: {e}); the slot takes its normal compression task instead, "
             "for the rest of the tournament"
         )
-        await alert_seed_issue(f"{tournament_id}:{slot.value}:affine_fallback", message, config)
-        _AFFINE_DRAW_FAILURES.pop(key, None)
+        await _fall_back_to_normal_task(slot, tournament_id, AFFINE_FALLBACK_DRAW_FAILURES, "affine_fallback", message, config)
         return None
     _AFFINE_DRAW_FAILURES.pop(key, None)
     return task
