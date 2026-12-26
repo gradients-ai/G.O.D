@@ -19,10 +19,16 @@ def test_valid_file_prints_hash(tmp_path, capsys):
     assert hashlib.sha256(open(path, "rb").read()).hexdigest() in out
 
 
-def test_bad_rows_and_duplicates_fail(tmp_path, capsys):
-    path = _write(tmp_path, [{"id": "q1", "completion": "x"}, {"id": "q1", "completion": "y"}, {"id": 3}])
+def test_bad_rows_fail(tmp_path, capsys):
+    path = _write(tmp_path, [{"id": "q1", "completion": "x"}, {"id": 3}])
     assert check_answers.main([path]) == 1
-    assert "duplicate id" in capsys.readouterr().err
+    assert "row 1" in capsys.readouterr().err
+
+
+def test_several_rows_per_id_pass(tmp_path, capsys):
+    path = _write(tmp_path, [{"id": "q1", "completion": "x"}, {"id": "q1", "completion": "y"}])
+    assert check_answers.main([path]) == 0
+    assert "rows: 2" in capsys.readouterr().out
 
 
 def test_not_a_list_or_json(tmp_path, capsys):

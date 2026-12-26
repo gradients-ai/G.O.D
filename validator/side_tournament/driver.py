@@ -312,7 +312,7 @@ async def _clean_one(run: _Run, submission: dict) -> None:
     pool_ids = {row["question_id"] for row in run.pool_rows}
     cleaned, report = clean.clean_answers(answers, source.train_ids, pool_ids)
     await reveal.upload_cleaned_answers(tid, hotkey, cleaned, run.db)
-    dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_duplicate_id + report.dropped_blob
+    dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
     await side_sql.mark_side_submission_cleaned(tid, hotkey, report.dropped_pool, dropped_clean, run.db)
     logger.info(f"Cleaned {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept")
 
@@ -320,9 +320,10 @@ async def _clean_one(run: _Run, submission: dict) -> None:
 async def _scan_one(run: _Run, submission: dict) -> None:
     tid, hotkey = run.tournament_id, submission["hotkey"]
     rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey)))
-    report = scan.scan_ngram(rows, await run.index(), hotkey)
+    keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
+    report = scan.scan_ngram(keyed, await run.index(), hotkey)
     dropped = set(report.dropped_ngram_ids)
-    survivors = [row for row in rows if row["id"] not in dropped]
+    survivors = [row for row in keyed if row["id"] not in dropped]
     source = await run.source()
     ids = {row["question_id"] for row in run.pool_rows}
     questions = [{"id": c.id, "question": c.prompt} for c in source.candidates if c.id in ids]

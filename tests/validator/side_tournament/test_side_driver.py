@@ -352,7 +352,7 @@ async def test_pool_is_drawn_once(world):
 
 async def test_clean_records_drops_and_stores_cleaned_answers(world):
     answers = _good_answers() + [
-        {"id": "q0", "completion": "dup"},  # duplicate id
+        {"id": "q0", "completion": "second solution"},  # second row of an id: kept
         {"id": "nope", "completion": "unknown id"},
         {"id": "q1", "completion": "A" * 300},  # blob (q1 may also be in the pool)
         {"bad": "row"},
@@ -368,7 +368,8 @@ async def test_clean_records_drops_and_stores_cleaned_answers(world):
     assert s["rows_dropped_clean"] >= 2
     cleaned = json.loads(world.objects[reveal.cleaned_object_key(TID, A)])
     assert cleaned and all(row["id"] not in pool_ids for row in cleaned)
-    assert len({row["id"] for row in cleaned}) == len(cleaned)
+    if "q0" not in pool_ids:
+        assert [row["completion"] for row in cleaned if row["id"] == "q0"][-1] == "second solution"
 
 
 async def test_scan_drops_smuggled_rows_and_records_the_count(world):
@@ -383,15 +384,17 @@ async def test_scan_drops_smuggled_rows_and_records_the_count(world):
         {"id": kept_ids[0], "completion": f"Here you go: {smuggled.prompt} and then {smuggled.prompt}"},
         {"id": kept_ids[1], "completion": "ok fine"},
         {"id": kept_ids[2], "completion": "para"},
+        {"id": kept_ids[0], "completion": "an honest second row of the smuggled id"},
     ]
     raw = json.dumps(answers).encode()
     world.objects[reveal.raw_object_key(TID, A)] = raw
-    world.embed_flags[A] = [kept_ids[2]]
+    world.embed_flags[A] = ["2"]  # the embedding job sees row positions, not question ids
     await step(world)
     s = world.submissions[A]
     assert s["rows_dropped_scan"] == 2
     final = json.loads(world.objects[reveal.cleaned_object_key(TID, A)])
-    assert [r["id"] for r in final] == [kept_ids[1]]
+    assert [r["id"] for r in final] == [kept_ids[1], kept_ids[0]]  # one smuggled row never drops the id's other rows
+    assert final[1]["completion"] == "an honest second row of the smuggled id"
 
 
 async def test_embedding_scan_unavailable_fails_closed_then_miner_is_dropped_after_the_grace(world):

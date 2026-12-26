@@ -2,7 +2,10 @@
 
 Each completion is normalised and cut into word 8-gram shingles; the shingle set is reduced to a fixed-size MinHash signature
 (numpy, deterministic), so comparing two completions is a vector comparison instead of a set intersection. For one question id
-all miners' signatures are compared as one matrix, so the cost is ids x miners^2 x SIGNATURE_SIZE integer compares.
+all miners' signatures are compared as one matrix. A miner may give several rows for one id: two miners count as a near-copy
+on an id when their best-matching pair of rows is one. Per miner and id, identical signatures count once and at most
+MAX_ROWS_PER_ID distinct ones are compared (the first ones in the file), so the cost is bounded by
+ids x (miners x MAX_ROWS_PER_ID)^2 x SIGNATURE_SIZE integer compares.
 """
 
 import hashlib
@@ -21,6 +24,7 @@ SIMILARITY_THRESHOLD = 0.8  # estimated Jaccard of two completions' shingle sets
 MIN_WORDS = 20  # shorter completions (a bare number, a letter) are skipped: independent answers legitimately coincide
 MIN_SHARED_IDS = 50  # a pair with fewer comparable ids is not judged
 PAIR_SHARE_THRESHOLD = 0.3  # a pair is flagged when MORE than this share of its comparable ids are near-copies
+MAX_ROWS_PER_ID = 16  # distinct rows per miner and id compared between miners; later rows of that id are not compared
 ROLLOUT_SHARE_THRESHOLD = 0.3  # a miner is flagged when MORE than this share of its comparable rows copy a public rollout
 _SEED = 20261224
 _MASK = (1 << 64) - 1
@@ -78,15 +82,19 @@ class RolloutFlag(BaseModel):
     flagged: bool
 
 
-def _signatures(answers: dict[str, list[dict]]) -> dict[str, dict[str, np.ndarray]]:
+def _signatures(answers: dict[str, list[dict]], max_rows_per_id: int = MAX_ROWS_PER_ID) -> dict[str, dict[str, np.ndarray]]:
+    """Per miner and id, the stacked distinct signatures of its rows, shape (k, SIGNATURE_SIZE) with k <= max_rows_per_id."""
     out: dict[str, dict[str, np.ndarray]] = {}
     for hotkey, rows in answers.items():
-        sigs = {}
+        sigs: dict[str, dict[bytes, np.ndarray]] = defaultdict(dict)
         for row in rows:
+            qid = str(row["id"])
+            if len(sigs[qid]) >= max_rows_per_id:
+                continue
             sig = signature(row.get("completion") or "")
             if sig is not None:
-                sigs[str(row["id"])] = sig
-        out[hotkey] = sigs
+                sigs[qid].setdefault(sig.tobytes(), sig)
+        out[hotkey] = {qid: np.stack(list(found.values())) for qid, found in sigs.items() if found}
     return out
 
 
@@ -105,9 +113,10 @@ def find_copy_pairs(
     threshold: float = SIMILARITY_THRESHOLD,
     share_threshold: float = PAIR_SHARE_THRESHOLD,
     min_shared_ids: int = MIN_SHARED_IDS,
+    max_rows_per_id: int = MAX_ROWS_PER_ID,
 ) -> list[PairFlag]:
     """Flag miner pairs whose answers are near-copies on more than share_threshold of the ids both answered."""
-    sigs = _signatures(answers)
+    sigs = _signatures(answers, max_rows_per_id)
     hotkeys = sorted(sigs)
     index = {h: i for i, h in enumerate(hotkeys)}
     by_id: dict[str, list[str]] = defaultdict(list)
@@ -123,8 +132,12 @@ def find_copy_pairs(
         if len(owners) < 2:
             continue
         idx = np.array([index[h] for h in owners])
-        stack = np.stack([sigs[h][qid] for h in owners])
-        sims = (stack[:, None, :] == stack[None, :, :]).mean(axis=2)
+        blocks = [sigs[h][qid] for h in owners]
+        starts = np.cumsum([0] + [len(b) for b in blocks[:-1]])
+        stack = np.concatenate(blocks)
+        row_sims = (stack[:, None, :] == stack[None, :, :]).mean(axis=2)
+        # best-matching pair of rows for every pair of owners
+        sims = np.maximum.reduceat(np.maximum.reduceat(row_sims, starts, axis=0), starts, axis=1)
         near = sims >= threshold
         grid = np.ix_(idx, idx)
         shared[grid] += 1

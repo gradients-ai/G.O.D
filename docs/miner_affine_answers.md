@@ -34,7 +34,7 @@ A JSON list. Each row is an object with two string fields:
 
 - `id` is the question id from the train file's `extra.task_id`.
 - `completion` is your answer text for that question. Its model is your choice: any model, including APIs, and you declare which (**OPEN**, D2).
-- One row per id. If an id repeats, the first row is kept.
+- Several rows per id are allowed, for example several solutions to one question. Every row is kept and checked on its own. The only cap is the file size.
 - File size cap: 500 MB (proposed, not final).
 - Use only ids from the Affine train data. Rows with unknown ids are dropped.
 
@@ -88,21 +88,20 @@ The validator cleans your file before your script sees it. Rows are dropped, nev
 | Bad row | A row that is not an object with string `id` and `completion` is dropped. |
 | Pool ids | Any row whose id is in the drawn 5,000 is dropped. |
 | Unknown ids | Any row whose id is not in the train file is dropped. |
-| Duplicate ids | Only the first row per id is kept. |
 | Hidden characters | Zero-width and control characters are removed from completions. Newline and tab stay. |
 | Encoded blobs | A completion with a run of 200 or more base64 or hex characters is dropped (proposed, not final). |
 | Smuggling scan | See below. |
 
-**Smuggling scan.** The scan looks for pool questions or pool answers hidden in a completion that is about some other question. It cuts each completion into chunks of about 512 tokens and checks two things:
+**Smuggling scan.** The scan looks for pool questions or pool answers hidden in a completion that is about some other question. Each row is judged on its own: a dropped row never takes your other rows for the same id with it. It cuts each completion into chunks of about 512 tokens and checks two things:
 
 - A 13-word sequence (13-gram) that also appears in a pool question or its gold answer (proposed, not final).
 - A chunk whose embedding is close to a pool question. The threshold is TBD (a placeholder of 0.85 is in the code; it will be set so that at most 1% of honest paraphrases are dropped, **OPEN**, D5).
 
 A row is dropped when any chunk is flagged. Write each completion about its own question and nothing else.
 
-**Drop counts (planned, OPEN).** The validator records how many of your rows were dropped. Publishing per-miner counts by reason (invalid, pool, unknown id, duplicate, blob, scan) is planned but not built yet. Content would never be published, only counts.
+**Drop counts (planned, OPEN).** The validator records how many of your rows were dropped. Publishing per-miner counts by reason (invalid, pool, unknown id, blob, scan) is planned but not built yet. Content would never be published, only counts.
 
-**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The check runs once per tournament, after the scan and the code review and before round 1. The earliest commit wins: in a flagged pair the later commit is held, and both are held when the commit times are equal. A miner whose completions copy the public rollouts is held too. A held miner sits out round 1 like a miner held in code review, and an operator is told and decides: agree excludes the miner, skip lets it play. The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
+**Copy check.** The validator also compares miners' completions to each other and to Affine's public rollouts. A pair or a miner with too much overlap is flagged, not dropped. The check runs once per tournament, after the scan and the code review and before round 1. The earliest commit wins: in a flagged pair the later commit is held, and both are held when the commit times are equal. A miner whose completions copy the public rollouts is held too. A held miner sits out round 1 like a miner held in code review, and an operator is told and decides: agree excludes the miner, skip lets it play. When you give several rows for one id, the best-matching pair of rows counts, and up to 16 distinct rows per id are compared. The overlap thresholds are in `validator/side_tournament/copy_check.py` (a pair is flagged above 30% near-copy ids, proposed, not final).
 
 ## What your script gets
 
@@ -183,7 +182,7 @@ Review is an LLM check and is a floor, not the full rule. See [Policy](miner.md#
 | D5 | Scan embedder and threshold | Open embedder, at most 1% false drops. Threshold TBD |
 | D6 | Benchmarks, sizes, margins | As in the table above |
 | D7 | Payout | Fixed prize, no emission share. Amount TBD |
-| D8 | File caps | 500 MB, one row per train id |
+| D8 | File caps | 500 MB; several rows per train id allowed (WanderingWeights, 26 Dec) |
 | D9 | Sampling | 4 completions per question, current decoding |
 | D10 | Weights | Full weights every round |
 | D11 | Dates and windows | 72 h to commit, 12 h reveal grace, 6 h clean and scan grace. Start date TBD |

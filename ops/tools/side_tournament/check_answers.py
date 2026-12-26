@@ -13,17 +13,13 @@ from validator.side_tournament.clean import parse_answers
 
 
 def check_answers_bytes(raw: bytes) -> tuple[int, list[str]]:
-    """Returns (row count, problems). Raises AnswersFormatError when the file is unusable as a whole."""
+    """Returns (row count, problems); several rows per id are allowed. Raises AnswersFormatError when the file is unusable."""
     answers = parse_answers(raw)
     problems: list[str] = []
-    seen: set[str] = set()
     for index, row in enumerate(answers):
         if not (isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("completion"), str)):
             problems.append(f"row {index}: must be an object with string fields 'id' and 'completion'")
             continue
-        if row["id"] in seen:
-            problems.append(f"row {index}: duplicate id {row['id']!r} (only the first row per id is kept)")
-        seen.add(row["id"])
     return len(answers), problems
 
 

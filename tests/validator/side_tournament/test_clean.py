@@ -20,7 +20,7 @@ def test_parse_cap_and_schema():
 def test_each_drop_reason():
     rows = [
         {"id": "ok", "completion": "fine"},
-        {"id": "ok", "completion": "second"},  # duplicate
+        {"id": "ok", "completion": "second"},  # second row of the same id: kept
         {"id": "ok2"},  # schema
         "junk",  # schema
         {"id": 5, "completion": "x"},  # schema
@@ -31,9 +31,9 @@ def test_each_drop_reason():
     ]
     valid = {"ok", "ok2", "b64", "hex", "pool1"}
     out, rep = clean.clean_answers(rows, valid, {"pool1"})
-    assert out == [{"id": "ok", "completion": "fine"}]
+    assert out == [{"id": "ok", "completion": "fine"}, {"id": "ok", "completion": "second"}]
     assert (rep.rows_submitted, rep.dropped_invalid_schema, rep.dropped_unknown_id) == (9, 3, 1)
-    assert (rep.dropped_duplicate_id, rep.dropped_pool, rep.dropped_blob, rep.cleaned) == (1, 1, 2, 1)
+    assert (rep.dropped_pool, rep.dropped_blob, rep.cleaned) == (1, 2, 2)
 
 
 def test_short_runs_kept():

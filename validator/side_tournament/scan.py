@@ -174,7 +174,7 @@ class MinerScanReport:
 
 
 def scan_ngram(rows: Iterable[dict], index: PoolIndex, hotkey: str = "") -> MinerScanReport:
-    """Stage 1. Streams rows ({"id", "completion"}); keeps only the ids of dropped rows."""
+    """Stage 1. Streams rows ({"id", "completion"}, id = row key from keyed_rows); keeps only the keys of dropped rows."""
     report = MinerScanReport(hotkey=hotkey)
     for row in rows:
         report.rows_scanned += 1
@@ -192,10 +192,16 @@ def apply_embed_flags(report: MinerScanReport, flagged_ids: Iterable[str]) -> Mi
     return report
 
 
+def keyed_rows(rows: Iterable[dict]) -> list[dict]:
+    """The rows with their position as "id". A file may hold several rows per question id, so the scan and the embedding
+    job key rows by position (str(index)) and drop single rows, never every row of an id."""
+    return [{"id": str(index), "completion": row["completion"]} for index, row in enumerate(rows)]
+
+
 def keep_rows(rows: Iterable[dict], report: MinerScanReport) -> Iterator[dict]:
-    """The rows that survive both stages, streamed."""
+    """The rows that survive both stages, streamed. The report's ids are row positions (keyed_rows)."""
     drop = report.dropped_ids()
-    return (row for row in rows if row["id"] not in drop)
+    return (row for index, row in enumerate(rows) if str(index) not in drop)
 
 
 class Embedder(Protocol):

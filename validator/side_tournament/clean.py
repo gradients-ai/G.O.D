@@ -25,7 +25,6 @@ class CleanReport:
     rows_submitted: int = 0
     dropped_invalid_schema: int = 0
     dropped_unknown_id: int = 0
-    dropped_duplicate_id: int = 0
     dropped_pool: int = 0
     dropped_blob: int = 0
     cleaned: int = 0
@@ -54,9 +53,8 @@ def has_blob(text: str) -> bool:
 
 
 def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) -> tuple[list[dict[str, str]], CleanReport]:
-    """One row per id (first kept); drops rows with bad schema, unknown ids, pool ids and blobs."""
+    """Keeps every row, several per id allowed; drops rows with bad schema, unknown ids, pool ids and blobs."""
     report = CleanReport(rows_submitted=len(answers))
-    seen: set[str] = set()
     cleaned: list[dict[str, str]] = []
     for row in answers:
         if not (isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("completion"), str)):
@@ -69,10 +67,6 @@ def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) 
         if question_id not in valid_train_ids:
             report.dropped_unknown_id += 1
             continue
-        if question_id in seen:
-            report.dropped_duplicate_id += 1
-            continue
-        seen.add(question_id)
         completion = strip_hidden_chars(row["completion"])
         if has_blob(completion):
             report.dropped_blob += 1

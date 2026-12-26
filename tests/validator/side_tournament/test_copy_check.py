@@ -79,3 +79,24 @@ def test_rollout_copy_share():
     assert res["copier"].near_copy_rows == 60 and res["copier"].comparable_rows == 100
     assert res["copier"].share == 0.6 and res["copier"].flagged
     assert res["clean"].near_copy_rows == 0 and not res["clean"].flagged
+
+
+def test_several_rows_per_id_best_pair_counts():
+    a, b = _answers(1), _answers(2)
+    rng = random.Random(9)
+    # b gives an honest row first and a copy of a's row second for every id: still a copy
+    padded = [row for pair in zip(b, _tweak(a)) for row in pair]
+    flags = find_copy_pairs({"a": a, "b": padded}, {"a": T0, "b": T0 + timedelta(hours=1)})
+    assert len(flags) == 1 and (flags[0].earlier, flags[0].later) == ("a", "b") and flags[0].shared_ids == 200
+    # several honest solutions per id are not a copy
+    honest = [{"id": r["id"], "completion": _text(rng)} for r in a for _ in range(3)]
+    assert find_copy_pairs({"a": a, "c": honest}, {}) == []
+
+
+def test_rows_beyond_the_per_id_cap_not_compared():
+    a = _answers(1)
+    rng = random.Random(5)
+    hidden = [{"id": r["id"], "completion": _text(rng)} for r in a for _ in range(2)] + _tweak(a)
+    flags = find_copy_pairs({"a": a, "b": sorted(hidden, key=lambda r: r["id"])}, {}, max_rows_per_id=2)
+    assert flags == []
+    assert len(find_copy_pairs({"a": a, "b": hidden}, {}, max_rows_per_id=3)) == 1

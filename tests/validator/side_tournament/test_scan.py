@@ -83,8 +83,18 @@ def test_every_ngram_inside_some_chunk():
 def test_clean_row_kept_and_streaming_filter():
     idx = make_index()
     rows = [{"id": "a", "completion": Q2}, {"id": "b", "completion": FILLER}]
-    rep = scan.scan_ngram(iter(rows), idx)
+    rep = scan.scan_ngram(iter(scan.keyed_rows(rows)), idx)
     assert [r["id"] for r in scan.keep_rows(rows, rep)] == ["b"]
+
+
+def test_several_rows_per_id_dropped_one_by_one():
+    idx = make_index()
+    rows = [{"id": "q", "completion": FILLER}, {"id": "q", "completion": f"{FILLER} {Q1}"}, {"id": "r", "completion": FILLER}]
+    keyed = scan.keyed_rows(rows)
+    assert [r["id"] for r in keyed] == ["0", "1", "2"]
+    rep = scan.scan_ngram(keyed, idx)
+    assert rep.dropped_ngram_ids == ["1"]
+    assert list(scan.keep_rows(rows, rep)) == [rows[0], rows[2]]
 
 
 def test_short_question_exact_match():
