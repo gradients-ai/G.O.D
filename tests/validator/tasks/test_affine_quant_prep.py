@@ -513,7 +513,7 @@ class TestAFetchThatKeepsFailing:
 
         assert held_prep.stored[-1] == TaskStatus.PREP_TASK_FAILURE
         assert str(task.task_id) not in lifecycle_tasks._PREP_FETCH_BACKOFF
-        assert "failed and replaced" in held_prep.notify.await_args.kwargs["context"]
+        assert "boss-side failure" in held_prep.notify.await_args.kwargs["context"]
 
     async def test_any_other_task_is_held_for_as_long_as_the_failure_lasts(self, held_prep):
         task = _task(dataset_type=InstructTextDatasetType(field_instruction="q", field_output="a"))

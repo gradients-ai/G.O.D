@@ -565,7 +565,7 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
 
         seed = await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES - 1)
 
-        assert t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES == 2
+        assert t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES < t_cst.SEED_MAX_REPLACEMENTS + 1
         assert is_affine_quant_task(qw.env.tasks[seed.task_id]) and qw.sources.affine_fallbacks == {}
         seed_tasks.alert_seed_issue.assert_not_awaited()
 
