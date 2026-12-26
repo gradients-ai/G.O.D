@@ -203,15 +203,28 @@ class QuantReferenceScore(BaseModel):
     eval_gpu: QuantEvalGpu
 
 
+# The one-sided confidence of the paired per-question test that decides whether a free Affine entry qualifies (published
+# with the rule; validator/scoring/affine_quant_ranking.py uses the boss round's bootstrap confidence, checked equal by a test).
+PASS_RATE_TEST_CONFIDENCE = 0.99
+
+
 class QuantPenaltyUnit(str, Enum):
     """What a freeform penalty's knee and cap are measured in.
 
     RATIO: the normalised loss r = test_loss / reference_loss (knee 1.04, cap 1.08).
     NATS: the extra loss in nats per token, test_loss - reference_loss (knee 0.04, cap 0.08).
+    PASS_RATE: an Affine compression task's free rule (scoring/affine_quant_ranking.py), never a task's own unit: the drop
+    in pass rate below the bf16 reference's, test_loss - reference_loss with loss = 1 - pass rate (fractions of 1).
     """
 
     RATIO = "ratio"
     NATS = "nats"
+    PASS_RATE = "pass_rate"
+
+    @property
+    def is_difference(self) -> bool:
+        """Whether a level in this unit is test_loss - reference_loss (else the ratio test_loss / reference_loss)."""
+        return self != QuantPenaltyUnit.RATIO
 
 
 class QuantFreeformPenalty(BaseModel):
@@ -248,8 +261,8 @@ class QuantFreeformPenalty(BaseModel):
         return self.curvature == 0.0
 
     def level(self, test_loss: float, reference_loss: float) -> float:
-        """The entry's level: test_loss / reference_loss for RATIO, test_loss - reference_loss for NATS."""
-        if self.unit == QuantPenaltyUnit.NATS:
+        """The entry's level: test_loss / reference_loss for RATIO, test_loss - reference_loss for NATS and PASS_RATE."""
+        if self.unit.is_difference:
             return test_loss - reference_loss
         return test_loss / reference_loss
 
@@ -262,9 +275,10 @@ class QuantFreeformPenalty(BaseModel):
         return self._absolute(self.cap, reference_loss)
 
     def _absolute(self, level: float, reference_loss: float) -> float:
-        if not math.isfinite(reference_loss) or reference_loss <= 0:
+        # A reference of 0 is possible only in PASS_RATE terms (a reference that passes every prompt).
+        if not math.isfinite(reference_loss) or reference_loss < 0 or (reference_loss == 0 and not self.unit.is_difference):
             raise ValueError(f"Reference loss must be finite and positive, got {reference_loss}")
-        if self.unit == QuantPenaltyUnit.NATS:
+        if self.unit.is_difference:
             return reference_loss + level
         return level * reference_loss
 
@@ -289,7 +303,9 @@ class QuantFreeformRule(BaseModel):
     penalty_unit is None on a task that is not freeform. A ratio task states knee, cap and penalty_curvature:
     ln P = penalty_curvature x max(0, test_loss / reference_loss - knee)^2, out above cap. A nats task states budget_nats,
     cap_nats and penalty_curvature_nats: ln P = penalty_curvature_nats x max(0, test_loss - reference_loss - budget_nats)^2,
-    out above cap_nats. The other unit's fields are None.
+    out above cap_nats. A pass-rate task (an Affine compression task) states allowed_pass_rate_drop and
+    pass_rate_test_confidence: an entry fails to qualify only when a paired per-question test against the bf16 reference is
+    that confident its pass rate is more than allowed_pass_rate_drop below the reference's. The other units' fields are None.
     """
 
     penalty_unit: QuantPenaltyUnit | None = Field(None, description="Freeform only: the unit the task's loss rule is set in")
@@ -301,9 +317,25 @@ class QuantFreeformRule(BaseModel):
     penalty_curvature_nats: float | None = Field(
         None, description="Nats tasks only: ln P = curvature * max(0, extra - budget_nats)**2, extra in nats per token"
     )
+    allowed_pass_rate_drop: float | None = Field(
+        None, description="Pass-rate tasks only: how far (fractions of 1) an entry's pass rate may be below the reference's"
+    )
+    pass_rate_test_confidence: float | None = Field(
+        None,
+        description=(
+            "Pass-rate tasks only: an entry is out only when the paired per-question test is this confident (one-sided) "
+            "that its pass rate is more than allowed_pass_rate_drop below the reference's"
+        ),
+    )
 
     @classmethod
     def of(cls, policy: QuantFreeformPenalty) -> "QuantFreeformRule":
+        if policy.unit == QuantPenaltyUnit.PASS_RATE:
+            return cls(
+                penalty_unit=policy.unit,
+                allowed_pass_rate_drop=policy.cap,
+                pass_rate_test_confidence=PASS_RATE_TEST_CONFIDENCE,
+            )
         if policy.unit == QuantPenaltyUnit.NATS:
             return cls(
                 penalty_unit=policy.unit, budget_nats=policy.knee, cap_nats=policy.cap, penalty_curvature_nats=policy.curvature
@@ -323,12 +355,22 @@ class QuantTarget(BaseModel):
     penalty_unit names the rule the task was set under; for "nats" the budget_nats, cap_nats and
     penalty_curvature_nats fields state it directly: ln P = penalty_curvature_nats x
     max(0, loss - reference_loss - budget_nats)^2, out above reference_loss + cap_nats.
+
+    An Affine compression task is graded by pass rate: reference_pass_rate is set and every loss is 1 - a pass rate (so
+    reference_loss may be 0). Its free rule has penalty_unit "pass_rate": the entry is compared with the reference question by
+    question, and fails to qualify only when that paired test is pass_rate_test_confidence sure (one-sided) that its pass
+    rate is more than allowed_pass_rate_drop below the reference's; there is no byte penalty. min_pass_rate =
+    reference_pass_rate - allowed_pass_rate_drop (knee_loss = cap_loss = bar = 1 - min_pass_rate) is that line on the
+    reference's pass rate, an indication only: an entry somewhat below it can qualify when the test cannot tell. The ratio
+    and nats fields are None.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     reference_model: str = Field(description="The bf16 repo the miner's loss is normalised by (its own starting model)")
-    reference_loss: float = Field(gt=0, description="Eval loss of reference_model on the task's eval set, on reference_sku")
+    reference_loss: float = Field(
+        ge=0, description="Eval loss of reference_model on the task's eval set, on reference_sku (> 0 unless pass-rate graded)"
+    )
     reference_sku: str = Field(description="The GPU SKU label reference_loss was measured on")
     bar_cap: float | None = Field(None, ge=0, description="Freeform only: knee - 1, the unpenalised relative loss increase")
     bar: float | None = Field(None, description="Freeform only: knee_loss, (1 + bar_cap) * reference_loss")
@@ -343,6 +385,28 @@ class QuantTarget(BaseModel):
     penalty_curvature_nats: float | None = Field(
         None, ge=0, description="Nats tasks only: ln P = curvature * max(0, extra - budget_nats)**2, extra in nats per token"
     )
+    reference_pass_rate: float | None = Field(
+        None, ge=0, le=1, description="Pass-rate graded (Affine) tasks only: the reference's pass rate, 1 - reference_loss"
+    )
+    allowed_pass_rate_drop: float | None = Field(
+        None, ge=0, description="Free pass-rate tasks only: how far below reference_pass_rate an entry may be and qualify"
+    )
+    min_pass_rate: float | None = Field(
+        None,
+        description=(
+            "Free pass-rate tasks only: reference_pass_rate - allowed_pass_rate_drop, an indication; qualification is the "
+            "paired test (pass_rate_test_confidence)"
+        ),
+    )
+    pass_rate_test_confidence: float | None = Field(
+        None,
+        gt=0,
+        lt=1,
+        description=(
+            "Free pass-rate tasks only: an entry is out only when the paired per-question test is this confident (one-sided) "
+            "that its pass rate is more than allowed_pass_rate_drop below the reference's"
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_nats_fields(self) -> "QuantTarget":
@@ -354,9 +418,28 @@ class QuantTarget(BaseModel):
             raise ValueError("budget_nats, cap_nats and penalty_curvature_nats are set only on a nats target")
         return self
 
+    @model_validator(mode="after")
+    def validate_pass_rate_fields(self) -> "QuantTarget":
+        drop_values = [self.allowed_pass_rate_drop, self.min_pass_rate, self.pass_rate_test_confidence]
+        if self.penalty_unit == QuantPenaltyUnit.PASS_RATE:
+            if self.reference_pass_rate is None or any(value is None for value in drop_values):
+                raise ValueError(
+                    "a pass-rate target requires reference_pass_rate, allowed_pass_rate_drop, min_pass_rate and "
+                    "pass_rate_test_confidence"
+                )
+        elif any(value is not None for value in drop_values):
+            raise ValueError(
+                "allowed_pass_rate_drop, min_pass_rate and pass_rate_test_confidence are set only on a pass-rate target"
+            )
+        if self.reference_pass_rate is None and self.reference_loss <= 0:
+            raise ValueError("reference_loss must be positive on a task graded on loss")
+        return self
+
     @property
     def penalty(self) -> QuantFreeformPenalty | None:
         """The freeform penalty this target was published with; None on the fixed track."""
+        if self.penalty_unit == QuantPenaltyUnit.PASS_RATE:
+            return QuantFreeformPenalty.cliff(self.allowed_pass_rate_drop, unit=QuantPenaltyUnit.PASS_RATE)
         if self.penalty_unit == QuantPenaltyUnit.NATS:
             return QuantFreeformPenalty(
                 knee=self.budget_nats, curvature=self.penalty_curvature_nats, cap=self.cap_nats, unit=QuantPenaltyUnit.NATS
@@ -385,7 +468,8 @@ class QuantCalibrationRequest(BaseModel):
     examples_url: str = Field(..., min_length=1)  # presigned GET of the tokenised JSONL; never logged
     eval_set_fingerprint: str  # quant_eval_set_fingerprint of those examples
     n_examples: int = Field(..., gt=0)
-    reference: QuantCalibrationReference
+    # None on an Affine compression task (GRPO columns, graded by pass rate): no reference loss is measured on its rows.
+    reference: QuantCalibrationReference | None = None
 
 
 class QuantCalibrationExample(BaseModel):
@@ -405,9 +489,11 @@ class QuantCalibrationSet(BaseModel):
 
     task_id: str
     eval_set_fingerprint: str
-    reference_model: str
-    reference_loss: float
-    reference_sku: str
+    # None on an Affine compression task, which is graded by pass rate and has no reference loss on its calibration rows
+    # (every examples[].reference_loss is then None too).
+    reference_model: str | None
+    reference_loss: float | None
+    reference_sku: str | None
     examples: list[QuantCalibrationExample]
 
 

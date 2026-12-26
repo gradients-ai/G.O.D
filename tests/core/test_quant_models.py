@@ -375,3 +375,70 @@ def test_freeform_request_requires_the_penalty_fields(target):
 def test_quant_request_still_forbids_extra_fields():
     with pytest.raises(ValidationError):
         TrainRequestQuant(**{**FIXED_TRAINING_DATA, "bar": 2.1})
+
+
+# An Affine compression task: GRPO columns, graded by pass rate; calibration rows without a reference, a pass-rate target.
+AFFINE_DATASET_TYPE = {"field_prompt": "prompt", "extra_column": "extra", "reward_functions": [], "system_prompt": "s"}
+AFFINE_CALIBRATION = {**CALIBRATION, "reference": None}
+AFFINE_FREE_TARGET = {
+    "reference_model": "org/king",
+    "reference_loss": 0.75,
+    "reference_sku": "h100-sxm",
+    "reference_pass_rate": 0.25,
+    "penalty_unit": "pass_rate",
+    "allowed_pass_rate_drop": 0.03,
+    "min_pass_rate": 0.22,
+    "pass_rate_test_confidence": 0.99,
+    "knee_loss": 0.78,
+    "cap_loss": 0.78,
+    "bar": 0.78,
+}
+AFFINE_FREE_TRAINING_DATA = {
+    **FREEFORM_TRAINING_DATA,
+    "dataset_type": AFFINE_DATASET_TYPE,
+    "quant_target": AFFINE_FREE_TARGET,
+    "calibration": AFFINE_CALIBRATION,
+}
+
+
+def test_an_affine_request_takes_calibration_rows_without_a_reference_and_a_pass_rate_target():
+    request = TrainerProxyRequest.model_validate({**PROXY_FIELDS, "training_data": AFFINE_FREE_TRAINING_DATA})
+
+    data = request.training_data
+    assert type(data) is TrainRequestQuant and data.calibration.reference is None
+    assert data.quant_target.penalty.unit.value == "pass_rate" and data.quant_target.penalty.cap == 0.03
+    assert (data.quant_target.budget_nats, data.quant_target.knee) == (None, None)
+
+
+def test_an_affine_fixed_target_may_have_a_reference_loss_of_zero():
+    target = QuantTarget(reference_model="org/king", reference_loss=0.0, reference_sku="h100-sxm", reference_pass_rate=1.0)
+
+    assert target.penalty is None
+    with pytest.raises(ValidationError, match="positive"):  # a task graded on loss still needs a positive reference
+        QuantTarget(reference_model="org/king", reference_loss=0.0, reference_sku="h100-sxm")
+
+
+def test_a_pass_rate_target_states_its_drop_and_floor_and_nothing_else_does():
+    with pytest.raises(ValidationError, match="pass-rate target requires"):
+        QuantTarget(**{**AFFINE_FREE_TARGET, "min_pass_rate": None})
+    with pytest.raises(ValidationError, match="pass-rate target requires"):
+        QuantTarget(**{**AFFINE_FREE_TARGET, "pass_rate_test_confidence": None})
+    with pytest.raises(ValidationError, match="only on a pass-rate target"):
+        QuantTarget(**{**FIXED_TARGET, "pass_rate_test_confidence": 0.99})
+    with pytest.raises(ValidationError, match="only on a pass-rate target"):
+        QuantTarget(**{**FIXED_TARGET, "allowed_pass_rate_drop": 0.03})
+    with pytest.raises(ValidationError, match="requires bar"):
+        TrainRequestQuant(**{**AFFINE_FREE_TRAINING_DATA, "quant_target": {**AFFINE_FREE_TARGET, "bar": None}})
+
+
+def test_only_an_affine_request_may_leave_out_the_calibration_reference():
+    with pytest.raises(ValidationError, match="calibration.reference is required"):
+        TrainRequestQuant(**{**FIXED_TRAINING_DATA, "calibration": AFFINE_CALIBRATION})
+
+
+def test_task_history_keeps_a_stored_affine_job_strict():
+    stored = {**PROXY_FIELDS, "status": "training", "training_data": AFFINE_FREE_TRAINING_DATA}
+
+    job = TrainerTaskLog.model_validate(stored)
+
+    assert type(job.training_data) is TrainRequestQuant and job.training_data.calibration.reference is None

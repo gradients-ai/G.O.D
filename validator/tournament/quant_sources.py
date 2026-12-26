@@ -4,7 +4,8 @@ A quant tournament takes every task from one text tournament: each quant task is
 rows, own GPU reservations, own status) that compresses the model the text boss trained on one of the text tournament's seed
 tasks. The two tournaments never share a task row, a result or a status. The link is stored, not derived from names:
   * quant_tournament_sources: which text tournament feeds which quant tournament (bind_quant_source_tournament);
-  * quant_task_sources: per quant task, its slot, the text seed task it compresses and, once released, the exact model repo.
+  * quant_task_sources: per quant task, its slot, the text seed task it compresses and, once released, the exact model repo
+    (an Affine task has no text seed: its row is source_kind affine with the Affine model as its repo).
 
 This module binds, resolves the text seed of a slot and records a new quant task's source so that a slot never ends up with
 two live tasks and a quant task never exists without its link.
@@ -24,6 +25,7 @@ from validator.db.sql import tournaments as tournament_sql
 from validator.tournament import constants as t_cst
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import TEXT_SEED_ROLES
+from validator.tournament.models import QuantSourceKind
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import QuantTaskSource
 from validator.tournament.models import QuantTournamentSource
@@ -154,6 +156,19 @@ def new_task_source(
         source_tournament_id=text_seed.tournament_id,
         source_role=text_seed.role,
         source_task_id=text_seed.task_id,
+    )
+
+
+def new_affine_task_source(
+    quant_task_id: UUID, quant_tournament_id: str, slot: QuantSourceSlot, model_repo: str
+) -> QuantTaskSource:
+    """The source row of a freshly created Affine task: no text seed, the Affine model it compresses."""
+    return QuantTaskSource(
+        quant_task_id=quant_task_id,
+        quant_tournament_id=quant_tournament_id,
+        slot=slot,
+        source_kind=QuantSourceKind.AFFINE,
+        source_model_repo=model_repo,
     )
 
 

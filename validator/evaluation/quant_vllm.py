@@ -148,8 +148,13 @@ def _describe_linear(module: LinearBase) -> QuantLinearLayer:
 
 def _linear_layers(model) -> dict[str, QuantLinearLayer]:
     # lm_head is a ParallelLMHead (an embedding, not a LinearBase), so it is never inspected. Nor are
-    # FusedMoE experts, so this check covers dense bases only (every launch base is dense).
-    return {name: _describe_linear(module) for name, module in model.named_modules() if isinstance(module, LinearBase)}
+    # FusedMoE experts, so this check covers dense bases only (every launch base is dense). Linear layers no quantiser
+    # can target (QUANT_UNQUANTISABLE_LINEAR_LEAVES) are skipped too.
+    return {
+        name: _describe_linear(module)
+        for name, module in model.named_modules()
+        if isinstance(module, LinearBase) and name.rpartition(".")[2] not in vcst.QUANT_UNQUANTISABLE_LINEAR_LEAVES
+    }
 
 
 def collect_linear_layers(llm: LLM) -> dict[str, QuantLinearLayer]:

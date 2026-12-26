@@ -136,3 +136,47 @@ async def test_deploy_readiness_failed_delete_is_retryable(monkeypatch):
             deploy_kwargs={"name": deployment_name},
             on_verified_deployment_name=noop_persist,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_duration", [None, 16200])
+async def test_a_deployment_takes_a_longer_timeout_when_asked(monkeypatch, max_duration):
+    import logging
+
+    import validator.evaluation.constants as vcst
+
+    seen = {}
+
+    async def fake_deploy(*, ctx, client, deployment_name, deploy_kwargs, on_verified_deployment_name):
+        seen.update(deploy_kwargs)
+        return SimpleNamespace(name=deployment_name, url=None), deployment_name
+
+    async def no_cost(**_kwargs):
+        return None
+
+    monkeypatch.setattr(basilica.basilica, "BasilicaClient", lambda: object())
+    monkeypatch.setattr(basilica, "_deploy_with_readiness_timeout", fake_deploy)
+    monkeypatch.setattr(basilica, "_start_evaluation_cost_run", no_cost)
+    ctx = basilica._BasilicaEvalContext(
+        repo="org/a", eval_logger=logging.getLogger("t"), deleted_deployment_names=set(), log_eval_step=lambda *a, **k: None
+    )
+
+    await basilica._deploy_basilica_eval_repo(
+        ctx=ctx,
+        deployment_name="d",
+        image="img",
+        source="src",
+        env={},
+        gpu_count=2,
+        gpu_models=["H100"],
+        min_gpu_memory_gb=None,
+        storage=False,
+        task_id=None,
+        psql_db=None,
+        repo_to_hotkey={},
+        deployment_id_persister=None,
+        reserve_deployment_id=True,
+        max_duration_seconds=max_duration,
+    )
+
+    assert seen["timeout"] == (max_duration or vcst.EVAL_BASILICA_TIMEOUT)

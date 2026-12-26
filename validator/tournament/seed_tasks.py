@@ -26,6 +26,10 @@ Entry points:
 """
 
 import random
+from dataclasses import dataclass
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 from typing import AsyncGenerator
 from uuid import UUID
 
@@ -50,17 +54,20 @@ from validator.tasks.datasets.models import Dataset
 from validator.tasks.models import ChatRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import RawTask
+from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_input_repo import is_adapter_repo
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import _get_instruct_text_datasets
 from validator.tasks.synthetics.scheduler import _get_text_models
+from validator.tasks.synthetics.scheduler import create_affine_quant_task
 from validator.tasks.synthetics.scheduler import create_chained_continuous_quant_task
 from validator.tasks.synthetics.scheduler import create_chained_quant_task
 from validator.tasks.synthetics.scheduler import create_continuous_sft_task
 from validator.tasks.synthetics.scheduler import create_synthetic_instruct_text_task
 from validator.tasks.synthetics.scheduler import draw_quant_format
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
+from validator.tournament import affine_quant
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_sources
@@ -76,6 +83,9 @@ from validator.tournament.models import SWAPPED_SEED_ROLES
 from validator.tournament.models import TEXT_INSTRUCT_SEED_ROLES
 from validator.tournament.models import TEXT_SEED_ROLES
 from validator.tournament.models import UNCREATED_BOSS_ROUND_SEED_ROLES
+from validator.tournament.models import QuantSourceKind
+from validator.tournament.models import QuantSourceSlot
+from validator.tournament.models import QuantTaskSource
 from validator.tournament.models import SeedRole
 from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentSeedTask
@@ -424,6 +434,162 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     )
 
 
+async def draw_affine_compression_task(
+    role: SeedRole, tournament_id: str, config: Config, replacing_task_id: UUID | None = None
+) -> RawTask:
+    """A new Affine compression task for the quant seed role whose slot is the tournament's Affine task: self-contained
+    (no text seed, nothing to wait for), on Affine's model (affine_quant.affine_quant_model), with the slot's kind, format
+    and nats budget (quant_kind_draw.quant_slot_draw). A replacement of an Affine task keeps the replaced task's model."""
+    slot = QUANT_SLOT_BY_SEED_ROLE[role]
+    draw = quant_slot_draw(tournament_id, slot)
+    replaced = await task_sql.get_task(replacing_task_id, config.psql_db) if replacing_task_id is not None else None
+    if replaced is not None and is_affine_quant_task(replaced):
+        model_id, params = replaced.model_id, replaced.model_params_count or None
+        logger.info(f"Tournament {tournament_id}: the Affine task of {slot.value} keeps {model_id} of {replaced.task_id}")
+    else:
+        model_id, params = await affine_quant.affine_quant_model(), None
+    return await create_affine_quant_task(
+        config,
+        draw.task_type,
+        model_id=model_id,
+        quant_format=draw.quant_format,
+        tournament_id=tournament_id,
+        nats_budget=draw.nats_budget,
+        model_params_count=params,
+    )
+
+
+def affine_slot_in_play(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None) -> bool:
+    """Whether the slot draws an Affine task: it is the tournament's Affine slot (affine_quant.affine_slot) and has no live
+    text-seed source row: neither fell back to its normal task (draw_affine_or_fall_back) nor got one before the deploy."""
+    if slot != affine_quant.affine_slot(tournament_id):
+        return False
+    return live is None or live.source_kind == QuantSourceKind.AFFINE
+
+
+async def affine_slot_drawn(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None, psql_db) -> bool:
+    """affine_slot_in_play, the slot never fell back (quant_affine_fallbacks, recorded when the fallback is decided, so it
+    holds even if the normal task is discarded before anything else records it), and it never had a text-seed source row,
+    live or superseded: once it held its normal task (a fallback, or a task from before the deploy) it stays normal, even
+    when a failed replacement left it no live row."""
+    if not affine_slot_in_play(slot, tournament_id, live):
+        return False
+    if await quant_sources_sql.affine_slot_fell_back(tournament_id, slot, psql_db):
+        return False
+    if live is not None:
+        return True
+    rows = await quant_sources_sql.list_quant_task_sources(tournament_id, psql_db)
+    return not any(row.slot == slot and row.source_kind == QuantSourceKind.TEXT_SEED for row in rows)
+
+
+@dataclass
+class _AffineDrawFailures:
+    first_failed_at: datetime
+    count: int = 0
+
+
+# Why an Affine slot fell back to its normal compression task (quant_affine_fallbacks.reason).
+AFFINE_FALLBACK_PREP_FAILURES = "prep_failures"
+AFFINE_FALLBACK_DRAW_FAILURES = "draw_failures"
+# (tournament id, slot) -> the current run of failed Affine draws; cleared by a successful draw. Process-local on purpose:
+# a restart only delays a fallback.
+_AFFINE_DRAW_FAILURES: dict[tuple[str, QuantSourceSlot], _AffineDrawFailures] = {}
+
+
+async def _tournament_created_at(tournament_id: str, config: Config) -> datetime:
+    """When the tournament was created (UTC): how long its Affine draw may keep failing before the slot falls back."""
+    tournament, created_at = await tournament_sql.get_tournament_with_created_at(tournament_id, config.psql_db)
+    if tournament is None or created_at is None:
+        raise ValueError(f"Tournament {tournament_id} not found")
+    return created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+
+
+async def _affine_prep_failures(slot: QuantSourceSlot, tournament_id: str, config: Config) -> int:
+    """How many of the slot's Affine tasks in this tournament failed prep (PREP_TASK_FAILURE)."""
+    rows = await quant_sources_sql.list_quant_task_sources(tournament_id, config.psql_db)
+    failed = 0
+    for row in rows:
+        if row.slot != slot or row.source_kind != QuantSourceKind.AFFINE:
+            continue
+        task = await task_sql.get_task(row.quant_task_id, config.psql_db)
+        if task is not None and task.status == TaskStatus.PREP_TASK_FAILURE:
+            failed += 1
+    return failed
+
+
+async def _fall_back_to_normal_task(
+    slot: QuantSourceSlot, tournament_id: str, reason: str, alert_key: str, message: str, config: Config
+) -> None:
+    """Record the slot's fallback to its normal compression task (quant_affine_fallbacks: affine_slot_drawn is False from
+    then on) and alert. The record comes first: when it cannot be written nothing is alerted and the caller raises. The
+    error log before it is the trace that survives a restart before the alert or an unset Discord webhook."""
+    logger.error(f"Tournament {tournament_id}: Affine slot {slot.value} falls back to its normal task ({reason}): {message}")
+    await quant_sources_sql.record_affine_fallback(tournament_id, slot, reason, config.psql_db)
+    _AFFINE_DRAW_FAILURES.pop((tournament_id, slot), None)
+    await alert_seed_issue(f"{tournament_id}:{slot.value}:{alert_key}", message, config)
+
+
+async def affine_prep_fallback(slot: QuantSourceSlot, tournament_id: str, config: Config) -> bool:
+    """Whether the Affine slot takes its normal compression task because AFFINE_QUANT_FALLBACK_PREP_FAILURES of its Affine
+    tasks in the tournament failed prep; the fallback is then recorded and alerted (_fall_back_to_normal_task). Used by every
+    path that replaces an Affine task: a seed (draw_affine_or_fall_back) and a round task (task_creator)."""
+    prep_failures = await _affine_prep_failures(slot, tournament_id, config)
+    if prep_failures < t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES:
+        return False
+    message = (
+        f"Tournament {tournament_id}: {prep_failures} Affine tasks of slot {slot.value} failed prep; the slot takes its "
+        "normal compression task instead, for the rest of the tournament"
+    )
+    await _fall_back_to_normal_task(slot, tournament_id, AFFINE_FALLBACK_PREP_FAILURES, "affine_prep_fallback", message, config)
+    return True
+
+
+async def draw_affine_or_fall_back(
+    role: SeedRole, tournament_id: str, config: Config, replacing_task_id: UUID | None = None
+) -> RawTask | None:
+    """draw_affine_compression_task, or None once it keeps failing: AFFINE_QUANT_FALLBACK_AFTER_SECONDS or more after the
+    tournament was created, and at least AFFINE_QUANT_FALLBACK_MIN_FAILURES failed draws in a row spanning
+    AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS; or at once when AFFINE_QUANT_FALLBACK_PREP_FAILURES of the slot's Affine
+    tasks failed prep (affine_prep_fallback). The fallback is recorded and alerted (_fall_back_to_normal_task) and the
+    caller draws the slot's normal compression task. Any other failure raises, so the draw is retried next cycle."""
+    slot = QUANT_SLOT_BY_SEED_ROLE[role]
+    key = (tournament_id, slot)
+    if await affine_prep_fallback(slot, tournament_id, config):
+        return None
+    try:
+        task = await draw_affine_compression_task(role, tournament_id, config, replacing_task_id)
+    except Exception as e:
+        now = datetime.now(timezone.utc)
+        failures = _AFFINE_DRAW_FAILURES.setdefault(key, _AffineDrawFailures(first_failed_at=now))
+        failures.count += 1
+        try:
+            created_at = await _tournament_created_at(tournament_id, config)
+        except Exception as lookup_error:
+            logger.warning(f"Tournament {tournament_id}: could not read its age for the Affine fallback ({lookup_error})")
+            raise e from lookup_error
+        age = now - created_at
+        failing_for = now - failures.first_failed_at
+        keeps_failing = failures.count >= t_cst.AFFINE_QUANT_FALLBACK_MIN_FAILURES and failing_for >= timedelta(
+            seconds=t_cst.AFFINE_QUANT_FALLBACK_FAILING_SPAN_SECONDS
+        )
+        if age < timedelta(seconds=t_cst.AFFINE_QUANT_FALLBACK_AFTER_SECONDS) or not keeps_failing:
+            logger.warning(
+                f"Tournament {tournament_id}: Affine draw for slot {slot.value} failed ({failures.count} in a row over "
+                f"{failing_for.total_seconds() / 60:.0f} min); retried next cycle"
+            )
+            raise
+        message = redact_url_queries(
+            f"Tournament {tournament_id}: the Affine task of slot {slot.value} could not be created "
+            f"({failures.count} failed draws over {failing_for.total_seconds() / 3600:.1f} h, the tournament is "
+            f"{age.total_seconds() / 3600:.1f} h old; last error: {e}); the slot takes its normal compression task instead, "
+            "for the rest of the tournament"
+        )
+        await _fall_back_to_normal_task(slot, tournament_id, AFFINE_FALLBACK_DRAW_FAILURES, "affine_fallback", message, config)
+        return None
+    _AFFINE_DRAW_FAILURES.pop(key, None)
+    return task
+
+
 async def _acquire_compression_task(
     role: SeedRole, tournament_id: str, attempt: int, replacing_task_id: UUID | None, config: Config
 ) -> RawTask | None:
@@ -434,13 +600,18 @@ async def _acquire_compression_task(
     two inserts), or whose seed row is this very attempt (the old attempt was not marked replaced), is reused instead of
     drawing another task. replacing_task_id is the task of the attempt being replaced: its
     source row is superseded together with the insert of the new one. Nothing is created while the quant tournament is not
-    bound to a text tournament or the text role's replacement is pending.
+    bound to a text tournament or the text role's replacement is pending. The slot that is the tournament's Affine task
+    (affine_slot_drawn) needs neither: it draws a self-contained Affine task (draw_affine_compression_task), or its normal
+    task when that cannot be had (draw_affine_or_fall_back).
     """
-    binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
-    if binding is None:
-        return None
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     live = await quant_sources_sql.get_live_quant_task_source(tournament_id, slot, config.psql_db)
+    is_affine = await affine_slot_drawn(slot, tournament_id, live, config.psql_db)
+    binding = None
+    if not is_affine:
+        binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
+        if binding is None:
+            return None
     if live is not None and live.quant_task_id != replacing_task_id:
         recorded = await seeds_sql.get_seed_task_by_task_id(live.quant_task_id, config.psql_db)
         if recorded is not None and (recorded.role, recorded.attempt) != (role, attempt):
@@ -455,6 +626,18 @@ async def _acquire_compression_task(
                 f"Tournament {tournament_id}: reusing task {held.task_id} of slot {slot.value} for {role.value} attempt {attempt}"
             )
             return held
+    if is_affine:
+        task = await draw_affine_or_fall_back(role, tournament_id, config, replacing_task_id)
+        if task is not None:
+            source = await quant_sources.record_new_quant_task(
+                quant_sources.new_affine_task_source(UUID(str(task.task_id)), tournament_id, slot, task.model_id),
+                config,
+                replacing_task_id,
+            )
+            return task if source.quant_task_id == UUID(str(task.task_id)) else None
+        binding = await quant_sources.bind_quant_source_tournament(tournament_id, config)
+        if binding is None:
+            return None
     text_seed = await quant_sources.slot_text_seed(binding, slot, config)
     if text_seed is None:
         logger.warning(

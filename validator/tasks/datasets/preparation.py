@@ -1139,6 +1139,135 @@ def sample_rollout_test_rows(task: GrpoRawTask, test_ds: Dataset) -> Dataset:
     return test_ds.select(kept)
 
 
+class AffineQuantSplit(BaseModel):
+    """The uploaded files of a prepared Affine compression task (never logged raw: the URLs are presigned)."""
+
+    train_url: str  # the build's rollouts file, byte for byte
+    test_url: str  # JSON array of the sampled test-pool rows, as grpo_generation.load_rows reads them
+    calibration_url: str  # JSON array of chat rows (affine_calibration_chat_row) for the tokenised calibration set
+    n_test: int
+    n_calibration: int
+
+
+def affine_quant_test_indices(task_id, n_rows: int) -> list[int]:
+    """The test rows of an Affine compression task, drawn from the build's test pool exactly as sample_rollout_test_rows
+    draws the Affine GRPO task's: GRPO_ROLLOUT_TEST_SAMPLE_ROWS rows in file order, seeded by the task id."""
+    if n_rows <= cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS:
+        return list(range(n_rows))
+    seed = f"{cst.GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL}:{task_id}"
+    return sorted(random.Random(seed).sample(range(n_rows), cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS))
+
+
+def _affine_answer(extra) -> str | None:
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(extra, dict) or extra.get("answer") is None or str(extra["answer"]).strip() == "":
+        return None
+    return str(extra["answer"])
+
+
+def affine_quant_calibration_indices(
+    task_id, rows: list[dict], test_indices: list[int], prompt_column: str, extra_column: str
+) -> list[int]:
+    """The calibration rows of an Affine compression task: pool rows outside the test set whose prompt text is not a test
+    prompt (the pool may repeat a prompt) and that carry a gold answer; up to QUANT_CALIBRATION_MAX_ROWS of them, in
+    file order, seeded by the task id. CalibrationUnavailableError under QUANT_CALIBRATION_MIN_ROWS."""
+    test = set(test_indices)
+    test_prompts = {str(rows[i].get(prompt_column, "")).strip() for i in test}
+    eligible = [
+        i
+        for i, row in enumerate(rows)
+        if i not in test
+        and isinstance(row.get(prompt_column), str)
+        and row[prompt_column].strip()
+        and row[prompt_column].strip() not in test_prompts
+        and _affine_answer(row.get(extra_column)) is not None
+    ]
+    if len(eligible) < cst.QUANT_CALIBRATION_MIN_ROWS:
+        raise CalibrationUnavailableError(
+            f"Affine compression task {task_id}: only {len(eligible)} test-pool prompts outside the test set can calibrate, "
+            f"under {cst.QUANT_CALIBRATION_MIN_ROWS}"
+        )
+    if len(eligible) <= cst.QUANT_CALIBRATION_MAX_ROWS:
+        return eligible
+    seed = f"{cst.AFFINE_QUANT_CALIBRATION_SEED_LABEL}:{task_id}"
+    return sorted(random.Random(seed).sample(eligible, cst.QUANT_CALIBRATION_MAX_ROWS))
+
+
+def affine_calibration_chat_row(row: dict, prompt_column: str, extra_column: str, system_prompt: str | None) -> dict:
+    """One calibration row as a chat: the task's system prompt and the maths prompt, answered by the gold answer in the
+    \\boxed{} form the reward reads, so the row has supervised tokens like every other calibration row."""
+    messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
+    messages.append({"role": "user", "content": row[prompt_column]})
+    messages.append({"role": "assistant", "content": "\\boxed{" + _affine_answer(row.get(extra_column)) + "}"})
+    return {cst.AFFINE_QUANT_CALIBRATION_CHAT_COLUMN: messages}
+
+
+async def _upload_json_rows(rows: list[dict], object_suffix: str, what: str) -> str:
+    path, _ = await save_json_to_temp_file(rows, prefix="affine_quant_")
+    try:
+        url = await upload_file_to_minio(path, BUCKET_NAME, f"{uuid.uuid4().hex}_{object_suffix}")
+    finally:
+        os.remove(path)
+    if not url:
+        raise DataFetchError(f"Failed to upload the {what} to MinIO storage")
+    return url.strip('"')
+
+
+async def _copy_checked_file(url: str, expected_sha256: str, object_suffix: str, what: str) -> str:
+    """Download a file to disk, check its sha256 and upload it unchanged; nothing is parsed (the rollouts file is large)."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        local_path = await fetch_s3_file(url, save_path=temp_dir)
+        actual = await asyncio.to_thread(_file_sha256, local_path)
+        if actual != expected_sha256:
+            raise DataFetchError(f"downloaded {what} has sha256 {actual}, expected {expected_sha256}")
+        uploaded = await upload_file_to_minio(local_path, BUCKET_NAME, f"{uuid.uuid4().hex}_{object_suffix}")
+    if not uploaded:
+        raise DataFetchError(f"Failed to upload the {what} to MinIO storage")
+    return uploaded.strip('"')
+
+
+async def prepare_affine_quant_task(task: QuantRawTask, keypair: KeypairLike, psql_db) -> AffineQuantSplit:
+    """Prep data of an Affine compression task (validator.tasks.models.is_affine_quant_task).
+
+    The task's build (affine_grpo_task_builds) is fetched again at fresh urls, and both files are checked against its
+    hashes. Train is the build's rollouts file, copied unchanged. Test is GRPO_ROLLOUT_TEST_SAMPLE_ROWS rows of the test pool
+    (affine_quant_test_indices, seeded by the task id), kept as raw GRPO eval rows; no token cap applies, the task is graded
+    by generation. Calibration is drawn from the other pool prompts (affine_quant_calibration_indices), as chat rows.
+    """
+    dataset_type = task.dataset_type
+    data = await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
+    if data is None:
+        raise ValueError(f"Affine compression task {task.task_id} has no Affine build record")
+    pool = (await load_dataset_from_s3(data.test_url, expected_sha256=data.test_sha256)).to_list()
+    prompt_column = dataset_type.field_prompt or cst.STANDARD_GRPO_PROMPT_COLUMN
+    extra_column = dataset_type.extra_column or cst.STANDARD_GRPO_EXTRA_COLUMN
+    test_indices = affine_quant_test_indices(task.task_id, len(pool))
+    calibration_indices = affine_quant_calibration_indices(task.task_id, pool, test_indices, prompt_column, extra_column)
+    test_rows = [pool[i] for i in test_indices]
+    calibration_rows = [
+        affine_calibration_chat_row(pool[i], prompt_column, extra_column, dataset_type.system_prompt)
+        for i in calibration_indices
+    ]
+    logger.info(
+        f"Task {task.task_id}: Affine build {data.build_id} test pool of {len(pool)} rows -> {len(test_rows)} test rows, "
+        f"{len(calibration_rows)} calibration prompts"
+    )
+    train_url = await _copy_checked_file(data.train_url, data.train_sha256, "affine_quant_train.json", "Affine train file")
+    test_url = await _upload_json_rows(test_rows, "affine_quant_test.json", "Affine test set")
+    calibration_url = await _upload_json_rows(calibration_rows, "affine_quant_calibration.json", "Affine calibration rows")
+    return AffineQuantSplit(
+        train_url=train_url,
+        test_url=test_url,
+        calibration_url=calibration_url,
+        n_test=len(test_rows),
+        n_calibration=len(calibration_rows),
+    )
+
+
 def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
     """A GRPO task with its own test file and a rollout column: its row count is the build's, not a dataset to reject."""
     return isinstance(task, GrpoRawTask) and bool(task.test_data) and bool(task.field_rollouts)

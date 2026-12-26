@@ -83,6 +83,7 @@ MATH_ANSWER_REWARD_DEF = re.compile(rf"^def {math_boxed_answer_reward.__name__}\
 GOLD_ANSWER_KEY = "answer"
 
 _GENERATION_RESULT = TypeAdapter(GrpoGenerationOutput | GrpoGenerationFailure)
+GENERATION_MODULE = "validator.evaluation.evaluators.single_grpo_absolute"
 
 Generate = Callable[[GrpoGenerationJob], GrpoGenerationOutput | GrpoGenerationFailure]
 Grade = Callable[[list[GradingChunk]], list[list[list[float]]]]
@@ -120,17 +121,23 @@ def run_process_tree(command: list[str], timeout_seconds: float) -> int | None:
         return None
 
 
-def generate_in_subprocess(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFailure:
-    """Run single_grpo_absolute for one repo, its engines stopping at GRPO_EVAL_GENERATION_TIMEOUT_SECONDS from now. A
-    process that dies without writing its output, or is still running GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS after the
-    limit (hung: its engines should have stopped at it), is an evaluation error."""
-    timeout_seconds = vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
-    job = job.model_copy(update={"deadline_unix": time.time() + vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS})
+def generate_in_subprocess(
+    job: GrpoGenerationJob,
+    module: str = GENERATION_MODULE,
+    result_type: TypeAdapter = _GENERATION_RESULT,
+    generation_timeout_seconds: int = vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS,
+) -> GrpoGenerationOutput | GrpoGenerationFailure:
+    """Run single_grpo_absolute (or module, with the same contract; its output read as result_type) for one repo, its
+    engines stopping at generation_timeout_seconds from now. A process that dies without writing its output, or is still
+    running GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS after the limit (hung: its engines should have stopped at it), is an
+    evaluation error."""
+    timeout_seconds = generation_timeout_seconds + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+    job = job.model_copy(update={"deadline_unix": time.time() + generation_timeout_seconds})
     with tempfile.TemporaryDirectory(prefix="grpo-generation-") as work_dir:
         job_path, output_path = Path(work_dir) / "job.json", Path(work_dir) / "output.json"
         job_path.write_text(job.model_dump_json())
         returncode = run_process_tree(
-            ["python", "-m", "validator.evaluation.evaluators.single_grpo_absolute", str(job_path), str(output_path)],
+            ["python", "-m", module, str(job_path), str(output_path)],
             timeout_seconds,
         )
         if returncode is None:
@@ -144,7 +151,7 @@ def generate_in_subprocess(job: GrpoGenerationJob) -> GrpoGenerationOutput | Grp
                 error=f"generation process exited with status {returncode} without writing its output",
                 evaluation_error=True,
             )
-        return _GENERATION_RESULT.validate_json(output_path.read_text())
+        return result_type.validate_json(output_path.read_text())
 
 
 def available_cpus() -> int:

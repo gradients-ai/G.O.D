@@ -234,6 +234,9 @@ class MinerResults(BaseModel):
     # Quant only: the task's bf16 reference loss on eval_gpu's SKU. Ranking, the bar and adjusted_loss use
     # test_loss / reference_loss, so losses from different SKUs compare to first order.
     reference_loss: float | None = None
+    # Free Affine task only: the bf16 reference's per-question losses on eval_gpu's SKU, paired with per_example_losses by
+    # the free qualification test (affine_quant_ranking.affine_free_qualifies). None everywhere else.
+    reference_per_example_losses: list[float] | None = None
 
     @property
     def total_bytes(self) -> int | None:
