@@ -235,7 +235,8 @@ async def _fail_held_affine_prep(original: AnyTypeRawTask, error: Exception, fai
         task_type=original.task_type,
         context=(
             f"Data prep of an Affine compression task could not fetch its data {failures} times in a row. The task is failed "
-            "and replaced like any prep failure; repeated prep failures move its slot to the normal compression task."
+            "like any prep failure (replaced, or for a boss-round seed a boss-side failure); repeated prep failures move its "
+            "slot to the normal compression task."
         ),
         error=error,
     )

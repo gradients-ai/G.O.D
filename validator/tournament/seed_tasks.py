@@ -521,7 +521,9 @@ async def _fall_back_to_normal_task(
     slot: QuantSourceSlot, tournament_id: str, reason: str, alert_key: str, message: str, config: Config
 ) -> None:
     """Record the slot's fallback to its normal compression task (quant_affine_fallbacks: affine_slot_drawn is False from
-    then on) and alert. The record comes first: when it cannot be written nothing is alerted and the caller raises."""
+    then on) and alert. The record comes first: when it cannot be written nothing is alerted and the caller raises. The
+    error log before it is the trace that survives a restart before the alert or an unset Discord webhook."""
+    logger.error(f"Tournament {tournament_id}: Affine slot {slot.value} falls back to its normal task ({reason}): {message}")
     await quant_sources_sql.record_affine_fallback(tournament_id, slot, reason, config.psql_db)
     _AFFINE_DRAW_FAILURES.pop((tournament_id, slot), None)
     await alert_seed_issue(f"{tournament_id}:{slot.value}:{alert_key}", message, config)
