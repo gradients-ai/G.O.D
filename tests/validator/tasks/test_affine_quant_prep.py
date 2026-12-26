@@ -11,13 +11,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from datasets import Dataset
 from tenacity import stop_after_attempt
+from tenacity import wait_none
 
 import validator.tasks.datasets.constants as data_cst
 import validator.tasks.synthetics.constants as synth_cst
 from core.models.dataset_models import GrpoDatasetType
+from core.models.dataset_models import InstructTextDatasetType
 from core.models.quant_models import QuantFormat
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -30,10 +33,13 @@ from tests.validator.tasks.test_create_affine_grpo_task import _response
 from tests.validator.tasks.test_quant_task_prep import FakeTokenizer
 from validator.evaluation.grpo_generation import rows_from_records
 from validator.evaluation.quant_loss import load_examples
+from validator.lifecycle import constants as lifecycle_cst
+from validator.lifecycle import tasks as lifecycle_tasks
 from validator.tasks import requests
 from validator.tasks.datasets import preparation
 from validator.tasks.datasets.affine_grpo_data import AffineGrpoTaskData
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
+from validator.tasks.datasets.fetch import DataFetchError
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
@@ -45,6 +51,7 @@ from validator.tournament.gpu_requirements import get_task_gpu_requirement
 
 KING = "gradients-io-tournaments/affine-king-r000303-2d2554d2"
 SPEC_FORMAT = QuantFormat.W4A16_SYM_G128
+AFFINE_FETCH_FAILURES = lifecycle_cst.AFFINE_QUANT_PREP_FETCH_MAX_FAILURES
 
 
 def _pool(n: int, duplicate_of: dict[int, int] | None = None) -> list[dict]:
@@ -246,6 +253,33 @@ class TestCreation:
         assert not await affine_tasks.is_affine_task(uuid.uuid4(), MagicMock())
 
 
+def _create_or_recreate(name: str):
+    """create_affine_quant_task or recreate_affine_quant_task, with their own retry policy but no wait between tries."""
+    fn = getattr(scheduler, name).retry_with(wait=wait_none())
+    if name == "create_affine_quant_task":
+        return lambda: fn(MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT)
+    return lambda: fn(MagicMock(), _task())
+
+
+@pytest.mark.parametrize("name", ["create_affine_quant_task", "recreate_affine_quant_task"])
+class TestOnlyANetworkErrorIsRetried:
+    async def test_a_network_error_is_retried(self, monkeypatch, name):
+        seams = _patch_creation(monkeypatch)
+        seams.ccs.side_effect = [httpx.ConnectError("content service unreachable"), _response()]
+
+        task = await _create_or_recreate(name)()
+
+        assert is_affine_quant_task(task) and seams.ccs.await_count == 2
+
+    async def test_any_other_error_is_raised_at_once(self, monkeypatch, name):
+        seams = _patch_creation(monkeypatch)
+        seams.ccs.side_effect = [ValueError("build refused"), _response()]
+
+        with pytest.raises(ValueError, match="build refused"):
+            await _create_or_recreate(name)()
+        assert seams.ccs.await_count == 1 and not seams.add_task.called
+
+
 # ------------------------------------------------------------------------------------------------- the split
 
 
@@ -429,3 +463,60 @@ class TestPrep:
             reward_functions=scheduler.affine_quant_dataset_type().reward_functions,
         )
         assert not is_affine_quant_task(grpo)
+
+
+# ------------------------------------------------------------------------------------------- a fetch that keeps failing
+
+
+@pytest.fixture
+def held_prep(monkeypatch):
+    """_prep_task with a prep that cannot fetch its data, in memory: the stored statuses, the clock and the alert."""
+    seams = SimpleNamespace(stored=[], clock=SimpleNamespace(now=1000.0), notify=AsyncMock())
+
+    async def update_task(task, psql_db):
+        seams.stored.append(task.status)
+        return task
+
+    prep = AsyncMock(side_effect=DataFetchError("content service unreachable"))
+    monkeypatch.setattr(lifecycle_tasks.tasks_sql, "update_task", update_task)
+    monkeypatch.setattr(lifecycle_tasks, "get_task_config", lambda task: SimpleNamespace(task_prep_function=prep))
+    monkeypatch.setattr(lifecycle_tasks, "notify_evaluation_exception", seams.notify)
+    monkeypatch.setattr(lifecycle_tasks.time, "monotonic", lambda: seams.clock.now)
+    monkeypatch.setattr(lifecycle_tasks, "_PREP_FETCH_BACKOFF", {})
+    return seams
+
+
+PREP_CONFIG = SimpleNamespace(psql_db="db", keypair=None)
+
+
+async def _prep_failing_fetches(task, times: int) -> None:
+    for _ in range(times):
+        await lifecycle_tasks._prep_task(task.model_copy(update={"status": TaskStatus.PENDING}), PREP_CONFIG)
+
+
+class TestAFetchThatKeepsFailing:
+    def test_the_bound_is_a_few_hours_of_backoff(self):
+        waited = sum(lifecycle_tasks.prep_fetch_retry_delay_seconds(n) for n in range(1, AFFINE_FETCH_FAILURES))
+        assert 2 * 3600 <= waited <= 4 * 3600
+
+    async def test_an_affine_task_is_held_until_the_bound(self, held_prep):
+        await _prep_failing_fetches(_task(), AFFINE_FETCH_FAILURES - 1)
+
+        assert TaskStatus.PREP_TASK_FAILURE not in held_prep.stored and held_prep.stored[-1] == TaskStatus.PENDING
+
+    async def test_at_the_bound_an_affine_task_fails_prep_and_alerts(self, held_prep):
+        task = _task()
+
+        await _prep_failing_fetches(task, AFFINE_FETCH_FAILURES)
+
+        assert held_prep.stored[-1] == TaskStatus.PREP_TASK_FAILURE
+        assert str(task.task_id) not in lifecycle_tasks._PREP_FETCH_BACKOFF
+        assert "failed and replaced" in held_prep.notify.await_args.kwargs["context"]
+
+    async def test_any_other_task_is_held_for_as_long_as_the_failure_lasts(self, held_prep):
+        task = _task(dataset_type=InstructTextDatasetType(field_instruction="q", field_output="a"))
+        assert not is_affine_quant_task(task)
+
+        await _prep_failing_fetches(task, AFFINE_FETCH_FAILURES + 3)
+
+        assert TaskStatus.PREP_TASK_FAILURE not in held_prep.stored and held_prep.stored[-1] == TaskStatus.PENDING
