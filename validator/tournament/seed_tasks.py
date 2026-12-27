@@ -39,6 +39,7 @@ from huggingface_hub.errors import RepositoryNotFoundError
 from core.constants.quant import QUANT_MODEL_SIZE_B
 from core.logging import get_logger
 from core.logging import redact_url_queries
+from core.models.quant_models import QuantKind
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.app.config import Config
@@ -59,6 +60,7 @@ from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_input_repo import is_adapter_repo
 from validator.tasks.quant_shapes import filter_gguf_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
+from validator.tasks.quant_shapes import refuse_unsupported_quant_kind
 from validator.tasks.synthetics.scheduler import _get_instruct_text_datasets
 from validator.tasks.synthetics.scheduler import _get_text_models
 from validator.tasks.synthetics.scheduler import create_affine_quant_task
@@ -390,6 +392,11 @@ async def _discard_unrecorded_task(task_id: UUID, config: Config) -> None:
         logger.error(f"Could not delete unrecorded seed task {task_id}; remove it by hand", exc_info=True)
 
 
+async def _refuse_unsupported_kind(upstream: RawTask, kind: QuantKind) -> None:
+    """ValueError when a task of this kind cannot use the text seed's model (quant_shapes.refuse_unsupported_quant_kind)."""
+    await refuse_unsupported_quant_kind(upstream.model_id, kind)
+
+
 async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: TournamentSeedTask, config: Config) -> RawTask:
     """A new held quant task for a quant seed role, chained on the text seed task of its source role.
 
@@ -397,7 +404,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
     read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
     boss budget. The slot's kind (and so the task type), format and nats budget come from the tournament's kind draw
-    (quant_kind_draw.quant_slot_draw).
+    (quant_kind_draw.quant_slot_draw). The text seed's model is drawn before the kind, so a kind that cannot use it is
+    refused here (refuse_unsupported_quant_kind) rather than created with entries that could never pass.
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -406,6 +414,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
     draw = quant_slot_draw(tournament_id, slot)
+    await _refuse_unsupported_kind(upstream, draw.kind)
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")

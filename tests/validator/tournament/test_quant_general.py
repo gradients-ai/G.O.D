@@ -76,6 +76,7 @@ class GeneralWorld(QuantWorld):
         self.incompatible: set[str] = set()
         self.no_gguf: set[str] = set()
         self.gguf_checked: list[str] = []
+        self.shape_kinds: list = []
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
         self.mlx_rejected: set[str] = set()
@@ -103,7 +104,8 @@ class GeneralWorld(QuantWorld):
             if model_id not in self.mlx_rejected:
                 yield model_id
 
-    async def _compatible(self, models):
+    async def _compatible(self, models, kind=None):
+        self.shape_kinds.append(kind)
         async for model_id in models:
             if model_id not in self.incompatible:
                 yield model_id
@@ -225,6 +227,14 @@ class TestModels:
 
         with pytest.raises(ValueError, match="passes the gguf check"):
             await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2)
+
+    @pytest.mark.parametrize("kind", list(QuantKind))
+    async def test_the_shape_check_is_the_one_of_the_slots_drawn_kind(self, gw, monkeypatch, kind):
+        monkeypatch.setattr(quant_general, "quant_slot_draw", lambda tid, slot: SimpleNamespace(kind=kind))
+
+        await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2)
+
+        assert gw.shape_kinds == [kind]
 
     @pytest.mark.parametrize("kind, skipped", [(QuantKind.MLX, True), (QuantKind.FIXED, False)])
     async def test_a_slot_that_drew_mlx_also_skips_models_mlx_rejects(self, gw, monkeypatch, kind, skipped):

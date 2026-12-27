@@ -31,6 +31,12 @@ def affine_slot_on():
 
 
 @pytest.fixture(autouse=True)
+def quant_kind_guard_passes(monkeypatch: pytest.MonkeyPatch):
+    """Seed tests run without the hub: every text seed model suits its slot's kind (seed_tasks._refuse_unsupported_kind)."""
+    monkeypatch.setattr(seed_tasks, "_refuse_unsupported_kind", AsyncMock(return_value=None))
+
+
+@pytest.fixture(autouse=True)
 def no_affine_slot(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     """Compression tests that are not about the Affine task run without one: no slot draws an Affine task
     (seed_tasks.affine_slot_in_play), unless the test asks for affine_slot_on."""

@@ -8,6 +8,7 @@ import pytest
 
 import core.constants.credentials as credentials
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import QuantKind
 from validator.tasks import quant_shapes
 from validator.tasks.quant_shapes import filter_has_chat_template
 from validator.tasks.quant_shapes import filter_quant_compatible
@@ -220,3 +221,71 @@ async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_pat
             yield model_id
 
     assert [model_id async for model_id in quant_shapes.filter_mlx_supported(models())] == ["org/qwen"]
+
+
+ALL_KINDS = set(QuantKind)
+PACKED_NON_GGUF = {QuantKind.FREE, QuantKind.FIXED, QuantKind.MIXED, QuantKind.MLX}
+
+
+@pytest.mark.parametrize(
+    "model_type, kinds",
+    [
+        ("qwen3", ALL_KINDS),
+        ("exaone4", PACKED_NON_GGUF),
+        ("olmo2", PACKED_NON_GGUF),
+        ("granite", {QuantKind.FREE, QuantKind.FIXED, QuantKind.MIXED}),
+        ("lfm2", {QuantKind.FREE}),
+        ("falcon", set()),
+    ],
+)
+def test_kinds_follow_the_per_type_lists(model_type, kinds):
+    """The GPU-tested matrix: exaone4 and olmo2 take every kind but GGUF (no GGUF rule), granite no MLX, lfm2 free only."""
+    architectures = {"qwen3": ["Qwen3ForCausalLM"]}.get(model_type, [f"{model_type.capitalize()}ForCausalLM"])
+    config = _qwen2_1_5b(model_type=model_type, architectures=architectures)
+    if model_type == "qwen3":
+        config.update(_gguf_ready_extras())
+    assert set(quant_shapes.quant_kinds_supported(config)) == kinds
+
+
+def _gguf_ready_extras() -> dict:
+    """Keys expected_gguf_base reads beyond the shape keys, for a plain Qwen3 config."""
+    return {
+        "num_hidden_layers": 2,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "tie_word_embeddings": False,
+    }
+
+
+def test_free_skips_the_group_rule_the_packed_kinds_keep():
+    config = _qwen2_1_5b(hidden_size=1000)
+    assert quant_shapes.quant_kind_compatible(config, QuantKind.FREE) is None
+    assert "not divisible" in quant_shapes.quant_kind_compatible(config, QuantKind.FIXED)
+    assert "not divisible" in quant_compatible(config)
+
+
+def test_the_shared_pool_takes_neither_free_only_types_nor_moe():
+    assert "not supported" in quant_compatible(_qwen2_1_5b(model_type="lfm2"))
+    assert quant_compatible(_qwen2_1_5b(model_type="exaone4")) is None
+    assert "mixture-of-experts" in quant_shapes.quant_kind_compatible(_qwen2_1_5b(num_experts=8), QuantKind.FREE)
+
+
+async def test_the_kind_guard_refuses_a_kind_the_model_cannot_take(monkeypatch, tmp_path):
+    configs = {"org/lfm": _qwen2_1_5b(model_type="lfm2"), "org/qwen": _qwen2_1_5b()}
+
+    def fake_download(model_id, filename, token=None):
+        if model_id == "org/gone":
+            raise OSError("404")
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+
+    await quant_shapes.refuse_unsupported_quant_kind("org/lfm", QuantKind.FREE)
+    await quant_shapes.refuse_unsupported_quant_kind("org/qwen", QuantKind.MIXED)
+    await quant_shapes.refuse_unsupported_quant_kind("org/gone", QuantKind.FIXED)
+    with pytest.raises(ValueError, match="a fixed compression task cannot use org/lfm"):
+        await quant_shapes.refuse_unsupported_quant_kind("org/lfm", QuantKind.FIXED)
