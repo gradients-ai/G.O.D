@@ -213,6 +213,14 @@ class LlamaCppPromptLogprobEngine:
             # The rows are the input model's tokens and the file's token list was held to its vocabulary.
             raise QuantScoringError(f"a row holds a token id outside the file's vocabulary of {n_vocab}")
         self.llm.reset()
-        self.llm.eval(token_ids)
+        _LLAMA_LOG.clear()
+        try:
+            self.llm.eval(token_ids)
+        except Exception as e:
+            # The file loaded, so a failed decode is the file's, unless llama.cpp's log shows the GPU at fault.
+            log = llama_log_tail()
+            if gpu_fault_in(log):
+                raise LlamaCppGpuFault(f"llama.cpp hit a GPU fault evaluating a row: {log}") from e
+            raise QuantScoringError(f"llama.cpp failed to evaluate a row: {e}; llama.cpp log: {log or '(empty)'}") from e
         logits = self.llm.scores[: len(token_ids)]
         return [None, *logprobs_of_next_tokens_on_gpu(logits, token_ids, vcst.QUANT_LLAMACPP_LOGPROB_ROWS)]
