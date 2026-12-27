@@ -6,6 +6,7 @@ from core.models.quant_models import QuantGgufFormat
 from core.models.quant_models import QuantKind
 from core.models.task_models import TaskType
 from validator.tournament import constants as t_cst
+from validator.tournament.affine_quant import affine_slot
 from validator.tournament.quant_kind_draw import draw_quant_kinds
 from validator.tournament.quant_kind_draw import quant_slot_draw
 
@@ -19,8 +20,9 @@ PINNED_TOURN_1 = [
     ("gguf", "gguf-IQ2_XS"),
     ("mlx", "mlx-2bit-g64"),
     ("fixed", "W2A16-asym-g32"),
-    ("mixed", "mixed-3.0bpw"),
+    # The Affine slot of tourn_1 is boss_continuous_fixed: its gguf-IQ3_M swapped with the slot before it.
     ("gguf", "gguf-IQ3_M"),
+    ("mixed", "mixed-3.0bpw"),
 ]
 
 
@@ -93,3 +95,32 @@ class TestTheDraw:
         draws = draw_quant_kinds("tourn_1")
 
         assert [(draw.kind.value, draw.quant_format and draw.quant_format.value) for draw in draws.values()] == PINNED_TOURN_1
+
+
+class TestTheAffineSlot:
+    """The Affine task is graded on vLLM generations, which cannot load a .gguf file: its slot never draws GGUF."""
+
+    def test_the_affine_slot_never_draws_gguf_and_every_tournament_still_has_one(self) -> None:
+        for tournament_id in TOURNAMENT_IDS:
+            draws = draw_quant_kinds(tournament_id)
+
+            assert draws[affine_slot(tournament_id)].kind not in t_cst.AFFINE_QUANT_EXCLUDED_KINDS
+            assert QuantKind.GGUF in {draw.kind for draw in draws.values()}
+
+    def test_only_a_draw_that_gave_the_affine_slot_gguf_changes_and_only_by_a_swap_in_its_pass(self, monkeypatch) -> None:
+        new = {tournament_id: draw_quant_kinds(tournament_id) for tournament_id in TOURNAMENT_IDS}
+        monkeypatch.setattr(t_cst, "AFFINE_QUANT_EXCLUDED_KINDS", frozenset())
+        swapped = 0
+        for tournament_id in TOURNAMENT_IDS:
+            old, affine = draw_quant_kinds(tournament_id), affine_slot(tournament_id)
+            if old[affine].kind != QuantKind.GGUF:
+                assert new[tournament_id] == old
+                continue
+            swapped += 1
+            moved = [slot for slot in SLOTS if new[tournament_id][slot] != old[slot]]
+            assert affine in moved and len(moved) == 2
+            other = next(slot for slot in moved if slot != affine)
+            assert abs(SLOTS.index(other) - SLOTS.index(affine)) == 1
+            assert new[tournament_id][affine].quant_format == old[other].quant_format
+            assert new[tournament_id][other].quant_format == old[affine].quant_format
+        assert swapped

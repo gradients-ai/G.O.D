@@ -11,6 +11,9 @@ The draw applies to every compression tournament and goes through QUANT_KIND_DRA
 - Each kind picks one of its options (named format, bit width) at random. In the first pass any option may be picked.
   From the second pass on, an option whose width was already picked in the tournament is left out; a kind with no option
   left is skipped for that pass. free has no width, so it may repeat.
+- The tournament's Affine slot (affine_quant.affine_slot) never takes a kind in AFFINE_QUANT_EXCLUDED_KINDS: the Affine
+  task is graded on generations in vLLM, which cannot load a GGUF file. Such a kind drawn for that slot swaps with the
+  nearest slot of the same pass (earlier first), so the pass still holds every kind once.
 - A mixed-precision budget is a width of its own; whole-bit widths are shared across kinds (fixed 3-bit uses up MLX 3-bit).
 - A slot drawn free takes its nats budget from quant_nats_budget.slot_nats_budget over the slots the draw made free: one of
   them has budget 0, the others are drawn, and a free slot never repeats the budget of another one (free_slot_budgets).
@@ -22,6 +25,7 @@ import random
 from core.models.quant_models import QuantKind
 from validator.scoring.constants import QUANT_NATS_BUDGET_CHOICES
 from validator.tournament import constants as t_cst
+from validator.tournament.affine_quant import affine_slot
 from validator.tournament.models import QuantDrawKind
 from validator.tournament.models import QuantKindOption
 from validator.tournament.models import QuantSlotDraw
@@ -46,6 +50,7 @@ def draw_quant_kinds(
     if not any(option.width_key is None for draw_kind in kinds for option in draw_kind.options):
         raise ValueError("the kind draw needs a kind with no width (free), or a later pass could run out of options")
     picked: dict[QuantSourceSlot, tuple[QuantKind, QuantKindOption]] = {}
+    pass_of: dict[QuantSourceSlot, int] = {}
     used_widths: set[str] = set()
     pool: list[QuantDrawKind] = []
     draw_pass = -1
@@ -61,8 +66,10 @@ def draw_quant_kinds(
                 continue
             option = random.Random(f"{tournament_id}:quant_kind_option:{slot.value}").choice(options)
             picked[slot] = (draw_kind.kind, option)
+            pass_of[slot] = draw_pass
             if option.width_key is not None:
                 used_widths.add(option.width_key)
+    _keep_affine_slot_loadable(picked, pass_of, affine_slot(tournament_id), slots)
     budgets = free_slot_budgets(tournament_id, tuple(slot for slot in slots if picked[slot][0] == QuantKind.FREE))
     return {
         slot: QuantSlotDraw(
@@ -74,6 +81,26 @@ def draw_quant_kinds(
         )
         for slot, (kind, option) in picked.items()
     }
+
+
+def _keep_affine_slot_loadable(
+    picked: dict[QuantSourceSlot, tuple[QuantKind, QuantKindOption]],
+    pass_of: dict[QuantSourceSlot, int],
+    affine: QuantSourceSlot,
+    slots: tuple[QuantSourceSlot, ...],
+) -> None:
+    """The Affine slot swaps a kind it cannot take (AFFINE_QUANT_EXCLUDED_KINDS) with the nearest slot of the same pass
+    that has a kind it can, earlier slots first. A swap within a pass keeps every rule of the draw: each kind still
+    appears once in the pass and the same widths are used."""
+    if affine not in picked or picked[affine][0] not in t_cst.AFFINE_QUANT_EXCLUDED_KINDS:
+        return
+    at = slots.index(affine)
+    by_distance = sorted((abs(i - at), i > at, slot) for i, slot in enumerate(slots) if slot != affine)
+    for _, _, slot in by_distance:
+        if pass_of[slot] == pass_of[affine] and picked[slot][0] not in t_cst.AFFINE_QUANT_EXCLUDED_KINDS:
+            picked[affine], picked[slot] = picked[slot], picked[affine]
+            return
+    raise ValueError(f"the kind draw left the Affine slot {affine.value} no kind it can take in its pass")
 
 
 def free_slot_budgets(tournament_id: str, free_slots: tuple[QuantSourceSlot, ...]) -> dict[QuantSourceSlot, float]:

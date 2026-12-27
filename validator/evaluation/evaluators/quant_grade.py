@@ -53,6 +53,7 @@ from core.models.dataset_models import GrpoDatasetType
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantTaskSpec
+from core.models.quant_models import quant_kind_of
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.evaluators.grpo_absolute import Grade
@@ -65,6 +66,7 @@ from validator.evaluation.evaluators.grpo_absolute import self_test
 from validator.evaluation.evaluators.quant import QuantEvalSuccess
 from validator.evaluation.evaluators.quant import _copy_reference_result
 from validator.evaluation.evaluators.quant import _scored_fail
+from validator.evaluation.evaluators.quant import fixed_spec
 from validator.evaluation.evaluators.quant import load_results
 from validator.evaluation.evaluators.quant import loaded_spec
 from validator.evaluation.evaluators.quant import local_model_for
@@ -216,6 +218,10 @@ def run_grade_mode(run: QuantGradeRun, generate: Generate | None = None) -> None
     """Grade every repo of the run into the shared results file (generate: generate_quant_in_subprocess unless given). A
     failing self-test raises before any model is loaded."""
     generate = generate or generate_quant_in_subprocess
+    spec = fixed_spec(run.quant_spec, run.quant_format)
+    if spec is not None and quant_kind_of(spec) in vcst.QUANT_LLAMACPP_KINDS:
+        # Grade mode generates in vLLM, which cannot load a .gguf; the kind draw never gives the Affine slot such a kind.
+        raise ValueError(f"grade mode cannot score a {quant_kind_of(spec).value} task: its files load only in llama.cpp")
     dataset_type, rows = load_task(run.dataset)
     seed_key = os.environ.get(core_cst.GRPO_EVAL_SEED_KEY_ENV, "")
     if not seed_key:

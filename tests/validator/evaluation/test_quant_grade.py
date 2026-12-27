@@ -13,6 +13,7 @@ import validator.evaluation.constants as vcst
 from core.models.dataset_models import GrpoDatasetType
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantGgufFormat
 from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantMlxSpec
 from core.models.reward_models import RewardFunction
@@ -347,3 +348,21 @@ def test_the_affine_grade_generation_runs_under_the_4_h_limit(monkeypatch):
     assert quant_grade.generate_quant_in_subprocess(object()) == "out"
     assert seen["limit"] == vcst.AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS
     assert seen["module"] == quant_grade.GENERATION_MODULE
+
+
+def test_grade_mode_refuses_a_gguf_task_before_reading_anything(monkeypatch) -> None:
+    # The kind draw keeps GGUF out of the Affine slot; should one reach grade mode anyway, vLLM generation cannot load it.
+    def no_task(dataset):
+        raise AssertionError("the task was read")
+
+    monkeypatch.setattr(quant_grade, "load_task", no_task)
+    run = quant_grade.QuantGradeRun(
+        dataset="/nonexistent",
+        original_model="org/base",
+        repos=["miner/repo"],
+        quant_format=QuantGgufFormat.GGUF_Q4_K_M,
+        eval_gpu=H100_SXM,
+    )
+
+    with pytest.raises(ValueError, match="grade mode cannot score a gguf task"):
+        quant_grade.run_grade_mode(run)
