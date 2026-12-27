@@ -9,7 +9,8 @@ model's head counts (Q4_K_M stores most weights Q4_K and some Q6_K). This module
   overrides. Every weight llama-quantize would quantise must have exactly the type the rule gives it; the tensors it
   leaves alone (1-D norms and biases) stay float. How the quantised values are chosen is the miner's business.
 - The file's own metadata must describe the input model: the file type, the layer count, widths and head counts of the
-  input model's config.json, a token embedding and a token list of the input model's vocabulary, and no experts.
+  input model's config.json, a token embedding and a token list of the input model's vocabulary with no token twice, a
+  tokenizer model a conversion writes (GGUF_TOKENIZER_MODELS), and no experts.
 - The file is one unsplit GGUF v3 file with no bytes past its last tensor.
 
 Which tensors the model has is not listed here: llama.cpp refuses a file whose tensors do not match its hyperparameters
@@ -57,6 +58,12 @@ KEY_FILE_TYPE = "general.file_type"
 KEY_ALIGNMENT = "general.alignment"
 KEY_SPLIT_COUNT = "split.count"
 KEY_TOKENS = "tokenizer.ggml.tokens"
+KEY_TOKENIZER_MODEL = "tokenizer.ggml.model"
+# The tokenizer.ggml.model values convert_hf_to_gguf writes for a supported base (GGUF_ARCHITECTURES): "llama" for a
+# SentencePiece tokenizer (Gemma 2 and 3, Llama 2, Mistral with tokenizer.model), "gpt2" for a byte-level BPE one (Qwen 2
+# and 3, Llama 3, Mistral with tokenizer.json only). Any other value is a scored fail: some make llama.cpp abort the load
+# ("rwkv" without a newline token, "none") instead of refusing it.
+GGUF_TOKENIZER_MODELS = frozenset({"llama", "gpt2"})
 TOKEN_EMBD = "token_embd.weight"
 OUTPUT_WEIGHT = "output.weight"
 
@@ -293,7 +300,7 @@ class GgufTensor(BaseModel):
 
 class GgufHeader(BaseModel):
     """A GGUF file's header: metadata, tensor list and where the tensor data starts. Arrays are not kept, only their
-    lengths (array_lengths): the tokenizer's are megabytes and nothing here reads them."""
+    lengths (array_lengths): the tokenizer's are megabytes. The token list is read once while parsing, for duplicates."""
 
     version: int
     metadata: dict[str, int | float | bool | str]
@@ -330,11 +337,23 @@ class _Reader:
         except UnicodeDecodeError as e:
             raise GgufFormatError("a string is not UTF-8") from e
 
-    def skip_string(self) -> None:
+    def raw_string(self) -> bytes:
         length = self.unpack("<Q")
         if length > vcst.QUANT_GGUF_MAX_STRING_BYTES:
             raise GgufFormatError(f"a string of {length} bytes is over the {vcst.QUANT_GGUF_MAX_STRING_BYTES} byte cap")
-        self.take(length)
+        return self.take(length)
+
+
+def _read_tokens(reader: _Reader, length: int) -> None:
+    """Read the token list and raise GgufFormatError when two tokens are the same string as llama.cpp keys them (an empty
+    token at index i becomes "[EMPTY_i]"): llama.cpp asserts its token map has one entry per token and aborts the load."""
+    seen: dict[bytes, int] = {}
+    for index in range(length):
+        token = reader.raw_string() or f"[EMPTY_{index}]".encode()
+        first = seen.setdefault(token, index)
+        if first != index:
+            shown = token[:40].decode("utf-8", errors="replace")
+            raise GgufFormatError(f"{KEY_TOKENS} holds the token {shown!r} twice (at {first} and {index})")
 
 
 def _read_value(reader: _Reader, value_type: int, key: str, header: GgufHeader) -> None:
@@ -346,9 +365,11 @@ def _read_value(reader: _Reader, value_type: int, key: str, header: GgufHeader) 
         element_type, length = reader.unpack("<I"), reader.unpack("<Q")
         if element_type in _SCALAR_FORMATS:
             reader.take(length * struct.calcsize(_SCALAR_FORMATS[element_type]))
+        elif element_type == _STRING_TYPE and key == KEY_TOKENS:
+            _read_tokens(reader, length)
         elif element_type == _STRING_TYPE:
             for _ in range(length):
-                reader.skip_string()
+                reader.raw_string()
         else:
             raise GgufFormatError(f"{key} is an array of unsupported type {element_type}")
         header.array_lengths[key] = length
@@ -756,6 +777,10 @@ def _metadata_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -
     file_type = _metadata_int(header, KEY_FILE_TYPE)
     if file_type != GGUF_FILE_TYPE_IDS[spec.file_type]:
         return f"{KEY_FILE_TYPE} is {file_type}, {spec.file_type} is {GGUF_FILE_TYPE_IDS[spec.file_type]}"
+    tokenizer_model = header.metadata.get(KEY_TOKENIZER_MODEL)
+    if tokenizer_model not in GGUF_TOKENIZER_MODELS:
+        allowed = sorted(GGUF_TOKENIZER_MODELS)
+        return f"{KEY_TOKENIZER_MODEL} is {str(tokenizer_model)[:40]!r}, a conversion of the input model writes one of {allowed}"
     if _metadata_int(header, KEY_SPLIT_COUNT) not in (None, 0, 1):
         return "the model is split over several files; upload one .gguf file"
     expected = {
