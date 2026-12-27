@@ -41,10 +41,10 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY ops/docker/requirements/quant-evaluator.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-# llama.cpp, for GGUF tasks only (validator/evaluation/quant_llamacpp.py). Its Python dependencies beyond the stack
-# above are diskcache and jinja2.
+# llama.cpp, for GGUF tasks only (validator/evaluation/quant_llamacpp.py). --no-deps: its dependencies come from
+# quant-evaluator.txt (diskcache pinned there; numpy, jinja2 and typing-extensions with vLLM), so this step moves none.
 COPY --from=llama-cpp-build /wheels /tmp/llama-cpp-wheels
-RUN pip install --no-cache-dir /tmp/llama-cpp-wheels/*.whl && rm -rf /tmp/llama-cpp-wheels
+RUN pip install --no-cache-dir --no-deps /tmp/llama-cpp-wheels/*.whl && rm -rf /tmp/llama-cpp-wheels
 
 COPY . .
 
