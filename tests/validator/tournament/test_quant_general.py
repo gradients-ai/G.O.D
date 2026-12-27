@@ -209,7 +209,14 @@ class TestModels:
     async def test_no_model_passing_the_shape_check_is_an_error(self, gw):
         gw.incompatible.update(t_cst.GENERAL_QUANT_MODELS)
 
-        with pytest.raises(ValueError, match="none of the"):
+        with pytest.raises(ValueError, match="none of the .* passes the quant shape check$"):
+            await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2)
+
+    async def test_a_gguf_slot_whose_models_all_fail_the_gguf_check_names_that_check(self, gw, monkeypatch):
+        self._r2_draws(monkeypatch, QuantKind.GGUF)
+        gw.no_gguf.update(t_cst.GENERAL_QUANT_MODELS)
+
+        with pytest.raises(ValueError, match="passes the GGUF check"):
             await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2)
 
 

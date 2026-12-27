@@ -74,14 +74,25 @@ async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
     """The slot's model: the first of general_model_candidates that passes the quant shape check now, and the GGUF check
     too when the slot drew GGUF."""
     candidates = general_model_candidates(tournament_id, slot)
-    models = filter_quant_compatible(_as_stream(candidates))
-    if quant_slot_draw(tournament_id, slot).kind == QuantKind.GGUF:
+    shape_passed: list[str] = []
+
+    async def _counted(stream: AsyncGenerator[str, None]) -> AsyncGenerator[str, None]:
+        async for model_id in stream:
+            shape_passed.append(model_id)
+            yield model_id
+
+    models = _counted(filter_quant_compatible(_as_stream(candidates)))
+    gguf = quant_slot_draw(tournament_id, slot).kind == QuantKind.GGUF
+    if gguf:
         models = filter_gguf_supported(models)
     async for model_id in models:
         return model_id
+    if gguf and shape_passed:
+        failed = f"the GGUF check ({len(shape_passed)} passed the quant shape check)"
+    else:
+        failed = "the quant shape check"
     raise ValueError(
-        f"Tournament {tournament_id}: none of the {len(candidates)} general models of slot {slot.value} passes the quant "
-        f"shape check"
+        f"Tournament {tournament_id}: none of the {len(candidates)} general models of slot {slot.value} passes {failed}"
     )
 
 
