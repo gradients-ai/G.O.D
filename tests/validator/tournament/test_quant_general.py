@@ -78,7 +78,9 @@ class GeneralWorld(QuantWorld):
         self.gguf_checked: list[str] = []
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
-        monkeypatch.setattr(quant_general, "filter_gguf_supported", self._gguf_supported)
+        self.mlx_rejected: set[str] = set()
+        monkeypatch.setitem(quant_general.KIND_MODEL_FILTERS, QuantKind.GGUF, self._gguf_supported)
+        monkeypatch.setitem(quant_general.KIND_MODEL_FILTERS, QuantKind.MLX, self._mlx_supported)
 
     async def _general(
         self, config, task_type, *, model_id, ds, quant_format, boss, tournament_id, nats_budget=None, model_params_count=0
@@ -95,6 +97,11 @@ class GeneralWorld(QuantWorld):
         self.general.append(task)
         self.env.tasks[task.task_id] = task
         return task
+
+    async def _mlx_supported(self, models):
+        async for model_id in models:
+            if model_id not in self.mlx_rejected:
+                yield model_id
 
     async def _compatible(self, models):
         async for model_id in models:
@@ -216,8 +223,18 @@ class TestModels:
         self._r2_draws(monkeypatch, QuantKind.GGUF)
         gw.no_gguf.update(t_cst.GENERAL_QUANT_MODELS)
 
-        with pytest.raises(ValueError, match="passes the GGUF check"):
+        with pytest.raises(ValueError, match="passes the gguf check"):
             await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2)
+
+    @pytest.mark.parametrize("kind, skipped", [(QuantKind.MLX, True), (QuantKind.FIXED, False)])
+    async def test_a_slot_that_drew_mlx_also_skips_models_mlx_rejects(self, gw, monkeypatch, kind, skipped):
+        monkeypatch.setattr(quant_general, "quant_slot_draw", lambda tid, slot: SimpleNamespace(kind=kind))
+        first, second = quant_general.general_model_candidates(QUANT_TID, QuantSourceSlot.R2)[:2]
+        gw.mlx_rejected.add(first)
+
+        model = await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2)
+
+        assert model == (second if skipped else first)
 
 
 class TestSeeds:

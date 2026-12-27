@@ -15,6 +15,7 @@ and a new test set.
 
 import random
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
 from uuid import UUID
 
 from core.logging import get_logger
@@ -24,6 +25,7 @@ from validator.db.sql import quant_sources as sources_sql
 from validator.tasks import general_corpus
 from validator.tasks.models import RawTask
 from validator.tasks.quant_shapes import filter_gguf_supported
+from validator.tasks.quant_shapes import filter_mlx_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import create_general_quant_task
 from validator.tournament import constants as t_cst
@@ -35,6 +37,13 @@ from validator.tournament.quant_kind_draw import quant_slot_draw
 
 
 logger = get_logger(__name__)
+
+# Extra model checks for the kind a general slot drew, applied after the quant shape check (e.g. MLX skips granite,
+# GGUF takes only the architectures its layout check knows).
+KIND_MODEL_FILTERS: dict[QuantKind, Callable[[AsyncGenerator[str, None]], AsyncGenerator[str, None]]] = {
+    QuantKind.MLX: filter_mlx_supported,
+    QuantKind.GGUF: filter_gguf_supported,
+}
 
 
 def is_general_slot(slot: QuantSourceSlot) -> bool:
@@ -71,8 +80,8 @@ async def _as_stream(model_ids: list[str]) -> AsyncGenerator[str, None]:
 
 
 async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
-    """The slot's model: the first of general_model_candidates that passes the quant shape check now, and the GGUF check
-    too when the slot drew GGUF."""
+    """The slot's model: the first of general_model_candidates that passes the quant shape check now, and the check of
+    the slot's drawn kind (KIND_MODEL_FILTERS) where it has one."""
     candidates = general_model_candidates(tournament_id, slot)
     shape_passed: list[str] = []
 
@@ -81,14 +90,15 @@ async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
             shape_passed.append(model_id)
             yield model_id
 
+    kind = quant_slot_draw(tournament_id, slot).kind
     models = _counted(filter_quant_compatible(_as_stream(candidates)))
-    gguf = quant_slot_draw(tournament_id, slot).kind == QuantKind.GGUF
-    if gguf:
-        models = filter_gguf_supported(models)
+    kind_filter = KIND_MODEL_FILTERS.get(kind)
+    if kind_filter is not None:
+        models = kind_filter(models)
     async for model_id in models:
         return model_id
-    if gguf and shape_passed:
-        failed = f"the GGUF check ({len(shape_passed)} passed the quant shape check)"
+    if kind_filter is not None and shape_passed:
+        failed = f"the {kind.value} check ({len(shape_passed)} passed the quant shape check)"
     else:
         failed = "the quant shape check"
     raise ValueError(
