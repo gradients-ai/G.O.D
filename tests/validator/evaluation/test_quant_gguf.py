@@ -7,6 +7,7 @@ import json
 import re
 import struct
 import sys
+import time
 import types
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -603,6 +604,18 @@ class TestHubRead:
         assert all(first == previous_last + 1 for (_, previous_last), (first, _) in zip(session.ranges, session.ranges[1:]))
         # Whole chunks until the header ends: at most one chunk past it, and nowhere near the tensor data's end.
         assert session.ranges[-1][1] < header.data_start + (1 << 12) < len(data)
+
+    def test_many_small_reads_cost_linear_time(self, monkeypatch) -> None:
+        # A 150k-token vocabulary is ~450k small reads; copying the rest of the buffer per read made that quadratic.
+        data = bytes(range(256)) * (1 << 13)
+        self._serve(monkeypatch, data, chunk=1 << 19)
+        reader = quant_gguf._RangeReader("miner/repo", GgufUpload(filename="model.gguf", size=len(data), revision="r"), None)
+
+        started = time.perf_counter()
+        pieces = [reader.read(4) for _ in range(len(data) // 4)]
+
+        assert time.perf_counter() - started < 5
+        assert b"".join(pieces) == data and reader.read(4) == b""
 
     def test_a_file_that_is_not_gguf_is_the_miners(self, monkeypatch) -> None:
         self._serve(monkeypatch, b"not a gguf file at all" * 10)

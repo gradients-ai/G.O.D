@@ -612,7 +612,7 @@ def _metadata_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -
     stated = {key: _metadata_int(header, key) for key in expected}
     if stated != expected:
         wrong = {key: stated[key] for key in expected if stated[key] != expected[key]}
-        return f"metadata {wrong} differs from the input model's {({key: expected[key] for key in wrong})}"
+        return f"metadata {wrong} differs from the input model's { ({key: expected[key] for key in wrong}) }"
     if _metadata_int(header, f"{architecture}.expert_count") not in (None, 0):
         return f"{architecture}.expert_count is set; the input model has no experts"
     n_tokens = header.array_lengths.get(KEY_TOKENS)
@@ -695,11 +695,14 @@ class _RangeReader:
         self._url = hf_hub_url(repo_id=repo, filename=upload.filename, revision=upload.revision)
         self._headers = build_hf_headers(token=token)
         self._size = upload.size
-        self._buffer = b""
+        self._buffer = bytearray()
+        self._position = 0
         self._fetched = 0
 
     def read(self, n: int) -> bytes:
-        while len(self._buffer) < n and self._fetched < self._size:
+        # Reads advance an offset; consumed bytes are dropped only when a new chunk is fetched, so a header with many
+        # small fields costs linear time, not a copy of the rest of the buffer per field.
+        while len(self._buffer) - self._position < n and self._fetched < self._size:
             last = min(self._fetched + vcst.QUANT_GGUF_HEADER_CHUNK_BYTES, self._size) - 1
             response = get_session().get(
                 self._url,
@@ -707,9 +710,12 @@ class _RangeReader:
                 timeout=vcst.QUANT_GGUF_HEADER_READ_TIMEOUT_SECONDS,
             )
             hf_raise_for_status(response)
+            del self._buffer[: self._position]
+            self._position = 0
             self._buffer += response.content
             self._fetched = last + 1
-        data, self._buffer = self._buffer[:n], self._buffer[n:]
+        data = bytes(self._buffer[self._position : self._position + n])
+        self._position += len(data)
         return data
 
 
