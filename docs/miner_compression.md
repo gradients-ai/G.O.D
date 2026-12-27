@@ -476,6 +476,7 @@ A tensor with more bits than that, fewer bits, or left float is a [scored fail](
 - Only the tensors a conversion of the input model has: no extra biases or norms, `rope_freqs.weight` only with llama3 rope scaling, and `output.weight` present exactly when the input model does not tie its output to its embeddings.
 - At most 4 KiB after the last tensor ([`QUANT_GGUF_TRAILING_BYTES`](../validator/evaluation/constants.py), room for alignment padding), and no larger than a file of this type can need.
 - A header of at most 64 MiB.
+- `tokenizer.ggml.model` is `llama` or `gpt2` (what a conversion writes) and no token appears twice in `tokenizer.ggml.tokens`. A file that makes llama.cpp abort or crash while loading or scoring it is a scored fail.
 
 **How it is scored.** The check above is made first from the file's header, before any GPU is used, and again on the downloaded file ([`quant_gguf.py`](../validator/evaluation/quant_gguf.py)). The file is then loaded in llama.cpp with every layer on the GPU and scored on the same test rows, as the same token ids, with the same loss as every other task ([`quant_llamacpp.py`](../validator/evaluation/quant_llamacpp.py)). The tokenizer inside your file is not used: the rows are tokenised by the validator with the input model's tokenizer. The chat template is not used for scoring (llama.cpp parses it when it loads the file, so a template it cannot parse fails the load), and metadata beyond the rules above is not read.
 

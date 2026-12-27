@@ -156,6 +156,25 @@ def require_gpu_offload() -> None:
 # failed load, and a GPU fault in it makes the failure ours (LlamaCppGpuFault).
 _LLAMA_LOG: collections.deque[str] = collections.deque(maxlen=vcst.QUANT_LLAMACPP_LOG_FRAGMENTS)
 _LLAMA_LOG_CALLBACK = None
+# Where every GPU-fault message is also appended as it is logged (mirror_gpu_faults_to), or None.
+_GPU_FAULT_MIRROR: Path | None = None
+
+
+def mirror_gpu_faults_to(path: Path) -> None:
+    """Append every GPU-fault message llama.cpp logs from now on to path, as it is logged: when llama.cpp then aborts the
+    process (ggml's CUDA error handler logs and aborts), the parent still reads that the GPU was at fault."""
+    global _GPU_FAULT_MIRROR
+    _GPU_FAULT_MIRROR = path
+
+
+def _log_fragment(text: str) -> None:
+    _LLAMA_LOG.append(text)
+    if _GPU_FAULT_MIRROR is not None and _gpu_fault_message(text):
+        try:
+            with open(_GPU_FAULT_MIRROR, "a", encoding="utf-8") as mirror:
+                mirror.write(text.rstrip("\n") + "\n")
+        except OSError as e:
+            logger.error(f"Could not mirror a llama.cpp GPU fault to {_GPU_FAULT_MIRROR}: {e}")
 
 
 def _capture_llama_log() -> None:
@@ -167,7 +186,7 @@ def _capture_llama_log() -> None:
 
     @llama_cpp.llama_log_callback
     def _append(level, text, user_data):
-        _LLAMA_LOG.append(text.decode("utf-8", errors="replace") if text else "")
+        _log_fragment(text.decode("utf-8", errors="replace") if text else "")
 
     llama_cpp.llama_log_set(_append, ctypes.c_void_p(0))
     _LLAMA_LOG_CALLBACK = _append  # held so ctypes never frees the callback

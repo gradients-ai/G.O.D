@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import urllib.error
@@ -112,10 +113,18 @@ class QuantEvaluationArgs(BaseModel):
     result_key: str | None = None
     # A bare reference only: a second example set scored with the same engine, saved under its own results-file key.
     calibration_dataset: str | None = None
+    # A llama.cpp kind only: the file the subprocess appends every GPU-fault message of llama.cpp's log to as it is
+    # logged, so the parent can still tell a GPU fault from the file's fault after llama.cpp aborts (_run_single).
+    gpu_fault_log: str | None = None
 
     @property
     def saved_as(self) -> str:
         return self.result_key or self.repo
+
+
+def scored_in_llamacpp(evaluation_args: QuantEvaluationArgs) -> bool:
+    spec = fixed_spec(evaluation_args.quant_spec, evaluation_args.quant_format)
+    return spec is not None and quant_kind_of(spec) in vcst.QUANT_LLAMACPP_KINDS
 
 
 class QuantEvalSuccess(BaseModel):
@@ -613,7 +622,17 @@ def parse_cached_references(env_value: str | None) -> dict[str, float]:
     return _CACHED_REFERENCES.validate_json(env_value) if env_value else {}
 
 
+# How a llama.cpp subprocess dies when llama.cpp itself gives up on a file (a failed GGML_ASSERT aborts, a bad read
+# faults). SIGKILL (the OOM killer) and any other way out are never the file's.
+LLAMACPP_FILE_CRASH_SIGNALS = frozenset({signal.SIGABRT, signal.SIGSEGV})
+
+
 def _run_single(evaluation_args: QuantEvaluationArgs) -> None:
+    llamacpp = scored_in_llamacpp(evaluation_args)
+    if llamacpp:
+        handle, gpu_fault_log = tempfile.mkstemp(prefix="llamacpp-gpu-faults-", suffix=".log")
+        os.close(handle)
+        evaluation_args = evaluation_args.model_copy(update={"gpu_fault_log": gpu_fault_log})
     try:
         # One subprocess per model so each vLLM engine releases its GPU memory on exit.
         subprocess.run(
@@ -623,6 +642,38 @@ def _run_single(evaluation_args: QuantEvaluationArgs) -> None:
         logger.info(f"Subprocess completed for {evaluation_args.repo}")
     except subprocess.CalledProcessError as e:
         logger.error(f"Error running subprocess for {evaluation_args.repo}: {e}")
+        if llamacpp:
+            _settle_llamacpp_crash(evaluation_args, e.returncode)
+    finally:
+        if llamacpp:
+            Path(evaluation_args.gpu_fault_log).unlink(missing_ok=True)
+
+
+def _settle_llamacpp_crash(evaluation_args: QuantEvaluationArgs, returncode: int) -> None:
+    """Record the result of a llama.cpp subprocess that died without writing one.
+
+    Killed by SIGABRT or SIGSEGV with no GPU fault in llama.cpp's log (an assert on the file's vocabulary, a bad read):
+    the file's scored fail. With a GPU fault logged (ggml's CUDA error handler logs, then aborts): an evaluation error.
+    Any other death (SIGKILL from the OOM killer) records nothing, which the validator counts as an evaluation error.
+    """
+    if evaluation_args.saved_as in load_results():
+        return
+    if returncode >= 0 or -returncode not in LLAMACPP_FILE_CRASH_SIGNALS:
+        return
+    signal_name = signal.Signals(-returncode).name
+    log = Path(evaluation_args.gpu_fault_log)
+    faults = log.read_text(errors="replace").strip() if log.exists() else ""
+    if faults:
+        _record_evaluation_error(
+            evaluation_args.saved_as,
+            RuntimeError(f"llama.cpp died by {signal_name} after a GPU fault: {faults[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :]}"),
+        )
+        return
+    _record_scored_fail(
+        evaluation_args.saved_as,
+        f"llama.cpp aborted while loading or scoring the file ({signal_name})",
+        evaluation_args.eval_gpu,
+    )
 
 
 def _reference_needed(reference_model: str | None, cached: dict[str, float], eval_gpu: QuantEvalGpu) -> bool:

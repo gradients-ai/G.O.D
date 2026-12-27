@@ -6,17 +6,16 @@ from typing import NamedTuple
 
 import validator.evaluation.constants as vcst
 from core.models.quant_models import QuantTaskSpec
-from core.models.quant_models import quant_kind_of
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.evaluators.quant import FixedConfigCheck
 from validator.evaluation.evaluators.quant import QuantEvaluationArgs
 from validator.evaluation.evaluators.quant import evaluate_repo
-from validator.evaluation.evaluators.quant import fixed_spec
 from validator.evaluation.evaluators.quant import load_hub_config
 from validator.evaluation.evaluators.quant import load_results
 from validator.evaluation.evaluators.quant import loaded_spec
 from validator.evaluation.evaluators.quant import record_base_model_params
 from validator.evaluation.evaluators.quant import save_results
+from validator.evaluation.evaluators.quant import scored_in_llamacpp
 from validator.evaluation.quant_loss import PromptLogprobEngine
 from validator.evaluation.quant_loss import QuantEvalExample
 from validator.evaluation.quant_loss import load_examples
@@ -30,11 +29,6 @@ from validator.evaluation.quant_vllm import resolved_model_config
 logger = logging.getLogger(__name__)
 
 
-def _scored_in_llamacpp(evaluation_args: QuantEvaluationArgs) -> bool:
-    spec = fixed_spec(evaluation_args.quant_spec, evaluation_args.quant_format)
-    return spec is not None and quant_kind_of(spec) in vcst.QUANT_LLAMACPP_KINDS
-
-
 class _Engine(NamedTuple):
     """The engine a repo is scored with: how it is built from a path, and what it reports per quantised layer."""
 
@@ -46,12 +40,15 @@ class _Engine(NamedTuple):
 def _llamacpp_engine(evaluation_args: QuantEvaluationArgs, max_prompt_len: int) -> _Engine:
     # Imported here: llama.cpp is loaded only for a kind it scores.
     from validator.evaluation.quant_llamacpp import LlamaCppPromptLogprobEngine
+    from validator.evaluation.quant_llamacpp import mirror_gpu_faults_to
     from validator.evaluation.quant_llamacpp import quantised_tensor_types
     from validator.evaluation.quant_llamacpp import require_gpu_offload
 
     # Both before any file is loaded, and outside evaluate_repo: neither is the miner's scored fail.
     if evaluation_args.model_path is None:
         raise ValueError(f"{evaluation_args.repo} is a GGUF submission without its checked file (model_path)")
+    if evaluation_args.gpu_fault_log is not None:
+        mirror_gpu_faults_to(Path(evaluation_args.gpu_fault_log))
     require_gpu_offload()
     return _Engine(
         name="llama.cpp",
@@ -100,7 +97,7 @@ def run(evaluation_args: QuantEvaluationArgs) -> None:
             raise ValueError(f"quant test set {evaluation_args.dataset} has no examples")
         calibration_examples = _calibration_examples(evaluation_args)
         max_prompt_len = max(len(example.input_ids) for example in examples + calibration_examples)
-        if _scored_in_llamacpp(evaluation_args):
+        if scored_in_llamacpp(evaluation_args):
             engine = _llamacpp_engine(evaluation_args, max_prompt_len)
         else:
             engine = _vllm_engine(evaluation_args, spec, max_prompt_len)

@@ -5,7 +5,9 @@ import importlib
 import io
 import json
 import re
+import signal
 import struct
+import subprocess
 import sys
 import time
 import types
@@ -441,6 +443,43 @@ class TestLayoutCheck:
         failure = _failure(_metadata(**{"tokenizer.ggml.tokens": ["a", "b"]}), _honest_tensors())
 
         assert failure == "structural: tokenizer.ggml.tokens holds 2 tokens, the input model's vocabulary is 512"
+
+    def test_a_token_listed_twice_fails_the_parse_as_llama_cpp_would_abort_on_it(self) -> None:
+        tokens = [f"t{i}" for i in range(N_VOCAB)]
+        tokens[300] = "t7"
+        data = gguf_file_bytes(_metadata(**{"tokenizer.ggml.tokens": tokens}), _honest_tensors())
+
+        with pytest.raises(GgufFormatError, match=r"tokenizer.ggml.tokens holds the token 't7' twice \(at 7 and 300\)"):
+            _parse(data)
+
+    def test_an_empty_token_is_keyed_as_llama_cpp_keys_it(self) -> None:
+        tokens = [f"t{i}" for i in range(N_VOCAB)]
+        tokens[3], tokens[4] = "", ""
+        assert _failure(_metadata(**{"tokenizer.ggml.tokens": tokens}), _honest_tensors()) is None
+
+        tokens[9] = "[EMPTY_3]"
+        with pytest.raises(GgufFormatError, match="EMPTY_3"):
+            _parse(gguf_file_bytes(_metadata(**{"tokenizer.ggml.tokens": tokens}), _honest_tensors()))
+
+    def test_another_string_array_may_repeat_values(self) -> None:
+        header = _parse(gguf_header_bytes(_metadata(**{"tokenizer.ggml.merges": ["a b", "a b"]}), [])[0])
+
+        assert header.array_lengths["tokenizer.ggml.merges"] == 2
+
+    @pytest.mark.parametrize("tokenizer_model", sorted(quant_gguf.GGUF_TOKENIZER_MODELS))
+    def test_the_tokenizer_models_a_conversion_writes_pass(self, tokenizer_model) -> None:
+        assert _failure(_metadata(**{"tokenizer.ggml.model": tokenizer_model}), _honest_tensors()) is None
+
+    @pytest.mark.parametrize("tokenizer_model", ["rwkv", "none", "no_vocab", "bert", "t5", "LLAMA", 3])
+    def test_any_other_tokenizer_model_fails(self, tokenizer_model) -> None:
+        failure = _failure(_metadata(**{"tokenizer.ggml.model": tokenizer_model}), _honest_tensors())
+
+        assert failure.startswith(f"structural: tokenizer.ggml.model is {str(tokenizer_model)!r}, a conversion")
+
+    def test_no_tokenizer_model_fails(self) -> None:
+        failure = _failure(_metadata(**{"tokenizer.ggml.model": None}), _honest_tensors())
+
+        assert failure.startswith("structural: tokenizer.ggml.model is 'None'")
 
     def test_no_architecture_fails(self) -> None:
         assert _failure(_metadata(**{"general.architecture": None}), _honest_tensors()) == "structural: no general.architecture"
@@ -929,6 +968,7 @@ def fake_llama_cpp(monkeypatch):
     module.llama_log_callback = lambda function: function
     module.llama_log_set = lambda callback, user_data: setattr(module, "log", callback)
     monkeypatch.setattr(quant_llamacpp, "_LLAMA_LOG_CALLBACK", None)
+    monkeypatch.setattr(quant_llamacpp, "_GPU_FAULT_MIRROR", None)
     _FakeLlama.instances = []
     monkeypatch.setitem(sys.modules, "llama_cpp", module)
     # No GPU here: the engine's GPU logprobs are the CPU reference, which TestLogprobsOnGpu holds them to.
@@ -1445,6 +1485,128 @@ class TestSingleRepoRun:
         module.run(quant.QuantEvaluationArgs(dataset=dataset, original_model="org/base", repo="org/base"))
 
         assert calls == ["vllm prepared", "vLLM"]
+
+
+class TestCrashedSubprocess:
+    """A llama.cpp subprocess that dies without writing a result: the file's scored fail when llama.cpp gave up on it
+    (SIGABRT, SIGSEGV) with no GPU fault logged; otherwise an evaluation error."""
+
+    GPU_FAULT = b"CUDA error: an illegal memory access was encountered\n"
+
+    def _args(self, quant_format=QuantGgufFormat.GGUF_Q4_K_M) -> quant.QuantEvaluationArgs:
+        return quant.QuantEvaluationArgs(
+            dataset="/tmp/test.jsonl",
+            original_model="org/base",
+            repo="miner/repo",
+            quant_spec=quant_format.spec(),
+            quant_format=quant_format,
+            model_path="/tmp/w/model.gguf",
+        )
+
+    def _child(self, monkeypatch, code: str) -> list[quant.QuantEvaluationArgs]:
+        """Run code in a real python subprocess in place of single_quant; it sees the args as `args`."""
+        seen = []
+        real_run = subprocess.run
+
+        def run(command, check):
+            args = quant.QuantEvaluationArgs.model_validate_json(command[-1])
+            seen.append(args)
+            script = f"import json, os, signal\nargs = json.loads({command[-1]!r})\n{code}"
+            return real_run([sys.executable, "-I", "-c", script], check=check)
+
+        monkeypatch.setattr(quant.subprocess, "run", run)
+        return seen
+
+    @pytest.mark.parametrize("signum", [signal.SIGABRT, signal.SIGSEGV])
+    def test_llama_cpp_giving_up_on_the_file_is_its_scored_fail(self, monkeypatch, results_file, signum) -> None:
+        seen = self._child(monkeypatch, f"os.kill(os.getpid(), {int(signum)})")
+
+        quant._run_single(self._args())
+
+        result = quant.load_results()["miner/repo"]
+        assert result["eval_loss"] is None
+        assert result["quant_failure"] == f"llama.cpp aborted while loading or scoring the file ({signum.name})"
+        assert seen[0].gpu_fault_log and not Path(seen[0].gpu_fault_log).exists()
+
+    def test_an_abort_after_a_gpu_fault_is_an_evaluation_error(self, monkeypatch, results_file, fake_llama_cpp) -> None:
+        # The child mirrors through quant_llamacpp as single_quant does, then aborts as ggml_cuda_error does.
+        def run(command, check):
+            args = quant.QuantEvaluationArgs.model_validate_json(command[-1])
+            quant_llamacpp.mirror_gpu_faults_to(Path(args.gpu_fault_log))
+            quant_llamacpp._capture_llama_log()
+            fake_llama_cpp.log(4, b"llama_model_loader: loaded meta data\n", None)
+            fake_llama_cpp.log(4, self.GPU_FAULT, None)
+            raise subprocess.CalledProcessError(-signal.SIGABRT, command)
+
+        monkeypatch.setattr(quant.subprocess, "run", run)
+
+        quant._run_single(self._args())
+
+        result = quant.load_results()["miner/repo"]
+        assert "quant_failure" not in result
+        assert "illegal memory access" in result[EVALUATION_ERROR_RESULT_KEY]
+        assert "loaded meta data" not in result[EVALUATION_ERROR_RESULT_KEY]
+
+    def test_a_gpu_fault_written_before_a_real_abort_is_read(self, monkeypatch, results_file) -> None:
+        self._child(
+            monkeypatch,
+            f"open(args['gpu_fault_log'], 'a').write({self.GPU_FAULT.decode()!r})\nos.abort()",
+        )
+
+        quant._run_single(self._args())
+
+        assert EVALUATION_ERROR_RESULT_KEY in quant.load_results()["miner/repo"]
+
+    def test_the_oom_killer_records_nothing_so_it_stays_an_evaluation_error(self, monkeypatch, results_file) -> None:
+        self._child(monkeypatch, "os.kill(os.getpid(), signal.SIGKILL)")
+
+        quant._run_single(self._args())
+
+        assert "miner/repo" not in quant.load_results()
+
+    def test_a_non_zero_exit_records_nothing(self, monkeypatch, results_file) -> None:
+        self._child(monkeypatch, "raise SystemExit(1)")
+
+        quant._run_single(self._args())
+
+        assert "miner/repo" not in quant.load_results()
+
+    def test_a_result_written_before_the_crash_is_kept(self, monkeypatch, results_file) -> None:
+        quant.save_results({"miner/repo": {"is_finetune": True, "eval_loss": 1.5}})
+        self._child(monkeypatch, "os.abort()")
+
+        quant._run_single(self._args())
+
+        assert quant.load_results()["miner/repo"] == {"is_finetune": True, "eval_loss": 1.5}
+
+    @pytest.mark.parametrize("quant_format", [QuantFormat.W3A16_ASYM_G128, QuantMixedFormat.MIXED_3_0])
+    def test_a_kind_vllm_scores_is_unchanged(self, monkeypatch, results_file, quant_format) -> None:
+        seen = self._child(monkeypatch, "os.abort()")
+
+        quant._run_single(self._args(quant_format))
+
+        assert "miner/repo" not in quant.load_results()
+        assert seen[0].gpu_fault_log is None
+
+    def test_only_gpu_fault_messages_are_mirrored_as_they_are_logged(self, fake_llama_cpp, tmp_path) -> None:
+        mirror = tmp_path / "faults.log"
+        quant_llamacpp.mirror_gpu_faults_to(mirror)
+        quant_llamacpp._capture_llama_log()
+
+        fake_llama_cpp.log(2, b"llama_model_loader: - kv   1: general.name str = out of memory\n", None)
+        assert not mirror.exists()
+        fake_llama_cpp.log(2, self.GPU_FAULT, None)
+
+        assert mirror.read_text() == self.GPU_FAULT.decode()
+
+    def test_single_quant_mirrors_to_the_file_the_parent_names(self, single_quant, monkeypatch, fake_llama_cpp, tmp_path) -> None:
+        module, dataset = single_quant
+        monkeypatch.setattr(module, "evaluate_repo", lambda **kwargs: {"is_finetune": True, "eval_loss": 1.0})
+        mirror = tmp_path / "faults.log"
+
+        module.run(self._args().model_copy(update={"dataset": dataset, "gpu_fault_log": str(mirror)}))
+
+        assert quant_llamacpp._GPU_FAULT_MIRROR == mirror
 
 
 class TestPins:
