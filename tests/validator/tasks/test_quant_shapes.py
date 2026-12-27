@@ -275,7 +275,13 @@ def test_kind_only_types_stay_out_of_the_shared_pools():
 
 
 async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch, tmp_path):
-    configs = {"org/granite": _qwen2_1_5b(model_type="granite"), "org/qwen": _qwen2_1_5b()}
+    configs = {
+        "org/granite": _qwen2_1_5b(model_type="granite"),
+        "org/qwen": _qwen2_1_5b(),
+        "org/null-kv": _qwen2_1_5b(num_key_value_heads=None),
+        "org/no-heads": _qwen2_1_5b(num_attention_heads=0),
+        "org/list": [1, 2],
+    }
 
     def fake_download(model_id, filename, token=None):
         if model_id == "org/gone":
@@ -293,3 +299,6 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
     assert await quant_shapes.check_quant_kind_fit(task("org/qwen"), QuantKind.MIXED) is None
     assert await quant_shapes.check_quant_kind_fit(task("org/gone"), QuantKind.FIXED) is None
     assert "not supported by MLX" in await quant_shapes.check_quant_kind_fit(task("org/granite"), QuantKind.MLX)
+    # A malformed config (a miner's winner repo can be the model) is logged, never raised: the check must not stop a task.
+    for model_id in ("org/null-kv", "org/no-heads", "org/list"):
+        assert await quant_shapes.check_quant_kind_fit(task(model_id), QuantKind.FIXED) is None

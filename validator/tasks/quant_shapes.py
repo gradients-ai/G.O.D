@@ -221,10 +221,10 @@ async def check_quant_kind_fit(model_task: RawTask, kind: QuantKind, token: str 
     model_id = model_task.model_id
     try:
         config = await _download_config(model_id, token)
+        reason = quant_kind_supported(config, kind)
     except Exception as e:
         logger.warning(f"Could not read {QUANT_MODEL_CONFIG_FILENAME} of {model_id} to check it for a {kind.value} task: {e}")
         return None
-    reason = quant_kind_supported(config, kind)
     if reason:
         logger.error(f"A {kind.value} compression task on {model_id} (from task {model_task.task_id}) cannot pass: {reason}")
     return reason

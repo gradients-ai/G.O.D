@@ -349,7 +349,9 @@ class TestSlotWiring:
             assert quant_kind_fit_check.await_args.args == (upstream, draw.kind)
 
     @pytest.mark.parametrize("round_number", [1, 2, 3])
-    async def test_a_round_task_without_its_seed_is_what_its_seed_was(self, monkeypatch, round_number) -> None:
+    async def test_a_round_task_without_its_seed_is_what_its_seed_was(
+        self, monkeypatch, round_number, quant_kind_fit_check
+    ) -> None:
         calls = []
         created_id = uuid.uuid4()
 
@@ -377,6 +379,7 @@ class TestSlotWiring:
             await task_creator._create_round_task_without_boss(round_data, tournament_id, MagicMock())
             draw = quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)]
+            assert quant_kind_fit_check.await_args.args[1] == draw.kind
 
 
 class TestTheCrownOverAnyMixOfKinds:
