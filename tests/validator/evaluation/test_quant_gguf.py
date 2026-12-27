@@ -1492,6 +1492,8 @@ class TestCrashedSubprocess:
     (SIGABRT, SIGSEGV) with no GPU fault logged; otherwise an evaluation error."""
 
     GPU_FAULT = b"CUDA error: an illegal memory access was encountered\n"
+    # What the child writes just before it hands the file to llama.cpp (mark_file_load_started).
+    LOAD_STARTED = f"open(args['gpu_fault_log'], 'a').write({vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED + chr(10)!r})\n"
 
     def _args(self, quant_format=QuantGgufFormat.GGUF_Q4_K_M) -> quant.QuantEvaluationArgs:
         return quant.QuantEvaluationArgs(
@@ -1519,7 +1521,7 @@ class TestCrashedSubprocess:
 
     @pytest.mark.parametrize("signum", [signal.SIGABRT, signal.SIGSEGV])
     def test_llama_cpp_giving_up_on_the_file_is_its_scored_fail(self, monkeypatch, results_file, signum) -> None:
-        seen = self._child(monkeypatch, f"os.kill(os.getpid(), {int(signum)})")
+        seen = self._child(monkeypatch, f"{self.LOAD_STARTED}os.kill(os.getpid(), {int(signum)})")
 
         quant._run_single(self._args())
 
@@ -1557,6 +1559,35 @@ class TestCrashedSubprocess:
 
         assert EVALUATION_ERROR_RESULT_KEY in quant.load_results()["miner/repo"]
 
+    @pytest.mark.parametrize("signum", [signal.SIGABRT, signal.SIGSEGV])
+    def test_a_crash_before_the_file_load_started_records_nothing(self, monkeypatch, results_file, signum) -> None:
+        # CUDA start-up (require_gpu_offload) aborts before any file is opened: never the miner's fail.
+        self._child(monkeypatch, f"os.kill(os.getpid(), {int(signum)})")
+
+        quant._run_single(self._args())
+
+        assert "miner/repo" not in quant.load_results()
+
+    def test_a_gpu_fault_at_cuda_start_up_is_mirrored(self, fake_llama_cpp, tmp_path) -> None:
+        # mirror_gpu_faults_to installs the log capture itself, before require_gpu_offload starts the CUDA backend.
+        quant_llamacpp._LLAMA_LOG_CALLBACK = None
+        mirror = tmp_path / "faults.log"
+        quant_llamacpp.mirror_gpu_faults_to(mirror)
+
+        fake_llama_cpp.log(2, self.GPU_FAULT, None)
+
+        assert mirror.read_text() == self.GPU_FAULT.decode()
+
+    def test_the_engine_marks_the_load_start_before_llama_cpp_opens_the_file(self, fake_llama_cpp, tmp_path) -> None:
+        mirror = tmp_path / "faults.log"
+        quant_llamacpp.mirror_gpu_faults_to(mirror)
+        try:
+            quant_llamacpp.LlamaCppPromptLogprobEngine(str(tmp_path / "model.gguf"), 64)
+        except Exception:
+            pass
+
+        assert mirror.read_text().splitlines()[0] == vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED
+
     def test_the_oom_killer_records_nothing_so_it_stays_an_evaluation_error(self, monkeypatch, results_file) -> None:
         self._child(monkeypatch, "os.kill(os.getpid(), signal.SIGKILL)")
 
@@ -1573,7 +1604,7 @@ class TestCrashedSubprocess:
 
     def test_a_result_written_before_the_crash_is_kept(self, monkeypatch, results_file) -> None:
         quant.save_results({"miner/repo": {"is_finetune": True, "eval_loss": 1.5}})
-        self._child(monkeypatch, "os.abort()")
+        self._child(monkeypatch, f"{self.LOAD_STARTED}os.abort()")
 
         quant._run_single(self._args())
 

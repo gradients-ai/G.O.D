@@ -165,6 +165,16 @@ def mirror_gpu_faults_to(path: Path) -> None:
     process (ggml's CUDA error handler logs and aborts), the parent still reads that the GPU was at fault."""
     global _GPU_FAULT_MIRROR
     _GPU_FAULT_MIRROR = path
+    # Installed now, before require_gpu_offload starts the CUDA backend: a CUDA error there is logged, then aborts.
+    _capture_llama_log()
+
+
+def mark_file_load_started() -> None:
+    """Write vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED to the mirror: from here on a crash with no GPU fault logged is the file's."""
+    if _GPU_FAULT_MIRROR is None:
+        return
+    with open(_GPU_FAULT_MIRROR, "a", encoding="utf-8") as mirror:
+        mirror.write(vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED + "\n")
 
 
 def _log_fragment(text: str) -> None:
@@ -221,6 +231,7 @@ class LlamaCppPromptLogprobEngine:
         self.model_path = model_path
         _capture_llama_log()
         _LLAMA_LOG.clear()
+        mark_file_load_started()
         try:
             self.llm = llama_cpp.Llama(
                 model_path=model_path,

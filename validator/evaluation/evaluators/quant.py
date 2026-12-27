@@ -652,9 +652,10 @@ def _run_single(evaluation_args: QuantEvaluationArgs) -> None:
 def _settle_llamacpp_crash(evaluation_args: QuantEvaluationArgs, returncode: int) -> None:
     """Record the result of a llama.cpp subprocess that died without writing one.
 
-    Killed by SIGABRT or SIGSEGV with no GPU fault in llama.cpp's log (an assert on the file's vocabulary, a bad read):
-    the file's scored fail. With a GPU fault logged (ggml's CUDA error handler logs, then aborts): an evaluation error.
-    Any other death (SIGKILL from the OOM killer) records nothing, which the validator counts as an evaluation error.
+    Killed by SIGABRT or SIGSEGV after the file was handed to llama.cpp (the load-started line) with no GPU fault in
+    llama.cpp's log (an assert on the file's vocabulary, a bad read): the file's scored fail. With a GPU fault logged
+    (ggml's CUDA error handler logs, then aborts): an evaluation error. A crash before the load started (CUDA start-up)
+    or any other death (SIGKILL from the OOM killer) records nothing, which the validator counts as an evaluation error.
     """
     if evaluation_args.saved_as in load_results():
         return
@@ -662,12 +663,17 @@ def _settle_llamacpp_crash(evaluation_args: QuantEvaluationArgs, returncode: int
         return
     signal_name = signal.Signals(-returncode).name
     log = Path(evaluation_args.gpu_fault_log)
-    faults = log.read_text(errors="replace").strip() if log.exists() else ""
+    lines = log.read_text(errors="replace").splitlines() if log.exists() else []
+    load_started = vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED in lines
+    faults = "\n".join(line for line in lines if line != vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED).strip()
     if faults:
         _record_evaluation_error(
             evaluation_args.saved_as,
             RuntimeError(f"llama.cpp died by {signal_name} after a GPU fault: {faults[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :]}"),
         )
+        return
+    if not load_started:
+        logger.error(f"llama.cpp died by {signal_name} before {evaluation_args.repo}'s file was loaded")
         return
     _record_scored_fail(
         evaluation_args.saved_as,

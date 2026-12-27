@@ -431,3 +431,8 @@ def long_reference_name_prefix(task_id) -> str:
     if task_id is None:
         return EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX
     return f"{EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX}{task_id.hex[:EVAL_LONG_REFERENCE_TASK_ID_CHARS]}-"
+
+
+# Written to a llama.cpp child's GPU-fault mirror just before a GGUF file is handed to llama.cpp: a crash before it
+# (CUDA start-up, imports) is never the file's fault.
+QUANT_LLAMACPP_FILE_LOAD_STARTED = "# gguf file load started"
