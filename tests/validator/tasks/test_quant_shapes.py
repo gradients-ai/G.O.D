@@ -3,6 +3,7 @@
 import inspect
 import json
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -224,22 +225,22 @@ async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_pat
 
 
 ALL_KINDS = set(QuantKind)
-PACKED_NON_GGUF = {QuantKind.FREE, QuantKind.FIXED, QuantKind.MIXED, QuantKind.MLX}
+ALL_BUT_GGUF = ALL_KINDS - {QuantKind.GGUF}
 
 
 @pytest.mark.parametrize(
     "model_type, kinds",
     [
         ("qwen3", ALL_KINDS),
-        ("exaone4", PACKED_NON_GGUF),
-        ("olmo2", PACKED_NON_GGUF),
+        ("exaone4", ALL_BUT_GGUF),
+        ("olmo2", ALL_BUT_GGUF),
         ("granite", {QuantKind.FREE, QuantKind.FIXED, QuantKind.MIXED}),
-        ("lfm2", {QuantKind.FREE}),
+        ("lfm2", set()),
         ("falcon", set()),
     ],
 )
 def test_kinds_follow_the_per_type_lists(model_type, kinds):
-    """The GPU-tested matrix: exaone4 and olmo2 take every kind but GGUF (no GGUF rule), granite no MLX, lfm2 free only."""
+    """The GPU-tested matrix: exaone4 and olmo2 take every kind but GGUF (no GGUF rule), granite no MLX."""
     architectures = {"qwen3": ["Qwen3ForCausalLM"]}.get(model_type, [f"{model_type.capitalize()}ForCausalLM"])
     config = _qwen2_1_5b(model_type=model_type, architectures=architectures)
     if model_type == "qwen3":
@@ -266,14 +267,15 @@ def test_free_skips_the_group_rule_the_packed_kinds_keep():
     assert "not divisible" in quant_compatible(config)
 
 
-def test_the_shared_pool_takes_neither_free_only_types_nor_moe():
-    assert "not supported" in quant_compatible(_qwen2_1_5b(model_type="lfm2"))
-    assert quant_compatible(_qwen2_1_5b(model_type="exaone4")) is None
+def test_kind_only_types_stay_out_of_the_shared_pools():
+    """The shared pools also train text tasks, so a type tested only on the compression evaluator stays out of them."""
+    assert quant_shapes.quant_kind_compatible(_qwen2_1_5b(model_type="exaone4"), QuantKind.FIXED) is None
+    assert "not supported" in quant_compatible(_qwen2_1_5b(model_type="exaone4"))
     assert "mixture-of-experts" in quant_shapes.quant_kind_compatible(_qwen2_1_5b(num_experts=8), QuantKind.FREE)
 
 
-async def test_the_kind_guard_refuses_a_kind_the_model_cannot_take(monkeypatch, tmp_path):
-    configs = {"org/lfm": _qwen2_1_5b(model_type="lfm2"), "org/qwen": _qwen2_1_5b()}
+async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch, tmp_path):
+    configs = {"org/granite": _qwen2_1_5b(model_type="granite"), "org/qwen": _qwen2_1_5b()}
 
     def fake_download(model_id, filename, token=None):
         if model_id == "org/gone":
@@ -284,8 +286,10 @@ async def test_the_kind_guard_refuses_a_kind_the_model_cannot_take(monkeypatch, 
 
     monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
 
-    await quant_shapes.refuse_unsupported_quant_kind("org/lfm", QuantKind.FREE)
-    await quant_shapes.refuse_unsupported_quant_kind("org/qwen", QuantKind.MIXED)
-    await quant_shapes.refuse_unsupported_quant_kind("org/gone", QuantKind.FIXED)
-    with pytest.raises(ValueError, match="a fixed compression task cannot use org/lfm"):
-        await quant_shapes.refuse_unsupported_quant_kind("org/lfm", QuantKind.FIXED)
+    def task(model_id):
+        return SimpleNamespace(model_id=model_id, task_id="t1")
+
+    assert await quant_shapes.check_quant_kind_fit(task("org/granite"), QuantKind.FIXED) is None
+    assert await quant_shapes.check_quant_kind_fit(task("org/qwen"), QuantKind.MIXED) is None
+    assert await quant_shapes.check_quant_kind_fit(task("org/gone"), QuantKind.FIXED) is None
+    assert "not supported by MLX" in await quant_shapes.check_quant_kind_fit(task("org/granite"), QuantKind.MLX)

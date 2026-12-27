@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from validator.tasks import quant_shapes
 from validator.tournament import boss_head_to_heads
 from validator.tournament import orchestrator
 from validator.tournament import quant_general
@@ -31,9 +32,11 @@ def affine_slot_on():
 
 
 @pytest.fixture(autouse=True)
-def quant_kind_guard_passes(monkeypatch: pytest.MonkeyPatch):
-    """Seed tests run without the hub: every text seed model suits its slot's kind (seed_tasks._refuse_unsupported_kind)."""
-    monkeypatch.setattr(seed_tasks, "_refuse_unsupported_kind", AsyncMock(return_value=None))
+def quant_kind_fit_check(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Tournament tests run without the hub: the kind-fit check of chained compression tasks finds nothing to log."""
+    check = AsyncMock(return_value=None)
+    monkeypatch.setattr(quant_shapes, "check_quant_kind_fit", check)
+    return check
 
 
 @pytest.fixture(autouse=True)

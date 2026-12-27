@@ -29,6 +29,7 @@ from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
 from validator.tasks import general_corpus
+from validator.tasks import quant_shapes
 from validator.tasks.models import RawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
@@ -90,8 +91,6 @@ class MissingBossRoundSeeds(RuntimeError):
         self.tournament_id = tournament_id
         self.roles = roles
         super().__init__(f"Tournament {tournament_id}: seed(s) {roles} are not live; cannot attach the round")
-
-
 
 
 def is_single_group_text_round_one(round_data: GroupRound) -> bool:
@@ -450,7 +449,10 @@ async def swap_seed_task_registration(original_task_id: str, new_task: RawTask, 
 
 
 async def create_image_tournament_tasks(
-    round_data: Round, tournament_id: str, config: Config, is_final_round: bool = False,
+    round_data: Round,
+    tournament_id: str,
+    config: Config,
+    is_final_round: bool = False,
 ) -> list[str]:
     round_id = round_data.round_id
     image_models = _get_image_models(config.keypair)
@@ -479,14 +481,9 @@ async def create_image_tournament_tasks(
         training_mode = None
         if round_data.round_number == 2:
             round_two_model_type, training_mode = random.choice(t_cst.ROUND_TWO_IMAGE_TASK_SPECS)
-            logger.info(
-                f"Round 2 image tournament model type: {round_two_model_type.value} "
-                f"({training_mode.value})"
-            )
+            logger.info(f"Round 2 image tournament model type: {round_two_model_type.value} ({training_mode.value})")
             image_models = _image_models_of_type(config, round_two_model_type)
-        tasks = await _create_knockout_image_tasks(
-            round_data, tournament_id, config, image_models, training_mode=training_mode
-        )
+        tasks = await _create_knockout_image_tasks(round_data, tournament_id, config, image_models, training_mode=training_mode)
 
     return [str(task.task_id) for task in tasks]
 
@@ -579,11 +576,7 @@ async def _create_single_group_image_tasks(
     created: list[RawTask] = await _get_existing_tasks(existing_tasks, config)
     for task_index in range(existing_count, tasks_per_group):
         logger.info(f"    Group {group_index + 1} has {len(created)}/{tasks_per_group} task(s), creating 1 more")
-        task_models = (
-            _image_models_of_type(config, image_model_types[task_index])
-            if image_model_types
-            else image_models
-        )
+        task_models = _image_models_of_type(config, image_model_types[task_index]) if image_model_types else image_models
         task = await _create_single_image_task_with_retry(
             config,
             task_models,
@@ -642,12 +635,8 @@ async def _create_single_knockout_image_task(
         return await _get_existing_tasks(existing_tasks, config)
 
     logger.info(f"    Pair {pair_index + 1} has no tasks, creating {t_cst.KNOCKOUT_PAIR_TASKS}")
-    task = await _create_single_image_task_with_retry(
-        config, image_models, 0, pair_index, training_mode=training_mode
-    )
-    await _create_and_register_tournament_task(
-        task, tournament_id, round_id, config, pair_id=pair_id
-    )
+    task = await _create_single_image_task_with_retry(config, image_models, 0, pair_index, training_mode=training_mode)
+    await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
     return [task]
 
 
@@ -699,9 +688,7 @@ async def _create_task_by_type(
     70B copy during model-prep.
     """
     if task_type == TaskType.IMAGETASK:
-        return await create_synthetic_image_task(
-            config, models, max_num_prompts=max_num_prompts, training_mode=training_mode
-        )
+        return await create_synthetic_image_task(config, models, max_num_prompts=max_num_prompts, training_mode=training_mode)
     elif task_type == TaskType.INSTRUCTTEXTTASK:
         return await create_synthetic_instruct_text_task(
             config,
@@ -769,13 +756,13 @@ async def _create_and_register_tournament_task(
     if task.task_type == TaskType.IMAGETASK:
         logger.info(f"Image: {task.task_id} - Model: {task.model_id} - GPU: {gpu_req}")
     else:
-        dataset_info = f" - Dataset: {task.ds}" if hasattr(task, 'ds') and task.ds else ""
+        dataset_info = f" - Dataset: {task.ds}" if hasattr(task, "ds") and task.ds else ""
         duration_info = (
             f" - Duration: {task.hours_to_complete} hours"
             if hasattr(task, "hours_to_complete") and task.hours_to_complete
             else ""
         )
-        task_type_info = f"{task.task_type.value}: " if hasattr(task.task_type, 'value') else ""
+        task_type_info = f"{task.task_type.value}: " if hasattr(task.task_type, "value") else ""
         logger.info(f"{task_type_info}{task.task_id} - Model: {task.model_id}{dataset_info} - GPU: {gpu_req}{duration_info}")
 
 
@@ -855,9 +842,7 @@ async def _create_single_group_text_tasks(
     return created
 
 
-async def _create_probability_based_text_tasks(
-    round_data: KnockoutRound, tournament_id: str, config: Config
-) -> list[RawTask]:
+async def _create_probability_based_text_tasks(round_data: KnockoutRound, tournament_id: str, config: Config) -> list[RawTask]:
     num_tasks = len(round_data.pairs)
     models = _get_text_models(config.keypair)
     instruct_datasets = _get_instruct_text_datasets(config.keypair)
@@ -891,13 +876,9 @@ async def _create_probability_based_text_tasks(
             continue
 
         logger.info(f"    Pair {i + 1} has no tasks, creating {t_cst.KNOCKOUT_PAIR_TASKS}")
-        task = await _create_single_probability_task(
-            config, models, instruct_datasets, dpo_datasets, instruct_prob, dpo_prob
-        )
+        task = await _create_single_probability_task(config, models, instruct_datasets, dpo_datasets, instruct_prob, dpo_prob)
 
-        await _create_and_register_tournament_task(
-            task, tournament_id, round_data.round_id, config, pair_id=pair_id
-        )
+        await _create_and_register_tournament_task(task, tournament_id, round_data.round_id, config, pair_id=pair_id)
         tasks.append(task)
     return tasks
 
@@ -948,9 +929,7 @@ async def create_new_task_of_same_type(task: RawTask, config: Config, max_num_pr
         return await create_affine_grpo_task(config)
 
     model_params_b = int(task.model_params_count / t_cst.MODEL_PARAMS_TO_BILLIONS)
-    size_cap_b = (
-        t_cst.PREFERENCE_TASK_MAX_SIZE_B if task.task_type in (TaskType.DPOTASK, TaskType.GRPOTASK) else float("inf")
-    )
+    size_cap_b = t_cst.PREFERENCE_TASK_MAX_SIZE_B if task.task_type in (TaskType.DPOTASK, TaskType.GRPOTASK) else float("inf")
 
     # Handle case where model params is 0 or very small
     if model_params_b < t_cst.DEFAULT_MODEL_MIN_SIZE_B:
@@ -1289,9 +1268,7 @@ async def _create_single_new_text_task(
             dpo_datasets,
             allow_augmentation=allow_augmentation,
         )
-        await _create_and_register_tournament_task(
-            task, tournament_id, round_id, config, pair_id=pair_id
-        )
+        await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
         return task
     except Exception as e:
         logger.error(f"Failed to create boss round {task_type.value} task: {e}", exc_info=True)
@@ -1349,10 +1326,7 @@ async def _create_new_image_boss_round_tasks(
 
     existing_task_objects = await _get_existing_tasks(existing_tasks, config)
     tasks = list(existing_task_objects)
-    filled_specs = {
-        (getattr(task, "model_type", None), getattr(task, "training_mode", None))
-        for task in existing_task_objects
-    }
+    filled_specs = {(getattr(task, "model_type", None), getattr(task, "training_mode", None)) for task in existing_task_objects}
 
     for index, (model_type, training_mode) in enumerate(specs):
         if len(tasks) >= total_tasks:
@@ -1700,6 +1674,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
         draw = quant_slot_draw(tournament_id, spec.slot)
+        await quant_shapes.check_quant_kind_fit(upstream, draw.kind)
         created = await create_chained_quant_task(
             config,
             draw.task_type,

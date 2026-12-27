@@ -322,7 +322,9 @@ def _chat_task() -> ChatRawTask:
 
 class TestSlotWiring:
     @pytest.mark.parametrize("slot", SLOTS)
-    async def test_a_seed_is_created_as_its_slot_was_drawn_and_a_redraw_agrees(self, monkeypatch, slot) -> None:
+    async def test_a_seed_is_created_as_its_slot_was_drawn_and_a_redraw_agrees(
+        self, monkeypatch, slot, quant_kind_fit_check
+    ) -> None:
         calls = []
 
         async def fake_create(config, task_type, upstream, **kwargs):
@@ -344,6 +346,7 @@ class TestSlotWiring:
             await seed_tasks.draw_compression_task(role, tournament_id, text_seed, MagicMock())
             draw = quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)] * 2
+            assert quant_kind_fit_check.await_args.args == (upstream, draw.kind)
 
     @pytest.mark.parametrize("round_number", [1, 2, 3])
     async def test_a_round_task_without_its_seed_is_what_its_seed_was(self, monkeypatch, round_number) -> None:

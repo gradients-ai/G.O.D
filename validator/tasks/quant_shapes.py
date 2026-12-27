@@ -17,13 +17,13 @@ from core.logging import get_logger
 from core.models.quant_models import QuantKind
 from core.tokenizer_utils import read_chat_template
 from validator.evaluation.quant_gguf import expected_gguf_base
+from validator.tasks.models import RawTask
 
 
 logger = get_logger(__name__)
 
-# Dense architectures vLLM loads natively (no trust_remote_code) and every kind of task can use (MLX and GGUF add checks of
-# their own: mlx_supported, gguf_supported). Each was tested on one small public model per type, kind by kind, on an H100
-# in the quant-evaluator image.
+# Dense architectures vLLM loads natively (no trust_remote_code) that every kind of task can use (MLX and GGUF add checks
+# of their own: mlx_supported, gguf_supported). The shared quant pools take these only: their models also train text tasks.
 QUANT_SUPPORTED_MODEL_TYPES = (
     "llama",
     "qwen2",
@@ -35,11 +35,16 @@ QUANT_SUPPORTED_MODEL_TYPES = (
     "olmo2",
     "granite",
     "smollm3",
-    "exaone4",
 )
-# Dense architectures only a free task can use: vLLM scores them in bf16, but a packed upload cannot pass (lfm2's
-# short_conv.conv layers are Linear layers no quantiser targets, so the every-Linear-quantised check fails).
-QUANT_FREE_ONLY_MODEL_TYPES = ("lfm2",)
+# More dense architectures a task of a named kind can use, checked for that kind alone (general slots check their drawn
+# kind). Each was tested kind by kind on one small public model, on an H100 in the quant-evaluator image. exaone4 has no
+# GGUF rule yet (gguf_supported).
+QUANT_KIND_MODEL_TYPES: dict[QuantKind, tuple[str, ...]] = {
+    QuantKind.FREE: ("exaone4",),
+    QuantKind.FIXED: ("exaone4",),
+    QuantKind.MIXED: ("exaone4",),
+    QuantKind.MLX: ("exaone4",),
+}
 # Any of these in config.json marks a mixture-of-experts model, which is not supported.
 MOE_CONFIG_KEYS = ("num_local_experts", "num_experts", "n_routed_experts", "moe_intermediate_size", "num_experts_per_tok")
 _REQUIRED_SHAPE_KEYS = ("hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads")
@@ -48,8 +53,9 @@ _REQUIRED_SHAPE_KEYS = ("hidden_size", "intermediate_size", "num_attention_heads
 MLX_UNSUPPORTED_MODEL_TYPES = ("granite",)
 
 
-def quant_kind_compatible(config: dict, kind: QuantKind, group_size: int = 128) -> str | None:
-    """None when the model's type and shapes fit a task of this kind, else why not.
+def quant_kind_compatible(config: dict, kind: QuantKind, group_size: int = 128, *, shared_pool: bool = False) -> str | None:
+    """None when the model's type and shapes fit a task of this kind, else why not. shared_pool: QUANT_SUPPORTED_MODEL_TYPES
+    only, without the kind's QUANT_KIND_MODEL_TYPES.
 
     A free upload is decoded to bf16 before scoring, so it has no packed layout and no group size: the divisibility rule
     holds only for the packed kinds. Group 128 is the largest launch group size, so divisibility by 128 covers every
@@ -59,9 +65,9 @@ def quant_kind_compatible(config: dict, kind: QuantKind, group_size: int = 128) 
     if "auto_map" in config:
         return "requires remote code (auto_map)"
     model_type = config.get("model_type")
-    if model_type not in QUANT_SUPPORTED_MODEL_TYPES:
-        if kind != QuantKind.FREE or model_type not in QUANT_FREE_ONLY_MODEL_TYPES:
-            return f"model_type {model_type!r} is not supported for {kind.value} tasks"
+    kind_types = () if shared_pool else QUANT_KIND_MODEL_TYPES.get(kind, ())
+    if model_type not in QUANT_SUPPORTED_MODEL_TYPES and model_type not in kind_types:
+        return f"model_type {model_type!r} is not supported for {kind.value} tasks"
     moe_keys = [key for key in MOE_CONFIG_KEYS if key in config]
     if moe_keys:
         return f"mixture-of-experts config keys {moe_keys}"
@@ -87,7 +93,7 @@ def quant_compatible(config: dict, group_size: int = 128) -> str | None:
     """None when the model fits every launch format of the free, fixed and mixed kinds, else why not: the check of the
     shared quant pools, whose tasks may draw any of those kinds."""
     for kind in (QuantKind.FIXED, QuantKind.MIXED, QuantKind.FREE):
-        reason = quant_kind_compatible(config, kind, group_size)
+        reason = quant_kind_compatible(config, kind, group_size, shared_pool=True)
         if reason:
             return reason
     return None
@@ -208,15 +214,17 @@ async def filter_has_chat_template(
             logger.info(f"Skipping {model_id} for a chat quant task: its tokenizer has no chat template")
 
 
-async def refuse_unsupported_quant_kind(model_id: str, kind: QuantKind, token: str | None = HUGGINGFACE_TOKEN) -> None:
-    """Raise ValueError when a task of this kind cannot use the model (quant_kind_supported): every entry of such a task
-    would fail its evaluation. A config.json that cannot be read is let through with a warning, as the pools already
-    checked it once and a hub hiccup must not refuse a task."""
+async def check_quant_kind_fit(model_task: RawTask, kind: QuantKind, token: str | None = HUGGINGFACE_TOKEN) -> str | None:
+    """Why a task of this kind cannot use the model of model_task (quant_kind_supported), logged as an error; None when it
+    can or when config.json cannot be read. For a chained compression task, whose model was drawn before its kind: the
+    task is still created, as its kind and model are fixed by the tournament draw, and the log names the mismatch."""
+    model_id = model_task.model_id
     try:
         config = await _download_config(model_id, token)
     except Exception as e:
         logger.warning(f"Could not read {QUANT_MODEL_CONFIG_FILENAME} of {model_id} to check it for a {kind.value} task: {e}")
-        return
+        return None
     reason = quant_kind_supported(config, kind)
     if reason:
-        raise ValueError(f"a {kind.value} compression task cannot use {model_id}: {reason}")
+        logger.error(f"A {kind.value} compression task on {model_id} (from task {model_task.task_id}) cannot pass: {reason}")
+    return reason
