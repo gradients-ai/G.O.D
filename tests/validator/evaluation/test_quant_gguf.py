@@ -61,6 +61,7 @@ N_LAYER, N_EMBD, N_FF, N_VOCAB, N_HEAD, N_HEAD_KV = 8, 256, 512, 512, 4, 2
 ARCH = "llama"
 MODEL = GgufModelShape(architecture=ARCH, n_layer=N_LAYER, n_head=N_HEAD, n_head_kv=N_HEAD_KV)
 BASE_CONFIG = {
+    "architectures": ["LlamaForCausalLM"],
     "num_hidden_layers": N_LAYER,
     "hidden_size": N_EMBD,
     "intermediate_size": N_FF,
@@ -444,13 +445,16 @@ class TestLayoutCheck:
     def test_no_architecture_fails(self) -> None:
         assert _failure(_metadata(**{"general.architecture": None}), _honest_tensors()) == "structural: no general.architecture"
 
-    @pytest.mark.parametrize("architecture", sorted(quant_gguf.SPECIAL_ARCHITECTURES))
-    def test_an_architecture_llama_quantize_treats_specially_is_not_supported(self, architecture) -> None:
+    def test_no_supported_architecture_is_one_llama_quantize_treats_specially(self) -> None:
+        assert not set(quant_gguf.GGUF_ARCHITECTURES.values()) & quant_gguf.SPECIAL_ARCHITECTURES
+
+    @pytest.mark.parametrize("architecture", ["qwen3", "gemma2", "falcon", "xing4_0"])
+    def test_an_architecture_other_than_the_input_models_fails(self, architecture) -> None:
         metadata = {key.replace(f"{ARCH}.", f"{architecture}."): value for key, value in _metadata().items()}
         metadata["general.architecture"] = architecture
 
-        assert (
-            _failure(metadata, _honest_tensors()) == f"structural: architecture '{architecture}' is not supported for GGUF tasks"
+        assert _failure(metadata, _honest_tensors()) == (
+            f"structural: general.architecture is '{architecture}', a conversion of the input model is 'llama'"
         )
 
     def test_experts_fail(self) -> None:
@@ -513,6 +517,127 @@ class TestBase:
         with pytest.raises(ValueError, match="experts"):
             expected_gguf_base({**BASE_CONFIG, key: 8}, 1000)
         assert expected_gguf_base({**BASE_CONFIG, key: 1}, 1000).n_layer == N_LAYER
+
+
+def _base(**config) -> quant_gguf.GgufBase:
+    return expected_gguf_base({**BASE_CONFIG, **config}, int(BASE_BF16_BYTES))
+
+
+def _as_architecture(metadata: dict, architecture: str) -> dict:
+    renamed = {key.replace(f"{ARCH}.", f"{architecture}."): value for key, value in metadata.items()}
+    renamed["general.architecture"] = architecture
+    return renamed
+
+
+class TestTheInputModelsConversion:
+    def test_a_metadata_key_a_conversion_does_not_write_fails(self) -> None:
+        failure = _failure(_metadata(**{f"{ARCH}.attention.causal": False}), _honest_tensors())
+
+        assert failure == "structural: metadata key 'llama.attention.causal' is not one a conversion of the input model writes"
+
+    def test_a_key_outside_the_known_prefixes_fails(self) -> None:
+        failure = _failure(_metadata(**{"custom.scale": 2.0}), _honest_tensors())
+
+        assert failure is not None and "metadata key 'custom.scale' is outside" in failure
+
+    def test_a_stated_value_must_be_the_input_models(self) -> None:
+        base = _base(rope_theta=500000.0, rms_norm_eps=1e-5)
+        stated = {f"{ARCH}.rope.freq_base": 500000.0, f"{ARCH}.attention.layer_norm_rms_epsilon": 1e-5}
+
+        assert _failure(_metadata(**stated), _honest_tensors(), base=base) is None
+        failure = _failure(_metadata(**{**stated, f"{ARCH}.rope.freq_base": 10000.0}), _honest_tensors(), base=base)
+        assert failure == "structural: llama.rope.freq_base is 10000.0, the input model's is 500000.0"
+
+    def test_a_float_is_compared_at_float32_precision(self) -> None:
+        # The header stores the epsilon as float32, so it reads back as 9.999999747e-06.
+        base = _base(rms_norm_eps=1e-5)
+        data = gguf_file_bytes(_metadata(**{f"{ARCH}.attention.layer_norm_rms_epsilon": 1e-5}), _honest_tensors())
+        header = _parse(data)
+
+        assert header.metadata[f"{ARCH}.attention.layer_norm_rms_epsilon"] != 1e-5
+        assert gguf_layout_failure(header, len(data), base, SPEC) is None
+
+    def test_rope_scaling_needs_a_linear_scaled_input_model(self) -> None:
+        scaling = {f"{ARCH}.rope.scaling.type": "linear", f"{ARCH}.rope.scaling.factor": 4.0}
+        linear = _base(rope_scaling={"type": "linear", "factor": 4.0})
+
+        assert _failure(_metadata(**scaling), _honest_tensors(), base=linear) is None
+        assert _failure(_metadata(**scaling), _honest_tensors()) == (
+            "structural: llama.rope.scaling.type is set; the input model has no such rope scaling"
+        )
+        failure = _failure(_metadata(**{**scaling, f"{ARCH}.rope.scaling.factor": 8.0}), _honest_tensors(), base=linear)
+        assert failure == "structural: llama.rope.scaling.factor is 8.0, the input model's is 4.0"
+
+    def test_a_gemma2_file_must_state_its_sliding_window_and_softcaps(self) -> None:
+        base = _base(
+            architectures=["Gemma2ForCausalLM"], sliding_window=4096, attn_logit_softcapping=50.0, final_logit_softcapping=30.0
+        )
+        stated = {
+            "gemma2.attention.sliding_window": 4096,
+            "gemma2.attn_logit_softcapping": 50.0,
+            "gemma2.final_logit_softcapping": 30.0,
+        }
+        metadata = _as_architecture(_metadata(), "gemma2")
+
+        assert _failure({**metadata, **stated}, _honest_tensors(), base=base) is None
+        missing = {key: value for key, value in stated.items() if key != "gemma2.final_logit_softcapping"}
+        assert _failure({**metadata, **missing}, _honest_tensors(), base=base) == (
+            "structural: metadata ['gemma2.final_logit_softcapping'] missing; the input model sets them"
+        )
+
+    def test_a_float_tensor_the_architecture_does_not_have_fails(self) -> None:
+        tensors = [*_honest_tensors(), ("blk.0.attn_q.bias", [N_EMBD], "F32")]
+
+        failure = _failure(_metadata(), tensors)
+
+        assert failure is not None and "blk.0.attn_q.bias is not a tensor of a llama conversion of the input model" in failure
+
+    def test_qwen2_keeps_its_attention_biases(self) -> None:
+        base = _base(architectures=["Qwen2ForCausalLM"])
+        tensors = [*_honest_tensors(), *((f"blk.{i}.attn_{p}.bias", [N_EMBD], "F32") for i in range(N_LAYER) for p in "qkv")]
+
+        assert _failure(_as_architecture(_metadata(), "qwen2"), tensors, base=base) is None
+
+    def test_rope_freqs_only_with_llama3_rope_scaling(self) -> None:
+        tensors = [*_honest_tensors(), ("rope_freqs.weight", [N_EMBD // N_HEAD // 2], "F32")]
+        llama3 = _base(rope_scaling={"rope_type": "llama3", "factor": 32.0})
+
+        assert _failure(_metadata(), tensors, base=llama3) is None
+        failure = _failure(_metadata(), tensors)
+        assert failure is not None and "rope_freqs.weight is not a tensor of a llama conversion" in failure
+
+    @pytest.mark.parametrize("tied", [False, True])
+    def test_the_output_weight_matches_tie_word_embeddings(self, tied) -> None:
+        base = _base(tie_word_embeddings=tied)
+
+        assert _failure(_metadata(), _honest_tensors(tied=tied), base=base) is None
+        failure = _failure(_metadata(), _honest_tensors(tied=not tied), base=base)
+        assert failure is not None and f"output.weight is {'present' if tied else 'missing'}" in failure
+
+
+class TestWhichBasesAreSupported:
+    @pytest.mark.parametrize(
+        "hf_architecture, architecture",
+        sorted(quant_gguf.GGUF_ARCHITECTURES.items()),
+    )
+    def test_each_supported_architecture_maps_to_its_conversion(self, hf_architecture, architecture) -> None:
+        assert _base(architectures=[hf_architecture]).architecture == architecture
+
+    @pytest.mark.parametrize("architectures", [None, [], ["FalconForCausalLM"], ["LlamaForCausalLM", "Qwen3ForCausalLM"]])
+    def test_another_architecture_is_unsupported(self, architectures) -> None:
+        with pytest.raises(ValueError, match="architectures"):
+            _base(architectures=architectures)
+
+    @pytest.mark.parametrize("key", ["attention_bias", "mlp_bias"])
+    def test_a_base_with_biases_is_unsupported(self, key) -> None:
+        with pytest.raises(ValueError, match=key):
+            _base(**{key: True})
+        assert _base(**{key: False}).architecture == "llama"
+
+    @pytest.mark.parametrize("rope_type", ["yarn", "dynamic", "longrope"])
+    def test_an_unknown_rope_scaling_is_unsupported(self, rope_type) -> None:
+        with pytest.raises(ValueError, match="rope_scaling"):
+            _base(rope_scaling={"rope_type": rope_type, "factor": 4.0})
 
 
 # ---- Reading from the hub ----
@@ -945,6 +1070,30 @@ class TestEngine:
         rng = np.random.default_rng(19)
         reference = _log_softmax(rng.normal(size=(4, 11)).astype(np.float32))
         assert first[1:] == pytest.approx([reference[0, 5], reference[1, 6], reference[2, 7]], abs=1e-12)
+
+    def _failing_eval(self, fake_llama_cpp, engine, *log_lines: bytes) -> None:
+        def failing(tokens) -> None:
+            for line in log_lines:
+                fake_llama_cpp.log(2, line, None)
+            raise RuntimeError("llama_decode returned -3")
+
+        _FakeLlama.instances[0].eval = failing
+
+    def test_a_gpu_fault_while_evaluating_a_row_is_not_the_miners(self, fake_llama_cpp) -> None:
+        engine = quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        self._failing_eval(fake_llama_cpp, engine, b"CUDA error: an illegal memory access was encountered\n")
+
+        with pytest.raises(LlamaCppGpuFault, match="illegal memory access") as raised:
+            engine.prompt_logprobs([1, 5, 6])
+        assert is_infra_error(raised.value)
+
+    def test_any_other_failed_row_is_a_scoring_error_not_a_retry(self, fake_llama_cpp) -> None:
+        engine = quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        self._failing_eval(fake_llama_cpp, engine, b"llama_decode: failed to decode, ret = -3\n")
+
+        with pytest.raises(QuantScoringError, match="llama_decode returned -3") as raised:
+            engine.prompt_logprobs([1, 5, 6])
+        assert not is_infra_error(raised.value) and not isinstance(raised.value, LlamaCppGpuFault)
 
     def test_it_scores_like_any_engine(self, fake_llama_cpp) -> None:
         engine = quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)

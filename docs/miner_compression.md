@@ -461,7 +461,7 @@ This is `--quant-spec` for `gguf-Q4_K_M`:
 
 **The file type fixes every tensor's type.** llama.cpp does not store a file type at one width: `Q4_K_M` keeps most weights `Q4_K` and gives some attention and feed-forward tensors `Q6_K`, and each file type has its own such rule. The task holds every tensor to the type `llama-quantize` gives it for the task's file type:
 
-- at the llama.cpp commit in [`QUANT_LLAMA_CPP_COMMIT`](../validator/evaluation/constants.py), which is also the build that scores you;
+- at the llama.cpp commit in [`QUANT_LLAMA_CPP_COMMIT`](../validator/evaluation/constants.py), which is also the build that scores you. Older builds visit the layers in name order (`blk.10` before `blk.2`), so they give a few `attn_v` and `ffn_down` tensors other types, and such a file fails;
 - run with an importance matrix. This matters for `IQ3_XXS` and `IQ4_XS` only, where the layout without one spends more bits on some tensors;
 - with no `--tensor-type`, `--output-tensor-type`, `--token-embedding-type`, `--pure` or `--keep-split` options.
 
@@ -471,6 +471,9 @@ A tensor with more bits than that, fewer bits, or left float is a [scored fail](
 
 - GGUF version 3, little-endian, one file (not split), `general.file_type` set to the task's file type.
 - The model's sizes in the metadata are the input model's: block count, embedding length, feed-forward length, head counts, and a token list as long as its vocabulary. `token_embd.weight` has the input model's shape.
+- `general.architecture` is what `convert_hf_to_gguf.py` makes of the input model: `llama` (Llama, Mistral), `qwen2`, `qwen3`, `gemma2` or `gemma3`. Other input models, and ones with experts, biases a plain decoder of their architecture does not have, or a rope scaling other than linear or llama3, are not given GGUF tasks.
+- Metadata keys are only `general.`, `tokenizer.`, `quantize.`, `split.` and the `<architecture>.` keys a conversion writes. A value the input model's `config.json` fixes (rope base, norm epsilon, head size, sliding window, softcaps, rope scaling) must be the input model's; Gemma files must state their sliding window (and, for `gemma2`, both softcaps).
+- Only the tensors a conversion of the input model has: no extra biases or norms, `rope_freqs.weight` only with llama3 rope scaling, and `output.weight` present exactly when the input model does not tie its output to its embeddings.
 - Nothing after the last tensor, and no larger than a file of this type can need.
 - A header of at most 64 MiB.
 

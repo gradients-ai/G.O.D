@@ -21,6 +21,7 @@ huggingface_hub + pydantic only; no torch, no gguf package.
 """
 
 import asyncio
+import math
 import re
 import struct
 from collections.abc import Callable
@@ -194,6 +195,71 @@ _NEVER_QUANTISED_FRAGMENTS = (
 _NEVER_QUANTISED_NAMES = frozenset({"position_embd.weight", "token_types.weight"})
 _NEVER_QUANTISED_PREFIXES = ("a.conv1d.", "a.gen.wav.quant.")
 _LAYER_NAME = re.compile(r"blk\.(\d+)\.")
+
+
+# The architectures a GGUF task's base may have (config.json architectures) and the llama.cpp architecture its
+# conversion (convert_hf_to_gguf at QUANT_LLAMA_CPP_COMMIT) is: a file of any other architecture is a scored fail.
+GGUF_ARCHITECTURES: dict[str, str] = {
+    "LlamaForCausalLM": "llama",
+    "MistralForCausalLM": "llama",
+    "Qwen2ForCausalLM": "qwen2",
+    "Qwen3ForCausalLM": "qwen3",
+    "Gemma2ForCausalLM": "gemma2",
+    "Gemma3ForCausalLM": "gemma3",
+}
+# The keys under "<architecture>." a conversion of a supported base writes. Any other (attention.causal, logit_scale,
+# embedding_scale, ...) changes how llama.cpp runs the model and is a scored fail.
+GGUF_ALLOWED_HPARAMS = frozenset(
+    {
+        "context_length",
+        "embedding_length",
+        "block_count",
+        "feed_forward_length",
+        "vocab_size",
+        "expert_count",
+        "attention.head_count",
+        "attention.head_count_kv",
+        "attention.key_length",
+        "attention.value_length",
+        "attention.layer_norm_rms_epsilon",
+        "attention.sliding_window",
+        "attn_logit_softcapping",
+        "final_logit_softcapping",
+        "rope.dimension_count",
+        "rope.freq_base",
+        "rope.scaling.type",
+        "rope.scaling.factor",
+    }
+)
+# config.json key -> "<architecture>." key, as the converter maps them.
+_CONFIG_HPARAMS: tuple[tuple[str, str], ...] = (
+    ("max_position_embeddings", "context_length"),
+    ("vocab_size", "vocab_size"),
+    ("rms_norm_eps", "attention.layer_norm_rms_epsilon"),
+    ("rope_theta", "rope.freq_base"),
+    ("sliding_window", "attention.sliding_window"),
+    ("attn_logit_softcapping", "attn_logit_softcapping"),
+    ("final_logit_softcapping", "final_logit_softcapping"),
+)
+# Keys that change the model when left out (llama.cpp would fall back to its own default): a file must state them.
+GGUF_REQUIRED_HPARAMS: dict[str, frozenset[str]] = {
+    "gemma2": frozenset({"attention.sliding_window", "attn_logit_softcapping", "final_logit_softcapping"}),
+    "gemma3": frozenset({"attention.sliding_window"}),
+}
+GGUF_OTHER_KEY_PREFIXES = ("general.", "tokenizer.", "quantize.", "split.")
+ROPE_FREQS = "rope_freqs.weight"
+# The tensors a conversion of each architecture keeps float (blk.N. = every layer). rope_freqs.weight is added for a
+# base with llama3 rope scaling.
+_BLOCK_NORMS = frozenset({"output_norm.weight", "blk.N.attn_norm.weight", "blk.N.ffn_norm.weight"})
+_QK_NORMS = frozenset({"blk.N.attn_q_norm.weight", "blk.N.attn_k_norm.weight"})
+_POST_NORMS = frozenset({"blk.N.post_attention_norm.weight", "blk.N.post_ffw_norm.weight"})
+GGUF_FLOAT_TENSORS: dict[str, frozenset[str]] = {
+    "llama": _BLOCK_NORMS,
+    "qwen2": _BLOCK_NORMS | {"blk.N.attn_q.bias", "blk.N.attn_k.bias", "blk.N.attn_v.bias"},
+    "qwen3": _BLOCK_NORMS | _QK_NORMS,
+    "gemma2": _BLOCK_NORMS | _POST_NORMS,
+    "gemma3": _BLOCK_NORMS | _QK_NORMS | _POST_NORMS,
+}
 
 
 class GgufFormatError(ValueError):
@@ -533,6 +599,13 @@ class GgufBase(BaseModel):
     n_vocab: int
     n_ff: int | None = None
     max_file_bytes: int
+    architecture: str = "llama"
+    # Metadata values under "<architecture>." that the base's config.json fixes: a file may leave a key out, but one it
+    # states must be the base's (stated_hparams); required_hparams must be stated.
+    stated_hparams: dict[str, float | int | str] = {}
+    required_hparams: frozenset[str] = frozenset()
+    float_tensors: frozenset[str] = frozenset()
+    tied_embeddings: bool | None = None
 
 
 def _config_int(config: dict, key: str) -> int:
@@ -542,24 +615,80 @@ def _config_int(config: dict, key: str) -> int:
     return value
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _base_hparams(base_config: dict, n_embd: int, n_head: int) -> dict[str, float | int | str]:
+    """The "<architecture>." metadata values the base's config.json fixes (the converter's own mapping), where it has
+    them."""
+    head_dim = base_config.get("head_dim")
+    head_dim = head_dim if _is_number(head_dim) else n_embd // n_head
+    hparams: dict[str, float | int | str] = {
+        "attention.key_length": head_dim,
+        "attention.value_length": head_dim,
+        "rope.dimension_count": head_dim,
+    }
+    for config_key, gguf_key in _CONFIG_HPARAMS:
+        value = base_config.get(config_key)
+        if _is_number(value):
+            hparams[gguf_key] = value
+    rope_scaling = base_config.get("rope_scaling")
+    if isinstance(rope_scaling, dict) and rope_scaling.get("rope_type", rope_scaling.get("type")) == "linear":
+        hparams["rope.scaling.type"] = "linear"
+        hparams["rope.scaling.factor"] = rope_scaling.get("factor")
+    return hparams
+
+
+def _rope_type(base_config: dict) -> str | None:
+    rope_scaling = base_config.get("rope_scaling")
+    if rope_scaling is None:
+        return None
+    if not isinstance(rope_scaling, dict):
+        raise ValueError(f"config.json rope_scaling is {rope_scaling!r}")
+    return rope_scaling.get("rope_type", rope_scaling.get("type"))
+
+
 def expected_gguf_base(base_config: dict, base_bf16_bytes: int) -> GgufBase:
     """Raises ValueError for a base a GGUF file cannot be held to: one whose config.json lacks the plain decoder fields,
-    or with experts (llama-quantize types those differently)."""
+    with experts (llama-quantize types those differently), of an architecture outside GGUF_ARCHITECTURES, with biases
+    its architecture does not always have, or with a rope scaling the check does not know."""
     for key in ("num_local_experts", "num_experts", "n_routed_experts"):
         experts = base_config.get(key)
         if isinstance(experts, int) and not isinstance(experts, bool) and experts > 1:
             raise ValueError(f"config.json {key} is {experts}: models with experts are not supported for GGUF tasks")
+    architectures = base_config.get("architectures")
+    hf_architecture = architectures[0] if isinstance(architectures, list) and len(architectures) == 1 else None
+    if hf_architecture not in GGUF_ARCHITECTURES:
+        raise ValueError(f"config.json architectures {architectures!r} is not supported for GGUF tasks")
+    architecture = GGUF_ARCHITECTURES[hf_architecture]
+    for key in ("attention_bias", "mlp_bias"):
+        if base_config.get(key) is True:
+            raise ValueError(f"config.json {key} is true: not supported for GGUF tasks")
+    rope_type = _rope_type(base_config)
+    if rope_type not in (None, "default", "linear", "llama3"):
+        raise ValueError(f"config.json rope_scaling type {rope_type!r} is not supported for GGUF tasks")
     n_head = _config_int(base_config, "num_attention_heads")
     n_head_kv = base_config.get("num_key_value_heads")
     n_ff = base_config.get("intermediate_size")
+    n_embd = _config_int(base_config, "hidden_size")
+    float_tensors = set(GGUF_FLOAT_TENSORS[architecture])
+    if rope_type == "llama3":
+        float_tensors.add(ROPE_FREQS)
+    tied = base_config.get("tie_word_embeddings")
     return GgufBase(
         n_layer=_config_int(base_config, "num_hidden_layers"),
-        n_embd=_config_int(base_config, "hidden_size"),
+        n_embd=n_embd,
         n_head=n_head,
         n_head_kv=n_head if n_head_kv is None else _config_int(base_config, "num_key_value_heads"),
         n_vocab=_config_int(base_config, "vocab_size"),
         n_ff=n_ff if isinstance(n_ff, int) and not isinstance(n_ff, bool) else None,
         max_file_bytes=int(base_bf16_bytes * vcst.QUANT_GGUF_UPLOAD_BYTES_HEADROOM) + vcst.QUANT_GGUF_UPLOAD_BYTES_SLACK,
+        architecture=architecture,
+        stated_hparams=_base_hparams(base_config, n_embd, n_head),
+        required_hparams=GGUF_REQUIRED_HPARAMS.get(architecture, frozenset()),
+        float_tensors=frozenset(float_tensors),
+        tied_embeddings=tied if isinstance(tied, bool) else None,
     )
 
 
@@ -590,12 +719,40 @@ def gguf_file_bytes(header: GgufHeader) -> int | None:
     return end
 
 
+def _same_value(stated: object, expected: float | int | str) -> bool:
+    if isinstance(expected, str) or not _is_number(stated):
+        return stated == expected
+    # Floats are stored as float32: equal to the config's value within float32 precision.
+    return math.isclose(float(stated), float(expected), rel_tol=1e-6, abs_tol=0.0)
+
+
+def _hparam_failure(header: GgufHeader, base: GgufBase) -> str | None:
+    prefix = f"{base.architecture}."
+    for key, value in header.metadata.items():
+        if key.startswith(prefix):
+            name = key[len(prefix) :]
+            if name not in GGUF_ALLOWED_HPARAMS:
+                return f"metadata key {key[:80]!r} is not one a conversion of the input model writes"
+            if name in base.stated_hparams and not _same_value(value, base.stated_hparams[name]):
+                return f"{key} is {str(value)[:40]}, the input model's is {base.stated_hparams[name]}"
+            if name.startswith("rope.scaling.") and name not in base.stated_hparams:
+                return f"{key} is set; the input model has no such rope scaling"
+        elif not key.startswith(GGUF_OTHER_KEY_PREFIXES):
+            return f"metadata key {key[:80]!r} is outside general., tokenizer., quantize., split. and {prefix}"
+    missing = sorted(
+        name for name in base.required_hparams if name in base.stated_hparams and prefix + name not in header.metadata
+    )
+    if missing:
+        return f"metadata {[prefix + name for name in missing]} missing; the input model sets them"
+    return None
+
+
 def _metadata_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> str | None:
     architecture = header.metadata.get(KEY_ARCHITECTURE)
     if not isinstance(architecture, str) or not architecture:
         return f"no {KEY_ARCHITECTURE}"
-    if architecture in SPECIAL_ARCHITECTURES:
-        return f"architecture {architecture!r} is not supported for GGUF tasks"
+    if architecture != base.architecture:
+        return f"{KEY_ARCHITECTURE} is {architecture[:40]!r}, a conversion of the input model is {base.architecture!r}"
     file_type = _metadata_int(header, KEY_FILE_TYPE)
     if file_type != GGUF_FILE_TYPE_IDS[spec.file_type]:
         return f"{KEY_FILE_TYPE} is {file_type}, {spec.file_type} is {GGUF_FILE_TYPE_IDS[spec.file_type]}"
@@ -618,7 +775,18 @@ def _metadata_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -
     n_tokens = header.array_lengths.get(KEY_TOKENS)
     if n_tokens != base.n_vocab:
         return f"{KEY_TOKENS} holds {n_tokens} tokens, the input model's vocabulary is {base.n_vocab}"
-    return None
+    return _hparam_failure(header, base)
+
+
+def _known_float_tensor(name: str, base: GgufBase) -> bool:
+    """Whether a tensor llama-quantize leaves float is one a conversion of the base has: an optional tensor llama.cpp
+    would load and use (a bias, an extra norm) is not allowed in unless the base's architecture always has it."""
+    if name in (TOKEN_EMBD, OUTPUT_WEIGHT):
+        return True
+    match = _LAYER_NAME.match(name)
+    if match is None:
+        return name in base.float_tensors
+    return int(match.group(1)) < base.n_layer and f"blk.N.{name[match.end() :]}" in base.float_tensors
 
 
 def _tensor_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> str | None:
@@ -641,6 +809,13 @@ def _tensor_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> 
                 problems.append(f"{tensor.name} is {stored}, {spec.file_type} stores it {expected[tensor.name]}")
         elif stored not in FLOAT_TYPES:
             problems.append(f"{tensor.name} is {stored}, llama-quantize leaves it float")
+        elif not _known_float_tensor(tensor.name, base):
+            problems.append(f"{tensor.name} is not a tensor of a {base.architecture} conversion of the input model")
+    if base.tied_embeddings is not None and (OUTPUT_WEIGHT in by_name) == base.tied_embeddings:
+        problems.append(
+            f"{OUTPUT_WEIGHT} is {'present' if OUTPUT_WEIGHT in by_name else 'missing'}; the input model "
+            f"{'ties' if base.tied_embeddings else 'does not tie'} its output to its embeddings"
+        )
     if not problems:
         return None
     shown = "; ".join(problems[:MAX_REPORTED_NAMES])
