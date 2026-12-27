@@ -17,6 +17,7 @@ import pytest
 
 import validator.db.constants as db_cst
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantKind
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from tests.validator.tournament.test_quant_text_linkage import QUANT_TID
@@ -73,8 +74,11 @@ class GeneralWorld(QuantWorld):
         super().__init__(env, monkeypatch)
         self.general: list = []
         self.incompatible: set[str] = set()
+        self.no_gguf: set[str] = set()
+        self.gguf_checked: list[str] = []
         monkeypatch.setattr(quant_general, "create_general_quant_task", self._general)
         monkeypatch.setattr(quant_general, "filter_quant_compatible", self._compatible)
+        monkeypatch.setattr(quant_general, "filter_gguf_supported", self._gguf_supported)
 
     async def _general(
         self, config, task_type, *, model_id, ds, quant_format, boss, tournament_id, nats_budget=None, model_params_count=0
@@ -95,6 +99,12 @@ class GeneralWorld(QuantWorld):
     async def _compatible(self, models):
         async for model_id in models:
             if model_id not in self.incompatible:
+                yield model_id
+
+    async def _gguf_supported(self, models):
+        async for model_id in models:
+            self.gguf_checked.append(model_id)
+            if model_id not in self.no_gguf:
                 yield model_id
 
     def unbind(self) -> None:
@@ -170,6 +180,31 @@ class TestModels:
         gw.incompatible.add(first)
 
         assert await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2) == second
+
+    @staticmethod
+    def _r2_draws(monkeypatch, kind: QuantKind) -> None:
+        real = quant_kind_draw.quant_slot_draw
+        donor = next(f"tourn_{i}" for i in range(2000) if real(f"tourn_{i}", QuantSourceSlot.R2).kind == kind)
+
+        def draw(tournament_id, slot):
+            return real(donor if slot == QuantSourceSlot.R2 else tournament_id, slot)
+
+        monkeypatch.setattr(quant_general, "quant_slot_draw", draw)
+
+    async def test_a_gguf_slot_skips_a_model_gguf_cannot_check_for_the_next_in_order(self, gw, monkeypatch):
+        self._r2_draws(monkeypatch, QuantKind.GGUF)
+        first, second = quant_general.general_model_candidates(QUANT_TID, QuantSourceSlot.R2)[:2]
+        gw.no_gguf.add(first)
+
+        assert await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2) == second
+
+    async def test_a_slot_of_another_kind_never_runs_the_gguf_check(self, gw, monkeypatch):
+        self._r2_draws(monkeypatch, QuantKind.FIXED)
+        first = quant_general.general_model_candidates(QUANT_TID, QuantSourceSlot.R2)[0]
+        gw.no_gguf.add(first)
+
+        assert await quant_general.draw_general_model(QUANT_TID, QuantSourceSlot.R2) == first
+        assert gw.gguf_checked == []
 
     async def test_no_model_passing_the_shape_check_is_an_error(self, gw):
         gw.incompatible.update(t_cst.GENERAL_QUANT_MODELS)

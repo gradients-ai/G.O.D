@@ -15,6 +15,7 @@ from core.constants.credentials import HUGGINGFACE_TOKEN
 from core.constants.quant import QUANT_MODEL_CONFIG_FILENAME
 from core.logging import get_logger
 from core.tokenizer_utils import read_chat_template
+from validator.evaluation.quant_gguf import expected_gguf_base
 
 
 logger = get_logger(__name__)
@@ -90,6 +91,33 @@ async def filter_quant_compatible(
         reason = quant_compatible(config)
         if reason:
             logger.info(f"Skipping {model_id} for quant: {reason}")
+            continue
+        yield model_id
+
+
+def gguf_supported(config: dict) -> str | None:
+    """None when a GGUF file can be held to the model (expected_gguf_base accepts its config.json), else why not."""
+    try:
+        expected_gguf_base(config, 1)
+    except (ValueError, TypeError, KeyError) as e:
+        return str(e) or type(e).__name__
+    return None
+
+
+async def filter_gguf_supported(
+    models: AsyncGenerator[str, None], token: str | None = HUGGINGFACE_TOKEN
+) -> AsyncGenerator[str, None]:
+    """Yield only the model ids a GGUF task can use (gguf_supported); skip (and log) the rest. For the input model of a
+    slot that drew GGUF: on any other base every repo of the task would be an evaluation error."""
+    async for model_id in models:
+        try:
+            config = await _download_config(model_id, token)
+        except Exception as e:
+            logger.warning(f"Skipping {model_id} for a GGUF task: could not read {QUANT_MODEL_CONFIG_FILENAME}: {e}")
+            continue
+        reason = gguf_supported(config)
+        if reason:
+            logger.info(f"Skipping {model_id} for a GGUF task: {reason}")
             continue
         yield model_id
 

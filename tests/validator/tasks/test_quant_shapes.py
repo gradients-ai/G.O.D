@@ -154,3 +154,45 @@ def test_format_draw_is_seeded_and_from_the_launch_set():
     first = draw_quant_format(random.Random(1))
     assert first == draw_quant_format(random.Random(1))
     assert first in LAUNCH_QUANT_FORMATS
+
+
+def _gguf_config(architecture: str, model_type: str, **overrides) -> dict:
+    return _qwen2_1_5b(architectures=[architecture], model_type=model_type, num_hidden_layers=28, vocab_size=151936, **overrides)
+
+
+def test_gguf_supported_takes_the_gguf_architectures_and_names_why_not_for_the_rest():
+    assert quant_shapes.gguf_supported(_gguf_config("Qwen2ForCausalLM", "qwen2")) is None
+    assert quant_shapes.gguf_supported(_gguf_config("LlamaForCausalLM", "llama")) is None
+    for architecture, model_type in (
+        ("GraniteForCausalLM", "granite"),
+        ("SmolLM3ForCausalLM", "smollm3"),
+        ("Olmo2ForCausalLM", "olmo2"),
+        ("Phi3ForCausalLM", "phi3"),
+    ):
+        assert "not supported for GGUF" in quant_shapes.gguf_supported(_gguf_config(architecture, model_type))
+    assert quant_shapes.gguf_supported(_gguf_config("Qwen2ForCausalLM", "qwen2", attention_bias=True)) is not None
+    assert quant_shapes.gguf_supported({"architectures": ["Qwen2ForCausalLM"]}) is not None
+
+
+async def test_the_gguf_filter_skips_unsupported_and_unreadable_models(monkeypatch, tmp_path):
+    configs = {
+        "org/qwen": _gguf_config("Qwen2ForCausalLM", "qwen2"),
+        "org/granite": _gguf_config("GraniteForCausalLM", "granite"),
+        "org/llama": _gguf_config("LlamaForCausalLM", "llama"),
+    }
+
+    def fake_download(model_id, filename, token=None):
+        if model_id == "org/gone":
+            raise OSError("404")
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+
+    async def models():
+        for model_id in ("org/qwen", "org/granite", "org/gone", "org/llama"):
+            yield model_id
+
+    assert [model_id async for model_id in quant_shapes.filter_gguf_supported(models())] == ["org/qwen", "org/llama"]
+    assert inspect.signature(quant_shapes.filter_gguf_supported).parameters["token"].default is credentials.HUGGINGFACE_TOKEN

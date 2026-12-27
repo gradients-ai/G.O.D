@@ -18,10 +18,12 @@ from collections.abc import AsyncGenerator
 from uuid import UUID
 
 from core.logging import get_logger
+from core.models.quant_models import QuantKind
 from validator.app.config import Config
 from validator.db.sql import quant_sources as sources_sql
 from validator.tasks import general_corpus
 from validator.tasks.models import RawTask
+from validator.tasks.quant_shapes import filter_gguf_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import create_general_quant_task
 from validator.tournament import constants as t_cst
@@ -69,9 +71,13 @@ async def _as_stream(model_ids: list[str]) -> AsyncGenerator[str, None]:
 
 
 async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
-    """The slot's model: the first of general_model_candidates that passes the quant shape check now."""
+    """The slot's model: the first of general_model_candidates that passes the quant shape check now, and the GGUF check
+    too when the slot drew GGUF."""
     candidates = general_model_candidates(tournament_id, slot)
-    async for model_id in filter_quant_compatible(_as_stream(candidates)):
+    models = filter_quant_compatible(_as_stream(candidates))
+    if quant_slot_draw(tournament_id, slot).kind == QuantKind.GGUF:
+        models = filter_gguf_supported(models)
+    async for model_id in models:
         return model_id
     raise ValueError(
         f"Tournament {tournament_id}: none of the {len(candidates)} general models of slot {slot.value} passes the quant "
