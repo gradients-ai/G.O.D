@@ -836,11 +836,10 @@ def _tensor_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> 
             problems.append(f"{tensor.name} is {stored}, llama-quantize leaves it float")
         elif not _known_float_tensor(tensor.name, base):
             problems.append(f"{tensor.name} is not a tensor of a {base.architecture} conversion of the input model")
-    if base.tied_embeddings is not None and (OUTPUT_WEIGHT in by_name) == base.tied_embeddings:
-        problems.append(
-            f"{OUTPUT_WEIGHT} is {'present' if OUTPUT_WEIGHT in by_name else 'missing'}; the input model "
-            f"{'ties' if base.tied_embeddings else 'does not tie'} its output to its embeddings"
-        )
+    # An untied input model needs output.weight. A tied one may have it either way: convert_hf_to_gguf.py writes it
+    # whenever the checkpoint stores lm_head.weight, which some tied models (Qwen3-0.6B) do.
+    if base.tied_embeddings is False and OUTPUT_WEIGHT not in by_name:
+        problems.append(f"{OUTPUT_WEIGHT} is missing; the input model does not tie its output to its embeddings")
     if not problems:
         return None
     shown = "; ".join(problems[:MAX_REPORTED_NAMES])

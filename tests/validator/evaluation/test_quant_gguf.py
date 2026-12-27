@@ -645,13 +645,20 @@ class TestTheInputModelsConversion:
         failure = _failure(_metadata(), tensors)
         assert failure is not None and "rope_freqs.weight is not a tensor of a llama conversion" in failure
 
-    @pytest.mark.parametrize("tied", [False, True])
-    def test_the_output_weight_matches_tie_word_embeddings(self, tied) -> None:
-        base = _base(tie_word_embeddings=tied)
+    def test_an_untied_input_model_needs_its_output_weight(self) -> None:
+        base = _base(tie_word_embeddings=False)
 
-        assert _failure(_metadata(), _honest_tensors(tied=tied), base=base) is None
-        failure = _failure(_metadata(), _honest_tensors(tied=not tied), base=base)
-        assert failure is not None and f"output.weight is {'present' if tied else 'missing'}" in failure
+        assert _failure(_metadata(), _honest_tensors(tied=False), base=base) is None
+        failure = _failure(_metadata(), _honest_tensors(tied=True), base=base)
+        assert failure is not None and "output.weight is missing" in failure
+
+    @pytest.mark.parametrize("has_output", [False, True])
+    def test_a_tied_input_model_takes_a_file_with_or_without_output_weight(self, has_output) -> None:
+        # convert_hf_to_gguf.py writes output.weight whenever the checkpoint stores lm_head.weight, tied or not
+        # (Qwen3-0.6B does); the type rule then types both as an untied file.
+        base = _base(tie_word_embeddings=True)
+
+        assert _failure(_metadata(), _honest_tensors(tied=not has_output), base=base) is None
 
 
 class TestWhichBasesAreSupported:
