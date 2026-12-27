@@ -20,6 +20,7 @@ import collections
 import ctypes
 import logging
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -176,9 +177,20 @@ def llama_log_tail() -> str:
     return "".join(_LLAMA_LOG)[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :].strip()
 
 
-def gpu_fault_in(log: str) -> bool:
-    lowered = log.lower()
-    return any(marker in lowered for marker in vcst.QUANT_LLAMACPP_GPU_FAULT_MARKERS)
+def gpu_fault_logged() -> bool:
+    """Whether llama.cpp logged a GPU fault since the log was last cleared: a whole message from the CUDA backend or an
+    allocator (vcst.QUANT_LLAMACPP_GPU_LOG_PREFIXES) naming one, or the load error of a GPU buffer. Each message is
+    judged whole, so text from the file (a metadata value, an error quoting one) can never make a failure ours."""
+    return any(_gpu_fault_message(fragment) for fragment in _LLAMA_LOG)
+
+
+def _gpu_fault_message(fragment: str) -> bool:
+    message = fragment.strip().lower()
+    if re.fullmatch(vcst.QUANT_LLAMACPP_GPU_LOAD_ERROR, message):
+        return True
+    return message.startswith(vcst.QUANT_LLAMACPP_GPU_LOG_PREFIXES) and any(
+        marker in message for marker in vcst.QUANT_LLAMACPP_GPU_FAULT_MARKERS
+    )
 
 
 class LlamaCppPromptLogprobEngine:
@@ -203,7 +215,7 @@ class LlamaCppPromptLogprobEngine:
             )
         except Exception as e:
             log = llama_log_tail()
-            if gpu_fault_in(log):
+            if gpu_fault_logged():
                 raise LlamaCppGpuFault(f"llama.cpp hit a GPU fault loading {model_path}: {log}") from e
             raise ValueError(f"{e}; llama.cpp log: {log or '(empty)'}") from e
 
@@ -219,7 +231,7 @@ class LlamaCppPromptLogprobEngine:
         except Exception as e:
             # The file loaded, so a failed decode is the file's, unless llama.cpp's log shows the GPU at fault.
             log = llama_log_tail()
-            if gpu_fault_in(log):
+            if gpu_fault_logged():
                 raise LlamaCppGpuFault(f"llama.cpp hit a GPU fault evaluating a row: {log}") from e
             raise QuantScoringError(f"llama.cpp failed to evaluate a row: {e}; llama.cpp log: {log or '(empty)'}") from e
         logits = self.llm.scores[: len(token_ids)]

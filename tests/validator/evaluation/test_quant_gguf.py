@@ -1026,8 +1026,7 @@ class TestEngine:
         self._failing_load(
             fake_llama_cpp,
             b"llama_model_load: loading model\n",
-            b"ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000.00 MiB on device 0: ",
-            b"cudaMalloc failed: out of memory\n",
+            b"ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000.00 MiB on device 0: cudaMalloc failed: out of memory\n",
         )
 
         with pytest.raises(LlamaCppGpuFault, match="cudaMalloc failed: out of memory") as raised:
@@ -1041,8 +1040,39 @@ class TestEngine:
             quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
         assert not is_infra_error(raised.value)
 
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b"llama_model_loader: - kv   1:                               general.name str              = out of memory\n",
+            b"llama_model_load: error loading model: unknown pre-tokenizer type: 'cublas'\n",
+            b"llama_model_load: error loading model: unable to allocate CUDA0 buffer for 'cuda error'\n",
+            b"load: ggml_cuda out of memory\n",
+        ],
+    )
+    def test_text_from_the_file_never_makes_a_failed_load_a_gpu_fault(self, fake_llama_cpp, line) -> None:
+        self._failing_load(fake_llama_cpp, b"llama_model_loader: loaded meta data\n", line)
+
+        with pytest.raises(ValueError) as raised:
+            quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        assert not isinstance(raised.value, LlamaCppGpuFault) and not is_infra_error(raised.value)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b"llama_model_load: error loading model: unable to allocate CUDA0 buffer\n",
+            b"ggml_gallocr_reserve_n: failed to allocate CUDA0 buffer of size 2147483648\n",
+            b"llama_kv_cache: failed to allocate buffer for kv cache\n",
+            b"CUDA error: out of memory\n",
+        ],
+    )
+    def test_a_gpu_fault_message_from_llama_cpp_itself_is_ours(self, fake_llama_cpp, line) -> None:
+        self._failing_load(fake_llama_cpp, line)
+
+        with pytest.raises(LlamaCppGpuFault):
+            quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+
     def test_the_log_of_an_earlier_load_never_blames_the_next(self, fake_llama_cpp) -> None:
-        self._failing_load(fake_llama_cpp, b"cudaMalloc failed: out of memory\n")
+        self._failing_load(fake_llama_cpp, b"llama_model_load: error loading model: unable to allocate CUDA0 buffer\n")
         with pytest.raises(LlamaCppGpuFault):
             quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/a.gguf", max_prompt_len=8)
         self._failing_load(fake_llama_cpp, b"error loading model: bad tensor data\n")

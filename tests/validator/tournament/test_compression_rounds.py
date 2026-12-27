@@ -26,6 +26,7 @@ import pytest
 
 import validator.tournament.round_results as rr
 from core.constants.environments import TrainingStartPoint
+from core.models.quant_models import QuantKind
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from tests.validator.tournament.quant_source_fakes import FakeQuantSourceStore
@@ -220,6 +221,19 @@ async def _create(round_number: int) -> None:
     await task_creator.create_quant_tournament_tasks(_round(round_number), TID, MagicMock())
 
 
+def _r2_plays_fixed_precision(monkeypatch) -> None:
+    """TID's round 2 gets the draw of a tournament whose round 2 is a fixed-precision task, whatever TID's own draw is
+    (adding a kind changes every tournament's draw)."""
+    real = quant_kind_draw.quant_slot_draw
+    donor = next(f"tourn_{index}" for index in range(1000) if real(f"tourn_{index}", QuantSourceSlot.R2).kind == QuantKind.FIXED)
+
+    def draw(tournament_id, slot):
+        return real(donor if (tournament_id, slot) == (TID, QuantSourceSlot.R2) else tournament_id, slot)
+
+    monkeypatch.setattr(quant_kind_draw, "quant_slot_draw", draw)
+    monkeypatch.setattr(task_creator, "quant_slot_draw", draw)
+
+
 @pytest.mark.parametrize(
     ("round_number", "input_role"),
     [(1, SeedRole.TEXT_R1), (2, SeedRole.TEXT_R2), (3, SeedRole.TEXT_R3)],
@@ -259,11 +273,12 @@ async def test_a_round_takes_its_slot_kind_and_format_from_the_tournament_draw(c
     assert getattr(task, "quant_spec", None) == (draw.quant_format.spec() if draw.quant_format else None)
 
 
-async def test_a_fixed_track_round_takes_the_non_boss_budget(creation):
+async def test_a_fixed_track_round_takes_the_non_boss_budget(creation, monkeypatch):
+    _r2_plays_fixed_precision(monkeypatch)
     await _create(2)
 
     task = creation.register.call_args.args[0]
-    assert task.task_type == TaskType.QUANTFIXEDTASK  # round 2 of TID's draw is mixed precision
+    assert task.task_type == TaskType.QUANTFIXEDTASK
     assert task.hours_to_complete == quant_training_hours(TaskType.QUANTFIXEDTASK, PARAMS, boss=False)
 
 
@@ -447,6 +462,7 @@ async def test_a_held_round_task_does_not_block_node_assignment_checks(monkeypat
 
 
 async def test_replacing_a_round_task_is_an_identical_held_copy_on_the_same_seed(creation, monkeypatch):
+    _r2_plays_fixed_precision(monkeypatch)
     await _create(2)
     original = creation.register.call_args.args[0]
     monkeypatch.setattr(task_creator.task_sql, "get_task", AsyncMock(return_value=original))

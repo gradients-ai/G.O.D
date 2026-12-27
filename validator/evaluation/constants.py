@@ -289,10 +289,22 @@ QUANT_LLAMACPP_GPU_FAULT_MARKERS: tuple[str, ...] = (
     "cudamalloc",
     "cuda error",
     "cublas",
-    "failed to allocate cuda",
+    "failed to allocate",
     "cuda driver",
     "no cuda-capable device",
 )
+# Only a log message that llama.cpp's CUDA backend or its allocators write whole, with no text from the file in it, can
+# show a GPU fault: one starting with one of these prefixes (lowercase). A file's metadata values and the errors that
+# quote them (llama_model_loader: - kv ..., error loading model: ...) never count.
+QUANT_LLAMACPP_GPU_LOG_PREFIXES: tuple[str, ...] = (
+    "ggml_cuda",
+    "ggml_backend_cuda",
+    "cuda error",
+    "ggml_gallocr",
+    "llama_kv_cache",
+)
+# The one llama_model_load error that names only the GPU buffer it could not allocate (llama-model.cpp load_tensors).
+QUANT_LLAMACPP_GPU_LOAD_ERROR = r"llama_model_load: error loading model: unable to allocate cuda\d+ buffer"
 # GGUF header caps. A header holds the tokenizer (megabytes for a 256k vocabulary) and one entry per tensor.
 QUANT_GGUF_MAX_HEADER_BYTES = 64 << 20
 QUANT_GGUF_MAX_STRING_BYTES = 1 << 20
