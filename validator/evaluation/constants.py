@@ -277,8 +277,9 @@ QUANT_LLAMA_CPP_PYTHON_VERSION = "0.3.38"
 # is part of what decides the loss.
 QUANT_LLAMACPP_N_BATCH = 512
 QUANT_LLAMACPP_SEED = 0
-# Rows of logits turned into logprobs per step (float64 working memory: this many rows x the vocabulary).
-QUANT_LLAMACPP_LOGPROB_ROWS = 64
+# Rows of logits turned into logprobs per step on the GPU (float64 working memory: about 3 x this many rows x the
+# vocabulary x 8 bytes, under 2 GB for a 256k vocabulary).
+QUANT_LLAMACPP_LOGPROB_ROWS = 256
 # GGUF header caps. A header holds the tokenizer (megabytes for a 256k vocabulary) and one entry per tensor.
 QUANT_GGUF_MAX_HEADER_BYTES = 64 << 20
 QUANT_GGUF_MAX_STRING_BYTES = 1 << 20

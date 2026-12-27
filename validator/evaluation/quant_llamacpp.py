@@ -6,7 +6,8 @@ the GPU, and scored on the same tokenised rows and with the same loss (quant_los
 - Rows enter as token ids, exactly as stored. Nothing is tokenised and no BOS is added; the file's own tokenizer and chat
   template are never used.
 - Each row is evaluated alone from an empty context, in batches of QUANT_LLAMACPP_N_BATCH tokens (logical and physical
-  batch). The logits of every position are kept and turned into log-probabilities in float64.
+  batch). The logits of every position are kept and turned into log-probabilities in float64, on the GPU: a 2,048-token
+  row over a 150k vocabulary is 300M logits, which a CPU log-softmax took over a second per row on.
 - The context is sized to the longest row.
 
 fetch_gguf_file downloads the one .gguf file of a repo at a pinned commit and holds the bytes it got to the layout check
@@ -91,9 +92,10 @@ def quantised_tensor_types(path: Path) -> dict[str, str]:
 
 
 def logprobs_of_next_tokens(logits: np.ndarray, token_ids: list[int], rows_per_step: int) -> list[float]:
-    """log p(token_ids[t + 1] | tokens up to t) for every row t of logits but the last, in float64.
+    """log p(token_ids[t + 1] | tokens up to t) for every row t of logits but the last, in float64 on the CPU.
 
-    logits is [len(token_ids), vocabulary]: row t is the model's output after token t.
+    logits is [len(token_ids), vocabulary]: row t is the model's output after token t. The reference the GPU version is
+    tested against; the engine uses logprobs_of_next_tokens_on_gpu.
     """
     targets = np.asarray(token_ids[1:], dtype=np.int64)
     logprobs: list[float] = []
@@ -104,6 +106,31 @@ def logprobs_of_next_tokens(logits: np.ndarray, token_ids: list[int], rows_per_s
         picked = rows[np.arange(len(rows)), targets[first : first + len(rows)]]
         logprobs.extend((picked - log_norm).tolist())
     return logprobs
+
+
+def logprobs_of_next_tokens_on_gpu(
+    logits: np.ndarray, token_ids: list[int], rows_per_step: int, device: str = "cuda"
+) -> list[float]:
+    """logprobs_of_next_tokens, computed the same way (float64, max-shifted) in torch on the given device.
+
+    Each step copies rows_per_step rows of float32 logits to the device. CUDA reductions over a fixed shape are run to
+    run identical, so a file's loss stays repeatable.
+    """
+    import torch
+
+    n_targets = len(token_ids) - 1
+    if n_targets <= 0:
+        return []
+    targets = torch.as_tensor(token_ids[1:], dtype=torch.int64, device=device)
+    steps = []
+    for first in range(0, n_targets, rows_per_step):
+        last = min(n_targets, first + rows_per_step)
+        rows = torch.from_numpy(np.ascontiguousarray(logits[first:last], dtype=np.float32)).to(device).double()
+        peak = rows.max(dim=1, keepdim=True).values
+        log_norm = peak[:, 0] + (rows - peak).exp().sum(dim=1).log()
+        picked = rows.gather(1, targets[first:last, None])[:, 0]
+        steps.append(picked - log_norm)
+    return torch.cat(steps).cpu().tolist()
 
 
 def require_gpu_offload() -> None:
@@ -142,4 +169,4 @@ class LlamaCppPromptLogprobEngine:
         self.llm.reset()
         self.llm.eval(token_ids)
         logits = self.llm.scores[: len(token_ids)]
-        return [None, *logprobs_of_next_tokens(logits, token_ids, vcst.QUANT_LLAMACPP_LOGPROB_ROWS)]
+        return [None, *logprobs_of_next_tokens_on_gpu(logits, token_ids, vcst.QUANT_LLAMACPP_LOGPROB_ROWS)]

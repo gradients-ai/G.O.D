@@ -788,6 +788,12 @@ def fake_llama_cpp(monkeypatch):
     module.llama_print_system_info = lambda: b"CUDA : ARCHS = 900 | "
     _FakeLlama.instances = []
     monkeypatch.setitem(sys.modules, "llama_cpp", module)
+    # No GPU here: the engine's GPU logprobs are the CPU reference, which TestLogprobsOnGpu holds them to.
+    monkeypatch.setattr(
+        quant_llamacpp,
+        "logprobs_of_next_tokens_on_gpu",
+        lambda logits, tokens, rows_per_step: logprobs_of_next_tokens(logits, tokens, rows_per_step),
+    )
     return module
 
 
@@ -819,6 +825,35 @@ class TestLogprobs:
 
     def test_a_single_token_row_has_nothing_to_score(self) -> None:
         assert logprobs_of_next_tokens(np.zeros((1, 4), dtype=np.float32), [2], 64) == []
+
+
+class TestLogprobsOnGpu:
+    """The torch version against the numpy reference, on CUDA when there is one, else on the CPU."""
+
+    @pytest.fixture
+    def device(self) -> str:
+        torch = pytest.importorskip("torch", reason="the GPU logprobs need torch")
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+    @pytest.mark.parametrize("rows_per_step", [1, 3, 256])
+    def test_it_matches_the_cpu_reference(self, device, rows_per_step) -> None:
+        rng = np.random.default_rng(2)
+        logits = rng.normal(size=(9, 31)).astype(np.float32) * 8
+        tokens = [int(token) for token in rng.integers(0, 31, size=9)]
+
+        on_gpu = quant_llamacpp.logprobs_of_next_tokens_on_gpu(logits, tokens, rows_per_step, device=device)
+
+        assert on_gpu == pytest.approx(logprobs_of_next_tokens(logits, tokens, 64), abs=1e-12)
+
+    def test_huge_logits_do_not_overflow(self, device) -> None:
+        logits = np.array([[1e4, 0.0, -1e4], [0.0, 0.0, 0.0]], dtype=np.float32)
+
+        assert quant_llamacpp.logprobs_of_next_tokens_on_gpu(logits, [0, 0], 64, device=device) == pytest.approx([0.0])
+
+    def test_a_single_token_row_has_nothing_to_score(self, device) -> None:
+        logits = np.zeros((1, 4), dtype=np.float32)
+
+        assert quant_llamacpp.logprobs_of_next_tokens_on_gpu(logits, [2], 64, device=device) == []
 
 
 class TestEngine:
