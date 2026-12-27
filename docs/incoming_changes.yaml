@@ -636,6 +636,30 @@ changes:
     docs: []
     shipped_on: null
 
+  - id: compression-more-archs
+    title: More model architectures in compression
+    summary: >-
+      From the tournament starting Monday 18 January 2027, each compression task kind (freeform, fixed format,
+      mixed precision, MLX, GGUF) has its own list of model architectures it can use, so a kind that cannot
+      handle an architecture no longer keeps it out of the other kinds. EXAONE 4 joins every kind except GGUF;
+      LFM2 joins freeform tasks only; Granite stays out of MLX tasks. Freeform tasks no longer require model
+      dimensions divisible by 128. A compression task whose kind cannot use its model is not created. Make sure
+      your training script reads the architecture from the model's config and works on these architectures.
+    why: >-
+      Miners' scripts should work across the open models people really use, and one format's limits should not
+      narrow every task. Each architecture was tested kind by kind on our evaluator before being added.
+    areas: [compression]
+    status: planned
+    date: 2027-01-18
+    miner_action: >-
+      Make sure your training script reads the architecture from the model's config.json instead of assuming a
+      Llama or Qwen layout, and check that the models it produces pass the format checks on EXAONE 4 (every kind
+      except GGUF) and on LFM2 (freeform only) as well as on the architectures already in use. Test before
+      18 January 2027.
+    prs: []
+    docs: []
+    shipped_on: null
+
   - id: affine-win-bonus
     title: 10-point bonus for winning the Affine task
     summary: >-
