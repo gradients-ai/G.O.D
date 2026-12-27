@@ -31,6 +31,7 @@ from tests.validator.evaluation.gguf_files import typed_tensors
 from validator.evaluation import quant_gguf
 from validator.evaluation import quant_llamacpp
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
+from validator.evaluation.errors import is_infra_error
 from validator.evaluation.evaluators import quant
 from validator.evaluation.quant_gguf import GGUF_DEFAULT_TENSOR_TYPES
 from validator.evaluation.quant_gguf import GGUF_FILE_TYPE_IDS
@@ -42,6 +43,7 @@ from validator.evaluation.quant_gguf import expected_tensor_types
 from validator.evaluation.quant_gguf import gguf_layout_failure
 from validator.evaluation.quant_gguf import parse_gguf_header
 from validator.evaluation.quant_llamacpp import GgufSubmissionInvalid
+from validator.evaluation.quant_llamacpp import LlamaCppGpuFault
 from validator.evaluation.quant_llamacpp import LlamaCppUnavailable
 from validator.evaluation.quant_llamacpp import logprobs_of_next_tokens
 from validator.evaluation.quant_loss import QuantEvalExample
@@ -799,6 +801,9 @@ def fake_llama_cpp(monkeypatch):
     module.Llama = _FakeLlama
     module.llama_supports_gpu_offload = lambda: True
     module.llama_print_system_info = lambda: b"CUDA : ARCHS = 900 | "
+    module.llama_log_callback = lambda function: function
+    module.llama_log_set = lambda callback, user_data: setattr(module, "log", callback)
+    monkeypatch.setattr(quant_llamacpp, "_LLAMA_LOG_CALLBACK", None)
     _FakeLlama.instances = []
     monkeypatch.setitem(sys.modules, "llama_cpp", module)
     # No GPU here: the engine's GPU logprobs are the CPU reference, which TestLogprobsOnGpu holds them to.
@@ -883,6 +888,43 @@ class TestEngine:
             "logits_all": True,
             "verbose": False,
         }
+
+    def _failing_load(self, fake_llama_cpp, *log_lines: bytes) -> None:
+        def failing(**kwargs):
+            for line in log_lines:
+                fake_llama_cpp.log(2, line, None)
+            raise ValueError(f"Failed to load model from file: {kwargs['model_path']}")
+
+        fake_llama_cpp.Llama = failing
+
+    def test_a_gpu_fault_while_loading_is_not_the_miners(self, fake_llama_cpp) -> None:
+        self._failing_load(
+            fake_llama_cpp,
+            b"llama_model_load: loading model\n",
+            b"ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000.00 MiB on device 0: ",
+            b"cudaMalloc failed: out of memory\n",
+        )
+
+        with pytest.raises(LlamaCppGpuFault, match="cudaMalloc failed: out of memory") as raised:
+            quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        assert is_infra_error(raised.value)
+
+    def test_any_other_failed_load_is_the_files_with_llama_cpps_log_in_the_reason(self, fake_llama_cpp) -> None:
+        self._failing_load(fake_llama_cpp, b"llama_model_load: error loading model: missing tensor 'output_norm'\n")
+
+        with pytest.raises(ValueError, match="missing tensor 'output_norm'") as raised:
+            quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/model.gguf", max_prompt_len=8)
+        assert not is_infra_error(raised.value)
+
+    def test_the_log_of_an_earlier_load_never_blames_the_next(self, fake_llama_cpp) -> None:
+        self._failing_load(fake_llama_cpp, b"cudaMalloc failed: out of memory\n")
+        with pytest.raises(LlamaCppGpuFault):
+            quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/a.gguf", max_prompt_len=8)
+        self._failing_load(fake_llama_cpp, b"error loading model: bad tensor data\n")
+
+        with pytest.raises(ValueError) as raised:
+            quant_llamacpp.LlamaCppPromptLogprobEngine("/tmp/b.gguf", max_prompt_len=8)
+        assert not isinstance(raised.value, LlamaCppGpuFault) and "out of memory" not in str(raised.value)
 
     def test_a_build_that_cannot_offload_is_not_the_miners(self, fake_llama_cpp) -> None:
         quant_llamacpp.require_gpu_offload()
@@ -1072,6 +1114,14 @@ class TestScoringOfTheFile:
 
         assert result["eval_loss"] is None
         assert result["quant_failure"].startswith("model failed to load in llama.cpp: Failed to load model")
+
+    def test_a_gpu_fault_while_loading_the_file_is_an_evaluation_error(self) -> None:
+        def factory(path):
+            raise LlamaCppGpuFault("llama.cpp hit a GPU fault loading /tmp/w/model.gguf: cudaMalloc failed: out of memory")
+
+        result = self._evaluate(factory, model_path="/tmp/w/model.gguf", engine_name="llama.cpp")
+
+        assert EVALUATION_ERROR_RESULT_KEY in result and "quant_failure" not in result
 
     def test_the_default_engine_name_is_unchanged(self) -> None:
         def factory(path):

@@ -16,6 +16,8 @@ fetch_gguf_file downloads the one .gguf file of a repo at a pinned commit and ho
 Imported only inside the quant evaluator image, by single_quant when the task's kind is in QUANT_LLAMACPP_KINDS.
 """
 
+import collections
+import ctypes
 import logging
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ from huggingface_hub import hf_hub_download
 
 import validator.evaluation.constants as vcst
 from core.models.quant_models import QuantGgufSpec
+from validator.evaluation.errors import EvaluationRetryableError
 from validator.evaluation.quant_gguf import GGML_TYPES
 from validator.evaluation.quant_gguf import GgufFormatError
 from validator.evaluation.quant_gguf import GgufHeader
@@ -46,6 +49,11 @@ ALL_LAYERS_ON_GPU = -1
 
 class GgufSubmissionInvalid(Exception):
     """The upload is not the task's GGUF file type: the miner's scored fail, with the reason."""
+
+
+class LlamaCppGpuFault(EvaluationRetryableError):
+    """llama.cpp's own log shows a GPU fault (out of memory, a CUDA error) while loading a file: an evaluation error, so
+    the file is scored again later instead of being blamed for the GPU."""
 
 
 class LlamaCppUnavailable(RuntimeError):
@@ -143,6 +151,36 @@ def require_gpu_offload() -> None:
     logger.info(f"llama.cpp system info: {llama_cpp.llama_print_system_info().decode(errors='replace').strip()}")
 
 
+# What llama.cpp logs while loading a file (verbose=False sends nothing to stderr): its tail goes into the reason of a
+# failed load, and a GPU fault in it makes the failure ours (LlamaCppGpuFault).
+_LLAMA_LOG: collections.deque[str] = collections.deque(maxlen=vcst.QUANT_LLAMACPP_LOG_FRAGMENTS)
+_LLAMA_LOG_CALLBACK = None
+
+
+def _capture_llama_log() -> None:
+    """Route llama.cpp's (and ggml's) log into _LLAMA_LOG, once per process."""
+    global _LLAMA_LOG_CALLBACK
+    if _LLAMA_LOG_CALLBACK is not None:
+        return
+    import llama_cpp
+
+    @llama_cpp.llama_log_callback
+    def _append(level, text, user_data):
+        _LLAMA_LOG.append(text.decode("utf-8", errors="replace") if text else "")
+
+    llama_cpp.llama_log_set(_append, ctypes.c_void_p(0))
+    _LLAMA_LOG_CALLBACK = _append  # held so ctypes never frees the callback
+
+
+def llama_log_tail() -> str:
+    return "".join(_LLAMA_LOG)[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :].strip()
+
+
+def gpu_fault_in(log: str) -> bool:
+    lowered = log.lower()
+    return any(marker in lowered for marker in vcst.QUANT_LLAMACPP_GPU_FAULT_MARKERS)
+
+
 class LlamaCppPromptLogprobEngine:
     """PromptLogprobEngine over one GGUF file, with every layer on the GPU."""
 
@@ -150,16 +188,24 @@ class LlamaCppPromptLogprobEngine:
         import llama_cpp
 
         self.model_path = model_path
-        self.llm = llama_cpp.Llama(
-            model_path=model_path,
-            n_gpu_layers=ALL_LAYERS_ON_GPU,
-            n_ctx=max_prompt_len,
-            n_batch=vcst.QUANT_LLAMACPP_N_BATCH,
-            n_ubatch=vcst.QUANT_LLAMACPP_N_BATCH,
-            seed=vcst.QUANT_LLAMACPP_SEED,
-            logits_all=True,
-            verbose=False,
-        )
+        _capture_llama_log()
+        _LLAMA_LOG.clear()
+        try:
+            self.llm = llama_cpp.Llama(
+                model_path=model_path,
+                n_gpu_layers=ALL_LAYERS_ON_GPU,
+                n_ctx=max_prompt_len,
+                n_batch=vcst.QUANT_LLAMACPP_N_BATCH,
+                n_ubatch=vcst.QUANT_LLAMACPP_N_BATCH,
+                seed=vcst.QUANT_LLAMACPP_SEED,
+                logits_all=True,
+                verbose=False,
+            )
+        except Exception as e:
+            log = llama_log_tail()
+            if gpu_fault_in(log):
+                raise LlamaCppGpuFault(f"llama.cpp hit a GPU fault loading {model_path}: {log}") from e
+            raise ValueError(f"{e}; llama.cpp log: {log or '(empty)'}") from e
 
     def prompt_logprobs(self, token_ids: list[int]) -> list[float | None]:
         n_vocab = self.llm.n_vocab()

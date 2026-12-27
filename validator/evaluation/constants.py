@@ -280,6 +280,19 @@ QUANT_LLAMACPP_SEED = 0
 # Rows of logits turned into logprobs per step on the GPU (float64 working memory: about 3 x this many rows x the
 # vocabulary x 8 bytes, under 2 GB for a 256k vocabulary).
 QUANT_LLAMACPP_LOGPROB_ROWS = 256
+# llama.cpp's load log: fragments kept, characters of its tail in a failed load's reason, and the markers (lowercase)
+# that make a failed load a GPU fault (an evaluation error) instead of the file's scored fail.
+QUANT_LLAMACPP_LOG_FRAGMENTS = 4096
+QUANT_LLAMACPP_LOG_TAIL_CHARS = 1500
+QUANT_LLAMACPP_GPU_FAULT_MARKERS: tuple[str, ...] = (
+    "out of memory",
+    "cudamalloc",
+    "cuda error",
+    "cublas",
+    "failed to allocate cuda",
+    "cuda driver",
+    "no cuda-capable device",
+)
 # GGUF header caps. A header holds the tokenizer (megabytes for a 256k vocabulary) and one entry per tensor.
 QUANT_GGUF_MAX_HEADER_BYTES = 64 << 20
 QUANT_GGUF_MAX_STRING_BYTES = 1 << 20
