@@ -154,3 +154,27 @@ def test_format_draw_is_seeded_and_from_the_launch_set():
     first = draw_quant_format(random.Random(1))
     assert first == draw_quant_format(random.Random(1))
     assert first in LAUNCH_QUANT_FORMATS
+
+
+@pytest.mark.parametrize("model_type, ok", [("granite", False), ("qwen3", True), ("llama", True), ("smollm3", True)])
+def test_mlx_tasks_skip_granite(model_type, ok):
+    assert (quant_shapes.mlx_supported(_qwen2_1_5b(model_type=model_type)) is None) is ok
+
+
+async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_path):
+    configs = {"org/qwen": _qwen2_1_5b(model_type="qwen3"), "org/granite": _qwen2_1_5b(model_type="granite")}
+
+    def fake_download(model_id, filename, token=None):
+        if model_id == "org/gone":
+            raise OSError("404")
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+
+    async def models():
+        for model_id in ("org/granite", "org/gone", "org/qwen"):
+            yield model_id
+
+    assert [model_id async for model_id in quant_shapes.filter_mlx_supported(models())] == ["org/qwen"]
