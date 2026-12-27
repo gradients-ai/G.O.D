@@ -66,6 +66,9 @@ KEY_TOKENIZER_MODEL = "tokenizer.ggml.model"
 GGUF_TOKENIZER_MODELS = frozenset({"llama", "gpt2"})
 TOKEN_EMBD = "token_embd.weight"
 OUTPUT_WEIGHT = "output.weight"
+LM_HEAD_WEIGHT = "lm_head.weight"
+# Architectures whose convert_hf_to_gguf.py never writes output.weight for a tied model (conversion/gemma.py).
+CONVERTER_DROPS_OUTPUT_HEAD = frozenset({"gemma2", "gemma3"})
 
 # GGUF metadata value types (gguf.h): the fixed-width ones by struct format, then string and array.
 _SCALAR_FORMATS: dict[int, str] = {
@@ -627,6 +630,9 @@ class GgufBase(BaseModel):
     required_hparams: frozenset[str] = frozenset()
     float_tensors: frozenset[str] = frozenset()
     tied_embeddings: bool | None = None
+    # A tied base whose checkpoint still stores lm_head.weight: convert_hf_to_gguf.py writes it as output.weight
+    # (Qwen3-0.6B), so a file of it may have output.weight. Never for gemma, whose converter skips it.
+    output_head_allowed: bool = False
 
 
 def _config_int(config: dict, key: str) -> int:
@@ -670,7 +676,7 @@ def _rope_type(base_config: dict) -> str | None:
     return rope_scaling.get("rope_type", rope_scaling.get("type"))
 
 
-def expected_gguf_base(base_config: dict, base_bf16_bytes: int) -> GgufBase:
+def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_head: bool = False) -> GgufBase:
     """Raises ValueError for a base a GGUF file cannot be held to: one whose config.json lacks the plain decoder fields,
     with experts (llama-quantize types those differently), of an architecture outside GGUF_ARCHITECTURES, with biases
     its architecture does not always have, or with a rope scaling the check does not know."""
@@ -710,6 +716,7 @@ def expected_gguf_base(base_config: dict, base_bf16_bytes: int) -> GgufBase:
         required_hparams=GGUF_REQUIRED_HPARAMS.get(architecture, frozenset()),
         float_tensors=frozenset(float_tensors),
         tied_embeddings=tied if isinstance(tied, bool) else None,
+        output_head_allowed=stores_output_head and architecture not in CONVERTER_DROPS_OUTPUT_HEAD,
     )
 
 
@@ -836,10 +843,15 @@ def _tensor_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> 
             problems.append(f"{tensor.name} is {stored}, llama-quantize leaves it float")
         elif not _known_float_tensor(tensor.name, base):
             problems.append(f"{tensor.name} is not a tensor of a {base.architecture} conversion of the input model")
-    # An untied input model needs output.weight. A tied one may have it either way: convert_hf_to_gguf.py writes it
-    # whenever the checkpoint stores lm_head.weight, which some tied models (Qwen3-0.6B) do.
+    # An untied input model needs output.weight. A tied one may have it only when its checkpoint stores lm_head.weight
+    # (convert_hf_to_gguf.py then writes it, e.g. Qwen3-0.6B); a file may still leave it out there.
     if base.tied_embeddings is False and OUTPUT_WEIGHT not in by_name:
         problems.append(f"{OUTPUT_WEIGHT} is missing; the input model does not tie its output to its embeddings")
+    if base.tied_embeddings is True and OUTPUT_WEIGHT in by_name and not base.output_head_allowed:
+        problems.append(
+            f"{OUTPUT_WEIGHT} is present; the input model ties its output to its embeddings and its checkpoint "
+            "stores no lm_head.weight"
+        )
     if not problems:
         return None
     shown = "; ".join(problems[:MAX_REPORTED_NAMES])
@@ -930,12 +942,17 @@ def fetch_gguf_header(repo: str, token: str | None = HUGGINGFACE_TOKEN) -> tuple
         raise StructuralCheckUnavailable(f"could not read the GGUF header of {repo}: {e}") from e
 
 
-def base_bf16_bytes(base_repo: str, token: str | None) -> int:
+def base_checkpoint_facts(base_repo: str, token: str | None) -> tuple[int, bool]:
+    """The base's bf16 size in bytes, and whether its checkpoint stores an output head (lm_head.weight)."""
     try:
         metadata = HfApi(token=token).get_safetensors_metadata(base_repo)
     except Exception as e:
         raise StructuralCheckUnavailable(f"could not read safetensors metadata for {base_repo}: {e}") from e
-    return 2 * sum(metadata.parameter_count.values())
+    tensor_names = metadata.weight_map.keys() if metadata.weight_map else ()
+    if not tensor_names:
+        tensor_names = [name for file in metadata.files_metadata.values() for name in file.tensors]
+    stores_output_head = any(name == LM_HEAD_WEIGHT or name.endswith("." + LM_HEAD_WEIGHT) for name in tensor_names)
+    return 2 * sum(metadata.parameter_count.values()), stores_output_head
 
 
 async def expected_gguf_base_for(base_repo: str, token: str | None = HUGGINGFACE_TOKEN) -> GgufBase:
@@ -945,7 +962,7 @@ async def expected_gguf_base_for(base_repo: str, token: str | None = HUGGINGFACE
         base_config = await asyncio.to_thread(fetch_model_config, base_repo, token)
     except StructuralMismatch as e:
         raise ValueError(f"unsupported base model {base_repo}: {e}") from e
-    return expected_gguf_base(base_config, await asyncio.to_thread(base_bf16_bytes, base_repo, token))
+    return expected_gguf_base(base_config, *await asyncio.to_thread(base_checkpoint_facts, base_repo, token))
 
 
 async def gguf_submission_failure(

@@ -652,13 +652,51 @@ class TestTheInputModelsConversion:
         failure = _failure(_metadata(), _honest_tensors(tied=True), base=base)
         assert failure is not None and "output.weight is missing" in failure
 
-    @pytest.mark.parametrize("has_output", [False, True])
-    def test_a_tied_input_model_takes_a_file_with_or_without_output_weight(self, has_output) -> None:
-        # convert_hf_to_gguf.py writes output.weight whenever the checkpoint stores lm_head.weight, tied or not
-        # (Qwen3-0.6B does); the type rule then types both as an untied file.
+    def test_a_tied_input_model_without_a_stored_head_refuses_output_weight(self) -> None:
         base = _base(tie_word_embeddings=True)
 
+        assert _failure(_metadata(), _honest_tensors(tied=True), base=base) is None
+        failure = _failure(_metadata(), _honest_tensors(tied=False), base=base)
+        assert failure is not None and "output.weight is present" in failure
+
+    @pytest.mark.parametrize("has_output", [False, True])
+    def test_a_tied_input_model_that_stores_its_head_takes_either_layout(self, has_output) -> None:
+        # convert_hf_to_gguf.py writes output.weight whenever the checkpoint stores lm_head.weight (Qwen3-0.6B does);
+        # the type rule then types the file as untied.
+        base = quant_gguf.expected_gguf_base(
+            {**BASE_CONFIG, "tie_word_embeddings": True}, int(BASE_BF16_BYTES), stores_output_head=True
+        )
+
+        assert base.output_head_allowed
         assert _failure(_metadata(), _honest_tensors(tied=not has_output), base=base) is None
+
+    @pytest.mark.parametrize("hf_architecture", ["Gemma2ForCausalLM", "Gemma3ForCausalLM"])
+    def test_gemma_never_takes_an_output_weight_its_converter_drops(self, hf_architecture) -> None:
+        config = {**BASE_CONFIG, "architectures": [hf_architecture], "tie_word_embeddings": True}
+        try:
+            base = quant_gguf.expected_gguf_base(config, int(BASE_BF16_BYTES), stores_output_head=True)
+        except ValueError:
+            pytest.skip("the test config is not a valid gemma base")
+        assert not base.output_head_allowed
+
+    @pytest.mark.parametrize(
+        "names, stored",
+        [
+            (["model.embed_tokens.weight", "lm_head.weight"], True),
+            (["model.embed_tokens.weight", "model.norm.weight"], False),
+            (["language_model.lm_head.weight"], True),
+            (["model.lm_head.weight_scale"], False),
+        ],
+    )
+    def test_the_checkpoint_facts_read_the_stored_head(self, monkeypatch, names, stored) -> None:
+        metadata = types.SimpleNamespace(
+            weight_map=dict.fromkeys(names, "model.safetensors"), files_metadata={}, parameter_count={"BF16": 10}
+        )
+        monkeypatch.setattr(
+            quant_gguf, "HfApi", lambda token=None: types.SimpleNamespace(get_safetensors_metadata=lambda repo: metadata)
+        )
+
+        assert quant_gguf.base_checkpoint_facts("org/base", None) == (20, stored)
 
 
 class TestWhichBasesAreSupported:
@@ -830,7 +868,7 @@ class TestHubRead:
 
     async def test_the_expected_base_comes_from_the_input_models_config_and_size(self, monkeypatch) -> None:
         monkeypatch.setattr(quant_gguf, "fetch_model_config", lambda repo, token: BASE_CONFIG)
-        monkeypatch.setattr(quant_gguf, "base_bf16_bytes", lambda repo, token: int(BASE_BF16_BYTES))
+        monkeypatch.setattr(quant_gguf, "base_checkpoint_facts", lambda repo, token: (int(BASE_BF16_BYTES), False))
 
         assert await quant_gguf.expected_gguf_base_for("org/base", None) == BASE
 
@@ -851,7 +889,7 @@ class TestFetchFile:
     def _hub(self, monkeypatch, data: bytes, name: str = "model.gguf") -> list:
         downloads = []
         monkeypatch.setattr(quant_llamacpp, "fetch_model_config", lambda repo, token: BASE_CONFIG)
-        monkeypatch.setattr(quant_llamacpp, "base_bf16_bytes", lambda repo, token: int(BASE_BF16_BYTES))
+        monkeypatch.setattr(quant_llamacpp, "base_checkpoint_facts", lambda repo, token: (int(BASE_BF16_BYTES), False))
         monkeypatch.setattr(
             quant_llamacpp, "find_gguf_upload", lambda repo, token: GgufUpload(filename=name, size=len(data), revision="abc123")
         )

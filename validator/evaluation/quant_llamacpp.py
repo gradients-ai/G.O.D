@@ -33,7 +33,7 @@ from validator.evaluation.quant_gguf import GGML_TYPES
 from validator.evaluation.quant_gguf import GgufFormatError
 from validator.evaluation.quant_gguf import GgufHeader
 from validator.evaluation.quant_gguf import allows_quantisation
-from validator.evaluation.quant_gguf import base_bf16_bytes
+from validator.evaluation.quant_gguf import base_checkpoint_facts
 from validator.evaluation.quant_gguf import expected_gguf_base
 from validator.evaluation.quant_gguf import find_gguf_upload
 from validator.evaluation.quant_gguf import gguf_layout_failure
@@ -72,7 +72,7 @@ def fetch_gguf_file(original_model: str, repo: str, spec: QuantGgufSpec, dest: P
     Raises GgufSubmissionInvalid when the upload is not the task's file type (a scored fail). Anything else (the hub, the
     input model, the disk) is not the miner's: it propagates as an evaluation error.
     """
-    base = expected_gguf_base(fetch_model_config(original_model, token), base_bf16_bytes(original_model, token))
+    base = expected_gguf_base(fetch_model_config(original_model, token), *base_checkpoint_facts(original_model, token))
     try:
         upload = find_gguf_upload(repo, token)
     except StructuralMismatch as e:
