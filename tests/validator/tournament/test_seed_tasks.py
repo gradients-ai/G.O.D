@@ -60,9 +60,7 @@ RETIRED_SEED_CREATION_ORDER = (
 RETIRED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_CHAINED_FREEFORM, SeedRole.BOSS_CHAINED_FIXED})
 BOSS_REPO = "https://github.com/org/boss-backup"
 BOSS_COMMIT = "a" * 40
-PINNED = TrainingRepoInfo(
-    training_repo=BOSS_REPO, training_commit_hash=BOSS_COMMIT, github_token=None, requested_datasets=None
-)
+PINNED = TrainingRepoInfo(training_repo=BOSS_REPO, training_commit_hash=BOSS_COMMIT, github_token=None, requested_datasets=None)
 
 
 class FakeSeedStore:
@@ -221,6 +219,7 @@ def env(monkeypatch):
     monkeypatch.setattr(seed_tasks, "_get_text_models", text_models)
     monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
     monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
+    monkeypatch.setattr(seed_tasks, "filter_gguf_supported", lambda pool: pool)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", make_instruct)
     monkeypatch.setattr(seed_tasks, "create_chained_quant_task", make_chained)
     monkeypatch.setattr(seed_tasks, "repoint_chained_quant_task", ns.repoint)
@@ -619,8 +618,13 @@ class TestTrainerPriority:
     async def test_order_is_input_seeds_then_every_other_row_oldest_first(self, scheduling):
         env = scheduling.env
         roles_in = [
-            SeedRole.BOSS_R3_FIXED, None, SeedRole.QUANT_R2,
-            SeedRole.INPUT_LARGE, SeedRole.BOSS_R2_FREEFORM, SeedRole.INPUT_SMALL, None,
+            SeedRole.BOSS_R3_FIXED,
+            None,
+            SeedRole.QUANT_R2,
+            SeedRole.INPUT_LARGE,
+            SeedRole.BOSS_R2_FREEFORM,
+            SeedRole.INPUT_SMALL,
+            None,
         ]
         rows = self._rows(env, roles_in)  # the query returns newest first
         ids = [row.task.task_id for row in rows]
@@ -659,6 +663,7 @@ class TestTrainerPriority:
         await orchestrator.schedule_tasks_for_training(rows, env.config)
 
         assert len(scheduling.order) == 2
+
 
 class TestBossRoundHold:
     @pytest.fixture
@@ -1181,7 +1186,11 @@ class TestBossRoundWithAMissingRole:
         seeds = await self._with_missing_role(env)
         env.store.rows.append(
             TournamentSeedTask(
-                tournament_id=TID, role=SeedRole.BOSS_CHAINED_FIXED, attempt=1, task_id=uuid4(), status=SeedStatus.REPLACED,
+                tournament_id=TID,
+                role=SeedRole.BOSS_CHAINED_FIXED,
+                attempt=1,
+                task_id=uuid4(),
+                status=SeedStatus.REPLACED,
                 attached_round_id="round_4",
             )
         )
@@ -1609,3 +1618,37 @@ class TestCreateSeedFailures:
         assert str(seed.task_id) in env.assigned
         delete.assert_not_awaited()
         env.alerts.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("role", "gguf_checked"),
+    [
+        (SeedRole.TEXT_R1, True),
+        (SeedRole.TEXT_R2, True),
+        (SeedRole.TEXT_R3, True),
+        (SeedRole.INPUT_SMALL, False),
+    ],
+)
+async def test_the_text_seeds_compression_compresses_take_only_models_the_gguf_check_accepts(monkeypatch, role, gguf_checked):
+    """Any compression slot may draw GGUF, and the draw happens later in the compression tournament, so every text instruct
+    seed comes from the architectures a GGUF file can be held to."""
+    marks = []
+
+    def gguf(pool):
+        marks.append("gguf")
+        return pool
+
+    async def models(*_):
+        yield "org/model"
+
+    made = AsyncMock(return_value="task")
+    monkeypatch.setattr(seed_tasks, "_get_text_models", models)
+    monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
+    monkeypatch.setattr(seed_tasks, "_excluded_datasets", AsyncMock(return_value=frozenset()))
+    monkeypatch.setattr(seed_tasks, "_without_datasets", lambda datasets, excluded: datasets)
+    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
+    monkeypatch.setattr(seed_tasks, "filter_gguf_supported", gguf)
+    monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", made)
+
+    assert await seed_tasks._draw_instruct(role, TID, SimpleNamespace(keypair=None)) == "task"
+    assert marks == (["gguf"] if gguf_checked else [])

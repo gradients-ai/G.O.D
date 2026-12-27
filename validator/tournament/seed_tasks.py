@@ -57,6 +57,7 @@ from validator.tasks.models import RawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_input_repo import is_adapter_repo
+from validator.tasks.quant_shapes import filter_gguf_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import _get_instruct_text_datasets
 from validator.tasks.synthetics.scheduler import _get_text_models
@@ -291,9 +292,7 @@ async def _avoided_models(role: SeedRole, live: dict[SeedRole, TournamentSeedTas
     return frozenset(avoided)
 
 
-async def _without_models(
-    models: AsyncGenerator[str, None], avoided: frozenset[str], label: str
-) -> AsyncGenerator[str, None]:
+async def _without_models(models: AsyncGenerator[str, None], avoided: frozenset[str], label: str) -> AsyncGenerator[str, None]:
     """The model generator minus the avoided models (model_identity). After TEXT_SEED_DISTINCT_MODEL_MAX_SKIPS skips the
     avoided ones are yielded too, with a warning, so a pool holding little else cannot stall the draw."""
     skipped = 0
@@ -303,9 +302,7 @@ async def _without_models(
                 skipped += 1
                 logger.info(f"{label}: skipping {model_id}, the model of another seed")
                 continue
-            logger.warning(
-                f"{label}: skipped {skipped} pool models that another seed already uses; taking {model_id} anyway"
-            )
+            logger.warning(f"{label}: skipped {skipped} pool models that another seed already uses; taking {model_id} anyway")
         yield model_id
 
 
@@ -319,9 +316,7 @@ async def _draw_instruct(
     keypair = config.keypair
     # create_synthetic_instruct_text_task -> get_dataset also applies prod's known-bad history (degenerate loss, persisted
     # near-duplicate rate) and column validation to whatever this generator yields.
-    datasets = _without_datasets(
-        _get_instruct_text_datasets(keypair), await _excluded_datasets(tournament_id, rejected, config)
-    )
+    datasets = _without_datasets(_get_instruct_text_datasets(keypair), await _excluded_datasets(tournament_id, rejected, config))
     if role == SeedRole.BOSS_INSTRUCT:
         # The boss round's input (an ordinary synthetic instruct task, KL off) from the quant pool, not augmented: the
         # boss's output on it is compressed by the two chained compression seeds, which inherit its split at release. It
@@ -334,6 +329,10 @@ async def _draw_instruct(
     label = f"Tournament {tournament_id}: seed {role.value}"
     pool = _without_models(_get_text_models(keypair, *_draw_band(role)), avoided_models, label)
     models = filter_quant_compatible(pool)
+    if role in TEXT_INSTRUCT_SEED_ROLES:
+        # A compression tournament compresses this model and any of its slots may draw GGUF, which is drawn later and in
+        # the compression tournament: the text seed is a model the GGUF check can hold a file to.
+        models = filter_gguf_supported(models)
     return await create_synthetic_instruct_text_task(
         config, models, datasets, enable_kl=False, allow_augmentation=True, carve_calibration=True
     )
@@ -999,8 +998,10 @@ async def _replacement_blocked(seed: TournamentSeedTask, reason: str, config: Co
     role without an attached task is exactly what leaves that round PENDING. An attached text or quant round seed is
     replaced only for a prep failure (nobody has trained, the replacement takes over its place)."""
     attached = await _was_attached(seed, config.psql_db)
-    if not attached and seed.role in ANY_QUANT_SEED_ROLES and await seeds_sql.tournament_is_decided(
-        seed.tournament_id, config.psql_db
+    if (
+        not attached
+        and seed.role in ANY_QUANT_SEED_ROLES
+        and await seeds_sql.tournament_is_decided(seed.tournament_id, config.psql_db)
     ):
         logger.info(
             f"Tournament {seed.tournament_id}: quant seed {seed.role.value} task {seed.task_id} failed ({reason}) and is not "
