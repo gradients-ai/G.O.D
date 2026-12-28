@@ -203,12 +203,12 @@ async def test_the_gguf_filter_skips_unsupported_and_unreadable_models(monkeypat
     assert inspect.signature(quant_shapes.filter_gguf_supported).parameters["token"].default is credentials.HUGGINGFACE_TOKEN
 
 
-@pytest.mark.parametrize("model_type, ok", [("granite", False), ("qwen3", True), ("llama", True), ("smollm3", True)])
-def test_mlx_tasks_skip_granite(model_type, ok):
+@pytest.mark.parametrize("model_type, ok", [("granite", True), ("qwen3", True), ("llama", True), ("smollm3", True)])
+def test_mlx_tasks_take_dense_types(model_type, ok):
     assert (quant_shapes.mlx_supported(_qwen2_1_5b(model_type=model_type)) is None) is ok
 
 
-async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_path):
+async def test_mlx_filter_keeps_granite_skips_download_errors(monkeypatch, tmp_path):
     configs = {"org/qwen": _qwen2_1_5b(model_type="qwen3"), "org/granite": _qwen2_1_5b(model_type="granite")}
 
     def fake_download(model_id, filename, token=None):
@@ -224,11 +224,10 @@ async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_pat
         for model_id in ("org/granite", "org/gone", "org/qwen"):
             yield model_id
 
-    assert [model_id async for model_id in quant_shapes.filter_mlx_supported(models())] == ["org/qwen"]
+    assert [model_id async for model_id in quant_shapes.filter_mlx_supported(models())] == ["org/granite", "org/qwen"]
 
 
 ALL_KINDS = set(QuantKind)
-ALL_BUT_MLX = ALL_KINDS - {QuantKind.MLX}
 
 
 @pytest.mark.parametrize(
@@ -238,13 +237,13 @@ ALL_BUT_MLX = ALL_KINDS - {QuantKind.MLX}
         ("exaone4", ALL_KINDS),
         ("olmo2", ALL_KINDS),
         ("smollm3", ALL_KINDS),
-        ("granite", ALL_BUT_MLX),
+        ("granite", ALL_KINDS),
         ("lfm2", set()),
         ("falcon", set()),
     ],
 )
 def test_kinds_follow_the_per_type_lists(model_type, kinds):
-    """The tested matrix: these dense types take every kind (GGUF on its derived rule), granite no MLX."""
+    """The tested matrix: these dense types take every kind (GGUF on its derived rule)."""
     architectures = {"qwen3": ["Qwen3ForCausalLM"], "smollm3": ["SmolLM3ForCausalLM"]}.get(
         model_type, [f"{model_type.capitalize()}ForCausalLM"]
     )
@@ -301,7 +300,7 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
     assert await quant_shapes.check_quant_kind_fit("org/qwen", QuantKind.MIXED) is None
     # An unreadable config tells nothing: the model is kept.
     assert await quant_shapes.check_quant_kind_fit("org/gone", QuantKind.FIXED) is None
-    assert "not supported by MLX" in await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.MLX)
+    assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.MLX) is None
     # A malformed config (a miner's winner repo can be the model) is a reason, never raised: no repo could pass on it.
     for model_id in ("org/null-kv", "org/list"):
         assert "malformed" in await quant_shapes.check_quant_kind_fit(model_id, QuantKind.FIXED)

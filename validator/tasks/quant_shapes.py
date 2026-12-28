@@ -48,9 +48,9 @@ QUANT_KIND_MODEL_TYPES: dict[QuantKind, tuple[str, ...]] = {
 # Any of these in config.json marks a mixture-of-experts model, which is not supported.
 MOE_CONFIG_KEYS = ("num_local_experts", "num_experts", "n_routed_experts", "moe_intermediate_size", "num_experts_per_tok")
 _REQUIRED_SHAPE_KEYS = ("hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads")
-# Architectures an MLX task cannot use: stock mlx_lm.convert keeps some of their layers (granite: o_proj, down_proj,
-# lm_head) at 8-bit, which the one-format MLX check rejects, so no entry could pass.
-MLX_UNSUPPORTED_MODEL_TYPES = ("granite",)
+# Architectures an MLX task cannot use. Granite is allowed: stock mlx_lm.convert keeps its o_proj, down_proj and lm_head
+# at 8-bit, which the one-format MLX check rejects, so a miner passes their own quant_predicate (docs/miner_compression.md).
+MLX_UNSUPPORTED_MODEL_TYPES: tuple[str, ...] = ()
 
 
 def quant_kind_compatible(config: dict, kind: QuantKind, group_size: int = 128, *, shared_pool: bool = False) -> str | None:
