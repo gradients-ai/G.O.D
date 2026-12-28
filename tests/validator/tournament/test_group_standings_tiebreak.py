@@ -200,3 +200,46 @@ def test_higher_is_better_gap_is_measured_down_from_the_max():
     assert gaps == {"A": 0.0, "B": 0.25, "C": 1.25}
     assert all(gap >= 0 for gap in gaps.values())
 
+
+
+@pytest.mark.asyncio
+async def test_a_member_with_no_result_takes_no_slot(wire):
+    # C is in the cohort but has no valid result on either task: it ranks last, and is left out of the slots.
+    wire([[_result("A", 1.0), _result("B", 2.0)], [_result("B", 1.0), _result("A", 2.0)]])
+    cohort = {"A", "B", "C"}
+
+    ranked = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort=cohort)
+    slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort=cohort, slots_only=True)
+
+    assert ranked[-1] == "C"
+    assert slots == ranked[:-1]
+
+
+@pytest.mark.asyncio
+async def test_a_member_with_a_result_on_one_task_of_the_round_keeps_its_slot(wire):
+    wire([[_result("A", 1.0), _result("B", 2.0)], [_result("A", 1.0)]])
+
+    slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_a_member_with_no_result_in_the_latest_round_takes_no_slot(wire):
+    # B played round 1 but has no result on round 2's task.
+    wire([[_result("B", 1.0), _result("A", 2.0)], [_result("A", 1.0)]])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_a_latest_round_with_no_scored_task_filters_nobody(wire):
+    wire([[_result("B", 1.0), _result("A", 2.0)], []])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == ["B", "A"]

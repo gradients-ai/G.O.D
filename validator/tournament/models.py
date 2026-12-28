@@ -361,6 +361,15 @@ class GroupMatchStanding(BaseModel):
     # Average rank on the most recent round's task(s) within the cohort (R3 viability, and the tiebreak after summed
     # gap). 0 when not tracked.
     recent_round_rank: float = 0.0
+    # Matches of the most recent round that were scored, and how many of them this competitor has a valid result on.
+    recent_round_matches: int = 0
+    recent_round_attended: int = 0
+
+    @property
+    def has_recent_result(self) -> bool:
+        """A valid result on a task of the most recent round, so it may take an advancement slot. True when that round has
+        no scored task at all, as there is then nothing to tell entries apart by."""
+        return self.recent_round_attended > 0 or self.recent_round_matches == 0
 
     @property
     def average_rank(self) -> float:

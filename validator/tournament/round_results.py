@@ -2066,14 +2066,18 @@ async def select_round2_entrants(
     exclude = set(exclude_hotkeys) | {EMISSION_BURN_HOTKEY}
     round_tasks = await get_tournament_tasks(completed_round.round_id, psql_db)
     if tournament.tournament_type == TournamentType.QUANT:
-        ordered = await _quant_ordered_hotkeys(round_tasks, psql_db, cohort=await _group_members_of_round(round_tasks, psql_db))
+        ordered = await _quant_ordered_hotkeys(
+            round_tasks, psql_db, cohort=await _group_members_of_round(round_tasks, psql_db), slots_only=True
+        )
         selected = take_standings_slots(ordered, exclude, t_cst.QUANT_ROUND_ONE_ADVANCE)
         logger.info(
             f"R2 backfill for {tournament.tournament_id}: excluded={sorted(exclude_hotkeys)}, selected={selected}"
         )
         return selected
     if tournament.tournament_type != TournamentType.QUANT and await plays_round_plan(tournament, psql_db):
-        ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament.tournament_type, psql_db)
+        ordered = await planned_round_ordered_hotkeys(
+            completed_round, round_tasks, tournament.tournament_type, psql_db, slots_only=True
+        )
         selected = take_standings_slots(ordered, exclude, t_cst.round_plan(tournament.tournament_type)[0].advance)
         logger.info(
             f"R2 backfill for {tournament.tournament_id}: excluded={sorted(exclude_hotkeys)}, selected={selected}"
@@ -2230,6 +2234,7 @@ async def _small_tournament_standings(
         total_rank = 0.0
         recent_round_rank = 0.0
         recent_round_matches = 0
+        recent_round_attended = 0
         matches_attended = 0
         summed_loss = 0.0
         summed_gap = 0.0
@@ -2251,6 +2256,7 @@ async def _small_tournament_standings(
             if is_recent_round:
                 recent_round_rank += rank
                 recent_round_matches += 1
+                recent_round_attended += hotkey in positions
         standings[hotkey] = GroupMatchStanding(
             hotkey=hotkey,
             total_rank=total_rank,
@@ -2260,6 +2266,8 @@ async def _small_tournament_standings(
             summed_gap=summed_gap,
             first_places=first_places,
             recent_round_rank=recent_round_rank / recent_round_matches if recent_round_matches else 0.0,
+            recent_round_matches=recent_round_matches,
+            recent_round_attended=recent_round_attended,
         )
 
     ordered = sorted(
@@ -2281,12 +2289,18 @@ async def _small_tournament_standings(
     return ordered
 
 
+def _standing_hotkeys(standings: list[GroupMatchStanding], slots_only: bool) -> list[str]:
+    """Hotkeys in standings order; with ``slots_only``, only the entries that may take an advancement slot: a miner with no
+    valid result in the most recent round never takes one (WanderingWeights, 2026-12-28)."""
+    return [standing.hotkey for standing in standings if not slots_only or standing.has_recent_result]
+
+
 async def _quant_ordered_hotkeys(
-    round_tasks: list[TournamentTask], psql_db: PSQLDB, cohort: set[str] | None = None
+    round_tasks: list[TournamentTask], psql_db: PSQLDB, cohort: set[str] | None = None, slots_only: bool = False
 ) -> list[str]:
     """Full cumulative ranking for a quant single-group round, over one or more matches."""
     standings = await _small_tournament_standings(round_tasks, psql_db, cohort)
-    return [standing.hotkey for standing in standings]
+    return _standing_hotkeys(standings, slots_only)
 
 
 async def _cumulative_standings(
@@ -2319,11 +2333,11 @@ async def _cumulative_standings(
 
 
 async def _quant_cumulative_ordered_hotkeys(
-    tournament_id: str, completed_round: TournamentRoundData, psql_db: PSQLDB
+    tournament_id: str, completed_round: TournamentRoundData, psql_db: PSQLDB, slots_only: bool = False
 ) -> list[str]:
     """Cohort ranking over every task of rounds 1..completed_round, ranks taken within the completed round's group."""
     standings = await _cumulative_standings(tournament_id, completed_round, psql_db)
-    return [standing.hotkey for standing in standings]
+    return _standing_hotkeys(standings, slots_only)
 
 
 def _best_margin(sums: dict[str, int], hotkey: str) -> int:
@@ -2411,7 +2425,7 @@ async def quant_cumulative_winners(
     tournament_id: str, completed_round: TournamentRoundData, advance: int, psql_db: PSQLDB
 ) -> list[str]:
     """Top ``advance`` of a quant single-group round by mean rank over rounds 1..N within the surviving cohort."""
-    ordered = await _quant_cumulative_ordered_hotkeys(tournament_id, completed_round, psql_db)
+    ordered = await _quant_cumulative_ordered_hotkeys(tournament_id, completed_round, psql_db, slots_only=True)
     winners = ordered[:advance]
     logger.info(f"advancing top {len(winners)} after round {completed_round.round_number}: {winners}")
     return winners
@@ -2422,7 +2436,7 @@ async def _round_two_advance_set_ordered_hotkeys(
 ) -> list[str]:
     """R1+R2 standings among the miners that advanced from round 2 (its top QUANT_ROUND_TWO_ADVANCE, including any the round-3
     viability cut then dropped), re-ranked within that cohort."""
-    ordered = await _quant_cumulative_ordered_hotkeys(tournament_id, round_two, psql_db)
+    ordered = await _quant_cumulative_ordered_hotkeys(tournament_id, round_two, psql_db, slots_only=True)
     advanced = set(ordered[: t_cst.QUANT_ROUND_TWO_ADVANCE])
     standings = await _cumulative_standings(tournament_id, round_two, psql_db, advanced)
     return [standing.hotkey for standing in standings]
@@ -2482,7 +2496,9 @@ async def _get_quant_group_winners(
     """Winners of a quant single-group round: round 1 by its own ranking, rounds 2 and 3 by the cumulative standings."""
     if completed_round.round_number == 1:
         # Ranked among the round's challengers only: the boss's entry on the round seed never takes a slot.
-        ordered = await _quant_ordered_hotkeys(round_tasks, psql_db, cohort=await _group_members_of_round(round_tasks, psql_db))
+        ordered = await _quant_ordered_hotkeys(
+            round_tasks, psql_db, cohort=await _group_members_of_round(round_tasks, psql_db), slots_only=True
+        )
         winners = ordered[: t_cst.QUANT_ROUND_ONE_ADVANCE]
         logger.info(f"advancing top {len(winners)}: {winners}")
         return winners
@@ -2551,16 +2567,20 @@ async def planned_round_ordered_hotkeys(
     round_tasks: list[TournamentTask],
     tournament_type: TournamentType,
     psql_db: PSQLDB,
+    slots_only: bool = False,
 ) -> list[str]:
     """Advancement order of a seeded text or planned image round: round 1 by its own task, rounds 2 and 3 by average rank
     over every round played so far (_quant_cumulative_ordered_hotkeys, as in compression). Ranked among the group's members,
-    so the boss's result on the round's task never takes a slot (its rank in the round is round_ranks_with_boss).
+    so the boss's result on the round's task never takes a slot (its rank in the round is round_ranks_with_boss). With
+    ``slots_only``, members with no valid result in the round are left out: they never take a slot.
 
     A round limited by round_task_top puts the miners it may advance first, each part in average-rank order."""
     if completed_round.round_number == 1:
         cohort = await _group_members_of_round(round_tasks, psql_db)
-        return await _quant_ordered_hotkeys(round_tasks, psql_db, cohort=cohort)
-    ordered = await _quant_cumulative_ordered_hotkeys(completed_round.tournament_id, completed_round, psql_db)
+        return await _quant_ordered_hotkeys(round_tasks, psql_db, cohort=cohort, slots_only=slots_only)
+    ordered = await _quant_cumulative_ordered_hotkeys(
+        completed_round.tournament_id, completed_round, psql_db, slots_only=slots_only
+    )
     eligible = await round_task_eligible(completed_round, round_tasks, tournament_type, psql_db)
     if eligible is None:
         return ordered
@@ -2573,7 +2593,7 @@ async def get_planned_group_winners(
     """Winners of a seeded text or planned image tournament's single-group round: the top advance of the tournament's round
     plan among its members by planned_round_ordered_hotkeys, taken only from the miners round_task_eligible allows."""
     advance = _planned_round_spec(tournament_type, completed_round.round_number).advance
-    ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament_type, psql_db)
+    ordered = await planned_round_ordered_hotkeys(completed_round, round_tasks, tournament_type, psql_db, slots_only=True)
     eligible = await round_task_eligible(completed_round, round_tasks, tournament_type, psql_db)
     winners = [hotkey for hotkey in ordered if hotkey != EMISSION_BURN_HOTKEY and (eligible is None or hotkey in eligible)]
     winners = winners[:advance]
