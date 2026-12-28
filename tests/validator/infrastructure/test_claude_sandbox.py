@@ -558,3 +558,10 @@ def test_other_400_is_not_skipped_to_the_next_model():
     with pytest.raises(ReviewQueryError):
         _run_chain(query)
     assert seen == ["claude-opus-5-5"]
+
+
+def test_rejected_request_on_the_last_model_without_a_cli_exit_is_not_a_verdict():
+    query, seen = _model_query({"claude-opus-5-5": [_Result(_REJECTED_400, is_error=True)]})
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query, models=["claude-opus-5-5"])
+    assert "upstream provider rejected" in str(raised.value)

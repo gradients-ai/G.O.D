@@ -103,3 +103,20 @@ def test_send_to_discord_cuts_an_overlong_message(monkeypatch):
     asyncio.run(notifications.send_to_discord("https://hook", "y" * 5000))
     assert len(posted[0]["content"]) == notifications.DISCORD_MESSAGE_LIMIT
     assert posted[0]["content"].endswith("(truncated)")
+
+
+def test_long_cluster_reasons_keep_the_approve_and_skip_lines(monkeypatch):
+    from types import SimpleNamespace
+
+    sent = _send(monkeypatch)
+    clusters = [SimpleNamespace(basis="t2", members=[_hk(i), _hk(i + 1)], reason="r" * 900) for i in range(8)]
+    hotkeys = [_hk(i) for i in range(9)]
+    asyncio.run(
+        notify_tournament_dedup_review(
+            "tourn_x", "text", "r2", clusters, hotkeys, "https://report", "https://hook",
+            unresolved_pairs=[(hotkeys[0], hotkeys[1])], pairs_judged=36, judge_errors=["e" * 900],
+        )
+    )
+    assert len(sent[0]) <= notifications.DISCORD_MESSAGE_LIMIT
+    assert "SET status='skipped'" in sent[0]
+    assert "Full report: https://report" in sent[0]

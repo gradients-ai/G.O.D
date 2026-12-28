@@ -66,8 +66,13 @@ CONFIG_PATH = Path(__file__).with_name("repo_dedup_config.json")
 # Distinct judge errors kept on a DedupResult for the gate's note and alert.
 MAX_JUDGE_ERRORS_KEPT = 3
 JUDGE_ERROR_MAX_CHARS = 600
-# Parts of a judge error that differ between pairs failing the same way: the pair label and the request id.
-_JUDGE_ERROR_VARIABLE = re.compile(r"^dedup \S+ vs \S+: |\"?request_id\"?\s*[:=]\s*\"?[\w-]+\"?|\breq_\w+")
+# Parts of a judge error that differ between pairs failing the same way: pair label, hotkeys, request id, timestamps.
+_JUDGE_ERROR_VARIABLE = re.compile(
+    r"^dedup \S+ vs \S+: "
+    r"|\b5[1-9A-HJ-NP-Za-km-z]{47}\b"
+    r"|\"?request_id\"?\s*[:=]\s*\"?[\w-]+\"?|\breq_\w+"
+    r"|\d{4}-\d\d-\d\d[T ][\d:.]+Z?"
+)
 
 
 def _judge_error_key(error: str) -> str:

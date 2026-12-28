@@ -300,6 +300,11 @@ async def _query_once(
             raise ReviewQueryError(f"{label}: {detail}") from exc
     if error_text is not None and is_failure(error_text):
         return result_text, error_text
+    if error_text is not None and _skippable(error_text):
+        # A rejected request or unserved model on the last model left: a failure, never a verdict.
+        detail = _failure_text(model, error_text, None, stderr)
+        logger.error(f"{label}: query failed: {detail}")
+        raise ReviewQueryError(f"{label}: {detail}")
     return result_text, None
 
 

@@ -120,6 +120,8 @@ async def notify_tournament_dedup_autoremoved(
 # Keeps the R2 dedup alert under Discord's limit even when every pair failed.
 JUDGE_ERROR_ALERT_CHARS = 400
 NO_VERDICT_PAIRS_SHOWN = 12
+MAX_CLUSTERS_SHOWN = 4
+CLUSTER_REASON_ALERT_CHARS = 150
 
 
 async def notify_tournament_dedup_review(
@@ -171,22 +173,31 @@ async def notify_tournament_dedup_review(
             rest = len(unresolved) - NO_VERDICT_PAIRS_SHOWN
             lines.append(f"No verdict ({len(unresolved)}): {shown}" + (f", +{rest} more" if rest > 0 else ""))
         lines.append(f"Flagged for removal ({len(flagged)}): {', '.join(flagged)}")
-        for index, cluster in enumerate(clusters, 1):
-            lines.append(f"  Cluster {index} [{cluster.basis}]: {', '.join(cluster.members)} - {cluster.reason}")
+        for index, cluster in enumerate(clusters[:MAX_CLUSTERS_SHOWN], 1):
+            reason = cluster.reason[:CLUSTER_REASON_ALERT_CHARS]
+            lines.append(f"  Cluster {index} [{cluster.basis}]: {', '.join(cluster.members)} - {reason}")
+        if len(clusters) > MAX_CLUSTERS_SHOWN:
+            lines.append(f"  +{len(clusters) - MAX_CLUSTERS_SHOWN} more cluster(s) in the report")
+        footer: list[str] = []
         if report_url:
-            lines.append(f"Full report: {report_url}")
-        lines.append("")
-        lines.append("Review the report and code, then in the DB:")
-        lines.append(
+            footer.append(f"Full report: {report_url}")
+        footer.append("")
+        footer.append("Review the report and code, then in the DB:")
+        footer.append(
             "  approve: UPDATE tournament_dedup_reviews "
             f"SET status='approved', reviewed_at=now() WHERE round_id='{round_id}';"
         )
-        lines.append("  edit first if needed: SET approved_eliminations='[\"hk\", ...]'::jsonb")
-        lines.append(
+        footer.append("  edit first if needed: SET approved_eliminations='[\"hk\", ...]'::jsonb")
+        footer.append(
             "  skip: UPDATE tournament_dedup_reviews "
             f"SET status='skipped', reviewed_at=now() WHERE round_id='{round_id}';"
         )
-        await send_to_discord(discord_url, "\n".join(lines))
+        tail = "\n".join(footer)
+        body = "\n".join(lines)
+        room = DISCORD_MESSAGE_LIMIT - len(tail) - 1
+        if len(body) > room:
+            body = body[: room - len(_TRUNCATED)] + _TRUNCATED
+        await send_to_discord(discord_url, body + "\n" + tail)
     except Exception as e:
         logger.error(f"Failed to send Discord notification for R2 dedup review: {e}")
 
