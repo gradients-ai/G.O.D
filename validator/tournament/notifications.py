@@ -51,10 +51,23 @@ async def notify_freeform_release_problem(subject: str, detail: str, discord_url
         logger.error(f"Failed to send Discord notification for freeform release problem: {e}")
 
 
+DISCORD_MESSAGE_LIMIT = 2000
+_TRUNCATED = "\n... (truncated)"
+
+
+def _fit_discord(message: str) -> str:
+    """Discord refuses a message over 2000 characters, so a longer one is cut rather than lost."""
+    if len(message) <= DISCORD_MESSAGE_LIMIT:
+        return message
+    return message[: DISCORD_MESSAGE_LIMIT - len(_TRUNCATED)] + _TRUNCATED
+
+
 async def send_to_discord(webhook: str, message: str):
     async with httpx.AsyncClient() as client:
-        payload = {"content": message}
+        payload = {"content": _fit_discord(message)}
         response = await client.post(webhook, json=payload)
+        if response.status_code >= 300:
+            logger.error(f"Discord webhook refused a message ({response.status_code}): {response.text[:300]}")
         return response
 
 async def notify_tournament_started(tournament_id: str, tournament_type: str, participants: int, discord_url: str | None):
@@ -104,6 +117,13 @@ async def notify_tournament_dedup_autoremoved(
         logger.error(f"Failed to send Discord notification for R1 dedup: {e}")
 
 
+# Keeps the R2 dedup alert under Discord's limit even when every pair failed.
+JUDGE_ERROR_ALERT_CHARS = 400
+NO_VERDICT_PAIRS_SHOWN = 12
+MAX_CLUSTERS_SHOWN = 4
+CLUSTER_REASON_ALERT_CHARS = 150
+
+
 async def notify_tournament_dedup_review(
     tournament_id: str,
     tournament_type: str,
@@ -112,31 +132,75 @@ async def notify_tournament_dedup_review(
     flagged: list[str],
     report_url: str | None,
     discord_url: str,
+    unresolved_pairs: list[tuple[str, str]] | None = None,
+    pairs_judged: int = 0,
+    judge_errors: list[str] | None = None,
 ):
-    """R2 ping: duplicates flagged by pairwise review; tournament halted pending approval."""
+    """R2 ping: duplicates flagged, or pairs the judge could not decide; tournament halted pending approval.
+
+    When the judge failed on pairs, the message leads with that error: "0 flagged" then means "not checked", not
+    "no duplicates"."""
     try:
+        unresolved = unresolved_pairs or []
+        if unresolved and flagged:
+            headline = (
+                f"Dedup (R2): functional duplicates flagged, and the Claude judge failed on {len(unresolved)} of "
+                f"{max(pairs_judged, len(unresolved))} pairs; tournament halted pending manual review."
+            )
+        elif unresolved and len(unresolved) >= pairs_judged:
+            headline = (
+                f"Dedup (R2): ERROR, the Claude judge failed on all {len(unresolved)} pairs; nothing was checked. "
+                "Tournament halted pending manual review."
+            )
+        elif unresolved:
+            headline = (
+                f"Dedup (R2): the Claude judge failed on {len(unresolved)} of {pairs_judged} pairs; "
+                "tournament halted pending manual review."
+            )
+        else:
+            headline = "Dedup (R2): functional duplicates flagged; tournament halted pending manual review."
         lines = [
-            "Dedup (R2): functional duplicates flagged; tournament halted pending manual review.",
+            headline,
             f"Tournament: {tournament_id} ({tournament_type})",
             f"Guarded round: {round_id}",
-            f"Flagged for removal ({len(flagged)}): {', '.join(flagged)}",
         ]
-        for index, cluster in enumerate(clusters, 1):
-            lines.append(f"  Cluster {index} [{cluster.basis}]: {', '.join(cluster.members)} - {cluster.reason}")
+        if unresolved:
+            errors = judge_errors or []
+            if errors:
+                more = f" (+{len(errors) - 1} other error(s) in the logs)" if len(errors) > 1 else ""
+                lines.append(f"Judge error: {errors[0][:JUDGE_ERROR_ALERT_CHARS]}{more}")
+            shown = ", ".join(f"{a[:8]} vs {b[:8]}" for a, b in unresolved[:NO_VERDICT_PAIRS_SHOWN])
+            rest = len(unresolved) - NO_VERDICT_PAIRS_SHOWN
+            lines.append(f"No verdict ({len(unresolved)}): {shown}" + (f", +{rest} more" if rest > 0 else ""))
+        lines.append(f"Flagged for removal ({len(flagged)}): {', '.join(flagged)}")
+        for index, cluster in enumerate(clusters[:MAX_CLUSTERS_SHOWN], 1):
+            reason = cluster.reason[:CLUSTER_REASON_ALERT_CHARS]
+            lines.append(f"  Cluster {index} [{cluster.basis}]: {', '.join(cluster.members)} - {reason}")
+        if len(clusters) > MAX_CLUSTERS_SHOWN:
+            lines.append(f"  +{len(clusters) - MAX_CLUSTERS_SHOWN} more cluster(s) in the report")
+        footer: list[str] = []
         if report_url:
-            lines.append(f"Full report: {report_url}")
-        lines.append("")
-        lines.append("Review the report and code, then in the DB:")
-        lines.append(
+            footer.append(f"Full report: {report_url}")
+        footer.append("")
+        footer.append("Review the report and code, then in the DB:")
+        footer.append(
             "  approve: UPDATE tournament_dedup_reviews "
             f"SET status='approved', reviewed_at=now() WHERE round_id='{round_id}';"
         )
-        lines.append("  edit first if needed: SET approved_eliminations='[\"hk\", ...]'::jsonb")
-        lines.append(
+        footer.append("  edit first if needed: SET approved_eliminations='[\"hk\", ...]'::jsonb")
+        footer.append(
             "  skip: UPDATE tournament_dedup_reviews "
             f"SET status='skipped', reviewed_at=now() WHERE round_id='{round_id}';"
         )
-        await send_to_discord(discord_url, "\n".join(lines))
+        tail = "\n".join(footer)
+        if report_url and len(tail) > DISCORD_MESSAGE_LIMIT * 7 // 10:
+            # A very long report URL would crowd out the approve/skip lines; point at the DB row instead.
+            tail = "\n".join(["Full report: URL too long, see tournament_dedup_reviews.report_url", *footer[1:]])
+        body = "\n".join(lines)
+        room = DISCORD_MESSAGE_LIMIT - len(tail) - 1
+        if len(body) > room:
+            body = body[: room - len(_TRUNCATED)] + _TRUNCATED
+        await send_to_discord(discord_url, body + "\n" + tail)
     except Exception as e:
         logger.error(f"Failed to send Discord notification for R2 dedup review: {e}")
 

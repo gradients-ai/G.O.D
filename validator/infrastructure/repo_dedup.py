@@ -61,7 +61,33 @@ def _sanitize_reason(text: str, tokens: set[str]) -> str:
     cleaned = sanitize_git_text(text, *tokens)
     return _GH_TOKEN_RE.sub("***", cleaned)
 
+
 CONFIG_PATH = Path(__file__).with_name("repo_dedup_config.json")
+# Distinct judge errors kept on a DedupResult for the gate's note and alert.
+MAX_JUDGE_ERRORS_KEPT = 3
+JUDGE_ERROR_MAX_CHARS = 600
+# Parts of a judge error that differ between pairs failing the same way: pair label, hotkeys, request id, timestamps.
+_JUDGE_ERROR_VARIABLE = re.compile(
+    r"^dedup \S+ vs \S+: "
+    r"|(?<![1-9A-HJ-NP-Za-km-z])5[1-9A-HJ-NP-Za-km-z]{47}(?![1-9A-HJ-NP-Za-km-z])"
+    r"|\"?request_id\"?\s*[:=]\s*\"?[\w-]+\"?|\breq_\w+"
+    r"|\d{4}-\d\d-\d\d[T ][\d:.]+Z?"
+)
+
+
+def _judge_error_key(error: str) -> str:
+    """What two judge errors must share to count as the same failure (cut first, as the kept copy is)."""
+    return _JUDGE_ERROR_VARIABLE.sub("", error[:JUDGE_ERROR_MAX_CHARS])
+
+
+def _keep_judge_error(judge_errors: list[str], error: str) -> None:
+    """Keep up to MAX_JUDGE_ERRORS_KEPT distinct judge errors (the same failure on many pairs is kept once)."""
+    if len(judge_errors) >= MAX_JUDGE_ERRORS_KEPT:
+        return
+    key = _judge_error_key(error)
+    if any(_judge_error_key(kept) == key for kept in judge_errors):
+        return
+    judge_errors.append(error[:JUDGE_ERROR_MAX_CHARS])
 
 
 @lru_cache(maxsize=1)
@@ -553,6 +579,7 @@ async def run_pairwise_dedup(
         dup_pairs: list[tuple[str, str]] = list(hash_pairs)
         evasion: set[str] = set()
         unresolved: list[tuple[str, str]] = []
+        judge_errors: list[str] = []
 
         # Collapse hash-duplicate clusters to one representative each so T2 only compares
         # representatives. hash_pairs already link every member to its rep, so a duplicate
@@ -575,10 +602,12 @@ async def run_pairwise_dedup(
                 try:
                     verdict = await _judge_pair(temp_root, a, b, file_summary, runtime_context)
                 except Exception as exc:
+                    error = _sanitize_reason(str(exc), repo_tokens)
                     logger.error(
                         f"dedup T2 pair {idx}/{total}: {a[:8]} vs {b[:8]} -> "
-                        f"UNRESOLVED ({exc}); skipping pair and flagging for manual review"
+                        f"UNRESOLVED ({error}); skipping pair and flagging for manual review"
                     )
+                    _keep_judge_error(judge_errors, error)
                     return (a, b, None)
                 verdict.reason = _sanitize_reason(verdict.reason, repo_tokens)
                 logger.info(
@@ -618,6 +647,8 @@ async def run_pairwise_dedup(
             evasion_hotkeys=sorted(evasion),
             unclonable_hotkeys=sorted(h for h, p in prepared.items() if not p.clone_ok),
             unresolved_pairs=sorted(unresolved),
+            pairs_judged=total,
+            judge_errors=judge_errors,
         )
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
