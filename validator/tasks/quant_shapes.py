@@ -37,13 +37,14 @@ QUANT_SUPPORTED_MODEL_TYPES = (
     "smollm3",
 )
 # More dense architectures a task of a named kind can use, checked for that kind alone (general slots check their drawn
-# kind). Each was tested kind by kind on one small public model, on an H100 in the quant-evaluator image. exaone4 has no
-# GGUF rule yet (gguf_supported).
+# kind). Each was tested kind by kind on one small public model, on an H100 in the quant-evaluator image (GGUF: the
+# layout check, gguf_supported, derived from convert_hf_to_gguf; GPU check pending).
 QUANT_KIND_MODEL_TYPES: dict[QuantKind, tuple[str, ...]] = {
     QuantKind.FREE: ("exaone4",),
     QuantKind.FIXED: ("exaone4",),
     QuantKind.MIXED: ("exaone4",),
     QuantKind.MLX: ("exaone4",),
+    QuantKind.GGUF: ("exaone4",),
 }
 # Any of these in config.json marks a mixture-of-experts model, which is not supported.
 MOE_CONFIG_KEYS = ("num_local_experts", "num_experts", "n_routed_experts", "moe_intermediate_size", "num_experts_per_tok")

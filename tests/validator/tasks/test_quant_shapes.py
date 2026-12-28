@@ -163,14 +163,18 @@ def _gguf_config(architecture: str, model_type: str, **overrides) -> dict:
 
 
 def test_gguf_supported_takes_the_gguf_architectures_and_names_why_not_for_the_rest():
-    assert quant_shapes.gguf_supported(_gguf_config("Qwen2ForCausalLM", "qwen2")) is None
-    assert quant_shapes.gguf_supported(_gguf_config("LlamaForCausalLM", "llama")) is None
     for architecture, model_type in (
+        ("Qwen2ForCausalLM", "qwen2"),
+        ("LlamaForCausalLM", "llama"),
         ("GraniteForCausalLM", "granite"),
         ("SmolLM3ForCausalLM", "smollm3"),
         ("Olmo2ForCausalLM", "olmo2"),
-        ("Phi3ForCausalLM", "phi3"),
+        ("Exaone4ForCausalLM", "exaone4"),
     ):
+        assert quant_shapes.gguf_supported(_gguf_config(architecture, model_type)) is None
+    phi3 = _gguf_config("Phi3ForCausalLM", "phi3", max_position_embeddings=4096, original_max_position_embeddings=4096)
+    assert quant_shapes.gguf_supported(phi3) is None
+    for architecture, model_type in (("Lfm2ForCausalLM", "lfm2"), ("FalconForCausalLM", "falcon")):
         assert "not supported for GGUF" in quant_shapes.gguf_supported(_gguf_config(architecture, model_type))
     assert quant_shapes.gguf_supported(_gguf_config("Qwen2ForCausalLM", "qwen2", attention_bias=True)) is not None
     assert quant_shapes.gguf_supported({"architectures": ["Qwen2ForCausalLM"]}) is not None
@@ -179,7 +183,7 @@ def test_gguf_supported_takes_the_gguf_architectures_and_names_why_not_for_the_r
 async def test_the_gguf_filter_skips_unsupported_and_unreadable_models(monkeypatch, tmp_path):
     configs = {
         "org/qwen": _gguf_config("Qwen2ForCausalLM", "qwen2"),
-        "org/granite": _gguf_config("GraniteForCausalLM", "granite"),
+        "org/lfm2": _gguf_config("Lfm2ForCausalLM", "lfm2"),
         "org/llama": _gguf_config("LlamaForCausalLM", "llama"),
     }
 
@@ -193,7 +197,7 @@ async def test_the_gguf_filter_skips_unsupported_and_unreadable_models(monkeypat
     monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
 
     async def models():
-        for model_id in ("org/qwen", "org/granite", "org/gone", "org/llama"):
+        for model_id in ("org/qwen", "org/lfm2", "org/gone", "org/llama"):
             yield model_id
 
     assert [model_id async for model_id in quant_shapes.filter_gguf_supported(models())] == ["org/qwen", "org/llama"]
@@ -225,31 +229,33 @@ async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_pat
 
 
 ALL_KINDS = set(QuantKind)
-ALL_BUT_GGUF = ALL_KINDS - {QuantKind.GGUF}
+ALL_BUT_MLX = ALL_KINDS - {QuantKind.MLX}
 
 
 @pytest.mark.parametrize(
     "model_type, kinds",
     [
         ("qwen3", ALL_KINDS),
-        ("exaone4", ALL_BUT_GGUF),
-        ("olmo2", ALL_BUT_GGUF),
-        ("granite", {QuantKind.FREE, QuantKind.FIXED, QuantKind.MIXED}),
+        ("exaone4", ALL_KINDS),
+        ("olmo2", ALL_KINDS),
+        ("smollm3", ALL_KINDS),
+        ("granite", ALL_BUT_MLX),
         ("lfm2", set()),
         ("falcon", set()),
     ],
 )
 def test_kinds_follow_the_per_type_lists(model_type, kinds):
-    """The GPU-tested matrix: exaone4 and olmo2 take every kind but GGUF (no GGUF rule), granite no MLX."""
-    architectures = {"qwen3": ["Qwen3ForCausalLM"]}.get(model_type, [f"{model_type.capitalize()}ForCausalLM"])
+    """The tested matrix: these dense types take every kind (GGUF on its derived rule), granite no MLX."""
+    architectures = {"qwen3": ["Qwen3ForCausalLM"], "smollm3": ["SmolLM3ForCausalLM"]}.get(
+        model_type, [f"{model_type.capitalize()}ForCausalLM"]
+    )
     config = _qwen2_1_5b(model_type=model_type, architectures=architectures)
-    if model_type == "qwen3":
-        config.update(_gguf_ready_extras())
+    config.update(_gguf_ready_extras())
     assert set(quant_shapes.quant_kinds_supported(config)) == kinds
 
 
 def _gguf_ready_extras() -> dict:
-    """Keys expected_gguf_base reads beyond the shape keys, for a plain Qwen3 config."""
+    """Keys expected_gguf_base reads beyond the shape keys, for a plain dense config."""
     return {
         "num_hidden_layers": 2,
         "vocab_size": 1024,
