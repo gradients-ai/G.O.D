@@ -358,7 +358,7 @@ class GroupMatchStanding(BaseModel):
     summed_gap: float = 0.0
     # Matches this competitor ranked first on; in quant tournaments the tiebreak right after average rank.
     first_places: int = 0
-    # Average rank on the most recent round's task(s) within the cohort (R3 viability; not a tiebreak). 0 when not tracked.
+    # Average rank on the most recent round's task(s) within the cohort (R3 viability, and the tiebreak after summed gap). 0 when not tracked.
     recent_round_rank: float = 0.0
 
     @property

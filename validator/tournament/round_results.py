@@ -2698,7 +2698,7 @@ def _standing_tie_key(standing: GroupMatchStanding) -> tuple[bool, float, float,
 
 
 def _shared_standing_ranks(standings: list[GroupMatchStanding]) -> dict[str, int]:
-    """1-based ranks of ordered standings, where entries level on everything before the seeded shuffle share the best of
+    """1-based ranks of ordered standings, where entries level on everything before the hotkey share the best of
     their positions: the hotkey orders them but never ranks one ahead of another."""
     ranks: dict[str, int] = {}
     for index, standing in enumerate(standings):

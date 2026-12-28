@@ -221,6 +221,20 @@ async def test_a_scored_fail_ranks_last_on_its_task(tournament):
 
 
 @pytest.mark.asyncio
+async def test_summed_gap_comes_before_the_most_recent_round_rank(tournament):
+    # A: R1 1, R2 2 (gap 0.1). B: R1 2 (gap 1.0), R2 1. Both mean 1.5; B was better in R2, but A's summed gap is smaller.
+    tournament(
+        {
+            ROUND1_TASK: [_instruct("A", 1.0), _instruct("B", 2.0)],
+            ROUND2_TASK: [_freeform("B", 100), _freeform("A", 110)],
+        },
+        {1: ["A", "B"], 2: ["A", "B"]},
+    )
+
+    assert await rr._quant_cumulative_ordered_hotkeys(TOURNAMENT_ID, _round(2), None) == ["A", "B"]
+
+
+@pytest.mark.asyncio
 async def test_mean_rank_tie_goes_to_the_better_rank_in_the_most_recent_round(tournament):
     # A: R1 1, R2 2. B: R1 2, R2 1. Both mean 1.5; B was better in the latest round (R2).
     tournament(
