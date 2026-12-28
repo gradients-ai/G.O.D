@@ -657,7 +657,7 @@ changes:
       Make sure your compression script reads the architecture from the model's config.json instead of
       assuming a Llama or Qwen layout, and check that your GGUF, MLX, fixed and mixed outputs pass the format
       checks on the new architectures. Test before 11 January 2027.
-    prs: []
+    prs: [1585]
     docs: []
     shipped_on: null
 
