@@ -58,7 +58,6 @@ from validator.tasks.models import RawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_input_repo import is_adapter_repo
-from validator.tasks.quant_shapes import filter_gguf_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import _get_instruct_text_datasets
 from validator.tasks.synthetics.scheduler import _get_text_models
@@ -326,14 +325,10 @@ async def _draw_instruct(
         return await create_synthetic_instruct_text_task(
             config, models, datasets, enable_kl=False, allow_augmentation=False, carve_calibration=True
         )
-    # Input and text round seeds: quant-compatible band, augmentation rolled, calibration carved.
+    # Input and text round seeds: any model of the band (compression does not narrow a text task's pool), augmentation
+    # rolled, calibration carved.
     label = f"Tournament {tournament_id}: seed {role.value}"
-    pool = _without_models(_get_text_models(keypair, *_draw_band(role)), avoided_models, label)
-    models = filter_quant_compatible(pool)
-    if role in TEXT_INSTRUCT_SEED_ROLES:
-        # A compression tournament compresses this model and any of its slots may draw GGUF, which is drawn later and in
-        # the compression tournament: the text seed is a model the GGUF check can hold a file to.
-        models = filter_gguf_supported(models)
+    models = _without_models(_get_text_models(keypair, *_draw_band(role)), avoided_models, label)
     return await create_synthetic_instruct_text_task(
         config, models, datasets, enable_kl=False, allow_augmentation=True, carve_calibration=True
     )

@@ -219,7 +219,6 @@ def env(monkeypatch):
     monkeypatch.setattr(seed_tasks, "_get_text_models", text_models)
     monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
     monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
-    monkeypatch.setattr(seed_tasks, "filter_gguf_supported", lambda pool: pool)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", make_instruct)
     monkeypatch.setattr(seed_tasks, "create_chained_quant_task", make_chained)
     monkeypatch.setattr(seed_tasks, "repoint_chained_quant_task", ns.repoint)
@@ -1621,21 +1620,22 @@ class TestCreateSeedFailures:
 
 
 @pytest.mark.parametrize(
-    ("role", "gguf_checked"),
+    ("role", "quant_checked"),
     [
-        (SeedRole.TEXT_R1, True),
-        (SeedRole.TEXT_R2, True),
-        (SeedRole.TEXT_R3, True),
+        (SeedRole.TEXT_R1, False),
+        (SeedRole.TEXT_R2, False),
+        (SeedRole.TEXT_R3, False),
         (SeedRole.INPUT_SMALL, False),
+        (SeedRole.BOSS_INSTRUCT, True),
     ],
 )
-async def test_the_text_seeds_compression_compresses_take_only_models_the_gguf_check_accepts(monkeypatch, role, gguf_checked):
-    """Any compression slot may draw GGUF, and the draw happens later in the compression tournament, so every text instruct
-    seed comes from the architectures a GGUF file can be held to."""
+async def test_only_the_boss_instruct_seed_is_drawn_from_the_quant_pool(monkeypatch, role, quant_checked):
+    """A text or input seed may be any model of its band: compression does not narrow a text task's pool. Only the boss
+    instruct seed, which exists to feed the chained compression seeds, keeps to quant-compatible models."""
     marks = []
 
-    def gguf(pool):
-        marks.append("gguf")
+    def compatible(pool):
+        marks.append("quant")
         return pool
 
     async def models(*_):
@@ -1646,9 +1646,10 @@ async def test_the_text_seeds_compression_compresses_take_only_models_the_gguf_c
     monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
     monkeypatch.setattr(seed_tasks, "_excluded_datasets", AsyncMock(return_value=frozenset()))
     monkeypatch.setattr(seed_tasks, "_without_datasets", lambda datasets, excluded: datasets)
-    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
-    monkeypatch.setattr(seed_tasks, "filter_gguf_supported", gguf)
+    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", compatible)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", made)
 
     assert await seed_tasks._draw_instruct(role, TID, SimpleNamespace(keypair=None)) == "task"
-    assert marks == (["gguf"] if gguf_checked else [])
+    assert marks == (["quant"] if quant_checked else [])
+    drawn = made.await_args.args[1]
+    assert [model async for model in drawn] == ["org/model"]
