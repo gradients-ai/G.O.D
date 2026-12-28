@@ -364,12 +364,14 @@ class GroupMatchStanding(BaseModel):
     # Matches of the most recent round that were scored, and how many of them this competitor has a valid result on.
     recent_round_matches: int = 0
     recent_round_attended: int = 0
+    # Whether any task of the most recent round has a result from anyone (the boss and non-cohort entries included).
+    recent_round_scored: bool = False
 
     @property
     def has_recent_result(self) -> bool:
-        """A valid result on a task of the most recent round, so it may take an advancement slot. True when that round has
-        no scored task at all, as there is then nothing to tell entries apart by."""
-        return self.recent_round_attended > 0 or self.recent_round_matches == 0
+        """A valid result on a task of the most recent round, so it may take an advancement slot. True when nobody at all
+        has a result on that round (e.g. an eval outage), as there is then nothing to tell entries apart by."""
+        return self.recent_round_attended > 0 or not self.recent_round_scored
 
     @property
     def average_rank(self) -> float:

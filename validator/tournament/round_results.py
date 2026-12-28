@@ -2185,8 +2185,11 @@ async def _small_tournament_standings(
     if recent_round_id is None and round_tasks:
         recent_round_id = round_tasks[-1].round_id
     competitors: set[str] = set(cohort or ())
+    recent_round_scored = False
     for task in round_tasks:
         miner_results = await get_task_results_for_ranking(task.task_id, psql_db)
+        # Any result on the round, the boss's and those outside the cohort included, means the round was scored.
+        recent_round_scored = recent_round_scored or (bool(miner_results) and task.round_id == recent_round_id)
         if cohort is not None:
             miner_results = [result for result in miner_results if result.hotkey in cohort]
         if not miner_results:
@@ -2268,6 +2271,7 @@ async def _small_tournament_standings(
             recent_round_rank=recent_round_rank / recent_round_matches if recent_round_matches else 0.0,
             recent_round_matches=recent_round_matches,
             recent_round_attended=recent_round_attended,
+            recent_round_scored=recent_round_scored,
         )
 
     ordered = sorted(

@@ -243,3 +243,15 @@ async def test_a_latest_round_with_no_scored_task_filters_nobody(wire):
     slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
 
     assert slots == ["B", "A"]
+
+
+@pytest.mark.asyncio
+async def test_a_latest_round_scored_only_for_others_still_filters(wire):
+    # Round 2's task has a result only from a hotkey outside the cohort (the boss): the round was scored, so cohort
+    # members with no result on it take no slot.
+    wire([[_result("B", 1.0), _result("A", 2.0)], [_result("BOSS", 1.0)]])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == []
