@@ -65,6 +65,24 @@ def _sanitize_reason(text: str, tokens: set[str]) -> str:
 CONFIG_PATH = Path(__file__).with_name("repo_dedup_config.json")
 # Distinct judge errors kept on a DedupResult for the gate's note and alert.
 MAX_JUDGE_ERRORS_KEPT = 3
+JUDGE_ERROR_MAX_CHARS = 600
+# Parts of a judge error that differ between pairs failing the same way: the pair label and the request id.
+_JUDGE_ERROR_VARIABLE = re.compile(r"^dedup \S+ vs \S+: |\"?request_id\"?\s*[:=]\s*\"?[\w-]+\"?|\breq_\w+")
+
+
+def _judge_error_key(error: str) -> str:
+    """What two judge errors must share to count as the same failure."""
+    return _JUDGE_ERROR_VARIABLE.sub("", error)[:JUDGE_ERROR_MAX_CHARS]
+
+
+def _keep_judge_error(judge_errors: list[str], error: str) -> None:
+    """Keep up to MAX_JUDGE_ERRORS_KEPT distinct judge errors (the same failure on many pairs is kept once)."""
+    if len(judge_errors) >= MAX_JUDGE_ERRORS_KEPT:
+        return
+    key = _judge_error_key(error)
+    if any(_judge_error_key(kept) == key for kept in judge_errors):
+        return
+    judge_errors.append(error[:JUDGE_ERROR_MAX_CHARS])
 
 
 @lru_cache(maxsize=1)
@@ -584,8 +602,7 @@ async def run_pairwise_dedup(
                         f"dedup T2 pair {idx}/{total}: {a[:8]} vs {b[:8]} -> "
                         f"UNRESOLVED ({error}); skipping pair and flagging for manual review"
                     )
-                    if error not in judge_errors and len(judge_errors) < MAX_JUDGE_ERRORS_KEPT:
-                        judge_errors.append(error[:600])
+                    _keep_judge_error(judge_errors, error)
                     return (a, b, None)
                 verdict.reason = _sanitize_reason(verdict.reason, repo_tokens)
                 logger.info(

@@ -51,10 +51,23 @@ async def notify_freeform_release_problem(subject: str, detail: str, discord_url
         logger.error(f"Failed to send Discord notification for freeform release problem: {e}")
 
 
+DISCORD_MESSAGE_LIMIT = 2000
+_TRUNCATED = "\n... (truncated)"
+
+
+def _fit_discord(message: str) -> str:
+    """Discord refuses a message over 2000 characters, so a longer one is cut rather than lost."""
+    if len(message) <= DISCORD_MESSAGE_LIMIT:
+        return message
+    return message[: DISCORD_MESSAGE_LIMIT - len(_TRUNCATED)] + _TRUNCATED
+
+
 async def send_to_discord(webhook: str, message: str):
     async with httpx.AsyncClient() as client:
-        payload = {"content": message}
+        payload = {"content": _fit_discord(message)}
         response = await client.post(webhook, json=payload)
+        if response.status_code >= 300:
+            logger.error(f"Discord webhook refused a message ({response.status_code}): {response.text[:300]}")
         return response
 
 async def notify_tournament_started(tournament_id: str, tournament_type: str, participants: int, discord_url: str | None):
@@ -104,6 +117,11 @@ async def notify_tournament_dedup_autoremoved(
         logger.error(f"Failed to send Discord notification for R1 dedup: {e}")
 
 
+# Keeps the R2 dedup alert under Discord's limit even when every pair failed.
+JUDGE_ERROR_ALERT_CHARS = 400
+NO_VERDICT_PAIRS_SHOWN = 12
+
+
 async def notify_tournament_dedup_review(
     tournament_id: str,
     tournament_type: str,
@@ -122,7 +140,12 @@ async def notify_tournament_dedup_review(
     "no duplicates"."""
     try:
         unresolved = unresolved_pairs or []
-        if unresolved and len(unresolved) >= pairs_judged:
+        if unresolved and flagged:
+            headline = (
+                f"Dedup (R2): functional duplicates flagged, and the Claude judge failed on {len(unresolved)} of "
+                f"{max(pairs_judged, len(unresolved))} pairs; tournament halted pending manual review."
+            )
+        elif unresolved and len(unresolved) >= pairs_judged:
             headline = (
                 f"Dedup (R2): ERROR, the Claude judge failed on all {len(unresolved)} pairs; nothing was checked. "
                 "Tournament halted pending manual review."
@@ -140,9 +163,13 @@ async def notify_tournament_dedup_review(
             f"Guarded round: {round_id}",
         ]
         if unresolved:
-            for error in judge_errors or []:
-                lines.append(f"Judge error: {error}")
-            lines.append(f"No verdict ({len(unresolved)}): " + ", ".join(f"{a[:8]} vs {b[:8]}" for a, b in unresolved))
+            errors = judge_errors or []
+            if errors:
+                more = f" (+{len(errors) - 1} other error(s) in the logs)" if len(errors) > 1 else ""
+                lines.append(f"Judge error: {errors[0][:JUDGE_ERROR_ALERT_CHARS]}{more}")
+            shown = ", ".join(f"{a[:8]} vs {b[:8]}" for a, b in unresolved[:NO_VERDICT_PAIRS_SHOWN])
+            rest = len(unresolved) - NO_VERDICT_PAIRS_SHOWN
+            lines.append(f"No verdict ({len(unresolved)}): {shown}" + (f", +{rest} more" if rest > 0 else ""))
         lines.append(f"Flagged for removal ({len(flagged)}): {', '.join(flagged)}")
         for index, cluster in enumerate(clusters, 1):
             lines.append(f"  Cluster {index} [{cluster.basis}]: {', '.join(cluster.members)} - {cluster.reason}")

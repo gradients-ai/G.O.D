@@ -43,3 +43,63 @@ def test_flagged_without_failures_keeps_the_duplicate_headline(monkeypatch):
     _notify()
     assert sent[0].startswith("Dedup (R2): functional duplicates flagged;")
     assert "No verdict" not in sent[0]
+
+
+def _hk(i: int) -> str:
+    return f"5{i:07d}" + "x" * 40
+
+
+_LONG_400 = (
+    'model claude-opus-5-5; API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":'
+    '"The upstream provider rejected the request as invalid"},"request_id":"01MAYHFGY9HPS38GAC3T8FWGRN"}; '
+    "CLI stderr: " + "x" * 500
+)
+
+
+def test_every_pair_failing_in_a_36_pair_gate_fits_one_discord_message(monkeypatch):
+    sent = _send(monkeypatch)
+    hotkeys = [_hk(i) for i in range(9)]
+    pairs = [(a, b) for n, a in enumerate(hotkeys) for b in hotkeys[n + 1 :]]
+    _notify(unresolved_pairs=pairs, pairs_judged=36, judge_errors=[f"dedup {i}: {_LONG_400}" for i in range(3)])
+    text = sent[0]
+    assert len(text) <= notifications.DISCORD_MESSAGE_LIMIT
+    assert "failed on all 36 pairs" in text
+    assert "+24 more" in text
+    assert "(+2 other error(s) in the logs)" in text
+    assert "SET status='skipped'" in text
+
+
+def test_flagged_and_failed_pairs_do_not_say_nothing_was_checked(monkeypatch):
+    sent = _send(monkeypatch)
+    asyncio.run(
+        notify_tournament_dedup_review(
+            "tourn_x", "text", "r2", [], ["5Aaaaaaaa1"], None, "https://hook",
+            unresolved_pairs=[("5Aaaaaaaa1", "5Bbbbbbbb1")], pairs_judged=1, judge_errors=[],
+        )
+    )
+    assert sent[0].startswith("Dedup (R2): functional duplicates flagged, and the Claude judge failed on 1 of 1 pairs")
+    assert "nothing was checked" not in sent[0]
+
+
+def test_send_to_discord_cuts_an_overlong_message(monkeypatch):
+    posted: list[dict] = []
+
+    class _Response:
+        status_code = 204
+        text = ""
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json):
+            posted.append(json)
+            return _Response()
+
+    monkeypatch.setattr(notifications.httpx, "AsyncClient", _Client)
+    asyncio.run(notifications.send_to_discord("https://hook", "y" * 5000))
+    assert len(posted[0]["content"]) == notifications.DISCORD_MESSAGE_LIMIT
+    assert posted[0]["content"].endswith("(truncated)")

@@ -198,10 +198,10 @@ _UNKNOWN_MODEL_ERROR = re.compile(
     r"API Error: 404\b[^\n]*?\bmodel\b|API Error:[^\n]*?not_found_error[^\n]*?\bmodel\b",
     re.IGNORECASE,
 )
-# A request the provider refuses (API 400 invalid_request_error, e.g. "The upstream provider rejected the request as
-# invalid"). Often tied to the model, so the next model in the chain is tried; not remembered, as it can also be the
-# request itself.
-_REJECTED_REQUEST_ERROR = re.compile(r"API Error: 400\b", re.IGNORECASE)
+# The proxy refusing a request for one model (API 400 "The upstream provider rejected the request as invalid"; on
+# 28 Dec only claude-opus-5-5 got it from the pinned CLI). The next model in the chain is tried; not remembered.
+# Other 400s (context too long, low credit) fail the same way on every model, so they are not skipped.
+_REJECTED_REQUEST_ERROR = re.compile(r"API Error: 400\b[^\n]*?upstream provider rejected", re.IGNORECASE)
 # Lines of CLI stderr kept for the error message of a failed query.
 STDERR_TAIL_LINES = 20
 # How long a model answered with a 404 is left out of the chain before it is tried again.

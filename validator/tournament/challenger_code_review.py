@@ -43,6 +43,8 @@ from validator.tournament.task_results import get_task_results_for_ranking
 logger = get_logger(__name__)
 
 _RESOLVED_ALLOW = frozenset({"clean", "rejected"})
+# A failed review's error (model, API error, CLI stderr) can run to ~2k chars; the alert keeps this much.
+CODE_REVIEW_ERROR_ALERT_CHARS = 800
 _UNRESOLVED_HOLD = frozenset({"pending", "error", "needs_review"})
 
 # After a transient API error the next review waits this long, so a long outage does not re-clone a repo every cycle.
@@ -180,7 +182,7 @@ async def evaluate_round2_code_reviews(
                 tournament.tournament_id,
                 tournament.tournament_type.value,
                 hotkey,
-                f"Code review failed: {exc}",
+                f"Code review failed: {str(exc)[:CODE_REVIEW_ERROR_ALERT_CHARS]}",
                 None,
                 config.discord_url,
             )

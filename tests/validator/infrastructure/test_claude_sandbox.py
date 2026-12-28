@@ -480,7 +480,8 @@ _PROD_400 = (_Result(_REJECTED_400, is_error=True), _CLI_EXIT)
     "text,expected",
     [
         (_REJECTED_400, True),
-        ("API Error: 400 input length and max_tokens exceed context limit", True),
+        ("API Error: 400 input length and max_tokens exceed context limit", False),
+        ("API Error: 400 credit balance is too low", False),
         ("API Error: 401 invalid key", False),
         ("API Error: 4000 tokens", False),
         ("", False),
@@ -540,3 +541,20 @@ def test_stderr_callback_is_set_on_real_agent_options():
     assert copy.stderr is not None and options.stderr is None
     copy.stderr("x")
     assert lines == ["x"]
+
+
+def test_rejected_request_on_every_model_tries_each_once_then_raises(_no_outage_and_no_sleep):
+    query, seen = _model_query({model: [_PROD_400] for model in _CHAIN})
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query)
+    assert seen == list(_CHAIN)
+    assert not isinstance(raised.value, claude_sandbox.TransientReviewError)
+    assert _no_outage_and_no_sleep == []
+
+
+def test_other_400_is_not_skipped_to_the_next_model():
+    too_long = (_Result("API Error: 400 input length and max_tokens exceed context limit", is_error=True), _CLI_EXIT)
+    query, seen = _model_query({"claude-opus-5-5": [too_long], "claude-opus-5": [_Result("ok")]})
+    with pytest.raises(ReviewQueryError):
+        _run_chain(query)
+    assert seen == ["claude-opus-5-5"]
