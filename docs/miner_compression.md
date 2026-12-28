@@ -50,7 +50,6 @@ Each task's kind is free (the freeform track), fixed, mixed precision, MLX or GG
 - Viability cut: the miners that advance from round 2 are checked against every possible round-3 ranking. A miner that no ranking could place first or joint first on average rank is dropped. Round 3 can therefore have fewer miners than advanced from round 2.
 - The miner that advances from round 3 is the challenger.
 - From 11 January 2027 round 2 is a [general task](#general-tasks): a public base model on general web text takes the place of the text boss's round-2 model.
-- A text task can be on any model of its size band, so its model may not suit the kind a compression task drew (for example a GGUF task on an architecture GGUF does not cover, or a free task on a model vLLM cannot load without remote code). The compression task then compresses a base model of its own instead of the text boss's model: one from [`GENERAL_QUANT_MODELS`](../validator/tournament/constants.py) in the same size band as the text task, that the kind can use. It keeps its kind and the text task's data. The pick is fixed per tournament and task, so a replacement task gets the same model. As on a general task, nobody has fine-tuned it.
 
 <details>
 <summary>Ranking details</summary>
@@ -341,6 +340,7 @@ Every task of every compression tournament draws its kind: the three rounds, the
 - From the second draw on, whole bit widths are shared between fixed, MLX and GGUF (in the first draw two of them can have the same width). A GGUF file type counts as the whole width in its name: `Q3_K_M` and `IQ3_XXS` are both 3-bit. Each mixed-precision budget is a width of its own: mixed at 3.0 does not use up 3-bit.
 - Free has no width and may come up twice. Each free task draws its own loss budget: one free task of every tournament has a budget of 0, and two free tasks of a tournament never have the same budget.
 - The draw is seeded by the tournament, so a replaced task keeps the kind, format and budget of the task it replaces.
+- A task built on a text task always compresses the model the text task passes in. Text tasks can use any model of their size band, so a drawn kind may not handle that model's architecture (for example GGUF on an architecture GGUF does not cover, or MLX on Granite). The task's kind is then changed to one that can: a kind with the same bit width if there is one, else a width the tournament has not used, else free. The change is fixed per tournament, task and model, so a replaced task on the same model gets the same kind. Read the kind from what your code receives, as above.
 - Read the kind from what your code receives: `--task-type` is `QuantFreeformTask` for free and `QuantFixedTask` for every other kind, and `--quant-spec` carries `"kind": "mixed"`, `"kind": "mlx"` or `"kind": "gguf"` (a fixed format has no `kind` key).
 - From 11 January 2027 the registration lint is enforced for every compression entry, whatever kinds its tasks draw: git dependencies pinned to a commit SHA and pip installs hash-pinned. A Dockerfile that installs `mlx` or `mlx_lm`, or clones and builds llama.cpp, must pin them the same way.
 
