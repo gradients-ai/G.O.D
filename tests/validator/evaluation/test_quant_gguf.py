@@ -624,6 +624,26 @@ class TestTheInputModelsConversion:
             "structural: metadata ['gemma2.final_logit_softcapping'] missing; the input model sets them"
         )
 
+    def test_a_gemma3_file_must_state_its_local_rope_base(self) -> None:
+        # Gemma 3 configs set rope_local_base_freq (10000 against a global 1e6); the converter writes it and llama.cpp's
+        # gemma3 reads it for the sliding-window layers.
+        base = _base(architectures=["Gemma3ForCausalLM"], sliding_window=512, rope_local_base_freq=10000)
+        metadata = {**_as_architecture(_metadata(), "gemma3"), "gemma3.attention.sliding_window": 512}
+
+        assert _failure({**metadata, "gemma3.rope.freq_base_swa": 10000.0}, _honest_tensors(), base=base) is None
+        assert _failure(metadata, _honest_tensors(), base=base) == (
+            "structural: metadata ['gemma3.rope.freq_base_swa'] missing; the input model sets them"
+        )
+        failure = _failure({**metadata, "gemma3.rope.freq_base_swa": 1e6}, _honest_tensors(), base=base)
+        assert failure == "structural: gemma3.rope.freq_base_swa is 1000000.0, the input model's is 10000"
+
+    def test_only_gemma3_may_state_a_local_rope_base(self) -> None:
+        failure = _failure(_metadata(**{f"{ARCH}.rope.freq_base_swa": 10000.0}), _honest_tensors())
+
+        assert (
+            failure == f"structural: metadata key '{ARCH}.rope.freq_base_swa' is not one a conversion of the input model writes"
+        )
+
     def test_a_float_tensor_the_architecture_does_not_have_fails(self) -> None:
         tensors = [*_honest_tensors(), ("blk.0.attn_q.bias", [N_EMBD], "F32")]
 

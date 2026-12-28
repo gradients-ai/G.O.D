@@ -239,8 +239,12 @@ GGUF_ALLOWED_HPARAMS = frozenset(
         "rope.freq_base",
         "rope.scaling.type",
         "rope.scaling.factor",
+        "rope.freq_base_swa",
     }
 )
+# Keys only some architectures' conversions write: TextModel writes Gemma 3's rope_local_base_freq (the sliding-window
+# layers' rope base) as rope.freq_base_swa.
+GGUF_ARCHITECTURE_ONLY_HPARAMS: dict[str, frozenset[str]] = {"rope.freq_base_swa": frozenset({"gemma3"})}
 # config.json key -> "<architecture>." key, as the converter maps them.
 _CONFIG_HPARAMS: tuple[tuple[str, str], ...] = (
     ("max_position_embeddings", "context_length"),
@@ -250,11 +254,12 @@ _CONFIG_HPARAMS: tuple[tuple[str, str], ...] = (
     ("sliding_window", "attention.sliding_window"),
     ("attn_logit_softcapping", "attn_logit_softcapping"),
     ("final_logit_softcapping", "final_logit_softcapping"),
+    ("rope_local_base_freq", "rope.freq_base_swa"),
 )
 # Keys that change the model when left out (llama.cpp would fall back to its own default): a file must state them.
 GGUF_REQUIRED_HPARAMS: dict[str, frozenset[str]] = {
     "gemma2": frozenset({"attention.sliding_window", "attn_logit_softcapping", "final_logit_softcapping"}),
-    "gemma3": frozenset({"attention.sliding_window"}),
+    "gemma3": frozenset({"attention.sliding_window", "rope.freq_base_swa"}),
 }
 GGUF_OTHER_KEY_PREFIXES = ("general.", "tokenizer.", "quantize.", "split.")
 ROPE_FREQS = "rope_freqs.weight"
@@ -759,7 +764,9 @@ def _hparam_failure(header: GgufHeader, base: GgufBase) -> str | None:
     for key, value in header.metadata.items():
         if key.startswith(prefix):
             name = key[len(prefix) :]
-            if name not in GGUF_ALLOWED_HPARAMS:
+            if name not in GGUF_ALLOWED_HPARAMS or base.architecture not in GGUF_ARCHITECTURE_ONLY_HPARAMS.get(
+                name, frozenset({base.architecture})
+            ):
                 return f"metadata key {key[:80]!r} is not one a conversion of the input model writes"
             if name in base.stated_hparams and not _same_value(value, base.stated_hparams[name]):
                 return f"{key} is {str(value)[:40]}, the input model's is {base.stated_hparams[name]}"
