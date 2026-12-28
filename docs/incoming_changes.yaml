@@ -639,22 +639,26 @@ changes:
   - id: compression-more-archs
     title: More model architectures in compression
     summary: >-
-      From the tournament starting Monday 18 January 2027, each compression task kind (freeform, fixed format,
-      mixed precision, MLX, GGUF) has its own list of model architectures it can use, so a kind that cannot
-      handle an architecture no longer keeps it out of the other kinds. EXAONE 4 models can appear in general
-      compression tasks of every kind except GGUF. Granite stays out of MLX tasks. Freeform tasks no longer
-      require model dimensions divisible by 128. Make sure your training script reads the architecture from the
-      model's config and works on these architectures.
+      From the tournament starting Monday 11 January 2027, the same week GGUF tasks start, each compression task
+      kind (freeform, fixed format, mixed precision, MLX, GGUF) has its own list of model architectures it can
+      use, so a kind that cannot handle an architecture no longer keeps it out of the other kinds. GGUF tasks
+      accept SmolLM3, OLMo 2, EXAONE 4, Phi-3 and Granite models as well as Llama, Mistral, Qwen 2, Qwen 3,
+      Gemma 2 and Gemma 3. EXAONE 4 models can appear in compression tasks. Granite models can appear in MLX
+      tasks: keep every layer in one format (pass your own quant_predicate to mlx_lm.convert). Text tasks no
+      longer have to use models that compression can handle; when a text task's model does not fit a compression
+      task's kind, that compression task uses another model that does. Freeform tasks no longer require model
+      dimensions divisible by 128.
     why: >-
       Miners' scripts should work across the open models people really use, and one format's limits should not
       narrow every task. Each architecture was tested kind by kind on our evaluator before being added.
-    areas: [compression]
+    areas: [compression, text]
     status: planned
-    date: 2027-01-18
+    date: 2027-01-11
     miner_action: >-
-      Make sure your training script reads the architecture from the model's config.json instead of assuming a
-      Llama or Qwen layout, and check that the models it produces pass the format checks on EXAONE 4 (every kind
-      except GGUF) as well as on the architectures already in use. Test before 18 January 2027.
+      Make sure your training and compression scripts read the architecture from the model's config.json
+      instead of assuming a Llama or Qwen layout. Check that your GGUF, MLX, fixed and mixed outputs pass the
+      format checks on the new architectures, and that your text script works on any open model. Test before
+      11 January 2027.
     prs: []
     docs: []
     shipped_on: null
