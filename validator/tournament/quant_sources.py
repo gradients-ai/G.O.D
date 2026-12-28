@@ -17,11 +17,15 @@ from datetime import timezone
 from uuid import UUID
 
 from core.logging import get_logger
+from core.models.quant_models import quant_kind_of
 from validator.app.config import Config
 from validator.db.sql import quant_sources as sources_sql
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournament_seeds as seeds_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.tasks import quant_shapes
+from validator.tasks.models import AnyQuantRawTask
+from validator.tasks.synthetics.scheduler import change_quant_task_kind
 from validator.tournament import constants as t_cst
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import TEXT_SEED_ROLES
@@ -36,6 +40,7 @@ from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentType
 from validator.tournament.notifications import send_to_discord
+from validator.tournament.quant_kind_draw import slot_draw_for_model
 
 
 logger = get_logger(__name__)
@@ -143,6 +148,29 @@ async def slot_text_seed(binding: QuantTournamentSource, slot: QuantSourceSlot, 
     """The text seed row a slot of the bound text tournament compresses (see final_text_seed): a role that is out of replacements
     still gives its failed row, so the quant task is created on it and takes the fallback model."""
     return await final_text_seed(binding.source_tournament_id, QUANT_SLOT_SPECS[slot].text_role, config)
+
+
+async def refit_chained_task(task: AnyQuantRawTask, model_id: str, config: Config) -> AnyQuantRawTask:
+    """A held quant task chained on a text seed, of a kind that can use model_id (the text task's model it will compress).
+    Called wherever such a task takes a text model (re-point, release), so a task whose text model changed, or was created
+    before its kind could be checked, ends up of a kind the model fits. A task whose kind already fits the model keeps it
+    (so a task created under an earlier draw is never changed); else it takes the kind its slot has on the model
+    (quant_kind_draw.slot_draw_for_model), as a changed copy (scheduler.change_quant_task_kind). Nothing is saved. Any other
+    task (no source row, an Affine or general one) is returned as it is."""
+    source = await sources_sql.get_quant_task_source(task.task_id, config.psql_db)
+    if source is None or source.source_kind != QuantSourceKind.TEXT_SEED:
+        return task
+    if await quant_shapes.check_quant_kind_fit(model_id, quant_kind_of(getattr(task, "quant_spec", None))) is None:
+        return task
+    draw = await slot_draw_for_model(source.quant_tournament_id, source.slot, model_id)
+    return await change_quant_task_kind(
+        config,
+        task,
+        draw.task_type,
+        quant_format=draw.quant_format,
+        tournament_id=source.quant_tournament_id,
+        nats_budget=draw.nats_budget,
+    )
 
 
 def new_task_source(

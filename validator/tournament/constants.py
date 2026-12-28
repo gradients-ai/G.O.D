@@ -752,13 +752,6 @@ TEXT_SEED_SIZE_B: dict[SeedRole, tuple[float, float]] = {
     SeedRole.TEXT_R2: TEXT_R2_SIZE_B,
     SeedRole.TEXT_R3: SEED_INPUT_LARGE_SIZE_B,
 }
-# The size band in B params (both bounds included) a compression slot draws its own base from, from GENERAL_QUANT_MODELS,
-# when the model of its text seed cannot take the slot's drawn kind (quant_general.slot_own_base): the band of that
-# text seed, so the slot keeps its size; the continuous seed (an 8B lineage) takes the boss round's general band.
-QUANT_OWN_BASE_MODEL_BANDS_B: dict[SeedRole, tuple[float, float]] = {
-    **TEXT_SEED_SIZE_B,
-    SeedRole.TEXT_CONTINUOUS: QUANT_GENERAL_MODEL_BANDS_B[QuantSourceSlot.BOSS_R2_FREEFORM],
-}
 # Text seed roles that never share a model: a draw for one skips the model of every other live one. Models are compared by
 # name without the org, case-insensitively, so one checkpoint published under two orgs is the same model.
 TEXT_SEED_DISTINCT_MODEL_ROLES = frozenset({SeedRole.TEXT_R1, SeedRole.TEXT_R2})

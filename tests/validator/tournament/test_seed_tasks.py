@@ -19,6 +19,7 @@ from core.constants.quant import QUANT_MODEL_SIZE_B
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
+from validator.db.sql import quant_sources as quant_sources_sql
 from validator.db.sql import submissions_and_scoring as submissions_and_scoring_sql
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournament_seeds as seeds_sql
@@ -222,6 +223,8 @@ def env(monkeypatch):
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", make_instruct)
     monkeypatch.setattr(seed_tasks, "create_chained_quant_task", make_chained)
     monkeypatch.setattr(seed_tasks, "repoint_chained_quant_task", ns.repoint)
+    # No task here belongs to a bound quant tournament (tests that need one install FakeQuantSourceStore).
+    monkeypatch.setattr(quant_sources_sql, "get_quant_task_source", AsyncMock(return_value=None))
     monkeypatch.setattr(seed_tasks, "send_to_discord", ns.alerts)
     monkeypatch.setattr(seed_tasks, "_SEED_HALT_ALERTED", set())
     monkeypatch.setattr(seed_tasks, "_SEED_ISSUE_ALERTED", set())

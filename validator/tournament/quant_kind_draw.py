@@ -18,12 +18,21 @@ The draw applies to every compression tournament and goes through QUANT_KIND_DRA
 - A slot drawn free takes its nats budget from quant_nats_budget.slot_nats_budget over the slots the draw made free: one of
   them has budget 0, the others are drawn, and a free slot never repeats the budget of another one (free_slot_budgets).
   The first pass holds every kind, so every tournament has a free slot.
+
+A slot linked to a text task always compresses the model that text task passes in. When the drawn kind cannot use that
+model (quant_shapes.check_quant_kind_fit), the slot's kind is changed instead (slot_draw_for_model, refit_slot_draw):
+another kind the model fits, with an option of the same width as the drawn one if there is one, else of a width no other
+slot of the tournament drew, else free. The Affine slot still never takes an excluded kind, and the choice is seeded by
+the tournament and slot, so the same slot on the same model always gets the same kind.
 """
 
 import random
+from collections.abc import Collection
 
+from core.logging import get_logger
 from core.models.quant_models import QuantKind
 from validator.scoring.constants import QUANT_NATS_BUDGET_CHOICES
+from validator.tasks import quant_shapes
 from validator.tournament import constants as t_cst
 from validator.tournament.affine_quant import affine_slot
 from validator.tournament.models import QuantDrawKind
@@ -32,6 +41,9 @@ from validator.tournament.models import QuantSlotDraw
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.quant_nats_budget import slot_nats_budget
 from validator.tournament.quant_nats_budget import zero_budget_slot
+
+
+logger = get_logger(__name__)
 
 
 def _open_options(draw_kind: QuantDrawKind, draw_pass: int, used_widths: set[str]) -> list[QuantKindOption]:
@@ -128,3 +140,94 @@ def quant_slot_draw(tournament_id: str, slot: QuantSourceSlot) -> QuantSlotDraw:
     if slot not in t_cst.QUANT_KIND_DRAW_SLOTS:
         raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")
     return draw_quant_kinds(tournament_id)[slot]
+
+
+def _width_key(draw: QuantSlotDraw, kinds: tuple[QuantDrawKind, ...]) -> str | None:
+    """The width a slot's draw used up (QuantKindOption.width_key); None for free."""
+    for draw_kind in kinds:
+        if draw_kind.kind == draw.kind:
+            for option in draw_kind.options:
+                if option.quant_format == draw.quant_format:
+                    return option.width_key
+    return None
+
+
+def refit_slot_draw(
+    tournament_id: str,
+    slot: QuantSourceSlot,
+    fitting: Collection[QuantKind],
+    kinds: tuple[QuantDrawKind, ...] = t_cst.QUANT_DRAW_KINDS,
+    slots: tuple[QuantSourceSlot, ...] = t_cst.QUANT_KIND_DRAW_SLOTS,
+) -> QuantSlotDraw | None:
+    """The slot's draw for a model that only the kinds in `fitting` can use: the drawn one when its kind fits, else another
+    kind of `fitting` with one of its options, picked in this order of preference:
+
+    1. an option of the same width as the drawn one (fixed 4-bit for a GGUF 4-bit slot),
+    2. an option of a width no other slot of the tournament drew (the draw's no-repeat-width rule),
+    3. free, which has no width and may repeat (its nats budget one no other free slot of the tournament has, if any is left).
+
+    The Affine slot never takes a kind in AFFINE_QUANT_EXCLUDED_KINDS. The pick within a tier is seeded by the tournament
+    and slot, so the same slot and the same fitting kinds give the same draw. None when no kind fits.
+    """
+    draws = draw_quant_kinds(tournament_id, kinds, slots)
+    drawn = draws[slot]
+    if drawn.kind in fitting:
+        return drawn
+    excluded = t_cst.AFFINE_QUANT_EXCLUDED_KINDS if slot == affine_slot(tournament_id) else frozenset()
+    options = [
+        (draw_kind.kind, option)
+        for draw_kind in kinds
+        if draw_kind.kind in fitting and draw_kind.kind not in excluded
+        for option in draw_kind.options
+    ]
+    own_width = _width_key(drawn, kinds)
+    used_widths = {_width_key(draw, kinds) for other, draw in draws.items() if other != slot}
+    tiers = (
+        [(kind, option) for kind, option in options if own_width is not None and option.width_key == own_width],
+        [(kind, option) for kind, option in options if option.width_key is not None and option.width_key not in used_widths],
+        [(kind, option) for kind, option in options if option.width_key is None],
+    )
+    tier = next((tier for tier in tiers if tier), None)
+    if tier is None:
+        return None
+    kind, option = random.Random(f"{tournament_id}:quant_kind_refit:{slot.value}").choice(tier)
+    nats_budget = None
+    if kind == QuantKind.FREE:
+        given = {draw.nats_budget for other, draw in draws.items() if other != slot and draw.kind == QuantKind.FREE}
+        choices = [choice for choice in QUANT_NATS_BUDGET_CHOICES if choice not in given] or list(QUANT_NATS_BUDGET_CHOICES)
+        nats_budget = random.Random(f"{tournament_id}:nats_budget:{slot.value}:refit").choice(choices)
+    return QuantSlotDraw(
+        slot=slot, kind=kind, quant_format=option.quant_format, bit_width=option.bit_width, nats_budget=nats_budget
+    )
+
+
+def _describe(draw: QuantSlotDraw) -> str:
+    return draw.kind.value if draw.quant_format is None else f"{draw.kind.value} {draw.quant_format.value}"
+
+
+async def slot_draw_for_model(tournament_id: str, slot: QuantSourceSlot, model_id: str) -> QuantSlotDraw:
+    """The draw a slot linked to a text task takes on that task's model (model_id, the text task's base: the text boss's
+    output has its architecture). The drawn one when its kind can use the model (quant_shapes.check_quant_kind_fit);
+    else refit_slot_draw over the kinds that can, logged. When none can, the drawn one, logged as an error: the task is
+    still created and released on the model, as before kinds were re-decided."""
+    drawn = quant_slot_draw(tournament_id, slot)
+    reason = await quant_shapes.check_quant_kind_fit(model_id, drawn.kind)
+    if reason is None:
+        return drawn
+    fitting = [
+        draw_kind.kind
+        for draw_kind in t_cst.QUANT_DRAW_KINDS
+        if draw_kind.kind != drawn.kind and await quant_shapes.check_quant_kind_fit(model_id, draw_kind.kind) is None
+    ]
+    refit = refit_slot_draw(tournament_id, slot, fitting)
+    if refit is None:
+        logger.error(
+            f"Tournament {tournament_id}: slot {slot.value} drew {_describe(drawn)}, and no compression kind can use the text "
+            f"model {model_id} ({reason}); the slot keeps {_describe(drawn)} on that model"
+        )
+        return drawn
+    logger.warning(
+        f"Tournament {tournament_id}: slot {slot.value} changes kind {_describe(drawn)} -> {_describe(refit)} for the text "
+        f"model {model_id}: {reason}"
+    )
+    return refit
