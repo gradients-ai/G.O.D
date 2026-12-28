@@ -185,12 +185,12 @@ async def round_three_played_grpo(tournament_id: str, psql_db: PSQLDB) -> bool:
 
 async def draw_text_round_task(role: SeedRole, config: Config, datasets: AsyncGenerator | None = None) -> RawTask:
     """One ordinary instruct task in place of a text instruct seed, drawn like that seed: a model in the role's size band
-    (TEXT_SEED_SIZE_B) from the quant-compatible pool, KL off, augmentation rolled, a calibration set carved.
+    (TEXT_SEED_SIZE_B), KL off, augmentation rolled, a calibration set carved.
 
     Used when the role failed: the round plays a task of its own with no seed row (in a miner round the boss has no result on
     it; in the boss round both players train it). datasets: the dataset generator to draw from (default: the instruct pool).
     """
-    models = filter_quant_compatible(_get_text_models(config.keypair, *t_cst.TEXT_SEED_SIZE_B[role]))
+    models = _get_text_models(config.keypair, *t_cst.TEXT_SEED_SIZE_B[role])
     return await create_synthetic_instruct_text_task(
         config,
         models,
