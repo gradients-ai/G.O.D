@@ -645,10 +645,10 @@ changes:
       accept SmolLM3, OLMo 2, EXAONE 4, Phi-3 and Granite models as well as Llama, Mistral, Qwen 2, Qwen 3,
       Gemma 2 and Gemma 3. EXAONE 4 models can appear in compression tasks. Granite models can appear in MLX
       tasks: use the same format for every layer, as in other MLX tasks (stock mlx_lm.convert keeps some Granite
-      layers at 8-bit, so pass your own quant_predicate). Text tasks no
-      longer have to use models that compression can handle; when a text task's model does not fit a compression
-      task's kind, that compression task uses another model that does. Freeform tasks no longer require model
-      dimensions divisible by 128.
+      layers at 8-bit, so pass your own quant_predicate). Text tasks may use any model. A compression task that
+      compresses a text task's model always uses that model; if the kind it drew cannot handle that
+      architecture, the task switches to a kind that can. General compression tasks keep drawing their own model
+      from the general list. Freeform tasks no longer require model dimensions divisible by 128.
     why: >-
       Miners' scripts should work across the open models people really use, and one format's limits should not
       narrow every task. Each architecture is tested kind by kind on our evaluator before it is added.
