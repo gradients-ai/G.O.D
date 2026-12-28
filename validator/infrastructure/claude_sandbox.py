@@ -12,10 +12,13 @@ The agents run the Claude Code CLI with Read/Glob/Grep over a checkout. Two limi
 (503 routing_unavailable, 529 overloaded, 429, 5xx), so a few minutes of provider trouble do not fail a review. Given
 a model chain (`review_models(...)`), a transient error moves the query to the next model at once; the backoff delay
 is waited only after every model in the chain has failed. After one query runs out of attempts, the others in the
-outage window try once only, on the first model.
+outage window try once only, on the first model. A request the provider rejects as invalid (API 400) also moves to the
+next model, without a wait. When a query fails for good, `ReviewQueryError` carries the model, the API error and the
+last lines the CLI wrote to stderr, instead of only the CLI's exit code.
 """
 
 import asyncio
+import collections
 import copy
 import dataclasses
 import os
@@ -195,6 +198,12 @@ _UNKNOWN_MODEL_ERROR = re.compile(
     r"API Error: 404\b[^\n]*?\bmodel\b|API Error:[^\n]*?not_found_error[^\n]*?\bmodel\b",
     re.IGNORECASE,
 )
+# A request the provider refuses (API 400 invalid_request_error, e.g. "The upstream provider rejected the request as
+# invalid"). Often tied to the model, so the next model in the chain is tried; not remembered, as it can also be the
+# request itself.
+_REJECTED_REQUEST_ERROR = re.compile(r"API Error: 400\b", re.IGNORECASE)
+# Lines of CLI stderr kept for the error message of a failed query.
+STDERR_TAIL_LINES = 20
 # How long a model answered with a 404 is left out of the chain before it is tried again.
 UNSERVED_MODEL_TTL_S = 3600.0
 # No new pass over the chain starts once a review has been retrying this long; slow failures (a model that fails
@@ -204,7 +213,11 @@ _outage_until = 0.0
 _unserved_models: dict[str, float] = {}
 
 
-class TransientReviewError(RuntimeError):
+class ReviewQueryError(RuntimeError):
+    """A review query failed with an error that is not retried: the model, the API error and the CLI's stderr tail."""
+
+
+class TransientReviewError(ReviewQueryError):
     """The API kept returning a transient error after every retry."""
 
 
@@ -216,8 +229,36 @@ def is_unknown_model_error(text: str) -> bool:
     return bool(_UNKNOWN_MODEL_ERROR.search(text or ""))
 
 
-def _transient_or_unknown_model(text: str) -> bool:
-    return is_transient_api_error(text) or is_unknown_model_error(text)
+def is_rejected_request_error(text: str) -> bool:
+    return bool(_REJECTED_REQUEST_ERROR.search(text or ""))
+
+
+def _skippable(text: str) -> bool:
+    """An error after which the next model in the chain is tried."""
+    return is_transient_api_error(text) or is_unknown_model_error(text) or is_rejected_request_error(text)
+
+
+def _with_stderr(options: Any, sink: Callable[[str], None]) -> Any:
+    """`options` with `sink` as its stderr callback, when the options take one and have none set."""
+    if options is None or not hasattr(options, "stderr") or getattr(options, "stderr") is not None:
+        return options
+    if dataclasses.is_dataclass(options):
+        return dataclasses.replace(options, stderr=sink)
+    options = copy.copy(options)
+    options.stderr = sink
+    return options
+
+
+def _failure_text(model: str | None, error_text: str | None, exc: BaseException | None, stderr: Sequence[str]) -> str:
+    parts = [f"model {model}" if model else "default model"]
+    if error_text:
+        parts.append(error_text.strip()[:500])
+    if exc is not None:
+        parts.append(str(exc).strip()[:300])
+    tail = " | ".join(line.strip() for line in stderr if line.strip())
+    if tail:
+        parts.append(f"stderr: {tail[-1000:]}")
+    return "; ".join(parts)
 
 
 def _with_model(options: Any, model: str) -> Any:
@@ -239,19 +280,24 @@ async def _query_once(
     is_failure: Callable[[str], bool] = is_transient_api_error,
 ) -> tuple[str, str | None]:
     """Final result text, and the error text when the API answered with an error `is_failure` accepts (an exception
-    the CLI raises after that error is dropped; any other exception propagates)."""
+    the CLI raises after that error is dropped; any other exception is raised as `ReviewQueryError` naming the model,
+    the API error and the CLI's stderr tail)."""
     result_text = ""
     error_text: str | None = None
+    model = getattr(options, "model", None)
+    stderr: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL_LINES)
     try:
-        async for message in query(prompt=prompt, options=options):
+        async for message in query(prompt=prompt, options=_with_stderr(options, stderr.append)):
             if isinstance(message, result_message_cls):
                 result_text = message.result or ""
                 if message.is_error:
                     error_text = result_text
-                    logger.warning(f"{label}: Claude returned an error: {result_text[:300]}")
-    except Exception:
+                    logger.warning(f"{label}: Claude returned an error on {model}: {result_text[:300]}")
+    except Exception as exc:
         if error_text is None or not is_failure(error_text):
-            raise
+            detail = _failure_text(model, error_text, exc, stderr)
+            logger.error(f"{label}: query failed: {detail}")
+            raise ReviewQueryError(f"{label}: {detail}") from exc
     if error_text is not None and is_failure(error_text):
         return result_text, error_text
     return result_text, None
@@ -304,7 +350,7 @@ async def run_review_query(
                 prompt,
                 _with_model(options, model),
                 label,
-                is_failure=_transient_or_unknown_model if can_skip else is_transient_api_error,
+                is_failure=_skippable if can_skip else is_transient_api_error,
             )
             if error is None:
                 _outage_until = 0.0
@@ -312,9 +358,12 @@ async def run_review_query(
                     logger.warning(f"{label}: answered by fallback model {model}")
                 return result_text
             if not is_transient_api_error(error):
-                logger.warning(f"{label}: model {model} is not served by the provider; skipping it")
-                if model is not None:
-                    _unserved_models[model] = time.monotonic() + UNSERVED_MODEL_TTL_S
+                if is_unknown_model_error(error):
+                    logger.warning(f"{label}: model {model} is not served by the provider; skipping it")
+                    if model is not None:
+                        _unserved_models[model] = time.monotonic() + UNSERVED_MODEL_TTL_S
+                else:
+                    logger.warning(f"{label}: provider rejected the request on {model} ({error[:200]}); skipping it")
                 chain.pop(position)
                 continue
             attempts += 1

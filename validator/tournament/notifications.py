@@ -112,15 +112,38 @@ async def notify_tournament_dedup_review(
     flagged: list[str],
     report_url: str | None,
     discord_url: str,
+    unresolved_pairs: list[tuple[str, str]] | None = None,
+    pairs_judged: int = 0,
+    judge_errors: list[str] | None = None,
 ):
-    """R2 ping: duplicates flagged by pairwise review; tournament halted pending approval."""
+    """R2 ping: duplicates flagged, or pairs the judge could not decide; tournament halted pending approval.
+
+    When the judge failed on pairs, the message leads with that error: "0 flagged" then means "not checked", not
+    "no duplicates"."""
     try:
+        unresolved = unresolved_pairs or []
+        if unresolved and len(unresolved) >= pairs_judged:
+            headline = (
+                f"Dedup (R2): ERROR, the Claude judge failed on all {len(unresolved)} pairs; nothing was checked. "
+                "Tournament halted pending manual review."
+            )
+        elif unresolved:
+            headline = (
+                f"Dedup (R2): the Claude judge failed on {len(unresolved)} of {pairs_judged} pairs; "
+                "tournament halted pending manual review."
+            )
+        else:
+            headline = "Dedup (R2): functional duplicates flagged; tournament halted pending manual review."
         lines = [
-            "Dedup (R2): functional duplicates flagged; tournament halted pending manual review.",
+            headline,
             f"Tournament: {tournament_id} ({tournament_type})",
             f"Guarded round: {round_id}",
-            f"Flagged for removal ({len(flagged)}): {', '.join(flagged)}",
         ]
+        if unresolved:
+            for error in judge_errors or []:
+                lines.append(f"Judge error: {error}")
+            lines.append(f"No verdict ({len(unresolved)}): " + ", ".join(f"{a[:8]} vs {b[:8]}" for a, b in unresolved))
+        lines.append(f"Flagged for removal ({len(flagged)}): {', '.join(flagged)}")
         for index, cluster in enumerate(clusters, 1):
             lines.append(f"  Cluster {index} [{cluster.basis}]: {', '.join(cluster.members)} - {cluster.reason}")
         if report_url:

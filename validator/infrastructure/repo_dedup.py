@@ -61,7 +61,10 @@ def _sanitize_reason(text: str, tokens: set[str]) -> str:
     cleaned = sanitize_git_text(text, *tokens)
     return _GH_TOKEN_RE.sub("***", cleaned)
 
+
 CONFIG_PATH = Path(__file__).with_name("repo_dedup_config.json")
+# Distinct judge errors kept on a DedupResult for the gate's note and alert.
+MAX_JUDGE_ERRORS_KEPT = 3
 
 
 @lru_cache(maxsize=1)
@@ -553,6 +556,7 @@ async def run_pairwise_dedup(
         dup_pairs: list[tuple[str, str]] = list(hash_pairs)
         evasion: set[str] = set()
         unresolved: list[tuple[str, str]] = []
+        judge_errors: list[str] = []
 
         # Collapse hash-duplicate clusters to one representative each so T2 only compares
         # representatives. hash_pairs already link every member to its rep, so a duplicate
@@ -575,10 +579,13 @@ async def run_pairwise_dedup(
                 try:
                     verdict = await _judge_pair(temp_root, a, b, file_summary, runtime_context)
                 except Exception as exc:
+                    error = _sanitize_reason(str(exc), repo_tokens)
                     logger.error(
                         f"dedup T2 pair {idx}/{total}: {a[:8]} vs {b[:8]} -> "
-                        f"UNRESOLVED ({exc}); skipping pair and flagging for manual review"
+                        f"UNRESOLVED ({error}); skipping pair and flagging for manual review"
                     )
+                    if error not in judge_errors and len(judge_errors) < MAX_JUDGE_ERRORS_KEPT:
+                        judge_errors.append(error[:600])
                     return (a, b, None)
                 verdict.reason = _sanitize_reason(verdict.reason, repo_tokens)
                 logger.info(
@@ -618,6 +625,8 @@ async def run_pairwise_dedup(
             evasion_hotkeys=sorted(evasion),
             unclonable_hotkeys=sorted(h for h, p in prepared.items() if not p.clone_ok),
             unresolved_pairs=sorted(unresolved),
+            pairs_judged=total,
+            judge_errors=judge_errors,
         )
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
