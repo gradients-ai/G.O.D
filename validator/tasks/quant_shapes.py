@@ -147,11 +147,12 @@ async def filter_quant_compatible(
         yield model_id
 
 
-async def filter_every_kind_supported(
+async def filter_some_kind_supported(
     models: AsyncGenerator[str, None], kinds: Collection[QuantKind], token: str | None = HUGGINGFACE_TOKEN
 ) -> AsyncGenerator[str, None]:
-    """Yield only the model ids every one of kinds can use (quant_kind_supported); skip (and log) the rest. For a text task
-    a compression task later compresses: its kind is drawn after the text model, so the model must fit any kind it may get."""
+    """Yield only the model ids at least one of kinds can use (quant_kind_supported); skip (and log) the rest. For a text
+    task a compression task later compresses: its slot's kind is drawn after the text model and changes to a kind that fits
+    when the drawn one does not (quant_kind_draw.slot_draw_for_model), so the model only needs one kind it fits."""
     async for model_id in models:
         try:
             config = await _download_config(model_id, token)
@@ -160,9 +161,9 @@ async def filter_every_kind_supported(
                 f"Skipping {model_id} for a compression-linked task: could not read {QUANT_MODEL_CONFIG_FILENAME}: {e}"
             )
             continue
-        reason = next((f"{kind.value}: {why}" for kind in kinds if (why := quant_kind_supported(config, kind)) is not None), None)
-        if reason:
-            logger.info(f"Skipping {model_id} for a compression-linked task: {reason}")
+        reasons = [f"{kind.value}: {why}" for kind in kinds if (why := quant_kind_supported(config, kind)) is not None]
+        if len(reasons) == len(kinds):
+            logger.info(f"Skipping {model_id} for a compression-linked task: no compression kind fits ({'; '.join(reasons)})")
             continue
         yield model_id
 

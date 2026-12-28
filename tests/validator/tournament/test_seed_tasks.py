@@ -220,7 +220,7 @@ def env(monkeypatch):
     monkeypatch.setattr(seed_tasks, "_get_text_models", text_models)
     monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
     monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
-    monkeypatch.setattr(seed_tasks, "filter_every_kind_supported", lambda pool, kinds: pool)
+    monkeypatch.setattr(seed_tasks, "filter_some_kind_supported", lambda pool, kinds: pool)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", make_instruct)
     monkeypatch.setattr(seed_tasks, "create_chained_quant_task", make_chained)
     monkeypatch.setattr(seed_tasks, "repoint_chained_quant_task", ns.repoint)
@@ -1626,24 +1626,25 @@ class TestCreateSeedFailures:
 @pytest.mark.parametrize(
     ("role", "expected_filter"),
     [
-        (SeedRole.TEXT_R1, "every_kind"),
-        (SeedRole.TEXT_R2, "every_kind"),
-        (SeedRole.TEXT_R3, "every_kind"),
-        (SeedRole.INPUT_SMALL, "every_kind"),
+        (SeedRole.TEXT_R1, "some_kind"),
+        (SeedRole.TEXT_R2, "some_kind"),
+        (SeedRole.TEXT_R3, "some_kind"),
+        (SeedRole.INPUT_SMALL, "some_kind"),
         (SeedRole.BOSS_INSTRUCT, "quant"),
     ],
 )
-async def test_compression_linked_seeds_draw_models_every_kind_can_use(monkeypatch, role, expected_filter):
-    """A text or input seed feeds a compression slot whose kind is drawn later, so its model must fit every kind the draw
-    can give. The boss instruct seed feeds only the chained free and fixed seeds and keeps to the quant-compatible pool."""
+async def test_compression_linked_seeds_draw_models_some_kind_can_use(monkeypatch, role, expected_filter):
+    """A text or input seed feeds a compression slot whose kind is drawn later and changes to one that fits, so its model
+    needs at least one kind it fits. The boss instruct seed feeds only the chained free and fixed seeds and keeps to the
+    quant-compatible pool."""
     marks = []
 
     def compatible(pool):
         marks.append("quant")
         return pool
 
-    def every_kind(pool, kinds):
-        marks.append("every_kind")
+    def some_kind(pool, kinds):
+        marks.append("some_kind")
         assert tuple(kinds) == t_cst.COMPRESSION_LINKED_KINDS
         return pool
 
@@ -1656,7 +1657,7 @@ async def test_compression_linked_seeds_draw_models_every_kind_can_use(monkeypat
     monkeypatch.setattr(seed_tasks, "_excluded_datasets", AsyncMock(return_value=frozenset()))
     monkeypatch.setattr(seed_tasks, "_without_datasets", lambda datasets, excluded: datasets)
     monkeypatch.setattr(seed_tasks, "filter_quant_compatible", compatible)
-    monkeypatch.setattr(seed_tasks, "filter_every_kind_supported", every_kind)
+    monkeypatch.setattr(seed_tasks, "filter_some_kind_supported", some_kind)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", made)
 
     assert await seed_tasks._draw_instruct(role, TID, SimpleNamespace(keypair=None)) == "task"

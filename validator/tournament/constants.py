@@ -558,8 +558,8 @@ QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
         options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantGgufFormat),
     ),
 )
-# Every kind the draw can give a slot. A text task a compression slot is linked to draws only models all of them can use: the
-# slot's kind is drawn after the text model (validator/tournament/seed_tasks.py, _draw_instruct).
+# Every kind the draw can give a slot. A text task a compression slot is linked to draws only models at least one of them can
+# use; the slot's kind then changes to one that fits (validator/tournament/seed_tasks.py, _draw_instruct).
 COMPRESSION_LINKED_KINDS: tuple[QuantKind, ...] = tuple(draw_kind.kind for draw_kind in QUANT_DRAW_KINDS)
 
 # ---- General compression tasks (quant_general.py) ----
