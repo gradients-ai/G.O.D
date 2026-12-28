@@ -528,10 +528,10 @@ def evaluate(config: dict, output_path: Path) -> dict:
                 # then blank); running eval_loss is the mean per-sample loss of the passes done.
                 progress = EvalProgress(2, "image eval", 0, "eval_loss", logger)
                 captioned = run(conditional, "conditional")
-                progress.update(1, math.fsum(captioned["losses"]) / len(captioned["losses"]))
+                progress.update(1, math.fsum(captioned["losses"]) / len(captioned["losses"]) if captioned["losses"] else None)
                 blank = run(no_text, "no_text")
                 pass_losses = captioned["losses"] + blank["losses"]
-                progress.finish(math.fsum(pass_losses) / len(pass_losses))
+                progress.finish(math.fsum(pass_losses) / len(pass_losses) if pass_losses else None)
                 eval_loss = {
                     "text_guided_losses": captioned["losses"],
                     "no_text_losses": blank["losses"],

@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 import tempfile
+from collections.abc import Mapping
 from math import ceil
 
 import psutil
@@ -123,7 +124,7 @@ def _batch_size(inputs) -> int:
     """Rows in a prediction step's inputs, as the Trainer counts them for eval_loss; 1 when it cannot tell."""
     if isinstance(inputs, (list, tuple)):
         return len(inputs) or 1
-    if isinstance(inputs, dict):
+    if isinstance(inputs, Mapping):
         for value in inputs.values():
             if isinstance(value, torch.Tensor) and value.dim() > 0:
                 return int(value.shape[0])
@@ -165,8 +166,11 @@ class ProgressLoggerCallback(TrainerCallback):
 
         def recording_prediction_step(*args, **kwargs):
             outputs = prediction_step(*args, **kwargs)
-            inputs = kwargs["inputs"] if "inputs" in kwargs else (args[1] if len(args) > 1 else None)
-            self._record_loss(outputs[0] if isinstance(outputs, tuple) and outputs else None, inputs)
+            try:
+                inputs = kwargs["inputs"] if "inputs" in kwargs else (args[1] if len(args) > 1 else None)
+                self._record_loss(outputs[0] if isinstance(outputs, tuple) and outputs else None, inputs)
+            except Exception as e:  # logging only: never fail the evaluation
+                logger.debug(f"Running eval loss not recorded: {e!r}")
             return outputs
 
         trainer.prediction_step = recording_prediction_step
@@ -201,19 +205,25 @@ class ProgressLoggerCallback(TrainerCallback):
 
     def on_prediction_step(self, args, state, control, **kwargs):
         self.step += 1
-        if self.progress is None:
-            dataloader = kwargs.get("eval_dataloader")
-            try:
-                total = len(dataloader) if dataloader is not None else None
-            except TypeError:
-                total = None
-            self.progress = EvalProgress(total, self.stage, self.log_interval_seconds, self.metric, logger)
-        self.progress.update(1, self._value())
+        try:
+            if self.progress is None:
+                dataloader = kwargs.get("eval_dataloader")
+                try:
+                    total = len(dataloader) if dataloader is not None else None
+                except Exception:
+                    total = None
+                self.progress = EvalProgress(total, self.stage, self.log_interval_seconds, self.metric, logger)
+            self.progress.update(1, self._value())
+        except Exception as e:  # logging only: never fail the evaluation
+            logger.debug(f"Eval progress not updated: {e!r}")
         return control
 
     def on_evaluate(self, args, state, control, **kwargs):
-        if self.progress is not None:
-            self.progress.finish(self._value())
+        try:
+            if self.progress is not None:
+                self.progress.finish(self._value())
+        except Exception as e:  # logging only: never fail the evaluation
+            logger.debug(f"Eval progress not finished: {e!r}")
         self._reset()
         return control
 

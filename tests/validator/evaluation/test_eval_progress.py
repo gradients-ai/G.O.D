@@ -265,3 +265,12 @@ def test_callback_without_a_dataloader_length(common, caplog):
         ("1", "0", "?"),
         ("1", "0", "?"),
     ]
+
+
+def test_a_failing_running_value_never_raises():
+    def broken():
+        raise RuntimeError("boom")
+
+    progress = EvalProgress(4, "quant loss", 0, "eval_loss", logging.getLogger("test"))
+    progress.update(1, broken)
+    progress.finish(broken)

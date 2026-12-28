@@ -58,9 +58,13 @@ class EvalProgress:
             self.log(value)
 
     def log(self, value=None) -> None:
-        now = self.clock()
-        self.last_logged = now
-        self.logger.info(self.line(now, value))
+        """Never raises: a logging problem must not fail an evaluation."""
+        try:
+            now = self.clock()
+            self.last_logged = now
+            self.logger.info(self.line(now, value))
+        except Exception as e:
+            self.logger.debug(f"Eval progress line for {self.stage} not written: {e!r}")
 
     def line(self, now: float, value=None) -> str:
         elapsed = max(now - self.started, 0.0)
