@@ -11,6 +11,9 @@ The model is seeded by the tournament and the slot, so a restart and a replaceme
 fresh random key (validator/tasks/general_corpus.py); the task's `ds` label names the corpora, and its attempt is a label
 that every new task of a slot increments. Documents of earlier draws are never drawn again, so a replacement gets new rows
 and a new test set.
+
+The same list gives a text-seed slot its own base (slot_own_base) when the slot's drawn kind cannot use its text seed's
+model: drawn from the text seed's band, seeded by the tournament and slot, on the text task's data.
 """
 
 import random
@@ -23,16 +26,21 @@ from core.models.quant_models import QuantKind
 from validator.app.config import Config
 from validator.db.sql import quant_sources as sources_sql
 from validator.tasks import general_corpus
+from validator.tasks import quant_shapes
 from validator.tasks.models import RawTask
 from validator.tasks.quant_shapes import filter_gguf_supported
+from validator.tasks.quant_shapes import filter_has_chat_template
 from validator.tasks.quant_shapes import filter_mlx_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.synthetics.scheduler import create_general_quant_task
+from validator.tasks.synthetics.scheduler import quant_flat_hours
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_sources
+from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import QuantSourceKind
 from validator.tournament.models import QuantSourceSlot
 from validator.tournament.models import QuantTaskSource
+from validator.tournament.models import SeedRole
 from validator.tournament.quant_kind_draw import quant_slot_draw
 
 
@@ -61,10 +69,8 @@ async def tournament_slot_is_general(tournament_id: str, slot: QuantSourceSlot, 
     return not any(row.slot == slot and row.source_kind == QuantSourceKind.TEXT_SEED for row in rows)
 
 
-def general_model_candidates(tournament_id: str, slot: QuantSourceSlot) -> list[str]:
-    """The models of the slot's size band in the order the slot tries them: a shuffle seeded by the tournament and slot."""
-    low, high = t_cst.QUANT_GENERAL_MODEL_BANDS_B[slot]
-    top_included = high >= max(band_high for _, band_high in t_cst.QUANT_GENERAL_MODEL_BANDS_B.values())
+def _seeded_models(tournament_id: str, slot: QuantSourceSlot, low: float, high: float, top_included: bool) -> list[str]:
+    """The GENERAL_QUANT_MODELS of a size band in the order the slot tries them: a shuffle seeded by the tournament and slot."""
     models = sorted(
         model_id
         for model_id, params_b in t_cst.GENERAL_QUANT_MODELS.items()
@@ -72,6 +78,19 @@ def general_model_candidates(tournament_id: str, slot: QuantSourceSlot) -> list[
     )
     random.Random(f"{tournament_id}:general_quant_model:{slot.value}").shuffle(models)
     return models
+
+
+def general_model_candidates(tournament_id: str, slot: QuantSourceSlot) -> list[str]:
+    """The models of the slot's size band in the order the slot tries them: a shuffle seeded by the tournament and slot."""
+    low, high = t_cst.QUANT_GENERAL_MODEL_BANDS_B[slot]
+    top_included = high >= max(band_high for _, band_high in t_cst.QUANT_GENERAL_MODEL_BANDS_B.values())
+    return _seeded_models(tournament_id, slot, low, high, top_included)
+
+
+def own_base_candidates(tournament_id: str, slot: QuantSourceSlot) -> list[str]:
+    """The models a slot tries for its own base (QUANT_OWN_BASE_MODEL_BANDS_B of its text seed role), in seeded order."""
+    low, high = t_cst.QUANT_OWN_BASE_MODEL_BANDS_B[QUANT_SLOT_SPECS[slot].text_role]
+    return _seeded_models(tournament_id, slot, low, high, top_included=True)
 
 
 async def _as_stream(model_ids: list[str]) -> AsyncGenerator[str, None]:
@@ -82,7 +101,58 @@ async def _as_stream(model_ids: list[str]) -> AsyncGenerator[str, None]:
 async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
     """The slot's model: the first of general_model_candidates that passes the quant shape check for the slot's drawn kind
     now (quant_kind_compatible), and the extra check of that kind (KIND_MODEL_FILTERS) where it has one."""
-    candidates = general_model_candidates(tournament_id, slot)
+    return await _first_fitting_model(tournament_id, slot, general_model_candidates(tournament_id, slot), "general models")
+
+
+async def draw_own_base(tournament_id: str, slot: QuantSourceSlot) -> str:
+    """The slot's own base: the first of own_base_candidates that passes the checks of draw_general_model for the slot's
+    drawn kind and, for a slot on chat data (the continuous seed), has a chat template of its own."""
+    chat = QUANT_SLOT_SPECS[slot].text_role == SeedRole.TEXT_CONTINUOUS
+    candidates = own_base_candidates(tournament_id, slot)
+    return await _first_fitting_model(tournament_id, slot, candidates, "own-base models", chat=chat)
+
+
+async def slot_own_base(tournament_id: str, slot: QuantSourceSlot, model_id: str) -> str | None:
+    """None when a task of the slot's drawn kind can use model_id (the text seed's model, which a chained task compresses
+    trained); else the slot's own base (draw_own_base), logged. Seeded by the tournament and slot, so a recreated or
+    re-pointed task of the slot gets the same base."""
+    kind = quant_slot_draw(tournament_id, slot).kind
+    reason = await quant_shapes.check_quant_kind_fit(model_id, kind)
+    if reason is None:
+        return None
+    base = await draw_own_base(tournament_id, slot)
+    logger.warning(
+        f"Tournament {tournament_id}: slot {slot.value} drew {kind.value}, which cannot use the text model {model_id} "
+        f"({reason}); the slot compresses its own base {base} on the same data"
+    )
+    return base
+
+
+def own_base_params(model_id: str) -> int:
+    """The listed size of an own base (GENERAL_QUANT_MODELS), in params."""
+    return round(t_cst.GENERAL_QUANT_MODELS[model_id] * 1e9)
+
+
+async def chained_task_own_base(task_id: UUID | str, model_id: str, config: Config) -> str | None:
+    """slot_own_base for a held task of a bound quant tournament chained on a text seed (its source row names the
+    tournament and slot); None for any other task."""
+    source = await sources_sql.get_quant_task_source(task_id, config.psql_db)
+    if source is None or source.source_kind != QuantSourceKind.TEXT_SEED:
+        return None
+    return await slot_own_base(source.quant_tournament_id, source.slot, model_id)
+
+
+def apply_own_base(task: RawTask, model_id: str) -> None:
+    """Put a held chained task on its slot's own base: the model, its listed size and the flat hours for that size (prep
+    resizes them from the task's own stats). The upstream link and the data stay."""
+    task.model_id = model_id
+    task.model_params_count = own_base_params(model_id)
+    task.hours_to_complete = quant_flat_hours(task.task_type, task.model_params_count, boss=True)
+
+
+async def _first_fitting_model(
+    tournament_id: str, slot: QuantSourceSlot, candidates: list[str], label: str, *, chat: bool = False
+) -> str:
     shape_passed: list[str] = []
 
     async def _counted(stream: AsyncGenerator[str, None]) -> AsyncGenerator[str, None]:
@@ -95,15 +165,17 @@ async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
     kind_filter = KIND_MODEL_FILTERS.get(kind)
     if kind_filter is not None:
         models = kind_filter(models)
+    if chat:
+        models = filter_has_chat_template(models)
     async for model_id in models:
         return model_id
     if kind_filter is not None and shape_passed:
         failed = f"the {kind.value} check ({len(shape_passed)} passed the quant shape check)"
     else:
         failed = "the quant shape check"
-    raise ValueError(
-        f"Tournament {tournament_id}: none of the {len(candidates)} general models of slot {slot.value} passes {failed}"
-    )
+    if chat:
+        failed += " and has a chat template"
+    raise ValueError(f"Tournament {tournament_id}: none of the {len(candidates)} {label} of slot {slot.value} passes {failed}")
 
 
 async def _general_slot_rows(tournament_id: str, slot: QuantSourceSlot, config: Config) -> list[QuantTaskSource]:

@@ -98,6 +98,7 @@ from validator.tasks.synthetics.scheduler import compute_hours_from_baseline_sta
 from validator.tasks.synthetics.scheduler import quant_hours_after_prep
 from validator.tasks.synthetics.scheduler import quant_training_hours
 from validator.tournament import chaining
+from validator.tournament import quant_general
 from validator.tournament import quant_sources
 from validator.tournament.boss_round_cancel import cancel_trainer_run
 from validator.tournament.boss_round_order import ActiveTournament
@@ -3191,7 +3192,9 @@ async def _fail_chained_task(task: AnyQuantRawTask, hotkeys: list[str], config: 
     await task_sql.update_task(task, config.psql_db)
 
 
-def _copy_upstream_data(task: AnyQuantRawTask, upstream: InstructTextRawTask, boss: bool = True) -> None:
+def _copy_upstream_data(
+    task: AnyQuantRawTask, upstream: InstructTextRawTask, boss: bool = True, keep_hours: bool = False
+) -> None:
     """A pinned chained task trains and is scored on the upstream's own prepped split.
 
     test_data is the raw test split the instruct task was scored on (quant prep tokenises it), and the
@@ -3199,7 +3202,8 @@ def _copy_upstream_data(task: AnyQuantRawTask, upstream: InstructTextRawTask, bo
     calibration JSON, which quant prep tokenises and publishes; an upstream with none leaves the task without calibration
     rows, so its data prep fails (see _set_calibration_source). The budget is recomputed
     here from the upstream's model and its prep stats (flat when it has none): the boss budget for the type with boss,
-    else the non-boss one (the miner rounds R1-R3 on an input seed).
+    else the non-boss one (the miner rounds R1-R3 on an input seed). keep_hours: the task's own hours stay (a slot's own
+    base, whose budget is the flat one for its size: the upstream's stats are of another model).
     """
     task.training_data = upstream.training_data
     task.test_data = upstream.test_data
@@ -3213,9 +3217,10 @@ def _copy_upstream_data(task: AnyQuantRawTask, upstream: InstructTextRawTask, bo
         format=upstream.format,
         no_input_format=upstream.no_input_format,
     )
-    task.hours_to_complete = quant_training_hours(
-        task.task_type, upstream.model_params_count, boss=boss, baseline_stats=upstream.baseline_stats
-    )
+    if not keep_hours:
+        task.hours_to_complete = quant_training_hours(
+            task.task_type, upstream.model_params_count, boss=boss, baseline_stats=upstream.baseline_stats
+        )
     task.termination_at = datetime.utcnow() + timedelta(hours=task.hours_to_complete)
 
 
@@ -3252,11 +3257,13 @@ async def _set_calibration_source(
 
 class _TextBossModel(BaseModel):
     """The model a quant task chained on a text seed task is released on: the repo, and whether it is the fallback (the text
-    task's own base model, used because the text boss produced no usable model) and why."""
+    task's own base model, used because the text boss produced no usable model) and why. own_base: the repo is the slot's
+    own base, never trained on the text task (its kind cannot use the text task's model)."""
 
     repo: str
     is_fallback: bool
     reason: str = ""
+    own_base: bool = False
 
 
 # A text seed row in one of these states will not be replaced by the seed loop: its boss run is the boss's final entry.
@@ -3363,8 +3370,11 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
     text task, its seed row or its status. model_id becomes the model repo; the upstream's prepped data is copied for a
     pinned-data task exactly as for any chained task, and a task on its own continuous chunk takes the continuous task's
     prepped split of the chunk (_copy_upstream_chunk_split). Only when the upstream held no calibration rows out and the input
-    is the fallback base, which never trained on the chunk, does such a task get freshly signed urls for the whole chunk and
-    carve its own calibration set. The source row is written before the task moves, so a crash in between is repaired by
+    is the fallback base or the slot's own base, which never trained on the chunk, does such a task get freshly signed urls
+    for the whole chunk and carve its own calibration set.
+    When the slot's drawn kind cannot use the text task's model (quant_general.chained_task_own_base), the task is released
+    on the slot's own base instead of the boss's model or the fallback, with the same data, and its size and hours follow
+    that base. The source row is written before the task moves, so a crash in between is repaired by
     the next pass.
     Held while no node is assigned to the quant task.
 
@@ -3395,6 +3405,9 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
     model = await _text_boss_model(task, upstream, seed, config)
     if model is None:
         return
+    own_base = await quant_general.chained_task_own_base(task.task_id, upstream.model_id, config)
+    if own_base is not None:
+        model = _TextBossModel(repo=own_base, is_fallback=False, own_base=True)
     unprepped = upstream.training_data is None or upstream.test_data is None
     # A failed seed, or a replaced one that no successor will replace (the text tournament is over), is never prepped.
     draws_fresh_data = (
@@ -3414,7 +3427,7 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
             logger.warning(redact_url_queries(f"Chained task {task.task_id}: could not draw a fresh dataset ({e}); holding"))
             return
     continuous = cst.is_continuous_quant_task(task)
-    carves_own_chunk = continuous and not upstream.calibration_data and model.is_fallback
+    carves_own_chunk = continuous and not upstream.calibration_data and (model.is_fallback or model.own_base)
     if carves_own_chunk:
         try:
             chunk = await _fetch_continuous_quant_chunk(config, cst.continuous_quant_train_index(task.ds))
@@ -3425,12 +3438,15 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
     elif continuous:
         _copy_upstream_chunk_split(task, upstream)
     task.model_id = model.repo
-    if upstream.model_params_count:
+    if model.own_base:
+        quant_general.apply_own_base(task, model.repo)
+    elif upstream.model_params_count:
         # The task was created when the text task might not have been prepped yet (no size then): the GPU tier and the hours
         # follow the size the text task's prep recorded.
         task.model_params_count = upstream.model_params_count
     if copies_data:
-        _copy_upstream_data(task, upstream, boss=not await _is_non_boss_tournament_task(task, config))
+        boss = not await _is_non_boss_tournament_task(task, config)
+        _copy_upstream_data(task, upstream, boss=boss, keep_hours=model.own_base)
     elif draws_fresh_data:
         task.ds, task.dataset_type, task.file_format = ds, dataset_type, FileFormat.HF
         task.training_data = task.test_data = task.calibration_data = None
@@ -3442,7 +3458,8 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
     await task_sql.update_task(task, config.psql_db)
     logger.info(
         f"Released chained task {task.task_id} on {model.repo} from text seed {upstream.task_id} to PENDING"
-        f"{f' (fallback: {model.reason})' if model.is_fallback else ''}{' on a fresh dataset' if draws_fresh_data else ''}"
+        f"{f' (fallback: {model.reason})' if model.is_fallback else ''}{' (the slot own base)' if model.own_base else ''}"
+        f"{' on a fresh dataset' if draws_fresh_data else ''}"
     )
     if model.is_fallback:
         message = (

@@ -1281,6 +1281,8 @@ async def create_chained_quant_task(
     boss: bool = True,
     tournament_id: str | None = None,
     nats_budget: float | None = None,
+    own_base: str | None = None,
+    own_base_params: int = 0,
 ) -> RawTask:
     """Create a chained task held in AWAITING_UPSTREAM on an instruct task (a boss-round instruct or an input seed).
 
@@ -1292,24 +1294,39 @@ async def create_chained_quant_task(
     The data is the upstream's (raw columns here; the release re-copies the prepped upstream's columns
     and URLs). The fixed format is drawn by the caller. A freeform task is set in the unit of the tournament it is
     created for (tournament_id), pinned for its life; a nats one with nats_budget takes that budget's rule.
+
+    own_base (with its listed size, own_base_params): the slot's own base, for a slot whose kind cannot use the upstream's
+    model (quant_general.slot_own_base). The task is still chained on the upstream for its data, and is released on
+    own_base instead of the upstream's output; hours are the flat budget for own_base's size.
     """
     ds = upstream.ds
     dataset_type = _upstream_dataset_type(upstream)
     quant_spec = quant_format.spec() if task_type == TaskType.QUANTFIXEDTASK else None
+    if own_base is None:
+        model_fields = dict(
+            model_id=upstream.model_id,
+            model_params_count=upstream.model_params_count,
+            hours_to_complete=_chained_hours(upstream, task_type, boss=boss),
+        )
+    else:
+        model_fields = dict(
+            model_id=own_base,
+            model_params_count=own_base_params,
+            hours_to_complete=quant_flat_hours(task_type, own_base_params, boss=boss),
+        )
     task = _new_quant_task(
         task_type,
-        model_id=upstream.model_id,
         ds=ds,
         dataset_type=dataset_type,
-        hours_to_complete=_chained_hours(upstream, task_type, boss=boss),
         quant_spec=quant_spec,
         **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
         upstream_task_id=upstream.task_id,
         status=TaskStatus.AWAITING_UPSTREAM,
-        model_params_count=upstream.model_params_count,
+        **model_fields,
     )
     logger.info(
         f"QUANT_TASK: chained {task_type.value} on upstream {upstream.task_id} ({upstream.model_id}) with dataset {ds}, "
+        f"model {task.model_id}, "
         f"spec={quant_spec.name if quant_spec else None}"
     )
     task = await add_task(task, config.psql_db)
@@ -1446,6 +1463,8 @@ async def create_chained_continuous_quant_task(
     train_index: int,
     tournament_id: str,
     nats_budget: float | None = None,
+    own_base: str | None = None,
+    own_base_params: int = 0,
 ) -> RawTask:
     """Create a held quant task that compresses the model the text boss trains on a continuous-SFT task.
 
@@ -1456,15 +1475,17 @@ async def create_chained_continuous_quant_task(
     its training, the test split, and those calibration rows. Hours are the flat boss-round quant budget for
     the base's size (the upstream's persisted size when prep has written one; its base may be an adapter repo, which
     cannot be sized from the hub); prep resizes them from the task's own stats.
+    own_base and own_base_params as for create_chained_quant_task: the same chunk, released on the slot's own base.
     """
     quant_spec = quant_format.spec() if task_type == TaskType.QUANTFIXEDTASK else None
     chunk = await _fetch_continuous_quant_chunk(config, train_index)
+    model_id, model_params_count = (own_base, own_base_params) if own_base else (upstream.model_id, upstream.model_params_count)
     task = _new_quant_task(
         task_type,
-        model_id=upstream.model_id,
+        model_id=model_id,
         ds=t_cst.continuous_quant_ds(train_index, tournament_id, chunk.label),
         dataset_type=_continuous_quant_dataset_type(),
-        hours_to_complete=quant_flat_hours(task_type, upstream.model_params_count, boss=True),
+        hours_to_complete=quant_flat_hours(task_type, model_params_count, boss=True),
         quant_spec=quant_spec,
         **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
         file_format=FileFormat.S3,
@@ -1472,12 +1493,12 @@ async def create_chained_continuous_quant_task(
         test_data=chunk.test_url,
         upstream_task_id=upstream.task_id,
         status=TaskStatus.AWAITING_UPSTREAM,
-        model_params_count=upstream.model_params_count,
+        model_params_count=model_params_count,
         training_start_point=TrainingStartPoint.DEFAULT,
     )
     logger.info(
         f"QUANT_TASK: chained continuous {task_type.value} on upstream {upstream.task_id} ({upstream.model_id}) with dataset "
-        f"{task.ds}, spec={quant_spec.name if quant_spec else None}"
+        f"{task.ds}, model {task.model_id}, spec={quant_spec.name if quant_spec else None}"
     )
     task = await add_task(task, config.psql_db)
     logger.info(f"QUANT_TASK: Task saved to database with ID: {task.task_id}")

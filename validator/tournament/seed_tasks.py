@@ -50,7 +50,6 @@ from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.continuous_sft import get_continuous_sft_task_chunk
 from validator.db.sql.nodes import get_node_by_hotkey
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.tasks import quant_shapes
 from validator.tasks.datasets.models import Dataset
 from validator.tasks.models import ChatRawTask
 from validator.tasks.models import InstructTextRawTask
@@ -393,8 +392,9 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
     read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
     boss budget. The slot's kind (and so the task type), format and nats budget come from the tournament's kind draw
-    (quant_kind_draw.quant_slot_draw). The text seed's model is drawn before the kind, so a kind that cannot use it is
-    logged (quant_shapes.check_quant_kind_fit).
+    (quant_kind_draw.quant_slot_draw). The text seed's model is drawn from the whole text band, before the kind: when the
+    kind cannot use it, the task is created on the slot's own base (quant_general.slot_own_base) and still takes the text
+    task's data.
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -403,7 +403,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
     draw = quant_slot_draw(tournament_id, slot)
-    await quant_shapes.check_quant_kind_fit(upstream, draw.kind)
+    own_base = await quant_general.slot_own_base(tournament_id, slot, upstream.model_id)
+    own_base_fields = {"own_base": own_base, "own_base_params": quant_general.own_base_params(own_base)} if own_base else {}
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")
@@ -418,6 +419,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
             train_index=chunk.train_index,
             tournament_id=tournament_id,
             nats_budget=draw.nats_budget,
+            **own_base_fields,
         )
     if not isinstance(upstream, InstructTextRawTask):
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not an instruct task")
@@ -429,6 +431,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
         boss=not is_round_role,
         tournament_id=tournament_id,
         nats_budget=draw.nats_budget,
+        **own_base_fields,
     )
 
 
@@ -877,7 +880,8 @@ async def _evaluate_text_seed(seed: TournamentSeedTask, task: RawTask, config: C
 
 async def repoint_task_onto_seed(task, old_task: RawTask, new_task: RawTask, config: Config) -> bool:
     """Move a held chained task off a replaced seed task onto its replacement: the task itself (upstream, base, size, hours)
-    and, for a quant task of a bound quant tournament, its quant_task_sources row. The source row moves first, so a
+    and, for a quant task of a bound quant tournament, its quant_task_sources row. When the slot's kind cannot use the
+    replacement's model, the base is the slot's own base (quant_general.chained_task_own_base). The source row moves first, so a
     stop in between is repaired by the release path (which finds the task still on the replaced seed and calls this again).
 
     A task on its own continuous chunk keeps its data: only the upstream moves, and only when the replacement trained on the
@@ -895,6 +899,9 @@ async def repoint_task_onto_seed(task, old_task: RawTask, new_task: RawTask, con
             f"{task.task_id}:repoint-chunk-mismatch", f"Held task {task.task_id} was not re-pointed: {e}", config
         )
         return False
+    own_base = await quant_general.chained_task_own_base(task.task_id, new_task.model_id, config)
+    if own_base is not None:
+        quant_general.apply_own_base(task, own_base)
     await quant_sources_sql.repoint_quant_task_source(task.task_id, new_task.task_id, config.psql_db)
     await task_sql.update_task(task, config.psql_db)
     logger.info(f"Re-pointed held task {task.task_id} from seed {old_task.task_id} to {new_task.task_id}")

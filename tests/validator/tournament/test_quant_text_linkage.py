@@ -312,13 +312,39 @@ class QuantWorld:
 
     # --- creation seams
 
-    async def _chained(self, config, task_type, upstream, *, quant_format, boss=True, tournament_id=None, nats_budget=None):
-        task = _held_quant(task_type, upstream, quant_format=quant_format, hours_to_complete=2.0 if boss else 1.0)
+    async def _chained(
+        self,
+        config,
+        task_type,
+        upstream,
+        *,
+        quant_format,
+        boss=True,
+        tournament_id=None,
+        nats_budget=None,
+        own_base=None,
+        own_base_params=0,
+    ):
+        own = dict(model_id=own_base, model_params_count=own_base_params) if own_base else {}
+        task = _held_quant(task_type, upstream, quant_format=quant_format, hours_to_complete=2.0 if boss else 1.0, **own)
         self.created.append((task, upstream, quant_format, boss))
         self.env.tasks[task.task_id] = task
         return task
 
-    async def _continuous(self, config, task_type, upstream, *, quant_format, train_index, tournament_id, nats_budget=None):
+    async def _continuous(
+        self,
+        config,
+        task_type,
+        upstream,
+        *,
+        quant_format,
+        train_index,
+        tournament_id,
+        nats_budget=None,
+        own_base=None,
+        own_base_params=0,
+    ):
+        own = dict(model_id=own_base, model_params_count=own_base_params) if own_base else {}
         task = _held_quant(
             task_type,
             upstream,
@@ -326,6 +352,7 @@ class QuantWorld:
             ds=t_cst.continuous_quant_ds(train_index, tournament_id, "chunk-label"),
             training_data="https://minio/train-at-creation",
             test_data="https://minio/test-at-creation",
+            **own,
         )
         self.continuous_calls.append((task, upstream, quant_format, train_index, tournament_id))
         self.env.tasks[task.task_id] = task

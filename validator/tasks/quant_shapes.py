@@ -17,7 +17,6 @@ from core.logging import get_logger
 from core.models.quant_models import QuantKind
 from core.tokenizer_utils import read_chat_template
 from validator.evaluation.quant_gguf import expected_gguf_base
-from validator.tasks.models import RawTask
 
 
 logger = get_logger(__name__)
@@ -215,17 +214,20 @@ async def filter_has_chat_template(
             logger.info(f"Skipping {model_id} for a chat quant task: its tokenizer has no chat template")
 
 
-async def check_quant_kind_fit(model_task: RawTask, kind: QuantKind, token: str | None = HUGGINGFACE_TOKEN) -> str | None:
-    """Why a task of this kind cannot use the model of model_task (quant_kind_supported), logged as an error; None when it
-    can or when config.json cannot be read. For a chained compression task, whose model was drawn before its kind: the
-    task is still created, as its kind and model are fixed by the tournament draw, and the log names the mismatch."""
-    model_id = model_task.model_id
+async def check_quant_kind_fit(model_id: str, kind: QuantKind, token: str | None = HUGGINGFACE_TOKEN) -> str | None:
+    """Why a task of this kind cannot use the model (quant_kind_supported), else None. For a compression task chained on a
+    text task, whose model is drawn from the whole text band: a reason makes the slot draw its own base
+    (quant_general.slot_own_base). A config.json that cannot be downloaded gives None (nothing is known, the model is
+    kept); one that is malformed (not a dict, or shapes the check cannot read) gives a reason: no repo could pass on it."""
     try:
         config = await _download_config(model_id, token)
-        reason = quant_kind_supported(config, kind)
     except Exception as e:
         logger.warning(f"Could not read {QUANT_MODEL_CONFIG_FILENAME} of {model_id} to check it for a {kind.value} task: {e}")
         return None
+    try:
+        reason = quant_kind_supported(config, kind)
+    except Exception as e:
+        reason = f"malformed {QUANT_MODEL_CONFIG_FILENAME} ({type(e).__name__}: {e})"
     if reason:
-        logger.error(f"A {kind.value} compression task on {model_id} (from task {model_task.task_id}) cannot pass: {reason}")
+        logger.info(f"A {kind.value} compression task cannot use {model_id}: {reason}")
     return reason

@@ -29,7 +29,6 @@ from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
 from validator.tasks import general_corpus
-from validator.tasks import quant_shapes
 from validator.tasks.models import RawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
@@ -1664,7 +1663,8 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
     registered instead of creating another task. The task takes its slot's kind, format and nats budget
-    (quant_kind_draw.quant_slot_draw), the ones its seed had.
+    (quant_kind_draw.quant_slot_draw), the ones its seed had, and the slot's own base when that kind cannot use the text
+    seed's model (quant_general.slot_own_base).
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
@@ -1701,7 +1701,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
         draw = quant_slot_draw(tournament_id, spec.slot)
-        await quant_shapes.check_quant_kind_fit(upstream, draw.kind)
+        own_base = await quant_general.slot_own_base(tournament_id, spec.slot, upstream.model_id)
         created = await create_chained_quant_task(
             config,
             draw.task_type,
@@ -1710,6 +1710,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             boss=False,
             tournament_id=tournament_id,
             nats_budget=draw.nats_budget,
+            **({"own_base": own_base, "own_base_params": quant_general.own_base_params(own_base)} if own_base else {}),
         )
         source = await quant_sources.record_new_quant_task(
             quant_sources.new_task_source(UUID(str(created.task_id)), binding, spec.slot, text_seed), config, replacing_task_id
@@ -1990,5 +1991,8 @@ async def _repoint_chained_dependents(original_task: RawTask, new_task: RawTask,
         if not task or not is_chained(task) or str(task.upstream_task_id) != str(original_task.task_id):
             continue
         repoint_chained_quant_task(task, new_task, pinned_data=task.ds == original_task.ds)
+        own_base = await quant_general.chained_task_own_base(task.task_id, new_task.model_id, config)
+        if own_base is not None:
+            quant_general.apply_own_base(task, own_base)
         await task_sql.update_task(task, config.psql_db)
         logger.info(f"Re-pointed chained task {task.task_id} from upstream {original_task.task_id} to {new_task.task_id}")

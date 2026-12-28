@@ -3,7 +3,6 @@
 import inspect
 import json
 import random
-from types import SimpleNamespace
 
 import pytest
 
@@ -298,13 +297,35 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
 
     monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
 
-    def task(model_id):
-        return SimpleNamespace(model_id=model_id, task_id="t1")
+    assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.FIXED) is None
+    assert await quant_shapes.check_quant_kind_fit("org/qwen", QuantKind.MIXED) is None
+    # An unreadable config tells nothing: the model is kept.
+    assert await quant_shapes.check_quant_kind_fit("org/gone", QuantKind.FIXED) is None
+    assert "not supported by MLX" in await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.MLX)
+    # A malformed config (a miner's winner repo can be the model) is a reason, never raised: no repo could pass on it.
+    for model_id in ("org/null-kv", "org/list"):
+        assert "malformed" in await quant_shapes.check_quant_kind_fit(model_id, QuantKind.FIXED)
+    # Zero heads with an explicit head_dim is never divided by: the shapes still fit.
+    assert await quant_shapes.check_quant_kind_fit("org/no-heads", QuantKind.FIXED) is None
 
-    assert await quant_shapes.check_quant_kind_fit(task("org/granite"), QuantKind.FIXED) is None
-    assert await quant_shapes.check_quant_kind_fit(task("org/qwen"), QuantKind.MIXED) is None
-    assert await quant_shapes.check_quant_kind_fit(task("org/gone"), QuantKind.FIXED) is None
-    assert "not supported by MLX" in await quant_shapes.check_quant_kind_fit(task("org/granite"), QuantKind.MLX)
-    # A malformed config (a miner's winner repo can be the model) is logged, never raised: the check must not stop a task.
-    for model_id in ("org/null-kv", "org/no-heads", "org/list"):
-        assert await quant_shapes.check_quant_kind_fit(task(model_id), QuantKind.FIXED) is None
+
+async def test_free_takes_only_types_vllm_loads_natively(monkeypatch, tmp_path):
+    """A free upload is scored as bf16 in vLLM with trust_remote_code off: a remote-code or unlisted architecture is a
+    reason for free too, so the slot draws its own base."""
+    configs = {
+        "org/remote": _qwen2_1_5b(auto_map={"AutoModelForCausalLM": "modeling.Custom"}),
+        "org/unlisted": _qwen2_1_5b(model_type="deepseek_v3"),
+        "org/odd-shape": _qwen2_1_5b(hidden_size=1544),
+    }
+
+    def fake_download(model_id, filename, token=None):
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+    assert "remote code" in await quant_shapes.check_quant_kind_fit("org/remote", QuantKind.FREE)
+    assert "not supported" in await quant_shapes.check_quant_kind_fit("org/unlisted", QuantKind.FREE)
+    # No packed layout: free skips the group-size rule a fixed task holds the same model to.
+    assert await quant_shapes.check_quant_kind_fit("org/odd-shape", QuantKind.FREE) is None
+    assert "divisible" in await quant_shapes.check_quant_kind_fit("org/odd-shape", QuantKind.FIXED)
