@@ -120,3 +120,33 @@ def test_long_cluster_reasons_keep_the_approve_and_skip_lines(monkeypatch):
     assert len(sent[0]) <= notifications.DISCORD_MESSAGE_LIMIT
     assert "SET status='skipped'" in sent[0]
     assert "Full report: https://report" in sent[0]
+    assert "SET status='approved'" in sent[0]
+    assert "r" * 151 not in sent[0]
+
+
+def test_clusters_beyond_the_cap_are_counted(monkeypatch):
+    from types import SimpleNamespace
+
+    sent = _send(monkeypatch)
+    clusters = [SimpleNamespace(basis="t2", members=[_hk(i), _hk(i + 1)], reason="r") for i in range(8)]
+    asyncio.run(
+        notify_tournament_dedup_review(
+            "tourn_x", "text", "r2", clusters, [_hk(i) for i in range(9)], "https://report", "https://hook"
+        )
+    )
+    assert "+4 more cluster(s)" in sent[0]
+
+
+def test_very_long_report_url_never_cuts_the_approve_and_skip_lines(monkeypatch):
+    from types import SimpleNamespace
+
+    sent = _send(monkeypatch)
+    clusters = [SimpleNamespace(basis="t2", members=[_hk(0), _hk(1)], reason="r")]
+    asyncio.run(
+        notify_tournament_dedup_review(
+            "tourn_x", "text", "r2", clusters, [_hk(0), _hk(1)], "https://report/" + "u" * 1900, "https://hook"
+        )
+    )
+    assert len(sent[0]) <= notifications.DISCORD_MESSAGE_LIMIT
+    assert "SET status='approved'" in sent[0]
+    assert "SET status='skipped'" in sent[0]

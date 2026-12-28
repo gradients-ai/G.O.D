@@ -69,15 +69,15 @@ JUDGE_ERROR_MAX_CHARS = 600
 # Parts of a judge error that differ between pairs failing the same way: pair label, hotkeys, request id, timestamps.
 _JUDGE_ERROR_VARIABLE = re.compile(
     r"^dedup \S+ vs \S+: "
-    r"|\b5[1-9A-HJ-NP-Za-km-z]{47}\b"
+    r"|(?<![1-9A-HJ-NP-Za-km-z])5[1-9A-HJ-NP-Za-km-z]{47}(?![1-9A-HJ-NP-Za-km-z])"
     r"|\"?request_id\"?\s*[:=]\s*\"?[\w-]+\"?|\breq_\w+"
     r"|\d{4}-\d\d-\d\d[T ][\d:.]+Z?"
 )
 
 
 def _judge_error_key(error: str) -> str:
-    """What two judge errors must share to count as the same failure."""
-    return _JUDGE_ERROR_VARIABLE.sub("", error)[:JUDGE_ERROR_MAX_CHARS]
+    """What two judge errors must share to count as the same failure (cut first, as the kept copy is)."""
+    return _JUDGE_ERROR_VARIABLE.sub("", error[:JUDGE_ERROR_MAX_CHARS])
 
 
 def _keep_judge_error(judge_errors: list[str], error: str) -> None:

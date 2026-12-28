@@ -281,7 +281,8 @@ async def _query_once(
 ) -> tuple[str, str | None]:
     """Final result text, and the error text when the API answered with an error `is_failure` accepts (an exception
     the CLI raises after that error is dropped; any other exception is raised as `ReviewQueryError` naming the model,
-    the API error and the CLI's stderr tail)."""
+    the API error and the CLI's stderr tail). A rejected-request or unserved-model error result that `is_failure` does
+    not accept (the last model in the chain) is also raised as `ReviewQueryError`, never returned as a verdict."""
     result_text = ""
     error_text: str | None = None
     model = getattr(options, "model", None)
@@ -326,7 +327,9 @@ async def run_review_query(
     `TransientReviewError` is raised. During an outage
     window opened by an earlier query that ran out of passes, there is one pass with no waits. A model the provider
     does not serve (an API 404 naming the model) is skipped while another model is left, and not tried again for
-    `UNSERVED_MODEL_TTL_S`. Any other error behaves as before: an error result is returned as text, an exception is raised.
+    `UNSERVED_MODEL_TTL_S`. A request the provider rejects as invalid (API 400) is skipped the same way, without the
+    TTL. On the last model either one raises `ReviewQueryError`. Any other error behaves as before: an error result
+    is returned as text, an exception is raised.
 
     Without `models`, the chain is `options.model` alone, which is the single-model retry with backoff.
     """

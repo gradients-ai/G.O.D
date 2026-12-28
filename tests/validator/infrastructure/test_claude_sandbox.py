@@ -565,3 +565,13 @@ def test_rejected_request_on_the_last_model_without_a_cli_exit_is_not_a_verdict(
     with pytest.raises(ReviewQueryError) as raised:
         _run_chain(query, models=["claude-opus-5-5"])
     assert "upstream provider rejected" in str(raised.value)
+
+
+def test_unserved_model_on_the_last_model_without_a_cli_exit_is_not_a_verdict():
+    query, seen = _model_query(
+        {"claude-opus-5-5": [_Result("API Error: 404 not_found_error: model: claude-opus-5-5", is_error=True)]}
+    )
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query, models=["claude-opus-5-5"])
+    assert "404" in str(raised.value)
+    assert seen == ["claude-opus-5-5"]
