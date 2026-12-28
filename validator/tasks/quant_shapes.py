@@ -161,7 +161,11 @@ async def filter_some_kind_supported(
                 f"Skipping {model_id} for a compression-linked task: could not read {QUANT_MODEL_CONFIG_FILENAME}: {e}"
             )
             continue
-        reasons = [f"{kind.value}: {why}" for kind in kinds if (why := quant_kind_supported(config, kind)) is not None]
+        try:
+            reasons = [f"{kind.value}: {why}" for kind in kinds if (why := quant_kind_supported(config, kind)) is not None]
+        except Exception as e:
+            logger.warning(f"Skipping {model_id} for a compression-linked task: unreadable {QUANT_MODEL_CONFIG_FILENAME}: {e}")
+            continue
         if len(reasons) == len(kinds):
             logger.info(f"Skipping {model_id} for a compression-linked task: no compression kind fits ({'; '.join(reasons)})")
             continue

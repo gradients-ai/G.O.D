@@ -359,6 +359,7 @@ async def test_the_some_kind_filter_keeps_models_any_kind_can_use(monkeypatch, t
         "org/qwen": _gguf_config("Qwen2ForCausalLM", "qwen2"),
         "org/lfm2": _gguf_config("Lfm2ForCausalLM", "lfm2"),
         "org/moe": moe,
+        "org/broken": ["not", "a", "dict"],
     }
 
     def fake_download(model_id, filename, token=None):
@@ -371,11 +372,12 @@ async def test_the_some_kind_filter_keeps_models_any_kind_can_use(monkeypatch, t
     monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
 
     async def models():
-        for model_id in ("org/qwen", "org/lfm2", "org/moe", "org/gone"):
+        for model_id in ("org/qwen", "org/broken", "org/lfm2", "org/moe", "org/gone"):
             yield model_id
 
     some = quant_shapes.filter_some_kind_supported
-    # lfm2 fits free alone: kept while free is in the set, dropped without it. A mixture of experts fits no kind.
+    # lfm2 fits free alone: kept while free is in the set, dropped without it. A mixture of experts fits no kind, and a
+    # config.json the checks cannot read is skipped, not raised.
     assert [model_id async for model_id in some(models(), tuple(QuantKind))] == ["org/qwen", "org/lfm2"]
     assert [model_id async for model_id in some(models(), (QuantKind.GGUF,))] == ["org/qwen"]
     assert inspect.signature(some).parameters["token"].default is credentials.HUGGINGFACE_TOKEN

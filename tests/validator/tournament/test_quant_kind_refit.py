@@ -604,6 +604,10 @@ class TestSavingAChangeOfTrack:
         written = dict(zip(columns, quant[1][1:]))
         if to_free:
             assert written[db_cst.QUANT_SPEC] is None and written[db_cst.PENALTY_UNIT] == QuantPenaltyUnit.NATS
+            # The fixed row held NULLs in the penalty columns: the change writes the freeform defaults explicitly.
+            defaults = QuantFreeformRawTask.model_fields
+            for column in (db_cst.BAR_CAP, db_cst.PENALTY_KNEE, db_cst.PENALTY_CURVATURE):
+                assert written[column] == defaults[column].default
         else:
             assert written[db_cst.QUANT_SPEC] == fixed_format.spec().model_dump()
             assert written[db_cst.BAR_CAP] is None and written[db_cst.PENALTY_KNEE] is None
