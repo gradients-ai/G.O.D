@@ -150,3 +150,18 @@ def test_very_long_report_url_never_cuts_the_approve_and_skip_lines(monkeypatch)
     assert len(sent[0]) <= notifications.DISCORD_MESSAGE_LIMIT
     assert "SET status='approved'" in sent[0]
     assert "SET status='skipped'" in sent[0]
+    assert "u" * 100 not in sent[0]
+    assert "see tournament_dedup_reviews.report_url" in sent[0]
+
+
+def test_presigned_report_url_is_kept(monkeypatch):
+    from types import SimpleNamespace
+
+    sent = _send(monkeypatch)
+    url = "https://bucket.s3.amazonaws.com/dedup/report.html?" + "X-Amz-Signature=" + "a" * 600
+    clusters = [SimpleNamespace(basis="t2", members=[_hk(0), _hk(1)], reason="r")]
+    asyncio.run(
+        notify_tournament_dedup_review("tourn_x", "text", "r2", clusters, [_hk(0), _hk(1)], url, "https://hook")
+    )
+    assert f"Full report: {url}" in sent[0]
+    assert len(sent[0]) <= notifications.DISCORD_MESSAGE_LIMIT

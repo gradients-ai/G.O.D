@@ -193,9 +193,9 @@ async def notify_tournament_dedup_review(
             f"SET status='skipped', reviewed_at=now() WHERE round_id='{round_id}';"
         )
         tail = "\n".join(footer)
-        if report_url and len(tail) > DISCORD_MESSAGE_LIMIT // 2:
-            # A very long report URL would crowd out the approve/skip lines; leave it out of the message.
-            tail = "\n".join(footer[1:])
+        if report_url and len(tail) > DISCORD_MESSAGE_LIMIT * 7 // 10:
+            # A very long report URL would crowd out the approve/skip lines; point at the DB row instead.
+            tail = "\n".join(["Full report: URL too long, see tournament_dedup_reviews.report_url", *footer[1:]])
         body = "\n".join(lines)
         room = DISCORD_MESSAGE_LIMIT - len(tail) - 1
         if len(body) > room:
