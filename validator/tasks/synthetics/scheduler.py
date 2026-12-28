@@ -44,6 +44,7 @@ from validator.db.database import PSQLDB
 from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.affine_grpo import count_affine_grpo_build_prep_failures
 from validator.db.sql.affine_grpo import record_affine_grpo_task_build
+from validator.db.sql.continuous_sft import clear_continuous_sft_winner
 from validator.db.sql.continuous_sft import get_continuous_sft_state
 from validator.db.sql.continuous_sft import record_continuous_sft_task_chunk
 from validator.db.sql.tasks import add_task
@@ -1676,7 +1677,8 @@ def _new_quant_task(
 @retry_with_backoff
 async def create_continuous_sft_task(config: Config, lineage: str, seed_model: str) -> RawTask:
     """Create one lineage's continuous-SFT boss task: fixed chat-SFT from the carried-forward winner
-    (or seed_model on first run), on this lineage's next stage-1 chunk.
+    (or seed_model on the first run and on the first task of each new pass over the chunks), on this lineage's next
+    stage-1 chunk.
 
     The content service is stateless: we pass the monotonic train_index and it re-materializes
     train+test at fresh randomized S3 URLs each call, so miners can't derive the held-out test set
@@ -1692,13 +1694,23 @@ async def create_continuous_sft_task(config: Config, lineage: str, seed_model: s
             f"{state.train_index}), but the content service now serves {t_cst.CONTINUOUS_SFT_CHUNK_SCHEME.value} "
             f"chunks; apply migration 20261113160000_continuous_sft_chunk_scheme.sql before creating this task"
         )
-    base_model = state.last_winner_repo or seed_model
     train_index = t_cst.continuous_sft_usable_train_index(state.train_index)
     if train_index != state.train_index:
         logger.warning(
             f"CONTINUOUS_SFT_TASK: lineage={lineage} cursor {state.train_index} is on a skipped chunk; "
             f"using train_index={train_index}"
         )
+    base_model = state.last_winner_repo or seed_model
+    if t_cst.continuous_sft_starts_new_pass(state.train_index, train_index):
+        # Back at the first chunk: the lineage restarts from its seed. The stored winner is cleared too, so a wrap week
+        # that ends without a winner does not hand the previous pass's winner to the week after.
+        logger.info(
+            f"CONTINUOUS_SFT_TASK: lineage={lineage} train_index={train_index} starts a new pass over the chunks; "
+            f"training the seed {seed_model}, not the last winner {state.last_winner_repo}"
+        )
+        base_model = seed_model
+        if state.last_winner_repo is not None:
+            await clear_continuous_sft_winner(lineage, config.psql_db)
 
     response = await call_content_service(
         service_cst.GET_CONTINUOUS_SFT_DATA_ENDPOINT,
