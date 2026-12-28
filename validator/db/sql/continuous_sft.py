@@ -42,6 +42,21 @@ async def get_continuous_sft_state(lineage: str, psql_db: PSQLDB) -> ContinuousS
     )
 
 
+async def clear_continuous_sft_winner(lineage: str, psql_db: PSQLDB) -> None:
+    """Forget a lineage's carried winner: its cursor wrapped and the new pass starts from the seed."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.CONTINUOUS_SFT_STATE_TABLE}
+            SET {cst.CONTINUOUS_SFT_LAST_WINNER_REPO} = NULL, {cst.CONTINUOUS_SFT_UPDATED_AT} = CURRENT_TIMESTAMP
+            WHERE {cst.CONTINUOUS_SFT_LINEAGE} = $1
+            """,
+            lineage,
+        )
+    logger.info(f"continuous_sft_state[{lineage}]: last_winner_repo cleared (the new pass starts from the seed)")
+
+
 async def warn_orphaned_continuous_sft_state(known_lineages: set[str], psql_db: PSQLDB) -> None:
     """WARN on continuous_sft_state rows whose lineage isn't in CONTINUOUS_SFT_LINEAGES - a slug
     rename/removal strands the accumulated row while the new slug restarts from seed."""

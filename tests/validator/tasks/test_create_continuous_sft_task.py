@@ -153,3 +153,51 @@ async def test_failed_chunk_record_deletes_the_task_and_reraises(monkeypatch):
     stored = [call.args[0].task_id for call in add_task.call_args_list]
     assert len(stored) == 1
     assert [call.args for call in delete_task.await_args_list] == [(stored[0], config.psql_db)]
+
+
+@pytest.mark.parametrize("cursor", [t_cst.CONTINUOUS_SFT_NUM_CHUNKS, 2 * t_cst.CONTINUOUS_SFT_NUM_CHUNKS])
+async def test_wrap_to_first_chunk_trains_the_seed_and_clears_the_winner(monkeypatch, cursor):
+    state = ContinuousSftState(lineage="qwen", train_index=cursor, last_winner_repo="org/winner")
+    _, add_task = _patch(monkeypatch, state=state, response=_good_response())
+    clear = AsyncMock()
+    monkeypatch.setattr(scheduler, "clear_continuous_sft_winner", clear)
+    config = MagicMock()
+    await scheduler.create_continuous_sft_task(config, "qwen", SEED)
+    assert add_task.call_args[0][0].model_id == SEED
+    clear.assert_awaited_once_with("qwen", config.psql_db)
+
+
+async def test_wrap_without_a_stored_winner_trains_the_seed_and_writes_nothing(monkeypatch):
+    state = ContinuousSftState(lineage="qwen", train_index=t_cst.CONTINUOUS_SFT_NUM_CHUNKS, last_winner_repo=None)
+    _, add_task = _patch(monkeypatch, state=state, response=_good_response())
+    clear = AsyncMock()
+    monkeypatch.setattr(scheduler, "clear_continuous_sft_winner", clear)
+    await scheduler.create_continuous_sft_task(MagicMock(), "qwen", SEED)
+    assert add_task.call_args[0][0].model_id == SEED
+    clear.assert_not_awaited()
+
+
+async def test_second_chunk_of_a_new_pass_keeps_the_winner(monkeypatch):
+    state = ContinuousSftState(lineage="qwen", train_index=t_cst.CONTINUOUS_SFT_NUM_CHUNKS + 1, last_winner_repo="org/w")
+    _, add_task = _patch(monkeypatch, state=state, response=_good_response())
+    clear = AsyncMock()
+    monkeypatch.setattr(scheduler, "clear_continuous_sft_winner", clear)
+    await scheduler.create_continuous_sft_task(MagicMock(), "qwen", SEED)
+    assert add_task.call_args[0][0].model_id == "org/w"
+    clear.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("cursor", "train_index", "expected"),
+    [
+        (0, 0, False),  # first run: seed anyway, nothing to reset
+        (15, 15, False),
+        (16, 16, True),  # chunk 15 trained last, now chunk 0
+        (17, 17, False),
+        (32, 32, True),
+        (16, 17, True),  # chunk 0 skipped: the wrap lands on chunk 1, still a new pass
+        (13, 14, False),  # skipped chunk inside a pass
+    ],
+)
+def test_starts_new_pass(cursor, train_index, expected):
+    assert t_cst.continuous_sft_starts_new_pass(cursor, train_index) is expected
