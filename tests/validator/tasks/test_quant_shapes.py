@@ -350,3 +350,29 @@ def test_free_refuses_the_types_probe_a_failed(model_type):
 def test_free_still_refuses_mixture_of_experts_of_a_type_it_takes():
     config = {"model_type": "phi", "hidden_size": 2048, "num_attention_heads": 32, "num_local_experts": 8}
     assert "mixture-of-experts" in quant_shapes.quant_kind_compatible(config, QuantKind.FREE)
+
+
+async def test_the_every_kind_filter_keeps_only_models_all_kinds_can_use(monkeypatch, tmp_path):
+    configs = {
+        "org/qwen": _gguf_config("Qwen2ForCausalLM", "qwen2"),
+        "org/lfm2": _gguf_config("Lfm2ForCausalLM", "lfm2"),
+    }
+
+    def fake_download(model_id, filename, token=None):
+        if model_id == "org/gone":
+            raise OSError("404")
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+
+    async def models():
+        for model_id in ("org/qwen", "org/lfm2", "org/gone"):
+            yield model_id
+
+    every = quant_shapes.filter_every_kind_supported
+    # lfm2 fits free alone, so it is kept for free and dropped once a kind it cannot take is in the set.
+    assert [model_id async for model_id in every(models(), (QuantKind.FREE,))] == ["org/qwen", "org/lfm2"]
+    assert [model_id async for model_id in every(models(), tuple(QuantKind))] == ["org/qwen"]
+    assert inspect.signature(every).parameters["token"].default is credentials.HUGGINGFACE_TOKEN

@@ -7,6 +7,7 @@ needs a tokenizer with its own chat template (filter_has_chat_template).
 
 import asyncio
 import json
+from collections.abc import Collection
 from typing import AsyncGenerator
 
 from huggingface_hub import hf_hub_download
@@ -142,6 +143,26 @@ async def filter_quant_compatible(
         reason = quant_compatible(config) if kind is None else quant_kind_compatible(config, kind)
         if reason:
             logger.info(f"Skipping {model_id} for quant: {reason}")
+            continue
+        yield model_id
+
+
+async def filter_every_kind_supported(
+    models: AsyncGenerator[str, None], kinds: Collection[QuantKind], token: str | None = HUGGINGFACE_TOKEN
+) -> AsyncGenerator[str, None]:
+    """Yield only the model ids every one of kinds can use (quant_kind_supported); skip (and log) the rest. For a text task
+    a compression task later compresses: its kind is drawn after the text model, so the model must fit any kind it may get."""
+    async for model_id in models:
+        try:
+            config = await _download_config(model_id, token)
+        except Exception as e:
+            logger.warning(
+                f"Skipping {model_id} for a compression-linked task: could not read {QUANT_MODEL_CONFIG_FILENAME}: {e}"
+            )
+            continue
+        reason = next((f"{kind.value}: {why}" for kind in kinds if (why := quant_kind_supported(config, kind)) is not None), None)
+        if reason:
+            logger.info(f"Skipping {model_id} for a compression-linked task: {reason}")
             continue
         yield model_id
 
