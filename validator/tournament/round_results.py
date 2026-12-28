@@ -1,10 +1,7 @@
 import asyncio
-import hashlib
 import math
-import random
 from collections import Counter
 from collections.abc import Callable
-from collections.abc import Iterable
 from itertools import permutations
 from typing import Any
 
@@ -2090,19 +2087,6 @@ async def select_round2_entrants(
     return selected
 
 
-def tiebreak_seed(round_id: str) -> int:
-    """Per-round shuffle seed: the same on every validator, different for every round."""
-    digest = hashlib.sha256(f"{t_cst.R2_TIEBREAK_SEED_SALT}:{round_id}".encode()).digest()
-    return int.from_bytes(digest[:8], "big")
-
-
-def seeded_order(hotkeys: Iterable[str], seed: int) -> dict[str, int]:
-    """Shuffle position per hotkey, the last tiebreak so no hotkey string is favoured."""
-    shuffled = sorted(hotkeys)
-    random.Random(seed).shuffle(shuffled)
-    return {hotkey: index for index, hotkey in enumerate(shuffled)}
-
-
 def _match_order(scored: list[MinerResults], is_higher_better: bool) -> list[MinerResults]:
     """The ranking function's order when it ranked every result, else adjusted_loss in the task's direction.
 
@@ -2156,13 +2140,12 @@ def _shared_positions(ordered_hotkeys: list[str], metrics: dict[str, float]) -> 
     return positions
 
 
-def _standing_log_row(standing: GroupMatchStanding, shuffle_index: int) -> tuple[str, float, float, float, int, bool]:
+def _standing_log_row(standing: GroupMatchStanding) -> tuple[str, float, float, float, bool]:
     return (
         standing.hotkey,
         round(standing.average_rank, 3),
         round(standing.summed_loss, 4),
         round(standing.summed_gap, 4),
-        shuffle_index,
         standing.has_error,
     )
 
@@ -2172,7 +2155,6 @@ async def _small_tournament_standings(
     psql_db: PSQLDB,
     cohort: set[str] | None = None,
     recent_round_id: str | None = None,
-    seed_round_id: str | None = None,
     include_boss: bool = False,
     share_tied_ranks: bool = False,
 ) -> list[GroupMatchStanding]:
@@ -2182,9 +2164,10 @@ async def _small_tournament_standings(
 
     With a ``cohort``, results of hotkeys outside it are dropped before ranking, so ranks are taken within the
     surviving cohort and a cohort member absent from a match ranks last on it. ``recent_round_id`` marks the
-    matches of the most recent round played, whose average rank is reported as recent_round_rank (used by the R3
-    viability check, not as a tiebreak; default: the round of the last task); ``seed_round_id`` seeds the final shuffle.
-    Ordered by average rank, then (quant only) the most first places, then summed normalised gap, then the seeded shuffle.
+    matches of the most recent round played, whose average rank is reported as recent_round_rank (default: the round of
+    the last task). Ordered by average rank, then (quant only) the most first places, then summed normalised gap, then
+    the better average rank in the most recent round, then hotkey (only entries level on all of these, such as two
+    entries with no valid result on any task, reach it).
 
     ``share_tied_ranks`` gives entries with exactly the same metric on a match the same rank on it (the best of their
     positions) instead of their positions in the ranking order; advancement never sets it.
@@ -2279,7 +2262,6 @@ async def _small_tournament_standings(
             recent_round_rank=recent_round_rank / recent_round_matches if recent_round_matches else 0.0,
         )
 
-    shuffle_index = seeded_order(standings.keys(), tiebreak_seed(seed_round_id or round_tasks[0].round_id))
     ordered = sorted(
         standings.values(),
         key=lambda standing: (
@@ -2287,13 +2269,14 @@ async def _small_tournament_standings(
             standing.average_rank,
             -standing.first_places if is_quant else 0,
             standing.summed_gap,
-            shuffle_index[standing.hotkey],
+            standing.recent_round_rank,
+            standing.hotkey,
         ),
     )
     logger.info(
-        f"Multi-match group standings (hotkey, average_rank, summed_loss, summed_gap, shuffle_index, has_error, "
+        f"Multi-match group standings (hotkey, average_rank, summed_loss, summed_gap, has_error, "
         f"recent_round_rank, first_places) "
-        f"{[(*_standing_log_row(s, shuffle_index[s.hotkey]), round(s.recent_round_rank, 3), s.first_places) for s in ordered]}"
+        f"{[(*_standing_log_row(s), round(s.recent_round_rank, 3), s.first_places) for s in ordered]}"
     )
     return ordered
 
@@ -2332,7 +2315,6 @@ async def _cumulative_standings(
         psql_db,
         cohort,
         recent_round_id=played[-1].round_id,
-        seed_round_id=completed_round.round_id,
     )
 
 
@@ -2710,14 +2692,14 @@ async def get_round_winners(completed_round: TournamentRoundData, psql_db: PSQLD
     return outcome.model_copy(update={"winners": unique_winners})
 
 
-def _standing_tie_key(standing: GroupMatchStanding) -> tuple[bool, float, float]:
-    """Everything the standings order on before the seeded shuffle."""
-    return standing.has_error, standing.average_rank, standing.summed_gap
+def _standing_tie_key(standing: GroupMatchStanding) -> tuple[bool, float, float, float]:
+    """Everything the standings order on before the hotkey."""
+    return standing.has_error, standing.average_rank, standing.summed_gap, standing.recent_round_rank
 
 
 def _shared_standing_ranks(standings: list[GroupMatchStanding]) -> dict[str, int]:
     """1-based ranks of ordered standings, where entries level on everything before the seeded shuffle share the best of
-    their positions: the shuffle orders them but never ranks one ahead of another."""
+    their positions: the hotkey orders them but never ranks one ahead of another."""
     ranks: dict[str, int] = {}
     for index, standing in enumerate(standings):
         level = index > 0 and _standing_tie_key(standing) == _standing_tie_key(standings[index - 1])
@@ -2729,7 +2711,7 @@ async def _round_ranks_with_boss(round_data: TournamentRoundData, psql_db: PSQLD
     """Ranks of the round's challengers and the boss on the round's task, ranked together in the standings order the
     challengers are advanced on. An entry with no valid result ranks behind every valid entry. Ties share a rank: entries
     with exactly the same metric on the task, and so every entry with no valid result, take the same rank
-    (_shared_standing_ranks), so neither the ranking order nor the seeded shuffle puts the boss ahead of a contender it tied."""
+    (_shared_standing_ranks), so neither the ranking order nor the hotkey puts the boss ahead of a contender it tied."""
     tasks = await get_tournament_tasks(round_data.round_id, psql_db)
     field = await _group_members_of_round(tasks, psql_db) | {EMISSION_BURN_HOTKEY}
     standings = await _small_tournament_standings(tasks, psql_db, cohort=field, include_boss=True, share_tied_ranks=True)

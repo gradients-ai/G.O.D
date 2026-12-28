@@ -1,4 +1,4 @@
-"""Multi-match group standings: average rank, then summed normalised gap, then a per-round seeded shuffle."""
+"""Multi-match group standings: average rank, then summed normalised gap, then the most recent round's rank, then hotkey."""
 
 import pytest
 
@@ -61,11 +61,6 @@ def _latin_square(hotkeys):
     ]
 
 
-def _expected_shuffle(hotkeys, round_id):
-    index = rr.seeded_order(hotkeys, rr.tiebreak_seed(round_id))
-    return sorted(hotkeys, key=index.__getitem__)
-
-
 @pytest.mark.asyncio
 async def test_equal_average_rank_goes_to_the_smaller_gap(wire):
     # A wins task 0 narrowly and loses task 1 badly; B is the reverse. Both average rank 1.5.
@@ -90,34 +85,30 @@ async def test_gap_is_normalised_per_task(wire):
 
 
 @pytest.mark.asyncio
-async def test_full_tie_follows_the_round_seeded_shuffle(wire):
+async def test_tie_on_rank_and_gap_goes_to_the_better_rank_in_the_most_recent_round(wire):
+    # A latin square over two rounds: every hotkey ties on average rank and summed gap; the last two tasks are round 2.
     hotkeys = ["5A", "5B", "5C", "5D"]
-    wire(_latin_square(hotkeys))
+    standings = wire(_latin_square(hotkeys))
+    tasks = _tasks(2, "round-1") + [
+        TournamentTask(tournament_id="t", round_id="round-2", task_id=task_id) for task_id in TASK_IDS[2:4]
+    ]
 
-    first = await rr._quant_ordered_hotkeys(_tasks(4), psql_db=None)
-    second = await rr._quant_ordered_hotkeys(_tasks(4), psql_db=None)
+    ordered = await rr._quant_ordered_hotkeys(tasks, psql_db=None)
 
-    assert first == second == _expected_shuffle(hotkeys, ROUND_ID)
+    recent = {standing.hotkey: standing.recent_round_rank for standing in standings}
+    assert len({standing.summed_gap for standing in standings}) == 1
+    assert ordered == sorted(hotkeys, key=lambda hotkey: (recent[hotkey], hotkey))
+    assert recent[ordered[0]] < recent[ordered[-1]]
 
 
 @pytest.mark.asyncio
-async def test_full_tie_order_changes_with_the_round(wire):
-    hotkeys = ["5A", "5B", "5C", "5D"]
+async def test_full_tie_is_ordered_by_hotkey_the_same_in_every_round(wire):
+    hotkeys = ["5D", "5B", "5C", "5A"]
     wire(_latin_square(hotkeys))
 
     orders = {tuple(await rr._quant_ordered_hotkeys(_tasks(4, f"round-{i}"), psql_db=None)) for i in range(8)}
 
-    assert len(orders) > 1
-
-
-@pytest.mark.asyncio
-async def test_lexically_last_hotkey_can_win_a_tie(wire):
-    hotkeys = ["5A", "5B", "5C", "5Z"]
-    wire(_latin_square(hotkeys))
-
-    winners = {(await rr._quant_ordered_hotkeys(_tasks(4, f"round-{i}"), psql_db=None))[0] for i in range(16)}
-
-    assert "5Z" in winners
+    assert orders == {("5A", "5B", "5C", "5D")}
 
 
 @pytest.mark.asyncio
@@ -209,15 +200,3 @@ def test_higher_is_better_gap_is_measured_down_from_the_max():
     assert gaps == {"A": 0.0, "B": 0.25, "C": 1.25}
     assert all(gap >= 0 for gap in gaps.values())
 
-
-def test_tiebreak_seed_is_deterministic_and_per_round():
-    assert rr.tiebreak_seed("round-1") == rr.tiebreak_seed("round-1")
-    assert rr.tiebreak_seed("round-1") != rr.tiebreak_seed("round-2")
-    assert 0 <= rr.tiebreak_seed("round-1") < 2**64
-
-
-def test_seeded_order_ignores_input_order():
-    seed = rr.tiebreak_seed(ROUND_ID)
-
-    assert rr.seeded_order(["5C", "5A", "5B"], seed) == rr.seeded_order(["5A", "5B", "5C"], seed)
-    assert sorted(rr.seeded_order(["5C", "5A", "5B"], seed).values()) == [0, 1, 2]
