@@ -39,6 +39,8 @@ from validator.evaluation.common import log_memory_stats
 from validator.evaluation.common import sanitize_tokenizer_for_models
 from validator.evaluation.common import save_results_dict
 from validator.evaluation.dataset_utils import build_dummy_train_dataset
+from validator.evaluation.evaluation_logging import EvalProgress
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.model_checks import model_is_a_finetune
 from validator.evaluation.models import EvaluationArgs
 from validator.infrastructure.service_constants import VALI_CONFIG_PATH
@@ -252,6 +254,13 @@ def _compute_per_pair_dpo_losses(
     reference_model.eval()
 
     losses: list[float] = []
+    progress = EvalProgress(len(eval_dataset), "dpo per-pair", cst.EVAL_PROGRESS_LOG_SECONDS, "dpo_loss", logger)
+    finite_sum = 0.0
+    finite_count = 0
+
+    def running_loss():
+        return finite_sum / finite_count if finite_count else None
+
     for index, row in enumerate(eval_dataset):
         prompt_ids, chosen_ids, rejected_ids = _tokenize_dpo_pair(tokenizer, row, index)
 
@@ -262,10 +271,16 @@ def _compute_per_pair_dpo_losses(
 
         if None in (policy_chosen, policy_rejected, reference_chosen, reference_rejected):
             losses.append(float("nan"))
+            progress.update(1, running_loss())
             continue
 
         logits = (policy_chosen - reference_chosen) - (policy_rejected - reference_rejected)
         losses.append(-F.logsigmoid(torch.tensor(cst.BETA_DPO * logits)).item())
+        if math.isfinite(losses[-1]):
+            finite_sum += losses[-1]
+            finite_count += 1
+        progress.update(1, running_loss())
+    progress.finish(running_loss())
 
     # No empty_cache() per pair: it synchronises the device and forces reallocation, on top of the
     # four sequential forwards each pair already costs. That time lands against
@@ -306,6 +321,9 @@ def evaluate_dpo_model(
             beta=cst.BETA_DPO,
             max_length=max_length,
         )
+        progress_callback = ProgressLoggerCallback(
+            log_interval_seconds=evaluation_config.log_interval_seconds, stage="dpo eval"
+        )
         dpo_trainer = DPOTrainer(
             model=finetuned_model,
             ref_model=reference_model,
@@ -313,8 +331,9 @@ def evaluate_dpo_model(
             train_dataset=build_dummy_train_dataset(eval_dataset),
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
-            callbacks=[ProgressLoggerCallback(log_interval_seconds=evaluation_config.log_interval_seconds)],
+            callbacks=[progress_callback],
         )
+        progress_callback.attach(dpo_trainer)
 
         results = dpo_trainer.evaluate()
         return results
@@ -463,7 +482,8 @@ def main():
         exit(1)
 
     repos = [m.strip() for m in models_str.split(",") if m.strip()]
-    for repo in repos:
+    for index, repo in enumerate(repos, start=1):
+        log_model_start(logger, index, len(repos), repo)
         try:
             evaluation_args = EvaluationArgs(
                 dataset=dataset,

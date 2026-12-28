@@ -1,12 +1,12 @@
 import glob
 import inspect
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import tempfile
-import time
 from math import ceil
 
 import psutil
@@ -26,6 +26,7 @@ import core.constants as core_cst
 import validator.evaluation.constants as cst
 from core.logging import get_logger
 from core.training_config import create_dataset_entry
+from validator.evaluation.evaluation_logging import EvalProgress
 from validator.evaluation.fingerprint import eval_set_fingerprint  # noqa: F401  re-exported for the evaluators
 from validator.evaluation.models import EvaluationArgs
 from validator.infrastructure.retries import retry_on_5xx
@@ -118,23 +119,102 @@ def log_memory_stats():
     logger.info("========================")
 
 
-class ProgressLoggerCallback(TrainerCallback):
-    """A callback that logs the progress of the evaluation every log_interval_seconds seconds."""
+def _batch_size(inputs) -> int:
+    """Rows in a prediction step's inputs, as the Trainer counts them for eval_loss; 1 when it cannot tell."""
+    if isinstance(inputs, (list, tuple)):
+        return len(inputs) or 1
+    if isinstance(inputs, dict):
+        for value in inputs.values():
+            if isinstance(value, torch.Tensor) and value.dim() > 0:
+                return int(value.shape[0])
+            if isinstance(value, (list, tuple)) and value:
+                return len(value)
+    return 1
 
-    def __init__(self, log_interval_seconds):
-        self.step = 0
-        self.last_log_time = time.time()
+
+class ProgressLoggerCallback(TrainerCallback):
+    """Logs evaluation progress (EvalProgress) every log_interval_seconds: prediction steps done of the eval dataloader's
+    length, and a running metric.
+
+    attach(trainer) records the loss the trainer's prediction_step already returns, so the running metric defaults to the
+    eval loss so far, weighted by batch size as the Trainer weights eval_loss. The losses stay on the device until a line
+    is written; nothing is computed or synced per step. running_value (a zero-argument callable, read only when a line is
+    written) replaces it, e.g. GRPO's running reward. Each evaluate() run starts afresh: the callback resets when it is
+    attached and after on_evaluate, and the batch-size retries build a new callback and trainer per attempt anyway.
+    """
+
+    def __init__(self, log_interval_seconds, stage: str = "eval", metric: str = "eval_loss", running_value=None):
         self.log_interval_seconds = log_interval_seconds
+        self.stage = stage
+        self.metric = metric
+        self.running_value = running_value
+        self._reset()
         logger.info(f"Initialized ProgressLoggerCallback with log interval of {log_interval_seconds} seconds")
+
+    def _reset(self) -> None:
+        self.step = 0
+        self.progress = None
+        self._pending_losses: list[tuple[torch.Tensor, int]] = []
+        self._loss_sum = 0.0
+        self._loss_rows = 0
+
+    def attach(self, trainer):
+        """Wrap trainer.prediction_step to record the loss it returns. Returns the trainer."""
+        self._reset()
+        prediction_step = trainer.prediction_step
+
+        def recording_prediction_step(*args, **kwargs):
+            outputs = prediction_step(*args, **kwargs)
+            inputs = kwargs["inputs"] if "inputs" in kwargs else (args[1] if len(args) > 1 else None)
+            self._record_loss(outputs[0] if isinstance(outputs, tuple) and outputs else None, inputs)
+            return outputs
+
+        trainer.prediction_step = recording_prediction_step
+        return trainer
+
+    def _record_loss(self, loss, inputs) -> None:
+        if isinstance(loss, torch.Tensor):
+            if loss.numel() == 1:
+                self._pending_losses.append((loss.detach(), _batch_size(inputs)))
+        elif isinstance(loss, (int, float)) and math.isfinite(loss):
+            rows = _batch_size(inputs)
+            self._loss_sum += float(loss) * rows
+            self._loss_rows += rows
+
+    def running_eval_loss(self) -> float | None:
+        """Mean loss so far over finite batches, weighted by batch size. Syncs once for the losses since the last call."""
+        pending, self._pending_losses = self._pending_losses, []
+        if pending:
+            tensors = [loss.float().reshape(()) for loss, _ in pending]
+            try:
+                values = torch.stack(tensors).tolist()
+            except RuntimeError:  # losses on different devices
+                values = [tensor.item() for tensor in tensors]
+            for value, (_, rows) in zip(values, pending):
+                if math.isfinite(value):
+                    self._loss_sum += value * rows
+                    self._loss_rows += rows
+        return self._loss_sum / self._loss_rows if self._loss_rows else None
+
+    def _value(self):
+        return self.running_value if self.running_value is not None else self.running_eval_loss
 
     def on_prediction_step(self, args, state, control, **kwargs):
         self.step += 1
-        current_time = time.time()
+        if self.progress is None:
+            dataloader = kwargs.get("eval_dataloader")
+            try:
+                total = len(dataloader) if dataloader is not None else None
+            except TypeError:
+                total = None
+            self.progress = EvalProgress(total, self.stage, self.log_interval_seconds, self.metric, logger)
+        self.progress.update(1, self._value())
+        return control
 
-        if current_time - self.last_log_time >= self.log_interval_seconds:
-            self.last_log_time = current_time
-            logger.info(f"Evaluation step: {self.step}")
-
+    def on_evaluate(self, args, state, control, **kwargs):
+        if self.progress is not None:
+            self.progress.finish(self._value())
+        self._reset()
         return control
 
 
@@ -616,6 +696,10 @@ def calculate_kl_divergence(
 
         total_kl_div = 0.0
         total_samples = 0
+        progress = EvalProgress(len(dataset), "grpo kl", cst.EVAL_PROGRESS_LOG_SECONDS, "kl", logger)
+
+        def running_kl():
+            return total_kl_div / total_samples if total_samples else None
 
         # Process dataset in batches
         for i in range(0, len(dataset), batch_size):
@@ -627,6 +711,7 @@ def calculate_kl_divergence(
                 inputs = {k: v.cuda() for k, v in inputs.items()}
             except Exception as e:
                 logger.warning(f"Failed to tokenize batch starting at index {i}: {e}")
+                progress.update(len(prompts), running_kl())
                 continue
 
             with torch.no_grad():
@@ -659,6 +744,8 @@ def calculate_kl_divergence(
                     continue
                 finally:
                     torch.cuda.empty_cache()
+                    progress.update(len(prompts), running_kl())
+        progress.finish(running_kl())
 
         if total_samples == 0:
             logger.error("No samples were successfully processed for KL divergence calculation")
