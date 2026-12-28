@@ -650,14 +650,13 @@ changes:
     why: >-
       Miners' scripts should work across the open models people really use, and one format's limits should not
       narrow every task. Each architecture is tested kind by kind on our evaluator before it is added.
-    areas: [compression, text]
+    areas: [compression]
     status: planned
     date: 2027-01-11
     miner_action: >-
-      Make sure your training and compression scripts read the architecture from the model's config.json
-      instead of assuming a Llama or Qwen layout. Check that your GGUF, MLX, fixed and mixed outputs pass the
-      format checks on the new architectures, and that your text script works on any open model. Test before
-      11 January 2027.
+      Make sure your compression script reads the architecture from the model's config.json instead of
+      assuming a Llama or Qwen layout, and check that your GGUF, MLX, fixed and mixed outputs pass the format
+      checks on the new architectures. Test before 11 January 2027.
     prs: []
     docs: []
     shipped_on: null
