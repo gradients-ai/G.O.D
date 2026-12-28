@@ -40,7 +40,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `affine_quant.py` | The Affine compression task: which boss-round slot it takes and the Affine model it compresses (`AFFINE_QUANT_MODEL_REPO`). |
 | `quant_kind_draw.py` | The kind (free, fixed, mixed precision, MLX or GGUF), format and budget each compression slot draws per tournament. |
 | `quant_sources.py` | The link between a compression tournament and its text tournament. |
-| `quant_general.py` | General compression tasks: which slots are general, the slot's base model, task creation with its source row. |
+| `quant_general.py` | General compression tasks: which slots are general, the slot's base model, task creation with its source row. The own base of a slot whose kind cannot use its text seed's model. |
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
 | `repo_diff_report.py` | Repository diff report for a completed tournament. |
 | `repo_diff_report_config.json` | Diff report configuration. |
@@ -336,6 +336,7 @@ The 20th prep-stage rejection marks the role `failed`.
 | Waiting | Nothing is created until a binding exists. One Discord alert after 2 hours (`QUANT_SOURCE_WAIT_ALERT_SECONDS`), measured from when the validator process first saw it waiting. |
 | Task link | Each compression task records its slot, text seed task and, once released, the exact model repo. |
 | Fallback | When the text boss produced no usable model, the task compresses the text task's base model (`source_is_fallback`). |
+| Own base | Text seeds draw any model of their band, so the slot's drawn kind may not fit it (`quant_shapes.check_quant_kind_fit`: type, remote code, shapes, the MLX and GGUF checks; free needs a type vLLM loads natively). The slot then compresses a base of its own (`quant_general.slot_own_base`): the first `GENERAL_QUANT_MODELS` entry of the text seed's band (`QUANT_OWN_BASE_MODEL_BANDS_B`) that fits the kind, in an order seeded by tournament and slot, and with a chat template for the continuous slots. The task stays chained on the text task for its data and is released on that base instead of the boss's model or the fallback. Checked at creation (seed, round task without a seed), at each re-point and again at release, so a recreated or re-pointed task of the slot gets the same base. A `config.json` that cannot be downloaded keeps the text model; a malformed one does not. |
 
 <details>
 <summary>When the fallback is taken</summary>

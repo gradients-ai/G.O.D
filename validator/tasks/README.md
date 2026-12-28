@@ -15,7 +15,7 @@ Task models, dataset preparation, model prep, reward functions and synthetic tas
 | `models.py` | Validator task models, one per task type, and the `Backend` enum. |
 | `quant_eval_set.py` | Tokenises a compression task's held-out split into the scorer's test set. |
 | `quant_input_repo.py` | `full_model_rejection`: whether a hub repo is a full model a compression task can take as input. |
-| `quant_shapes.py` | Which base models a compression task may use, per kind, read from the validator's download of `config.json`. Shared pools (text seeds) take `QUANT_SUPPORTED_MODEL_TYPES`; general slots also take their kind's `QUANT_KIND_MODEL_TYPES`. Free skips the 128 rule. A chained seed whose model does not fit its drawn kind is only logged (`check_quant_kind_fit`), not refused. |
+| `quant_shapes.py` | Which base models a compression task may use, per kind, read from the validator's download of `config.json`. Shared pools (the boss instruct input) take `QUANT_SUPPORTED_MODEL_TYPES`; general slots also take their kind's `QUANT_KIND_MODEL_TYPES`. Free skips the 128 rule. A chained task whose text model does not fit its drawn kind (`check_quant_kind_fit`) compresses its slot's own base instead (`validator/tournament/quant_general.py`). |
 | `quant_tokenizer.py` | The task's base tokenizer for compression prep, and its context length read from config.json as JSON (no AutoConfig, so a model_type the installed transformers does not know still preps). The only compression prep module that imports transformers. |
 | `requests.py` | Model parameter lookup, task prep for each task type and train-request construction. |
 
