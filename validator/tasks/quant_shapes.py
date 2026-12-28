@@ -39,7 +39,9 @@ QUANT_SUPPORTED_MODEL_TYPES = (
 # kind). Each was tested kind by kind on one small public model, on an H100 in the quant-evaluator image (GGUF: the
 # layout check, gguf_supported, derived from convert_hf_to_gguf; GPU check pending).
 QUANT_KIND_MODEL_TYPES: dict[QuantKind, tuple[str, ...]] = {
-    QuantKind.FREE: ("exaone4",),
+    # Free also takes the types vLLM loads natively and scores within 0.005 nats of HF transformers in bf16 (probe A,
+    # 28 Dec 2026, one model each); it needs no packed shapes. starcoder2 runs on vLLM's Transformers backend.
+    QuantKind.FREE: ("exaone4", "lfm2", "gemma", "falcon_h1", "opt", "phi", "starcoder2"),
     QuantKind.FIXED: ("exaone4",),
     QuantKind.MIXED: ("exaone4",),
     QuantKind.MLX: ("exaone4",),
@@ -57,10 +59,10 @@ def quant_kind_compatible(config: dict, kind: QuantKind, group_size: int = 128, 
     """None when the model's type and shapes fit a task of this kind, else why not. shared_pool: QUANT_SUPPORTED_MODEL_TYPES
     only, without the kind's QUANT_KIND_MODEL_TYPES.
 
-    A free upload is decoded to bf16 before scoring, so it has no packed layout and no group size: the divisibility rule
-    holds only for the packed kinds. Group 128 is the largest launch group size, so divisibility by 128 covers every
-    launch format. The MLX and GGUF checks of their own are mlx_supported and gguf_supported (quant_kind_supported
-    runs all of them).
+    A free upload is decoded to bf16 before scoring, so it has no packed layout and no group size: the shape keys and
+    the divisibility rule hold only for the packed kinds. Group 128 is the largest launch group size, so divisibility by
+    128 covers every launch format. The MLX and GGUF checks of their own are mlx_supported and gguf_supported
+    (quant_kind_supported runs all of them).
     """
     if "auto_map" in config:
         return "requires remote code (auto_map)"
@@ -71,11 +73,11 @@ def quant_kind_compatible(config: dict, kind: QuantKind, group_size: int = 128, 
     moe_keys = [key for key in MOE_CONFIG_KEYS if key in config]
     if moe_keys:
         return f"mixture-of-experts config keys {moe_keys}"
+    if kind == QuantKind.FREE:
+        return None
     missing = [key for key in _REQUIRED_SHAPE_KEYS if key not in config]
     if missing:
         return f"missing shape keys {missing}"
-    if kind == QuantKind.FREE:
-        return None
 
     head_dim = config.get("head_dim") or config["hidden_size"] // config["num_attention_heads"]
     dims = {

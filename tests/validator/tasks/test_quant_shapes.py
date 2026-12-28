@@ -238,7 +238,7 @@ ALL_KINDS = set(QuantKind)
         ("olmo2", ALL_KINDS),
         ("smollm3", ALL_KINDS),
         ("granite", ALL_KINDS),
-        ("lfm2", set()),
+        ("lfm2", {QuantKind.FREE}),
         ("falcon", set()),
     ],
 )
@@ -310,7 +310,7 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
 
 async def test_free_takes_only_types_vllm_loads_natively(monkeypatch, tmp_path):
     """A free upload is scored as bf16 in vLLM with trust_remote_code off: a remote-code or unlisted architecture is a
-    reason for free too, so the slot draws its own base."""
+    reason for free too, so the slot takes another kind."""
     configs = {
         "org/remote": _qwen2_1_5b(auto_map={"AutoModelForCausalLM": "modeling.Custom"}),
         "org/unlisted": _qwen2_1_5b(model_type="deepseek_v3"),
@@ -328,3 +328,25 @@ async def test_free_takes_only_types_vllm_loads_natively(monkeypatch, tmp_path):
     # No packed layout: free skips the group-size rule a fixed task holds the same model to.
     assert await quant_shapes.check_quant_kind_fit("org/odd-shape", QuantKind.FREE) is None
     assert "divisible" in await quant_shapes.check_quant_kind_fit("org/odd-shape", QuantKind.FIXED)
+
+
+@pytest.mark.parametrize("model_type", ["lfm2", "gemma", "falcon_h1", "opt", "phi", "starcoder2"])
+def test_free_takes_the_types_probe_a_passed_and_no_packed_kind_does(model_type):
+    """Types that vLLM loads natively and scores like HF in bf16 fit free, even without the packed kinds' shape keys (OPT
+    has no intermediate_size or num_key_value_heads); the packed kinds still refuse them."""
+    config = {"model_type": model_type, "hidden_size": 2048, "num_attention_heads": 32, "ffn_dim": 8192}
+    assert quant_shapes.quant_kind_compatible(config, QuantKind.FREE) is None
+    for kind in (QuantKind.FIXED, QuantKind.MIXED, QuantKind.MLX, QuantKind.GGUF):
+        assert "not supported" in quant_shapes.quant_kind_compatible(config, kind)
+    assert quant_shapes.quant_compatible(config) is not None
+
+
+@pytest.mark.parametrize("model_type", ["gpt_neox", "bloom", "gpt_neo"])
+def test_free_refuses_the_types_probe_a_failed(model_type):
+    """GPT-NeoX scored 0.01 nats off HF in vLLM; BLOOM and GPT-Neo did not run in it."""
+    assert "not supported" in quant_shapes.quant_kind_compatible({**_qwen2_1_5b(), "model_type": model_type}, QuantKind.FREE)
+
+
+def test_free_still_refuses_mixture_of_experts_of_a_type_it_takes():
+    config = {"model_type": "phi", "hidden_size": 2048, "num_attention_heads": 32, "num_local_experts": 8}
+    assert "mixture-of-experts" in quant_shapes.quant_kind_compatible(config, QuantKind.FREE)
