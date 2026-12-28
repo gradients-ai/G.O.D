@@ -130,7 +130,7 @@ A GGUF task (`QuantGgufSpec`) is a fixed-track task scored in llama.cpp instead 
 | Layout (`quant_gguf`) | Before any GPU, from the header by range requests, and again on the downloaded file | One unsplit GGUF v3 file of the input model in which every tensor has the type the pinned `llama-quantize` (`QUANT_LLAMA_CPP_COMMIT`) gives it for the task's file type with an importance matrix; the model sizes in the metadata are the input model's; nothing trails the tensors. |
 | Scoring (`quant_llamacpp`) | In the evaluator | The file is loaded with every layer on the GPU and each row is evaluated alone as its token ids; the loss is computed from llama.cpp's logits in float64 over the same rows as any model. A build that cannot offload to a GPU is an evaluation error, never a scored fail. |
 
-The type rule in `quant_gguf.py` is a port of llama.cpp's (`llama-quant.cpp`); `tests/validator/evaluation/gguf_snapshots/` holds llama.cpp's own expected types for it. Bumping the llama.cpp pin (`ops/docker/requirements/quant-evaluator-llama-cpp.txt`) needs the port re-checked against the new commit's snapshots.
+The type rule in `quant_gguf.py` is a port of llama.cpp's (`llama-quant.cpp`); `tests/validator/evaluation/gguf_snapshots/` holds llama.cpp's own expected types for it. Bumping the llama.cpp pin (`ops/docker/requirements/quant-evaluator-llama-cpp.txt`) needs the port re-checked against the new commit's snapshots, and the per-architecture conversion rules (metadata keys, float tensors) against its `convert_hf_to_gguf` (`tests/validator/evaluation/gguf_conversions/`).
 
 <details>
 <summary>Config check internals</summary>

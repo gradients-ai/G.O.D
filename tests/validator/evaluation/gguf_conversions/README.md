@@ -1,0 +1,11 @@
+# Conversion fixtures
+
+The `config.json` of one public model per GGUF architecture whose check has no llama.cpp snapshot, copied from
+the Hugging Face hub (`main`, 28 Dec 2026): `HuggingFaceTB/SmolLM3-3B` (smollm3), `allenai/OLMo-2-0425-1B` (olmo2),
+`LGAI-EXAONE/EXAONE-4.0-1.2B` (exaone4), `microsoft/Phi-4-mini-instruct` (phi3) and `ibm-granite/granite-3.3-2b-instruct`
+(granite).
+
+`test_quant_gguf.py` builds from each the header a conversion and `llama-quantize` would write
+(`gguf_files.converted_metadata` / `converted_tensors`). Those builders are derived by reading `convert_hf_to_gguf` and
+llama.cpp's loaders at commit `f5e6915c28f10330885fcb9243a93ae98d3115ab` (`QUANT_LLAMA_CPP_COMMIT`), not from a run:
+GPU check pending. When a real conversion of these models is checked, or the pinned llama.cpp moves, re-check the builders.
