@@ -453,7 +453,8 @@ class PvPIndividualEnvScore(BaseModel):
 
 
 # What the gaps of a paired comparison are measured in: nats of log-likelihood loss, or points of a GRPO score in [0, 1]
-# (1 - each prompt's mean sample score per side, so a gap of 0.01 is one point).
+# (1 - each prompt's mean sample score per side, so a gap of 0.01 is one point; on an Affine task with IFEval the score
+# is in [0, 1.5] and a gap of 0.01 is one point of the combined score).
 PairedTestUnit = Literal["nats", "pass_rate"]
 
 

@@ -605,7 +605,9 @@ async def run_evaluation_basilica_grpo_absolute(
         if isinstance(raw_result, dict):
             raw_result.pop(vcst.GRPO_BASE_REFERENCE_RESULT_KEY, None)
     evaluation_results = _collect_quant_repo_evaluation_results(models, repo_results)
-    return require_grpo_absolute_outputs(process_evaluation_results(evaluation_results, is_image=False))
+    return require_grpo_absolute_outputs(
+        process_evaluation_results(evaluation_results, is_image=False), dataset_type.ifeval_weight
+    )
 
 
 async def run_evaluation_basilica_image(

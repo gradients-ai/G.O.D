@@ -174,7 +174,34 @@ SELF_TEST_ANSWER = (
 )
 
 
+# Two checks of the parts key 1000 never runs: nltk's sentence tokenizer (punkt_tab) and langdetect.
+SELF_TEST_SENTENCE_ROW = IfevalRow(
+    key=0,
+    prompt="Answer in fewer than 3 sentences.",
+    instruction_id_list=["length_constraints:number_sentences"],
+    kwargs=[{"num_sentences": 3, "relation": "less than"}],
+)
+SELF_TEST_LANGUAGE_ROW = IfevalRow(
+    key=0,
+    prompt="Answer in English only.",
+    instruction_id_list=["language:response_language"],
+    kwargs=[{"language": "en"}],
+)
+SELF_TEST_ENGLISH = "The weather is warm today. We walked along the river and watched the boats."
+SELF_TEST_GERMAN = "Das Wetter ist heute warm. Wir sind am Fluss entlang gelaufen und haben die Boote beobachtet."
+SELF_TEST_FOUR_SENTENCES = "It rained. Then it stopped. The sun came out. We went home."
+
+
 def self_test(rows: list[IfevalRow]) -> None:
-    """ValueError unless the grader passes SELF_TEST_ANSWER on the first row and fails an empty answer."""
-    if not grade_answer(rows[0], SELF_TEST_ANSWER).strict or grade_answer(rows[0], "").strict:
-        raise ValueError("the IFEval grader does not grade its known example as expected")
+    """ValueError unless the grader passes SELF_TEST_ANSWER on the first row and fails an empty answer, counts sentences
+    (punkt_tab) and detects the language (langdetect) as expected."""
+    checks = [
+        grade_answer(rows[0], SELF_TEST_ANSWER).strict,
+        not grade_answer(rows[0], "").strict,
+        grade_answer(SELF_TEST_SENTENCE_ROW, SELF_TEST_ENGLISH).strict,
+        not grade_answer(SELF_TEST_SENTENCE_ROW, SELF_TEST_FOUR_SENTENCES).strict,
+        grade_answer(SELF_TEST_LANGUAGE_ROW, SELF_TEST_ENGLISH).strict,
+        not grade_answer(SELF_TEST_LANGUAGE_ROW, SELF_TEST_GERMAN).strict,
+    ]
+    if not all(checks):
+        raise ValueError(f"the IFEval grader does not grade its known examples as expected: {checks}")

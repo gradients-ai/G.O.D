@@ -527,7 +527,7 @@ async def test_the_details_show_the_affine_task_prize_of_a_miner_outside_the_pai
 ):
     """Under the place shares with the Affine task prize, 3rd is not a paid place; its prize shows as its own share."""
     mock_tournament_sql.get_tournament = AsyncMock(
-        return_value=MOCK_TOURNAMENT.model_copy(update={"created_at": datetime(2026, 12, 28, tzinfo=timezone.utc)})
+        return_value=MOCK_TOURNAMENT.model_copy(update={"created_at": datetime(2027, 1, 4, 8, 0, tzinfo=timezone.utc)})
     )
     third = MOCK_PARTICIPANTS[2].hotkey
     records = [

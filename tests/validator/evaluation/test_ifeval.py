@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import validator.evaluation.constants as vcst
+import validator.scoring.constants as scoring_cst
 import validator.scoring.tasks as scoring_tasks
 from core.models.dataset_models import GrpoDatasetType
 from core.models.dataset_models import InstructTextDatasetType
@@ -318,6 +319,8 @@ def _fingerprint(**kwargs) -> str:
 
 
 def test_the_fingerprint_without_ifeval_is_unchanged():
+    # The hash main gave before IFEval existed, for the same inputs.
+    assert _fingerprint() == "8b4ca6a3726d23329244141f04930c3c"
     assert _fingerprint() == _fingerprint(ifeval_weight=None)
     assert _fingerprint() == grpo_eval_set_fingerprint(FUNCTIONS, generation_settings(), "Solve it.", "a" * 64, ROWS)
 
@@ -557,7 +560,7 @@ def test_the_report_without_ifeval_serialises_as_before():
 # The dispatch: only an Affine task's evaluation scores IFEval.
 
 
-def _grpo_task() -> GrpoRawTask:
+def _grpo_task(created_at=None) -> GrpoRawTask:
     from datetime import datetime
     from uuid import uuid4
 
@@ -572,7 +575,7 @@ def _grpo_task() -> GrpoRawTask:
         is_organic=False,
         account_id=uuid4(),
         hours_to_complete=2,
-        created_at=datetime(2026, 12, 29),
+        created_at=created_at or datetime(2027, 1, 4, 8, 0),
     )
 
 
@@ -589,6 +592,18 @@ async def test_the_evaluation_dataset_type_carries_the_weight_only_on_an_affine_
     assert dataset_type.model_dump(exclude={"ifeval_weight"}) == scoring_tasks._get_dataset_type(task).model_dump()
     # The training request's dataset type never carries it.
     assert scoring_tasks._get_dataset_type(task).ifeval_weight is None
+
+
+async def test_an_affine_task_created_before_the_cutoff_is_scored_without_ifeval(monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr(scoring_tasks, "is_affine_task", AsyncMock(return_value=True))
+    # A 28 December Affine task, evaluated after the deploy: the same scale as its opponents, no IFEval.
+    task = _grpo_task(created_at=datetime(2026, 12, 28, 9, 0))
+
+    assert (await scoring_tasks.evaluation_dataset_type(task, "db")).ifeval_weight is None
+    edge = _grpo_task(created_at=scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM)
+    assert (await scoring_tasks.evaluation_dataset_type(edge, "db")).ifeval_weight == vcst.IFEVAL_WEIGHT
 
 
 async def test_a_task_that_is_not_grpo_is_unchanged(monkeypatch):

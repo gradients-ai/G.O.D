@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import datetime
+from datetime import timezone
 from typing import TYPE_CHECKING
 from typing import Awaitable
 from typing import Callable
@@ -512,11 +513,26 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         raise ValueError(f"Unknown task type: {task.task_type}")
 
 
+def _created_at_or_after(created_at: datetime | None, cutoff: datetime) -> bool:
+    """Whether ``created_at`` is at or after ``cutoff``; a naive timestamp is UTC, an unknown one (None) is not."""
+    if created_at is None:
+        return False
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return created_at >= cutoff
+
+
 async def evaluation_dataset_type(task: AnyTypeRawTask, psql_db) -> TextDatasetType | None:
     """The dataset type a task's test evaluation runs with: _get_dataset_type's, plus, on an Affine task only, the IFEval
-    weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval. Every other task's is unchanged."""
+    weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval, when it was created at or after
+    scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM (an Affine task created before it, and its opponents, are
+    scored as before, also when evaluated after the deploy). Every other task's is unchanged."""
     dataset_type = _get_dataset_type(task)
-    if isinstance(dataset_type, GrpoDatasetType) and await is_affine_task(task.task_id, psql_db):
+    if (
+        isinstance(dataset_type, GrpoDatasetType)
+        and _created_at_or_after(task.created_at, scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM)
+        and await is_affine_task(task.task_id, psql_db)
+    ):
         return dataset_type.model_copy(update={"ifeval_weight": eval_cst.IFEVAL_WEIGHT})
     return dataset_type
 
