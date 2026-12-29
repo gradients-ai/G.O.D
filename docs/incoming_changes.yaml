@@ -613,3 +613,33 @@ changes:
     prs: [1576]
     docs: []
     shipped_on: 2026-12-25
+
+  - id: eval-progress-ifeval
+    title: Affine task adds IFEval and a 15-point prize
+    summary: >-
+      From the Monday 4 January tournaments, the Affine GRPO task's test score adds IFEval: your Affine data
+      score (0-1) plus 0.005 × your IFEval score in points (prompt-level strict, 0-100), so 10 IFEval points add 0.05.
+      IFEval uses its 541 public prompts, the same sampling settings as the Affine eval, and no system prompt.
+      From the same tournaments, the Affine task prize rises from 10 to 15 points of the tournament's share,
+      still paid to the miner with the best score on an Affine task, whatever place it finishes in, as long as it
+      beats the boss on that task by the crown margin; the 15 points come out of 1st place's share. That covers
+      the Affine GRPO task and, from its first tournament, the Affine compression task. The 28 December
+      tournaments still pay 10 points. This task is a prototype for a new competition coming to
+      Gradients very soon. Details: PR #1598 (https://github.com/gradients-ai/G.O.D/pull/1598), merging
+      Friday 1 January.
+    why: >-
+      Affine's models are used as general assistants, so the Affine task should reward following instructions
+      as well as solving Affine's problems. A larger prize makes the Affine task worth more to miners while we
+      build the competition it prototypes.
+    areas: [text, compression]
+    status: testing
+    date: 2027-01-04
+    miner_action: >-
+      You still train only on the Affine task's data, so get the IFEval points through how you filter it and how
+      you train: keep rows whose answers are well formed and end within the length limit, drop rows that ramble,
+      loop or hit the token cap, and train so the model gets better at Affine without losing the instruction
+      following (format, length, keywords, sections) it started with. Check your trained model on IFEval as
+      well as the Affine data before you submit.
+    prs: [1598]
+    docs: [docs/miner.md, docs/miner_text.md]
+    shipped_on: null
