@@ -94,7 +94,7 @@ async def cmd_reset(args: argparse.Namespace) -> None:
         for hk in keep_hotkeys:
             table.add_row(hk, "[green]keep training status[/green]")
         table.add_row("—", "delete pvp_pair_results + pvp_individual_scores")
-        table.add_row("—", "clear quality_score/test_loss/synth_loss for ALL hotkeys on task")
+        table.add_row("—", "clear quality_score/test_loss/synth_loss/affine_score/ifeval_prompt_strict for ALL hotkeys on task")
         table.add_row("—", "reset evaluations to pending")
         table.add_row("—", "set tasks.status = training")
         console.print(table)
@@ -134,7 +134,9 @@ async def cmd_reset(args: argparse.Namespace) -> None:
                 UPDATE {cst.TASK_NODES_TABLE}
                 SET {cst.TASK_NODE_QUALITY_SCORE} = NULL,
                     {cst.TEST_LOSS} = NULL,
-                    {cst.SYNTH_LOSS} = NULL
+                    {cst.SYNTH_LOSS} = NULL,
+                    {cst.AFFINE_SCORE} = NULL,
+                    {cst.IFEVAL_PROMPT_STRICT} = NULL
                 WHERE {cst.TASK_ID} = $1
                 """,
                 task_id,
@@ -313,6 +315,8 @@ async def cmd_swap_round3_contender(args: argparse.Namespace) -> None:
                             {cst.TASK_NODE_QUALITY_SCORE} = NULL,
                             {cst.TEST_LOSS} = NULL,
                             {cst.SYNTH_LOSS} = NULL,
+                            {cst.AFFINE_SCORE} = NULL,
+                            {cst.IFEVAL_PROMPT_STRICT} = NULL,
                             {cst.UPDATED_AT} = CURRENT_TIMESTAMP
                         WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} = $2
                         """,
@@ -329,6 +333,8 @@ async def cmd_swap_round3_contender(args: argparse.Namespace) -> None:
                             {cst.TASK_NODE_QUALITY_SCORE} = NULL,
                             {cst.TEST_LOSS} = NULL,
                             {cst.SYNTH_LOSS} = NULL,
+                            {cst.AFFINE_SCORE} = NULL,
+                            {cst.IFEVAL_PROMPT_STRICT} = NULL,
                             {cst.UPDATED_AT} = CURRENT_TIMESTAMP
                         WHERE {cst.TASK_ID} = $1 AND {cst.HOTKEY} = $2
                         """,
