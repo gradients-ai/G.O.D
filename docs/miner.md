@@ -401,13 +401,13 @@ Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_
 | 1st | 95% | | | |
 | 2nd | 5% | +5 points | Rounds 1-3 and the boss-round tasks it played, except an Affine task | 25% |
 
-**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The 10 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine tasks are the Affine GRPO task in text round 3 and, from its first tournament, the Affine compression task in the compression boss round. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
+**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns a prize of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The prize is 15 points from the Monday 4 January tournaments (10 points before). The 15 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine tasks are the Affine GRPO task in text round 3 and, from its first tournament, the Affine compression task in the compression boss round. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
 
-- For 2nd place, the prize is paid on top of its share: 2nd's 25% maximum is reached with wins on the other tasks, and the prize can take 2nd to 35%. A win on an Affine task by a miner without the best score on it adds nothing.
+- For 2nd place, the prize is paid on top of its share: 2nd's 25% maximum is reached with wins on the other tasks, and the prize can take 2nd to 40%. A win on an Affine task by a miner without the best score on it adds nothing.
 - When 1st place has the best score, nothing changes. The boss never earns the prize.
 - On a tie for the best score, the miner in the better place takes the prize.
 
-1st is paid what the others leave: 95% with no bonus or prize, never less than 65% (2nd at 25% and a prize). 2nd reaches its maximum at four wins.
+1st is paid what the others leave: 95% with no bonus or prize, never less than 60% (2nd at 25% and a prize). 2nd reaches its maximum at four wins.
 
 A win is the win of the [crown rule](../validator/tournament/README.md#seven-head-to-heads), with the same margin. A task that was close but not a win earns nothing. Only tasks that were played count: a tournament that ends after round 3 has no boss-round tasks, and a text boss round whose big task was not created has no big task to win.
 
@@ -416,11 +416,11 @@ A win is the win of the [crown rule](../validator/tournament/README.md#seven-hea
 | No wins against the boss | 95% | 5% | |
 | 2nd won 2 tasks | 85% | 15% | |
 | 2nd won 4 tasks or more | 75% | 25% | |
-| 2nd won the Affine task with the best score on it | 85% | 5% + 10% prize = 15% | |
-| 2nd won the Affine task with the best score on it and 2 other tasks | 75% | 15% + 10% prize = 25% | |
-| 2nd won the Affine task with the best score on it and 4 other tasks | 65% | 25% + 10% prize = 35% | |
-| 3rd won the Affine task with the best score on it, 2nd won nothing | 85% | 5% | 3rd: 10% |
-| 2nd won 4 tasks, 3rd won the Affine task with the best score on it | 65% | 25% | 3rd: 10% |
+| 2nd won the Affine task with the best score on it | 80% | 5% + 15% prize = 20% | |
+| 2nd won the Affine task with the best score on it and 2 other tasks | 70% | 15% + 15% prize = 30% | |
+| 2nd won the Affine task with the best score on it and 4 other tasks | 60% | 25% + 15% prize = 40% | |
+| 3rd won the Affine task with the best score on it, 2nd won nothing | 80% | 5% | 3rd: 15% |
+| 2nd won 4 tasks, 3rd won the Affine task with the best score on it | 60% | 25% | 3rd: 15% |
 
 - When the challenger takes the crown, the old boss holds 2nd and is paid the base 5%.
 - When a place's share goes to the defending champion under the average-rank comparison above, the place share with its bonuses goes to the boss; the Affine task prize is still paid to the miner.

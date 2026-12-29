@@ -93,7 +93,7 @@ TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins
 # share, 2nd's maximum included. A win on an Affine task earns no win bonus for 2nd. A prize won by 1st changes nothing.
 # It is decided at completion and stored on the head-to-heads: rows stored before it existed hold both flags False and
 # pay as before. See validator.scoring.tournaments.pool_split.
-TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.10
+TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.15
 
 # Place shares of a tournament created before EMISSION_SPLIT_EFFECTIVE_FROM: three places are paid, 3rd with its own base
 # share, bonus (wins over rounds 1-3) and maximum. There is no Affine task prize: a win on an Affine task is a win like any
