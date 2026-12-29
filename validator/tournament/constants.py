@@ -217,6 +217,13 @@ PREFERENCE_TASK_MAX_SIZE_B = 8.0
 # above does not apply. It trains on a fixed 2xH100 (gpu_requirements), not the 4xH100 its doubled GRPO size would give.
 AFFINE_GRPO_MODEL_ID = "gradients-io-tournaments/affine-challenge-starting-point"
 
+# Round 3 of a seeded text tournament plays the verifiable maths GRPO task (create_verifiable_grpo_task) instead of the
+# Affine GRPO task with this probability: one seeded coin per tournament (VERIFIABLE_GRPO_ROUND3_SEED_LABEL and the
+# tournament id), so a restart or a replacement sees the same kind. 0.0 always plays the Affine task. The verifiable task
+# trains AFFINE_GRPO_MODEL_ID too, with the same hours, GPUs and evaluation.
+VERIFIABLE_GRPO_ROUND3_SHARE = 0.5
+VERIFIABLE_GRPO_ROUND3_SEED_LABEL = "verifiable-grpo-round3"
+
 # --- Continuous-SFT boss task ---------------------------------------------------------------
 # Chat-SFT lineages carried across tournaments; each round trains the next stage-1 chunk from the
 # lineage's previous winner (or seed on first run).

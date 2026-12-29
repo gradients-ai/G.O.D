@@ -19,11 +19,12 @@ finished no sample by then, or a generation process still running GRPO_EVAL_GENE
 The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
 nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
 are validated on the first test rows and graded in a worker process on the first prompt and on "" (what is graded for
-an empty completion or one that ends on </think>). For the math answer reward, each of those rows' own gold answer,
-boxed, must grade 1.0, so a broken gold column fails here rather than scoring every model 0. If that self-test fails the
-container exits non-zero, so a broken task or image never looks like a broken model. A function that still raises,
-returns the wrong number of rewards or a non-finite one while grading a repo gives that repo an evaluation error
-(re-queued, then held for a human); it is never scored as zero and never charged to the miner.
+an empty completion or one that ends on </think>). For the math answer reward and the verifiable maths reward, each of
+those rows' own gold answer, boxed (a list of parts as one box, the parts separated by commas), must grade 1.0, so a
+broken gold column fails here rather than scoring every model 0. If that self-test fails the container exits
+non-zero, so a broken task or image never looks like a broken model. A function that still raises, returns the wrong
+number of rewards or a non-finite one while grading a repo gives that repo an evaluation error (re-queued, then held
+for a human); it is never scored as zero and never charged to the miner.
 
 This module imports no torch or vLLM: the generation subprocess does. It is testable on CPU with generation mocked.
 """
@@ -80,6 +81,9 @@ logger = get_logger(__name__)
 # The math answer reward is recognised by the name of the function its source defines (validator/tasks/rewards/
 # math_answer.py), which stays the same across versions of its body.
 MATH_ANSWER_REWARD_DEF = re.compile(rf"^def {math_boxed_answer_reward.__name__}\(", re.MULTILINE)
+# The verifiable maths reward, recognised the same way (its module ships in its own change, so by name only).
+VERIFIABLE_MATH_REWARD_DEF = re.compile(rf"^def {vcst.VERIFIABLE_MATH_REWARD_NAME}\(", re.MULTILINE)
+GOLD_SELF_TEST_REWARD_DEFS = (MATH_ANSWER_REWARD_DEF, VERIFIABLE_MATH_REWARD_DEF)
 GOLD_ANSWER_KEY = "answer"
 
 _GENERATION_RESULT = TypeAdapter(GrpoGenerationOutput | GrpoGenerationFailure)
@@ -292,17 +296,22 @@ def _check_gold_answers_grade(
     sample_rows: list[dict],
     processes: int,
 ) -> None:
-    """For the math answer reward: the self-test rows' own gold answers as \\boxed{gold} must grade 1.0. ValueError when
+    """For the math answer and verifiable maths rewards: the self-test rows' own gold answers as \\boxed{gold} (a list of
+    parts as \\boxed{part1, part2}) must grade 1.0. ValueError when
     more than GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE of them do not (no gold answer, or one the checker cannot read
     back): a broken gold column fails every row, while one odd gold answer must not stop the whole evaluation."""
-    math_rewards = [function for function in reward_functions if MATH_ANSWER_REWARD_DEF.search(function.reward_func)]
+    math_rewards = [
+        function
+        for function in reward_functions
+        if any(definition.search(function.reward_func) for definition in GOLD_SELF_TEST_REWARD_DEFS)
+    ]
     if not math_rewards:
         return
     checked = rows[: len(sample_rows)]
     extra = _parsed_extra_data(checked, dataset_type) or [None] * len(checked)
     golds = [item.get(GOLD_ANSWER_KEY) if isinstance(item, dict) else None for item in extra]
     chunk = GradingChunk(
-        completions=[["\\boxed{" + str(gold) + "}"] for gold in golds],
+        completions=[[boxed_gold(gold)] for gold in golds],
         extra_data=None if dataset_type.extra_column is None else extra,
     )
     graded = grade_in_workers(math_rewards, sample_rows, [chunk], processes)
@@ -312,6 +321,13 @@ def _check_gold_answers_grade(
             f"the math answer reward does not grade the gold answer of test rows {failing} (of the first {len(checked)}) "
             f"as correct: the extra column's '{GOLD_ANSWER_KEY}' is missing or unreadable"
         )
+
+
+def boxed_gold(gold) -> str:
+    """A gold answer as a completion that must grade 1.0: \\boxed{gold}, a list of parts as one box separated by commas."""
+    if isinstance(gold, list):
+        return "\\boxed{" + ", ".join(str(part) for part in gold) + "}"
+    return "\\boxed{" + str(gold) + "}"
 
 
 def _download_dataset(dataset_url: str) -> str:

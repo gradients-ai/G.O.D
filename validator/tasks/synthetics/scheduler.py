@@ -51,6 +51,8 @@ from validator.db.sql.tasks import add_task
 from validator.db.sql.tasks import delete_task
 from validator.db.sql.tasks import get_dataset_near_duplicate_rates
 from validator.db.sql.tasks import get_dataset_test_losses
+from validator.db.sql.verifiable_grpo import count_verifiable_grpo_build_prep_failures
+from validator.db.sql.verifiable_grpo import record_verifiable_grpo_task_build
 from validator.infrastructure.content_service import call_content_service
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
@@ -58,6 +60,9 @@ from validator.scoring.constants import QUANT_PENALTY_KNEE
 from validator.tasks.datasets.affine_grpo_data import BUILD_GONE_STATUS_CODES
 from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
 from validator.tasks.datasets.models import Dataset
+from validator.tasks.datasets.verifiable_grpo_data import VERIFIABLE_ANSWER_COLUMN
+from validator.tasks.datasets.verifiable_grpo_data import VERIFIABLE_PROMPT_COLUMN
+from validator.tasks.datasets.verifiable_grpo_data import parse_verifiable_grpo_build
 from validator.tasks.details import retry_network_with_backoff
 from validator.tasks.details import retry_with_backoff
 from validator.tasks.models import AffineGrpoBuild
@@ -71,6 +76,8 @@ from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import QuantPreppedSplit
 from validator.tasks.models import RawTask
+from validator.tasks.models import VerifiableGrpoBuild
+from validator.tasks.models import VerifiableGrpoTaskBuild
 from validator.tasks.models import nats_penalty_for_budget
 from validator.tasks.models import quant_draws_nats_budget
 from validator.tasks.models import quant_penalty_unit_for
@@ -1038,6 +1045,182 @@ async def create_affine_grpo_task(config: Config) -> RawTask:
     await _alert_affine_grpo_recovered(task, build, config)
     if stale:
         await _alert_affine_grpo_stale_build(build, check_age_hours, config)
+    return task
+
+
+# Process-local, like the Affine alert state: each stale verifiable build alerts once.
+_VERIFIABLE_GRPO_STALE_BUILDS_ALERTED: set[int] = set()
+
+
+def _check_verifiable_grpo_build(build: VerifiableGrpoBuild, now: datetime, pinned: bool = False) -> float:
+    """The build's check age in hours, or ValueError for a build too stale, of another kind, or too small or too large to
+    make a task from. As _check_affine_grpo_build: over VERIFIABLE_GRPO_MAX_CHECK_AGE_HOURS is stale but used, over
+    VERIFIABLE_GRPO_MAX_STALE_DAYS refused; a pinned build is never refused for its age."""
+    check_age = now - _as_utc(build.checked_at)
+    check_age_hours = max(check_age.total_seconds(), 0.0) / 3600
+    if not pinned and check_age > timedelta(days=synth_cst.VERIFIABLE_GRPO_MAX_STALE_DAYS):
+        raise ValueError(
+            f"verifiable GRPO build {build.build_id} was last checked {check_age_hours / 24:.1f} days ago, "
+            f"over the {synth_cst.VERIFIABLE_GRPO_MAX_STALE_DAYS}-day limit"
+        )
+    if build.kind != synth_cst.VERIFIABLE_GRPO_BUILD_KIND:
+        raise ValueError(
+            f"verifiable GRPO build {build.build_id} is of kind {build.kind!r}, not {synth_cst.VERIFIABLE_GRPO_BUILD_KIND!r}"
+        )
+    report = build.report
+    if report.test_rows < synth_cst.VERIFIABLE_GRPO_MIN_TEST_PROMPTS:
+        raise ValueError(
+            f"verifiable GRPO build {build.build_id} has {report.test_rows} test prompts, "
+            f"under the floor of {synth_cst.VERIFIABLE_GRPO_MIN_TEST_PROMPTS}"
+        )
+    if report.train_rows < synth_cst.VERIFIABLE_GRPO_MIN_TRAIN_ROWS:
+        raise ValueError(
+            f"verifiable GRPO build {build.build_id} has {report.train_rows} train prompts, "
+            f"under the floor of {synth_cst.VERIFIABLE_GRPO_MIN_TRAIN_ROWS}"
+        )
+    # Prep holds the train file plus the test sample to the dataset row maximum (check_ds_num_rows); refused here instead,
+    # so the round plays the other task rather than failing prep.
+    prepped_rows = report.train_rows + min(report.test_rows, data_cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS)
+    if prepped_rows > data_cst.MAXIMUM_DATASET_ROWS:
+        raise ValueError(
+            f"verifiable GRPO build {build.build_id} has {report.train_rows} train prompts, over the "
+            f"{data_cst.MAXIMUM_DATASET_ROWS}-row maximum with its test sample"
+        )
+    return check_age_hours
+
+
+async def _alert_verifiable_grpo_stale_build(build: VerifiableGrpoBuild, check_age_hours: float, config: Config) -> None:
+    """Warn on every use of a stale build; alert Discord once per build."""
+    message = (
+        f"Verifiable GRPO task is using STALE data: build {build.build_id} ({build.ds}) was last checked "
+        f"{_describe_check_age(check_age_hours)} ago, over the {synth_cst.VERIFIABLE_GRPO_MAX_CHECK_AGE_HOURS} h freshness "
+        f"limit. It is refused once over {synth_cst.VERIFIABLE_GRPO_MAX_STALE_DAYS} days. Check the content service's "
+        f"verifiable GRPO worker."
+    )
+    logger.warning(message)
+    if build.build_id in _VERIFIABLE_GRPO_STALE_BUILDS_ALERTED:
+        return
+    if await _send_affine_grpo_alert(message, config):
+        _VERIFIABLE_GRPO_STALE_BUILDS_ALERTED.add(build.build_id)
+
+
+@retry_network_with_backoff
+async def create_verifiable_grpo_task(config: Config) -> RawTask:
+    """Create the verifiable maths GRPO task: the Affine GRPO task's model (AFFINE_GRPO_MODEL_ID, same hours, GPUs and
+    evaluation) on the content service's latest verifiable maths build, or on VERIFIABLE_GRPO_PINNED_BUILD_ID when it is
+    set (a different build in the answer is refused).
+
+    Both files hold one row per maths prompt with its gold answer (a string or a list of parts), collected from many Hugging
+    Face maths datasets; prep turns the answer into the extra data {"answer": ...} and draws the task's test set from the
+    test file's pool (sample_rollout_test_rows). The task is graded by the verifiable maths reward alone, with a system
+    prompt asking for one final \\boxed{} answer. No YaRN and no augmentation. The urls are presigned, so neither the logs
+    nor the errors raised here carry them.
+
+    A stale build (checked over VERIFIABLE_GRPO_MAX_CHECK_AGE_HOURS ago, within VERIFIABLE_GRPO_MAX_STALE_DAYS) is used
+    with an alert once per build. A build that cannot be fetched or is refused (too stale, another kind, outside the row
+    floors, or whose tasks failed prep VERIFIABLE_GRPO_MAX_PREP_FAILURES_PER_BUILD times in the last
+    VERIFIABLE_GRPO_PREP_FAILURE_WINDOW_DAYS) raises, logged here: the caller decides (round 3 plays the Affine task
+    instead, task_creator.create_text_round_grpo_task). Only a network or HTTP error is retried within the call. The build
+    each task used is recorded in verifiable_grpo_task_builds; it is what makes the task verifiable to prep and to
+    replacement.
+    """
+    current_time = datetime.utcnow()
+    build: VerifiableGrpoBuild | None = None
+    try:
+        # Imported here: the reward ships in its own change. Until it is deployed the task cannot be created, and round 3
+        # plays the Affine task.
+        from validator.tasks.rewards.verifiable_math import verifiable_math_reward_function
+
+        pinned_build_id = synth_cst.VERIFIABLE_GRPO_PINNED_BUILD_ID
+        params = {"build_id": pinned_build_id} if pinned_build_id is not None else None
+        try:
+            response = await call_content_service(
+                service_cst.GET_VERIFIABLE_GRPO_DATA_ENDPOINT, config.keypair, params=params
+            )
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in BUILD_GONE_STATUS_CODES:
+                which = f"pinned build {pinned_build_id}" if pinned_build_id is not None else "a build"
+                raise ValueError(
+                    f"the content service has no verifiable GRPO {which} (HTTP {e.response.status_code})"
+                ) from None
+            raise
+        build = parse_verifiable_grpo_build(response)
+        if pinned_build_id is not None and build.build_id != pinned_build_id:
+            raise ValueError(
+                f"the content service answered build {build.build_id} for pinned verifiable GRPO build {pinned_build_id}"
+            )
+        pinned = pinned_build_id is not None
+        check_age_hours = _check_verifiable_grpo_build(build, current_time.replace(tzinfo=timezone.utc), pinned=pinned)
+        prep_failures = await count_verifiable_grpo_build_prep_failures(
+            build.build_id, synth_cst.VERIFIABLE_GRPO_PREP_FAILURE_WINDOW_DAYS, config.psql_db
+        )
+        if prep_failures >= synth_cst.VERIFIABLE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
+            raise ValueError(
+                f"{prep_failures} tasks created from verifiable GRPO build {build.build_id} in the last "
+                f"{synth_cst.VERIFIABLE_GRPO_PREP_FAILURE_WINDOW_DAYS} days failed prep; a new task from it would be the "
+                f"same task"
+            )
+        stale = not pinned and check_age_hours > synth_cst.VERIFIABLE_GRPO_MAX_CHECK_AGE_HOURS
+        report = build.report
+        logger.info(
+            f"VERIFIABLE_GRPO_TASK: build {build.build_id} ({build.ds}, {build.kind}, {build.n_datasets} datasets, "
+            f"built {_as_utc(build.built_at).isoformat()}, checked {_as_utc(build.checked_at).isoformat()}, "
+            f"{'pinned' if pinned else 'STALE' if stale else 'fresh'}): {report.train_rows} train prompts, "
+            f"{report.test_rows} test prompts, dropped {report.rows_dropped_by_reason}"
+        )
+        number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
+        task = GrpoRawTask(
+            model_id=t_cst.AFFINE_GRPO_MODEL_ID,
+            ds=build.ds,
+            file_format=FileFormat.S3,
+            training_data=build.train_s3_url,
+            test_data=build.test_s3_url,
+            field_prompt=VERIFIABLE_PROMPT_COLUMN,
+            extra_column=VERIFIABLE_ANSWER_COLUMN,
+            system_prompt=synth_cst.VERIFIABLE_GRPO_SYSTEM_PROMPT,
+            reward_functions=[verifiable_math_reward_function(reward_weight=1.0)],
+            status=TaskStatus.PENDING,
+            is_organic=False,
+            created_at=current_time,
+            termination_at=current_time + timedelta(hours=number_of_hours),
+            hours_to_complete=number_of_hours,
+            account_id=service_cst.NULL_ACCOUNT_ID,
+            yarn_factor=None,
+            augmentation_config=None,
+        )
+        task = await add_task(task, config.psql_db)
+        try:
+            await record_verifiable_grpo_task_build(
+                VerifiableGrpoTaskBuild(
+                    task_id=task.task_id,
+                    build_id=build.build_id,
+                    ds=build.ds,
+                    built_at=_as_utc(build.built_at),
+                    checked_at=_as_utc(build.checked_at),
+                    check_age_hours=check_age_hours,
+                    stale=stale,
+                ),
+                config.psql_db,
+            )
+        except Exception:
+            # No verifiable task may exist without its build record: prep could not fetch its build again.
+            logger.error(f"VERIFIABLE_GRPO_TASK: recording the build of task {task.task_id} failed; deleting the task")
+            await delete_task(task.task_id, config.psql_db)
+            raise
+        logger.info(
+            f"VERIFIABLE_GRPO_TASK: saved task {task.task_id} on {task.model_id}, ds={task.ds}, hours={number_of_hours}, "
+            f"stale={stale}"
+        )
+    except Exception as e:
+        logger.error(
+            redact_url_queries(
+                f"VERIFIABLE_GRPO_TASK: cannot create the task"
+                f"{f' from build {build.build_id}' if build is not None else ''}: {str(e) or type(e).__name__}"
+            )
+        )
+        raise
+    if stale:
+        await _alert_verifiable_grpo_stale_build(build, check_age_hours, config)
     return task
 
 

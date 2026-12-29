@@ -88,6 +88,14 @@ AFFINE_GRPO_CHECKED_AT = "checked_at"
 AFFINE_GRPO_CHECK_AGE_HOURS = "check_age_hours"
 AFFINE_GRPO_STALE = "stale"
 
+# One row per verifiable maths GRPO task: the build it was created from and whether that build was stale (same columns).
+VERIFIABLE_GRPO_TASK_BUILDS_TABLE = "verifiable_grpo_task_builds"
+VERIFIABLE_GRPO_BUILD_ID = "build_id"
+VERIFIABLE_GRPO_BUILT_AT = "built_at"
+VERIFIABLE_GRPO_CHECKED_AT = "checked_at"
+VERIFIABLE_GRPO_CHECK_AGE_HOURS = "check_age_hours"
+VERIFIABLE_GRPO_STALE = "stale"
+
 # PvP Pair Results Table Columns
 PVP_HOTKEY_A = "hotkey_a"
 PVP_HOTKEY_B = "hotkey_b"
