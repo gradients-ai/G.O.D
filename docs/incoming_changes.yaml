@@ -635,9 +635,11 @@ changes:
     status: testing
     date: 2027-01-04
     miner_action: >-
-      Make sure your training script keeps the models it trains good at following instructions (format, length,
-      keywords, sections) while it trains on the Affine task's data, and test it on IFEval as well as the Affine
-      data. Nothing else has to change.
+      You still train only on the Affine task's data, so get the IFEval points through how you filter it and how
+      you train: keep rows whose answers are well formed and end within the length limit, drop rows that ramble,
+      loop or hit the token cap, and train so the model gets better at Affine without losing the instruction
+      following (format, length, keywords, sections) it started with. Check your trained model on IFEval as
+      well as the Affine data before you submit.
     prs: [1598]
     docs: [docs/miner.md, docs/miner_text.md]
     shipped_on: null
