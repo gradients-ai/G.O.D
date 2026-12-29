@@ -480,6 +480,34 @@ def test_without_ifeval_the_result_is_what_it_was():
     )
 
 
+def _ifeval_answers(ifeval_samples) -> list[list[str | None]]:
+    calls = []
+    _evaluate(_dataset_type(0.5), TASK_SAMPLES + ifeval_samples, ifeval_calls=calls)
+    (_, answers, _), = calls
+    return answers
+
+
+def test_a_capped_ifeval_sample_fails_every_instruction_with_or_without_its_reasoning_closed():
+    capped_closed = GrpoSample(text="<think>done</think>fine", capped=True)
+    capped_open = GrpoSample(text="<think>still thinking fine", capped=True)
+    samples = [[capped_closed, capped_open, _sample("fine"), _sample("fine")], [_sample("fine")] * 4]
+
+    answers = _ifeval_answers(samples)
+
+    assert answers[0] == [None, None, "fine", "fine"]
+    grades = grading.grade_in_workers(IFEVAL_ROWS, answers, processes=0, label=REPO) if _grader_available() else None
+    if grades is not None:
+        assert [(grade.strict, grade.loose) for grade in grades[0][:2]] == [(False, False), (False, False)]
+
+
+def test_an_uncapped_sample_without_a_closing_tag_is_graded_on_its_whole_text():
+    # A non-thinking model: no </think>, finished on a stop token.
+    plain = GrpoSample(text="A plain answer without commas", capped=False)
+    samples = [[plain] * 4, [_sample("fine")] * 4]
+
+    assert _ifeval_answers(samples)[0] == ["A plain answer without commas"] * 4
+
+
 def test_with_ifeval_a_short_generation_is_an_evaluation_error():
     result, _ = _evaluate(_dataset_type(0.5), TASK_SAMPLES, ifeval_calls=[])
 

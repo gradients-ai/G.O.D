@@ -285,8 +285,10 @@ def evaluate_repo(
         )
     eval_loss, per_example_losses = score.eval_loss, score.per_example_losses
     if with_ifeval:
+        # A capped IFEval sample is not graded either: it fails every instruction, with or without </think>.
         ifeval_answers = [
-            [None if sample.scores_zero else answer_text(sample.text) for sample in samples] for samples in ifeval_samples
+            [None if sample.scores_zero or sample.capped else answer_text(sample.text) for sample in samples]
+            for samples in ifeval_samples
         ]
         part = ifeval_grading.summarise(grade_ifeval(ifeval_rows, ifeval_answers, repo))
         combined = combine_affine_ifeval(score.per_example_losses, part.per_prompt_losses, dataset_type.ifeval_weight)

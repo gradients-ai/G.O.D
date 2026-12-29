@@ -3,9 +3,9 @@
 Each sample's answer (grpo_generation.answer_text: the text after the last </think>, as the Affine part grades) is
 graded by lm-eval's IFEval grader, strict and loose. The part's score is prompt-level strict accuracy: a sample scores 1
 when it follows every instruction of its prompt, else 0, averaged over the prompt's samples and then over the prompts.
-A sample the loop rule stopped or still unfinished at the generation time limit is not graded and scores 0, as on the
-Affine part. No torch or vLLM; the vendored grader (nltk, langdetect, immutabledict) is imported on first use, so this
-module imports without them.
+A sample the loop rule stopped, still unfinished at the generation time limit, or stopped at the token cap is not graded
+and scores 0 on every instruction. No torch or vLLM; the vendored grader (nltk, langdetect, immutabledict) is imported
+on first use, so this module imports without them.
 """
 
 import hashlib
