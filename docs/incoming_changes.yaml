@@ -620,9 +620,10 @@ changes:
       From the Monday 4 January tournaments, the Affine GRPO task's test score adds IFEval: your Affine data
       score plus 0.005 × your IFEval score in points (prompt-level strict, 0-100), so 10 IFEval points add 0.05.
       IFEval uses its 541 public prompts, the same sampling settings as the Affine eval, and no system prompt.
-      The Affine task prize rises from 10 to 15 points of the tournament's share, still paid to the best scorer
-      on an Affine task that beats the boss by the crown margin, out of 1st place's share; that covers the
-      Affine GRPO and the Affine compression tasks. This task is a prototype for a new competition coming to
+      From the same tournaments, the Affine task prize rises from 10 to 15 points of the tournament's share,
+      still paid to the best scorer on an Affine task that beats the boss by the crown margin, out of 1st
+      place's share; that covers the Affine GRPO and the Affine compression tasks. The 28 December tournaments
+      still pay 10 points. This task is a prototype for a new competition coming to
       Gradients very soon. Details: PR #1598 (https://github.com/gradients-ai/G.O.D/pull/1598), merging
       Friday 1 January.
     why: >-
