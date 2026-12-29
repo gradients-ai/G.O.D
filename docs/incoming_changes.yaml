@@ -640,6 +640,6 @@ changes:
       loop or hit the token cap, and train so the model gets better at Affine without losing the instruction
       following (format, length, keywords, sections) it started with. Check your trained model on IFEval as
       well as the Affine data before you submit.
-    prs: [1598]
+    prs: [1598, 1600]
     docs: [docs/miner.md, docs/miner_text.md]
     shipped_on: null
