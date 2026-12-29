@@ -9,3 +9,13 @@ user interfaces, or other materials that accompany the software or its
 derivatives.
 
 Gradients.io is owned by Grads LLC.
+
+Third-party code and data:
+
+validator/evaluation/ifeval/ifeval_input_data.jsonl is google/IFEval
+(https://huggingface.co/datasets/google/IFEval), Apache License 2.0.
+validator/evaluation/ifeval/instructions.py, instructions_registry.py and
+instructions_util.py are from lm-evaluation-harness (EleutherAI) and are
+Copyright 2023 The Google Research Authors, Apache License 2.0.
+validator/evaluation/ifeval/utils.py is from lm-evaluation-harness,
+Copyright (c) 2020 EleutherAI, MIT License (notice in the file).
