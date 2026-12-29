@@ -146,6 +146,24 @@ EVAL_PROGRESS_LOG_SECONDS = 60
 # samples without one; pinned so a re-run of an evaluation draws the same samples.
 GRPO_VLLM_SEED = 0
 
+# IFEval on the Affine task (GrpoDatasetType.ifeval_weight, set only for Affine tasks): google/IFEval's 541 prompts are
+# generated after the task's prompts, in the same generate() call and with the same sampling settings, without the
+# task's system prompt, and graded with the vendored lm-eval grader (validator/evaluation/ifeval). The IFEval part I is
+# prompt-level strict accuracy; grpo_scoring.combine_affine_ifeval combines it with the Affine part A:
+# final = A + IFEVAL_WEIGHT x I, so 0.005 of score per IFEval point.
+IFEVAL_WEIGHT = 0.5
+# The vendored input data: google/IFEval's ifeval_input_data.jsonl at this dataset revision, checked against its sha256
+# whenever it is loaded.
+IFEVAL_DATA_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
+IFEVAL_DATA_SHA256 = "6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2"
+# Names the grader and the combine rule; part of the eval-set fingerprint, so change it whenever either changes.
+IFEVAL_GRADER_VERSION = "lm-eval-0.4.13-ifeval+langdetect-seed-0+random-seed-key;combine=affine-plus-weighted-ifeval-v1"
+# Wall-clock bound on grading one repo's IFEval samples (grading takes seconds); with GRPO_EVAL_GRADING_TIMEOUT_SECONDS
+# it fits inside GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS (checked by a test).
+IFEVAL_GRADING_TIMEOUT_SECONDS = 300
+# How often grading in worker processes logs how many samples are graded.
+GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS = 30
+
 BASILICA_GPU_MODELS = ["A100"]
 BASILICA_SGLANG_MIN_GPU_MEMORY_GB = 80
 

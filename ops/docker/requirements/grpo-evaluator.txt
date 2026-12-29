@@ -19,3 +19,8 @@ antlr4-python3-runtime==4.13.2
 textstat==0.7.7
 langcheck==0.9.0
 detoxify
+# The Affine task's IFEval grader (validator/evaluation/ifeval, vendored from lm-eval 0.4.13): pinned as in pyproject.toml's
+# dev extra. nltk's punkt_tab data is installed by the dockerfile.
+immutabledict==4.3.1
+langdetect==1.0.9
+nltk==3.10.4

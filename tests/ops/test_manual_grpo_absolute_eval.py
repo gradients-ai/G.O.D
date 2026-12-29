@@ -1,7 +1,7 @@
 """ops/tools/evaluation/manual_grpo_absolute_eval builds the dataset type exactly as the validator does.
 
 Same loader (get_task, whose reward functions come back in get_reward_functions' order) and same builder
-(_get_dataset_type), so the tool's eval-set fingerprint and results match production's.
+(evaluation_dataset_type), so the tool's eval-set fingerprint and results match production's.
 """
 
 import uuid
@@ -9,6 +9,10 @@ from datetime import datetime
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
+import pytest
+
+import validator.evaluation.constants as vcst
+import validator.scoring.tasks as scoring_tasks
 from core.models.dataset_models import FileFormat
 from core.models.reward_models import RewardFunction
 from core.models.task_models import TaskStatus
@@ -42,9 +46,16 @@ def _task() -> GrpoRawTask:
     )
 
 
-def test_the_dataset_type_is_the_validators():
+@pytest.fixture
+def affine(monkeypatch):
+    is_affine = AsyncMock(return_value=False)
+    monkeypatch.setattr(scoring_tasks, "is_affine_task", is_affine)
+    return is_affine
+
+
+async def test_the_dataset_type_is_the_validators(affine):
     task = _task()
-    dataset_type = tool.task_dataset_type(task)
+    dataset_type = await tool.task_dataset_type(task, MagicMock())
     assert dataset_type == _get_dataset_type(task)
     assert dataset_type.system_prompt == "Solve the math problem."
     assert (dataset_type.field_rollouts, dataset_type.field_sft) == ("rollouts", "sft")
@@ -53,14 +64,20 @@ def test_the_dataset_type_is_the_validators():
     assert [f.func_hash for f in dataset_type.reward_functions] == [f.func_hash for f in task.reward_functions]
 
 
-def test_a_system_prompt_override_replaces_only_the_system_prompt():
+async def test_an_affine_tasks_dataset_type_carries_the_ifeval_weight(affine):
+    affine.return_value = True
+    dataset_type = await tool.task_dataset_type(_task(), MagicMock())
+    assert dataset_type.ifeval_weight == vcst.IFEVAL_WEIGHT
+
+
+async def test_a_system_prompt_override_replaces_only_the_system_prompt(affine):
     task = _task()
-    dataset_type = tool.task_dataset_type(task, "Another instruction.")
+    dataset_type = await tool.task_dataset_type(task, MagicMock(), "Another instruction.")
     assert dataset_type.system_prompt == "Another instruction."
     assert dataset_type.model_dump(exclude={"system_prompt"}) == _get_dataset_type(task).model_dump(exclude={"system_prompt"})
 
 
-async def test_load_task_uses_the_validators_loader(monkeypatch):
+async def test_load_task_uses_the_validators_loader(monkeypatch, affine):
     task = _task()
     psql_db = MagicMock()
     psql_db.connect = AsyncMock()
@@ -74,5 +91,6 @@ async def test_load_task_uses_the_validators_loader(monkeypatch):
 
     assert get_task.await_args.args == (task.task_id, psql_db)
     psql_db.close.assert_awaited_once()
+    assert affine.await_args.args == (task.task_id, psql_db)
     assert (model_id, test_data) == ("org/model", "https://bucket.example/test.json")
     assert dataset_type == _get_dataset_type(task)

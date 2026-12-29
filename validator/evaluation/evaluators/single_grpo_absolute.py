@@ -622,7 +622,10 @@ def generate(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFai
     # error.
     try:
         tokenizer = AutoTokenizer.from_pretrained(job.original_model, trust_remote_code=False, token=_hf_token())
-        prompts = [render_prompt(tokenizer, prompt, job.system_prompt) for prompt in job.prompts]
+        prompts = [
+            render_prompt(tokenizer, prompt, system_prompt)
+            for prompt, system_prompt in zip(job.prompts, job.prompt_system_prompts(), strict=True)
+        ]
         stop_token_ids = original_stop_token_ids(job.original_model, _hf_token())
         original_config = original_model_config(job.original_model)
     except Exception as e:

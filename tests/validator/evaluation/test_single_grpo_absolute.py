@@ -363,6 +363,19 @@ def test_original_model_is_served_by_repo_id_and_the_output_is_grouped_per_promp
     assert not [call for call in hub.calls if call[0] == SUBMISSION]
 
 
+def test_each_prompt_is_rendered_with_its_own_system_prompt(sga, hub):
+    # The Affine task's IFEval prompts are sent without the task's system prompt.
+    hub.repos[SUBMISSION] = full_model_files()
+    result = sga.generate(job(repo=ORIGINAL).model_copy(update={"system_prompts": ["Be brief.", None]}))
+
+    assert isinstance(result, GrpoGenerationOutput)
+    first, second = FakeSampler.instances
+    # "<s> Be brief. what is two plus two" is 8 tokens; "<s> reason about it <think>" 5, with no system prompt.
+    assert len(first.requests[0].prompt_token_ids) == 8
+    assert len(second.requests[0].prompt_token_ids) == 5
+    assert first.args[2] == 8 + 16
+
+
 def test_full_submission_is_downloaded_checked_and_served_from_disk(sga, hub):
     hub.repos[SUBMISSION] = full_model_files()
 

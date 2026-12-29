@@ -751,9 +751,10 @@ CROWN_LARGER_ALLOWANCE = 0.01
 # task is decided by the GRPO_CROWN_* rule below instead; a GRPO task scored within its batch takes this margin.
 TEXT_CROWN_WIN_MARGIN = 0.01
 
-# An absolutely scored GRPO task (crown.grpo_head_to_head; score = mean reward in [0, 1], higher is better, one point is
-# 0.01) is a win when, paired prompt by prompt, the challenger's mean gap over the boss is at least GRPO_CROWN_MIN_MEAN_GAP
-# and the one-sided GRPO_CROWN_BOOTSTRAP_CONFIDENCE bootstrap lower bound of that gap is above zero (thresholds.PASS_RATE_RULE;
+# An absolutely scored GRPO task (crown.grpo_head_to_head; score = mean reward in [0, 1], or in [0, 1.5] on the Affine
+# task, which adds 0.5 x its IFEval score; higher is better, one point is 0.01) is a win when, paired prompt by prompt,
+# the challenger's mean gap over the boss is at least GRPO_CROWN_MIN_MEAN_GAP and the one-sided
+# GRPO_CROWN_BOOTSTRAP_CONFIDENCE bootstrap lower bound of that gap is above zero (thresholds.PASS_RATE_RULE;
 # no dead zone, no win-rate test, a floor that does not scale with the boss's score). A non-win is beyond the allowances only
 # when the boss passes the same test against the challenger. When the per-prompt results cannot be paired the task is never
 # a win, and a challenger trailing by more than GRPO_CROWN_UNPAIRABLE_ALLOWANCE points of score is beyond.

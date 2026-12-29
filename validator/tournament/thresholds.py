@@ -155,7 +155,8 @@ def compare_paired_losses(
     # Never a weaker requirement than the relative margin it replaces. A flat floor is looser than
     # 1% of the loss once the loss exceeds 2.0, which would have let a uniformly-but-slightly
     # better challenger take a high-loss task it would have lost under the old rule. A pass-rate
-    # score is bounded in [0, 1], so its floor is flat.
+    # score is bounded in [0, 1] (in [0, 1.5] on the Affine task, which adds 0.5 x its IFEval
+    # score), so its floor is flat.
     required_mean_gap = rule.min_mean_gap
     if rule.gap_floor_scales_with_boss_mean:
         required_mean_gap = max(rule.min_mean_gap, t_cst.BOSS_ROUND_WIN_MARGIN * abs(float(boss.mean())))

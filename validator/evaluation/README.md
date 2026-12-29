@@ -26,8 +26,9 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `grpo_generation.py` | GRPO absolute scoring inputs and outputs: test rows, prompt rendering, seeds, the reasoning split. No torch or vLLM. |
 | `grpo_loops.py` | The GRPO loop rule on generated token ids. Standard library and pydantic only. |
 | `grpo_rewards.py` | Reward function loading, calling and grading shared by both GRPO evaluators. No torch or vLLM. |
-| `grpo_scoring.py` | GRPO absolute scoring: the score, the per-prompt vector and the fingerprint. No torch or vLLM. |
+| `grpo_scoring.py` | GRPO absolute scoring: the score, the per-prompt vector, the Affine task's combined score and the fingerprint. No torch or vLLM. |
 | `grpo_vllm.py` | vLLM sampler for GRPO absolute scoring. Imported only in the GRPO evaluator image. |
+| `ifeval/` | The Affine task's IFEval part: google/IFEval's 541 prompts and lm-eval's IFEval grader, vendored (licences in the file headers), and `grading.py`, which loads, grades and summarises. |
 | `image_artifacts.py` | Pinned model artifact loading and atomic result writing for image evaluation. |
 | `image_denoising.py` | Prediction evaluation on the shared test cases. |
 | `image_encoder.py` | Deterministic float32 VAE encoding. |
@@ -67,8 +68,8 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | Timeouts | The generation of one repo (model download, LoRA merge, engine load and every sample) has a time limit of `GRPO_EVAL_GENERATION_TIMEOUT_SECONDS` (12,600 s, 3.5 h) from the start of its generation subprocess, the same wall-clock moment for every engine (`deadline_unix`). At the limit each engine aborts its unfinished samples, which score 0 like a sample stopped by the loop rule; the finished samples are graded as usual and the per-prompt vector keeps one entry per prompt in row order. The number unfinished is logged and reported (`unfinished_rate`). An engine that finished no sample by the limit is an evaluation error, as is a generation process still running `GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS` (300 s) after it: that one gets SIGTERM, on which it kills its engine processes (each in a process group of its own, with its engine-core child), then SIGKILL to its whole process group after `GRPO_EVAL_STOP_GRACE_SECONDS`. That leaves `GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS` (25 min) of the 4 h backend limits (`EVAL_RUNPOD_MAX_DURATION_SECONDS`, `EVAL_BASILICA_TIMEOUT`) for pod start, download, the self-test and grading. On 2x H100 PCIe, 500 prompts x 4 samples at the 32k cap took 9,610 s for the untrained model (48% of samples capped) and 3,620 s for a trained one. Grading has its own wall-clock bound, `GRPO_EVAL_GRADING_TIMEOUT_SECONDS`. |
 | Graded text | The text after the last `</think>`, or the whole sample when it has none: the content service's rule for the training rollouts, which the math reward function also applies itself. A sample cut off while reasoning is graded on its whole text, so a `\boxed{}` written in unfinished reasoning counts. |
 | Sample score | The weighted mean of the task's rewards: sum of (weight / sum of weights) x reward, each raw reward clipped to [0, 1] first. Both are the same for every repo on a task, so no comparison changes; clipping loses the signal of a function whose rewards fall mostly outside [0, 1]. Functions run in the main thread of at most `GRPO_EVAL_MAX_GRADING_PROCESSES` worker processes. |
-| `eval_loss` | The mean sample score. Higher is better. |
-| `per_example_losses` | 1 - each prompt's mean sample score. Always emitted. |
+| `eval_loss` | The mean sample score. Higher is better. On the Affine task, see [IFEval on the Affine task](#ifeval-on-the-affine-task). |
+| `per_example_losses` | 1 - each prompt's mean sample score. Always emitted. On the Affine task, see below. |
 | `final_raw_rewards`, `final_weighted_rewards`, `weights` | Per function, under the keys the within-batch evaluator writes: the mean unclipped raw reward, the mean normalised-weight x clipped reward (these sum to `eval_loss`), and the weight as the task gives it. |
 | `eval_set_fingerprint` | Reward function source hashes and weights, the generation settings, the system prompt, the chat template hash and every row's prompt and raw extra data. |
 | `grpo` | `GrpoEvalReport`: prompts, samples per prompt, the capped rate (samples that stopped at the token cap), `loop_rate` (samples stopped by the loop rule), `unfinished_rate` (samples unfinished at the time limit), `capped_while_thinking_rate` (samples that hit the cap with no `</think>`), the clipped-reward rate and the generation settings. |
@@ -87,7 +88,21 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 
 The task-type string the backends see is `GRPO_ABSOLUTE_EVAL_TASK_TYPE`, so Runpod runs the repos in parallel.
 
-A change to the generation settings, the token cap, the seed rule or a task's reward functions changes the eval-set fingerprint, so results scored before and after it do not pair. Such changes are deployed only between tournaments, and with no GRPO evaluation in flight.
+A change to the generation settings, the token cap, the seed rule, a task's reward functions or, on the Affine task, the IFEval data, weight or grader version changes the eval-set fingerprint, so results scored before and after it do not pair. Such changes are deployed only between tournaments, and with no GRPO evaluation in flight.
+
+### IFEval on the Affine task
+
+`scoring/tasks.py: evaluation_dataset_type` sets `GrpoDatasetType.ifeval_weight` to `IFEVAL_WEIGHT` (0.5) for an Affine task (`tournament/affine_tasks.is_affine_task`) and for no other; the training request never carries it. Unset, the dataset type, the result and the fingerprint are what they are without IFEval. Set, the score is the Affine data score plus 0.005 × the IFEval score in points (prompt-level strict, 0-100), so it lies in [0, 1.5]:
+
+| Rule | Detail |
+| --- | --- |
+| Data | `ifeval/ifeval_input_data.jsonl`, google/IFEval at `IFEVAL_DATA_REVISION`, checked against `IFEVAL_DATA_SHA256` whenever it is loaded. Nothing is fetched at evaluation time. |
+| Generation | The 541 prompts follow the task's in the same generation job (`GrpoGenerationJob.system_prompts`): same engines, settings, seed rule (rows 500-1040), loop rule and time limit, but no system prompt. |
+| Grading | lm-eval 0.4.13's IFEval grader, vendored, on the text after the last `</think>` (the graded-text rule above), strict and loose, in `run_in_workers` worker processes bounded by `IFEVAL_GRADING_TIMEOUT_SECONDS`, with a progress line every `GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS`. langdetect is seeded with 0 and `random` with the prompt key, so an answer always grades the same. A looped or unfinished sample is not graded and fails every instruction. The self-test (and the image build) grades a known answer. |
+| Score | `combine_affine_ifeval`: A + `IFEVAL_WEIGHT` × I, where A is the mean sample score on the task's prompts and I prompt-level strict accuracy (a sample scores 1 when it follows all its prompt's instructions; the mean over samples, then prompts). |
+| Vector | 500 + 541 entries, N their total: (N / 500) × each Affine prompt's loss, then `IFEVAL_WEIGHT` × (N / 541) × each IFEval prompt's loss (1 - its mean strict score). Its mean is 1.5 - the score, so a paired mean gap is exactly a gap in the score, and the GRPO crown rule applies unchanged. |
+| Report | `grpo.ifeval` (`GrpoIfevalReport`): the Affine score, IFEval prompt-level strict and loose, instruction-level strict and loose, what IFEval added, the weight, the IFEval samples' capped, loop and unfinished rates, the data sha256 and `IFEVAL_GRADER_VERSION`. The other `grpo` fields and the reward breakdowns describe the task's own prompts. |
+| Fingerprint | Adds the data sha256, the weight and `IFEVAL_GRADER_VERSION` (grader and combine rule), so results with and without IFEval, or under another weight or grader, never pair. |
 
 ## Compression evaluation path
 

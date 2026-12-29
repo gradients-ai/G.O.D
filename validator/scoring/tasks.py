@@ -93,6 +93,7 @@ from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import freeform_penalty_policy
+from validator.tournament.affine_tasks import is_affine_task
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.quant_reference import quant_reference_model
@@ -509,6 +510,15 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         return task.dataset_type
     else:
         raise ValueError(f"Unknown task type: {task.task_type}")
+
+
+async def evaluation_dataset_type(task: AnyTypeRawTask, psql_db) -> TextDatasetType | None:
+    """The dataset type a task's test evaluation runs with: _get_dataset_type's, plus, on an Affine task only, the IFEval
+    weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval. Every other task's is unchanged."""
+    dataset_type = _get_dataset_type(task)
+    if isinstance(dataset_type, GrpoDatasetType) and await is_affine_task(task.task_id, psql_db):
+        return dataset_type.model_copy(update={"ifeval_weight": eval_cst.IFEVAL_WEIGHT})
+    return dataset_type
 
 
 def _create_failed_miner_result(hotkey: str, score_reason: str, task_type: TaskType) -> MinerResults:
@@ -1435,7 +1445,7 @@ async def evaluate_and_score_hotkeys(
     if not miner_pool:
         return EvalHotkeyResults(evaluated=[], deferred=deferred)
 
-    dataset_type = _get_dataset_type(task)
+    dataset_type = await evaluation_dataset_type(task, config.psql_db)
     logger.info(f"Beginning evaluation for task {task.task_id} with {len(miner_pool)} miners")
     task_results = await process_miners_pool(miner_pool, task, config, num_gpus, dataset_type)
 

@@ -26,6 +26,10 @@ one entry per prompt in row order.
 final_raw_rewards are the means of the unclipped raw rewards (a diagnostic); final_weighted_rewards are the means of
 normalised weight x clipped reward, so they sum to eval_loss. The results keys format each function's weight as the
 task gives it, as the within-batch evaluator writes them.
+
+On the Affine task (GrpoDatasetType.ifeval_weight set) eval_loss and the vector come from combine_affine_ifeval instead:
+the Affine part above plus ifeval_weight x the IFEval part (ifeval/grading.py), the vector one entry per Affine prompt
+then one per IFEval prompt. final_raw_rewards and final_weighted_rewards stay the Affine part's.
 """
 
 import json
@@ -123,6 +127,43 @@ def aggregate(raw_rewards: list[list[list[float]]], names: list[str], weights: l
     )
 
 
+class CombinedScore(BaseModel):
+    """An Affine task's result from its two parts. per_example_losses has one entry per Affine prompt, then one per
+    IFEval prompt, weighted so that its mean is exactly (1 + ifeval_weight) - eval_loss."""
+
+    eval_loss: float
+    per_example_losses: list[float]
+    affine_score: float
+    ifeval_score: float
+    ifeval_adjustment: float
+
+
+def combine_affine_ifeval(affine_losses: list[float], ifeval_losses: list[float], ifeval_weight: float) -> CombinedScore:
+    """final = A + ifeval_weight x I, from the per-prompt losses (1 - each prompt's mean sample score) of the Affine
+    part (A = 1 - their mean) and of the IFEval part (I = 1 - their mean, prompt-level strict). The only place the parts
+    are combined: generation and grading do not depend on the rule.
+
+    The vector, N = len(affine_losses) + len(ifeval_losses): Affine entry i is (N / n_A) x loss_i and IFEval entry j is
+    ifeval_weight x (N / n_I) x loss_j, so its mean is (1 - A) + ifeval_weight x (1 - I) = (1 + ifeval_weight) - final.
+    The constant cancels in every paired gap, so a mean gap between two vectors is exactly their gap in final, on the
+    same points scale as the Affine score. final lies in [0, 1 + ifeval_weight].
+    """
+    if not affine_losses or not ifeval_losses:
+        raise ValueError("both parts need at least one prompt")
+    affine = 1.0 - _mean(affine_losses)
+    ifeval = 1.0 - _mean(ifeval_losses)
+    n_total = len(affine_losses) + len(ifeval_losses)
+    affine_scale = n_total / len(affine_losses)
+    ifeval_scale = ifeval_weight * n_total / len(ifeval_losses)
+    return CombinedScore(
+        eval_loss=affine + ifeval_weight * ifeval,
+        per_example_losses=[affine_scale * loss for loss in affine_losses] + [ifeval_scale * loss for loss in ifeval_losses],
+        affine_score=affine,
+        ifeval_score=ifeval,
+        ifeval_adjustment=ifeval_weight * ifeval,
+    )
+
+
 def zero_unscored_rewards(raw_rewards: list[list[list[float]]], unscored: list[list[bool]]) -> list[list[list[float]]]:
     """raw_rewards[row][sample][function] with every reward of an unscored sample (looped or unfinished) replaced by 0."""
     if len(raw_rewards) != len(unscored) or any(len(samples) != len(flags) for samples, flags in zip(raw_rewards, unscored)):
@@ -143,12 +184,15 @@ def grpo_eval_set_fingerprint(
     system_prompt: str | None,
     chat_template_sha256: str,
     rows: list[GrpoEvalRow],
+    ifeval_weight: float | None = None,
 ) -> str:
     """The identity of a GRPO evaluation: two results pair only when this matches.
 
     Parts, in order: each reward function's source hash and weight, in task order; the canonical generation settings
     (with the thinking flag, the seed rule and the loop rule); the system prompt; the original model's chat template hash
-    or "none"; then per row the prompt and the raw extra-data string. Image, vLLM version and GPU are not parts.
+    or "none"; then per row the prompt and the raw extra-data string. With IFEval (ifeval_weight set, an Affine task)
+    then the IFEval data's sha256, ifeval_weight and the grader version (which also names the combine rule); without it
+    nothing more, so every other task's fingerprint is what it was before IFEval. Image, vLLM version and GPU are not parts.
     """
 
     def parts() -> Iterator[bytes]:
@@ -161,6 +205,10 @@ def grpo_eval_set_fingerprint(
         for row in rows:
             yield row.prompt.encode("utf-8")
             yield (row.extra_raw or "").encode("utf-8")
+        if ifeval_weight is not None:
+            yield f"ifeval_data={vcst.IFEVAL_DATA_SHA256}".encode()
+            yield f"ifeval_weight={float(ifeval_weight)!r}".encode()
+            yield f"ifeval_grader={vcst.IFEVAL_GRADER_VERSION}".encode()
 
     return eval_set_fingerprint(parts())
 
