@@ -5,13 +5,13 @@ Same loader (get_task, whose reward functions come back in get_reward_functions'
 """
 
 import uuid
-from datetime import datetime
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
 
 import validator.evaluation.constants as vcst
+import validator.scoring.constants as scoring_cst
 import validator.scoring.tasks as scoring_tasks
 from core.models.dataset_models import FileFormat
 from core.models.reward_models import RewardFunction
@@ -40,7 +40,7 @@ def _task() -> GrpoRawTask:
         is_organic=False,
         account_id=uuid.uuid4(),
         hours_to_complete=2.5,
-        created_at=datetime(2026, 11, 30),
+        created_at=scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM,  # inside the Affine IFEval window
         file_format=FileFormat.S3,
         test_data="https://bucket.example/test.json",
     )
