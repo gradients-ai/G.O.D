@@ -8,7 +8,9 @@ from uuid import UUID
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
 from pydantic import field_validator
+from pydantic import model_serializer
 from pydantic import model_validator
 
 from core.constants.environments import EnvironmentName
@@ -629,6 +631,18 @@ class HotkeyDetails(BaseModel):
     score_reason: str | None = None
     offer_response: dict | None = None
     quant_scorecard: QuantFreeformScorecard | None = None
+    # Affine task only: the two parts of test_loss (affine_score + IFEval weight x ifeval_prompt_strict). Left out of the
+    # JSON when absent, so every other task's row serialises as it did before.
+    affine_score: float | None = None
+    ifeval_prompt_strict: float | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_affine_parts(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        for field in ("affine_score", "ifeval_prompt_strict"):
+            if getattr(self, field) is None:
+                data.pop(field, None)
+        return data
 
 
 class InstructTextTaskWithHotkeyDetails(InstructTextTask):

@@ -44,6 +44,13 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 </details>
 
 <details>
+<summary>Affine columns</summary>
+
+- `task_nodes.affine_score`, `ifeval_prompt_strict`: the two parts of an Affine task's score, the mean sample score on its own prompts and the IFEval prompt-level strict accuracy (`test_loss` = `affine_score` + IFEval weight x `ifeval_prompt_strict`). Written with the losses by `set_task_node_losses`. NULL for every other task, and for an Affine task scored without IFEval.
+
+</details>
+
+<details>
 <summary>Seed task rows</summary>
 
 - Primary key `(tournament_id, role, attempt)`. A replacement is a row with the next `attempt`.

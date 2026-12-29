@@ -234,6 +234,10 @@ class MinerResults(BaseModel):
     # Quant only: the task's bf16 reference loss on eval_gpu's SKU. Ranking, the bar and adjusted_loss use
     # test_loss / reference_loss, so losses from different SKUs compare to first order.
     reference_loss: float | None = None
+    # Affine task only (its GRPO evaluation scored IFEval): the two parts of test_loss, test_loss = affine_score +
+    # IFEval weight x ifeval_prompt_strict; persisted to task_nodes.affine_score / ifeval_prompt_strict. Never ranked on.
+    affine_score: float | None = None
+    ifeval_prompt_strict: float | None = None
 
     @property
     def total_bytes(self) -> int | None:

@@ -1039,6 +1039,8 @@ async def _persist_raw_task_results(
                 eval_gpu=result.eval_gpu,
                 artifact_files=result.artifact_files,
                 artifact_revision=result.artifact_revision,
+                affine_score=result.affine_score,
+                ifeval_prompt_strict=result.ifeval_prompt_strict,
             )
 
             if result.submission:
@@ -1327,6 +1329,8 @@ async def process_miners_pool(
                     # text evaluator leaves these None and the boss round falls back to the
                     # scalar margin.
                     is_text_result = isinstance(test_result, EvaluationResultText)
+                    # The Affine task's IFEval part: its two score parts are stored beside the combined test_loss.
+                    ifeval = test_result.grpo.ifeval if is_text_result and test_result.grpo is not None else None
                     if is_text_result and test_result.per_example_losses_failed:
                         logger.error(
                             "Repo %s: per-example loss extraction failed after eval_loss; "
@@ -1369,6 +1373,8 @@ async def process_miners_pool(
                             artifact_files=artifact_listing.files if artifact_listing else None,
                             artifact_revision=artifact_listing.revision if artifact_listing else None,
                             eval_gpu=test_result.eval_gpu if is_text_result else None,
+                            affine_score=ifeval.affine_score if ifeval is not None else None,
+                            ifeval_prompt_strict=ifeval.ifeval_prompt_strict if ifeval is not None else None,
                         )
                     )
                 elif task.task_type == TaskType.IMAGETASK:
