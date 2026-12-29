@@ -148,7 +148,9 @@ def grpo_absolute_output_gap(result: EvaluationResultText, ifeval_weight: float 
     return None
 
 
-def require_grpo_absolute_outputs(processed: DockerEvaluationResults, ifeval_weight: float | None = None) -> DockerEvaluationResults:
+def require_grpo_absolute_outputs(
+    processed: DockerEvaluationResults, ifeval_weight: float | None = None
+) -> DockerEvaluationResults:
     """A GRPO absolute-scoring result without its vector, fingerprint or report, or (``ifeval_weight`` set) without the
     IFEval part asked for, is an evaluation error (EvaluationInfraError: re-queued, then held), never a score and never the
     miner's failure. The evaluator emits all of them for every repo it scored and reports every fault of the submission as

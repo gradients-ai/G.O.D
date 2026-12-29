@@ -626,3 +626,32 @@ async def test_the_test_evaluation_runs_with_the_evaluation_dataset_type(monkeyp
     await scoring_tasks.evaluate_and_score_hotkeys(_grpo_task(), ["A"], 2, SimpleNamespace(psql_db="db"))
 
     assert pool.await_args.args[-1] is affine
+
+
+def _result_with(ifeval):
+    return SimpleNamespace(grpo=SimpleNamespace(ifeval=ifeval), eval_set_fingerprint="f", per_example_losses=[0.5])
+
+
+def _ifeval_part(**overrides):
+    part = {
+        "ifeval_weight": vcst.IFEVAL_WEIGHT,
+        "data_sha256": vcst.IFEVAL_DATA_SHA256,
+        "grader_version": vcst.IFEVAL_GRADER_VERSION,
+    }
+    part.update(overrides)
+    return SimpleNamespace(**part)
+
+
+def test_a_result_must_carry_the_ifeval_part_it_was_asked_for():
+    from validator.evaluation.result_processing import grpo_absolute_output_gap
+
+    weight = vcst.IFEVAL_WEIGHT
+    assert grpo_absolute_output_gap(_result_with(_ifeval_part()), weight) is None
+    # A stale evaluator image drops the unknown field and scores the Affine data only.
+    assert "no IFEval part" in grpo_absolute_output_gap(_result_with(None), weight)
+    assert "weight" in grpo_absolute_output_gap(_result_with(_ifeval_part(ifeval_weight=0.25)), weight)
+    assert "data" in grpo_absolute_output_gap(_result_with(_ifeval_part(data_sha256="0" * 64)), weight)
+    assert "grader" in grpo_absolute_output_gap(_result_with(_ifeval_part(grader_version="old")), weight)
+    # Not asked for: none expected, and one that came anyway is not scored either.
+    assert grpo_absolute_output_gap(_result_with(None)) is None
+    assert "not asked for" in grpo_absolute_output_gap(_result_with(_ifeval_part()))

@@ -163,7 +163,8 @@ def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
 
 def is_absolutely_scored_grpo(task: RawTask) -> bool:
     """Whether a task is a GRPO task scored per model (grpo_requires_absolute_scoring): its score is the mean reward in
-    [0, 1] (on an Affine task with IFEval, plus 0.5 x its IFEval score, in [0, 1.5]) and it stores a per-prompt vector with an eval-set fingerprint for every model."""
+    [0, 1] (on an Affine task with IFEval, plus 0.5 x its IFEval score, in [0, 1.5]) and it stores a per-prompt vector
+    with an eval-set fingerprint for every model."""
     return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
         GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
     )

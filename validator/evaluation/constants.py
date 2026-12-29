@@ -82,7 +82,8 @@ GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
 GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
 # Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
-# to GRPO_EVAL_MAX_NEW_TOKENS tokens, plus 541 IFEval prompts x 4 on an Affine task), counted from the start of its generation subprocess. The time is the model's: at
+# to GRPO_EVAL_MAX_NEW_TOKENS tokens, plus 541 IFEval prompts x 4 on an Affine task), counted from the start of its
+# generation subprocess. The time is the model's: at
 # the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the
 # model is scored on the rest. Only an engine that finished no sample at all by then is an evaluation error. Measured
 # on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
