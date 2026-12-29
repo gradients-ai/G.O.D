@@ -297,53 +297,63 @@ async def create_round_grpo_task_of_kind(kind: RoundGrpoKind, config: Config) ->
     return await create_affine_grpo_task(config)
 
 
-# Process-local, like the scheduler's alert state: one fallback alert per tournament.
+# Process-local, like the scheduler's alert state: one fallback alert per key (a tournament, or a replaced task).
 _ROUND_GRPO_FALLBACK_ALERTED: set[str] = set()
 
 
 async def _alert_round_grpo_fallback(
-    tournament_id: str, round_id: str, chosen: RoundGrpoKind, played: RoundGrpoKind, error: Exception, config: Config
+    alert_key: str, context: str, preferred: RoundGrpoKind, played: RoundGrpoKind, error: Exception, config: Config
 ) -> None:
     message = redact_url_queries(
-        f"Tournament {tournament_id}: round {round_id} drew the {chosen.value} GRPO task but it cannot be created "
-        f"({str(error) or type(error).__name__}); the round plays the {played.value} GRPO task instead."
+        f"{context}: the {preferred.value} GRPO task cannot be created ({str(error) or type(error).__name__}); "
+        f"the {played.value} GRPO task is played instead."
     )
     logger.error(message)
-    if tournament_id in _ROUND_GRPO_FALLBACK_ALERTED or not config.discord_url:
+    if alert_key in _ROUND_GRPO_FALLBACK_ALERTED or not config.discord_url:
         return
     try:
         await send_to_discord(webhook=config.discord_url, message=message)
     except Exception as e:
         logger.error(f"Failed to send Discord notification: {e}")
         return
-    _ROUND_GRPO_FALLBACK_ALERTED.add(tournament_id)
+    _ROUND_GRPO_FALLBACK_ALERTED.add(alert_key)
+
+
+async def create_round_grpo_task_with_fallback(
+    preferred: RoundGrpoKind, context: str, alert_key: str, config: Config
+) -> RawTask:
+    """The preferred kind of GRPO task on AFFINE_GRPO_MODEL_ID, or the other kind when the preferred one cannot be created
+    (its build cannot be fetched, is too stale, is outside its floors or keeps failing prep), with one alert per
+    alert_key. When neither can be created a RuntimeError is raised naming both errors."""
+    try:
+        return await create_round_grpo_task_of_kind(preferred, config)
+    except Exception as preferred_error:
+        other = RoundGrpoKind.AFFINE if preferred == RoundGrpoKind.VERIFIABLE else RoundGrpoKind.VERIFIABLE
+        try:
+            task = await create_round_grpo_task_of_kind(other, config)
+        except Exception as e:
+            message = (
+                f"{context}: neither GRPO task can be created ({preferred.value}: {preferred_error}; {other.value}: {e})"
+            )
+            logger.warning(redact_url_queries(message))
+            raise RuntimeError(redact_url_queries(f"{context}: the GRPO task cannot be created yet ({e})")) from e
+        await _alert_round_grpo_fallback(alert_key, context, preferred, other, preferred_error, config)
+        return task
 
 
 async def create_text_round_grpo_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
     """The GRPO task of a seeded text tournament's round, created when the round is: the kind the tournament's coin drew
     (round_three_grpo_kind), the Affine GRPO task (create_affine_grpo_task) or the verifiable maths GRPO task
-    (create_verifiable_grpo_task). When the drawn kind cannot be created (its build cannot be fetched, is too stale, is
-    outside its floors or keeps failing prep) the round plays the other kind, with one alert per tournament. When neither
-    can be created the error is raised, so the round stays PENDING and the next cycle tries again (the drawn kind first).
-    create_affine_grpo_task sends its own hold alert when the Affine task fails.
+    (create_verifiable_grpo_task). When the drawn kind cannot be created the round plays the other kind, with one alert
+    per tournament (create_round_grpo_task_with_fallback). When neither can be created the error is raised, so the round
+    stays PENDING and the next cycle tries again (the drawn kind first). create_affine_grpo_task sends its own hold alert
+    when the Affine task fails.
     """
     chosen = round_three_grpo_kind(tournament_id)
-    logger.info(f"Tournament {tournament_id}: round {round_id} plays the {chosen.value} GRPO task (the tournament's draw)")
-    try:
-        return await create_round_grpo_task_of_kind(chosen, config)
-    except Exception as chosen_error:
-        other = RoundGrpoKind.AFFINE if chosen == RoundGrpoKind.VERIFIABLE else RoundGrpoKind.VERIFIABLE
-        try:
-            task = await create_round_grpo_task_of_kind(other, config)
-        except Exception as e:
-            message = (
-                f"Tournament {tournament_id}: round {round_id} could not create its GRPO task ({chosen.value}: {chosen_error}; "
-                f"{other.value}: {e}); it stays PENDING"
-            )
-            logger.warning(redact_url_queries(message))
-            raise RuntimeError(redact_url_queries(f"Round {round_id}: the GRPO task cannot be created yet ({e})")) from e
-        await _alert_round_grpo_fallback(tournament_id, round_id, chosen, other, chosen_error, config)
-        return task
+    logger.info(f"Tournament {tournament_id}: round {round_id} draws the {chosen.value} GRPO task (the tournament's coin)")
+    return await create_round_grpo_task_with_fallback(
+        chosen, f"Tournament {tournament_id}, round {round_id}", tournament_id, config
+    )
 
 
 async def _held_slot_task(role: SeedRole, existing: list[RawTask], config: Config) -> RawTask | None:
@@ -1007,8 +1017,10 @@ async def create_new_task_of_same_type(task: RawTask, config: Config, max_num_pr
     if round_grpo_kind is not None:
         # The Affine and the verifiable GRPO task are the fixed model on the latest (or pinned) build, never a draw:
         # redrawing a GRPO model under PREFERENCE_TASK_MAX_SIZE_B would replace it with a different kind of task. A
-        # replacement keeps the kind of the task it replaces.
-        return await create_round_grpo_task_of_kind(round_grpo_kind, config)
+        # replacement keeps the kind of the task it replaces, or plays the other kind when that one cannot be created.
+        return await create_round_grpo_task_with_fallback(
+            round_grpo_kind, f"Replacement of task {task.task_id}", str(task.task_id), config
+        )
 
     model_params_b = int(task.model_params_count / t_cst.MODEL_PARAMS_TO_BILLIONS)
     size_cap_b = (
@@ -1496,13 +1508,18 @@ async def replace_tournament_task(
             new_task = await create_new_task_of_same_type(original_task_obj, config)
         elif boss_trains_with_round:
             # The same kind as the task replaced (Affine or verifiable), whatever the tournament's coin says: a round that
-            # fell back keeps the kind it plays.
+            # fell back keeps the kind it plays. When that kind cannot be created the other kind replaces it.
             kind = await round_grpo_kind_of(original_task_obj, config.psql_db) or RoundGrpoKind.AFFINE
             logger.info(
                 f"Replacing the GRPO task of a seeded text round with the {kind.value} GRPO task again "
                 f"(fixed model, latest or pinned build)"
             )
-            new_task = await create_round_grpo_task_of_kind(kind, config)
+            new_task = await create_round_grpo_task_with_fallback(
+                kind,
+                f"Tournament {tournament_id}, round {round_id}: replacement of task {original_task_id}",
+                tournament_id,
+                config,
+            )
         elif is_seeded_text_round_task:
             round_number = next(
                 round_data.round_number

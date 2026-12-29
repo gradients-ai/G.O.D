@@ -142,6 +142,13 @@ class TextWorld:
 
         monkeypatch.setattr(seed_tasks, "create_continuous_sft_task", make_continuous)
         monkeypatch.setattr(task_creator, "create_affine_grpo_task", create_affine_grpo_task)
+        # Round 3 here always draws the Affine task, and the verifiable task has no build to fall back on
+        # (test_round_three_grpo_kind.py covers the draw and the fallback).
+        monkeypatch.setattr(t_cst, "VERIFIABLE_GRPO_ROUND3_SHARE", 0.0)
+        monkeypatch.setattr(
+            task_creator, "create_verifiable_grpo_task", AsyncMock(side_effect=ValueError("no verifiable GRPO build"))
+        )
+        monkeypatch.setattr(task_creator, "get_verifiable_grpo_task_build", AsyncMock(return_value=None))
         monkeypatch.setattr(tournament_sql, "get_tournament", get_tournament)
         monkeypatch.setattr(tournament_sql, "get_training_status_for_task_and_hotkeys", training_status)
         monkeypatch.setattr(tournament_sql, "get_training_status_for_task", all_training_status)

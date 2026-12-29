@@ -40,6 +40,7 @@ Each round is one task. Every miner in the round, and the boss, trains the same 
 Source: [`TEXT_ROUND_PLAN`](../validator/tournament/constants.py).
 
 - Rounds 1 and 2 draw their models from the standard pool, the validator's list of supported language models, within the round's size band, among models that can also be compressed. Round 3 always uses the model named in the table.
+- Round 3's GRPO task is one of two maths tasks, picked per tournament by a seeded coin, about half the time each: the Affine task (Affine's question pool, graded by the math answer reward) or the verifiable maths task (maths questions with gold answers from many public datasets, graded by the verifiable maths reward, where a question with several answers wants all of them in one `\boxed{}`, separated by commas). If one cannot be created, the round plays the other. The task's reward functions and system prompt come with the task, as on any GRPO task.
 - Round 1 advances on its task, ordered by [task score](#scoring). Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners.
 - Only the two best miners on the round-3 GRPO task itself can advance from round 3; of those two, the one with the better average rank over rounds 1-3 advances. A miner with no valid result on the GRPO task cannot advance from round 3, so when no miner has one, nobody does.
 - With fewer miners than slots, all advance.
@@ -205,7 +206,7 @@ Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/
 
 Each model is scored on its own, with no other model or reference in the calculation. A submission may be a LoRA adapter or full weights; an adapter is merged into the task model before it is served. Weights the evaluation cannot load (a tensor of the task model missing or misshaped, or a value that is not finite) give no valid result.
 
-- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, drawn when the task's data is prepared, seeded by the task's id, so the sample is fixed for the task and cannot be known before the task exists; none of them appears in the training data.
+- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from the task's test pool (Affine's active question pool, or the verifiable task's held-out questions), drawn when the task's data is prepared, seeded by the task's id, so the sample is fixed for the task and cannot be known before the task exists; none of them appears in the training data.
 - A completion stops, and scores 0, once the same 48-token sequence has appeared 10 times in its output; occurrences may overlap.
 - Completions not finished within the evaluation time limit score as incorrect.
 - Each other completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].

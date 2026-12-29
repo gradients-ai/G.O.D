@@ -297,9 +297,9 @@ def _check_gold_answers_grade(
     processes: int,
 ) -> None:
     """For the math answer and verifiable maths rewards: the self-test rows' own gold answers as \\boxed{gold} (a list of
-    parts as \\boxed{part1, part2}) must grade 1.0. ValueError when
-    more than GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE of them do not (no gold answer, or one the checker cannot read
-    back): a broken gold column fails every row, while one odd gold answer must not stop the whole evaluation."""
+    parts as \\boxed{part1, part2}: boxed_gold) must grade 1.0. ValueError when more than
+    GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE of them do not (no gold answer, or one the checker cannot read back): a
+    broken gold column fails every row, while one odd gold answer must not stop the whole evaluation."""
     math_rewards = [
         function
         for function in reward_functions

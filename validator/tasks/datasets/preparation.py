@@ -973,21 +973,23 @@ async def prepare_text_task(
                 build_data = await fresh_verifiable_grpo_task_data(task.task_id, keypair, psql_db)
         if build_data is not None:
             task.training_data, task.test_data = build_data.train_url, build_data.test_url
-        rewrite_rows = write_verifiable_rows if _is_given_verifiable_split(task) else None
+        # A verifiable build's rows are rewritten before loading (write_verifiable_rows); passed only then, so every other
+        # task's download is called as before.
+        rewrite = {"rewrite_rows": write_verifiable_rows} if _is_given_verifiable_split(task) else {}
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
             train_ds = await download_and_load_dataset(
                 task.training_data,
                 task.file_format,
                 expected_sha256=build_data.train_sha256 if build_data is not None else None,
-                rewrite_rows=rewrite_rows,
+                **rewrite,
             )
             train_ds = select_continuous_rows(task, train_ds)
             test_ds = await download_and_load_dataset(
                 task.test_data,
                 task.file_format,
                 expected_sha256=build_data.test_sha256 if build_data is not None else None,
-                rewrite_rows=rewrite_rows,
+                **rewrite,
             )
             if _is_given_build_split(task):
                 test_ds = sample_rollout_test_rows(task, test_ds)

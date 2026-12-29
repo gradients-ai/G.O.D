@@ -550,6 +550,7 @@ async def test_the_round_task_hold_is_alerted_once_by_the_creator_only(monkeypat
     seed_alert = AsyncMock()
     monkeypatch.setattr("validator.tournament.seed_tasks.alert_seed_issue", seed_alert)
     monkeypatch.setattr(task_creator, "create_affine_grpo_task", AsyncMock(side_effect=ValueError("too stale")))
+    monkeypatch.setattr(task_creator, "create_verifiable_grpo_task", AsyncMock(side_effect=ValueError("no build")))
 
     with pytest.raises(RuntimeError, match="cannot be created yet"):
         await task_creator.create_text_round_grpo_task("tourn", "tourn_round_003", _config())
