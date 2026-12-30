@@ -98,7 +98,7 @@ CREATED_SLOTS = (
     QuantSourceSlot.BOSS_R2_FREEFORM,
     QuantSourceSlot.BOSS_R3_FIXED,
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
-    QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
+    QuantSourceSlot.BOSS_R2_FIXED,
 )
 SUCCESS = TrainingStatus.SUCCESS.value
 FAILURE = TrainingStatus.FAILURE.value
@@ -449,7 +449,7 @@ class TestSlotTable:
             SeedRole.BOSS_R2_FREEFORM,
             SeedRole.BOSS_R3_FIXED,
             SeedRole.BOSS_CONTINUOUS_FREEFORM,
-            SeedRole.BOSS_CONTINUOUS_FIXED,
+            SeedRole.BOSS_R2_FIXED,
         }
         for role, slot in QUANT_SLOT_BY_SEED_ROLE.items():
             assert QUANT_SLOT_SPECS[slot].quant_seed_role == role
@@ -1233,19 +1233,20 @@ class TestCompressionSeeds:
     async def test_the_round_one_to_three_models_compress_through_the_ordinary_chained_path(self, qw):
         seeds = await qw.create_seeds()
 
-        assert len(qw.created) == 5
+        assert len(qw.created) == 6
         by_task = {task.task_id: (upstream, fmt, boss) for task, upstream, fmt, boss in qw.created}
         for role in (SeedRole.QUANT_R1, SeedRole.QUANT_R2, SeedRole.QUANT_R3):
             upstream, fmt, boss = by_task[seeds[role].task_id]
             spec = next(plan for plan in t_cst.QUANT_ROUND_PLAN if plan.slot == QUANT_SLOT_BY_SEED_ROLE[role])
             assert boss is False and upstream.task_id == qw.text_task(spec.input_role).task_id  # the miner-round budget
             assert fmt == quant_kind_draw.quant_slot_draw(QUANT_TID, QUANT_SLOT_BY_SEED_ROLE[role]).quant_format
-        for role in (SeedRole.BOSS_R2_FREEFORM, SeedRole.BOSS_R3_FIXED):
+        for role in (SeedRole.BOSS_R2_FREEFORM, SeedRole.BOSS_R3_FIXED, SeedRole.BOSS_R2_FIXED):
             upstream, fmt, boss = by_task[seeds[role].task_id]
             assert boss is True
             assert fmt == quant_kind_draw.quant_slot_draw(QUANT_TID, QUANT_SLOT_BY_SEED_ROLE[role]).quant_format
         assert by_task[seeds[SeedRole.BOSS_R2_FREEFORM].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R2).task_id
         assert by_task[seeds[SeedRole.BOSS_R3_FIXED].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R3).task_id
+        assert by_task[seeds[SeedRole.BOSS_R2_FIXED].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R2).task_id
 
     async def test_every_seed_takes_its_drawn_format_and_no_format_repeats_within_a_tournament(self, qw):
         seeds = await qw.create_seeds()
@@ -1258,10 +1259,10 @@ class TestCompressionSeeds:
         named = [fmt for fmt in formats.values() if fmt is not None]
         assert named and len(set(named)) == len(named)
 
-    async def test_the_continuous_seeds_take_the_chunk_index_from_the_text_tasks_chunk_record(self, qw):
+    async def test_the_continuous_seed_takes_the_chunk_index_from_the_text_tasks_chunk_record(self, qw):
         await qw.create_seeds()
 
-        assert len(qw.continuous_calls) == 2
+        assert len(qw.continuous_calls) == 1
         text_task = qw.text_task(SeedRole.TEXT_CONTINUOUS)
         for task, upstream, fmt, train_index, tournament_id in qw.continuous_calls:
             assert upstream is text_task and train_index == CHUNK_INDEX and tournament_id == QUANT_TID
@@ -1445,6 +1446,62 @@ class TestCompressionSeedLifecycle:
 # ------------------------------------------------------------------------------------------------------- release
 
 
+class TestATournamentCreatedBeforeR2Fixed:
+    """A tournament created before BOSS_R2_FIXED replaced BOSS_CONTINUOUS_FIXED keeps its previous seven roles."""
+
+    async def _old_layout(self, qw) -> TournamentSeedTask:
+        await qw.create_seeds()
+        row = qw.quant_seed(SeedRole.BOSS_R2_FIXED)
+        row.role = SeedRole.BOSS_CONTINUOUS_FIXED
+        source = _source(qw, QuantSourceSlot.BOSS_R2_FIXED)
+        source.slot = QuantSourceSlot.BOSS_CONTINUOUS_FIXED
+        return row
+
+    def _quant_roles(self, qw) -> list[SeedRole]:
+        return [r.role for r in qw.env.store.rows if r.tournament_id == QUANT_TID]
+
+    async def test_creation_again_never_adds_the_r2_fixed_role(self, qw):
+        await self._old_layout(qw)
+        created = len(qw.created) + len(qw.continuous_calls)
+
+        seeds = await qw.create_seeds()
+
+        assert set(seeds) == set(seed_tasks.PREVIOUS_SEED_CREATION_ORDER)
+        assert SeedRole.BOSS_R2_FIXED not in self._quant_roles(qw)
+        assert len(qw.created) + len(qw.continuous_calls) == created
+
+    async def test_the_retry_never_adds_the_r2_fixed_role(self, qw):
+        await self._old_layout(qw)
+        created = len(qw.created) + len(qw.continuous_calls)
+
+        await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
+
+        assert SeedRole.BOSS_R2_FIXED not in self._quant_roles(qw)
+        assert len(qw.created) + len(qw.continuous_calls) == created
+
+    async def test_the_retry_redraws_a_missing_continuous_fixed_role_on_the_continuous_model(self, qw):
+        old = await self._old_layout(qw)
+        qw.env.tasks[old.task_id].status = TaskStatus.PREP_TASK_FAILURE
+        old.status = SeedStatus.REPLACED
+        continuous_calls = len(qw.continuous_calls)
+
+        await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
+
+        new = qw.quant_seed(SeedRole.BOSS_CONTINUOUS_FIXED)
+        assert new.attempt == old.attempt + 1 and new.task_id != old.task_id
+        assert SeedRole.BOSS_R2_FIXED not in self._quant_roles(qw)
+        assert len(qw.continuous_calls) == continuous_calls + 1
+        draw = quant_kind_draw.quant_slot_draw(QUANT_TID, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+        assert qw.continuous_calls[-1][2] == draw.quant_format
+
+    def test_the_creation_order_follows_the_rows_held(self):
+        previous = set(seed_tasks.PREVIOUS_SEED_CREATION_ORDER)
+        assert seed_tasks.seed_creation_order(TournamentType.QUANT) == seed_tasks.SEED_CREATION_ORDER
+        assert seed_tasks.seed_creation_order(TournamentType.QUANT, previous) == seed_tasks.PREVIOUS_SEED_CREATION_ORDER
+        both = previous | {SeedRole.BOSS_R2_FIXED}
+        assert seed_tasks.seed_creation_order(TournamentType.QUANT, both) == seed_tasks.SEED_CREATION_ORDER
+
+
 class TestRelease:
     async def release(self, qw, task):
         await orchestrator._release_chained_task(task, qw.config)
@@ -1624,7 +1681,7 @@ class TestReleaseLeavesACalibrationSource:
 class TestReleaseOfTheContinuousCompressions:
     async def test_the_continuous_task_takes_the_text_tasks_prepped_split_and_is_released_on_the_models_repo(self, qw):
         await qw.create_seeds()
-        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FIXED)
+        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FREEFORM)
         text_task = qw.text_task(SeedRole.TEXT_CONTINUOUS)
         ds_before = task.ds
         raw = qw.land(SeedRole.TEXT_CONTINUOUS)
@@ -1654,7 +1711,7 @@ class TestReleaseOfTheContinuousCompressions:
 
     async def test_a_continuous_task_on_the_fallback_base_carves_its_chunk_when_the_text_task_held_no_rows_out(self, qw):
         await qw.create_seeds()
-        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FIXED)
+        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FREEFORM)
         text_task = qw.text_task(SeedRole.TEXT_CONTINUOUS)
         text_task.calibration_data = None  # never prepped: the base the task falls back on never trained on the chunk
         qw.training[str(text_task.task_id)] = FAILURE
@@ -1892,7 +1949,7 @@ class TestFailedOrMissingSource:
 
     async def test_the_continuous_fallback_uses_the_lineage_seed_model_when_the_carried_base_is_an_adapter(self, qw):
         await qw.create_seeds()
-        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FIXED)
+        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FREEFORM)
         text_task = qw.text_task(SeedRole.TEXT_CONTINUOUS)
         qw.training[str(text_task.task_id)] = FAILURE
         qw.text_rows[SeedRole.TEXT_CONTINUOUS].status = SeedStatus.TRAINED
@@ -1903,12 +1960,12 @@ class TestFailedOrMissingSource:
         await orchestrator._release_chained_task(task, qw.config)
 
         assert task.model_id == seed_model and seed_model == "Qwen/Qwen3-8B-Base"
-        source = _source(qw, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+        source = _source(qw, QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM)
         assert (source.source_model_repo, source.source_is_fallback) == (seed_model, True)
 
     async def test_the_continuous_fallback_prefers_the_base_when_it_is_a_full_model(self, qw):
         await qw.create_seeds()
-        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FIXED)
+        task = qw.quant_task(SeedRole.BOSS_CONTINUOUS_FREEFORM)
         text_task = qw.text_task(SeedRole.TEXT_CONTINUOUS)
         qw.training[str(text_task.task_id)] = FAILURE
         qw.text_rows[SeedRole.TEXT_CONTINUOUS].status = SeedStatus.TRAINED
