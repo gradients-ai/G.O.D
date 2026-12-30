@@ -155,7 +155,9 @@ class TestRefitSlotDraw:
                 fitting = _without(quant_slot_draw(tid, slot).kind)
                 assert refit_slot_draw(tid, slot, fitting) == refit_slot_draw(tid, slot, set(fitting))
 
-    def test_the_affine_slot_never_takes_an_excluded_kind(self):
+    def test_the_affine_slot_never_takes_an_excluded_kind(self, monkeypatch):
+        # Nothing is excluded today (AFFINE_QUANT_EXCLUDED_KINDS is empty): the rule is held with GGUF put back in it.
+        monkeypatch.setattr(t_cst, "AFFINE_QUANT_EXCLUDED_KINDS", frozenset({QuantKind.GGUF}))
         seen = 0
         for tid in TIDS:
             slot = affine_slot(tid)
@@ -168,6 +170,16 @@ class TestRefitSlotDraw:
             assert refit.kind == QuantKind.FREE
             assert refit_slot_draw(tid, slot, {QuantKind.GGUF}) is None
         assert seen
+
+    def test_with_nothing_excluded_the_affine_slot_can_be_refit_to_gguf(self):
+        refits = []
+        for tid in TIDS:
+            slot = affine_slot(tid)
+            if quant_slot_draw(tid, slot).kind in (QuantKind.GGUF, QuantKind.FREE):
+                continue
+            refits.append(refit_slot_draw(tid, slot, {QuantKind.GGUF, QuantKind.FREE}).kind)
+        # A GGUF option of the drawn width, or of a width no other slot drew, is taken before free.
+        assert QuantKind.GGUF in refits
 
     def test_no_fitting_kind_gives_none(self):
         for slot in SLOTS:
