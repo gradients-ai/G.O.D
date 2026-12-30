@@ -44,6 +44,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `quant_loss.py` | Test loss from prompt logprobs, the eval-set fingerprint and the kernel check. No torch or vLLM. |
 | `quant_gguf.py` | GGUF tasks: the GGUF header reader, the port of llama.cpp's tensor type rule, and the exact layout check of an uploaded `.gguf` file, from its header. |
 | `quant_llamacpp.py` | GGUF tasks: downloads and re-checks the file in the evaluator, and scores it from llama.cpp's logits on the GPU. |
+| `quant_gguf_decode.py` | GGUF uploads graded in vLLM: dequantises the checked file with gguf-py and undoes `convert_hf_to_gguf`'s renames and transforms, back to the input model's tensors in a bf16 model dir. |
 | `quant_mlx.py` | MLX tasks: the exact layout check of an MLX checkpoint (tensors and `config.json`), from headers. |
 | `quant_mlx_decode.py` | MLX tasks: unpacks and dequantises an MLX checkpoint to a bf16 model dir, which the evaluator scores in vLLM. |
 | `quant_structure.py` | Fixed-track structural pre-check from hub metadata, before any GPU is used. |

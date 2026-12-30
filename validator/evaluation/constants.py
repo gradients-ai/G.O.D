@@ -322,6 +322,9 @@ QUANT_GGUF_HEADER_READ_TIMEOUT_SECONDS = 30
 QUANT_GGUF_UPLOAD_BYTES_HEADROOM = 1.05
 QUANT_GGUF_UPLOAD_BYTES_SLACK = 64 << 20
 QUANT_GGUF_TRAILING_BYTES = 4096
+# A GGUF upload decoded to bf16 for grading in vLLM (quant_gguf_decode.py, Affine tasks) is written in shards of at most
+# this many bytes.
+QUANT_GGUF_DECODED_SHARD_BYTES = 4 << 30
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
 QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {

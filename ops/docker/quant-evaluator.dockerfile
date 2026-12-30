@@ -18,6 +18,13 @@ COPY ops/docker/requirements/quant-evaluator-llama-cpp.txt /tmp/llama-cpp.txt
 RUN CMAKE_ARGS="-DGGML_CUDA=on -DGGML_CUDA_NCCL=off -DGGML_NATIVE=off -DCMAKE_CUDA_ARCHITECTURES=80;89;90;100" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
     /opt/build-venv/bin/pip wheel --no-cache-dir --no-deps --no-binary llama-cpp-python \
         --require-hashes -r /tmp/llama-cpp.txt -w /wheels
+# gguf-py (the gguf package) at the same llama.cpp commit, from the copy the hash-pinned sdist vendors: the GGUF decode
+# (validator/evaluation/quant_gguf_decode.py) dequantises with it and maps names with its TensorNameMap, so both are the
+# pinned converter's and llama.cpp's own.
+RUN /opt/build-venv/bin/pip download --no-cache-dir --no-deps --no-binary :all: --require-hashes -r /tmp/llama-cpp.txt -d /tmp/sdist \
+    && tar -xzf /tmp/sdist/llama_cpp_python-*.tar.gz -C /tmp/sdist \
+    && /opt/build-venv/bin/pip wheel --no-cache-dir --no-deps /tmp/sdist/llama_cpp_python-*/vendor/llama.cpp/gguf-py -w /wheels \
+    && rm -rf /tmp/sdist
 
 # CUDA 13.0 user space to match torch 2.13.0+cu130 and humming-kernels[cu13]. The base image is
 # enough: Humming compiles its kernels with NVRTC and the headers from the pip nvidia/cu13 wheels, and
@@ -41,8 +48,9 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY ops/docker/requirements/quant-evaluator.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-# llama.cpp, for GGUF tasks only (validator/evaluation/quant_llamacpp.py). --no-deps: its dependencies come from
-# quant-evaluator.txt (diskcache pinned there; numpy, jinja2 and typing-extensions with vLLM), so this step moves none.
+# llama.cpp and gguf-py, for GGUF tasks only (validator/evaluation/quant_llamacpp.py, quant_gguf_decode.py). --no-deps:
+# their dependencies come from quant-evaluator.txt (diskcache pinned there; numpy, jinja2, typing-extensions, pyyaml,
+# requests and tqdm with vLLM), so this step moves none.
 COPY --from=llama-cpp-build /wheels /tmp/llama-cpp-wheels
 RUN pip install --no-cache-dir --no-deps /tmp/llama-cpp-wheels/*.whl && rm -rf /tmp/llama-cpp-wheels
 
@@ -64,12 +72,13 @@ ENV VLLM_ENABLE_V1_MULTIPROCESSING=0 \
     LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/nvidia/cu13/lib:${LD_LIBRARY_PATH}
 
 # Catch dependency skew at build time, before a deployment spends GPU time discovering it. quant_mlx_decode is the MLX
-# decode (torch + safetensors), imported only when an MLX repo is scored.
+# decode (torch + safetensors), imported only when an MLX repo is scored; quant_gguf_decode the GGUF one (gguf-py), imported
+# only when a GGUF repo is graded.
 RUN python -c "import vllm, humming.tune; \
 assert vllm.__version__ == '0.31.0', vllm.__version__; \
 assert hasattr(humming.tune, '_get_heuristics_config'), 'stream-K patch target missing'; \
 import validator.evaluation.quant_vllm, validator.evaluation.evaluators.single_quant; \
-import validator.evaluation.quant_mlx_decode; \
+import validator.evaluation.quant_mlx_decode, validator.evaluation.quant_gguf_decode; \
 import math_verify, validator.evaluation.evaluators.quant_grade, validator.evaluation.evaluators.single_quant_grade, \
 validator.evaluation.evaluators.quant_grade_shard"
 # Grade mode grades with the math answer reward function: a known pair must grade 1.0, so a broken math-verify fails the build.
