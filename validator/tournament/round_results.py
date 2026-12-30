@@ -2259,7 +2259,8 @@ async def _small_tournament_standings(
             if is_recent_round:
                 recent_round_rank += rank
                 recent_round_matches += 1
-                recent_round_attended += hotkey in positions
+                # A compression scored fail (loss inf) ranks but is no result: it takes no advancement slot.
+                recent_round_attended += hotkey in positions and math.isfinite(losses[hotkey])
         standings[hotkey] = GroupMatchStanding(
             hotkey=hotkey,
             total_rank=total_rank,

@@ -53,7 +53,7 @@ Round 1 is [mixed precision](#mixed-precision) with a drawn budget. Round 2 draw
 <details>
 <summary>Ranking details</summary>
 
-- A [scored fail](#scored-fail-or-infrastructure-error) counts as played and ranks last on that task. It still counts as a result in that round, so it can take an advance slot left after every valid entry.
+- A [scored fail](#scored-fail-or-infrastructure-error) counts as played and ranks last on that task. It is not a valid result, so a miner whose only result in a round is a scored fail does not advance from that round.
 - A miner missing a result in any round sorts below every miner with a result in all rounds.
 - Ties on average rank are broken as in [Advancing](miner.md#advancing).
 - If the text boss produced no usable model (its run failed, or its output is not a full model), the task uses that text task's base model.

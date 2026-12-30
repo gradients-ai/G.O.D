@@ -361,7 +361,8 @@ class GroupMatchStanding(BaseModel):
     # Average rank on the most recent round's task(s) within the cohort (R3 viability, and the tiebreak after summed
     # gap). 0 when not tracked.
     recent_round_rank: float = 0.0
-    # Matches of the most recent round that were scored, and how many of them this competitor has a valid result on.
+    # Matches of the most recent round that were scored, and how many of them this competitor has a valid (finite) result
+    # on; a compression scored fail is not one.
     recent_round_matches: int = 0
     recent_round_attended: int = 0
     # Whether any task of the most recent round has a result from anyone (the boss and non-cohort entries included).

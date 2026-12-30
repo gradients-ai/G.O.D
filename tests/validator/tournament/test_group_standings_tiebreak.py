@@ -258,10 +258,22 @@ async def test_a_latest_round_scored_only_for_others_still_filters(wire):
 
 
 @pytest.mark.asyncio
-async def test_a_compression_scored_fail_counts_as_a_result_for_slots(wire):
-    # F's scored fail (adjusted_loss inf) ranks last but is a result, so F keeps a slot; Z has none and takes none.
+async def test_a_compression_scored_fail_takes_no_slot(wire):
+    # F's scored fail (adjusted_loss inf) ranks it, ahead of Z with nothing, but it is no result: neither takes a slot.
     wire([[_result("A", 1.0), _result("F", INF)]])
+    cohort = {"A", "F", "Z"}
 
-    slots = await rr._quant_ordered_hotkeys(_tasks(1), psql_db=None, cohort={"A", "F", "Z"}, slots_only=True)
+    ranked = await rr._quant_ordered_hotkeys(_tasks(1), psql_db=None, cohort=cohort)
+    slots = await rr._quant_ordered_hotkeys(_tasks(1), psql_db=None, cohort=cohort, slots_only=True)
 
-    assert slots == ["A", "F"]
+    assert ranked == ["A", "F", "Z"]
+    assert slots == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_a_scored_fail_on_one_task_of_the_round_keeps_the_slot_of_a_valid_result(wire):
+    wire([[_result("A", 1.0), _result("F", INF)], [_result("F", 1.0), _result("A", 2.0)]])
+
+    slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort={"A", "F"}, slots_only=True)
+
+    assert sorted(slots) == ["A", "F"]
