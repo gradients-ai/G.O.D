@@ -165,10 +165,10 @@ async def refit_chained_task(task: AnyQuantRawTask, model_id: str, config: Confi
     try:
         if await quant_shapes.check_quant_kind_fit(model_id, kind) is None:
             return task
+        draw = await slot_draw_for_model(source.quant_tournament_id, source.slot, model_id, raise_unavailable=True)
     except quant_shapes.QuantConfigUnavailable as e:
         logger.warning(f"Quant task {task.task_id}: keeps its kind {kind.value} on {model_id} unchecked ({e})")
         return task
-    draw = await slot_draw_for_model(source.quant_tournament_id, source.slot, model_id)
     return await change_quant_task_kind(
         config,
         task,

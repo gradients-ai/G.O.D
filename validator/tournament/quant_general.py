@@ -38,8 +38,8 @@ from validator.tournament.quant_kind_draw import quant_slot_draw
 
 logger = get_logger(__name__)
 
-# Extra model checks for the kind a general slot drew, applied after the quant shape check (e.g.
-# GGUF takes only the architectures its layout check knows).
+# Extra model checks for the kind a general slot drew, applied after the quant shape check (e.g. GGUF takes only the
+# architectures its layout check knows).
 KIND_MODEL_FILTERS: dict[QuantKind, Callable[[AsyncGenerator[str, None]], AsyncGenerator[str, None]]] = {
     QuantKind.MLX: filter_mlx_supported,
     QuantKind.GGUF: filter_gguf_supported,

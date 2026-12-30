@@ -529,6 +529,39 @@ class TestRelease:
         assert checks and rw.stored(task).status == TaskStatus.PENDING
         _assert_kind(rw.stored(task), _refit(QuantSourceSlot.R1, rw.fits[upstream.model_id]))
 
+    async def test_a_config_lost_between_the_two_checks_keeps_the_tasks_kind(self, rw, monkeypatch):
+        """The task's kind is found not to fit, then the config cannot be read for the slot's other kinds: nothing is known
+        about them, so the task keeps its kind rather than taking the drawn one unchecked."""
+        task = await rw.create_round_task(1)
+        rw.land(SeedRole.TEXT_R1)
+        drawn = quant_slot_draw(QUANT_TID, QuantSourceSlot.R1)
+        other = next(iter(_other_track(drawn.kind)))
+        option = next(k for k in t_cst.QUANT_DRAW_KINDS if k.kind == other).options[0]
+        moved = await scheduler.change_quant_task_kind(
+            rw.config,
+            rw.stored(task),
+            TaskType.QUANTFREEFORMTASK if other == QuantKind.FREE else TaskType.QUANTFIXEDTASK,
+            quant_format=option.quant_format,
+            tournament_id=QUANT_TID,
+        )
+        rw.env.tasks[UUID(str(task.task_id))] = moved
+        calls = []
+
+        async def check(model_id, kind, token=None):
+            calls.append(kind)
+            if len(calls) == 1:
+                return f"{kind.value} cannot use {model_id}"
+            raise quant_shapes.QuantConfigUnavailable(f"could not read config.json of {model_id}: 503")
+
+        monkeypatch.setattr(quant_shapes, "check_quant_kind_fit", check)
+
+        await orchestrator._release_chained_task(moved, rw.config)
+
+        stored = rw.stored(task)
+        assert len(calls) == 2 and stored.status == TaskStatus.PENDING
+        assert stored.task_type == moved.task_type
+        assert getattr(stored, "quant_spec", None) == getattr(moved, "quant_spec", None)
+
     async def test_an_unreadable_config_at_release_keeps_the_kind_unchecked(self, rw, monkeypatch):
         task = await rw.create_round_task(1)
         raw = rw.land(SeedRole.TEXT_R1)

@@ -291,7 +291,7 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
         if model_id == "org/gone":
             raise OSError("404")
         path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
-        path.write_text(json.dumps(configs[model_id]))
+        path.write_text("{not json" if model_id == "org/not-json" else json.dumps(configs[model_id]))
         return str(path)
 
     monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
@@ -303,7 +303,7 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
         await quant_shapes.check_quant_kind_fit("org/gone", QuantKind.FIXED)
     assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.MLX) is None
     # A malformed config (a miner's winner repo can be the model) is a reason, never raised: no repo could pass on it.
-    for model_id in ("org/null-kv", "org/list"):
+    for model_id in ("org/null-kv", "org/list", "org/not-json"):
         assert "malformed" in await quant_shapes.check_quant_kind_fit(model_id, QuantKind.FIXED)
     # Zero heads with an explicit head_dim is never divided by: the shapes still fit.
     assert await quant_shapes.check_quant_kind_fit("org/no-heads", QuantKind.FIXED) is None

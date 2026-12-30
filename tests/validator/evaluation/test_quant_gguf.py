@@ -1284,15 +1284,13 @@ class TestQwen35:
         with pytest.raises(ValueError, match=match):
             expected_gguf_base(config, 1)
 
-    def test_integral_float_rope_sections_are_the_same_counts(self) -> None:
-        config, metadata, tensors = _qwen35_file()
+    def test_rope_sections_that_are_not_ints_are_unsupported(self) -> None:
+        """The converter types the array by its first value: float sections give a FLOAT32 array (or no file at all, once
+        padded with an int 0), which llama.cpp's qwen35 does not load. The base takes another kind."""
+        config = _config(AFFINE)
         rope = dict(config["rope_parameters"])
-        as_floats = [float(value) for value in rope["mrope_section"]]
-        floats = {**config, "rope_parameters": {**rope, "mrope_section": as_floats}}
-
-        assert expected_gguf_base(floats, 1).stated_arrays["rope.dimension_sections"] == [11, 11, 10, 0]
-        assert _converted_failure(floats, metadata, tensors) is None
-        for wrong in ([11.5, 11, 10], [float("nan"), 11, 10], [True, 11, 10]):
+        assert expected_gguf_base(config, 1).stated_arrays["rope.dimension_sections"] == [11, 11, 10, 0]
+        for wrong in ([11.0, 11.0, 10.0], [11.5, 11, 10], [float("nan"), 11, 10], [True, 11, 10]):
             with pytest.raises(ValueError, match="mrope_section"):
                 expected_gguf_base({**config, "rope_parameters": {**rope, "mrope_section": wrong}}, 1)
 

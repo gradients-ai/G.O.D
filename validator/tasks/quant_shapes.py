@@ -252,10 +252,14 @@ async def check_quant_kind_fit(model_id: str, kind: QuantKind, token: str | None
     """Why a task of this kind cannot use the model (quant_kind_supported), else None. For a compression task chained on a
     text task, whose model is drawn from the whole text band: a reason makes the slot take another kind that the model fits
     (quant_kind_draw.slot_draw_for_model). A config.json that cannot be downloaded raises QuantConfigUnavailable (nothing
-    is known, and it is not a fit); one that is malformed (not a dict, or shapes the check cannot read) gives a reason: no
-    repo could pass on it."""
+    is known, and it is not a fit); one that is malformed (not JSON, not a dict, or shapes the check cannot read) gives a
+    reason: no repo could pass on it."""
     try:
         config = await _download_config(model_id, token)
+    except json.JSONDecodeError as e:
+        reason = f"malformed {QUANT_MODEL_CONFIG_FILENAME} ({type(e).__name__}: {e})"
+        logger.info(f"A {kind.value} compression task cannot use {model_id}: {reason}")
+        return reason
     except Exception as e:
         raise QuantConfigUnavailable(f"could not read {QUANT_MODEL_CONFIG_FILENAME} of {model_id}: {e}") from e
     try:

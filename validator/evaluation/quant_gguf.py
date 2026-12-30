@@ -791,11 +791,6 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _is_integral(value: object) -> bool:
-    """An int, or a float with an integer value (11.0); never a bool, nan or inf."""
-    return _is_number(value) and math.isfinite(value) and int(value) == value
-
-
 def _rope_parameters(base_config: dict) -> dict:
     """The converter's rope_parameters (TextModel.__init__): rope_scaling with the top-level rope keys mirrored in."""
     rope_scaling = base_config.get("rope_scaling")
@@ -945,8 +940,10 @@ def _qwen35_layout(base_config: dict, n_embd: int, n_head: int, n_layer: int) ->
     if not _is_number(rotary) or not 0 < rotary <= 1 or not _is_number(theta):
         raise ValueError("config.json rope_parameters lacks a rope_theta or a partial_rotary_factor in (0, 1]")
     sections = rope.get("mrope_section", list(QWEN35_DEFAULT_ROPE_SECTIONS))
-    # A section is a count of rotary dimensions: an integral float (11.0) is that count, which llama.cpp reads as INT32.
-    if not isinstance(sections, list) or not all(_is_integral(value) for value in sections) or len(sections) > 4:
+    # Ints only: the converter types the array by its first value, so float sections give a FLOAT32 array (or, padded with
+    # int 0, no file), which llama.cpp's qwen35 refuses to load.
+    sections_are_ints = isinstance(sections, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in sections)
+    if not sections_are_ints or len(sections) > 4:
         raise ValueError(f"config.json mrope_section is {sections!r}")
     nextn_layers = base_config.get("mtp_num_hidden_layers", 0)
     if not isinstance(nextn_layers, int) or isinstance(nextn_layers, bool) or nextn_layers < 0:

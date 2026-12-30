@@ -219,15 +219,17 @@ def _describe(draw: QuantSlotDraw) -> str:
     return draw.kind.value if draw.quant_format is None else f"{draw.kind.value} {draw.quant_format.value}"
 
 
-async def slot_draw_for_model(tournament_id: str, slot: QuantSourceSlot, model_id: str) -> QuantSlotDraw:
+async def slot_draw_for_model(
+    tournament_id: str, slot: QuantSourceSlot, model_id: str, *, raise_unavailable: bool = False
+) -> QuantSlotDraw:
     """The draw a slot linked to a text task takes on that task's model (model_id, the text task's base: the text boss's
     output has its architecture). The drawn one when its kind can use the model (quant_shapes.check_quant_kind_fit);
     else refit_slot_draw over the kinds that can, logged. When none can, the drawn one, logged as an error: the task is
     still created and released on the model, as before kinds were re-decided.
 
     When the model's config.json cannot be downloaded (quant_shapes.QuantConfigUnavailable) the fit is unknown, never taken
-    as a fit: the drawn one, logged as unchecked. A held task is checked again when it is released
-    (quant_sources.refit_chained_task)."""
+    as a fit: the drawn one, logged as unchecked (with raise_unavailable, the error is raised instead). A held task is
+    checked again when it is released (quant_sources.refit_chained_task)."""
     drawn = quant_slot_draw(tournament_id, slot)
     try:
         reason = await quant_shapes.check_quant_kind_fit(model_id, drawn.kind)
@@ -239,6 +241,8 @@ async def slot_draw_for_model(tournament_id: str, slot: QuantSourceSlot, model_i
             if draw_kind.kind != drawn.kind and await quant_shapes.check_quant_kind_fit(model_id, draw_kind.kind) is None
         ]
     except quant_shapes.QuantConfigUnavailable as e:
+        if raise_unavailable:
+            raise
         logger.warning(
             f"Tournament {tournament_id}: slot {slot.value} keeps {_describe(drawn)} on the text model {model_id} unchecked "
             f"({e}); the kind is checked again at release"
