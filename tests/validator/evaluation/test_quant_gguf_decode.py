@@ -492,6 +492,25 @@ class TestWhatDoesNotDecode:
         with pytest.raises(GgufDecodeInvalid, match="blk.1.ssm_a holds a value that is not negative"):
             decode(path, checkpoint, QWEN35, tmp_path / "decoded")
 
+    def test_a_value_that_is_not_finite_is_the_files_fault(self, tmp_path):
+        checkpoint = hf_checkpoint(LLAMA)
+        converted = convert(checkpoint, LLAMA)
+        converted["blk.1.ffn_up.weight"] = converted["blk.1.ffn_up.weight"].clone()
+        converted["blk.1.ffn_up.weight"][0, 0] = float("nan")
+        path = self._write(tmp_path, converted)
+
+        with pytest.raises(GgufDecodeInvalid, match="blk.1.ffn_up.weight decodes to a value that is not finite"):
+            decode(path, checkpoint, LLAMA, tmp_path / "decoded")
+
+    def test_a_tied_input_model_with_a_stored_head_is_the_files_fault(self, tmp_path):
+        config = {**QWEN3, "tie_word_embeddings": True}
+        checkpoint = hf_checkpoint({**config, "tie_word_embeddings": False})
+        checkpoint["lm_head.weight"] = checkpoint["model.embed_tokens.weight"].clone()
+        path = write_gguf(tmp_path / "model.gguf", convert(checkpoint, config), Q.BF16, "qwen3")
+
+        with pytest.raises(GgufDecodeInvalid, match="output.weight is stored, but the input model ties it"):
+            decode(path, checkpoint, config, tmp_path / "decoded")
+
     def test_the_decode_failure_is_a_gguf_submission_failure(self):
         assert issubclass(GgufDecodeInvalid, GgufSubmissionInvalid)
 

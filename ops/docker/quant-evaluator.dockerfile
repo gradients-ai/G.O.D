@@ -78,7 +78,8 @@ RUN python -c "import vllm, humming.tune; \
 assert vllm.__version__ == '0.31.0', vllm.__version__; \
 assert hasattr(humming.tune, '_get_heuristics_config'), 'stream-K patch target missing'; \
 import validator.evaluation.quant_vllm, validator.evaluation.evaluators.single_quant; \
-import validator.evaluation.quant_mlx_decode, validator.evaluation.quant_gguf_decode; \
+import validator.evaluation.quant_mlx_decode, validator.evaluation.quant_gguf_decode, gguf; \
+assert hasattr(gguf.MODEL_ARCH, 'QWEN35'), 'gguf-py lacks qwen35'; \
 import math_verify, validator.evaluation.evaluators.quant_grade, validator.evaluation.evaluators.single_quant_grade, \
 validator.evaluation.evaluators.quant_grade_shard"
 # Grade mode grades with the math answer reward function: a known pair must grade 1.0, so a broken math-verify fails the build.

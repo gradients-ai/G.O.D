@@ -26,7 +26,7 @@ def _string(value: str) -> bytes:
 
 
 def _value(value) -> bytes:
-    """A metadata value with its type tag: bool, int (u32), float (f32), str, or a list of bool / str / int."""
+    """A metadata value with its type tag: bool, int (u32), float (f32), str, or a list of bool / float / str / int."""
     if isinstance(value, bool):
         return struct.pack("<I?", BOOL, value)
     if isinstance(value, int):
@@ -37,6 +37,8 @@ def _value(value) -> bytes:
         return struct.pack("<I", STRING) + _string(value)
     if value and isinstance(value[0], bool):
         return struct.pack("<IIQ", ARRAY, BOOL, len(value)) + b"".join(struct.pack("<?", item) for item in value)
+    if value and isinstance(value[0], float):
+        return struct.pack("<IIQ", ARRAY, F32, len(value)) + b"".join(struct.pack("<f", item) for item in value)
     if value and isinstance(value[0], str):
         return struct.pack("<IIQ", ARRAY, STRING, len(value)) + b"".join(_string(item) for item in value)
     return struct.pack("<IIQ", ARRAY, I32, len(value)) + b"".join(struct.pack("<i", item) for item in value)

@@ -255,6 +255,9 @@ def decode_plan(header: GgufHeader, base: TensorSet, base_config: dict) -> list[
         if gguf_name is None and not (_is_lm_head(name) and tied):
             continue
         fields = _transforms(name, architecture, base_config)
+        if _is_lm_head(name) and tied and OUTPUT_WEIGHT in present:
+            problems.append(f"{OUTPUT_WEIGHT} is stored, but the input model ties it to {TOKEN_EMBD}")
+            continue
         if gguf_name in present:
             plans.append(TensorPlan(name=name, shape=shape, source=gguf_name, **fields))
             continue
@@ -375,6 +378,8 @@ def decode_tensor(plan: TensorPlan, source: torch.Tensor) -> torch.Tensor:
     if _numel(list(values.shape)) != _numel(plan.shape):
         raise GgufDecodeInvalid(f"structural: {plan.source} does not hold the input model's {plan.name} {plan.shape}")
     values = values.reshape(plan.shape).to(torch.bfloat16).contiguous()
+    if not bool(torch.isfinite(values).all()):
+        raise GgufDecodeInvalid(f"structural: {plan.source} decodes to a value that is not finite in {plan.name}")
     return values.clone() if values.untyped_storage().data_ptr() == source.untyped_storage().data_ptr() else values
 
 

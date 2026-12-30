@@ -85,6 +85,8 @@ _SCALAR_FORMATS: dict[int, str] = {
     12: "<d",
 }
 _STRING_TYPE = 8
+_INT32_TYPE = 5
+_BOOL_TYPE = 7
 _ARRAY_TYPE = 9
 
 # ggml tensor types (ggml.h): id -> (name, values per block, bytes per block). Only these may appear in an upload.
@@ -426,12 +428,14 @@ class GgufTensor(BaseModel):
 class GgufHeader(BaseModel):
     """A GGUF file's header: metadata, tensor list and where the tensor data starts. Arrays are kept as their lengths
     (array_lengths): the tokenizer's are megabytes. Numeric arrays of at most QUANT_GGUF_MAX_KEPT_ARRAY_VALUES values
-    also keep their values (array_values). The token list is read once while parsing, for duplicates."""
+    also keep their values (array_values); every array keeps its element type (array_types). The token list is read
+    once while parsing, for duplicates."""
 
     version: int
     metadata: dict[str, int | float | bool | str]
     array_lengths: dict[str, int]
     array_values: dict[str, list[int | float | bool]] = {}
+    array_types: dict[str, int] = {}
     tensors: list[GgufTensor]
     data_start: int
 
@@ -502,6 +506,7 @@ def _read_value(reader: _Reader, value_type: int, key: str, header: GgufHeader) 
         else:
             raise GgufFormatError(f"{key} is an array of unsupported type {element_type}")
         header.array_lengths[key] = length
+        header.array_types[key] = element_type
     else:
         raise GgufFormatError(f"{key} has unsupported value type {value_type}")
 
@@ -518,7 +523,7 @@ def parse_gguf_header(read: Callable[[int], bytes], max_bytes: int = vcst.QUANT_
     n_tensors, n_kv = reader.unpack("<Q"), reader.unpack("<Q")
     if n_tensors > vcst.QUANT_GGUF_MAX_TENSORS or n_kv > vcst.QUANT_GGUF_MAX_METADATA_KEYS:
         raise GgufFormatError(f"{n_tensors} tensors and {n_kv} metadata keys are over the caps")
-    header = GgufHeader(version=version, metadata={}, array_lengths={}, array_values={}, tensors=[], data_start=0)
+    header = GgufHeader(version=version, metadata={}, array_lengths={}, array_values={}, array_types={}, tensors=[], data_start=0)
     for _ in range(n_kv):
         key = reader.string()
         if key in header.metadata or key in header.array_lengths:
@@ -1120,6 +1125,10 @@ def _array_failure(header: GgufHeader, base: GgufBase, name: str) -> str | None:
         if name == QWEN35_RECURRENT_LAYERS:
             expected = expected + [False] * (_block_count(header, base) - base.n_layer)
         expected_length = len(expected)
+        expected_type = _BOOL_TYPE if all(isinstance(value, bool) for value in expected) else _INT32_TYPE
+        if header.array_types.get(key) != expected_type:
+            stated_type = header.array_types.get(key)
+            return f"{key} is an array of type {stated_type}, a conversion of the input model writes {expected_type}"
         if length == expected_length and header.array_values.get(key) != expected:
             stated = str(header.array_values.get(key))[:80]
             return f"{key} is {stated}, a conversion of the input model writes {str(expected)[:80]}"

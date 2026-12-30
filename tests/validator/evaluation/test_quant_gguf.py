@@ -1176,6 +1176,24 @@ class TestQwen35:
         # Left out, llama.cpp derives the same pattern from full_attention_interval.
         assert _converted_failure(config, _without(metadata, "qwen35.attention.recurrent_layers"), tensors) is None
 
+    def test_the_recurrent_layer_pattern_is_held_to_its_element_type(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+        as_ints = [int(value) for value in metadata["qwen35.attention.recurrent_layers"]]
+
+        failure = _converted_failure(config, {**metadata, "qwen35.attention.recurrent_layers": as_ints}, tensors)
+
+        assert failure is not None
+        assert "qwen35.attention.recurrent_layers is an array of type 5, a conversion of the input model writes 7" in failure
+
+    def test_the_rope_sections_are_held_to_their_element_type(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+        as_floats = [float(value) for value in metadata["qwen35.rope.dimension_sections"]]
+
+        failure = _converted_failure(config, {**metadata, "qwen35.rope.dimension_sections": as_floats}, tensors)
+
+        assert failure is not None
+        assert "qwen35.rope.dimension_sections is an array of type 6, a conversion of the input model writes 5" in failure
+
     def test_the_rope_sections_are_held_by_value(self) -> None:
         config, metadata, tensors = _qwen35_file()
 
