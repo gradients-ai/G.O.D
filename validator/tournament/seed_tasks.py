@@ -4,11 +4,13 @@ See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_
 text_r2 and text_r3 and the continuous-SFT task. Rounds 1 and 2 play text_r1 and text_r2; the boss round plays text_r3 and
 the continuous task. The text boss trains them upfront: their models are what the compression tournament compresses.
 Round 3's GRPO task is not a seed (the round creates it and the boss trains it there with the miners: task_creator). A
-quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (on the text boss's text_r1, text_r2
-and text_r3 models) and the four boss-round compressions (one of the R2 model, one of the R3 model, two of the continuous
-model). Each one's kind (free, fixed, mixed precision or MLX) is drawn per tournament (quant_kind_draw.py). A quant seed is a new
-chained quant task on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has
-landed, then prepped. It is not trained until its round attaches it (the orchestrator holds it while
+quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (on the text boss's text_r1 and text_r2
+models, and round 3's self-contained Affine task on Affine-I-9B) and the four boss-round compressions (one of the R2 model,
+one of the R3 model, two of the continuous model). Each one's kind (free, fixed, mixed precision or MLX) is drawn per
+tournament (quant_kind_draw.py). A quant seed is a new chained quant task on a seed of the BOUND text tournament (see
+quant_sources.py), held until the text boss's model has landed, then prepped; the Affine seed has no text model to wait for
+and is prepped at once, and takes the text_r3 model only after the Affine fallback. It is not trained until its round
+attaches it (the orchestrator holds it while
 seeds_sql.is_unattached_quant_seed), so the quant boss trains each entry with the round's miners, in round order. Each seed is an
 ordinary task assigned to the boss's node (EMISSION_BURN_HOTKEY) and trained with the boss participant's pinned repo +
 commit by the normal pipeline (prep -> model prep -> LOOKING_FOR_NODES -> orchestrator). Nothing creates the input-seed

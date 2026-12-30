@@ -549,6 +549,39 @@ class TestTheAffineTaskTopScorer:
         assert _top_scorers(stored) == [(OUTSIDER, None)]
         assert comparisons.await_args.args[1] == AFFINE and comparisons.await_args.args[3] == [OUTSIDER]
 
+    async def test_the_round_three_affine_task_with_four_entrants_gives_the_prize_to_a_scorer_outside_the_top_three(
+        self, monkeypatch
+    ):
+        affine = ROUND_TASK_IDS[2]
+        tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
+        _add_third(tournament, [WIN, WIN, WIN])
+        # The round's task is a fixed-track one here, so every entrant has an adjusted loss to rank on.
+        tournament.kinds[affine] = quant_crown.FIXED
+        losses = {BOSS: 1.0, CHALLENGER: 0.9, THIRD: 0.9, OUTSIDER: 0.8}
+        tournament.results[affine] = [quant_crown._fixed(hotkey, loss) for hotkey, loss in losses.items()]
+        tournament.vectors.update({(affine, hotkey): [loss] * quant_crown.ROWS for hotkey, loss in losses.items()})
+        tournament.statuses[affine][OUTSIDER] = quant_crown.SUCCESS
+        _affine_tasks(monkeypatch, {affine})
+        comparisons = AsyncMock(return_value=[BossComparison(hotkey=OUTSIDER, outcome="win")])
+        monkeypatch.setattr(bh, "round_task_boss_comparisons", comparisons)
+        monkeypatch.setattr(bh, "get_task", AsyncMock(return_value=object()))
+        stored = Stored(monkeypatch)
+
+        assert await rr.task_top_scorers(tournament.round_tasks["r3"][0], None) == [OUTSIDER]
+        await bh.record_boss_head_to_heads(TID, CHALLENGER, THIRD, None, winner=BOSS)
+
+        assert _row(stored, OUTSIDER, affine) == BossHeadToHeadRecord(
+            hotkey=OUTSIDER,
+            final_position=None,
+            task_id=affine,
+            round_number=3,
+            outcome=HeadToHeadOutcome.WIN,
+            is_affine_task=True,
+            affine_top_scorer=True,
+        )
+        assert _top_scorers(stored) == [(OUTSIDER, None)]
+        assert _row(stored, CHALLENGER, affine).is_affine_task and not _row(stored, CHALLENGER, affine).affine_top_scorer
+
     async def test_an_excluded_miner_never_takes_it(self, monkeypatch):
         tournament = await _quant(monkeypatch, [WIN] * 6 + [BEYOND])
         _add_third(tournament, [WIN, WIN, WIN])

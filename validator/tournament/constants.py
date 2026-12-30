@@ -431,12 +431,13 @@ MULTI_GPU_REQUIRES_HIGH_INTERCONNECT = True
 # Quant tournament
 # =====================================================================================================
 
-# Quant tournament rounds. Each of rounds 1-3 is one quant task (one group) on the text boss's model of the matching text
-# round: round 1 compresses the model the text boss trained on the bound text tournament's text_r1 seed task, round 2 its
-# text_r2 model and round 3 its text_r3 model. Every miner compresses that one model, and so does the quant boss: the task is
-# the round's quant seed, which the boss trains as soon as the source model lands. Advancement is the average rank over every
-# round played, ranks within the surviving challenger cohort (the boss never takes a slot); round 3 is always played, even
-# by a lone survivor of round 2, and its winner plays the boss round.
+# Quant tournament rounds. Each of rounds 1-3 is one quant task (one group). Rounds 1 and 2 compress the text boss's model of
+# the matching text round: the model the text boss trained on the bound text tournament's text_r1 seed task, and its text_r2
+# model. Round 3 is the Affine task (affine_quant.py), self-contained on Affine-I-9B; it compresses the text_r3 model only
+# after the Affine fallback. Every miner compresses that one model, and so does the quant boss: the task is the round's
+# quant seed, which the boss trains as soon as the source model lands (the Affine seed has none to wait for).
+# Advancement is the average rank over every round played, ranks within the surviving challenger cohort (the boss never
+# takes a slot); round 3 is always played, even by a lone survivor of round 2, and its winner plays the boss round.
 QUANT_ROUND_PLAN = (
     QuantRoundSpec(
         round_number=1,
