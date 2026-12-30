@@ -16,13 +16,13 @@ SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
 GGUF_KIND = next(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind == QuantKind.GGUF)
 PINNED_TOURN_1 = [
     ("mixed", "mixed-3.5bpw"),
-    ("free", None),
+    # The Affine slot of tourn_1 is R3: its gguf-IQ2_XS swapped with R2, the slot before it.
     ("gguf", "gguf-IQ2_XS"),
+    ("free", None),
     ("mlx", "mlx-2bit-g64"),
     ("fixed", "W2A16-asym-g32"),
-    # The Affine slot of tourn_1 is boss_continuous_fixed: its gguf-IQ3_M swapped with the slot before it.
-    ("gguf", "gguf-IQ3_M"),
     ("mixed", "mixed-3.0bpw"),
+    ("gguf", "gguf-IQ3_M"),
 ]
 
 
