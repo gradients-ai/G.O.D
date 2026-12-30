@@ -659,27 +659,43 @@ def _settle_llamacpp_crash(evaluation_args: QuantEvaluationArgs, returncode: int
     """
     if evaluation_args.saved_as in load_results():
         return
-    if returncode >= 0 or -returncode not in LLAMACPP_FILE_CRASH_SIGNALS:
+    crash = llamacpp_crash(returncode, Path(evaluation_args.gpu_fault_log), "scoring")
+    if crash is None:
+        if returncode < 0 and -returncode in LLAMACPP_FILE_CRASH_SIGNALS:
+            logger.error(f"llama.cpp died by {signal.Signals(-returncode).name} before {evaluation_args.repo}'s file was loaded")
         return
+    if crash.gpu_fault:
+        _record_evaluation_error(evaluation_args.saved_as, RuntimeError(crash.reason))
+        return
+    _record_scored_fail(evaluation_args.saved_as, crash.reason, evaluation_args.eval_gpu)
+
+
+class LlamaCppCrash(BaseModel):
+    """Why a llama.cpp process died: gpu_fault (an evaluation error) or, when False, the file (its scored fail)."""
+
+    gpu_fault: bool
+    reason: str
+
+
+def llamacpp_crash(returncode: int, gpu_fault_log: Path, doing: str) -> LlamaCppCrash | None:
+    """The cause of a llama.cpp process's death by returncode, from its GPU-fault mirror (quant_llamacpp
+    mirror_gpu_faults_to); doing names what it did with the file once loaded ("scoring", "generating from").
+
+    SIGABRT or SIGSEGV with a GPU fault mirrored: the GPU's. The same after the load-started line with no fault: the
+    file's. Any other death (SIGKILL from the OOM killer, a crash before the file load started): None, not the file's."""
+    if returncode >= 0 or -returncode not in LLAMACPP_FILE_CRASH_SIGNALS:
+        return None
     signal_name = signal.Signals(-returncode).name
-    log = Path(evaluation_args.gpu_fault_log)
-    lines = log.read_text(errors="replace").splitlines() if log.exists() else []
-    load_started = vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED in lines
+    lines = gpu_fault_log.read_text(errors="replace").splitlines() if gpu_fault_log.exists() else []
     faults = "\n".join(line for line in lines if line != vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED).strip()
     if faults:
-        _record_evaluation_error(
-            evaluation_args.saved_as,
-            RuntimeError(f"llama.cpp died by {signal_name} after a GPU fault: {faults[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :]}"),
+        return LlamaCppCrash(
+            gpu_fault=True,
+            reason=f"llama.cpp died by {signal_name} after a GPU fault: {faults[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :]}",
         )
-        return
-    if not load_started:
-        logger.error(f"llama.cpp died by {signal_name} before {evaluation_args.repo}'s file was loaded")
-        return
-    _record_scored_fail(
-        evaluation_args.saved_as,
-        f"llama.cpp aborted while loading or scoring the file ({signal_name})",
-        evaluation_args.eval_gpu,
-    )
+    if vcst.QUANT_LLAMACPP_FILE_LOAD_STARTED not in lines:
+        return None
+    return LlamaCppCrash(gpu_fault=False, reason=f"llama.cpp aborted while loading or {doing} the file ({signal_name})")
 
 
 def _reference_needed(reference_model: str | None, cached: dict[str, float], eval_gpu: QuantEvalGpu) -> bool:

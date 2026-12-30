@@ -12,12 +12,18 @@ loaded as loss scoring loads it, quantised: no structural_problem or model_is_a_
 checkpoint). Instead, before any engine starts, a fixed or mixed repo is held to the config check of loss scoring
 (quant.fixed_config_verdict), and every engine (quant_grade_shard.py) is held to its layer and kernel checks.
 
+A GGUF file (job.llamacpp: the checked file quant.local_model_for fetched) generates in llama.cpp instead, one
+quant_grade_llamacpp_shard.py per GPU with the same rows dealt the same way. Its layout was checked when it was fetched,
+so no config or layer check runs here; the kernel classes reported are its quantised tensors' types. An engine that dies
+by SIGABRT or SIGSEGV once it was handed the file is settled from its GPU-fault mirror (quant.llamacpp_crash): the file's
+scored fail, or an evaluation error when llama.cpp logged a GPU fault.
+
 Whose fault a failure is, as in loss scoring: a config that is not the spec, a repo the hub refuses, a model that fails to
 load in vLLM (unless the failure is an outage or the model is the input model itself) and a layer or kernel mismatch are
 the submission's; the input model, the test set, an outage and a failure while generating from a model that loaded are
 ours (evaluation_error=True).
 
-Runs inside the quant evaluator image only (torch, transformers and vLLM).
+Runs inside the quant evaluator image only (torch, transformers and vLLM; llama-cpp-python for a GGUF file).
 """
 
 import logging
@@ -41,6 +47,8 @@ from validator.evaluation.errors import describe_error
 from validator.evaluation.errors import is_infra_error
 from validator.evaluation.evaluators.quant import FixedConfigCheck
 from validator.evaluation.evaluators.quant import fixed_config_verdict
+from validator.evaluation.evaluators.quant import llamacpp_crash
+from validator.evaluation.evaluators.quant_grade import LLAMACPP_SHARD_MODULE
 from validator.evaluation.evaluators.quant_grade import SHARD_MODULE
 from validator.evaluation.evaluators.quant_grade import QuantGradeJob
 from validator.evaluation.evaluators.quant_grade import QuantGradeOutput
@@ -70,7 +78,7 @@ logger = logging.getLogger(__name__)
 # What vLLM reads of a checkpoint (quant_vllm: HF config, safetensors only); nothing else of the repo is downloaded.
 SERVED_FILE_PATTERNS = ["config.json", "*.safetensors", "model.safetensors.index.json"]
 # Which failure is reported when several engines fail: whether the model loads, then whether it is the spec, then the rest.
-_FAILURE_ORDER = {GrpoShardStage.ENGINE_START: 0, GrpoShardStage.LAYER_CHECK: 1}
+_FAILURE_ORDER = {GrpoShardStage.ENGINE_START: 0, GrpoShardStage.LAYER_CHECK: 1, GrpoShardStage.FILE_CRASH: 2}
 
 
 def _hf_token() -> str | None:
@@ -94,22 +102,34 @@ def generate_on_gpus(
     or the failure that stopped them (single_grpo_absolute.generate_on_gpus with the quant engine module)."""
     devices = gpu_devices()
     shards = shard_requests(requests, len(devices))
-    jobs = [
-        QuantGradeShardJob(
-            served_path=served_path,
-            tokenizer=job.original_model,
-            max_model_len=max_model_len,
-            settings=job.settings,
-            stop_token_ids=stop_token_ids,
-            requests=shard,
-            deadline_unix=job.deadline_unix,
-            repo=job.repo,
-            quant_spec=job.quant_spec,
+    with tempfile.TemporaryDirectory(prefix="quant-grade-faults-") as fault_dir:
+        jobs = [
+            QuantGradeShardJob(
+                served_path=served_path,
+                tokenizer=job.original_model,
+                max_model_len=max_model_len,
+                settings=job.settings,
+                stop_token_ids=stop_token_ids,
+                requests=shard,
+                deadline_unix=job.deadline_unix,
+                repo=job.repo,
+                quant_spec=job.quant_spec,
+                gpu_fault_log=str(Path(fault_dir) / f"shard-{index}.log") if job.llamacpp else None,
+            )
+            for index, shard in enumerate(shards)
+        ]
+        engine = "llama.cpp" if job.llamacpp else "vLLM"
+        logger.info(
+            f"Generating {len(requests)} samples of {job.repo} on {len(jobs)} {engine} engine(s), devices {devices[: len(jobs)]}"
         )
-        for shard in shards
-    ]
-    logger.info(f"Generating {len(requests)} samples of {job.repo} on {len(jobs)} engine(s), devices {devices[: len(jobs)]}")
-    results = run_engine_shards(jobs, devices[: len(jobs)], shard_module=SHARD_MODULE, output_type=QuantGradeShardOutput)
+        results = run_engine_shards(
+            jobs,
+            devices[: len(jobs)],
+            shard_module=LLAMACPP_SHARD_MODULE if job.llamacpp else SHARD_MODULE,
+            output_type=QuantGradeShardOutput,
+        )
+        if job.llamacpp:
+            results = [settle_llamacpp_shard(result, shard_job) for result, shard_job in zip(results, jobs)]
     failures = [result for result in results if isinstance(result, GrpoShardFailure) and result.stage != GrpoShardStage.STOPPED]
     if failures:
         return min(failures, key=lambda failure: _FAILURE_ORDER.get(failure.stage, len(_FAILURE_ORDER)))
@@ -123,12 +143,32 @@ def generate_on_gpus(
     return samples, kernel_classes
 
 
+def settle_llamacpp_shard(
+    result: QuantGradeShardOutput | GrpoShardFailure, shard_job: QuantGradeShardJob
+) -> QuantGradeShardOutput | GrpoShardFailure:
+    """A llama.cpp engine that died without writing its output, settled from its GPU-fault mirror as loss scoring settles
+    it: FILE_CRASH (the file's) or a GENERATION failure of ours naming the GPU fault; anything else as it was."""
+    if not isinstance(result, GrpoShardFailure) or result.returncode is None or shard_job.gpu_fault_log is None:
+        return result
+    crash = llamacpp_crash(result.returncode, Path(shard_job.gpu_fault_log), "generating from")
+    if crash is None:
+        return result
+    stage = GrpoShardStage.GENERATION if crash.gpu_fault else GrpoShardStage.FILE_CRASH
+    return GrpoShardFailure(stage=stage, error=crash.reason, infra_error=crash.gpu_fault, returncode=result.returncode)
+
+
 def _failure_of(outcome: GrpoShardFailure, job: QuantGradeJob, served_path: str) -> GrpoGenerationFailure:
+    engine = "llama.cpp" if job.llamacpp else "vLLM"
     if outcome.stage == GrpoShardStage.ENGINE_START:
-        logger.error(f"vLLM failed to load {job.repo} from {served_path}: {outcome.error}")
+        logger.error(f"{engine} failed to load {job.repo} from {served_path}: {outcome.error}")
         # As loss scoring: a model that does not load is the submission's, unless it is an outage or the input model.
         evaluation_error = outcome.infra_error or job.repo == job.original_model
-        return GrpoGenerationFailure(error=f"model failed to load in vLLM: {outcome.error}", evaluation_error=evaluation_error)
+        return GrpoGenerationFailure(
+            error=f"model failed to load in {engine}: {outcome.error}", evaluation_error=evaluation_error
+        )
+    if outcome.stage == GrpoShardStage.FILE_CRASH:
+        logger.error(f"{job.repo}: {outcome.error}")
+        return GrpoGenerationFailure(error=outcome.error, evaluation_error=False)
     if outcome.stage == GrpoShardStage.LAYER_CHECK:
         logger.error(f"{job.repo} failed the layer check: {outcome.error}")
         return GrpoGenerationFailure(error=outcome.error, evaluation_error=False)
@@ -173,6 +213,9 @@ def generate(job: QuantGradeJob) -> QuantGradeOutput | GrpoGenerationFailure:
             if reason is None:
                 return GrpoGenerationFailure(error=str(verdict), evaluation_error=True)
             return GrpoGenerationFailure(error=reason, evaluation_error=False)
+
+    if job.llamacpp and job.model_path is None:
+        return GrpoGenerationFailure(error=f"{job.repo} is a GGUF submission without its checked file", evaluation_error=True)
 
     with tempfile.TemporaryDirectory(prefix="quant-grade-") as work_dir:
         served_path = job.model_path

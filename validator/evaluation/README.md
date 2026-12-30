@@ -28,6 +28,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `grpo_rewards.py` | Reward function loading, calling and grading shared by both GRPO evaluators. No torch or vLLM. |
 | `grpo_scoring.py` | GRPO absolute scoring: the score, the per-prompt vector and the fingerprint. No torch or vLLM. |
 | `grpo_vllm.py` | vLLM sampler for GRPO absolute scoring. Imported only in the GRPO evaluator image. |
+| `grpo_llamacpp.py` | llama.cpp sampler for quant grade mode on a GGUF file: the vLLM sampler's requests, settings, stops and loop rule, by continuous batching. Imports llama.cpp only to load a file. |
 | `image_artifacts.py` | Pinned model artifact loading and atomic result writing for image evaluation. |
 | `image_denoising.py` | Prediction evaluation on the shared test cases. |
 | `image_encoder.py` | Deterministic float32 VAE encoding. |
@@ -129,6 +130,7 @@ A GGUF task (`QuantGgufSpec`) is a fixed-track task scored in llama.cpp instead 
 | --- | --- | --- |
 | Layout (`quant_gguf`) | Before any GPU, from the header by range requests, and again on the downloaded file | One unsplit GGUF v3 file of the input model in which every tensor has the type the pinned `llama-quantize` (`QUANT_LLAMA_CPP_COMMIT`) gives it for the task's file type with an importance matrix; the model sizes in the metadata are the input model's; nothing trails the tensors. |
 | Scoring (`quant_llamacpp`) | In the evaluator | The file is loaded with every layer on the GPU and each row is evaluated alone as its token ids; the loss is computed from llama.cpp's logits in float64 over the same rows as any model. A build that cannot offload to a GPU is an evaluation error, never a scored fail. |
+| Grade mode (`grpo_llamacpp`) | In the evaluator, for an Affine compression task of the GGUF kind | The checked file generates in llama.cpp, one context per GPU with the rows dealt as for vLLM, by continuous batching over `QUANT_LLAMACPP_GRADE_SEQUENCES` sequences. Prompts, chat template, sampling settings, seeds, stops, the loop rule, the token cap, the time limit and grading are vLLM grade mode's; the module docstring lists where the samples can still differ from vLLM's (the RNG above all: the same seed gives other tokens). llama.cpp dying by SIGABRT or SIGSEGV once it was handed the file is the file's scored fail, unless it logged a GPU fault. |
 
 The type rule in `quant_gguf.py` is a port of llama.cpp's (`llama-quant.cpp`); `tests/validator/evaluation/gguf_snapshots/` holds llama.cpp's own expected types for it. Bumping the llama.cpp pin (`ops/docker/requirements/quant-evaluator-llama-cpp.txt`) needs the port re-checked against the new commit's snapshots, and the per-architecture conversion rules (metadata keys, float tensors) against its `convert_hf_to_gguf` (`tests/validator/evaluation/gguf_conversions/`).
 

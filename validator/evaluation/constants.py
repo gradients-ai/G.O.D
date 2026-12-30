@@ -280,6 +280,10 @@ QUANT_LLAMACPP_SEED = 0
 # Rows of logits turned into logprobs per step on the GPU (float64 working memory: about 3 x this many rows x the
 # vocabulary x 8 bytes, under 2 GB for a 256k vocabulary).
 QUANT_LLAMACPP_LOGPROB_ROWS = 256
+# Grade mode (grpo_llamacpp): samples generated at once per GPU, each with its own KV stream of the longest prompt plus
+# GRPO_EVAL_MAX_NEW_TOKENS tokens. Sized for the Affine model (qwen35 9B: 8 full-attention layers, 4 KV heads of 256, so
+# 32 KiB of F16 KV per token): 32 streams of about 33k tokens are about 34 GiB next to the weights on an 80 GB H100.
+QUANT_LLAMACPP_GRADE_SEQUENCES = 32
 # llama.cpp's load log: fragments kept, characters of its tail in a failed load's reason, and the markers (lowercase)
 # that make a failed load a GPU fault (an evaluation error) instead of the file's scored fail.
 QUANT_LLAMACPP_LOG_FRAGMENTS = 4096

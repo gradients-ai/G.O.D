@@ -135,6 +135,7 @@ def test_a_fixed_repo_is_served_as_uploaded_held_to_its_spec_and_stored_as_one_m
 
     (job,) = generate.jobs
     assert (job.repo, job.original_model, job.model_path, job.quant_spec) == (REPO, KING, None, W4)
+    assert job.llamacpp is False
     assert job.system_prompt == "Solve it." and job.seed_key == "task-1"
     assert job.prompts == ["Q0", "Q1"]
     assert job.settings.samples_per_prompt == vcst.GRPO_EVAL_SAMPLES_PER_PROMPT
@@ -350,19 +351,50 @@ def test_the_affine_grade_generation_runs_under_the_4_h_limit(monkeypatch):
     assert seen["module"] == quant_grade.GENERATION_MODULE
 
 
-def test_grade_mode_refuses_a_gguf_task_before_reading_anything(monkeypatch) -> None:
-    # The kind draw keeps GGUF out of the Affine slot; should one reach grade mode anyway, vLLM generation cannot load it.
-    def no_task(dataset):
-        raise AssertionError("the task was read")
+GGUF = QuantGgufFormat.GGUF_Q4_K_M
 
-    monkeypatch.setattr(quant_grade, "load_task", no_task)
-    run = quant_grade.QuantGradeRun(
-        dataset="/nonexistent",
-        original_model="org/base",
-        repos=["miner/repo"],
-        quant_format=QuantGgufFormat.GGUF_Q4_K_M,
-        eval_gpu=H100_SXM,
-    )
 
-    with pytest.raises(ValueError, match="grade mode cannot score a gguf task"):
-        quant_grade.run_grade_mode(run)
+def test_a_gguf_repo_generates_in_llama_cpp_from_its_checked_file_and_the_file_is_freed(monkeypatch, grade_env):
+    generate, results_path = grade_env
+    monkeypatch.setenv(core_cst.QUANT_SPEC_ENV, GGUF.spec().model_dump_json())
+    fetched = []
+
+    def fetch(original_model, repo, spec, workdir):
+        assert (original_model, repo, spec) == (KING, REPO, GGUF.spec())
+        path = workdir / "model-Q4_K_M.gguf"
+        path.write_bytes(b"GGUF")
+        fetched.append(path)
+        return str(path)
+
+    monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, fetch)
+    tensor_types = {"blk.0.attn_q.weight": "Q4_K"}
+    generate.outcomes[REPO] = _output(kernel_classes=tensor_types)
+
+    quant.main()
+
+    (job,) = generate.jobs
+    assert (job.model_path, job.quant_spec, job.llamacpp) == (str(fetched[0]), None, True)
+    assert job.settings == grpo_absolute.generation_settings()
+    assert not fetched[0].parent.exists()
+    result = _results(results_path)[REPO]
+    assert result["eval_loss"] == pytest.approx(0.5)
+    assert result["kernel_classes"] == tensor_types
+
+
+def test_a_gguf_file_that_fails_its_layout_check_is_a_scored_fail_without_generation(monkeypatch, grade_env):
+    generate, results_path = grade_env
+    monkeypatch.setenv(core_cst.QUANT_SPEC_ENV, GGUF.spec().model_dump_json())
+
+    def fetch(*args):
+        raise quant.SubmissionNotDecodable("blk.3.attn_output.weight is Q5_K, Q4_K_M stores it as Q4_K")
+
+    monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, fetch)
+
+    quant.main()
+
+    assert generate.jobs == []
+    assert _results(results_path)[REPO]["quant_failure"] == "blk.3.attn_output.weight is Q5_K, Q4_K_M stores it as Q4_K"
+
+
+def test_the_gguf_task_is_fetched_by_the_layout_checking_fetch():
+    assert quant.LOCAL_DECODERS[QuantKind.GGUF] is quant._fetch_gguf

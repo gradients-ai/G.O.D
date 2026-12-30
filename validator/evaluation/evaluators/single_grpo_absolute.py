@@ -584,6 +584,7 @@ def _shard_result(
             stage=GrpoShardStage.GENERATION,
             error=f"engine process exited with status {returncode} without writing its output",
             infra_error=False,
+            returncode=returncode,
         )
     text = output.read_text()
     try:

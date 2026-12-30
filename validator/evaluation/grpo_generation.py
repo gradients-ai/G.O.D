@@ -123,6 +123,8 @@ class GrpoShardStage(str, Enum):
     GENERATION = "generation"
     # Killed because another engine of the same evaluation failed first.
     STOPPED = "stopped"
+    # llama.cpp gave up on the file it loaded (quant grade mode on a GGUF file only: an abort with no GPU fault logged).
+    FILE_CRASH = "file_crash"
 
 
 class GrpoShardFailure(BaseModel):
@@ -131,6 +133,8 @@ class GrpoShardFailure(BaseModel):
     stage: GrpoShardStage
     error: str
     infra_error: bool
+    # The engine process's exit status when it exited without writing an output (a negative status: killed by a signal).
+    returncode: int | None = None
 
 
 class GrpoGenerationFailure(BaseModel):

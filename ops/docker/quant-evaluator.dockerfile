@@ -83,7 +83,11 @@ COPY --from=llama-cpp-build /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stu
 RUN LD_LIBRARY_PATH=/tmp/cuda-stubs:$LD_LIBRARY_PATH python -c "import glob, os, llama_cpp, validator.evaluation.constants as vcst; \
 assert llama_cpp.__version__ == vcst.QUANT_LLAMA_CPP_PYTHON_VERSION, llama_cpp.__version__; \
 assert glob.glob(os.path.join(os.path.dirname(llama_cpp.__file__), 'lib', 'libggml-cuda*')), 'llama.cpp was built without CUDA'; \
-import validator.evaluation.quant_llamacpp" && rm -rf /tmp/cuda-stubs
+import validator.evaluation.quant_llamacpp, validator.evaluation.grpo_llamacpp, \
+validator.evaluation.evaluators.quant_grade_llamacpp_shard; \
+assert all(hasattr(llama_cpp, name) for name in ('llama_batch_init', 'llama_memory_seq_rm', 'llama_sampler_init_dist')); \
+assert {'n_seq_max', 'kv_unified', 'n_rs_seq'} <= {f[0] for f in llama_cpp.llama_context_params._fields_}; \
+assert 'load_mtp' in {f[0] for f in llama_cpp.llama_model_params._fields_}" && rm -rf /tmp/cuda-stubs
 # compressed-tensors is exactly vLLM's pin, and vLLM allocates the dense packed layout the structural
 # pre-check (quant_structure.packed_layout) accepts, for every launch format. CPU only.
 RUN python ops/docker/scripts/check_quant_packed_layout.py

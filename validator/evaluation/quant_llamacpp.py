@@ -202,6 +202,10 @@ def _capture_llama_log() -> None:
     _LLAMA_LOG_CALLBACK = _append  # held so ctypes never frees the callback
 
 
+def clear_llama_log() -> None:
+    _LLAMA_LOG.clear()
+
+
 def llama_log_tail() -> str:
     return "".join(_LLAMA_LOG)[-vcst.QUANT_LLAMACPP_LOG_TAIL_CHARS :].strip()
 

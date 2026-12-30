@@ -8,11 +8,15 @@ holding GRPO eval rows (grpo_generation.load_rows), not tokenised examples.
 Per repo, everything a loss scoring does except the loss:
 
 - materialised as quant.py does (quant.local_model_for): a freeform repo's decoded model from DECODED_MODEL_URLS, an MLX
-  upload decoded by LOCAL_DECODERS, a fixed or mixed checkpoint served as uploaded;
+  upload decoded by LOCAL_DECODERS, a GGUF upload's one file fetched and held to its layout check (quant_llamacpp
+  fetch_gguf_file) by LOCAL_DECODERS, a fixed or mixed checkpoint served as uploaded;
 - single_quant_grade.py (one process per repo) runs the fixed-track config check (quant.fixed_config_verdict) and starts
   one vLLM engine per GPU (quant_grade_shard.py), each held to the layer and kernel checks of single_quant
   (quant_vllm.checked_kernel_classes) before it generates GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt with
-  the GRPO evaluation settings (grpo_generation.generation_settings), as single_grpo_absolute does;
+  the GRPO evaluation settings (grpo_generation.generation_settings), as single_grpo_absolute does. A GGUF file
+  (QUANT_LLAMACPP_KINDS) loads only in llama.cpp: its engines are quant_grade_llamacpp_shard.py instead, one llama.cpp
+  context per GPU generating the same requests with the same settings, stops, loop rule and time limit
+  (grpo_llamacpp, whose docstring lists where its samples can differ from vLLM's);
 - the samples are graded here by the task's reward functions exactly as a GRPO absolute evaluation grades them
   (grpo_absolute.evaluate_repo: grpo_rewards.grade_in_workers, grpo_scoring.aggregate).
 
@@ -28,7 +32,10 @@ paired crown, the freeform rule and every report read it unchanged. This is NOT 
 
 Faults, as in loss scoring: a config or kernel mismatch, a repo the hub refuses and a model that fails to load (not an
 outage) are scored fails; an outage, the input model, the reward functions and a failure while generating from a model
-that loaded are evaluation errors. A sample cut by the generation time limit scores 0 (grpo_scoring), as in GRPO.
+that loaded are evaluation errors. A sample cut by the generation time limit scores 0 (grpo_scoring), as in GRPO. A GGUF
+file that fails its layout check is a scored fail before any engine starts; llama.cpp dying by SIGABRT or SIGSEGV once
+it was handed the file is the file's scored fail unless llama.cpp logged a GPU fault (quant.llamacpp_crash), as in
+loss scoring.
 
 The bf16 reference (QUANT_REFERENCE_MODEL) is scored here only on a reference-only run, where it is the one repo: one
 generation takes most of a deployment's time limit, so a deployment cannot generate for the reference and a submission
@@ -91,17 +98,20 @@ logger = logging.getLogger(__name__)
 
 GENERATION_MODULE = "validator.evaluation.evaluators.single_quant_grade"
 SHARD_MODULE = "validator.evaluation.evaluators.quant_grade_shard"
+LLAMACPP_SHARD_MODULE = "validator.evaluation.evaluators.quant_grade_llamacpp_shard"
 
 
 class QuantGradeJob(GrpoGenerationJob):
     """A GrpoGenerationJob plus what loss scoring would load and check: model_path is the local model dir to serve (a
-    decoded freeform or MLX model; None serves the repo as uploaded) and quant_spec the spec its config and every loaded
-    layer are held to (quant.loaded_spec: None on the freeform track, for a decoded kind and for a bf16 reference)."""
+    decoded freeform or MLX model, or a checked .gguf file; None serves the repo as uploaded), quant_spec the spec its
+    config and every loaded layer are held to (quant.loaded_spec: None on the freeform track, for a kind prepared before
+    scoring and for a bf16 reference) and llamacpp whether model_path is a GGUF file generated from in llama.cpp."""
 
     model_config = ConfigDict(protected_namespaces=())
 
     model_path: str | None = None
     quant_spec: QuantTaskSpec | None = None
+    llamacpp: bool = False
 
 
 class QuantGradeOutput(GrpoGenerationOutput):
@@ -112,10 +122,12 @@ class QuantGradeOutput(GrpoGenerationOutput):
 
 class QuantGradeShardJob(GrpoShardJob):
     """A GrpoShardJob plus the layer check: repo names the submission and quant_spec the spec every layer must match (None
-    reports the kernels only)."""
+    reports the kernels only). A llama.cpp engine's gpu_fault_log is where it mirrors llama.cpp's GPU-fault messages
+    (quant_llamacpp.mirror_gpu_faults_to), so its parent can settle a crash."""
 
     repo: str
     quant_spec: QuantTaskSpec | None = None
+    gpu_fault_log: str | None = None
 
 
 class QuantGradeShardOutput(GrpoShardOutput):
@@ -168,13 +180,14 @@ def grade_repo(
     model_path: str | None = None,
     quant_spec: QuantTaskSpec | None = None,
     eval_gpu: QuantEvalGpu | None = None,
+    llamacpp: bool = False,
 ) -> dict:
     """The repo's results-file entry: a QuantEvalSuccess (eval_loss = 1 - pass rate), a scored fail (a fault of the
     submission: its generation failure says so) or an evaluation-error entry."""
     kernel_classes: dict[str, str] = {}
 
     def generate_with_checks(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFailure:
-        outcome = generate(QuantGradeJob(**job.model_dump(), model_path=model_path, quant_spec=quant_spec))
+        outcome = generate(QuantGradeJob(**job.model_dump(), model_path=model_path, quant_spec=quant_spec, llamacpp=llamacpp))
         if isinstance(outcome, QuantGradeOutput):
             kernel_classes.update(outcome.kernel_classes)
         return outcome
@@ -219,9 +232,8 @@ def run_grade_mode(run: QuantGradeRun, generate: Generate | None = None) -> None
     failing self-test raises before any model is loaded."""
     generate = generate or generate_quant_in_subprocess
     spec = fixed_spec(run.quant_spec, run.quant_format)
-    if spec is not None and quant_kind_of(spec) in vcst.QUANT_LLAMACPP_KINDS:
-        # Grade mode generates in vLLM, which cannot load a .gguf; the kind draw never gives the Affine slot such a kind.
-        raise ValueError(f"grade mode cannot score a {quant_kind_of(spec).value} task: its files load only in llama.cpp")
+    # A GGUF task's files load only in llama.cpp: they generate there (quant_grade_llamacpp_shard), every other kind in vLLM.
+    llamacpp = spec is not None and quant_kind_of(spec) in vcst.QUANT_LLAMACPP_KINDS
     dataset_type, rows = load_task(run.dataset)
     seed_key = os.environ.get(core_cst.GRPO_EVAL_SEED_KEY_ENV, "")
     if not seed_key:
@@ -261,6 +273,7 @@ def run_grade_mode(run: QuantGradeRun, generate: Generate | None = None) -> None
                 model_path=local.model_path,
                 quant_spec=spec,
                 eval_gpu=run.eval_gpu,
+                llamacpp=llamacpp,
             )
         except Exception as e:
             # grade_repo turns every fault of the submission into its result, so whatever escapes is ours.
