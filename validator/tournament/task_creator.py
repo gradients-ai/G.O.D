@@ -1904,7 +1904,7 @@ async def _slot_task_without_boss(role: SeedRole, tournament_id: str, where: str
         is_ours = source.quant_task_id == UUID(str(created.task_id))
         task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
         if task is None:
-            raise RuntimeError(f"Boss round {round_id}: the task {source.quant_task_id} of slot {slot.value} is gone")
+            raise RuntimeError(f"{where}: the task {source.quant_task_id} of slot {slot.value} is gone")
     if task is None:
         created = None
         if is_affine:
