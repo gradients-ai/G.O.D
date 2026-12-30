@@ -32,6 +32,7 @@ from tests.validator.evaluation.gguf_files import converted_tensors
 from tests.validator.evaluation.gguf_files import decoder_tensors
 from tests.validator.evaluation.gguf_files import gguf_file_bytes
 from tests.validator.evaluation.gguf_files import gguf_header_bytes
+from tests.validator.evaluation.gguf_files import qwen35_tensors
 from tests.validator.evaluation.gguf_files import typed_tensors
 from validator.evaluation import quant_gguf
 from validator.evaluation import quant_llamacpp
@@ -244,7 +245,44 @@ SNAPSHOT_MODELS = [
     ("qwen3-0.6b", "qwen3", False),
     ("gemma-3-4b-it", "gemma3", True),
     ("meta-llama-3.1-70b-instruct", "llama", False),
+    ("qwen3.6-27b", "qwen35", False),
 ]
+# The Gated DeltaNet sizes of Qwen3.6-27B, which the snapshot's model line leaves out (its config.json and the header of
+# ggml-org/Qwen3.6-27B-GGUF): 48 value heads and 16 key heads of 128, 256-wide attention heads, a full-attention layer every
+# fourth. The snapshot was made from that repo's file before the converter joined qkv with gate and beta with alpha.
+QWEN36_27B_LINEAR_ATTENTION = {
+    "head_dim": 256,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_value_head_dim": 128,
+    "linear_num_value_heads": 48,
+    "linear_conv_kernel_dim": 4,
+}
+
+
+def _snapshot_tensors(model: dict[str, int], architecture: str, tied: bool) -> list[tuple[str, list[int]]]:
+    if architecture != "qwen35":
+        return decoder_tensors(model["n_layer"], model["n_embd"], model["n_ff"], model["n_vocab"], tied)
+    config = {
+        "hidden_size": model["n_embd"],
+        "intermediate_size": model["n_ff"],
+        "vocab_size": model["n_vocab"],
+        "num_attention_heads": model["n_head"],
+        "num_key_value_heads": model["n_head_kv"],
+        "tie_word_embeddings": tied,
+        "layer_types": ["full_attention" if (layer + 1) % 4 == 0 else "linear_attention" for layer in range(model["n_layer"])],
+        **QWEN36_27B_LINEAR_ATTENTION,
+    }
+    return qwen35_tensors(config, merged=False)
+
+
+QWEN35_LINEAR_KEYS = (
+    "linear_conv_kernel_dim",
+    "linear_key_head_dim",
+    "linear_num_key_heads",
+    "linear_value_head_dim",
+    "linear_num_value_heads",
+)
 
 
 class TestTypeRule:
@@ -253,7 +291,7 @@ class TestTypeRule:
     def test_it_agrees_with_llama_cpps_own_snapshots(self, name, architecture, tied, file_type) -> None:
         # llama.cpp's tests/test-quant-type-selection.cpp runs its rule without an importance matrix against these files.
         model, sections = _snapshot(name)
-        tensors = as_gguf_tensors(decoder_tensors(model["n_layer"], model["n_embd"], model["n_ff"], model["n_vocab"], tied))
+        tensors = as_gguf_tensors(_snapshot_tensors(model, architecture, tied))
         shape = GgufModelShape(
             architecture=architecture, n_layer=model["n_layer"], n_head=model["n_head"], n_head_kv=model["n_head_kv"]
         )
@@ -730,6 +768,9 @@ class TestWhichBasesAreSupported:
     def test_each_supported_architecture_maps_to_its_conversion(self, hf_architecture, architecture) -> None:
         # A phi3 conversion needs the original context length of its config.
         extra = {"original_max_position_embeddings": 4096, "max_position_embeddings": 4096} if architecture == "phi3" else {}
+        # A qwen35 conversion needs the Gated DeltaNet sizes and a rope base.
+        if architecture == "qwen35":
+            extra = {**{key: 4 if key == "linear_conv_kernel_dim" else 64 for key in QWEN35_LINEAR_KEYS}, "rope_theta": 1e7}
         assert _base(architectures=[hf_architecture], **extra).architecture == architecture
 
     @pytest.mark.parametrize("architectures", [None, [], ["FalconForCausalLM"], ["LlamaForCausalLM", "Qwen3ForCausalLM"]])
@@ -761,8 +802,12 @@ CONVERTED_MODELS = [
     ("EXAONE-4.0-1.2B", "exaone4"),
     ("Phi-4-mini-instruct", "phi3"),
     ("granite-3.3-2b-instruct", "granite"),
+    ("affine-i-9b-text", "qwen35"),
 ]
 CONVERTED_NAMES = [name for name, _ in CONVERTED_MODELS]
+# A tensor every file type stores in the default type, per test model: layer 1 of a Qwen 3.5 model is a Gated DeltaNet
+# layer with no attn_output.
+DEFAULT_TYPED_TENSOR = {"affine-i-9b-text": "blk.3.attn_output.weight"}
 _TOKENS: dict[int, list[str]] = {}
 
 
@@ -786,7 +831,8 @@ def _converted_file(config: dict, spec: QuantGgufSpec = SPEC) -> tuple[dict, lis
     arch = metadata["general.architecture"]
     shape = GgufModelShape(
         architecture=arch,
-        n_layer=config["num_hidden_layers"],
+        # llama-quantize counts layers by block_count, MTP layers included.
+        n_layer=metadata[f"{arch}.block_count"],
         n_head=config["num_attention_heads"],
         n_head_kv=config["num_key_value_heads"],
     )
@@ -821,12 +867,11 @@ class TestConvertedArchitectures:
     def test_a_tensor_of_the_wrong_type_fails(self, name) -> None:
         config = _config(name)
         metadata, tensors = _converted_file(config)
+        tensor = DEFAULT_TYPED_TENSOR.get(name, "blk.1.attn_output.weight")
 
-        failure = _converted_failure(config, metadata, _retyped(tensors, "blk.1.attn_output.weight", "Q8_0"))
+        failure = _converted_failure(config, metadata, _retyped(tensors, tensor, "Q8_0"))
 
-        assert failure == (
-            "structural: 1 tensors are not the gguf-Q4_K_M layout: blk.1.attn_output.weight is Q8_0, Q4_K_M stores it Q4_K"
-        )
+        assert failure == f"structural: 1 tensors are not the gguf-Q4_K_M layout: {tensor} is Q8_0, Q4_K_M stores it Q4_K"
 
     @pytest.mark.parametrize(
         "name,key",
@@ -841,6 +886,15 @@ class TestConvertedArchitectures:
             ("granite-3.3-2b-instruct", "granite.embedding_scale"),
             ("granite-3.3-2b-instruct", "granite.residual_scale"),
             ("granite-3.3-2b-instruct", "granite.logit_scale"),
+            ("affine-i-9b-text", "qwen35.rope.freq_base"),
+            ("affine-i-9b-text", "qwen35.rope.dimension_count"),
+            ("affine-i-9b-text", "qwen35.rope.dimension_sections"),
+            ("affine-i-9b-text", "qwen35.attention.layer_norm_rms_epsilon"),
+            ("affine-i-9b-text", "qwen35.ssm.conv_kernel"),
+            ("affine-i-9b-text", "qwen35.ssm.state_size"),
+            ("affine-i-9b-text", "qwen35.ssm.group_count"),
+            ("affine-i-9b-text", "qwen35.ssm.time_step_rank"),
+            ("affine-i-9b-text", "qwen35.ssm.inner_size"),
         ],
     )
     def test_a_key_that_changes_the_model_when_left_out_must_be_stated(self, name, key) -> None:
@@ -864,6 +918,9 @@ class TestConvertedArchitectures:
             ("granite-3.3-2b-instruct", "granite.rope.scaling.finetuned", False),
             ("granite-3.3-2b-instruct", "granite.attention.key_length", 64),
             ("SmolLM3-3B", "smollm3.logit_scale", 8.0),
+            ("affine-i-9b-text", "qwen35.rope.scaling.type", "linear"),
+            ("affine-i-9b-text", "qwen35.attention.sliding_window", 4096),
+            ("affine-i-9b-text", "qwen35.vocab_size", 248320),
         ],
     )
     def test_a_key_the_conversion_does_not_write_fails(self, name, key, value) -> None:
@@ -881,6 +938,9 @@ class TestConvertedArchitectures:
             ("Phi-4-mini-instruct", "phi3.rope.dimension_count", 128),
             ("Phi-4-mini-instruct", "phi3.attention.sliding_window", 0),
             ("granite-3.3-2b-instruct", "granite.attention.scale", 0.125),
+            ("affine-i-9b-text", "qwen35.rope.dimension_count", 256),
+            ("affine-i-9b-text", "qwen35.ssm.time_step_rank", 16),
+            ("affine-i-9b-text", "qwen35.full_attention_interval", 2),
         ],
     )
     def test_a_stated_key_must_have_the_input_models_value(self, name, key, value) -> None:
@@ -1019,6 +1079,169 @@ class TestConvertedArchitectures:
     def test_long_rope_stays_unsupported_outside_phi3(self) -> None:
         with pytest.raises(ValueError, match="rope_scaling"):
             _base(rope_scaling={"type": "longrope", "long_factor": [1.0], "short_factor": [1.0]})
+
+
+AFFINE = "affine-i-9b-text"
+
+
+def _qwen35_file(spec: QuantGgufSpec = SPEC, mtp: bool = True, merged: bool = True) -> tuple[dict, dict, list]:
+    """The Affine model's config and a file of it: a default conversion (MTP block kept, as its config has one) or one
+    made with --no-mtp, with the converter's joined Gated DeltaNet weights or the older separate ones."""
+    config = _config(AFFINE)
+    metadata, _ = _converted_file(config, spec)
+    if not mtp:
+        metadata = {key: value for key, value in metadata.items() if key != "qwen35.nextn_predict_layers"}
+        metadata["qwen35.block_count"] = 32
+        metadata["qwen35.attention.recurrent_layers"] = metadata["qwen35.attention.recurrent_layers"][:32]
+    shape = GgufModelShape(architecture="qwen35", n_layer=metadata["qwen35.block_count"], n_head=16, n_head_kv=4)
+    return config, metadata, typed_tensors(spec.file_type, qwen35_tensors(config, merged), shape)
+
+
+class TestQwen35:
+    """The Affine model (Qwen3_5ForCausalLM, 32 layers, a full-attention layer every fourth, Gated DeltaNet between)."""
+
+    def test_its_base_is_the_converters_qwen35(self) -> None:
+        base = expected_gguf_base(_config(AFFINE), 1)
+
+        assert base.architecture == "qwen35" and base.n_layer == 32 and base.nextn_layers == 1
+        assert base.stated_hparams["rope.freq_base"] == 10_000_000
+        # A quarter of each 256-wide head is rotated; 32 value heads of 128.
+        assert base.stated_hparams["rope.dimension_count"] == 64
+        assert base.stated_hparams["ssm.inner_size"] == 4096 and base.stated_hparams["ssm.time_step_rank"] == 32
+        assert base.stated_arrays["rope.dimension_sections"] == [11, 11, 10, 0]
+        assert base.stated_arrays["attention.recurrent_layers"] == [(layer + 1) % 4 != 0 for layer in range(32)]
+
+    @pytest.mark.parametrize("spec", ALL_SPECS, ids=lambda spec: spec.name)
+    @pytest.mark.parametrize("mtp,merged", [(True, True), (False, True), (False, False)])
+    def test_a_conversion_with_or_without_the_mtp_block_passes(self, spec, mtp, merged) -> None:
+        # Without --no-mtp the converter adds the config's MTP layer to block_count and states it; the checkpoint has no
+        # MTP weights, so the file has none either. Older converters keep qkv and gate, beta and alpha apart.
+        config, metadata, tensors = _qwen35_file(spec, mtp, merged)
+
+        assert _converted_failure(config, metadata, tensors, spec) is None
+
+    def test_the_type_rule_counts_the_gated_deltanet_qkv_as_attn_v(self) -> None:
+        # 24 attn_qkv_gate and 8 attn_v: Q4_K_M gives 6 bits to the first and last eighth of the 32 and every third between.
+        _, _, tensors = _qwen35_file(QuantGgufFormat.GGUF_Q4_K_M.spec())
+        types = {name: tensor_type for name, _, tensor_type in tensors}
+
+        assert types["blk.0.attn_qkv_gate.weight"] == "Q6_K" and types["blk.3.attn_v.weight"] == "Q6_K"
+        assert types["blk.4.attn_qkv_gate.weight"] == "Q4_K" and types["blk.6.attn_qkv_gate.weight"] == "Q6_K"
+        assert types["blk.7.attn_v.weight"] == "Q4_K" and types["blk.31.attn_v.weight"] == "Q6_K"
+        assert types["blk.0.ssm_beta_alpha.weight"] == "Q4_K" and types["blk.0.ssm_out.weight"] == "Q4_K"
+        assert types["blk.0.ssm_conv1d.weight"] == "F32" and types["blk.0.ssm_a"] == "F32"
+        # n_gqa is 4: Q2_K bumps every attn_v-like weight to Q4_K.
+        q2_k = {name: tensor_type for name, _, tensor_type in _qwen35_file(QuantGgufFormat.GGUF_Q2_K.spec())[2]}
+        assert q2_k["blk.0.attn_qkv_gate.weight"] == "Q4_K" and q2_k["blk.3.attn_v.weight"] == "Q4_K"
+
+    @pytest.mark.parametrize(
+        "change,match",
+        [
+            # MTP layers stated without the block count to hold them, or a block count without nextn_predict_layers.
+            ({"qwen35.block_count": 32}, "nextn_predict_layers is 1"),
+            ({"qwen35.nextn_predict_layers": None}, "nextn_predict_layers is 0"),
+            ({"qwen35.nextn_predict_layers": 2}, "nextn_predict_layers is 2"),
+            ({"qwen35.block_count": 34}, "block_count"),
+        ],
+    )
+    def test_the_mtp_layers_must_be_the_configs(self, change, match) -> None:
+        config, metadata, tensors = _qwen35_file()
+        # Without the pattern array, whose length follows block_count.
+        changed = {**_without(metadata, "qwen35.attention.recurrent_layers"), **change}
+
+        failure = _converted_failure(config, {key: value for key, value in changed.items() if value is not None}, tensors)
+
+        assert failure is not None and match in failure
+
+    def test_no_tensor_of_an_mtp_layer_is_accepted(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+        mtp = [("blk.32.nextn.eh_proj.weight", [8192, 4096], "Q4_K"), ("blk.32.nextn.enorm.weight", [4096], "F32")]
+
+        failure = _converted_failure(config, metadata, [*tensors, *mtp])
+
+        assert failure is not None
+        assert "blk.32.nextn.eh_proj.weight is in a layer past the input model's 32" in failure
+        assert "blk.32.nextn.enorm.weight is in a layer past the input model's 32" in failure
+
+    def test_the_recurrent_layer_pattern_is_held_by_value(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+        wrong = [True] * 33
+
+        failure = _converted_failure(config, {**metadata, "qwen35.attention.recurrent_layers": wrong}, tensors)
+
+        assert failure is not None
+        assert failure.startswith("structural: qwen35.attention.recurrent_layers is [True, True, True, True")
+        short = _converted_failure(config, {**metadata, "qwen35.attention.recurrent_layers": [True] * 32}, tensors)
+        assert short == "structural: qwen35.attention.recurrent_layers holds 32 values, a conversion of the input model writes 33"
+        # Left out, llama.cpp derives the same pattern from full_attention_interval.
+        assert _converted_failure(config, _without(metadata, "qwen35.attention.recurrent_layers"), tensors) is None
+
+    def test_the_rope_sections_are_held_by_value(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+
+        failure = _converted_failure(config, {**metadata, "qwen35.rope.dimension_sections": [32, 0, 0, 0]}, tensors)
+
+        assert failure == (
+            "structural: qwen35.rope.dimension_sections is [32, 0, 0, 0], a conversion of the input model writes [11, 11, 10, 0]"
+        )
+
+    @pytest.mark.parametrize(
+        "name,stored,expected",
+        [
+            # llama-quantize quantises the Gated DeltaNet's beta and alpha weight and never its conv kernel.
+            ("blk.0.ssm_beta_alpha.weight", "F32", "Q4_K_M stores it Q4_K"),
+            ("blk.0.ssm_conv1d.weight", "Q8_0", None),
+            ("blk.0.ssm_norm.weight", "Q8_0", None),
+        ],
+    )
+    def test_the_gated_deltanet_tensors_are_held_to_the_rule(self, name, stored, expected) -> None:
+        config, metadata, tensors = _qwen35_file()
+
+        failure = _converted_failure(config, metadata, _retyped(tensors, name, stored))
+
+        assert failure is not None
+        assert f"{name} is {stored}, {expected}" in failure if expected else f"{name} is {stored}" in failure
+
+    def test_a_float_tensor_of_another_architecture_fails(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+
+        failure = _converted_failure(config, metadata, [*tensors, ("blk.0.ffn_norm.weight", [4096], "F32")])
+
+        assert failure is not None and "blk.0.ffn_norm.weight is not a tensor of a qwen35 conversion" in failure
+
+    @pytest.mark.parametrize(
+        "change,match",
+        [
+            ({"rope_parameters": {"rope_type": "yarn", "factor": 4.0, "rope_theta": 1e7}}, "rope type"),
+            ({"rope_parameters": {"rope_theta": 1e7, "mrope_interleaved": False}}, "mrope_interleaved"),
+            ({"attn_output_gate": False}, "attn_output_gate"),
+            ({"linear_value_head_dim": 64}, "linear attention heads"),
+            ({"linear_num_value_heads": 24}, "linear attention heads"),
+            ({"layer_types": ["full_attention"] * 32}, "layer_types"),
+            ({"full_attention_interval": 2}, "layer_types"),
+            ({"linear_conv_kernel_dim": None}, "linear_conv_kernel_dim"),
+            ({"rope_parameters": {"rope_type": "default"}}, "rope_theta"),
+        ],
+    )
+    def test_a_base_llama_cpp_would_run_as_another_model_is_unsupported(self, change, match) -> None:
+        config = {key: value for key, value in {**_config(AFFINE), **change}.items() if value is not None}
+
+        with pytest.raises(ValueError, match=match):
+            expected_gguf_base(config, 1)
+
+    def test_a_base_without_rope_sections_takes_the_converters_default(self) -> None:
+        rope = {key: value for key, value in _config(AFFINE)["rope_parameters"].items() if key != "mrope_section"}
+
+        base = expected_gguf_base({**_config(AFFINE), "rope_parameters": rope}, 1)
+
+        assert base.stated_arrays["rope.dimension_sections"] == list(quant_gguf.QWEN35_DEFAULT_ROPE_SECTIONS)
+
+    def test_small_numeric_arrays_keep_their_values(self) -> None:
+        metadata = {"qwen35.rope.dimension_sections": [11, 11, 10, 0], "qwen35.attention.recurrent_layers": [True, False]}
+        header = _parse(gguf_header_bytes({**metadata, "tokenizer.ggml.token_type": [1] * 2000}, [])[0])
+
+        assert header.array_values == metadata
+        assert header.array_lengths["tokenizer.ggml.token_type"] == 2000
 
 
 # ---- Reading from the hub ----

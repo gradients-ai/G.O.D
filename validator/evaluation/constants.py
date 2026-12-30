@@ -311,6 +311,9 @@ QUANT_GGUF_MAX_STRING_BYTES = 1 << 20
 QUANT_GGUF_MAX_TENSORS = 1 << 16
 QUANT_GGUF_MAX_METADATA_KEYS = 1 << 12
 QUANT_GGUF_MAX_DIM = 1 << 32
+# Numeric metadata arrays up to this long keep their values (a hybrid model's recurrent layer pattern, rope sections);
+# longer ones (token types, scores) keep only their length.
+QUANT_GGUF_MAX_KEPT_ARRAY_VALUES = 1024
 # The header is read from the hub in ranges of this many bytes.
 QUANT_GGUF_HEADER_CHUNK_BYTES = 8 << 20
 QUANT_GGUF_HEADER_READ_TIMEOUT_SECONDS = 30

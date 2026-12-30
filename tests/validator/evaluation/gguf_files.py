@@ -104,8 +104,9 @@ def typed_tensors(
 
 # ---- What convert_hf_to_gguf writes for a config.json ----
 # Derived by reading convert_hf_to_gguf (conversion/base.py TextModel, llama.py LlamaModel and SmolLM3Model, olmo.py
-# Olmo2Model, exaone.py Exaone4Model, phi.py Phi3MiniModel, granite.py GraniteModel) and llama.cpp's loaders
-# (src/models/*.cpp) at QUANT_LLAMA_CPP_COMMIT f5e6915c28f10330885fcb9243a93ae98d3115ab, not from a run of the converter.
+# Olmo2Model, exaone.py Exaone4Model, phi.py Phi3MiniModel, granite.py GraniteModel, qwen.py Qwen3_5TextModel) and
+# llama.cpp's loaders (src/models/*.cpp) at QUANT_LLAMA_CPP_COMMIT f5e6915c28f10330885fcb9243a93ae98d3115ab, not from a
+# run of the converter.
 # GPU check pending: a real conversion and llama-quantize of each test model must give the same header.
 
 
@@ -187,6 +188,92 @@ def _granite_metadata(config: dict) -> dict:
     return metadata
 
 
+def _qwen35_metadata(config: dict, mtp: bool = True) -> dict:
+    """Qwen3_5TextModel.set_gguf_parameters: TextModel's keys (rope from rope_parameters), Qwen3NextModel's Gated
+    DeltaNet sizes, recurrent layers, full-attention interval and partial rotary dimensions, and _QwenMtpMixin's MTP
+    block (block_count and nextn_predict_layers) unless converted with --no-mtp."""
+    rope = config["rope_parameters"]
+    n_layer, n_mtp = config["num_hidden_layers"], config.get("mtp_num_hidden_layers", 0) if mtp else 0
+    sections = list(rope.get("mrope_section", [11, 11, 10]))
+    metadata = {
+        "qwen35.block_count": n_layer + n_mtp,
+        "qwen35.context_length": config["max_position_embeddings"],
+        "qwen35.embedding_length": config["hidden_size"],
+        "qwen35.feed_forward_length": config["intermediate_size"],
+        "qwen35.attention.head_count": config["num_attention_heads"],
+        "qwen35.attention.head_count_kv": config["num_key_value_heads"],
+        "qwen35.rope.dimension_sections": (sections + [0] * 4)[:4],
+        "qwen35.rope.freq_base": float(rope["rope_theta"]),
+        "qwen35.attention.layer_norm_rms_epsilon": float(config["rms_norm_eps"]),
+        "qwen35.attention.key_length": config["head_dim"],
+        "qwen35.attention.value_length": config["head_dim"],
+        "qwen35.ssm.conv_kernel": config["linear_conv_kernel_dim"],
+        "qwen35.ssm.state_size": config["linear_key_head_dim"],
+        "qwen35.ssm.group_count": config["linear_num_key_heads"],
+        "qwen35.ssm.time_step_rank": config["linear_num_value_heads"],
+        "qwen35.ssm.inner_size": config["linear_value_head_dim"] * config["linear_num_value_heads"],
+        "qwen35.attention.recurrent_layers": [kind == "linear_attention" for kind in config["layer_types"]] + [False] * n_mtp,
+        "qwen35.full_attention_interval": config.get("full_attention_interval", 4),
+        "qwen35.rope.dimension_count": int(config["head_dim"] * rope.get("partial_rotary_factor", 0.25)),
+    }
+    if n_mtp:
+        metadata["qwen35.nextn_predict_layers"] = n_mtp
+    return metadata
+
+
+def qwen35_tensors(config: dict, merged: bool = True) -> list[tuple[str, list[int]]]:
+    """(name, ggml shape) of a Qwen 3.5 conversion's tensors (llama_model_qwen35::load_arch_tensors). merged: the
+    converter at QUANT_LLAMA_CPP_COMMIT joins each Gated DeltaNet layer's qkv and gate (attn_qkv_gate) and its beta and
+    alpha (ssm_beta_alpha); older converters, and llama.cpp's own snapshot of Qwen3.6-27B, keep them apart."""
+    n_embd, n_ff, n_vocab = config["hidden_size"], config["intermediate_size"], config["vocab_size"]
+    n_head, n_head_kv, head_dim = config["num_attention_heads"], config["num_key_value_heads"], config["head_dim"]
+    key_dim = config["linear_key_head_dim"] * config["linear_num_key_heads"]
+    n_v_heads = config["linear_num_value_heads"]
+    value_dim = config["linear_value_head_dim"] * n_v_heads
+    tensors: list[tuple[str, list[int]]] = [("token_embd.weight", [n_embd, n_vocab]), ("output_norm.weight", [n_embd])]
+    if not config.get("tie_word_embeddings"):
+        tensors.append(("output.weight", [n_embd, n_vocab]))
+    for layer, kind in enumerate(config["layer_types"]):
+        block = f"blk.{layer}"
+        tensors += [(f"{block}.attn_norm.weight", [n_embd]), (f"{block}.post_attention_norm.weight", [n_embd])]
+        if kind == "full_attention":
+            tensors += [
+                # attn_q holds the query and the output gate of each head.
+                (f"{block}.attn_q.weight", [n_embd, 2 * n_head * head_dim]),
+                (f"{block}.attn_k.weight", [n_embd, n_head_kv * head_dim]),
+                (f"{block}.attn_v.weight", [n_embd, n_head_kv * head_dim]),
+                (f"{block}.attn_output.weight", [n_head * head_dim, n_embd]),
+                (f"{block}.attn_q_norm.weight", [head_dim]),
+                (f"{block}.attn_k_norm.weight", [head_dim]),
+            ]
+        else:
+            if merged:
+                tensors += [
+                    (f"{block}.attn_qkv_gate.weight", [n_embd, 2 * key_dim + 2 * value_dim]),
+                    (f"{block}.ssm_beta_alpha.weight", [n_embd, 2 * n_v_heads]),
+                ]
+            else:
+                tensors += [
+                    (f"{block}.attn_qkv.weight", [n_embd, 2 * key_dim + value_dim]),
+                    (f"{block}.attn_gate.weight", [n_embd, value_dim]),
+                    (f"{block}.ssm_beta.weight", [n_embd, n_v_heads]),
+                    (f"{block}.ssm_alpha.weight", [n_embd, n_v_heads]),
+                ]
+            tensors += [
+                (f"{block}.ssm_conv1d.weight", [config["linear_conv_kernel_dim"], 2 * key_dim + value_dim]),
+                (f"{block}.ssm_dt.bias", [n_v_heads]),
+                (f"{block}.ssm_a", [n_v_heads]),
+                (f"{block}.ssm_norm.weight", [config["linear_value_head_dim"]]),
+                (f"{block}.ssm_out.weight", [value_dim, n_embd]),
+            ]
+        tensors += [
+            (f"{block}.ffn_gate.weight", [n_embd, n_ff]),
+            (f"{block}.ffn_up.weight", [n_embd, n_ff]),
+            (f"{block}.ffn_down.weight", [n_ff, n_embd]),
+        ]
+    return tensors
+
+
 CONVERTED_ARCHITECTURES = {
     "SmolLM3ForCausalLM": ("smollm3", lambda config: _llama_model_metadata(config, "smollm3")),
     "Olmo2ForCausalLM": ("olmo2", lambda config: _text_model_metadata(config, "olmo2")),
@@ -196,6 +283,7 @@ CONVERTED_ARCHITECTURES = {
     ),
     "Phi3ForCausalLM": ("phi3", _phi3_metadata),
     "GraniteForCausalLM": ("granite", _granite_metadata),
+    "Qwen3_5ForCausalLM": ("qwen35", _qwen35_metadata),
 }
 
 
@@ -208,6 +296,8 @@ def converted_metadata(config: dict) -> dict:
 def converted_tensors(config: dict, stores_output_head: bool = False) -> list[tuple[str, list[int]]]:
     """(name, ggml shape) of every tensor of a conversion of config.json, as llama.cpp's loader for it names them."""
     arch = CONVERTED_ARCHITECTURES[config["architectures"][0]][0]
+    if arch == "qwen35":
+        return qwen35_tensors(config)
     n_embd, n_ff, n_vocab = config["hidden_size"], config["intermediate_size"], config["vocab_size"]
     n_head, n_head_kv = config["num_attention_heads"], config["num_key_value_heads"]
     head_dim = n_embd // n_head if arch == "granite" else config.get("head_dim", n_embd // n_head)
