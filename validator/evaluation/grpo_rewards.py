@@ -306,6 +306,7 @@ def grade_in_workers(
         initargs=(reward_functions, sample_rows),
         on_progress=progress_reporter(progress),
     )
+    progress.update(len(chunks) - progress.done)
     progress.finish()
     return [row for chunk in graded_chunks for row in chunk]
 
@@ -333,7 +334,8 @@ def run_in_workers(
 
     GradingFailed when a worker dies or its initializer raises, or when every item is not done within timeout_seconds;
     an exception function raises is re-raised as it is. On any failure the workers are killed. on_progress, when given,
-    is called with the number of items done every GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS while grading runs.
+    is called with the number of items done (below the total) every GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS while items
+    are pending; the caller writes the final count.
     """
     executor = ProcessPoolExecutor(
         max_workers=processes,

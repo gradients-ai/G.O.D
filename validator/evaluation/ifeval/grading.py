@@ -137,6 +137,7 @@ def grade_in_workers(
             progress.update()
     else:
         graded_chunks = run_in_workers(grade_chunk, chunks, processes, timeout_seconds, on_progress=progress_reporter(progress))
+        progress.update(len(chunks) - progress.done)
     progress.finish()
     flat = iter(grade for chunk in graded_chunks for grade in chunk)
     return [
