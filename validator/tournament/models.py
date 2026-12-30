@@ -1433,7 +1433,8 @@ INPUT_SEED_ROLES = frozenset({SeedRole.INPUT_SMALL, SeedRole.INPUT_LARGE})
 
 
 class QuantSourceSlot(str, Enum):
-    """The place a quant task takes in a quant tournament, and so which text seed task's boss model it compresses.
+    """The place a quant task takes in a quant tournament, and so which text seed task's boss model it compresses (r3: the
+    Affine task on Affine's model, the text_r3 model only after its fallback).
 
     r1, r2 and r3 are the miner rounds (one quant task each, a seed trained by the quant boss and the round's miners);
     the boss_* slots are the compressions of the quant boss round: the R2 model freeform, the R3 model fixed and the
@@ -1574,9 +1575,9 @@ class QuantRoundSpec(BaseModel):
 
     round_number: int
     slot: QuantSourceSlot
-    input_role: SeedRole
     # the TEXT seed role of the bound text tournament whose boss model the round compresses (round 3: only after the Affine
     # fallback)
+    input_role: SeedRole
     advance: int
 
 

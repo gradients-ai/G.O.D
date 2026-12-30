@@ -462,8 +462,8 @@ async def draw_affine_compression_task(
 
 
 def affine_slot_in_play(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None) -> bool:
-    """Whether the slot draws an Affine task: its live source row is an Affine one (a tournament created while a boss-round
-    slot was the Affine slot keeps that task), or it is the tournament's Affine slot (affine_quant.affine_slot) and has no live
+    """Whether the slot draws an Affine task: its live source row is an Affine one (a live Affine
+    source row keeps its task), or it is the tournament's Affine slot (affine_quant.affine_slot) and has no live
     text-seed source row: neither fell back to its normal task (draw_affine_or_fall_back) nor got one before the deploy."""
     if live is not None:
         return live.source_kind == QuantSourceKind.AFFINE
