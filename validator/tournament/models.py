@@ -1569,11 +1569,14 @@ class QuantTaskSource(BaseModel):
 
 class QuantRoundSpec(BaseModel):
     """One miner round of a quant tournament: the slot whose task every entrant plays (its kind is drawn per tournament)
-    on the text boss's model of a text seed role, and the cut after it."""
+    on the text boss's model of a text seed role (round 3: the Affine task, the text role applying after the fallback), and
+    the cut after it."""
 
     round_number: int
     slot: QuantSourceSlot
-    input_role: SeedRole  # the TEXT seed role of the bound text tournament whose boss model the round compresses
+    input_role: SeedRole
+    # the TEXT seed role of the bound text tournament whose boss model the round compresses (round 3: only after the Affine
+    # fallback)
     advance: int
 
 

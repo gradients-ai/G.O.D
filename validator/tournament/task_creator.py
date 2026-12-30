@@ -1611,7 +1611,8 @@ def quant_round_spec(round_number: int) -> QuantRoundSpec:
 
 async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: str, config: Config) -> list[RawTask]:
     """R1-R3: the round's one quant task is the round's quant seed (QUANT_ROUND_PLAN: round 1 quant_r1 on the text boss's
-    text_r1 model, round 2 quant_r2 on its text_r2 model, round 3 quant_r3 on its text_r3 model).
+    text_r1 model, round 2 quant_r2 on its text_r2 model, round 3 quant_r3, the Affine task on Affine-I-9B, or its
+    text_r3 model after the Affine fallback).
 
     The seed is prepped as soon as its source model lands and waits untrained; the round registers the seed task under its
     group and marks it attached, so the boss and the round's miners train it together and the boss's entry is ranked with
