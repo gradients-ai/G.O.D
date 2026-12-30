@@ -26,8 +26,8 @@ def no_pause_between_affine_prize_attempts(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def affine_slot_on():
-    """Opt-in for tests about the Affine task: the tournament's Affine slot is the real seeded pick
-    (validator/tournament/affine_quant.py). Request it, or mark a module with pytest.mark.usefixtures("affine_slot_on")."""
+    """Opt-in for tests about the Affine task: the tournament's Affine slot is the real one (round 3,
+    validator/tournament/affine_quant.py). Request it, or mark a module with pytest.mark.usefixtures("affine_slot_on")."""
 
 
 @pytest.fixture(autouse=True)

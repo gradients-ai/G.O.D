@@ -487,13 +487,9 @@ QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
 )
 
-# The slots the Affine task is picked from (seeded by the tournament id), in a pinned order: written out, never derived, so
-# the pick of a running tournament never changes. BOSS_R2_FREEFORM is not one of them.
-AFFINE_QUANT_SLOT_CHOICES: tuple[QuantSourceSlot, ...] = (
-    QuantSourceSlot.BOSS_R3_FIXED,
-    QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
-    QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
-)
+# The slot of every compression tournament that is its Affine task: the miner round 3 task (seed role QUANT_R3). Its
+# kind, format and budget are still the slot's draw (quant_kind_draw.quant_slot_draw).
+AFFINE_QUANT_SLOT = QuantSourceSlot.R3
 # Kinds the Affine slot never draws (quant_kind_draw): its task is graded on generations in vLLM, which cannot load them.
 AFFINE_QUANT_EXCLUDED_KINDS: frozenset[QuantKind] = frozenset({QuantKind.GGUF})
 # The model every Affine task compresses: Affine's published Affine-I-9B at a pinned commit (bf16, multimodal), as a

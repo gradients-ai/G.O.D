@@ -1,9 +1,8 @@
 """The Affine compression task: which slot of a quant tournament it takes and which model it compresses.
 
-One created boss-round slot of each quant tournament (affine_slot, seeded by the tournament
-id, never BOSS_R2_FREEFORM) is an Affine task instead of a compression of a text boss model: a self-contained quant task on
-Affine's model, with the Affine rollouts as train data, graded by generation on held-out Affine maths prompts. Its kind,
-format and budget are still the slot's (quant_kind_draw.quant_slot_draw).
+The miner round 3 slot of each quant tournament (affine_slot, QuantSourceSlot.R3) is an Affine task instead of a compression
+of a text boss model: a self-contained quant task on Affine's model, with the Affine rollouts as train data, graded by
+generation on held-out Affine maths prompts. Its kind, format and budget are still the slot's (quant_kind_draw.quant_slot_draw).
 
 The model is Affine's published Affine-I-9B (AFFINE_QUANT_SOURCE_REPO at AFFINE_QUANT_SOURCE_REVISION), as a text-only bf16
 copy in the team's hub org (AFFINE_QUANT_MODEL_REPO), pinned to AFFINE_QUANT_MODEL_REVISION: affine_quant_model refuses the
@@ -11,7 +10,6 @@ copy when its current commit is another one, so nothing pushed over the checked 
 """
 
 import asyncio
-import random
 
 from huggingface_hub import HfApi
 
@@ -27,9 +25,9 @@ logger = get_logger(__name__)
 
 
 def affine_slot(tournament_id: str) -> QuantSourceSlot:
-    """The slot of a quant tournament that is its Affine task. Seeded by the tournament id, so every validator, restart and
-    replacement agrees."""
-    return random.Random(f"{tournament_id}:affine_slot").choice(t_cst.AFFINE_QUANT_SLOT_CHOICES)
+    """The slot of a quant tournament that is its Affine task: round 3, in every tournament (the argument keeps the call
+    shape of the hook the kind draw's exclusions use)."""
+    return t_cst.AFFINE_QUANT_SLOT
 
 
 # --- the model -----------------------------------------------------------------------------------------------------
