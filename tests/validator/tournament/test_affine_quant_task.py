@@ -28,15 +28,18 @@ from tests.validator.tournament.test_seed_tasks import env  # noqa: F401  (fixtu
 from validator.db.sql import affine_grpo as affine_grpo_sql
 from validator.db.sql import quant_sources as sources_sql
 from validator.db.sql import tournament_seeds as seeds_sql
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tasks.datasets.constants import HF_MODEL_INFO_TIMEOUT_SECONDS
 from validator.tasks.models import QuantFixedRawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.synthetics.scheduler import affine_quant_dataset_type
 from validator.tournament import affine_quant
+from validator.tournament import affine_tasks
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_kind_draw
 from validator.tournament import seed_tasks
 from validator.tournament import task_creator
+from validator.tournament.models import BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import QuantSourceKind
@@ -59,25 +62,20 @@ NEWER_KING_REPO = "gradients-io-tournaments/affine-i-9b-text-newer"
 
 
 class TestSlotPick:
-    def test_every_tournament_has_one_affine_slot(self):
-        assert affine_quant.affine_slot("tourn_x") in t_cst.AFFINE_QUANT_SLOT_CHOICES
+    def test_round_3_is_the_affine_slot_of_every_tournament(self):
+        assert t_cst.AFFINE_QUANT_SLOT == QuantSourceSlot.R3
+        assert {affine_quant.affine_slot(f"tourn_{i}") for i in range(300)} == {QuantSourceSlot.R3}
+        assert QUANT_SLOT_SPECS[QuantSourceSlot.R3].quant_seed_role == SeedRole.QUANT_R3
 
-    def test_seeded_by_the_tournament_id_and_never_the_r2_freeform_slot(self):
-        picks = {f"tourn_{i}": affine_quant.affine_slot(f"tourn_{i}") for i in range(300)}
+    def test_no_boss_round_slot_is_the_affine_slot(self):
+        boss_slots = {slot for role, slot in QUANT_SLOT_BY_SEED_ROLE.items() if role in BOSS_ROUND_SEED_ROLES}
+        assert boss_slots and QuantSourceSlot.R3 not in boss_slots
+        assert not boss_slots & {affine_quant.affine_slot(f"tourn_{i}") for i in range(300)}
 
-        assert picks == {tid: affine_quant.affine_slot(tid) for tid in picks}
-        assert set(picks.values()) == set(t_cst.AFFINE_QUANT_SLOT_CHOICES)
-        assert QuantSourceSlot.BOSS_R2_FREEFORM not in picks.values()
-
-    def test_the_choices_are_pinned_created_boss_slots_and_the_kind_draw_is_untouched(self):
-        assert t_cst.AFFINE_QUANT_SLOT_CHOICES == (
-            QuantSourceSlot.BOSS_R3_FIXED,
-            QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
-            QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
-        )
-        created = set(QUANT_SLOT_BY_SEED_ROLE.values())
-        assert set(t_cst.AFFINE_QUANT_SLOT_CHOICES) <= created
-        assert len(t_cst.QUANT_KIND_DRAW_SLOTS) == 7 and t_cst.QUANT_KIND_DRAW_SLOTS[3] == QuantSourceSlot.BOSS_R2_FREEFORM
+    def test_the_slot_is_a_created_slot_and_the_kind_draw_is_untouched(self):
+        assert t_cst.AFFINE_QUANT_SLOT in set(QUANT_SLOT_BY_SEED_ROLE.values())
+        assert len(t_cst.QUANT_KIND_DRAW_SLOTS) == 7 and t_cst.QUANT_KIND_DRAW_SLOTS[2] == QuantSourceSlot.R3
+        assert t_cst.QUANT_KIND_DRAW_SLOTS[3] == QuantSourceSlot.BOSS_R2_FREEFORM
 
 
 # ------------------------------------------------------------------------------------------------------ the model
@@ -136,6 +134,9 @@ def _affine_slot_of(tournament_id: str) -> QuantSourceSlot:
     return affine_quant.affine_slot(tournament_id)
 
 
+_ROUND_3 = SimpleNamespace(round_id=f"{QUANT_TID}_round_003", round_number=3)
+
+
 def _role_of(slot: QuantSourceSlot) -> SeedRole:
     return QUANT_SLOT_SPECS[slot].quant_seed_role
 
@@ -146,6 +147,7 @@ class _Affine:
     def __init__(self, qw, monkeypatch, model_repo: str = KING_REPO) -> None:  # noqa: F811
         self.qw = qw
         self.calls: list = []
+        self.built: set = set()  # the tasks whose Affine build was recorded (_store_affine_quant_task does it)
         self.model = model_repo
         monkeypatch.setattr(seed_tasks, "_tournament_created_at", AsyncMock(return_value=AFTER))
         monkeypatch.setattr(affine_quant, "affine_quant_model", AsyncMock(side_effect=lambda: self.model))
@@ -168,6 +170,7 @@ class _Affine:
             hours_to_complete=3.0,
         )
         self.calls.append((task_type, model_id, quant_format, tournament_id, nats_budget, model_params_count))
+        self.built.add(task.task_id)
         self.qw.env.tasks[task.task_id] = task
         return task
 
@@ -225,6 +228,70 @@ class TestCreation:
         assert task not in held and task.upstream_task_id is None
 
 
+class TestRoundThree:
+    async def test_the_round_3_task_is_created_without_a_text_seed_or_a_binding(self, qw, affine):  # noqa: F811
+        qw.sources.bindings.clear()
+        qw.tournaments[:] = []
+
+        task = await seed_tasks._acquire_compression_task(SeedRole.QUANT_R3, QUANT_TID, 1, None, qw.config)
+
+        assert is_affine_quant_task(task) and task.status == TaskStatus.PENDING and task.upstream_task_id is None
+        source = qw.sources.live(QUANT_TID, QuantSourceSlot.R3)
+        assert source.source_kind == QuantSourceKind.AFFINE
+        assert (source.source_tournament_id, source.source_role, source.source_task_id) == (None, None, None)
+
+    async def test_the_boss_round_slots_wait_on_their_text_seeds_and_round_3_does_not(self, qw, affine):  # noqa: F811
+        seeds = await qw.create_seeds()
+
+        held = {role for role, seed in seeds.items() if qw.env.tasks[seed.task_id].status == TaskStatus.AWAITING_UPSTREAM}
+
+        assert SeedRole.QUANT_R3 not in held
+        assert held == set(seeds) - {SeedRole.QUANT_R3}
+
+    async def test_the_task_of_round_3_is_marked_as_an_affine_task_and_the_other_rounds_are_not(
+        self,
+        qw,  # noqa: F811
+        affine,
+        monkeypatch,
+    ):
+        async def build(task_id, _db):
+            return object() if task_id in affine.built else None
+
+        monkeypatch.setattr(affine_tasks, "get_affine_grpo_task_build", build)
+        seeds = await qw.create_seeds()
+
+        marked = {role for role, seed in seeds.items() if await affine_tasks.is_affine_task(seed.task_id, None)}
+
+        assert marked == {SeedRole.QUANT_R3}
+
+    async def test_a_round_3_seed_out_of_replacements_plays_an_affine_task_of_its_own(self, qw, affine):  # noqa: F811
+        seeds = await qw.create_seeds()
+        for row in qw.env.store.rows:
+            if row.task_id == seeds[SeedRole.QUANT_R3].task_id:
+                row.status = SeedStatus.FAILED
+
+        task = await task_creator._create_round_task_without_boss(_ROUND_3, QUANT_TID, qw.config)
+
+        assert is_affine_quant_task(task) and task.task_id in qw.registered
+        assert qw.sources.live(QUANT_TID, QuantSourceSlot.R3).source_kind == QuantSourceKind.AFFINE
+
+    async def test_a_tournament_created_with_a_boss_round_affine_slot_keeps_that_task(self, qw, affine, monkeypatch):  # noqa: F811
+        """Seeds made while the Affine slot was a boss-round slot: that slot is still Affine when its seed is replaced, and
+        round 3 (which then holds its normal task) is not made Affine."""
+        real_slot = affine_quant.affine_slot
+        monkeypatch.setattr(affine_quant, "affine_slot", lambda tournament_id: QuantSourceSlot.BOSS_R3_FIXED)
+        seeds = await qw.create_seeds()
+        monkeypatch.setattr(affine_quant, "affine_slot", real_slot)
+        old = qw.env.tasks[seeds[SeedRole.BOSS_R3_FIXED].task_id]
+        assert is_affine_quant_task(old) and not is_affine_quant_task(qw.env.tasks[seeds[SeedRole.QUANT_R3].task_id])
+        old.status = TaskStatus.PREP_TASK_FAILURE
+
+        new_seed = await seed_tasks.replace_seed(seeds[SeedRole.BOSS_R3_FIXED], "prep failed", qw.config)
+
+        assert is_affine_quant_task(qw.env.tasks[new_seed.task_id])
+        assert qw.sources.live(QUANT_TID, QuantSourceSlot.R3).source_kind == QuantSourceKind.TEXT_SEED
+
+
 class TestReplacementKeepsTheModel:
     async def test_a_replaced_seed_is_affine_again_on_the_same_model(self, qw, affine):  # noqa: F811
         seeds = await qw.create_seeds()
@@ -248,25 +315,36 @@ class TestReplacementKeepsTheModel:
             if row.task_id == old_seed.task_id:
                 row.status = SeedStatus.FAILED
 
-        task = await task_creator._create_boss_round_task_without_boss(
-            affine.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
-        )
+        task = await task_creator._create_round_task_without_boss(_ROUND_3, QUANT_TID, qw.config)
 
         assert is_affine_quant_task(task) and task.model_id == KING_REPO and task.task_id in qw.registered
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.AFFINE
 
-    async def test_the_boss_round_attaches_the_affine_seed_like_any_other(self, qw, affine):  # noqa: F811
+    async def test_round_3_attaches_the_affine_seed_and_the_boss_trains_it_with_the_miners(self, qw, affine):  # noqa: F811
+        await qw.create_seeds()
+
+        task = await qw.create_round_task(3)
+
+        seed = qw.quant_seed(SeedRole.QUANT_R3)
+        assert task.task_id == seed.task_id and is_affine_quant_task(task)
+        assert seed.attached_round_id == f"{QUANT_TID}_round_003"
+        assert task.upstream_task_id is None and task.status == TaskStatus.PENDING
+        assert qw.registered == [task.task_id]
+        assert qw.env.assigned[str(task.task_id)] == [EMISSION_BURN_HOTKEY]
+
+    async def test_the_boss_round_attaches_four_normal_tasks(self, qw, affine):  # noqa: F811
         seeds = await qw.create_seeds()
 
         tasks = await task_creator._attach_boss_round_seeds(
-            {role: seed for role, seed in seeds.items() if QUANT_SLOT_BY_SEED_ROLE[role] not in (QuantSourceSlot.R1,)},
+            {role: seed for role, seed in seeds.items() if role in BOSS_ROUND_SEED_ROLES},
             QUANT_TID,
             f"{QUANT_TID}_round_004",
             f"{QUANT_TID}_round_004_pair_001",
             qw.config,
         )
 
-        assert seeds[affine.role].task_id in {t.task_id for t in tasks}
+        assert len(tasks) == 4 and not any(is_affine_quant_task(t) for t in tasks)
+        assert all(t.status == TaskStatus.AWAITING_UPSTREAM for t in tasks)
 
     async def test_a_tournament_task_replacement_recreates_it_and_keeps_the_source_model(
         self,
@@ -289,7 +367,7 @@ class TestReplacementKeepsTheModel:
         monkeypatch.setattr(task_creator, "recreate_affine_quant_task", recreate)
 
         new_id = await task_creator.replace_tournament_task(
-            str(original.task_id), QUANT_TID, f"{QUANT_TID}_round_004", None, f"{QUANT_TID}_round_004_pair_001", qw.config
+            str(original.task_id), QUANT_TID, f"{QUANT_TID}_round_003", f"{QUANT_TID}_round_003_group_001", None, qw.config
         )
 
         (new,) = recreated
@@ -427,9 +505,7 @@ class TestFallbackWhenTheAffineTaskCannotBeCreated:
                 row.status = SeedStatus.FAILED
         monkeypatch.setattr(seed_tasks, "create_affine_quant_task", AsyncMock(side_effect=ValueError("no build")))
         _past_the_fallback(hours_after=72)
-        play = lambda: task_creator._create_boss_round_task_without_boss(  # noqa: E731
-            unavailable.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
-        )
+        play = lambda: task_creator._create_round_task_without_boss(_ROUND_3, QUANT_TID, qw.config)  # noqa: E731
         await _failed_draws(play, t_cst.AFFINE_QUANT_FALLBACK_MIN_FAILURES - 1)
 
         task = await play()
@@ -489,9 +565,7 @@ class TestAFailedRoundDrawAlerts:
         monkeypatch.setattr(seed_tasks, "create_affine_quant_task", AsyncMock(side_effect=ValueError("no build")))
 
         with pytest.raises(ValueError, match="no build"):
-            await task_creator._create_boss_round_task_without_boss(
-                unavailable.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
-            )
+            await task_creator._create_round_task_without_boss(_ROUND_3, QUANT_TID, qw.config)
 
         (key, message, _), _ = seed_tasks.alert_seed_issue.await_args
         assert key == f"{QUANT_TID}:{unavailable.slot.value}:affine_round_draw"
@@ -506,15 +580,13 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
         monkeypatch,
     ):
         """With a count equal to the seed's attempts (SEED_MAX_REPLACEMENTS + 1), every attempt failing prep reaches it, so the
-        boss round's task for the failed role (_create_boss_round_task_without_boss) is the slot's normal task, not Affine."""
+        round's task for the failed role (_create_round_task_without_boss) is the slot's normal task, not Affine."""
         alert = AsyncMock()
         monkeypatch.setattr(seed_tasks, "alert_seed_issue", alert)
         monkeypatch.setattr(t_cst, "AFFINE_QUANT_FALLBACK_PREP_FAILURES", t_cst.SEED_MAX_REPLACEMENTS + 1)
 
         assert await _fail_affine_seed_prep(qw, affine, t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES) is None
-        task = await task_creator._create_boss_round_task_without_boss(
-            affine.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
-        )
+        task = await task_creator._create_round_task_without_boss(_ROUND_3, QUANT_TID, qw.config)
 
         assert not is_affine_quant_task(task) and task.task_id in qw.registered
         assert len(affine.calls) == t_cst.AFFINE_QUANT_FALLBACK_PREP_FAILURES
@@ -547,7 +619,7 @@ class TestFallbackWhenAffineTasksKeepFailingPrep:
         monkeypatch.setattr(task_creator, "recreate_affine_quant_task", recreate)
 
         new_id = await task_creator.replace_tournament_task(
-            str(original.task_id), QUANT_TID, f"{QUANT_TID}_round_004", None, f"{QUANT_TID}_round_004_pair_001", qw.config
+            str(original.task_id), QUANT_TID, f"{QUANT_TID}_round_003", f"{QUANT_TID}_round_003_group_001", None, qw.config
         )
 
         recreate.assert_not_awaited()
@@ -597,6 +669,7 @@ class TestASlotFromBeforeTheDeployStaysNormal:
         qw.env.tasks[old.task_id].status = TaskStatus.PREP_TASK_FAILURE
         old.status = SeedStatus.REPLACED  # retired with no live attempt; its source row still holds the slot
 
+        monkeypatch.setattr(seed_tasks.tournament_sql, "get_tournament_rounds", AsyncMock(return_value=[]))
         await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
 
         new = qw.quant_seed(affine.role)
@@ -609,9 +682,7 @@ class TestASlotFromBeforeTheDeployStaysNormal:
             if row.task_id == seeds[affine.role].task_id:
                 row.status = SeedStatus.FAILED
 
-        task = await task_creator._create_boss_round_task_without_boss(
-            affine.role, QUANT_TID, f"{QUANT_TID}_round_004", f"{QUANT_TID}_round_004_pair_001", qw.config
-        )
+        task = await task_creator._create_round_task_without_boss(_ROUND_3, QUANT_TID, qw.config)
 
         assert not is_affine_quant_task(task) and task.task_id in qw.registered and affine.calls == []
         assert qw.sources.live(QUANT_TID, affine.slot).source_kind == QuantSourceKind.TEXT_SEED
@@ -626,6 +697,7 @@ class TestASlotFromBeforeTheDeployStaysNormal:
         qw.sources.live(QUANT_TID, affine.slot).superseded = True
         assert qw.sources.live(QUANT_TID, affine.slot) is None
 
+        monkeypatch.setattr(seed_tasks.tournament_sql, "get_tournament_rounds", AsyncMock(return_value=[]))
         await seed_tasks._retry_missing_boss_round_seeds(QUANT_TID, qw.config)
 
         new = qw.quant_seed(affine.role)

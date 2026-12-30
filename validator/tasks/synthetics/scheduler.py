@@ -496,7 +496,7 @@ def quant_training_hours(task_type: TaskType, model_params_count: int, boss: boo
 
 def quant_hours_after_prep(task, baseline_stats, boss: bool) -> float:
     """Post-prep hours of a quant task from its own stats; the task's current hours when the stats are unusable, and always
-    on an Affine compression task (the flat boss-round budget it was created with: its stats are of rollout rows)."""
+    on an Affine compression task (the flat budget it was created with: its stats are of rollout rows)."""
     if is_affine_quant_task(task):
         return task.hours_to_complete
     params = task.model_params_count or get_model_num_params(task.model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
@@ -1644,7 +1644,7 @@ async def create_affine_quant_task(
     """Create an Affine compression task (PENDING: no upstream, nothing to wait for): model_id is the Affine model copy,
     the data the content service's current Affine GRPO build (train = the rollouts file, test = the eligible test pool,
     from which prep draws the test set and the calibration prompts). The build is recorded in affine_grpo_task_builds, so
-    prep fetches it again at fresh urls with its hashes. Hours are the flat boss-round budget for the model's size; a
+    prep fetches it again at fresh urls with its hashes. Hours are the flat budget for the model's size; a
     fixed task plays quant_format, a freeform one is set in its tournament's unit (and nats_budget's rule).
     """
     build, check_age_hours, stale = await _current_affine_build(config)
