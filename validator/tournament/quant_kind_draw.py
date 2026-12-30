@@ -137,10 +137,21 @@ def free_slot_budgets(tournament_id: str, free_slots: tuple[QuantSourceSlot, ...
 
 
 def quant_slot_draw(tournament_id: str, slot: QuantSourceSlot) -> QuantSlotDraw:
-    """What a slot of a quant tournament is. Only the slots in QUANT_KIND_DRAW_SLOTS have a task; any other raises."""
-    if slot not in t_cst.QUANT_KIND_DRAW_SLOTS:
-        raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")
-    return draw_quant_kinds(tournament_id)[slot]
+    """What a slot of a quant tournament is. Only the slots in QUANT_KIND_DRAW_SLOTS have a task; any other raises.
+
+    BOSS_CONTINUOUS_FIXED, a slot of tournaments created before BOSS_R2_FIXED replaced it, is drawn over
+    PREVIOUS_QUANT_KIND_DRAW_SLOTS; every other slot draws the same under both tuples."""
+    return draw_quant_kinds(tournament_id, slots=_draw_slots(slot))[slot]
+
+
+def _draw_slots(slot: QuantSourceSlot) -> tuple[QuantSourceSlot, ...]:
+    """The slot tuple a slot is drawn over: QUANT_KIND_DRAW_SLOTS, or PREVIOUS_QUANT_KIND_DRAW_SLOTS for a slot only it
+    has (BOSS_CONTINUOUS_FIXED). Any other slot raises."""
+    if slot in t_cst.QUANT_KIND_DRAW_SLOTS:
+        return t_cst.QUANT_KIND_DRAW_SLOTS
+    if slot in t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS:
+        return t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS
+    raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")
 
 
 def _width_key(draw: QuantSlotDraw, kinds: tuple[QuantDrawKind, ...]) -> str | None:
@@ -158,7 +169,7 @@ def refit_slot_draw(
     slot: QuantSourceSlot,
     fitting: Collection[QuantKind],
     kinds: tuple[QuantDrawKind, ...] = t_cst.QUANT_DRAW_KINDS,
-    slots: tuple[QuantSourceSlot, ...] = t_cst.QUANT_KIND_DRAW_SLOTS,
+    slots: tuple[QuantSourceSlot, ...] | None = None,
 ) -> QuantSlotDraw | None:
     """The slot's draw for a model that only the kinds in `fitting` can use: the drawn one when its kind fits, else another
     kind of `fitting` with one of its options, picked in this order of preference:
@@ -168,9 +179,10 @@ def refit_slot_draw(
     3. free, which has no width and may repeat (its nats budget one no other free slot of the tournament has, if any is left).
 
     The Affine slot never takes a kind in AFFINE_QUANT_EXCLUDED_KINDS. The pick within a tier is seeded by the tournament
-    and slot, so the same slot and the same fitting kinds give the same draw. None when no kind fits.
+    and slot, so the same slot and the same fitting kinds give the same draw. None when no kind fits. `slots` defaults to
+    the tuple the slot is drawn over (_draw_slots).
     """
-    draws = draw_quant_kinds(tournament_id, kinds, slots)
+    draws = draw_quant_kinds(tournament_id, kinds, slots if slots is not None else _draw_slots(slot))
     drawn = draws[slot]
     if drawn.kind in fitting:
         return drawn

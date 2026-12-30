@@ -590,10 +590,10 @@ def test_creation_hours_use_the_listed_size_without_asking_the_hub(monkeypatch):
 
 
 def test_general_slots_are_never_the_affine_slot():
-    """A slot is general or Affine, never both: the Affine pick draws only from slots that are never general."""
+    """A slot is general or Affine, never both: the Affine slot is not a general slot."""
     from validator.tournament import constants as t_cst
 
-    assert not set(t_cst.QUANT_GENERAL_SLOTS) & set(t_cst.AFFINE_QUANT_SLOT_CHOICES)
+    assert t_cst.AFFINE_QUANT_SLOT not in t_cst.QUANT_GENERAL_SLOTS
 
 
 def test_the_general_migration_admits_every_source_kind_after_the_affine_one():

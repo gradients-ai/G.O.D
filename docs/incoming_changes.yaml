@@ -417,7 +417,7 @@ changes:
   - id: affine-compression-task
     title: Affine model compression task
     summary: >-
-      One boss-round compression task in each tournament becomes an Affine task. You get Affine's maths reasoning
+      Round 3 of each compression tournament becomes an Affine task. You get Affine's maths reasoning
       model (Affine-I-9B, a text-only copy) with its maths rollouts and a set of maths questions for calibration, and
       compress it in whatever kind the tournament draws: free, fixed, mixed precision or MLX. The compressed model is
       graded on 500 held-out Affine maths questions by pass rate, the same way as the Affine GRPO task in text round
@@ -517,76 +517,6 @@ changes:
     docs: []
     shipped_on: null
 
-  - id: verifiable-grpo-maths
-    title: GRPO tasks with exact-answer maths rewards
-    summary: >-
-      Text round 3 gets a second kind of GRPO task. Each tournament, round 3 picks either the Affine GRPO task or the
-      new verifiable task, 50/50. The verifiable task samples maths questions from a large pool of public Hugging
-      Face datasets. The pool is found and checked automatically: every row must have a gold answer that our checker
-      can grade. Each task gets a fresh sample, and its gold answers are passed to the reward function. Scoring is
-      exact. The final \boxed{} answer is graded against the gold with math-verify plus stricter rules. An unfinished
-      <think> block, several different boxed answers, or a box over 300 characters scores 0. A single clean box that
-      is wrong gets a small format credit; the exact value is confirmed here before the merge. The model is
-      evaluated on held-out questions from the same datasets. Multiple choice follows on 18 January, and
-      instruction following on 25 January.
-    why: >-
-      Exact rewards cannot be gamed the way fuzzy reward functions can, and a broad pool of datasets rewards
-      training scripts that improve general maths reasoning on any dataset rather than one benchmark.
-    areas: [text]
-    status: planned
-    date: 2027-01-11
-    miner_action: >-
-      Make sure your GRPO training script trains on whatever maths dataset a task gives it, using the reward
-      functions published with that task rather than a fixed set. Check that the models it trains finish their
-      reasoning and end with exactly one \boxed{} final answer. Test the script on several different maths
-      datasets, not just one.
-    prs: []
-    docs: []
-    shipped_on: null
-
-  - id: verifiable-grpo-mcq
-    title: Multiple-choice questions in the verifiable GRPO task
-    summary: >-
-      The verifiable GRPO task in text round 3 adds multiple-choice questions from public Hugging Face datasets.
-      Each prompt lists the options and ends with an instruction to finish with a line "Answer: X". Options are
-      shuffled per question, except where their order matters (for example "all of the above"). The reward is 1
-      for the right letter and 0 otherwise. Naming more than one letter, or an unfinished <think> block, scores 0.
-      Evaluation corrects for chance, so guessing earns nothing.
-    why: >-
-      Multiple choice widens the task beyond maths to science, medicine, law and general knowledge, while keeping
-      the reward exact.
-    areas: [text]
-    status: planned
-    date: 2027-01-18
-    miner_action: >-
-      Test your GRPO training script on multiple-choice datasets, and check that the models it trains end their
-      answers with a single "Answer: X" line naming one letter.
-    prs: []
-    docs: []
-    shipped_on: null
-
-  - id: verifiable-grpo-instruction-following
-    title: Instruction-following prompts in the verifiable GRPO task
-    summary: >-
-      The verifiable GRPO task adds instruction-following prompts. Each English prompt carries 3 to 5 constraints
-      that code can check, such as length, required keywords, format or sections, using the open-instruct IFEvalG
-      checker. The reward is all-or-nothing: 1 only when every constraint is met, else 0. Responses that are
-      junk text or copy the prompt back score 0. Constraint types that are easy to satisfy without answering
-      are not used. The exact list of types is published here before the merge.
-    why: >-
-      Following precise instructions is a core skill for real use, and checkable constraints give an exact reward
-      without a judge model.
-    areas: [text]
-    status: planned
-    date: 2027-01-25
-    miner_action: >-
-      Test your GRPO training script on instruction-following data with several constraints per prompt, such as
-      allenai/IF_multi_constraints_upto5, and check that the models it trains answer the request itself, not just
-      the constraints.
-    prs: []
-    docs: []
-    shipped_on: null
-
   - id: text-setup-allowance-cut
     title: Shorter setup allowance for text training jobs
     summary: >-
@@ -636,13 +566,38 @@ changes:
     docs: []
     shipped_on: null
 
+  - id: compression-more-archs
+    title: More model architectures in compression
+    summary: >-
+      From the tournament starting Monday 11 January 2027, the same week GGUF tasks start, each compression task
+      kind (freeform, fixed format, mixed precision, MLX, GGUF) has its own list of model architectures it can
+      use, so a kind that cannot handle an architecture no longer keeps it out of the other kinds. GGUF tasks
+      accept SmolLM3, OLMo 2, EXAONE 4, Phi-3 and Granite models as well as Llama, Mistral, Qwen 2, Qwen 3,
+      Gemma 2 and Gemma 3. EXAONE 4 models can appear in compression tasks. Granite models can appear in MLX
+      tasks: use the same format for every layer, as in other MLX tasks (stock mlx_lm.convert keeps some Granite
+      layers at 8-bit, so pass your own quant_predicate). Freeform tasks no longer require model dimensions
+      divisible by 128.
+    why: >-
+      Miners' scripts should work across the open models people really use, and one format's limits should not
+      narrow every task. Each architecture is tested kind by kind on our evaluator before it is added.
+    areas: [compression]
+    status: planned
+    date: 2027-01-11
+    miner_action: >-
+      Make sure your compression script reads the architecture from the model's config.json instead of
+      assuming a Llama or Qwen layout, and check that your GGUF, MLX, fixed and mixed outputs pass the format
+      checks on the new architectures. Test before 11 January 2027.
+    prs: [1585]
+    docs: []
+    shipped_on: null
+
   - id: affine-win-bonus
     title: 10-point bonus for winning the Affine task
     summary: >-
       From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of
       that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the
-      crown margin. This covers the Affine GRPO task in text round 3 and the Affine compression task in the
-      compression boss round, from its first tournament. The 10 points come out of 1st place's share. For 2nd
+      crown margin. This covers the Affine GRPO task in text round 3 and the Affine compression task in
+      compression round 3, from its first tournament. The 10 points come out of 1st place's share. For 2nd
       place, every other task still adds 5 points per win. Tournaments created before 28 December are paid as
       before. Details: PR #1576 (https://github.com/gradients-ai/G.O.D/pull/1576), merging Friday 25 December.
     why: >-
@@ -658,3 +613,33 @@ changes:
     prs: [1576]
     docs: []
     shipped_on: 2026-12-25
+
+  - id: eval-progress-ifeval
+    title: Affine task adds IFEval and a 15-point prize
+    summary: >-
+      From the Monday 4 January tournaments, the Affine GRPO task's test score adds IFEval: your Affine data
+      score (0-1) plus 0.005 × your IFEval score in points (prompt-level strict, 0-100), so 10 IFEval points add 0.05.
+      IFEval uses its 541 public prompts, the same sampling settings as the Affine eval, and no system prompt.
+      From the same tournaments, the Affine task prize rises from 10 to 15 points of the tournament's share,
+      still paid to the miner with the best score on an Affine task, whatever place it finishes in, as long as it
+      beats the boss on that task by the crown margin; the 15 points come out of 1st place's share. That covers
+      the Affine GRPO task and, from its first tournament, the Affine compression task. The 28 December
+      tournaments still pay 10 points. This task is a prototype for a new competition coming to
+      Gradients very soon. Details: PR #1598 (https://github.com/gradients-ai/G.O.D/pull/1598), merging
+      Friday 1 January.
+    why: >-
+      Affine's models are used as general assistants, so the Affine task should reward following instructions
+      as well as solving Affine's problems. A larger prize makes the Affine task worth more to miners while we
+      build the competition it prototypes.
+    areas: [text, compression]
+    status: testing
+    date: 2027-01-04
+    miner_action: >-
+      You still train only on the Affine task's data, so get the IFEval points through how you filter it and how
+      you train: keep rows whose answers are well formed and end within the length limit, drop rows that ramble,
+      loop or hit the token cap, and train so the model gets better at Affine without losing the instruction
+      following (format, length, keywords, sections) it started with. Check your trained model on IFEval as
+      well as the Affine data before you submit.
+    prs: [1598, 1600]
+    docs: [docs/miner.md, docs/miner_text.md]
+    shipped_on: null

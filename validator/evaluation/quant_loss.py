@@ -15,6 +15,7 @@ Examples are scored in file order.
 
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Protocol
@@ -23,6 +24,11 @@ import numpy as np
 from pydantic import BaseModel
 from pydantic import model_validator
 
+import validator.evaluation.constants as vcst
+from validator.evaluation.evaluation_logging import EvalProgress
+
+
+logger = logging.getLogger(__name__)
 
 IGNORE_INDEX = -100
 
@@ -101,8 +107,19 @@ def quant_eval_set_fingerprint(examples: list[QuantEvalExample]) -> str:
     return digest.hexdigest()[:32]
 
 
-def score_examples(engine: PromptLogprobEngine, examples: list[QuantEvalExample]) -> QuantScore:
-    results = [example_loss(engine.prompt_logprobs(example.input_ids), example.labels) for example in examples]
+def score_examples(engine: PromptLogprobEngine, examples: list[QuantEvalExample], stage: str = "quant loss") -> QuantScore:
+    progress = EvalProgress(len(examples), stage, vcst.EVAL_PROGRESS_LOG_SECONDS, "eval_loss", logger)
+    results = []
+    running_sum = 0.0
+    running_count = 0
+    for example in examples:
+        result = example_loss(engine.prompt_logprobs(example.input_ids), example.labels)
+        results.append(result)
+        if result.n_tokens > 0:
+            running_sum += result.loss
+            running_count += 1
+        progress.update(1, running_sum / running_count if running_count else None)
+    progress.finish(running_sum / running_count if running_count else None)
     scored = [result.loss for result in results if result.n_tokens > 0]
     return QuantScore(
         eval_loss=sum(scored) / len(scored) if scored else float("nan"),

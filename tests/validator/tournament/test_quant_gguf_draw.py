@@ -17,12 +17,14 @@ GGUF_KIND = next(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.
 PINNED_TOURN_1 = [
     ("mixed", "mixed-3.5bpw"),
     ("free", None),
+    # The Affine slot of tourn_1 is R3: it draws GGUF like any slot (decoded, graded in vLLM). With GGUF excluded it swapped
+    # with R2, the slot before it.
     ("gguf", "gguf-IQ2_XS"),
     ("mlx", "mlx-2bit-g64"),
     ("fixed", "W2A16-asym-g32"),
     ("mixed", "mixed-3.0bpw"),
-    # The Affine slot of tourn_1 is boss_continuous_fixed: it draws GGUF like any slot (decoded, graded in vLLM).
-    ("gguf", "gguf-IQ3_M"),
+    # The last slot is BOSS_R2_FIXED (it replaced BOSS_CONTINUOUS_FIXED, which drew gguf-IQ3_M here).
+    ("gguf", "gguf-IQ3_XS"),
 ]
 
 

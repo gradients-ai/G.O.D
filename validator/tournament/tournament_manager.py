@@ -1758,14 +1758,11 @@ async def create_first_round_for_active_tournament(tournament_id: str, config: C
     if tournament.tournament_type in (TournamentType.QUANT, TournamentType.TEXT):
         # Everything the boss trains starts now. Idempotent per role, so a retry after a partial failure
         # only fills the missing roles; the first round waits until all of them exist.
-        order = seed_creation_order(tournament.tournament_type)
         seeds = await create_seed_tasks(tournament_id, config, tournament.tournament_type)
+        latest_seeds = await seeds_sql.get_latest_seed_tasks(tournament_id, psql_db)
+        order = seed_creation_order(tournament.tournament_type, {row.role for row in latest_seeds})
         # A role out of replacements (`failed`) counts as present: the tournament goes on without its seed.
-        failed_roles = {
-            row.role
-            for row in await seeds_sql.get_latest_seed_tasks(tournament_id, psql_db)
-            if row.status == SeedStatus.FAILED
-        }
+        failed_roles = {row.role for row in latest_seeds if row.status == SeedStatus.FAILED}
         present = {seed.role for seed in seeds} | (failed_roles & set(order))
         if len(present) < len(order):
             logger.error(f"Tournament {tournament_id}: only {len(present)}/{len(order)} seed tasks exist; retrying")

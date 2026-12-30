@@ -76,6 +76,7 @@ from validator.tournament.models import SeedStatus
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
+from validator.tournament.models import boss_round_seed_roles
 from validator.tournament.quant_kind_draw import slot_draw_for_model
 from validator.tournament.task_results import get_task_results_for_ranking
 
@@ -1617,7 +1618,8 @@ def quant_round_spec(round_number: int) -> QuantRoundSpec:
 
 async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: str, config: Config) -> list[RawTask]:
     """R1-R3: the round's one quant task is the round's quant seed (QUANT_ROUND_PLAN: round 1 quant_r1 on the text boss's
-    text_r1 model, round 2 quant_r2 on its text_r2 model, round 3 quant_r3 on its text_r3 model).
+    text_r1 model, round 2 quant_r2 on its text_r2 model, round 3 quant_r3, the Affine task on Affine-I-9B, or its
+    text_r3 model after the Affine fallback).
 
     The seed is prepped as soon as its source model lands and waits untrained; the round registers the seed task under its
     group and marks it attached, so the boss and the round's miners train it together and the boss's entry is ranked with
@@ -1662,18 +1664,30 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
     row and no boss assignment, so the boss has no entry on it. It supersedes the failed seed's source row for the slot.
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
-    registered instead of creating another task. The task takes its slot's kind, format and nats budget
-    on the text seed's model (quant_kind_draw.slot_draw_for_model), the ones its seed had.
+    registered instead of creating another task. The tournament's Affine slot (round 3) is handled by _slot_task_without_boss:
+    an Affine task again, self-contained. The task takes its slot's kind, format and nats budget on the text seed's model
+    (quant_kind_draw.slot_draw_for_model), the ones its seed had.
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
     group_id = f"{round_id}_group_001"
+    # seed_tasks imports this module, so the check is imported here.
+    from validator.tournament.seed_tasks import affine_slot_drawn
+
+    live = await quant_sources_sql.get_live_quant_task_source(tournament_id, spec.slot, config.psql_db)
+    if await affine_slot_drawn(spec.slot, tournament_id, live, config.psql_db):
+        # The tournament's Affine slot: an Affine task again (or its normal task once it fell back), self-contained.
+        role = QUANT_SLOT_SPECS[spec.slot].quant_seed_role
+        task = await _slot_task_without_boss(role, tournament_id, f"Round {round_id}", config)
+        if await tournament_sql.get_tournament_task_by_task_id(str(task.task_id), config.psql_db) is None:
+            await _create_and_register_tournament_task(task, tournament_id, round_id, config, group_id=group_id)
+        logger.warning(f"Round {round_id}: seed of {spec.slot.value} failed; plays its own task {task.task_id} (no boss entry)")
+        return task
     is_general = await quant_general.tournament_slot_is_general(tournament_id, spec.slot, config)
     binding = None if is_general else await quant_sources.bind_quant_source_tournament(tournament_id, config)
     if binding is None and not is_general:
         raise MissingBossRoundSeeds(tournament_id, [spec.input_role.value])
     task = None
-    live = await quant_sources_sql.get_live_quant_task_source(tournament_id, spec.slot, config.psql_db)
     replacing_task_id = None
     if live is not None:
         if await seeds_sql.get_seed_task_by_task_id(live.quant_task_id, config.psql_db) is None:
@@ -1797,8 +1811,9 @@ async def _attach_boss_round_seeds(
     (_create_boss_round_task_without_boss), which a challenger with a valid entry takes against the boss, so the crown is
     still decided over seven tasks. A role with no live seed and no failed row (a replacement is pending) raises, so the
     round stays PENDING and is retried instead of running short of tasks. A tournament whose seeds are the two compressions
-    chained on a BOSS_INSTRUCT seed attaches those two. A tournament that also holds rows of BOSS_R2_FIXED and
-    BOSS_R3_FREEFORM attaches them too; its boss round then holds more tasks than the crown rule is defined on, and the boss
+    chained on a BOSS_INSTRUCT seed attaches those two; one created before BOSS_R2_FIXED was added attaches its previous
+    layout (models.boss_round_seed_roles). A tournament that also holds rows of BOSS_R3_FREEFORM attaches them too; its
+    boss round then holds more tasks than the crown rule is defined on, and the boss
     retains (round_results._get_quant_boss_round_outcome). Idempotent: a task already registered in the round is not
     inserted again.
     """
@@ -1806,7 +1821,7 @@ async def _attach_boss_round_seeds(
     if latest.keys() & RETIRED_BOSS_ROUND_SEED_ROLES:
         role_set = RETIRED_BOSS_ROUND_SEED_ROLES
     else:
-        role_set = BOSS_ROUND_SEED_ROLES | (latest.keys() & UNCREATED_BOSS_ROUND_SEED_ROLES)
+        role_set = boss_round_seed_roles(set(latest)) | (latest.keys() & UNCREATED_BOSS_ROUND_SEED_ROLES)
     roles = [role for role in SeedRole if role in role_set]
     failed = {role for role, row in latest.items() if row.status == SeedStatus.FAILED}
     missing = [role.value for role in roles if role not in seeds and role not in failed]
@@ -1843,13 +1858,24 @@ async def _create_boss_round_task_without_boss(
 ) -> RawTask:
     """The boss-round task of a slot whose seed role is `failed`: a new held quant task drawn like the role's seed (same text
     seed, format and budget), registered under the round's pair with no seed row, so the boss has no entry on it and is not
-    assigned to it (assign_nodes_to_tournament_tasks). It supersedes the failed seed's source row for the slot.
+    assigned to it (assign_nodes_to_tournament_tasks). It supersedes the failed seed's source row for the slot
+    (_slot_task_without_boss).
+    """
+    task = await _slot_task_without_boss(role, tournament_id, f"Boss round {round_id}", config)
+    if await tournament_sql.get_tournament_task_by_task_id(str(task.task_id), config.psql_db) is None:
+        await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
+    logger.warning(f"Boss round {round_id}: seed {role.value} failed; plays its own task {task.task_id} (no boss entry)")
+    return task
 
-    Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
-    registered instead of drawing another task. Raises MissingBossRoundSeeds while the quant tournament is not bound or the
-    slot's text seed has no final row (a text replacement is pending), so the round stays PENDING, alerted once, and is
-    retried. The tournament's Affine slot (seed_tasks.affine_slot_drawn) needs neither: it draws an Affine task again, on
-    the failed seed's model, or the slot's normal task when that cannot be had (seed_tasks.draw_affine_or_fall_back).
+
+async def _slot_task_without_boss(role: SeedRole, tournament_id: str, where: str, config: Config) -> RawTask:
+    """The task a quant slot plays in place of its failed seed: created and recorded as the slot's live source, not yet
+    registered in a round. Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and
+    registration) is returned instead of drawing another task. Raises MissingBossRoundSeeds while the quant tournament is not
+    bound or the slot's text seed has no final row (a text replacement is pending), so the round stays PENDING, alerted
+    once, and is retried. The tournament's Affine slot (seed_tasks.affine_slot_drawn) needs neither: it draws an Affine
+    task again, on the failed seed's model, or the slot's normal task when that cannot be had
+    (seed_tasks.draw_affine_or_fall_back). `where` names the round in logs and alerts.
     """
     # seed_tasks imports this module, so the draws are imported here.
     from validator.tournament.seed_tasks import affine_slot_drawn
@@ -1880,7 +1906,7 @@ async def _create_boss_round_task_without_boss(
         is_ours = source.quant_task_id == UUID(str(created.task_id))
         task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
         if task is None:
-            raise RuntimeError(f"Boss round {round_id}: the task {source.quant_task_id} of slot {slot.value} is gone")
+            raise RuntimeError(f"{where}: the task {source.quant_task_id} of slot {slot.value} is gone")
     if task is None:
         created = None
         if is_affine:
@@ -1888,7 +1914,7 @@ async def _create_boss_round_task_without_boss(
                 created = await draw_affine_or_fall_back(role, tournament_id, config, replacing_task_id)
             except Exception as e:
                 message = redact_url_queries(
-                    f"Boss round {round_id}: the Affine task of slot {slot.value} (seed {role.value} failed) could not be "
+                    f"{where}: the Affine task of slot {slot.value} (seed {role.value} failed) could not be "
                     f"created: {e}. The round waits; it is retried every cycle."
                 )
                 await alert_seed_issue(f"{tournament_id}:{slot.value}:affine_round_draw", message, config)
@@ -1901,10 +1927,7 @@ async def _create_boss_round_task_without_boss(
         is_ours = source.quant_task_id == UUID(str(created.task_id))
         task = created if is_ours else await task_sql.get_task(source.quant_task_id, config.psql_db)
         if task is None:
-            raise RuntimeError(f"Boss round {round_id}: the task {source.quant_task_id} of slot {slot.value} is gone")
-    if await tournament_sql.get_tournament_task_by_task_id(str(task.task_id), config.psql_db) is None:
-        await _create_and_register_tournament_task(task, tournament_id, round_id, config, pair_id=pair_id)
-    logger.warning(f"Boss round {round_id}: seed {role.value} failed; plays its own task {task.task_id} (no boss entry)")
+            raise RuntimeError(f"{where}: the task {source.quant_task_id} of slot {slot.value} is gone")
     return task
 
 

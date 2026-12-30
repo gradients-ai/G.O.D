@@ -1270,6 +1270,9 @@ class DedupResult(BaseModel):
     evasion_hotkeys: list[str] = []
     unclonable_hotkeys: list[str] = []
     unresolved_pairs: list[tuple[str, str]] = []
+    # Pairs sent to the T2 judge, and the distinct errors that left pairs without a verdict (at most a few).
+    pairs_judged: int = 0
+    judge_errors: list[str] = []
 
 
 class ChunkScheme(str, Enum):
@@ -1438,11 +1441,15 @@ INPUT_SEED_ROLES = frozenset({SeedRole.INPUT_SMALL, SeedRole.INPUT_LARGE})
 
 
 class QuantSourceSlot(str, Enum):
-    """The place a quant task takes in a quant tournament, and so which text seed task's boss model it compresses.
+    """The place a quant task takes in a quant tournament, and so which text seed task's boss model it compresses (r3: the
+    Affine task on Affine's model, the text_r3 model only after its fallback).
 
     r1, r2 and r3 are the miner rounds (one quant task each, a seed trained by the quant boss and the round's miners);
-    the boss_* slots are the compressions of the quant boss round: the R2 model freeform, the R3 model fixed and the
-    continuous model freeform and fixed. Nothing creates boss_r2_fixed or boss_r3_freeform; rows of them load.
+    the boss_* slots are the compressions of the quant boss round: the R2 model twice (boss_r2_freeform and
+    boss_r2_fixed), the R3 model (boss_r3_fixed) and the continuous model (boss_continuous_freeform). Tournaments created
+    before boss_r2_fixed was added played the continuous model twice (boss_continuous_fixed); rows of it load. Nothing
+    creates boss_r3_freeform; rows of it load. The freeform / fixed in a name is historical: each slot's kind is drawn
+    (quant_kind_draw.py).
     """
 
     R1 = "r1"
@@ -1575,17 +1582,31 @@ class QuantTaskSource(BaseModel):
 
 class QuantRoundSpec(BaseModel):
     """One miner round of a quant tournament: the slot whose task every entrant plays (its kind is drawn per tournament)
-    on the text boss's model of a text seed role, and the cut after it."""
+    on the text boss's model of a text seed role (round 3: the Affine task, the text role applying after the fallback), and
+    the cut after it."""
 
     round_number: int
     slot: QuantSourceSlot
-    input_role: SeedRole  # the TEXT seed role of the bound text tournament whose boss model the round compresses
+    # the TEXT seed role of the bound text tournament whose boss model the round compresses (round 3: only after the Affine
+    # fallback)
+    input_role: SeedRole
     advance: int
 
 
-# The quant boss round's tasks: four compressions of the text boss's models, the R2 model freeform, the R3 model fixed, and
-# the continuous model freeform and fixed.
+# The quant boss round's tasks: four compressions of the text boss's models, the R2 model twice, the R3 model and the
+# continuous model. With general compression tasks, BOSS_R2_FREEFORM is a general task (quant_general.py), so the R2 model
+# is compressed once.
 BOSS_ROUND_SEED_ROLES = frozenset(
+    {
+        SeedRole.BOSS_R2_FREEFORM,
+        SeedRole.BOSS_R3_FIXED,
+        SeedRole.BOSS_CONTINUOUS_FREEFORM,
+        SeedRole.BOSS_R2_FIXED,
+    }
+)
+# The boss round of tournaments created before BOSS_R2_FIXED was added: the continuous model twice. A tournament that holds
+# a BOSS_CONTINUOUS_FIXED row and no BOSS_R2_FIXED row keeps this layout (boss_round_seed_roles).
+PREVIOUS_BOSS_ROUND_SEED_ROLES = frozenset(
     {
         SeedRole.BOSS_R2_FREEFORM,
         SeedRole.BOSS_R3_FIXED,
@@ -1593,15 +1614,28 @@ BOSS_ROUND_SEED_ROLES = frozenset(
         SeedRole.BOSS_CONTINUOUS_FIXED,
     }
 )
-# Boss-round roles nothing creates (the R2 model fixed and the R3 model freeform). Rows of them are read like a boss-round
-# seed, and a boss round whose tournament holds them attaches them too (the crown rule then never crowns it).
-UNCREATED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_R2_FIXED, SeedRole.BOSS_R3_FREEFORM})
+# Boss-round roles nothing creates (the R3 model freeform). Rows of them are read like a boss-round seed, and a boss round
+# whose tournament holds them attaches them too (the crown rule then never crowns it).
+UNCREATED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_R3_FREEFORM})
 # Retired boss round roles of the earlier layout: two compressions chained on a BOSS_INSTRUCT seed. Nothing creates these
 # roles; rows of them are read like a boss-round seed.
 RETIRED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_CHAINED_FREEFORM, SeedRole.BOSS_CHAINED_FIXED})
 # Every role a row may carry that is a boss-round seed: where rows are READ (hold, attach, completion, ranks), not where
 # roles are created or counted for a new boss round.
-ANY_BOSS_ROUND_SEED_ROLES = BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES | RETIRED_BOSS_ROUND_SEED_ROLES
+ANY_BOSS_ROUND_SEED_ROLES = (
+    BOSS_ROUND_SEED_ROLES | PREVIOUS_BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES | RETIRED_BOSS_ROUND_SEED_ROLES
+)
+
+
+def boss_round_seed_roles(roles_held: set[SeedRole] | frozenset[SeedRole]) -> frozenset[SeedRole]:
+    """The boss-round roles a quant tournament creates and attaches, given the roles it holds rows of: the previous layout
+    (PREVIOUS_BOSS_ROUND_SEED_ROLES) for a tournament with a BOSS_CONTINUOUS_FIXED row and no BOSS_R2_FIXED row (created
+    before BOSS_R2_FIXED was added), else BOSS_ROUND_SEED_ROLES."""
+    if SeedRole.BOSS_CONTINUOUS_FIXED in roles_held and SeedRole.BOSS_R2_FIXED not in roles_held:
+        return PREVIOUS_BOSS_ROUND_SEED_ROLES
+    return BOSS_ROUND_SEED_ROLES
+
+
 # The quant tournament's round seeds: the one quant task of each of rounds 1-3, trained by the quant boss and the round's
 # miners once the round attaches it.
 QUANT_ROUND_SEED_ROLES = frozenset({SeedRole.QUANT_R1, SeedRole.QUANT_R2, SeedRole.QUANT_R3})
@@ -1612,7 +1646,7 @@ ANY_QUANT_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES | QUANT_ROUND_SEED_ROLES
 BOSS_INSTRUCT_SEED_ROLES = frozenset({SeedRole.BOSS_INSTRUCT, SeedRole.BOSS_CONTINUOUS_INSTRUCT})
 # The boss's compression entries. A boss-side training failure of one is the boss's failed entry, never redrawn: a redraw
 # cannot change the boss's code.
-BOSS_COMPRESSION_SEED_ROLES = BOSS_ROUND_SEED_ROLES
+BOSS_COMPRESSION_SEED_ROLES = BOSS_ROUND_SEED_ROLES | PREVIOUS_BOSS_ROUND_SEED_ROLES
 ANY_BOSS_COMPRESSION_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES - BOSS_INSTRUCT_SEED_ROLES
 # The text tournament's instruct seeds: each draws its own model from its size band (TEXT_SEED_SIZE_B) and its own dataset.
 # text_r1 and text_r2 are the tasks of rounds 1 and 2; text_r3 is the medium (4-8B) instruct task of the boss round. Each

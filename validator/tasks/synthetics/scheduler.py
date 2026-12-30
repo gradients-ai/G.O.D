@@ -44,6 +44,7 @@ from validator.db.database import PSQLDB
 from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.affine_grpo import count_affine_grpo_build_prep_failures
 from validator.db.sql.affine_grpo import record_affine_grpo_task_build
+from validator.db.sql.continuous_sft import clear_continuous_sft_winner
 from validator.db.sql.continuous_sft import get_continuous_sft_state
 from validator.db.sql.continuous_sft import record_continuous_sft_task_chunk
 from validator.db.sql.tasks import add_task
@@ -487,7 +488,7 @@ def quant_training_hours(task_type: TaskType, model_params_count: int, boss: boo
 
 def quant_hours_after_prep(task, baseline_stats, boss: bool) -> float:
     """Post-prep hours of a quant task from its own stats; the task's current hours when the stats are unusable, and always
-    on an Affine compression task (the flat boss-round budget it was created with: its stats are of rollout rows)."""
+    on an Affine compression task (the flat budget it was created with: its stats are of rollout rows)."""
     if is_affine_quant_task(task):
         return task.hours_to_complete
     params = task.model_params_count or get_model_num_params(task.model_id) or data_cst.DEFAULT_MODEL_PARAMS_FOR_HOURS
@@ -1722,7 +1723,7 @@ async def create_affine_quant_task(
     """Create an Affine compression task (PENDING: no upstream, nothing to wait for): model_id is the Affine model copy,
     the data the content service's current Affine GRPO build (train = the rollouts file, test = the eligible test pool,
     from which prep draws the test set and the calibration prompts). The build is recorded in affine_grpo_task_builds, so
-    prep fetches it again at fresh urls with its hashes. Hours are the flat boss-round budget for the model's size; a
+    prep fetches it again at fresh urls with its hashes. Hours are the flat budget for the model's size; a
     fixed task plays quant_format, a freeform one is set in its tournament's unit (and nats_budget's rule).
     """
     build, check_age_hours, stale = await _current_affine_build(config)
@@ -1859,7 +1860,8 @@ def _new_quant_task(
 @retry_with_backoff
 async def create_continuous_sft_task(config: Config, lineage: str, seed_model: str) -> RawTask:
     """Create one lineage's continuous-SFT boss task: fixed chat-SFT from the carried-forward winner
-    (or seed_model on first run), on this lineage's next stage-1 chunk.
+    (or seed_model on the first run and on the first task of each new pass over the chunks), on this lineage's next
+    stage-1 chunk.
 
     The content service is stateless: we pass the monotonic train_index and it re-materializes
     train+test at fresh randomized S3 URLs each call, so miners can't derive the held-out test set
@@ -1875,13 +1877,23 @@ async def create_continuous_sft_task(config: Config, lineage: str, seed_model: s
             f"{state.train_index}), but the content service now serves {t_cst.CONTINUOUS_SFT_CHUNK_SCHEME.value} "
             f"chunks; apply migration 20261113160000_continuous_sft_chunk_scheme.sql before creating this task"
         )
-    base_model = state.last_winner_repo or seed_model
     train_index = t_cst.continuous_sft_usable_train_index(state.train_index)
     if train_index != state.train_index:
         logger.warning(
             f"CONTINUOUS_SFT_TASK: lineage={lineage} cursor {state.train_index} is on a skipped chunk; "
             f"using train_index={train_index}"
         )
+    base_model = state.last_winner_repo or seed_model
+    if t_cst.continuous_sft_starts_new_pass(state.train_index, train_index):
+        # Back at the first chunk: the lineage restarts from its seed. The stored winner is cleared too, so a wrap week
+        # that ends without a winner does not hand the previous pass's winner to the week after.
+        logger.info(
+            f"CONTINUOUS_SFT_TASK: lineage={lineage} train_index={train_index} starts a new pass over the chunks; "
+            f"training the seed {seed_model}, not the last winner {state.last_winner_repo}"
+        )
+        base_model = seed_model
+        if state.last_winner_repo is not None:
+            await clear_continuous_sft_winner(lineage, config.psql_db)
 
     response = await call_content_service(
         service_cst.GET_CONTINUOUS_SFT_DATA_ENDPOINT,

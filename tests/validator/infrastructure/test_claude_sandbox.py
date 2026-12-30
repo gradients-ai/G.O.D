@@ -4,9 +4,11 @@ from pathlib import Path
 import pytest
 
 from validator.infrastructure import claude_sandbox
+from validator.infrastructure.claude_sandbox import ReviewQueryError
 from validator.infrastructure.claude_sandbox import TransientReviewError
 from validator.infrastructure.claude_sandbox import agent_env
 from validator.infrastructure.claude_sandbox import confine_to_cwd_hooks
+from validator.infrastructure.claude_sandbox import is_rejected_request_error
 from validator.infrastructure.claude_sandbox import is_transient_api_error
 from validator.infrastructure.claude_sandbox import llm_credentials_set
 from validator.infrastructure.claude_sandbox import model_from_env
@@ -464,3 +466,112 @@ def test_unserved_model_is_tried_again_after_its_ttl(monkeypatch):
 )
 def test_is_unknown_model_error(text: str, expected: bool):
     assert claude_sandbox.is_unknown_model_error(text) is expected
+
+
+# What the proxy answered on 28 Dec for every claude-opus-5-5 query from the pinned CLI (other models worked).
+_REJECTED_400 = (
+    'API Error: 400 {"type":"error","error":{"type":"invalid_request_error",'
+    '"message":"The upstream provider rejected the request as invalid"},"request_id":"01MAYHFGY9HPS38GAC3T8FWGRN"}'
+)
+_PROD_400 = (_Result(_REJECTED_400, is_error=True), _CLI_EXIT)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (_REJECTED_400, True),
+        ("API Error: 400 input length and max_tokens exceed context limit", False),
+        ("API Error: 400 credit balance is too low", False),
+        ("API Error: 401 invalid key", False),
+        ("API Error: 4000 tokens", False),
+        ("", False),
+    ],
+)
+def test_is_rejected_request_error(text: str, expected: bool):
+    assert is_rejected_request_error(text) is expected
+
+
+def test_rejected_request_moves_to_the_next_model_without_waiting(_no_outage_and_no_sleep):
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_400, _Result("second")], "claude-opus-5": [_Result("ok")]})
+    assert _run_chain(query) == "ok"
+    assert seen == ["claude-opus-5-5", "claude-opus-5"]
+    assert _no_outage_and_no_sleep == []
+    # Not remembered: the next query tries the primary again.
+    assert _run_chain(query) == "second"
+    assert claude_sandbox._unserved_models == {}
+
+
+def test_rejected_request_on_the_last_model_raises_with_the_api_error():
+    query, seen = _model_query({"claude-opus-5-5": [_PROD_400]})
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query, models=["claude-opus-5-5"])
+    message = str(raised.value)
+    assert "model claude-opus-5-5" in message
+    assert "upstream provider rejected the request" in message
+    assert "exit code 1" in message
+    assert seen == ["claude-opus-5-5"]
+
+
+class _StderrOptions:
+    def __init__(self, model: str):
+        self.model = model
+        self.stderr = None
+
+
+def test_failed_query_error_carries_the_cli_stderr_tail():
+    async def query(prompt, options):
+        assert options.stderr is not None
+        options.stderr("starting")
+        options.stderr("fatal: proxy said no")
+        if False:
+            yield None
+        raise _CLI_EXIT
+
+    options = _StderrOptions("claude-opus-5")
+    with pytest.raises(ReviewQueryError, match="stderr: starting \\| fatal: proxy said no"):
+        asyncio.run(run_review_query(query, _Result, "p", options, label="test"))
+    assert options.stderr is None
+
+
+def test_stderr_callback_is_set_on_real_agent_options():
+    sdk = pytest.importorskip("claude_agent_sdk")
+    lines: list[str] = []
+    options = sdk.ClaudeAgentOptions(model="claude-opus-5")
+    copy = claude_sandbox._with_stderr(options, lines.append)
+    assert copy.stderr is not None and options.stderr is None
+    copy.stderr("x")
+    assert lines == ["x"]
+
+
+def test_rejected_request_on_every_model_tries_each_once_then_raises(_no_outage_and_no_sleep):
+    query, seen = _model_query({model: [_PROD_400] for model in _CHAIN})
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query)
+    assert seen == list(_CHAIN)
+    assert not isinstance(raised.value, claude_sandbox.TransientReviewError)
+    assert _no_outage_and_no_sleep == []
+
+
+def test_other_400_is_not_skipped_to_the_next_model():
+    too_long = (_Result("API Error: 400 input length and max_tokens exceed context limit", is_error=True), _CLI_EXIT)
+    query, seen = _model_query({"claude-opus-5-5": [too_long], "claude-opus-5": [_Result("ok")]})
+    with pytest.raises(ReviewQueryError):
+        _run_chain(query)
+    assert seen == ["claude-opus-5-5"]
+
+
+def test_rejected_request_on_the_last_model_without_a_cli_exit_is_not_a_verdict():
+    query, seen = _model_query({"claude-opus-5-5": [_Result(_REJECTED_400, is_error=True)]})
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query, models=["claude-opus-5-5"])
+    assert "upstream provider rejected" in str(raised.value)
+
+
+def test_unserved_model_on_the_last_model_without_a_cli_exit_is_not_a_verdict():
+    query, seen = _model_query(
+        {"claude-opus-5-5": [_Result("API Error: 404 not_found_error: model: claude-opus-5-5", is_error=True)]}
+    )
+    with pytest.raises(ReviewQueryError) as raised:
+        _run_chain(query, models=["claude-opus-5-5"])
+    assert "404" in str(raised.value)
+    assert seen == ["claude-opus-5-5"]

@@ -30,7 +30,7 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 
 ## Rounds
 
-The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed.
+In rounds 1 and 2 and the boss round, the models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed. Round 3 here is the [Affine task](#the-affine-task), on Affine's model, with no text task behind it.
 
 Each round is one task. Every miner in the round, and the boss, compresses the same input model at the same time.
 
@@ -38,13 +38,13 @@ Each round is one task. Every miner in the round, and the boss, compresses the s
 | --- | --- | --- | --- |
 | R1 | drawn | text boss's model on text round 1's instruct task | top 8 |
 | R2 | drawn | text boss's model on text round 2's instruct task | top 4, then the viability cut |
-| R3 | drawn | text boss's model on the medium instruct task | top 1 |
+| R3 | drawn | [Affine task](#the-affine-task): Affine-I-9B, graded by pass rate | top 1 |
 
 Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_results.py`](../validator/tournament/round_results.py).
 
 Each task's kind is free (the freeform track), fixed, mixed precision, MLX or GGUF, drawn per tournament: see [How kinds are drawn](#how-kinds-are-drawn). The three rounds of a tournament are three different kinds.
 
-- The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
+- The input models of rounds 1 and 2 and the boss round have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all; round 3's is Affine-I-9B. A compression tournament takes those tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
 - With fewer miners than slots, all advance.
 - Viability cut: the miners that advance from round 2 are checked against every possible round-3 ranking. A miner that no ranking could place first or joint first on average rank is dropped. Round 3 can therefore have fewer miners than advanced from round 2.
@@ -61,6 +61,10 @@ Each task's kind is free (the freeform track), fixed, mixed precision, MLX or GG
 
 </details>
 
+### The Affine task
+
+Round 3 of every tournament is the Affine task (`AFFINE_QUANT_SLOT`). Its kind and format are drawn as for any other task, GGUF included. The input model is Affine's Affine-I-9B (a text-only copy, `AFFINE_QUANT_MODEL_REPO`), the train split is the Affine maths rollouts (`--dataset-type` is `GrpoTask` columns, see [Dataset type](miner_text.md#dataset-type)), and the calibration rows are maths questions with short answers, without reference losses (see [The calibration set](#the-calibration-set)). Your model is graded on held-out maths questions by its pass rate, sampled and graded like the text GRPO task, except that generation has 4 hours on 2 H100s (`AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS`); an answer unfinished at the limit scores 0. Stored as a loss, `1 - pass rate`. Free: your model is compared with the uncompressed model question by question. It is out only when that paired test is 99% sure (one-sided, `pass_rate_test_confidence`) that your pass rate is more than the task's drawn budget below the uncompressed model's, in pass-rate points (`allowed_pass_rate_drop`). Otherwise it qualifies, and among qualifying entries fewest bytes wins; the nats penalty curve is not used. With a budget of 0 you are out only when the test is sure you are worse than the uncompressed model; a result a little below it by chance still qualifies. Fixed, mixed, MLX and GGUF: the fixed rule, on `1 - pass rate`. A GGUF entry is decoded to a bf16 model first and then generates in vLLM like every other entry (see [GGUF](#gguf)). If the Affine task cannot be created or its data prep keeps failing, round 3 is a normal compression task for the rest of the tournament (`AFFINE_QUANT_FALLBACK_*`), on the text boss's model on the medium instruct task and its data. A win on the Affine task can earn the Affine task prize ([Share per tournament](miner.md#share-per-tournament)).
+
 ## The boss round
 
 The challenger and the boss meet on four tasks. Both compress the same input model on each. They are played one at a time, least compute first; the next task starts 10 minutes after the last training run on the one before it ends, while that one is still being evaluated. The round stops once the crown is out of reach, and a task still training at that point is cancelled and counts as unplayed ([Boss round order](../validator/tournament/README.md#boss-round-order)).
@@ -70,16 +74,14 @@ The challenger and the boss meet on four tasks. Both compress the same input mod
 | 1 | drawn | text boss's model on text round 2's instruct task |
 | 2 | drawn | text boss's model on the medium instruct task |
 | 3 | drawn | text boss's continuous model |
-| 4 | drawn | text boss's continuous model |
+| 4 | drawn | text boss's model on text round 2's instruct task |
 
 Source: [`QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
 
 - The boss trains its four entries in the boss round, alongside the challenger.
 - Both players get the same kind and format on a task. See [How kinds are drawn](#how-kinds-are-drawn).
 - A task drawn free is the freeform track (the format is yours); every other kind is a fixed-track task.
-- From 11 January 2027 task 1 is a [general task](#general-tasks) on a 4-8.25B base model.
-
-**The Affine task.** One of the four tasks in every tournament is the Affine task instead: task 2, 3 or 4, picked per tournament, never task 1 (`AFFINE_QUANT_SLOT_CHOICES`). Its kind and format are drawn as for any other task. The input model is Affine's Affine-I-9B (a text-only copy, `AFFINE_QUANT_MODEL_REPO`), the train split is the Affine maths rollouts (`--dataset-type` is `GrpoTask` columns, see [Dataset type](miner_text.md#dataset-type)), and the calibration rows are maths questions with short answers, without reference losses (see [The calibration set](#the-calibration-set)). Your model is graded on held-out maths questions by its pass rate, sampled and graded like the text GRPO task, except that generation has 4 hours on 2 H100s (`AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS`); an answer unfinished at the limit scores 0. Stored as a loss, `1 - pass rate`. Free: your model is compared with the uncompressed model question by question. It is out only when that paired test is 99% sure (one-sided, `pass_rate_test_confidence`) that your pass rate is more than the task's drawn budget below the uncompressed model's, in pass-rate points (`allowed_pass_rate_drop`). Otherwise it qualifies, and among qualifying entries fewest bytes wins; the nats penalty curve is not used. With a budget of 0 you are out only when the test is sure you are worse than the uncompressed model; a result a little below it by chance still qualifies. Fixed, mixed, MLX and GGUF: the fixed rule, on `1 - pass rate`. A GGUF entry is decoded to a bf16 model first and then generates in vLLM like every other entry (see [GGUF](#gguf)). If the Affine task cannot be created or its data prep keeps failing, that task is a normal compression task for the rest of the tournament (`AFFINE_QUANT_FALLBACK_*`), with its usual model and data. A win on the Affine task can earn the Affine task prize ([Share per tournament](miner.md#share-per-tournament)).
+- From 11 January 2027 task 1 is a [general task](#general-tasks) on a 4-8.25B base model, and task 4 compresses the text boss's round-2 model. Before that, task 4 was a second compression of the continuous model.
 
 ## What your code receives
 
@@ -486,7 +488,7 @@ A tensor with more bits than that, fewer bits, or left float is a [scored fail](
 - The values are yours to choose: the check is on the layout, the score is on the loss. Any code that writes the block formats passes; `llama-quantize` is the reference for which tensor gets which type.
 - Convert from the input model with llama.cpp's `convert_hf_to_gguf.py` at the pinned commit, so tensor names and metadata are what llama.cpp expects. A file llama.cpp cannot load is a scored fail.
 - The bf16 reference of the task is scored in vLLM, as on every task. Every submission of a GGUF task is scored in llama.cpp, so you are compared with the other entries on one engine (on the Affine task every entry is decoded instead, below).
-- On the Affine task ([The boss round](#the-boss-round)) a GGUF task is graded on generations, not loss, and your file is not run in llama.cpp. It is held to the same check first, then decoded: every tensor is dequantised as llama.cpp reads it (gguf-py at the pinned commit, in float32, rounded to bf16 once) and put back under the input model's tensor names and layout, undoing what `convert_hf_to_gguf.py` changed (the rotary permutation, norm offsets, joined tensors, Qwen 3.5's `A_log` and value-head order). The decoded model, under the input model's own `config.json` and tokenizer, generates in vLLM with exactly the prompts, settings, seeds, time limit and grading of every other Affine entry ([`quant_gguf_decode.py`](../validator/evaluation/quant_gguf_decode.py)). A file whose tensors are not a conversion of the input model is a scored fail. Metadata, the tokenizer and chat template in your file and `rope_freqs` are not read.
+- On the Affine task ([The Affine task](#the-affine-task)) a GGUF task is graded on generations, not loss, and your file is not run in llama.cpp. It is held to the same check first, then decoded: every tensor is dequantised as llama.cpp reads it (gguf-py at the pinned commit, in float32, rounded to bf16 once) and put back under the input model's tensor names and layout, undoing what `convert_hf_to_gguf.py` changed (the rotary permutation, norm offsets, joined tensors, Qwen 3.5's `A_log` and value-head order). The decoded model, under the input model's own `config.json` and tokenizer, generates in vLLM with exactly the prompts, settings, seeds, time limit and grading of every other Affine entry ([`quant_gguf_decode.py`](../validator/evaluation/quant_gguf_decode.py)). A file whose tensors are not a conversion of the input model is a scored fail. Metadata, the tokenizer and chat template in your file and `rope_freqs` are not read.
 
 ### Freeform track: artifact and decoder
 
@@ -686,7 +688,7 @@ Then check two things by hand:
 - [ ] Your code reads `QUANT_TARGET` and `QUANT_CALIBRATION_PATH`, which every compression task sets.
 - [ ] A complete output and `quant_manifest.json` are in your output directory before the deadline.
 - [ ] Fixed: the input model's `config.json` with `quantization_config` added, and the exact tensor set for the format in `--quant-spec`.
-- [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"`, `"kind": "mlx"` and `"kind": "gguf"`. Any round can draw any kind.
+- [ ] Every kind of `--quant-spec` is handled: a fixed format, `"kind": "mixed"`, `"kind": "mlx"` and `"kind": "gguf"`. Any round can draw any kind, round 3 (the Affine task) included.
 - [ ] MLX: an MLX checkpoint in the task's bits and group size, with `quantization: {group_size, bits}` in `config.json`.
 - [ ] GGUF: one `.gguf` file in the task's file type, every tensor in the type `llama-quantize` gives it.
 - [ ] General tasks: raw-text rows (`field_output` is `null`, the text is in the `text` column), a base model as `--model`, and 2,048-token calibration rows are handled.

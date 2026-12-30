@@ -14,7 +14,9 @@ import torch
 
 from validator.evaluation.denoising_mse import flow_cases
 from validator.evaluation.denoising_mse import flow_prediction_mse
+from validator.evaluation.evaluation_logging import EvalProgress
 from validator.evaluation.evaluation_logging import configure_eval_logging
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.image_artifacts import atomic_json
 from validator.evaluation.image_artifacts import materialize_model
 from validator.evaluation.image_artifacts import prepare_base
@@ -131,6 +133,7 @@ def evaluate(config, output):
         conditioning_cache = {}
         for model_index, repo in enumerate(config["models"], start=1):
             started = time.monotonic()
+            log_model_start(logger, model_index, len(config["models"]), repo)
             try:
                 logger.info(
                     "eval_stage=candidate_lora %s/%s repo=%s",
@@ -144,6 +147,8 @@ def evaluate(config, output):
                 vectors = {"text": [], "no_text": []}
                 first_check = None
                 logger.info("eval_stage=score_images repo=%s images=%s", repo, len(cases))
+                # One line per image, as the scored-image lines; running eval_loss is the mean of both modes' losses.
+                progress = EvalProgress(len(cases), "image eval", 0, "eval_loss", logger)
 
                 def conditioning(prompt):
                     if prompt not in candidate_conditioning:
@@ -187,6 +192,8 @@ def evaluate(config, output):
                         item["name"],
                         time.monotonic() - image_started,
                     )
+                    progress.update(1, float(np.mean(vectors["text"] + vectors["no_text"])))
+                progress.finish(float(np.mean(vectors["text"] + vectors["no_text"])) if cases else None)
                 logger.info("eval_stage=repeatability_check repo=%s", repo)
                 data, questions, positive, negative, cfg, original = first_check
                 repeated = run_pass(data, questions, positive, negative, cfg)

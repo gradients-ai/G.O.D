@@ -43,12 +43,14 @@ SLOTS = t_cst.QUANT_KIND_DRAW_SLOTS
 DRAW_KINDS = tuple(draw_kind for draw_kind in t_cst.QUANT_DRAW_KINDS if draw_kind.kind != QuantKind.GGUF)
 KINDS = [draw_kind.kind for draw_kind in DRAW_KINDS]
 # The first tournaments whose two free slots drew the same budget, and the budgets they end up with.
-PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
+PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0014", [0.0, 0.03])]
+# The same for the slots of tournaments created before BOSS_R2_FIXED replaced BOSS_CONTINUOUS_FIXED.
+PREVIOUS_PINNED_REPEATS = [("tourn_0001", [0.04, 0.0]), ("tourn_0011", [0.03, 0.0]), ("tourn_0017", [0.0, 0.05])]
 WIDTH_KEYS = {option.quant_format: option.width_key for draw_kind in DRAW_KINDS for option in draw_kind.options}
 
 
-def draw_quant_kinds(tournament_id: str, kinds=DRAW_KINDS):
-    return quant_kind_draw.draw_quant_kinds(tournament_id, kinds)
+def draw_quant_kinds(tournament_id: str, kinds=DRAW_KINDS, **kwargs):
+    return quant_kind_draw.draw_quant_kinds(tournament_id, kinds, **kwargs)
 
 
 def _passes(tournament_id: str) -> list[list]:
@@ -82,8 +84,12 @@ class TestTheData:
             "boss_r2_freeform",
             "boss_r3_fixed",
             "boss_continuous_freeform",
-            "boss_continuous_fixed",
+            "boss_r2_fixed",
         ]
+
+    def test_the_previous_slots_differ_only_in_the_last_slot(self) -> None:
+        assert t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS[:-1] == SLOTS[:-1]
+        assert t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS[-1] == QuantSourceSlot.BOSS_CONTINUOUS_FIXED
 
     def test_the_kinds_and_their_options(self) -> None:
         options = {draw_kind.kind: [option.quant_format for option in draw_kind.options] for draw_kind in DRAW_KINDS}
@@ -182,9 +188,30 @@ class TestTheDraw:
             ("fixed", "W2A16-asym-g32"),
             ("mixed", "mixed-2.5bpw"),
             ("free", None),
+            ("mlx", "mlx-3bit-g128"),
+        ]
+        assert [draw.nats_budget for draw in draws.values()] == [0.0, None, None, None, None, 0.03, None]
+
+    def test_known_draws_of_the_previous_slots_never_move(self) -> None:
+        # Pinned: tournaments created before BOSS_R2_FIXED was added keep these tasks.
+        draws = draw_quant_kinds("tourn_1", slots=t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS)
+
+        assert [(draw.kind.value, draw.quant_format and draw.quant_format.value) for draw in draws.values()] == [
+            ("free", None),
+            ("mixed", "mixed-3.5bpw"),
+            ("mlx", "mlx-2bit-g128"),
+            ("fixed", "W2A16-asym-g32"),
+            ("mixed", "mixed-2.5bpw"),
+            ("free", None),
             ("mlx", "mlx-4bit-g64"),
         ]
         assert [draw.nats_budget for draw in draws.values()] == [0.0, None, None, None, None, 0.03, None]
+
+    def test_the_first_six_slots_draw_the_same_under_both_slot_tuples(self) -> None:
+        for tournament_id in TOURNAMENT_IDS:
+            now = draw_quant_kinds(tournament_id)
+            previous = draw_quant_kinds(tournament_id, slots=t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS)
+            assert [now[slot] for slot in SLOTS[:-1]] == [previous[slot] for slot in SLOTS[:-1]]
 
     def test_task_type_follows_the_kind(self) -> None:
         for draw in draw_quant_kinds("tourn_1").values():
@@ -286,6 +313,18 @@ class TestFreeSlotBudgets:
 
         assert repeats[:3] == PINNED_REPEATS
 
+    def test_a_known_repeat_of_the_previous_slots_is_redrawn_the_same_way_every_time(self) -> None:
+        slots = t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS
+        repeats = []
+        for tournament_id in TOURNAMENT_IDS:
+            draws = draw_quant_kinds(tournament_id, slots=slots)
+            free_slots = tuple(slot for slot in slots if draws[slot].kind == QuantKind.FREE)
+            plain = [slot_nats_budget(tournament_id, slot, free_slots) for slot in free_slots]
+            if len(set(plain)) != len(plain):
+                repeats.append((tournament_id, [draws[slot].nats_budget for slot in free_slots]))
+
+        assert repeats[:3] == PREVIOUS_PINNED_REPEATS
+
     def test_a_second_free_slot_draws_its_own_budget(self) -> None:
         second_budgets = set()
         for tournament_id in TOURNAMENT_IDS:
@@ -302,7 +341,17 @@ class TestQuantSlotDraw:
             for slot in SLOTS:
                 assert quant_slot_draw(tournament_id, slot) == quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
 
-    @pytest.mark.parametrize("slot", [slot for slot in QuantSourceSlot if slot not in SLOTS])
+    def test_the_previous_continuous_fixed_slot_draws_over_the_previous_slots(self) -> None:
+        for tournament_id in TOURNAMENT_IDS[:50]:
+            previous = draw_quant_kinds(tournament_id, t_cst.QUANT_DRAW_KINDS, slots=t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS)
+            assert (
+                quant_slot_draw(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
+                == previous[QuantSourceSlot.BOSS_CONTINUOUS_FIXED]
+            )
+
+    @pytest.mark.parametrize(
+        "slot", [slot for slot in QuantSourceSlot if slot not in SLOTS and slot not in t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS]
+    )
     def test_a_slot_outside_the_draw_is_refused(self, slot) -> None:
         with pytest.raises(ValueError):
             quant_slot_draw("tourn_1", slot)

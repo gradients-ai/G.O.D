@@ -56,6 +56,7 @@ from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.errors import evaluation_error_result
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.evaluators.grpo_absolute import Grade
 from validator.evaluation.evaluators.grpo_absolute import GrpoSelfTestFailed
 from validator.evaluation.evaluators.grpo_absolute import available_cpus
@@ -235,7 +236,8 @@ def run_grade_mode(run: QuantGradeRun, generate: Generate | None = None) -> None
             "does not measure it next to a submission (the reference pre-pass does)"
         )
 
-    for repo in run.repos:
+    for index, repo in enumerate(run.repos, start=1):
+        log_model_start(logger, index, len(run.repos), repo)
         if repo in load_results():
             logger.info(f"Skipping {repo} as it's already evaluated")
             continue
