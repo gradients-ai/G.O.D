@@ -11,7 +11,6 @@ on first use, so this module imports without them.
 import hashlib
 import json
 import random
-import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +18,8 @@ from pydantic import BaseModel
 
 import validator.evaluation.constants as vcst
 from core.logging import get_logger
+from validator.evaluation.evaluation_logging import EvalProgress
+from validator.evaluation.grpo_rewards import progress_reporter
 from validator.evaluation.grpo_rewards import run_in_workers
 
 
@@ -118,7 +119,7 @@ def grade_in_workers(
 ) -> list[list[IfevalGrade]]:
     """answers[row][sample] graded, in the same shape; an answer of None (an unscored sample) is not graded and fails
     every instruction. processes=0 grades in this process. GradingFailed as grpo_rewards.run_in_workers raises it.
-    Logs how many samples are graded every GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS while it runs."""
+    Logs EvalProgress lines (stage "grpo ifeval grading", in chunks) while it runs."""
     if len(rows) != len(answers):
         raise ValueError(f"{len(rows)} IFEval rows but answers for {len(answers)}")
     pairs = [(row, answer) for row, samples in zip(rows, answers) for answer in samples if answer is not None]
@@ -127,17 +128,16 @@ def grade_in_workers(
         IfevalChunk(rows=[row for row, _ in pairs[start : start + size]], answers=[a for _, a in pairs[start : start + size]])
         for start in range(0, len(pairs), size)
     ]
-    started = time.monotonic()
-
-    def log_progress(chunks_done: int) -> None:
-        graded = min(len(pairs), chunks_done * size)
-        logger.info(f"{label}: IFEval {graded}/{len(pairs)} samples graded in {time.monotonic() - started:.0f} s")
-
+    logger.info(f"{label}: grading {len(pairs)} IFEval samples in {len(chunks)} chunks")
+    progress = EvalProgress(len(chunks), "grpo ifeval grading", vcst.EVAL_PROGRESS_LOG_SECONDS, eval_logger=logger)
     if processes <= 0:
-        graded_chunks = [grade_chunk(chunk) for chunk in chunks]
+        graded_chunks = []
+        for chunk in chunks:
+            graded_chunks.append(grade_chunk(chunk))
+            progress.update()
     else:
-        graded_chunks = run_in_workers(grade_chunk, chunks, processes, timeout_seconds, on_progress=log_progress)
-    log_progress(len(chunks))
+        graded_chunks = run_in_workers(grade_chunk, chunks, processes, timeout_seconds, on_progress=progress_reporter(progress))
+    progress.finish()
     flat = iter(grade for chunk in graded_chunks for grade in chunk)
     return [
         [unscored_grade(row) if answer is None else next(flat) for answer in samples] for row, samples in zip(rows, answers)

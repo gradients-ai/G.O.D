@@ -219,7 +219,8 @@ def test_grading_in_workers_matches_inline_and_logs_progress(monkeypatch):
 
     assert inline == in_workers
     assert [[grade.strict for grade in samples] for samples in inline] == [[True, False, False], [True, False, False]]
-    assert lines[-1].startswith("org/repo: IFEval 4/4 samples graded in ")
+    assert lines[0] == "org/repo: grading 4 IFEval samples in 1 chunks"
+    assert lines[-1].startswith("Eval progress [grpo ifeval grading]: 1/1 (100.0%)")
 
 
 def test_run_in_workers_reports_progress_while_it_waits(monkeypatch):
