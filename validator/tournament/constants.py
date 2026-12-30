@@ -305,6 +305,13 @@ def continuous_sft_usable_train_index(train_index: int) -> int:
     return train_index
 
 
+def continuous_sft_starts_new_pass(cursor: int, train_index: int) -> bool:
+    """True when train_index (the usable index a task trains on) is in a later pass over the chunks than the last chunk
+    the lineage trained on (cursor - 1): the cursor wrapped, so the task trains the lineage's seed model again, not the
+    last winner. False on the first run (cursor 0), which trains the seed anyway."""
+    return cursor > 0 and train_index // CONTINUOUS_SFT_NUM_CHUNKS > (cursor - 1) // CONTINUOUS_SFT_NUM_CHUNKS
+
+
 # Knockout round task counts
 KNOCKOUT_PAIR_TASKS = 1
 

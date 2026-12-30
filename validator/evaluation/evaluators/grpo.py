@@ -32,6 +32,7 @@ from validator.evaluation.common import log_memory_stats
 from validator.evaluation.common import sanitize_tokenizer_for_models
 from validator.evaluation.common import save_results_dict
 from validator.evaluation.dataset_utils import build_dummy_train_dataset
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.grpo_rewards import build_trl_reward_wrappers
 from validator.evaluation.grpo_rewards import load_reward_functions
 from validator.evaluation.grpo_rewards import parse_extra_data
@@ -100,6 +101,11 @@ def evaluate_grpo_model(
     raw_rewards = trl_rewards.raw_rewards
     wrapped_reward_funcs = trl_rewards.wrappers
 
+    def running_reward() -> float | None:
+        """The total average weighted reward so far, from the rewards the wrappers already captured."""
+        means = [sum(values) / len(values) for values in captured_rewards.values() if values]
+        return sum(means) if means else None
+
     @find_executable_batch_size(starting_batch_size=cst.GRPO_INITIAL_BATCH_SIZE)
     def evaluate_grpo_with_batch_size(batch_size):
         num_generations = max(2, cst.GRPO_DEFAULT_NUM_GENERATIONS)  # Ensure minimum of 2
@@ -115,6 +121,12 @@ def evaluate_grpo_model(
             beta=0.0,
             num_generations=num_generations,
         )
+        progress_callback = ProgressLoggerCallback(
+            log_interval_seconds=evaluation_config.log_interval_seconds,
+            stage="grpo eval",
+            metric="reward",
+            running_value=running_reward,
+        )
         grpo_trainer = GRPOTrainer(
             model=finetuned_model,
             reward_funcs=wrapped_reward_funcs,
@@ -122,7 +134,7 @@ def evaluate_grpo_model(
             train_dataset=build_dummy_train_dataset(eval_dataset),
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
-            callbacks=[ProgressLoggerCallback(log_interval_seconds=evaluation_config.log_interval_seconds)],
+            callbacks=[progress_callback],
         )
 
         results = grpo_trainer.evaluate()
@@ -251,7 +263,8 @@ def main():
 
     timeout_seconds = 18_000
 
-    for repo in repos:
+    for index, repo in enumerate(repos, start=1):
+        log_model_start(logger, index, len(repos), repo)
         try:
             evaluation_args = EvaluationArgs(
                 dataset=dataset,

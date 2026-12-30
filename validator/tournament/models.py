@@ -1270,6 +1270,9 @@ class DedupResult(BaseModel):
     evasion_hotkeys: list[str] = []
     unclonable_hotkeys: list[str] = []
     unresolved_pairs: list[tuple[str, str]] = []
+    # Pairs sent to the T2 judge, and the distinct errors that left pairs without a verdict (at most a few).
+    pairs_judged: int = 0
+    judge_errors: list[str] = []
 
 
 class ChunkScheme(str, Enum):

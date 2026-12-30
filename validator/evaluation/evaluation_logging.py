@@ -1,11 +1,92 @@
 import json
 import logging
+import math
 import os
 import re
 import sys
+import time
+from collections.abc import Callable
 
 
 _BASILICA_LOG_LINE_OFFSETS: dict[str, int] = {}
+
+
+class EvalProgress:
+    """Progress lines for one evaluation loop, in the one format the ops dashboard parses:
+
+        Eval progress [<stage>]: <done>/<total> (<pct>%), elapsed <s>s, ETA <s>s|?[, running <metric>=<value>]
+
+    A line is written when the loop starts (0/total), at most every log_interval_seconds while it runs, and once by
+    finish(). An unknown total is written as 0, with 0.0% and ETA ?. The stage is a short lowercase label without "]".
+    The running value may be a number or a zero-argument callable, which is only called when a line is written (so a
+    value that costs a device sync is read at most once per line); None or a non-finite value leaves the metric out.
+
+    Standard library only, so the quant and image evaluator images can import it.
+    """
+
+    def __init__(
+        self,
+        total: int | None,
+        stage: str,
+        log_interval_seconds: float,
+        metric: str | None = None,
+        eval_logger: logging.Logger | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.total = total if total and total > 0 else 0
+        self.stage = stage.replace("]", "")
+        self.log_interval_seconds = log_interval_seconds
+        self.metric = metric
+        self.logger = eval_logger or logging.getLogger(__name__)
+        self.clock = clock
+        self.done = 0
+        self.started = clock()
+        self.finished = False
+        self.log()
+
+    def update(self, n: int = 1, value=None) -> None:
+        self.done += n
+        # At the total the line is left to finish(), so the last line is not written twice.
+        reached = bool(self.total) and self.done >= self.total
+        if not reached and self.clock() - self.last_logged >= self.log_interval_seconds:
+            self.log(value)
+
+    def finish(self, value=None) -> None:
+        """The final line; later calls write nothing."""
+        if not self.finished:
+            self.finished = True
+            self.log(value)
+
+    def log(self, value=None) -> None:
+        """Never raises: a logging problem must not fail an evaluation."""
+        try:
+            now = self.clock()
+            self.last_logged = now
+            self.logger.info(self.line(now, value))
+        except Exception as e:
+            self.logger.debug(f"Eval progress line for {self.stage} not written: {e!r}")
+
+    def line(self, now: float, value=None) -> str:
+        elapsed = max(now - self.started, 0.0)
+        percent = 100 * self.done / self.total if self.total else 0.0
+        if self.total and self.done >= self.total:
+            eta = "0s"
+        elif self.total and self.done > 0:
+            eta = f"{elapsed / self.done * (self.total - self.done):.0f}s"
+        else:
+            eta = "?"
+        text = f"Eval progress [{self.stage}]: {self.done}/{self.total} ({percent:.1f}%), elapsed {elapsed:.0f}s, ETA {eta}"
+        if self.metric is not None:
+            if callable(value):
+                value = value()
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                text += f", running {self.metric}={value:.6f}"
+        return text
+
+
+def log_model_start(eval_logger: logging.Logger, index: int, total: int, repo: str) -> None:
+    """The line each evaluator's main loop writes before a model, parsed by the ops dashboard."""
+    eval_logger.info(f"Evaluating model {index}/{total}: {repo}")
 
 
 def configure_eval_logging() -> None:
