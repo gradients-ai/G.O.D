@@ -239,6 +239,7 @@ class TestTournamentPaths:
         monkeypatch.setattr(seed_tasks, "create_chained_continuous_quant_task", fake_continuous)
         upstream = MagicMock(spec=ChatRawTask)
         upstream.task_id = uuid.uuid4()
+        upstream.model_id = "org/text-model"
         monkeypatch.setattr(seed_tasks.task_sql, "get_task", AsyncMock(return_value=upstream))
         monkeypatch.setattr(seed_tasks, "get_continuous_sft_task_chunk", AsyncMock(return_value=SimpleNamespace(train_index=3)))
         slot = QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM

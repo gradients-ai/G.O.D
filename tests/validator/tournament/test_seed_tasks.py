@@ -19,6 +19,7 @@ from core.constants.quant import QUANT_MODEL_SIZE_B
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
+from validator.db.sql import quant_sources as quant_sources_sql
 from validator.db.sql import submissions_and_scoring as submissions_and_scoring_sql
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournament_seeds as seeds_sql
@@ -219,10 +220,12 @@ def env(monkeypatch):
     monkeypatch.setattr(seed_tasks, "_get_text_models", text_models)
     monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
     monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
-    monkeypatch.setattr(seed_tasks, "filter_gguf_supported", lambda pool: pool)
+    monkeypatch.setattr(seed_tasks, "filter_some_kind_supported", lambda pool, kinds: pool)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", make_instruct)
     monkeypatch.setattr(seed_tasks, "create_chained_quant_task", make_chained)
     monkeypatch.setattr(seed_tasks, "repoint_chained_quant_task", ns.repoint)
+    # No task here belongs to a bound quant tournament (tests that need one install FakeQuantSourceStore).
+    monkeypatch.setattr(quant_sources_sql, "get_quant_task_source", AsyncMock(return_value=None))
     monkeypatch.setattr(seed_tasks, "send_to_discord", ns.alerts)
     monkeypatch.setattr(seed_tasks, "_SEED_HALT_ALERTED", set())
     monkeypatch.setattr(seed_tasks, "_SEED_ISSUE_ALERTED", set())
@@ -1621,21 +1624,28 @@ class TestCreateSeedFailures:
 
 
 @pytest.mark.parametrize(
-    ("role", "gguf_checked"),
+    ("role", "expected_filter"),
     [
-        (SeedRole.TEXT_R1, True),
-        (SeedRole.TEXT_R2, True),
-        (SeedRole.TEXT_R3, True),
-        (SeedRole.INPUT_SMALL, False),
+        (SeedRole.TEXT_R1, "some_kind"),
+        (SeedRole.TEXT_R2, "some_kind"),
+        (SeedRole.TEXT_R3, "some_kind"),
+        (SeedRole.INPUT_SMALL, "some_kind"),
+        (SeedRole.BOSS_INSTRUCT, "quant"),
     ],
 )
-async def test_the_text_seeds_compression_compresses_take_only_models_the_gguf_check_accepts(monkeypatch, role, gguf_checked):
-    """Any compression slot may draw GGUF, and the draw happens later in the compression tournament, so every text instruct
-    seed comes from the architectures a GGUF file can be held to."""
+async def test_compression_linked_seeds_draw_models_some_kind_can_use(monkeypatch, role, expected_filter):
+    """A text or input seed feeds a compression slot whose kind is drawn later and changes to one that fits, so its model
+    needs at least one kind it fits. The boss instruct seed feeds only the chained free and fixed seeds and keeps to the
+    quant-compatible pool."""
     marks = []
 
-    def gguf(pool):
-        marks.append("gguf")
+    def compatible(pool):
+        marks.append("quant")
+        return pool
+
+    def some_kind(pool, kinds):
+        marks.append("some_kind")
+        assert tuple(kinds) == t_cst.COMPRESSION_LINKED_KINDS
         return pool
 
     async def models(*_):
@@ -1646,9 +1656,40 @@ async def test_the_text_seeds_compression_compresses_take_only_models_the_gguf_c
     monkeypatch.setattr(seed_tasks, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
     monkeypatch.setattr(seed_tasks, "_excluded_datasets", AsyncMock(return_value=frozenset()))
     monkeypatch.setattr(seed_tasks, "_without_datasets", lambda datasets, excluded: datasets)
-    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", lambda pool: pool)
-    monkeypatch.setattr(seed_tasks, "filter_gguf_supported", gguf)
+    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", compatible)
+    monkeypatch.setattr(seed_tasks, "filter_some_kind_supported", some_kind)
     monkeypatch.setattr(seed_tasks, "create_synthetic_instruct_text_task", made)
 
     assert await seed_tasks._draw_instruct(role, TID, SimpleNamespace(keypair=None)) == "task"
-    assert marks == (["gguf"] if gguf_checked else [])
+    assert marks == [expected_filter]
+    drawn = made.await_args.args[1]
+    assert [model async for model in drawn] == ["org/model"]
+
+
+@pytest.mark.parametrize("role", sorted(t_cst.TEXT_SEED_SIZE_B, key=lambda role: role.value))
+async def test_a_text_round_task_drawn_for_a_failed_role_draws_from_the_whole_band(monkeypatch, role):
+    """No compression task compresses a task drawn in place of a failed text role, so its model is drawn from the role's
+    whole size band: no compression-kind filter, unlike the seed it replaces."""
+    bands = []
+
+    async def models(keypair, low, high):
+        bands.append((low, high))
+        for model_id in ("org/moe", "org/remote-code", "org/dense"):
+            yield model_id
+
+    def no_filter(*_args, **_kwargs):
+        raise AssertionError("a text round task drawn for a failed role is never filtered by compression kind")
+
+    made = AsyncMock(return_value="task")
+    monkeypatch.setattr(task_creator, "_get_text_models", models)
+    monkeypatch.setattr(task_creator, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
+    monkeypatch.setattr(task_creator, "create_synthetic_instruct_text_task", made)
+    monkeypatch.setattr(seed_tasks, "filter_some_kind_supported", no_filter)
+    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", no_filter)
+
+    assert await task_creator.draw_text_round_task(role, SimpleNamespace(keypair=None)) == "task"
+    drawn = made.await_args.args[1]
+    assert [model async for model in drawn] == ["org/moe", "org/remote-code", "org/dense"]
+    assert bands == [t_cst.TEXT_SEED_SIZE_B[role]]
+    assert made.await_args.args[2] == "datasets"
+    assert made.await_args.kwargs == dict(enable_kl=False, allow_augmentation=True, carve_calibration=True)

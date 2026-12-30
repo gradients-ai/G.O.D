@@ -99,6 +99,7 @@ SUPPORTED_TOURNAMENT_IMAGE_MODEL_TYPES = {
     ImageModelType.MOSS_IMAGE_BASE,
 }
 
+
 def maybe_get_yarn_factor() -> int | None:
     """
     Randomly decide whether to apply YaRN extension and return the factor.
@@ -153,11 +154,7 @@ async def _get_image_models(keypair: Keypair) -> AsyncGenerator[ImageModelInfo, 
             await asyncio.sleep(5)
             continue
 
-        models = [
-            model_info
-            for model_info in response.models
-            if model_info.model_type in SUPPORTED_TOURNAMENT_IMAGE_MODEL_TYPES
-        ]
+        models = [model_info for model_info in response.models if model_info.model_type in SUPPORTED_TOURNAMENT_IMAGE_MODEL_TYPES]
         if not models:
             logger.error(f"No supported image models returned from {service_cst.GET_IMAGE_MODELS_ENDPOINT}: {response_data}")
             await asyncio.sleep(5)
@@ -212,9 +209,7 @@ async def _get_instruct_text_datasets(keypair: Keypair) -> AsyncGenerator[Datase
     """Round-robin generator that cycles through all dataset size bins."""
 
     bins = data_cst.DATASET_BINS_TO_SAMPLE
-    bin_generators = [
-        _get_datasets_for_bin(min_rows, max_rows, keypair, False) for min_rows, max_rows in bins
-    ]
+    bin_generators = [_get_datasets_for_bin(min_rows, max_rows, keypair, False) for min_rows, max_rows in bins]
 
     while True:
         for generator in bin_generators:
@@ -319,9 +314,7 @@ def get_grpo_training_hours(num_params: float | None) -> float:
     return min(data_cst.MAX_TRAINING_HOURS, max(data_cst.TRAINING_HOURS_MIN, hours))
 
 
-def _get_training_hours_from_num_rows(
-    num_rows: int, model_id: str | None = None, task_type: TaskType | None = None
-) -> float:
+def _get_training_hours_from_num_rows(num_rows: int, model_id: str | None = None, task_type: TaskType | None = None) -> float:
     """Pre-prep estimate using ASSUMED_TOKENS_PER_ROW until measured stats arrive."""
     num_params = get_model_num_params(model_id) if model_id is not None else None
     if not num_params:
@@ -449,9 +442,7 @@ def _quant_token_work(workload: QuantWorkload, mean_seq: float, train_tokens: in
     return evaluation + training + forward
 
 
-def quant_hours_breakdown(
-    task_type: TaskType, num_params: float, baseline_stats, boss: bool
-) -> QuantHoursBreakdown | None:
+def quant_hours_breakdown(task_type: TaskType, num_params: float, baseline_stats, boss: bool) -> QuantHoursBreakdown | None:
     """Token, model-size and host seconds plus the clamped quarter-hour budget; None when the stats are unusable."""
     if not _has_usable_quant_stats(baseline_stats):
         return None
@@ -558,8 +549,7 @@ async def _is_dataset_degenerate(ds_name: str, task_type: TaskType, psql_db: PSQ
         noise_low, noise_high = synth_cst.DEGENERATE_DPO_NOISE_BAND
         if noise_low <= best_loss <= noise_high:
             logger.warning(
-                f"Dataset {ds_name} rejected: best DPO test_loss {best_loss:.4f} in noise range "
-                f"[{noise_low}, {noise_high}]"
+                f"Dataset {ds_name} rejected: best DPO test_loss {best_loss:.4f} in noise range [{noise_low}, {noise_high}]"
             )
             return True
 
@@ -569,9 +559,7 @@ async def _is_dataset_degenerate(ds_name: str, task_type: TaskType, psql_db: PSQ
 async def _has_known_high_near_duplicate_rate(ds_name: str, task_type: TaskType, psql_db: PSQLDB) -> bool:
     """Skip datasets whose persisted near_duplicate_rate already exceeded the gate, before paying for prep."""
     try:
-        rates = await get_dataset_near_duplicate_rates(
-            ds_name, psql_db, synth_cst.NEAR_DUP_HISTORY_LOOKBACK_DAYS, task_type
-        )
+        rates = await get_dataset_near_duplicate_rates(ds_name, psql_db, synth_cst.NEAR_DUP_HISTORY_LOOKBACK_DAYS, task_type)
     except Exception as e:
         logger.warning(f"Failed to query near-duplicate history for {ds_name}, allowing dataset: {e}")
         return False
@@ -636,9 +624,7 @@ def _augmentation_config_for_model(
     num_params = get_model_num_params(model_id)
     if skip_augmentation_for_params(num_params):
         size_b = (num_params or 0) / 1_000_000_000
-        logger.info(
-            f"Skipping augmentation for {model_id} ({size_b:.1f}B >= {prep_cst.AUGMENTATION_SKIP_MIN_SIZE_B}B)"
-        )
+        logger.info(f"Skipping augmentation for {model_id} ({size_b:.1f}B >= {prep_cst.AUGMENTATION_SKIP_MIN_SIZE_B}B)")
         return None
     return maybe_get_augmentation_config(task_type)
 
@@ -701,10 +687,7 @@ def _get_generic_reward_functions() -> list[RewardFunction]:
 
     code_strings = sample_template_groups(n=total_rewards, rng=random.Random())
 
-    reward_functions = [
-        RewardFunction(reward_func=code, is_generic=True, reward_weight=1.0)
-        for code in code_strings
-    ]
+    reward_functions = [RewardFunction(reward_func=code, is_generic=True, reward_weight=1.0) for code in code_strings]
 
     reward_functions = _randomize_reward_weights(reward_functions)
 
@@ -843,8 +826,7 @@ def _check_affine_grpo_build(
     report = build.report
     if report.test_rows < min_test_rows:
         raise ValueError(
-            f"Affine GRPO build {build.build_id} has {report.test_rows} eligible test prompts, "
-            f"under the floor of {min_test_rows}"
+            f"Affine GRPO build {build.build_id} has {report.test_rows} eligible test prompts, under the floor of {min_test_rows}"
         )
     if report.prompts_mixed_rewards < synth_cst.AFFINE_GRPO_MIN_MIXED_REWARD_PROMPTS:
         raise ValueError(
@@ -1576,6 +1558,43 @@ async def recreate_chained_quant_task(config: Config, task: QuantFixedRawTask | 
     return await add_task(fresh, config.psql_db)
 
 
+# The fields of one quant track that the other has not (quant_tasks columns of the fixed or the freeform track).
+_QUANT_TRACK_FIELDS = {"task_type", "quant_spec", "bar_cap", "penalty_knee", "penalty_curvature", "penalty_unit"}
+
+
+async def change_quant_task_kind(
+    config: Config,
+    task: QuantFixedRawTask | QuantFreeformRawTask,
+    task_type: TaskType,
+    *,
+    quant_format: AnyQuantFormat | None,
+    tournament_id: str | None,
+    nats_budget: float | None = None,
+) -> QuantFixedRawTask | QuantFreeformRawTask:
+    """A held quant task with another kind (a slot whose drawn kind cannot use its text task's model,
+    quant_kind_draw.slot_draw_for_model). The task itself when nothing changes; a copy with the format's spec when the
+    track stays; else a task of the other track with the same id and every other field, its penalty fields set as at
+    creation (_freeform_penalty_fields) and its hours the new track's flat budget for its size (prep resizes them). The task
+    passed in is never changed, and nothing is saved: the caller's update_task writes the result."""
+    # The spec with every field set, as update_task writes only set fields (nested ones too) and add_task writes them all.
+    quant_spec = None if quant_format is None else type(quant_format.spec()).model_validate(quant_format.spec().model_dump())
+    if task.task_type == task_type:
+        if task_type == TaskType.QUANTFIXEDTASK and task.quant_spec != quant_spec:
+            return task.model_copy(update={"quant_spec": quant_spec})
+        return task
+    # Every field is passed, task_type included: update_task writes only the fields a task was built with.
+    fields = task.model_dump(exclude=_QUANT_TRACK_FIELDS) | {"task_type": task_type}
+    fields["hours_to_complete"] = quant_flat_hours(task_type, task.model_params_count, boss=True)
+    if task_type == TaskType.QUANTFIXEDTASK:
+        return QuantFixedRawTask(**fields, quant_spec=quant_spec)
+    # The penalty columns are set explicitly (defaults first): a row coming from the fixed track holds NULLs there, and
+    # update_task writes only set fields.
+    defaults = QuantFreeformRawTask.model_fields
+    penalty = {name: defaults[name].default for name in ("bar_cap", "penalty_knee", "penalty_curvature")}
+    penalty |= await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget)
+    return QuantFreeformRawTask(**fields, **penalty)
+
+
 def _continuous_quant_dataset_type() -> ChatTemplateDatasetType:
     """ShareGPT chat data under the base's own template (as the continuous-SFT task), the other fields ChatRawTask's."""
     chat_defaults = ChatRawTask.model_fields
@@ -1603,9 +1622,7 @@ async def _fetch_continuous_quant_chunk(config: Config, train_index: int) -> Con
     if not train_url or not test_url:
         raise ValueError(f"continuous-SFT data response for train_index={train_index} is missing a train or test url")
     logger.info(f"Retrieved continuous chunk data for train_index={train_index}")
-    return ContinuousChunk(
-        train_url=train_url, test_url=test_url, label=response.get("ds") or f"train-index-{train_index}"
-    )
+    return ContinuousChunk(train_url=train_url, test_url=test_url, label=response.get("ds") or f"train-index-{train_index}")
 
 
 async def recreate_quant_task(

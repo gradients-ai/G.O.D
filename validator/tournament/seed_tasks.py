@@ -60,8 +60,8 @@ from validator.tasks.models import RawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_input_repo import is_adapter_repo
-from validator.tasks.quant_shapes import filter_gguf_supported
 from validator.tasks.quant_shapes import filter_quant_compatible
+from validator.tasks.quant_shapes import filter_some_kind_supported
 from validator.tasks.synthetics.scheduler import _get_instruct_text_datasets
 from validator.tasks.synthetics.scheduler import _get_text_models
 from validator.tasks.synthetics.scheduler import create_affine_quant_task
@@ -103,6 +103,7 @@ from validator.tournament.models import boss_round_seed_roles
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
 from validator.tournament.quant_kind_draw import quant_slot_draw
+from validator.tournament.quant_kind_draw import slot_draw_for_model
 from validator.tournament.task_creator import swap_seed_task_registration
 
 
@@ -346,14 +347,12 @@ async def _draw_instruct(
         return await create_synthetic_instruct_text_task(
             config, models, datasets, enable_kl=False, allow_augmentation=False, carve_calibration=True
         )
-    # Input and text round seeds: quant-compatible band, augmentation rolled, calibration carved.
+    # Input and text round seeds: a compression task later compresses the boss's model on this seed. Its kind is drawn after
+    # this model and changes to one the model fits, so the model needs at least one compression kind it fits (no mixture of
+    # experts, remote code or unknown architecture). Augmentation rolled, calibration carved.
     label = f"Tournament {tournament_id}: seed {role.value}"
-    pool = _without_models(_get_text_models(keypair, *_draw_band(role)), avoided_models, label)
-    models = filter_quant_compatible(pool)
-    if role in TEXT_INSTRUCT_SEED_ROLES:
-        # A compression tournament compresses this model and any of its slots may draw GGUF, which is drawn later and in
-        # the compression tournament: the text seed is a model the GGUF check can hold a file to.
-        models = filter_gguf_supported(models)
+    band = _without_models(_get_text_models(keypair, *_draw_band(role)), avoided_models, label)
+    models = filter_some_kind_supported(band, t_cst.COMPRESSION_LINKED_KINDS)
     return await create_synthetic_instruct_text_task(
         config, models, datasets, enable_kl=False, allow_augmentation=True, carve_calibration=True
     )
@@ -418,7 +417,8 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     (create_chained_quant_task); the continuous ones carry the same chunk as the text continuous task from creation, its index
     read from the text task's chunk record. A round role (rounds 1-3) takes the miner-round budget and a boss-round role the
     boss budget. The slot's kind (and so the task type), format and nats budget come from the tournament's kind draw
-    (quant_kind_draw.quant_slot_draw).
+    (quant_kind_draw.quant_slot_draw). The task always compresses the text seed's model: when the drawn kind cannot use it,
+    the slot takes another kind that can (quant_kind_draw.slot_draw_for_model).
     """
     slot = QUANT_SLOT_BY_SEED_ROLE[role]
     spec = QUANT_SLOT_SPECS[slot]
@@ -426,7 +426,7 @@ async def draw_compression_task(role: SeedRole, tournament_id: str, text_seed: T
     if upstream is None:
         raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is gone")
     is_round_role = role in QUANT_ROUND_SEED_ROLES
-    draw = quant_slot_draw(tournament_id, slot)
+    draw = await slot_draw_for_model(tournament_id, slot, upstream.model_id)
     if spec.text_role == SeedRole.TEXT_CONTINUOUS:
         if not isinstance(upstream, ChatRawTask):
             raise ValueError(f"text seed {text_seed.role.value} task {text_seed.task_id} is not a continuous-SFT chat task")
@@ -901,7 +901,8 @@ async def _evaluate_text_seed(seed: TournamentSeedTask, task: RawTask, config: C
 
 async def repoint_task_onto_seed(task, old_task: RawTask, new_task: RawTask, config: Config) -> bool:
     """Move a held chained task off a replaced seed task onto its replacement: the task itself (upstream, base, size, hours)
-    and, for a quant task of a bound quant tournament, its quant_task_sources row. The source row moves first, so a
+    and, for a quant task of a bound quant tournament, its quant_task_sources row and, when the slot's kind cannot use the
+    replacement's model, its kind (quant_sources.refit_chained_task). The source row moves first, so a
     stop in between is repaired by the release path (which finds the task still on the replaced seed and calls this again).
 
     A task on its own continuous chunk keeps its data: only the upstream moves, and only when the replacement trained on the
@@ -912,6 +913,7 @@ async def repoint_task_onto_seed(task, old_task: RawTask, new_task: RawTask, con
     if isinstance(new_task, ChatRawTask):
         chunk = await get_continuous_sft_task_chunk(new_task.task_id, config.psql_db)
         train_index = chunk.train_index if chunk else None
+    task = await quant_sources.refit_chained_task(task, new_task.model_id, config)
     try:
         repoint_chained_quant_task(task, new_task, pinned_data=task.ds == old_task.ds, upstream_train_index=train_index)
     except ValueError as e:

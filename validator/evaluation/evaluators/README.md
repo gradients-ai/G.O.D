@@ -13,7 +13,7 @@ Evaluator entrypoints, one per task type. They run inside the evaluator images.
 | `grpo_engine_shard.py` | One data-parallel vLLM engine of a GRPO absolute-scoring generation, on the one GPU its process sees. |
 | `instruct_text.py` | Instruct and chat text evaluation. Each result carries the eval-set fingerprint and, with CUDA, the GPU it ran on. |
 | `quant.py` | Compression task evaluation: checks the GPU, scores each repo and records scored fails. |
-| `quant_grade.py` | Grade mode of `quant.py` for an Affine compression task: graded generations instead of test loss, `eval_loss` = 1 - pass rate. No torch or vLLM. |
+| `quant_grade.py` | Grade mode of `quant.py` for an Affine compression task: graded generations instead of test loss, `eval_loss` = 1 - pass rate. A GGUF upload is decoded to bf16 first (`quant_gguf_decode`). No torch or vLLM. |
 | `quant_grade_shard.py` | One data-parallel vLLM engine of a grade-mode generation, held to the compression layer and kernel checks. |
 | `single_dpo.py` | Single-repo DPO evaluation CLI. |
 | `single_grpo.py` | Single-repo GRPO evaluation CLI. |

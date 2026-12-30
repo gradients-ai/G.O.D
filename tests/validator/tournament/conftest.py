@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from validator.tasks import quant_shapes
 from validator.tournament import boss_head_to_heads
 from validator.tournament import orchestrator
 from validator.tournament import quant_general
@@ -28,6 +29,14 @@ def no_pause_between_affine_prize_attempts(monkeypatch: pytest.MonkeyPatch):
 def affine_slot_on():
     """Opt-in for tests about the Affine task: the tournament's Affine slot is the real one (round 3,
     validator/tournament/affine_quant.py). Request it, or mark a module with pytest.mark.usefixtures("affine_slot_on")."""
+
+
+@pytest.fixture(autouse=True)
+def quant_kind_fit_check(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Tournament tests run without the hub: the kind-fit check of chained compression tasks finds nothing to log."""
+    check = AsyncMock(return_value=None)
+    monkeypatch.setattr(quant_shapes, "check_quant_kind_fit", check)
+    return check
 
 
 @pytest.fixture(autouse=True)

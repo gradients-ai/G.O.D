@@ -3364,7 +3364,9 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
     pinned-data task exactly as for any chained task, and a task on its own continuous chunk takes the continuous task's
     prepped split of the chunk (_copy_upstream_chunk_split). Only when the upstream held no calibration rows out and the input
     is the fallback base, which never trained on the chunk, does such a task get freshly signed urls for the whole chunk and
-    carve its own calibration set. The source row is written before the task moves, so a crash in between is repaired by
+    carve its own calibration set. The task takes the kind its slot has on the text task's model
+    (quant_sources.refit_chained_task: the drawn kind, or another one when the drawn kind cannot use that model). The source
+    row is written before the task moves, so a crash in between is repaired by
     the next pass.
     Held while no node is assigned to the quant task.
 
@@ -3424,6 +3426,8 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
         task.training_data, task.test_data = chunk.train_url, chunk.test_url
     elif continuous:
         _copy_upstream_chunk_split(task, upstream)
+    # After every hold, so a held task does not fetch the model's config and log its kind change on every pass.
+    task = await quant_sources.refit_chained_task(task, upstream.model_id, config)
     task.model_id = model.repo
     if upstream.model_params_count:
         # The task was created when the text task might not have been prepped yet (no size then): the GPU tier and the hours

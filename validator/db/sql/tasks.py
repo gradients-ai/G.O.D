@@ -67,6 +67,16 @@ _QUANT_SELECT = (
     f"qt.{cst.BAR_CAP}, qt.{cst.PENALTY_KNEE}, qt.{cst.PENALTY_CURVATURE}, qt.{cst.UPSTREAM_TASK_ID}, "
     f"qt.{cst.PENALTY_UNIT}"
 )
+# The quant_tasks columns of the other track, as a task of this type is inserted with them (_insert_quant_task).
+_OTHER_TRACK_COLUMNS: dict[TaskType, dict] = {
+    TaskType.QUANTFIXEDTASK: {
+        cst.BAR_CAP: None,
+        cst.PENALTY_KNEE: None,
+        cst.PENALTY_CURVATURE: None,
+        cst.PENALTY_UNIT: QuantPenaltyUnit.RATIO.value,
+    },
+    TaskType.QUANTFREEFORMTASK: {cst.QUANT_SPEC: None},
+}
 _QUANT_RAW_TASK_CLASSES: dict[str, type[QuantRawTask]] = {
     TaskType.QUANTFIXEDTASK.value: QuantFixedRawTask,
     TaskType.QUANTFREEFORMTASK.value: QuantFreeformRawTask,
@@ -1142,6 +1152,9 @@ async def update_task(updated_task: AnyTypeRawTask, psql_db: PSQLDB) -> AnyTypeR
                 quant_fields = await get_table_fields(cst.QUANT_TASKS_TABLE, connection)
                 quant_specific_fields = [f for f in quant_fields if f != cst.TASK_ID]
                 specific_updates = {k: v for k, v in updates.items() if k in quant_specific_fields}
+                if existing_task.task_type != updated_task.task_type:
+                    # A held task whose kind changed track (scheduler.change_quant_task_kind): the other track's columns go.
+                    specific_updates |= _OTHER_TRACK_COLUMNS[updated_task.task_type]
                 if specific_updates:
                     specific_clause = ", ".join([f"{column} = ${i + 2}" for i, column in enumerate(specific_updates.keys())])
                     specific_values = list(specific_updates.values())

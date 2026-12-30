@@ -313,6 +313,9 @@ QUANT_GGUF_MAX_STRING_BYTES = 1 << 20
 QUANT_GGUF_MAX_TENSORS = 1 << 16
 QUANT_GGUF_MAX_METADATA_KEYS = 1 << 12
 QUANT_GGUF_MAX_DIM = 1 << 32
+# Numeric metadata arrays up to this long keep their values (a hybrid model's recurrent layer pattern, rope sections);
+# longer ones (token types, scores) keep only their length.
+QUANT_GGUF_MAX_KEPT_ARRAY_VALUES = 1024
 # The header is read from the hub in ranges of this many bytes.
 QUANT_GGUF_HEADER_CHUNK_BYTES = 8 << 20
 QUANT_GGUF_HEADER_READ_TIMEOUT_SECONDS = 30
@@ -321,6 +324,9 @@ QUANT_GGUF_HEADER_READ_TIMEOUT_SECONDS = 30
 QUANT_GGUF_UPLOAD_BYTES_HEADROOM = 1.05
 QUANT_GGUF_UPLOAD_BYTES_SLACK = 64 << 20
 QUANT_GGUF_TRAILING_BYTES = 4096
+# A GGUF upload decoded to bf16 for grading in vLLM (quant_gguf_decode.py, Affine tasks) is written in shards of at most
+# this many bytes.
+QUANT_GGUF_DECODED_SHARD_BYTES = 4 << 30
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
 QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {

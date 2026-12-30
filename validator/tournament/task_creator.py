@@ -77,7 +77,7 @@ from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import boss_round_seed_roles
-from validator.tournament.quant_kind_draw import quant_slot_draw
+from validator.tournament.quant_kind_draw import slot_draw_for_model
 from validator.tournament.task_results import get_task_results_for_ranking
 
 
@@ -185,12 +185,12 @@ async def round_three_played_grpo(tournament_id: str, psql_db: PSQLDB) -> bool:
 
 async def draw_text_round_task(role: SeedRole, config: Config, datasets: AsyncGenerator | None = None) -> RawTask:
     """One ordinary instruct task in place of a text instruct seed, drawn like that seed: a model in the role's size band
-    (TEXT_SEED_SIZE_B) from the quant-compatible pool, KL off, augmentation rolled, a calibration set carved.
+    (TEXT_SEED_SIZE_B), KL off, augmentation rolled, a calibration set carved.
 
     Used when the role failed: the round plays a task of its own with no seed row (in a miner round the boss has no result on
     it; in the boss round both players train it). datasets: the dataset generator to draw from (default: the instruct pool).
     """
-    models = filter_quant_compatible(_get_text_models(config.keypair, *t_cst.TEXT_SEED_SIZE_B[role]))
+    models = _get_text_models(config.keypair, *t_cst.TEXT_SEED_SIZE_B[role])
     return await create_synthetic_instruct_text_task(
         config,
         models,
@@ -1665,8 +1665,8 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
 
     Idempotent: a live source row of the slot whose task is not a seed (a stop between creation and registration) is
     registered instead of creating another task. The tournament's Affine slot (round 3) is handled by _slot_task_without_boss:
-    an Affine task again, self-contained. The task takes its slot's kind, format and nats budget
-    (quant_kind_draw.quant_slot_draw), the ones its seed had.
+    an Affine task again, self-contained. The task takes its slot's kind, format and nats budget on the text seed's model
+    (quant_kind_draw.slot_draw_for_model), the ones its seed had.
     """
     round_id = round_data.round_id
     spec = quant_round_spec(round_data.round_number)
@@ -1713,7 +1713,7 @@ async def _create_round_task_without_boss(round_data: GroupRound, tournament_id:
             raise ValueError(
                 f"Text seed task {text_seed.task_id} ({spec.input_role.value}) of tournament {text_seed.tournament_id} not found"
             )
-        draw = quant_slot_draw(tournament_id, spec.slot)
+        draw = await slot_draw_for_model(tournament_id, spec.slot, upstream.model_id)
         created = await create_chained_quant_task(
             config,
             draw.task_type,
@@ -2005,11 +2005,13 @@ async def _copy_own_model_state(original_task_id: str, new_task_id: str, node: N
 
 async def _repoint_chained_dependents(original_task: RawTask, new_task: RawTask, round_id: str, config: Config) -> None:
     """Move the round's chained tasks off a replaced upstream onto its replacement, so they are released
-    on (and take their base, data and inputs from) the task that actually runs."""
+    on (and take their base, data and inputs from) the task that actually runs. A compression task of a text seed takes the
+    kind its slot has on the replacement's model (quant_sources.refit_chained_task)."""
     for tournament_task in await get_tournament_tasks(round_id, config.psql_db):
         task = await task_sql.get_task(tournament_task.task_id, config.psql_db)
         if not task or not is_chained(task) or str(task.upstream_task_id) != str(original_task.task_id):
             continue
+        task = await quant_sources.refit_chained_task(task, new_task.model_id, config)
         repoint_chained_quant_task(task, new_task, pinned_data=task.ds == original_task.ds)
         await task_sql.update_task(task, config.psql_db)
         logger.info(f"Re-pointed chained task {task.task_id} from upstream {original_task.task_id} to {new_task.task_id}")

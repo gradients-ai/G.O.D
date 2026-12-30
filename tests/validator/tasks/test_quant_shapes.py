@@ -8,6 +8,7 @@ import pytest
 
 import core.constants.credentials as credentials
 from core.models.quant_models import LAUNCH_QUANT_FORMATS
+from core.models.quant_models import QuantKind
 from validator.tasks import quant_shapes
 from validator.tasks.quant_shapes import filter_has_chat_template
 from validator.tasks.quant_shapes import filter_quant_compatible
@@ -161,14 +162,18 @@ def _gguf_config(architecture: str, model_type: str, **overrides) -> dict:
 
 
 def test_gguf_supported_takes_the_gguf_architectures_and_names_why_not_for_the_rest():
-    assert quant_shapes.gguf_supported(_gguf_config("Qwen2ForCausalLM", "qwen2")) is None
-    assert quant_shapes.gguf_supported(_gguf_config("LlamaForCausalLM", "llama")) is None
     for architecture, model_type in (
+        ("Qwen2ForCausalLM", "qwen2"),
+        ("LlamaForCausalLM", "llama"),
         ("GraniteForCausalLM", "granite"),
         ("SmolLM3ForCausalLM", "smollm3"),
         ("Olmo2ForCausalLM", "olmo2"),
-        ("Phi3ForCausalLM", "phi3"),
+        ("Exaone4ForCausalLM", "exaone4"),
     ):
+        assert quant_shapes.gguf_supported(_gguf_config(architecture, model_type)) is None
+    phi3 = _gguf_config("Phi3ForCausalLM", "phi3", max_position_embeddings=4096, original_max_position_embeddings=4096)
+    assert quant_shapes.gguf_supported(phi3) is None
+    for architecture, model_type in (("Lfm2ForCausalLM", "lfm2"), ("FalconForCausalLM", "falcon")):
         assert "not supported for GGUF" in quant_shapes.gguf_supported(_gguf_config(architecture, model_type))
     assert quant_shapes.gguf_supported(_gguf_config("Qwen2ForCausalLM", "qwen2", attention_bias=True)) is not None
     assert quant_shapes.gguf_supported({"architectures": ["Qwen2ForCausalLM"]}) is not None
@@ -177,7 +182,7 @@ def test_gguf_supported_takes_the_gguf_architectures_and_names_why_not_for_the_r
 async def test_the_gguf_filter_skips_unsupported_and_unreadable_models(monkeypatch, tmp_path):
     configs = {
         "org/qwen": _gguf_config("Qwen2ForCausalLM", "qwen2"),
-        "org/granite": _gguf_config("GraniteForCausalLM", "granite"),
+        "org/lfm2": _gguf_config("Lfm2ForCausalLM", "lfm2"),
         "org/llama": _gguf_config("LlamaForCausalLM", "llama"),
     }
 
@@ -191,19 +196,19 @@ async def test_the_gguf_filter_skips_unsupported_and_unreadable_models(monkeypat
     monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
 
     async def models():
-        for model_id in ("org/qwen", "org/granite", "org/gone", "org/llama"):
+        for model_id in ("org/qwen", "org/lfm2", "org/gone", "org/llama"):
             yield model_id
 
     assert [model_id async for model_id in quant_shapes.filter_gguf_supported(models())] == ["org/qwen", "org/llama"]
     assert inspect.signature(quant_shapes.filter_gguf_supported).parameters["token"].default is credentials.HUGGINGFACE_TOKEN
 
 
-@pytest.mark.parametrize("model_type, ok", [("granite", False), ("qwen3", True), ("llama", True), ("smollm3", True)])
-def test_mlx_tasks_skip_granite(model_type, ok):
+@pytest.mark.parametrize("model_type, ok", [("granite", True), ("qwen3", True), ("llama", True), ("smollm3", True)])
+def test_mlx_tasks_take_dense_types(model_type, ok):
     assert (quant_shapes.mlx_supported(_qwen2_1_5b(model_type=model_type)) is None) is ok
 
 
-async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_path):
+async def test_mlx_filter_keeps_granite_skips_download_errors(monkeypatch, tmp_path):
     configs = {"org/qwen": _qwen2_1_5b(model_type="qwen3"), "org/granite": _qwen2_1_5b(model_type="granite")}
 
     def fake_download(model_id, filename, token=None):
@@ -219,4 +224,161 @@ async def test_mlx_filter_skips_granite_and_download_errors(monkeypatch, tmp_pat
         for model_id in ("org/granite", "org/gone", "org/qwen"):
             yield model_id
 
-    assert [model_id async for model_id in quant_shapes.filter_mlx_supported(models())] == ["org/qwen"]
+    assert [model_id async for model_id in quant_shapes.filter_mlx_supported(models())] == ["org/granite", "org/qwen"]
+
+
+ALL_KINDS = set(QuantKind)
+
+
+@pytest.mark.parametrize(
+    "model_type, kinds",
+    [
+        ("qwen3", ALL_KINDS),
+        ("exaone4", ALL_KINDS),
+        ("olmo2", ALL_KINDS),
+        ("smollm3", ALL_KINDS),
+        ("granite", ALL_KINDS),
+        ("lfm2", {QuantKind.FREE}),
+        ("falcon", set()),
+    ],
+)
+def test_kinds_follow_the_per_type_lists(model_type, kinds):
+    """The tested matrix: these dense types take every kind (GGUF on its derived rule)."""
+    architectures = {"qwen3": ["Qwen3ForCausalLM"], "smollm3": ["SmolLM3ForCausalLM"]}.get(
+        model_type, [f"{model_type.capitalize()}ForCausalLM"]
+    )
+    config = _qwen2_1_5b(model_type=model_type, architectures=architectures)
+    config.update(_gguf_ready_extras())
+    assert set(quant_shapes.quant_kinds_supported(config)) == kinds
+
+
+def _gguf_ready_extras() -> dict:
+    """Keys expected_gguf_base reads beyond the shape keys, for a plain dense config."""
+    return {
+        "num_hidden_layers": 2,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "tie_word_embeddings": False,
+    }
+
+
+def test_free_skips_the_group_rule_the_packed_kinds_keep():
+    config = _qwen2_1_5b(hidden_size=1000)
+    assert quant_shapes.quant_kind_compatible(config, QuantKind.FREE) is None
+    assert "not divisible" in quant_shapes.quant_kind_compatible(config, QuantKind.FIXED)
+    assert "not divisible" in quant_compatible(config)
+
+
+def test_kind_only_types_stay_out_of_the_shared_pools():
+    """The shared pools also train text tasks, so a type tested only on the compression evaluator stays out of them."""
+    assert quant_shapes.quant_kind_compatible(_qwen2_1_5b(model_type="exaone4"), QuantKind.FIXED) is None
+    assert "not supported" in quant_compatible(_qwen2_1_5b(model_type="exaone4"))
+    assert "mixture-of-experts" in quant_shapes.quant_kind_compatible(_qwen2_1_5b(num_experts=8), QuantKind.FREE)
+
+
+async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch, tmp_path):
+    configs = {
+        "org/granite": _qwen2_1_5b(model_type="granite"),
+        "org/qwen": _qwen2_1_5b(),
+        "org/null-kv": _qwen2_1_5b(num_key_value_heads=None),
+        "org/no-heads": _qwen2_1_5b(num_attention_heads=0),
+        "org/list": [1, 2],
+    }
+
+    def fake_download(model_id, filename, token=None):
+        if model_id == "org/gone":
+            raise OSError("404")
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text("{not json" if model_id == "org/not-json" else json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+
+    assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.FIXED) is None
+    assert await quant_shapes.check_quant_kind_fit("org/qwen", QuantKind.MIXED) is None
+    # An unreadable config tells nothing, and is never read as a fit: the caller decides.
+    with pytest.raises(quant_shapes.QuantConfigUnavailable, match="org/gone"):
+        await quant_shapes.check_quant_kind_fit("org/gone", QuantKind.FIXED)
+    assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.MLX) is None
+    # A malformed config (a miner's winner repo can be the model) is a reason, never raised: no repo could pass on it.
+    for model_id in ("org/null-kv", "org/list", "org/not-json"):
+        assert "malformed" in await quant_shapes.check_quant_kind_fit(model_id, QuantKind.FIXED)
+    # Zero heads with an explicit head_dim is never divided by: the shapes still fit.
+    assert await quant_shapes.check_quant_kind_fit("org/no-heads", QuantKind.FIXED) is None
+
+
+async def test_free_takes_only_types_vllm_loads_natively(monkeypatch, tmp_path):
+    """A free upload is scored as bf16 in vLLM with trust_remote_code off: a remote-code or unlisted architecture is a
+    reason for free too, so the slot takes another kind."""
+    configs = {
+        "org/remote": _qwen2_1_5b(auto_map={"AutoModelForCausalLM": "modeling.Custom"}),
+        "org/unlisted": _qwen2_1_5b(model_type="deepseek_v3"),
+        "org/odd-shape": _qwen2_1_5b(hidden_size=1544),
+    }
+
+    def fake_download(model_id, filename, token=None):
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+    assert "remote code" in await quant_shapes.check_quant_kind_fit("org/remote", QuantKind.FREE)
+    assert "not supported" in await quant_shapes.check_quant_kind_fit("org/unlisted", QuantKind.FREE)
+    # No packed layout: free skips the group-size rule a fixed task holds the same model to.
+    assert await quant_shapes.check_quant_kind_fit("org/odd-shape", QuantKind.FREE) is None
+    assert "divisible" in await quant_shapes.check_quant_kind_fit("org/odd-shape", QuantKind.FIXED)
+
+
+@pytest.mark.parametrize("model_type", ["lfm2", "gemma", "falcon_h1", "opt", "phi", "starcoder2"])
+def test_free_takes_the_types_probe_a_passed_and_no_packed_kind_does(model_type):
+    """Types that vLLM loads natively and scores like HF in bf16 fit free, even without the packed kinds' shape keys (OPT
+    has no intermediate_size or num_key_value_heads); the packed kinds still refuse them."""
+    config = {"model_type": model_type, "hidden_size": 2048, "num_attention_heads": 32, "ffn_dim": 8192}
+    assert quant_shapes.quant_kind_compatible(config, QuantKind.FREE) is None
+    for kind in (QuantKind.FIXED, QuantKind.MIXED, QuantKind.MLX, QuantKind.GGUF):
+        assert "not supported" in quant_shapes.quant_kind_compatible(config, kind)
+    assert quant_shapes.quant_compatible(config) is not None
+
+
+@pytest.mark.parametrize("model_type", ["gpt_neox", "bloom", "gpt_neo"])
+def test_free_refuses_the_types_probe_a_failed(model_type):
+    """GPT-NeoX scored 0.01 nats off HF in vLLM; BLOOM and GPT-Neo did not run in it."""
+    assert "not supported" in quant_shapes.quant_kind_compatible({**_qwen2_1_5b(), "model_type": model_type}, QuantKind.FREE)
+
+
+def test_free_still_refuses_mixture_of_experts_of_a_type_it_takes():
+    config = {"model_type": "phi", "hidden_size": 2048, "num_attention_heads": 32, "num_local_experts": 8}
+    assert "mixture-of-experts" in quant_shapes.quant_kind_compatible(config, QuantKind.FREE)
+
+
+async def test_the_some_kind_filter_keeps_models_any_kind_can_use(monkeypatch, tmp_path):
+    moe = _gguf_config("Qwen2MoeForCausalLM", "qwen2_moe")
+    moe["num_experts"] = 8
+    configs = {
+        "org/qwen": _gguf_config("Qwen2ForCausalLM", "qwen2"),
+        "org/lfm2": _gguf_config("Lfm2ForCausalLM", "lfm2"),
+        "org/moe": moe,
+        "org/broken": ["not", "a", "dict"],
+    }
+
+    def fake_download(model_id, filename, token=None):
+        if model_id == "org/gone":
+            raise OSError("404")
+        path = tmp_path / f"{model_id.replace('/', '--')}-{filename}"
+        path.write_text(json.dumps(configs[model_id]))
+        return str(path)
+
+    monkeypatch.setattr(quant_shapes, "hf_hub_download", fake_download)
+
+    async def models():
+        for model_id in ("org/qwen", "org/broken", "org/lfm2", "org/moe", "org/gone"):
+            yield model_id
+
+    some = quant_shapes.filter_some_kind_supported
+    # lfm2 fits free alone: kept while free is in the set, dropped without it. A mixture of experts fits no kind, and a
+    # config.json the checks cannot read is skipped, not raised.
+    assert [model_id async for model_id in some(models(), tuple(QuantKind))] == ["org/qwen", "org/lfm2"]
+    assert [model_id async for model_id in some(models(), (QuantKind.GGUF,))] == ["org/qwen"]
+    assert inspect.signature(some).parameters["token"].default is credentials.HUGGINGFACE_TOKEN

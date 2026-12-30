@@ -154,7 +154,7 @@ class _Shards:
         return tensor
 
 
-class _DecodedWriter:
+class DecodedWriter:
     """Writes decoded tensors as bf16 safetensors shards of at most max_bytes each."""
 
     def __init__(self, dest: Path, max_bytes: int) -> None:
@@ -194,7 +194,7 @@ def decode_mlx_checkpoint(
         raise MlxSubmissionInvalid(view)
     actual, layout = view
     shards = _Shards(files, layout)
-    writer = _DecodedWriter(dest, max_shard_bytes)
+    writer = DecodedWriter(dest, max_shard_bytes)
     quantised = set(mlx_quantised_layers(actual, base))
     for prefix in [*base.linear, *base.either]:
         name = f"{prefix}.{MLX_WEIGHT}"

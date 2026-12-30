@@ -38,8 +38,8 @@ from validator.tournament.quant_kind_draw import quant_slot_draw
 
 logger = get_logger(__name__)
 
-# Extra model checks for the kind a general slot drew, applied after the quant shape check (e.g. MLX skips granite,
-# GGUF takes only the architectures its layout check knows).
+# Extra model checks for the kind a general slot drew, applied after the quant shape check (e.g. GGUF takes only the
+# architectures its layout check knows).
 KIND_MODEL_FILTERS: dict[QuantKind, Callable[[AsyncGenerator[str, None]], AsyncGenerator[str, None]]] = {
     QuantKind.MLX: filter_mlx_supported,
     QuantKind.GGUF: filter_gguf_supported,
@@ -80,8 +80,8 @@ async def _as_stream(model_ids: list[str]) -> AsyncGenerator[str, None]:
 
 
 async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
-    """The slot's model: the first of general_model_candidates that passes the quant shape check now, and the check of
-    the slot's drawn kind (KIND_MODEL_FILTERS) where it has one."""
+    """The slot's model: the first of general_model_candidates that passes the quant shape check for the slot's drawn kind
+    now (quant_kind_compatible), and the extra check of that kind (KIND_MODEL_FILTERS) where it has one."""
     candidates = general_model_candidates(tournament_id, slot)
     shape_passed: list[str] = []
 
@@ -91,7 +91,7 @@ async def draw_general_model(tournament_id: str, slot: QuantSourceSlot) -> str:
             yield model_id
 
     kind = quant_slot_draw(tournament_id, slot).kind
-    models = _counted(filter_quant_compatible(_as_stream(candidates)))
+    models = _counted(filter_quant_compatible(_as_stream(candidates), kind=kind))
     kind_filter = KIND_MODEL_FILTERS.get(kind)
     if kind_filter is not None:
         models = kind_filter(models)

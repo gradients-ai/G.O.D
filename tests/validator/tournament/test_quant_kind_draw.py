@@ -360,18 +360,22 @@ class TestQuantSlotDraw:
 def _instruct_task() -> InstructTextRawTask:
     upstream = MagicMock(spec=InstructTextRawTask)
     upstream.task_id = uuid.uuid4()
+    upstream.model_id = "org/text-model"
     return upstream
 
 
 def _chat_task() -> ChatRawTask:
     upstream = MagicMock(spec=ChatRawTask)
     upstream.task_id = uuid.uuid4()
+    upstream.model_id = "org/text-model"
     return upstream
 
 
 class TestSlotWiring:
     @pytest.mark.parametrize("slot", SLOTS)
-    async def test_a_seed_is_created_as_its_slot_was_drawn_and_a_redraw_agrees(self, monkeypatch, slot) -> None:
+    async def test_a_seed_is_created_as_its_slot_was_drawn_and_a_redraw_agrees(
+        self, monkeypatch, slot, quant_kind_fit_check
+    ) -> None:
         calls = []
 
         async def fake_create(config, task_type, upstream, **kwargs):
@@ -393,9 +397,12 @@ class TestSlotWiring:
             await seed_tasks.draw_compression_task(role, tournament_id, text_seed, MagicMock())
             draw = quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)] * 2
+            assert quant_kind_fit_check.await_args.args == (upstream.model_id, draw.kind)
 
     @pytest.mark.parametrize("round_number", [1, 2, 3])
-    async def test_a_round_task_without_its_seed_is_what_its_seed_was(self, monkeypatch, round_number) -> None:
+    async def test_a_round_task_without_its_seed_is_what_its_seed_was(
+        self, monkeypatch, round_number, quant_kind_fit_check
+    ) -> None:
         calls = []
         created_id = uuid.uuid4()
 
@@ -423,6 +430,7 @@ class TestSlotWiring:
             await task_creator._create_round_task_without_boss(round_data, tournament_id, MagicMock())
             draw = quant_kind_draw.draw_quant_kinds(tournament_id)[slot]
             assert calls == [(draw.task_type, draw.quant_format, draw.nats_budget)]
+            assert quant_kind_fit_check.await_args.args[1] == draw.kind
 
 
 class TestTheCrownOverAnyMixOfKinds:

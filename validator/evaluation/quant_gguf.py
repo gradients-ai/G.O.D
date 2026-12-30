@@ -85,6 +85,8 @@ _SCALAR_FORMATS: dict[int, str] = {
     12: "<d",
 }
 _STRING_TYPE = 8
+_INT32_TYPE = 5
+_BOOL_TYPE = 7
 _ARRAY_TYPE = 9
 
 # ggml tensor types (ggml.h): id -> (name, values per block, bytes per block). Only these may appear in an upload.
@@ -216,35 +218,88 @@ GGUF_ARCHITECTURES: dict[str, str] = {
     "Qwen3ForCausalLM": "qwen3",
     "Gemma2ForCausalLM": "gemma2",
     "Gemma3ForCausalLM": "gemma3",
+    "SmolLM3ForCausalLM": "smollm3",
+    "Olmo2ForCausalLM": "olmo2",
+    "Exaone4ForCausalLM": "exaone4",
+    "Phi3ForCausalLM": "phi3",
+    "GraniteForCausalLM": "granite",
+    # Qwen 3.5 text decoders (conversion/qwen.py Qwen3_5TextModel): Gated DeltaNet layers between full-attention ones.
+    "Qwen3_5ForCausalLM": "qwen35",
 }
-# The keys under "<architecture>." a conversion of a supported base writes. Any other (attention.causal, logit_scale,
-# embedding_scale, ...) changes how llama.cpp runs the model and is a scored fail.
-GGUF_ALLOWED_HPARAMS = frozenset(
+# The keys under "<architecture>." a conversion of a supported base writes, per architecture. Any other (attention.causal,
+# rope.scaling.finetuned, a scale another architecture has, ...) changes how llama.cpp runs the model and is a scored fail.
+# _TEXT_MODEL_HPARAMS are what the converter's TextModel writes for a dense decoder; LlamaModel adds vocab_size and
+# rope.dimension_count.
+_TEXT_MODEL_HPARAMS = frozenset(
     {
         "context_length",
         "embedding_length",
         "block_count",
         "feed_forward_length",
-        "vocab_size",
-        "expert_count",
         "attention.head_count",
         "attention.head_count_kv",
         "attention.key_length",
         "attention.value_length",
         "attention.layer_norm_rms_epsilon",
-        "attention.sliding_window",
-        "attn_logit_softcapping",
-        "final_logit_softcapping",
-        "rope.dimension_count",
         "rope.freq_base",
         "rope.scaling.type",
         "rope.scaling.factor",
-        "rope.freq_base_swa",
     }
 )
-# Keys only some architectures' conversions write: TextModel writes Gemma 3's rope_local_base_freq (the sliding-window
-# layers' rope base) as rope.freq_base_swa.
-GGUF_ARCHITECTURE_ONLY_HPARAMS: dict[str, frozenset[str]] = {"rope.freq_base_swa": frozenset({"gemma3"})}
+_LLAMA_MODEL_HPARAMS = _TEXT_MODEL_HPARAMS | {"vocab_size", "rope.dimension_count"}
+_PLAIN_DECODER_HPARAMS = _LLAMA_MODEL_HPARAMS | {
+    "expert_count",
+    "attention.sliding_window",
+    "attn_logit_softcapping",
+    "final_logit_softcapping",
+}
+GGUF_ALLOWED_HPARAMS: dict[str, frozenset[str]] = {
+    "llama": _PLAIN_DECODER_HPARAMS,
+    "qwen2": _PLAIN_DECODER_HPARAMS,
+    "qwen3": _PLAIN_DECODER_HPARAMS,
+    "gemma2": _PLAIN_DECODER_HPARAMS,
+    # TextModel writes the local layers' rope base (Gemma 3's rope_local_base_freq) as rope.freq_base_swa.
+    "gemma3": _PLAIN_DECODER_HPARAMS | {"rope.freq_base_swa"},
+    "smollm3": _LLAMA_MODEL_HPARAMS,
+    "olmo2": _TEXT_MODEL_HPARAMS,
+    "exaone4": _TEXT_MODEL_HPARAMS | {"vocab_size"},
+    # Phi3MiniModel writes its own set (not TextModel's): partial rotary dimensions, the long-rope original context and
+    # attention factor, and a sliding window llama.cpp reads and then turns off for phi3.
+    "phi3": frozenset(
+        {
+            "context_length",
+            "embedding_length",
+            "block_count",
+            "feed_forward_length",
+            "attention.head_count",
+            "attention.head_count_kv",
+            "attention.layer_norm_rms_epsilon",
+            "attention.sliding_window",
+            "rope.dimension_count",
+            "rope.freq_base",
+            "rope.scaling.original_context_length",
+            "rope.scaling.attn_factor",
+        }
+    ),
+    # GraniteModel drops head_dim, so no key or value length; it adds the four multipliers of a Granite config.
+    "granite": (_LLAMA_MODEL_HPARAMS - {"attention.key_length", "attention.value_length"})
+    | {"attention.scale", "embedding_scale", "residual_scale", "logit_scale"},
+    # Qwen3_5TextModel: TextModel's keys (no rope scaling: only a default rope is supported), then Qwen3NextModel's Gated
+    # DeltaNet sizes, the full-attention interval and the partial rotary dimensions, and _QwenMtpMixin's
+    # nextn_predict_layers when the MTP block is kept. Its arrays (rope.dimension_sections, attention.recurrent_layers)
+    # are held by value (GgufBase.stated_arrays).
+    "qwen35": (_TEXT_MODEL_HPARAMS - {"rope.scaling.type", "rope.scaling.factor"})
+    | {
+        "rope.dimension_count",
+        "ssm.conv_kernel",
+        "ssm.state_size",
+        "ssm.group_count",
+        "ssm.time_step_rank",
+        "ssm.inner_size",
+        "full_attention_interval",
+        "nextn_predict_layers",
+    },
+}
 # config.json key -> "<architecture>." key, as the converter maps them.
 _CONFIG_HPARAMS: tuple[tuple[str, str], ...] = (
     ("max_position_embeddings", "context_length"),
@@ -254,27 +309,93 @@ _CONFIG_HPARAMS: tuple[tuple[str, str], ...] = (
     ("sliding_window", "attention.sliding_window"),
     ("attn_logit_softcapping", "attn_logit_softcapping"),
     ("final_logit_softcapping", "final_logit_softcapping"),
-    ("rope_local_base_freq", "rope.freq_base_swa"),
 )
-# Keys that change the model when left out (llama.cpp would fall back to its own default): a file must state them.
+_ARCHITECTURE_CONFIG_HPARAMS: dict[str, tuple[tuple[str, str], ...]] = {
+    "gemma3": (("rope_local_base_freq", "rope.freq_base_swa"),),
+    "granite": (
+        ("attention_multiplier", "attention.scale"),
+        ("embedding_multiplier", "embedding_scale"),
+        ("residual_multiplier", "residual_scale"),
+        ("logits_scaling", "logit_scale"),
+    ),
+}
+# Keys that change the model when left out (llama.cpp would fall back to its own default): a file must state them when
+# the input model has them.
+_ROPE_HPARAMS = frozenset({"rope.freq_base", "rope.scaling.type", "rope.scaling.factor"})
 GGUF_REQUIRED_HPARAMS: dict[str, frozenset[str]] = {
     "gemma2": frozenset({"attention.sliding_window", "attn_logit_softcapping", "final_logit_softcapping"}),
     "gemma3": frozenset({"attention.sliding_window", "rope.freq_base_swa"}),
+    "smollm3": _ROPE_HPARAMS,
+    "olmo2": _ROPE_HPARAMS,
+    "exaone4": _ROPE_HPARAMS,
+    "phi3": frozenset(
+        {"rope.freq_base", "rope.dimension_count", "rope.scaling.original_context_length", "rope.scaling.attn_factor"}
+    ),
+    "granite": _ROPE_HPARAMS | {"attention.scale", "embedding_scale", "residual_scale", "logit_scale"},
+    # llama_model_qwen35::load_arch_hparams needs the rms epsilon, the rope sections and the five ssm sizes (a file
+    # without one does not load); llama.cpp's own rope base (10000) and rotary width (the whole head) are not Qwen 3.5's.
+    "qwen35": frozenset(
+        {
+            "attention.layer_norm_rms_epsilon",
+            "rope.freq_base",
+            "rope.dimension_count",
+            "rope.dimension_sections",
+            "ssm.conv_kernel",
+            "ssm.state_size",
+            "ssm.group_count",
+            "ssm.time_step_rank",
+            "ssm.inner_size",
+        }
+    ),
+}
+# The rope scalings a base of each architecture may have: the ones its conversion and llama.cpp both carry over.
+_DEFAULT_ROPE_TYPES = frozenset({None, "default", "linear", "llama3"})
+GGUF_ROPE_TYPES: dict[str, frozenset[str | None]] = {
+    # Neither llama.cpp's smollm3 nor its olmo2 loads rope_freqs.weight, so a llama3 rope cannot be carried over.
+    "smollm3": frozenset({None, "default", "linear"}),
+    "olmo2": frozenset({None, "default", "linear"}),
+    # Phi3MiniModel writes long-rope factors as tensors and no rope.scaling.type.
+    "phi3": frozenset({None, "default", "longrope", "su"}),
+    # Qwen 3.5 states its rope in rope_parameters (_qwen35_rope_parameters); only the default rope is supported.
+    "qwen35": frozenset({None, "default"}),
 }
 GGUF_OTHER_KEY_PREFIXES = ("general.", "tokenizer.", "quantize.", "split.")
 ROPE_FREQS = "rope_freqs.weight"
+ROPE_FACTORS = frozenset({"rope_factors_long.weight", "rope_factors_short.weight"})
 # The tensors a conversion of each architecture keeps float (blk.N. = every layer). rope_freqs.weight is added for a
-# base with llama3 rope scaling.
+# base with llama3 rope scaling, the rope factors for a phi3 base with long rope.
 _BLOCK_NORMS = frozenset({"output_norm.weight", "blk.N.attn_norm.weight", "blk.N.ffn_norm.weight"})
 _QK_NORMS = frozenset({"blk.N.attn_q_norm.weight", "blk.N.attn_k_norm.weight"})
 _POST_NORMS = frozenset({"blk.N.post_attention_norm.weight", "blk.N.post_ffw_norm.weight"})
+# OLMo-2 and EXAONE 4 norm after attention and after the feed-forward only: no attn_norm or ffn_norm.
+_POST_NORM_DECODER = frozenset({"output_norm.weight"}) | _QK_NORMS | _POST_NORMS
 GGUF_FLOAT_TENSORS: dict[str, frozenset[str]] = {
     "llama": _BLOCK_NORMS,
     "qwen2": _BLOCK_NORMS | {"blk.N.attn_q.bias", "blk.N.attn_k.bias", "blk.N.attn_v.bias"},
     "qwen3": _BLOCK_NORMS | _QK_NORMS,
     "gemma2": _BLOCK_NORMS | _POST_NORMS,
     "gemma3": _BLOCK_NORMS | _QK_NORMS | _POST_NORMS,
+    "smollm3": _BLOCK_NORMS,
+    "olmo2": _POST_NORM_DECODER,
+    "exaone4": _POST_NORM_DECODER,
+    "phi3": _BLOCK_NORMS,
+    "granite": _BLOCK_NORMS,
+    # Qwen 3.5 norms before attention (attn_norm) and before the feed-forward (post_attention_norm, its
+    # post_attention_layernorm); full-attention layers norm q and k per head; Gated DeltaNet layers keep their conv kernel
+    # (llama-quantize never quantises ssm_conv1d), A (ssm_a, no suffix), dt bias and output norm float.
+    "qwen35": frozenset({"output_norm.weight", "blk.N.attn_norm.weight", "blk.N.post_attention_norm.weight"})
+    | _QK_NORMS
+    | {"blk.N.ssm_a", "blk.N.ssm_conv1d.weight", "blk.N.ssm_dt.bias", "blk.N.ssm_norm.weight"},
 }
+# Array keys under "<architecture>." held by value. A file need not state the recurrent layer pattern: llama.cpp then
+# derives it from full_attention_interval, and a base is only supported when the two agree (_qwen35_layout).
+QWEN35_ROPE_SECTIONS = "rope.dimension_sections"
+# smollm3's per-layer rope flags (TextModel.set_gguf_parameters from no_rope_layers), a BOOL array.
+SMOLLM3_ROPE_PATTERN = "attention.rope_pattern"
+QWEN35_RECURRENT_LAYERS = "attention.recurrent_layers"
+QWEN35_NEXTN_LAYERS = "nextn_predict_layers"
+# convert_hf_to_gguf's sections for a Qwen 3.5 config without mrope_section (_Qwen35MRopeMixin).
+QWEN35_DEFAULT_ROPE_SECTIONS = (11, 11, 10, 0)
 
 
 class GgufFormatError(ValueError):
@@ -307,12 +428,16 @@ class GgufTensor(BaseModel):
 
 
 class GgufHeader(BaseModel):
-    """A GGUF file's header: metadata, tensor list and where the tensor data starts. Arrays are not kept, only their
-    lengths (array_lengths): the tokenizer's are megabytes. The token list is read once while parsing, for duplicates."""
+    """A GGUF file's header: metadata, tensor list and where the tensor data starts. Arrays are kept as their lengths
+    (array_lengths): the tokenizer's are megabytes. Numeric arrays of at most QUANT_GGUF_MAX_KEPT_ARRAY_VALUES values
+    also keep their values (array_values); every array keeps its element type (array_types). The token list is read
+    once while parsing, for duplicates."""
 
     version: int
     metadata: dict[str, int | float | bool | str]
     array_lengths: dict[str, int]
+    array_values: dict[str, list[int | float | bool]] = {}
+    array_types: dict[str, int] = {}
     tensors: list[GgufTensor]
     data_start: int
 
@@ -371,7 +496,9 @@ def _read_value(reader: _Reader, value_type: int, key: str, header: GgufHeader) 
         header.metadata[key] = reader.string()
     elif value_type == _ARRAY_TYPE:
         element_type, length = reader.unpack("<I"), reader.unpack("<Q")
-        if element_type in _SCALAR_FORMATS:
+        if element_type in _SCALAR_FORMATS and length <= vcst.QUANT_GGUF_MAX_KEPT_ARRAY_VALUES:
+            header.array_values[key] = [reader.unpack(_SCALAR_FORMATS[element_type]) for _ in range(length)]
+        elif element_type in _SCALAR_FORMATS:
             reader.take(length * struct.calcsize(_SCALAR_FORMATS[element_type]))
         elif element_type == _STRING_TYPE and key == KEY_TOKENS:
             _read_tokens(reader, length)
@@ -381,6 +508,7 @@ def _read_value(reader: _Reader, value_type: int, key: str, header: GgufHeader) 
         else:
             raise GgufFormatError(f"{key} is an array of unsupported type {element_type}")
         header.array_lengths[key] = length
+        header.array_types[key] = element_type
     else:
         raise GgufFormatError(f"{key} has unsupported value type {value_type}")
 
@@ -397,7 +525,7 @@ def parse_gguf_header(read: Callable[[int], bytes], max_bytes: int = vcst.QUANT_
     n_tensors, n_kv = reader.unpack("<Q"), reader.unpack("<Q")
     if n_tensors > vcst.QUANT_GGUF_MAX_TENSORS or n_kv > vcst.QUANT_GGUF_MAX_METADATA_KEYS:
         raise GgufFormatError(f"{n_tensors} tensors and {n_kv} metadata keys are over the caps")
-    header = GgufHeader(version=version, metadata={}, array_lengths={}, tensors=[], data_start=0)
+    header = GgufHeader(version=version, metadata={}, array_lengths={}, array_values={}, array_types={}, tensors=[], data_start=0)
     for _ in range(n_kv):
         key = reader.string()
         if key in header.metadata or key in header.array_lengths:
@@ -634,6 +762,18 @@ class GgufBase(BaseModel):
     stated_hparams: dict[str, float | int | str] = {}
     required_hparams: frozenset[str] = frozenset()
     float_tensors: frozenset[str] = frozenset()
+    # Float tensors outside the layers a conversion always writes and llama.cpp loads only when present (rope factors):
+    # a file without them runs another model.
+    required_tensors: frozenset[str] = frozenset()
+    # Array keys under "<architecture>." held to their values and element type (qwen35: rope sections, recurrent layer
+    # pattern; smollm3: TextModel writes no_rope_layers as attention.rope_pattern, which llama.cpp ignores); a stated
+    # one must be the base's, a required one (required_hparams) must be stated. The recurrent layer pattern covers the
+    # trunk; any MTP layers a file adds follow as non-recurrent.
+    stated_arrays: dict[str, list[int | bool]] = {}
+    # The MTP layers a conversion may add after the trunk (qwen35: the config's mtp_num_hidden_layers, unless converted
+    # with --no-mtp). A file's block_count is n_layer or n_layer plus these, and nextn_predict_layers states the
+    # difference. No tensor of those layers is accepted: the supported bases' checkpoints have none.
+    nextn_layers: int = 0
     tied_embeddings: bool | None = None
     # A tied base whose checkpoint still stores lm_head.weight: convert_hf_to_gguf.py writes it as output.weight
     # (Qwen3-0.6B), so a file of it may have output.weight. Never for gemma, whose converter skips it.
@@ -651,24 +791,73 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _base_hparams(base_config: dict, n_embd: int, n_head: int) -> dict[str, float | int | str]:
+def _rope_parameters(base_config: dict) -> dict:
+    """The converter's rope_parameters (TextModel.__init__): rope_scaling with the top-level rope keys mirrored in."""
+    rope_scaling = base_config.get("rope_scaling")
+    parameters = dict(rope_scaling) if isinstance(rope_scaling, dict) else {}
+    for key in ("partial_rotary_factor", "original_max_position_embeddings"):
+        if key not in parameters and key in base_config:
+            parameters[key] = base_config[key]
+    return parameters
+
+
+def _phi3_rope_dims(base_config: dict, n_embd: int, n_head: int) -> int:
+    """Phi3MiniModel's rope.dimension_count: the rotated share of each head (Phi-4-mini rotates 3/4 of it)."""
+    factor = _rope_parameters(base_config).get("partial_rotary_factor", 1.0)
+    if not _is_number(factor) or not 0 < factor <= 1:
+        raise ValueError(f"config.json partial_rotary_factor is {factor!r}")
+    return int(factor * n_embd) // n_head
+
+
+def _phi3_hparams(base_config: dict, n_embd: int, n_head: int, rope_type: str | None) -> dict[str, float | int | str]:
+    """What Phi3MiniModel writes besides the common keys (set_gguf_parameters, generate_extra_tensors)."""
+    parameters = _rope_parameters(base_config)
+    original = parameters.get("original_max_position_embeddings")
+    context = base_config.get("max_position_embeddings")
+    if not _is_number(original) or original < 2:
+        raise ValueError(f"config.json original_max_position_embeddings is {original!r}: a phi3 conversion needs it")
+    if not _is_number(context):
+        raise ValueError(f"config.json max_position_embeddings is {context!r}: a phi3 conversion needs it")
+    sliding_window = base_config.get("sliding_window")
+    hparams: dict[str, float | int | str] = {
+        "rope.dimension_count": _phi3_rope_dims(base_config, n_embd, n_head),
+        "rope.scaling.original_context_length": original,
+        # The converter writes 0 for a config without a sliding window.
+        "attention.sliding_window": sliding_window if _is_number(sliding_window) else 0,
+    }
+    if rope_type in ("longrope", "su"):
+        long_factors, short_factors = parameters.get("long_factor"), parameters.get("short_factor")
+        half = hparams["rope.dimension_count"] / 2
+        if not isinstance(long_factors, list) or not isinstance(short_factors, list):
+            raise ValueError("config.json rope_scaling has no long_factor or short_factor: a phi3 conversion needs both")
+        if len(long_factors) != half or len(short_factors) != half:
+            raise ValueError(f"config.json rope_scaling factors are not {half:g} long: a phi3 conversion refuses them")
+        scale = context / original
+        hparams["rope.scaling.attn_factor"] = math.sqrt(1 + math.log(scale) / math.log(original)) if scale > 1.0 else 1.0
+    return hparams
+
+
+def _base_hparams(base_config: dict, architecture: str, n_embd: int, n_head: int) -> dict[str, float | int | str]:
     """The "<architecture>." metadata values the base's config.json fixes (the converter's own mapping), where it has
     them."""
     head_dim = base_config.get("head_dim")
-    head_dim = head_dim if _is_number(head_dim) else n_embd // n_head
+    # GraniteModel drops head_dim from the config before it writes anything.
+    head_dim = head_dim if _is_number(head_dim) and architecture != "granite" else n_embd // n_head
     hparams: dict[str, float | int | str] = {
         "attention.key_length": head_dim,
         "attention.value_length": head_dim,
         "rope.dimension_count": head_dim,
     }
-    for config_key, gguf_key in _CONFIG_HPARAMS:
+    for config_key, gguf_key in _CONFIG_HPARAMS + _ARCHITECTURE_CONFIG_HPARAMS.get(architecture, ()):
         value = base_config.get(config_key)
         if _is_number(value):
             hparams[gguf_key] = value
-    rope_scaling = base_config.get("rope_scaling")
-    if isinstance(rope_scaling, dict) and rope_scaling.get("rope_type", rope_scaling.get("type")) == "linear":
+    rope_type = _rope_type(base_config)
+    if rope_type == "linear":
         hparams["rope.scaling.type"] = "linear"
-        hparams["rope.scaling.factor"] = rope_scaling.get("factor")
+        hparams["rope.scaling.factor"] = base_config["rope_scaling"].get("factor")
+    if architecture == "phi3":
+        hparams.update(_phi3_hparams(base_config, n_embd, n_head, rope_type))
     return hparams
 
 
@@ -681,10 +870,129 @@ def _rope_type(base_config: dict) -> str | None:
     return rope_scaling.get("rope_type", rope_scaling.get("type"))
 
 
-def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_head: bool = False) -> GgufBase:
+def _smollm3_rope_pattern(base_config: dict, n_layer: int) -> list[bool] | None:
+    """The attention.rope_pattern TextModel.set_gguf_parameters writes for the base (one bool per layer, from
+    no_rope_layers), None when it writes none. llama.cpp's smollm3 ignores the pattern and skips rope on every fourth
+    layer: a base with another pattern would run as another model (ValueError)."""
+    no_rope_layers = base_config.get("no_rope_layers")
+    if not no_rope_layers:
+        return None
+    if not isinstance(no_rope_layers, list):
+        raise ValueError(f"config.json no_rope_layers is {no_rope_layers!r}")
+    if len(no_rope_layers) == n_layer:
+        pattern = [bool(value) for value in no_rope_layers]
+    else:
+        pattern = [layer not in no_rope_layers for layer in range(n_layer)]
+    if pattern != [(layer + 1) % 4 != 0 for layer in range(n_layer)]:
+        raise ValueError("config.json no_rope_layers is not every fourth layer, the only pattern llama.cpp's smollm3 runs")
+    return pattern
+
+
+def _qwen35_rope_parameters(base_config: dict) -> dict:
+    """TextModel.__init__'s rope_parameters for a Qwen 3.5 config: rope_parameters (transformers 5) or rope_scaling, with
+    the top-level rope_theta and partial_rotary_factor mirrored in."""
+    rope = base_config.get("rope_parameters", base_config.get("rope_scaling")) or {}
+    if not isinstance(rope, dict):
+        raise ValueError(f"config.json rope_parameters is {rope!r}")
+    rope = dict(rope)
+    for key in ("rope_theta", "partial_rotary_factor"):
+        if key not in rope and key in base_config:
+            rope[key] = base_config[key]
+    return rope
+
+
+class _Qwen35Layout(BaseModel):
+    hparams: dict[str, float | int | str]
+    arrays: dict[str, list[int | bool]]
+    nextn_layers: int
+
+
+def _qwen35_layout(base_config: dict, n_embd: int, n_head: int, n_layer: int) -> _Qwen35Layout:
+    """What Qwen3_5TextModel writes for config.json under "qwen35." besides the common keys (Qwen3NextModel and
+    _Qwen35MRopeMixin set_gguf_parameters). Raises ValueError for a base llama.cpp's qwen35 would run as another model:
+    only the default interleaved rope, a gated attention output, Gated DeltaNet key and value heads of one width (llama.cpp
+    sizes both by ssm.state_size) and a layer pattern its full_attention_interval gives."""
+    rope = _qwen35_rope_parameters(base_config)
+    if rope.get("rope_type", rope.get("type")) not in (None, "default"):
+        raise ValueError(f"config.json rope type {rope.get('rope_type')!r} is not supported for qwen35 GGUF tasks")
+    if rope.get("mrope_interleaved") is False:
+        raise ValueError("config.json mrope_interleaved is false: llama.cpp's qwen35 always interleaves")
+    if base_config.get("attn_output_gate") is False:
+        raise ValueError("config.json attn_output_gate is false: llama.cpp's qwen35 always gates the attention output")
+    conv_kernel = _config_int(base_config, "linear_conv_kernel_dim")
+    key_head_dim = _config_int(base_config, "linear_key_head_dim")
+    value_head_dim = _config_int(base_config, "linear_value_head_dim")
+    key_heads = _config_int(base_config, "linear_num_key_heads")
+    value_heads = _config_int(base_config, "linear_num_value_heads")
+    if key_head_dim != value_head_dim or value_heads % key_heads:
+        raise ValueError("config.json linear attention heads are not a layout llama.cpp's qwen35 runs")
+    interval = base_config.get("full_attention_interval", 4)
+    if not _is_number(interval) or int(interval) != interval or interval < 1:
+        raise ValueError(f"config.json full_attention_interval is {interval!r}")
+    recurrent = [(layer + 1) % interval != 0 for layer in range(n_layer)]
+    layer_types = base_config.get("layer_types")
+    if layer_types is not None and [kind == "linear_attention" for kind in layer_types] != recurrent:
+        raise ValueError("config.json layer_types is not the pattern of its full_attention_interval")
+    head_dim = base_config.get("head_dim")
+    head_dim = head_dim if _is_number(head_dim) else n_embd // n_head
+    rotary = rope.get("partial_rotary_factor", 0.25)
+    theta = rope.get("rope_theta")
+    if not _is_number(rotary) or not 0 < rotary <= 1 or not _is_number(theta):
+        raise ValueError("config.json rope_parameters lacks a rope_theta or a partial_rotary_factor in (0, 1]")
+    sections = rope.get("mrope_section", list(QWEN35_DEFAULT_ROPE_SECTIONS))
+    # Ints only: the converter types the array by its first value, so float sections give a FLOAT32 array (or, padded with
+    # int 0, no file), which llama.cpp's qwen35 refuses to load.
+    sections_are_ints = isinstance(sections, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in sections)
+    if not sections_are_ints or len(sections) > 4:
+        raise ValueError(f"config.json mrope_section is {sections!r}")
+    nextn_layers = base_config.get("mtp_num_hidden_layers", 0)
+    if not isinstance(nextn_layers, int) or isinstance(nextn_layers, bool) or nextn_layers < 0:
+        raise ValueError(f"config.json mtp_num_hidden_layers is {nextn_layers!r}")
+    hparams: dict[str, float | int | str] = {
+        "rope.freq_base": theta,
+        "rope.dimension_count": int(head_dim * rotary),
+        "ssm.conv_kernel": conv_kernel,
+        "ssm.state_size": key_head_dim,
+        "ssm.group_count": key_heads,
+        "ssm.time_step_rank": value_heads,
+        "ssm.inner_size": value_head_dim * value_heads,
+        "full_attention_interval": interval,
+    }
+    arrays: dict[str, list[int | bool]] = {
+        QWEN35_ROPE_SECTIONS: [int(value) for value in sections] + [0] * (4 - len(sections)),
+        QWEN35_RECURRENT_LAYERS: recurrent,
+    }
+    return _Qwen35Layout(hparams=hparams, arrays=arrays, nextn_layers=nextn_layers)
+
+
+def _check_architecture(architecture: str, base_config: dict, n_layer: int) -> None:
+    """Raises ValueError for a base whose conversion llama.cpp would run as another model, by architecture (smollm3:
+    _smollm3_rope_pattern, called by expected_gguf_base)."""
+    if architecture == "olmo2":
+        # Olmo2Model writes a sliding window (and its pattern) whenever the config has the key; llama.cpp's olmo2 needs
+        # output.weight.
+        if "sliding_window" in base_config:
+            raise ValueError("config.json sliding_window is set: not supported for olmo2 GGUF tasks")
+        if base_config.get("tie_word_embeddings") is True:
+            raise ValueError("config.json tie_word_embeddings is true: llama.cpp's olmo2 needs its own output weight")
+    elif architecture == "exaone4":
+        # llama.cpp's exaone4 runs a 64-layer model with sliding-window layers whatever the file states.
+        if base_config.get("sliding_window") is not None or n_layer == 64:
+            raise ValueError("an exaone4 base with sliding-window layers is not supported for GGUF tasks")
+
+
+def expected_gguf_base(
+    base_config: dict, base_bf16_bytes: int, stores_output_head: bool = False, *, decoded: bool = False
+) -> GgufBase:
     """Raises ValueError for a base a GGUF file cannot be held to: one whose config.json lacks the plain decoder fields,
     with experts (llama-quantize types those differently), of an architecture outside GGUF_ARCHITECTURES, with biases
-    its architecture does not always have, or with a rope scaling the check does not know."""
+    its architecture does not always have, with a rope scaling the check does not know for its architecture, or with a
+    layout llama.cpp would run differently (_check_architecture).
+
+    decoded: the file is decoded to bf16 under the input model's own config.json (the Affine task, quant_gguf_decode), not
+    run in llama.cpp. A tied input model then never takes a stored output.weight, even when its checkpoint stores
+    lm_head.weight: the decoded model ties its head to the embeddings, so a head of its own would be dropped
+    (quant_gguf_decode.decode_plan refuses it the same way)."""
     for key in ("num_local_experts", "num_experts", "n_routed_experts"):
         experts = base_config.get(key)
         if isinstance(experts, int) and not isinstance(experts, bool) and experts > 1:
@@ -698,18 +1006,32 @@ def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_he
         if base_config.get(key) is True:
             raise ValueError(f"config.json {key} is true: not supported for GGUF tasks")
     rope_type = _rope_type(base_config)
-    if rope_type not in (None, "default", "linear", "llama3"):
-        raise ValueError(f"config.json rope_scaling type {rope_type!r} is not supported for GGUF tasks")
+    if rope_type not in GGUF_ROPE_TYPES.get(architecture, _DEFAULT_ROPE_TYPES):
+        raise ValueError(f"config.json rope_scaling type {rope_type!r} is not supported for {architecture} GGUF tasks")
     n_head = _config_int(base_config, "num_attention_heads")
     n_head_kv = base_config.get("num_key_value_heads")
     n_ff = base_config.get("intermediate_size")
     n_embd = _config_int(base_config, "hidden_size")
+    n_layer = _config_int(base_config, "num_hidden_layers")
+    _check_architecture(architecture, base_config, n_layer)
+    rope_pattern = _smollm3_rope_pattern(base_config, n_layer) if architecture == "smollm3" else None
     float_tensors = set(GGUF_FLOAT_TENSORS[architecture])
+    required_tensors: set[str] = set()
     if rope_type == "llama3":
-        float_tensors.add(ROPE_FREQS)
+        required_tensors.add(ROPE_FREQS)
+    elif architecture == "phi3" and rope_type in ("longrope", "su"):
+        required_tensors |= ROPE_FACTORS
+    float_tensors |= required_tensors
+    stated_hparams = _base_hparams(base_config, architecture, n_embd, n_head)
+    qwen35 = _qwen35_layout(base_config, n_embd, n_head, n_layer) if architecture == "qwen35" else None
+    if qwen35 is not None:
+        stated_hparams.update(qwen35.hparams)
+    stated_arrays = qwen35.arrays if qwen35 is not None else {}
+    if rope_pattern is not None:
+        stated_arrays = {SMOLLM3_ROPE_PATTERN: rope_pattern}
     tied = base_config.get("tie_word_embeddings")
     return GgufBase(
-        n_layer=_config_int(base_config, "num_hidden_layers"),
+        n_layer=n_layer,
         n_embd=n_embd,
         n_head=n_head,
         n_head_kv=n_head if n_head_kv is None else _config_int(base_config, "num_key_value_heads"),
@@ -717,11 +1039,14 @@ def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_he
         n_ff=n_ff if isinstance(n_ff, int) and not isinstance(n_ff, bool) else None,
         max_file_bytes=int(base_bf16_bytes * vcst.QUANT_GGUF_UPLOAD_BYTES_HEADROOM) + vcst.QUANT_GGUF_UPLOAD_BYTES_SLACK,
         architecture=architecture,
-        stated_hparams=_base_hparams(base_config, n_embd, n_head),
+        stated_hparams=stated_hparams,
         required_hparams=GGUF_REQUIRED_HPARAMS.get(architecture, frozenset()),
         float_tensors=frozenset(float_tensors),
+        required_tensors=frozenset(required_tensors),
+        stated_arrays=stated_arrays,
+        nextn_layers=qwen35.nextn_layers if qwen35 is not None else 0,
         tied_embeddings=tied if isinstance(tied, bool) else None,
-        output_head_allowed=stores_output_head and architecture not in CONVERTER_DROPS_OUTPUT_HEAD,
+        output_head_allowed=stores_output_head and not decoded and architecture not in CONVERTER_DROPS_OUTPUT_HEAD,
     )
 
 
@@ -764,9 +1089,7 @@ def _hparam_failure(header: GgufHeader, base: GgufBase) -> str | None:
     for key, value in header.metadata.items():
         if key.startswith(prefix):
             name = key[len(prefix) :]
-            if name not in GGUF_ALLOWED_HPARAMS or base.architecture not in GGUF_ARCHITECTURE_ONLY_HPARAMS.get(
-                name, frozenset({base.architecture})
-            ):
+            if name not in GGUF_ALLOWED_HPARAMS[base.architecture]:
                 return f"metadata key {key[:80]!r} is not one a conversion of the input model writes"
             if name in base.stated_hparams and not _same_value(value, base.stated_hparams[name]):
                 return f"{key} is {str(value)[:40]}, the input model's is {base.stated_hparams[name]}"
@@ -774,11 +1097,56 @@ def _hparam_failure(header: GgufHeader, base: GgufBase) -> str | None:
                 return f"{key} is set; the input model has no such rope scaling"
         elif not key.startswith(GGUF_OTHER_KEY_PREFIXES):
             return f"metadata key {key[:80]!r} is outside general., tokenizer., quantize., split. and {prefix}"
+    for key in header.array_lengths:
+        if key.startswith(prefix):
+            failure = _array_failure(header, base, key[len(prefix) :])
+            if failure:
+                return failure
+        elif not key.startswith(GGUF_OTHER_KEY_PREFIXES):
+            return f"metadata key {key[:80]!r} is outside general., tokenizer., quantize., split. and {prefix}"
     missing = sorted(
-        name for name in base.required_hparams if name in base.stated_hparams and prefix + name not in header.metadata
+        name
+        for name in base.required_hparams
+        if (name in base.stated_hparams and prefix + name not in header.metadata)
+        or (name in base.stated_arrays and prefix + name not in header.array_lengths)
     )
     if missing:
         return f"metadata {[prefix + name for name in missing]} missing; the input model sets them"
+    if QWEN35_NEXTN_LAYERS in GGUF_ALLOWED_HPARAMS[base.architecture]:
+        # llama.cpp runs the last nextn_predict_layers blocks as MTP layers, never in the trunk.
+        nextn = _metadata_int(header, prefix + QWEN35_NEXTN_LAYERS) or 0
+        if nextn != _block_count(header, base) - base.n_layer:
+            layers = base.n_layer
+            return f"{prefix}{QWEN35_NEXTN_LAYERS} is {nextn}; the file's other blocks must be the input model's {layers} layers"
+    return None
+
+
+def _block_count(header: GgufHeader, base: GgufBase) -> int:
+    """The block_count a file of the base may state: its layers, or its layers and the MTP layers a conversion adds
+    (llama.cpp's n_layer_all, which llama-quantize's rule counts the feed-forward layers by)."""
+    stated = _metadata_int(header, f"{base.architecture}.block_count")
+    return stated if base.nextn_layers and stated == base.n_layer + base.nextn_layers else base.n_layer
+
+
+def _array_failure(header: GgufHeader, base: GgufBase, name: str) -> str | None:
+    key = f"{base.architecture}.{name}"
+    length = header.array_lengths[key]
+    if name in base.stated_arrays:
+        expected = base.stated_arrays[name]
+        if name == QWEN35_RECURRENT_LAYERS:
+            expected = expected + [False] * (_block_count(header, base) - base.n_layer)
+        expected_length = len(expected)
+        expected_type = _BOOL_TYPE if all(isinstance(value, bool) for value in expected) else _INT32_TYPE
+        if header.array_types.get(key) != expected_type:
+            stated_type = header.array_types.get(key)
+            return f"{key} is an array of type {stated_type}, a conversion of the input model writes {expected_type}"
+        if length == expected_length and header.array_values.get(key) != expected:
+            stated = str(header.array_values.get(key))[:80]
+            return f"{key} is {stated}, a conversion of the input model writes {str(expected)[:80]}"
+    else:
+        return f"metadata key {key[:80]!r} is not one a conversion of the input model writes"
+    if length != expected_length:
+        return f"{key} holds {length} values, a conversion of the input model writes {expected_length}"
     return None
 
 
@@ -798,7 +1166,7 @@ def _metadata_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -
     if _metadata_int(header, KEY_SPLIT_COUNT) not in (None, 0, 1):
         return "the model is split over several files; upload one .gguf file"
     expected = {
-        f"{architecture}.block_count": base.n_layer,
+        f"{architecture}.block_count": _block_count(header, base),
         f"{architecture}.embedding_length": base.n_embd,
         f"{architecture}.attention.head_count": base.n_head,
         f"{architecture}.attention.head_count_kv": base.n_head_kv,
@@ -835,13 +1203,19 @@ def _tensor_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> 
         found = "missing" if embedding is None else f"{embedding.shape}"
         return f"{TOKEN_EMBD} is {found}, the input model's is {[base.n_embd, base.n_vocab]}"
     model = GgufModelShape(
-        architecture=str(header.metadata[KEY_ARCHITECTURE]), n_layer=base.n_layer, n_head=base.n_head, n_head_kv=base.n_head_kv
+        architecture=str(header.metadata[KEY_ARCHITECTURE]),
+        n_layer=_block_count(header, base),
+        n_head=base.n_head,
+        n_head_kv=base.n_head_kv,
     )
     expected = expected_tensor_types(spec.file_type, header.tensors, model)
     problems: list[str] = []
     for tensor in header.tensors:
         stored = GGML_TYPES[tensor.type_id][0] if tensor.type_id in GGML_TYPES else f"type {tensor.type_id}"
-        if _tensor_bytes(tensor) is None:
+        layer = _LAYER_NAME.match(tensor.name)
+        if layer is not None and int(layer.group(1)) >= base.n_layer:
+            problems.append(f"{tensor.name} is in a layer past the input model's {base.n_layer}")
+        elif _tensor_bytes(tensor) is None:
             problems.append(f"{tensor.name} is {stored}{tensor.shape}, which no {spec.file_type} file holds")
         elif tensor.name in expected:
             if stored != expected[tensor.name]:
@@ -852,6 +1226,8 @@ def _tensor_failure(header: GgufHeader, base: GgufBase, spec: QuantGgufSpec) -> 
             problems.append(f"{tensor.name} is not a tensor of a {base.architecture} conversion of the input model")
     # An untied input model needs output.weight. A tied one may have it only when its checkpoint stores lm_head.weight
     # (convert_hf_to_gguf.py then writes it, e.g. Qwen3-0.6B); a file may still leave it out there.
+    for name in sorted(base.required_tensors - by_name.keys()):
+        problems.append(f"{name} is missing; a conversion of the input model writes it")
     if base.tied_embeddings is False and OUTPUT_WEIGHT not in by_name:
         problems.append(f"{OUTPUT_WEIGHT} is missing; the input model does not tie its output to its embeddings")
     if base.tied_embeddings is True and OUTPUT_WEIGHT in by_name and not base.output_head_allowed:
@@ -962,14 +1338,14 @@ def base_checkpoint_facts(base_repo: str, token: str | None) -> tuple[int, bool]
     return 2 * sum(metadata.parameter_count.values()), stores_output_head
 
 
-async def expected_gguf_base_for(base_repo: str, token: str | None = HUGGINGFACE_TOKEN) -> GgufBase:
-    """What every entrant of a GGUF task is held to, from the input it was given. ValueError for an unsupported base;
-    raises StructuralCheckUnavailable."""
+async def expected_gguf_base_for(base_repo: str, token: str | None = HUGGINGFACE_TOKEN, *, decoded: bool = False) -> GgufBase:
+    """What every entrant of a GGUF task is held to, from the input it was given (decoded: see expected_gguf_base).
+    ValueError for an unsupported base; raises StructuralCheckUnavailable."""
     try:
         base_config = await asyncio.to_thread(fetch_model_config, base_repo, token)
     except StructuralMismatch as e:
         raise ValueError(f"unsupported base model {base_repo}: {e}") from e
-    return expected_gguf_base(base_config, *await asyncio.to_thread(base_checkpoint_facts, base_repo, token))
+    return expected_gguf_base(base_config, *await asyncio.to_thread(base_checkpoint_facts, base_repo, token), decoded=decoded)
 
 
 async def gguf_submission_failure(

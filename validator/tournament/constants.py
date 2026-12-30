@@ -505,8 +505,10 @@ PREVIOUS_QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
 # The slot of every compression tournament that is its Affine task: the miner round 3 task (seed role QUANT_R3). Its
 # kind, format and budget are still the slot's draw (quant_kind_draw.quant_slot_draw).
 AFFINE_QUANT_SLOT = QuantSourceSlot.R3
-# Kinds the Affine slot never draws (quant_kind_draw): its task is graded on generations in vLLM, which cannot load them.
-AFFINE_QUANT_EXCLUDED_KINDS: frozenset[QuantKind] = frozenset({QuantKind.GGUF})
+# Kinds the Affine slot never draws (quant_kind_draw): a kind its task cannot be graded on. None today: every kind
+# generates in vLLM, a GGUF upload after it is decoded to bf16 (evaluators/quant_grade.py, quant_gguf_decode.py). A kind
+# added here moves the draws of every tournament whose Affine slot drew it, so a change lands between tournaments.
+AFFINE_QUANT_EXCLUDED_KINDS: frozenset[QuantKind] = frozenset()
 # The model every Affine task compresses: Affine's published Affine-I-9B at a pinned commit (bf16, multimodal), as a
 # text-only bf16 copy in the team org (vision tensors dropped, model.language_model.* renamed model.*, lm_head kept, every
 # kept tensor byte-equal to the source; source.json in the repo lists the source files and their sha256). The task refuses
@@ -569,6 +571,9 @@ QUANT_DRAW_KINDS: tuple[QuantDrawKind, ...] = (
         options=tuple(_whole_bit_option(quant_format, quant_format.spec().bits) for quant_format in QuantGgufFormat),
     ),
 )
+# Every kind the draw can give a slot. A text task a compression slot is linked to draws only models at least one of them can
+# use; the slot's kind then changes to one that fits (validator/tournament/seed_tasks.py, _draw_instruct).
+COMPRESSION_LINKED_KINDS: tuple[QuantKind, ...] = tuple(draw_kind.kind for draw_kind in QUANT_DRAW_KINDS)
 
 # ---- General compression tasks (quant_general.py) ----
 # These slots of a quant tournament play general tasks: a base model from GENERAL_QUANT_MODELS on general web text

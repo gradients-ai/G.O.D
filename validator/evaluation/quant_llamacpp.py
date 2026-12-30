@@ -66,13 +66,18 @@ def read_gguf_header(path: Path) -> GgufHeader:
         return parse_gguf_header(f.read)
 
 
-def fetch_gguf_file(original_model: str, repo: str, spec: QuantGgufSpec, dest: Path, token: str | None) -> Path:
-    """Download the repo's .gguf file into dest and hold it to the task's layout.
+def fetch_gguf_file(
+    original_model: str, repo: str, spec: QuantGgufSpec, dest: Path, token: str | None, *, decoded: bool = False
+) -> Path:
+    """Download the repo's .gguf file into dest and hold it to the task's layout (decoded: the file is decoded to bf16, not
+    run in llama.cpp; see quant_gguf.expected_gguf_base).
 
     Raises GgufSubmissionInvalid when the upload is not the task's file type (a scored fail). Anything else (the hub, the
     input model, the disk) is not the miner's: it propagates as an evaluation error.
     """
-    base = expected_gguf_base(fetch_model_config(original_model, token), *base_checkpoint_facts(original_model, token))
+    base = expected_gguf_base(
+        fetch_model_config(original_model, token), *base_checkpoint_facts(original_model, token), decoded=decoded
+    )
     try:
         upload = find_gguf_upload(repo, token)
     except StructuralMismatch as e:

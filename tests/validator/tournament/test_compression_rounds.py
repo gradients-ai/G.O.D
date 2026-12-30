@@ -231,7 +231,6 @@ def _r2_plays_fixed_precision(monkeypatch) -> None:
         return real(donor if (tournament_id, slot) == (TID, QuantSourceSlot.R2) else tournament_id, slot)
 
     monkeypatch.setattr(quant_kind_draw, "quant_slot_draw", draw)
-    monkeypatch.setattr(task_creator, "quant_slot_draw", draw)
 
 
 @pytest.mark.parametrize(
