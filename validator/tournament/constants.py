@@ -494,8 +494,10 @@ AFFINE_QUANT_SLOT_CHOICES: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
 )
-# Kinds the Affine slot never draws (quant_kind_draw): its task is graded on generations in vLLM, which cannot load them.
-AFFINE_QUANT_EXCLUDED_KINDS: frozenset[QuantKind] = frozenset({QuantKind.GGUF})
+# Kinds the Affine slot never draws (quant_kind_draw): a kind its task cannot be graded on. None today: every kind
+# generates in vLLM except GGUF, which generates in llama.cpp (evaluators/quant_grade.py). A kind added here moves the
+# draws of every tournament whose Affine slot drew it, so a change lands between tournaments.
+AFFINE_QUANT_EXCLUDED_KINDS: frozenset[QuantKind] = frozenset()
 # The model every Affine task compresses: Affine's published Affine-I-9B at a pinned commit (bf16, multimodal), as a
 # text-only bf16 copy in the team org (vision tensors dropped, model.language_model.* renamed model.*, lm_head kept, every
 # kept tensor byte-equal to the source; source.json in the repo lists the source files and their sha256). The task refuses

@@ -20,9 +20,9 @@ PINNED_TOURN_1 = [
     ("gguf", "gguf-IQ2_XS"),
     ("mlx", "mlx-2bit-g64"),
     ("fixed", "W2A16-asym-g32"),
-    # The Affine slot of tourn_1 is boss_continuous_fixed: its gguf-IQ3_M swapped with the slot before it.
-    ("gguf", "gguf-IQ3_M"),
     ("mixed", "mixed-3.0bpw"),
+    # The Affine slot of tourn_1 is boss_continuous_fixed: it draws GGUF like any slot (graded in llama.cpp).
+    ("gguf", "gguf-IQ3_M"),
 ]
 
 
@@ -98,29 +98,34 @@ class TestTheDraw:
 
 
 class TestTheAffineSlot:
-    """The Affine task is graded on vLLM generations, which cannot load a .gguf file: its slot never draws GGUF."""
+    """The Affine task generates in llama.cpp for a GGUF file (evaluators/quant_grade.py), so its slot draws GGUF like any
+    slot. AFFINE_QUANT_EXCLUDED_KINDS is empty; the swap that keeps an excluded kind off the slot is tested with GGUF put
+    back in it."""
 
-    def test_the_affine_slot_never_draws_gguf_and_every_tournament_still_has_one(self) -> None:
-        for tournament_id in TOURNAMENT_IDS:
-            draws = draw_quant_kinds(tournament_id)
+    def test_nothing_is_excluded_and_the_affine_slot_draws_gguf_in_some_tournaments(self) -> None:
+        assert t_cst.AFFINE_QUANT_EXCLUDED_KINDS == frozenset()
+        affine_kinds = [draw_quant_kinds(tournament_id)[affine_slot(tournament_id)].kind for tournament_id in TOURNAMENT_IDS]
 
-            assert draws[affine_slot(tournament_id)].kind not in t_cst.AFFINE_QUANT_EXCLUDED_KINDS
-            assert QuantKind.GGUF in {draw.kind for draw in draws.values()}
+        assert QuantKind.GGUF in affine_kinds
 
-    def test_only_a_draw_that_gave_the_affine_slot_gguf_changes_and_only_by_a_swap_in_its_pass(self, monkeypatch) -> None:
-        new = {tournament_id: draw_quant_kinds(tournament_id) for tournament_id in TOURNAMENT_IDS}
-        monkeypatch.setattr(t_cst, "AFFINE_QUANT_EXCLUDED_KINDS", frozenset())
+    def test_an_excluded_kind_moves_only_a_draw_that_gave_it_to_the_affine_slot_and_only_by_a_swap_in_its_pass(
+        self, monkeypatch
+    ) -> None:
+        old = {tournament_id: draw_quant_kinds(tournament_id) for tournament_id in TOURNAMENT_IDS}
+        monkeypatch.setattr(t_cst, "AFFINE_QUANT_EXCLUDED_KINDS", frozenset({QuantKind.GGUF}))
         swapped = 0
         for tournament_id in TOURNAMENT_IDS:
-            old, affine = draw_quant_kinds(tournament_id), affine_slot(tournament_id)
-            if old[affine].kind != QuantKind.GGUF:
-                assert new[tournament_id] == old
+            new, affine = draw_quant_kinds(tournament_id), affine_slot(tournament_id)
+            assert new[affine].kind != QuantKind.GGUF
+            assert QuantKind.GGUF in {draw.kind for draw in new.values()}
+            if old[tournament_id][affine].kind != QuantKind.GGUF:
+                assert new == old[tournament_id]
                 continue
             swapped += 1
-            moved = [slot for slot in SLOTS if new[tournament_id][slot] != old[slot]]
+            moved = [slot for slot in SLOTS if new[slot] != old[tournament_id][slot]]
             assert affine in moved and len(moved) == 2
             other = next(slot for slot in moved if slot != affine)
             assert abs(SLOTS.index(other) - SLOTS.index(affine)) == 1
-            assert new[tournament_id][affine].quant_format == old[other].quant_format
-            assert new[tournament_id][other].quant_format == old[affine].quant_format
+            assert new[affine].quant_format == old[tournament_id][other].quant_format
+            assert new[other].quant_format == old[tournament_id][affine].quant_format
         assert swapped

@@ -22,6 +22,7 @@ from core.models.quant_models import PASS_RATE_TEST_CONFIDENCE
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantFreeformRule
+from core.models.quant_models import QuantGgufFormat
 from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
 from validator.db.sql.submissions_and_scoring import StoredLosses
@@ -349,7 +350,7 @@ async def test_affine_submissions_are_dispatched_in_grade_mode_on_two_gpus(monke
     assert results["org/a"].eval_loss == 0.31
 
 
-async def _dispatch(monkeypatch, reference_only=False, num_gpus=1):
+async def _dispatch(monkeypatch, reference_only=False, num_gpus=1, quant_spec=None, quant_format=None):
     captured = {}
 
     async def state(*_args, **_kwargs):
@@ -369,8 +370,8 @@ async def _dispatch(monkeypatch, reference_only=False, num_gpus=1):
         dataset_type=AFFINE_TYPE,
         file_format=FileFormat.S3,
         num_gpus=num_gpus,
-        quant_spec=None,
-        quant_format=None,
+        quant_spec=quant_spec,
+        quant_format=quant_format,
         task_id=task_id,
         psql_db=object(),
         reference_only=reference_only,
@@ -392,6 +393,20 @@ async def test_the_dispatcher_runs_grade_mode_on_two_h100s(monkeypatch):
     assert captured["max_duration_seconds"] == vcst.AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS
     # A submission's eval is backed by its evaluations row: it keeps the ordinary deployment name.
     assert captured["deployment_name_prefix"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_gguf_affine_task_is_dispatched_in_grade_mode_with_its_file_type(monkeypatch):
+    # The Affine slot draws GGUF too: the evaluator generates from the file in llama.cpp (evaluators/quant_grade.py).
+    gguf = QuantGgufFormat.GGUF_Q4_K_M
+    captured, task_id = await _dispatch(monkeypatch, quant_spec=gguf.spec(), quant_format=gguf)
+
+    env = captured["build_env_for_repo"]("org/a")
+    assert env[docker_cst.QUANT_GRADE_MODE_ENV] == "1"
+    assert json.loads(env[docker_cst.QUANT_SPEC_ENV]) == {"kind": "gguf", "file_type": "Q4_K_M"}
+    assert env[docker_cst.QUANT_FORMAT_ENV] == gguf.value
+    assert captured["gpu_count"] == 2
+    assert captured["image"] == docker_cst.VALIDATOR_DOCKER_IMAGE_QUANT
 
 
 @pytest.mark.asyncio

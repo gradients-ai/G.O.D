@@ -11,9 +11,10 @@ The draw applies to every compression tournament and goes through QUANT_KIND_DRA
 - Each kind picks one of its options (named format, bit width) at random. In the first pass any option may be picked.
   From the second pass on, an option whose width was already picked in the tournament is left out; a kind with no option
   left is skipped for that pass. free has no width, so it may repeat.
-- The tournament's Affine slot (affine_quant.affine_slot) never takes a kind in AFFINE_QUANT_EXCLUDED_KINDS: the Affine
-  task is graded on generations in vLLM, which cannot load a GGUF file. Such a kind drawn for that slot swaps with the
-  nearest slot of the same pass (earlier first), so the pass still holds every kind once.
+- The tournament's Affine slot (affine_quant.affine_slot) never takes a kind in AFFINE_QUANT_EXCLUDED_KINDS, a kind its
+  task could not be graded on. The set is empty today: the Affine task is graded on generations, in vLLM for every kind
+  but GGUF and in llama.cpp for GGUF, so the Affine slot draws like any other. A kind in the set drawn for that slot
+  swaps with the nearest slot of the same pass (earlier first), so the pass still holds every kind once.
 - A mixed-precision budget is a width of its own; whole-bit widths are shared across kinds (fixed 3-bit uses up MLX 3-bit).
 - A slot drawn free takes its nats budget from quant_nats_budget.slot_nats_budget over the slots the draw made free: one of
   them has budget 0, the others are drawn, and a free slot never repeats the budget of another one (free_slot_budgets).
