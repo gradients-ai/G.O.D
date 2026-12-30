@@ -62,6 +62,7 @@ from core.models.quant_models import QuantMixedFormat
 from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.errors import is_infra_error
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.quant_artifacts import DecodedModelCorrupt
 from validator.evaluation.quant_artifacts import materialise_decoded_model
 from validator.evaluation.quant_artifacts import parse_decoded_model_urls
@@ -319,7 +320,7 @@ def _score_calibration(
 ) -> dict:
     """The loaded model's result on the calibration rows. Whatever goes wrong here is reported in this result only."""
     try:
-        score = score_examples(engine, examples)
+        score = score_examples(engine, examples, stage="quant calibration")
     except QuantScoringError as e:
         return _scored_fail(repo, f"calibration rows: {e}", eval_gpu)
     except Exception as e:
@@ -534,7 +535,8 @@ def main():
             )
         )
 
-    for repo in repos:
+    for index, repo in enumerate(repos, start=1):
+        log_model_start(logger, index, len(repos), repo)
         model_path = None
         if repo in decoded_model_urls:
             model_path = _materialise_for_repo(original_model, repo, decoded_model_urls[repo], eval_gpu)
