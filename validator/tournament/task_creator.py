@@ -76,6 +76,7 @@ from validator.tournament.models import SeedStatus
 from validator.tournament.models import TextRoundSpec
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
+from validator.tournament.models import boss_round_seed_roles
 from validator.tournament.quant_kind_draw import quant_slot_draw
 from validator.tournament.task_results import get_task_results_for_ranking
 
@@ -1617,7 +1618,8 @@ def quant_round_spec(round_number: int) -> QuantRoundSpec:
 
 async def _create_seed_input_round_task(round_data: GroupRound, tournament_id: str, config: Config) -> list[RawTask]:
     """R1-R3: the round's one quant task is the round's quant seed (QUANT_ROUND_PLAN: round 1 quant_r1 on the text boss's
-    text_r1 model, round 2 quant_r2 on its text_r2 model, round 3 quant_r3 on its text_r3 model).
+    text_r1 model, round 2 quant_r2 on its text_r2 model, round 3 quant_r3, the Affine task on Affine-I-9B, or its
+    text_r3 model after the Affine fallback).
 
     The seed is prepped as soon as its source model lands and waits untrained; the round registers the seed task under its
     group and marks it attached, so the boss and the round's miners train it together and the boss's entry is ranked with
@@ -1809,8 +1811,9 @@ async def _attach_boss_round_seeds(
     (_create_boss_round_task_without_boss), which a challenger with a valid entry takes against the boss, so the crown is
     still decided over seven tasks. A role with no live seed and no failed row (a replacement is pending) raises, so the
     round stays PENDING and is retried instead of running short of tasks. A tournament whose seeds are the two compressions
-    chained on a BOSS_INSTRUCT seed attaches those two. A tournament that also holds rows of BOSS_R2_FIXED and
-    BOSS_R3_FREEFORM attaches them too; its boss round then holds more tasks than the crown rule is defined on, and the boss
+    chained on a BOSS_INSTRUCT seed attaches those two; one created before BOSS_R2_FIXED was added attaches its previous
+    layout (models.boss_round_seed_roles). A tournament that also holds rows of BOSS_R3_FREEFORM attaches them too; its
+    boss round then holds more tasks than the crown rule is defined on, and the boss
     retains (round_results._get_quant_boss_round_outcome). Idempotent: a task already registered in the round is not
     inserted again.
     """
@@ -1818,7 +1821,7 @@ async def _attach_boss_round_seeds(
     if latest.keys() & RETIRED_BOSS_ROUND_SEED_ROLES:
         role_set = RETIRED_BOSS_ROUND_SEED_ROLES
     else:
-        role_set = BOSS_ROUND_SEED_ROLES | (latest.keys() & UNCREATED_BOSS_ROUND_SEED_ROLES)
+        role_set = boss_round_seed_roles(set(latest)) | (latest.keys() & UNCREATED_BOSS_ROUND_SEED_ROLES)
     roles = [role for role in SeedRole if role in role_set]
     failed = {role for role, row in latest.items() if row.status == SeedStatus.FAILED}
     missing = [role.value for role in roles if role not in seeds and role not in failed]

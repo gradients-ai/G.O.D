@@ -124,7 +124,12 @@ def free_slot_budgets(tournament_id: str, free_slots: tuple[QuantSourceSlot, ...
 
 
 def quant_slot_draw(tournament_id: str, slot: QuantSourceSlot) -> QuantSlotDraw:
-    """What a slot of a quant tournament is. Only the slots in QUANT_KIND_DRAW_SLOTS have a task; any other raises."""
-    if slot not in t_cst.QUANT_KIND_DRAW_SLOTS:
-        raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")
-    return draw_quant_kinds(tournament_id)[slot]
+    """What a slot of a quant tournament is. Only the slots in QUANT_KIND_DRAW_SLOTS have a task; any other raises.
+
+    BOSS_CONTINUOUS_FIXED, a slot of tournaments created before BOSS_R2_FIXED replaced it, is drawn over
+    PREVIOUS_QUANT_KIND_DRAW_SLOTS; every other slot draws the same under both tuples."""
+    if slot in t_cst.QUANT_KIND_DRAW_SLOTS:
+        return draw_quant_kinds(tournament_id)[slot]
+    if slot in t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS:
+        return draw_quant_kinds(tournament_id, slots=t_cst.PREVIOUS_QUANT_KIND_DRAW_SLOTS)[slot]
+    raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")

@@ -1,5 +1,5 @@
 -- migrate:up
--- An Affine compression task (Affine's model on Affine maths data) fills a boss-round slot of a quant tournament without a
+-- An Affine compression task (Affine's model on Affine maths data) fills the round 3 slot of a quant tournament without a
 -- text seed behind it. source_kind says which a row is:
 --   text_seed  the task compresses the text boss's model on a text seed task (every existing row); the text tournament,
 --              role and task are set.

@@ -425,12 +425,13 @@ MULTI_GPU_REQUIRES_HIGH_INTERCONNECT = True
 # Quant tournament
 # =====================================================================================================
 
-# Quant tournament rounds. Each of rounds 1-3 is one quant task (one group) on the text boss's model of the matching text
-# round: round 1 compresses the model the text boss trained on the bound text tournament's text_r1 seed task, round 2 its
-# text_r2 model and round 3 its text_r3 model. Every miner compresses that one model, and so does the quant boss: the task is
-# the round's quant seed, which the boss trains as soon as the source model lands. Advancement is the average rank over every
-# round played, ranks within the surviving challenger cohort (the boss never takes a slot); round 3 is always played, even
-# by a lone survivor of round 2, and its winner plays the boss round.
+# Quant tournament rounds. Each of rounds 1-3 is one quant task (one group). Rounds 1 and 2 compress the text boss's model of
+# the matching text round: the model the text boss trained on the bound text tournament's text_r1 seed task, and its text_r2
+# model. Round 3 is the Affine task (affine_quant.py), self-contained on Affine-I-9B; it compresses the text_r3 model only
+# after the Affine fallback. Every miner compresses that one model, and so does the quant boss: the task is the round's
+# quant seed, which the boss trains as soon as the source model lands (the Affine seed has none to wait for).
+# Advancement is the average rank over every round played, ranks within the surviving challenger cohort (the boss never
+# takes a slot); round 3 is always played, even by a lone survivor of round 2, and its winner plays the boss round.
 QUANT_ROUND_PLAN = (
     QuantRoundSpec(
         round_number=1,
@@ -460,11 +461,12 @@ QUANT_INPUT_LISTING_RETRY_DELAY_SECONDS = 5
 # Every validator derives the same seed from the round id; bump the version to reshuffle all rounds.
 R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 
-# The quant boss round is four compression tasks: the text boss's round-2 model, its round-3 model, and its continuous model
-# twice (BOSS_ROUND_SEED_ROLES). The quant boss trains its four entries as soon as each source model has landed (they are
-# seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
-# over these four and rounds 1-3 (crown.py). Each task draws its kind (quant_kind_draw), so the freeform / fixed split varies
-# by tournament; the crown rule decides each task by its own type.
+# The quant boss round is four compression tasks: the text boss's round-2 model twice, its round-3 model and its continuous
+# model (BOSS_ROUND_SEED_ROLES; tournaments created before had the continuous model twice and the R2 model once). The quant
+# boss trains its four entries as soon as each source model has landed (they are seed tasks); the challenger trains the same
+# tasks in the boss round and compresses the same model. The crown is decided over these four and rounds 1-3 (crown.py). Each
+# task draws its kind (quant_kind_draw), so the freeform / fixed split varies by tournament; the crown rule decides each task
+# by its own type.
 FINAL_ROUND_QUANT_TASKS = len(BOSS_ROUND_SEED_ROLES)
 
 # A tournament type with no completed tournament of its own takes its first boss from the latest completed tournament of the
@@ -484,6 +486,12 @@ QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.BOSS_R2_FREEFORM,
     QuantSourceSlot.BOSS_R3_FIXED,
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
+    QuantSourceSlot.BOSS_R2_FIXED,
+)
+# The draw slots of tournaments created before BOSS_R2_FIXED replaced BOSS_CONTINUOUS_FIXED. The draw goes slot by slot,
+# so the first six slots draw the same under both; only BOSS_CONTINUOUS_FIXED is drawn over this tuple.
+PREVIOUS_QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
+    *QUANT_KIND_DRAW_SLOTS[:-1],
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
 )
 

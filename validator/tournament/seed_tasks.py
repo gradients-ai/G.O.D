@@ -4,16 +4,19 @@ See validator/tournament/README.md. A text tournament has four seeds (TEXT_SEED_
 text_r2 and text_r3 and the continuous-SFT task. Rounds 1 and 2 play text_r1 and text_r2; the boss round plays text_r3 and
 the continuous task. The text boss trains them upfront: their models are what the compression tournament compresses.
 Round 3's GRPO task is not a seed (the round creates it and the boss trains it there with the miners: task_creator). A
-quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (on the text boss's text_r1, text_r2
-and text_r3 models) and the four boss-round compressions (one of the R2 model, one of the R3 model, two of the continuous
-model). Each one's kind (free, fixed, mixed precision or MLX) is drawn per tournament (quant_kind_draw.py). A quant seed is a new
-chained quant task on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has
-landed, then prepped. It is not trained until its round attaches it (the orchestrator holds it while
+quant tournament has seven (SEED_CREATION_ORDER): the quant task of each of rounds 1-3 (on the text boss's text_r1 and text_r2
+models, and round 3's self-contained Affine task on Affine-I-9B) and the four boss-round compressions (two of the R2 model,
+one of the R3 model, one of the continuous model; boss_r2_freeform is a general task, quant_general.py). Each one's kind
+(free, fixed, mixed precision or MLX) is drawn per tournament (quant_kind_draw.py). A quant seed is a new chained quant task
+on a seed of the BOUND text tournament (see quant_sources.py), held until the text boss's model has landed, then prepped; the
+Affine seed has no text model to wait for and is prepped at once, and takes the text_r3 model only after the Affine
+fallback. It is not trained until its round attaches it (the orchestrator holds it while
 seeds_sql.is_unattached_quant_seed), so the quant boss trains each entry with the round's miners, in round order. Each seed is an
 ordinary task assigned to the boss's node (EMISSION_BURN_HOTKEY) and trained with the boss participant's pinned repo +
 commit by the normal pipeline (prep -> model prep -> LOOKING_FOR_NODES -> orchestrator). Nothing creates the input-seed
-roles (input_small, input_large, boss_instruct, boss_chained_*) or the boss-round roles boss_r2_fixed and
-boss_r3_freeform; rows of them load.
+roles (input_small, input_large, boss_instruct, boss_chained_*) or the boss-round role boss_r3_freeform; rows of them
+load. A tournament created before boss_r2_fixed was added keeps its boss_continuous_fixed seed instead
+(models.boss_round_seed_roles).
 Seeds are not tournament_tasks rows until their round attaches them (rounds 1-3 their round seed, the boss round its own).
 This module owns creation, status, replacement and the halt (only an input-seed role halts a tournament; a text or quant
 role out of replacements is `failed`, alerts once and the tournament goes on without it).
@@ -78,6 +81,7 @@ from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import ANY_QUANT_SEED_ROLES
 from validator.tournament.models import BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import INPUT_SEED_ROLES
+from validator.tournament.models import PREVIOUS_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_ROUND_SEED_ROLES
 from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QUANT_SLOT_SPECS
@@ -95,6 +99,7 @@ from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentType
 from validator.tournament.models import TrainingRepoInfo
 from validator.tournament.models import TrainingStatus
+from validator.tournament.models import boss_round_seed_roles
 from validator.tournament.notifications import send_to_discord
 from validator.tournament.participants import get_latest_commit_hash_from_github
 from validator.tournament.quant_kind_draw import quant_slot_draw
@@ -111,8 +116,11 @@ SEED_CREATION_ORDER = (
     SeedRole.BOSS_R2_FREEFORM,
     SeedRole.BOSS_R3_FIXED,
     SeedRole.BOSS_CONTINUOUS_FREEFORM,
-    SeedRole.BOSS_CONTINUOUS_FIXED,
+    SeedRole.BOSS_R2_FIXED,
 )
+# The same for a tournament created before BOSS_R2_FIXED was added (models.PREVIOUS_BOSS_ROUND_SEED_ROLES): only its missing
+# roles are re-created, in this order.
+PREVIOUS_SEED_CREATION_ORDER = (*SEED_CREATION_ORDER[:-1], SeedRole.BOSS_CONTINUOUS_FIXED)
 # A text tournament's seeds: the three instruct tasks, then the continuous-SFT task of the boss round.
 TEXT_SEED_CREATION_ORDER = (
     SeedRole.TEXT_R1,
@@ -164,9 +172,16 @@ _UNSEEDED_LOGGED: set[str] = set()
 _SEED_ISSUE_ALERTED: set[str] = set()
 
 
-def seed_creation_order(tournament_type: TournamentType) -> tuple[SeedRole, ...]:
-    """The roles a tournament of this type creates seeds for."""
-    return TEXT_SEED_CREATION_ORDER if tournament_type == TournamentType.TEXT else SEED_CREATION_ORDER
+def seed_creation_order(
+    tournament_type: TournamentType, roles_held: set[SeedRole] | frozenset[SeedRole] = frozenset()
+) -> tuple[SeedRole, ...]:
+    """The roles a tournament of this type creates seeds for. roles_held are the roles the tournament already has rows of:
+    a quant tournament created before BOSS_R2_FIXED was added keeps its previous roles (PREVIOUS_SEED_CREATION_ORDER)."""
+    if tournament_type == TournamentType.TEXT:
+        return TEXT_SEED_CREATION_ORDER
+    if boss_round_seed_roles(set(roles_held)) == PREVIOUS_BOSS_ROUND_SEED_ROLES:
+        return PREVIOUS_SEED_CREATION_ORDER
+    return SEED_CREATION_ORDER
 
 
 def _draw_band(role: SeedRole) -> tuple[float, float]:
@@ -196,7 +211,13 @@ async def seed_halt_reason(tournament_id: str, psql_db: PSQLDB) -> str | None:
     on that task, the ordinary crown rule decides it (the challenger takes a task the boss has no valid score on), and the
     tournament goes on (an alert says so when the role fails).
     """
-    never_halting = BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES | QUANT_ROUND_SEED_ROLES | TEXT_SEED_ROLES
+    never_halting = (
+        BOSS_ROUND_SEED_ROLES
+        | PREVIOUS_BOSS_ROUND_SEED_ROLES
+        | UNCREATED_BOSS_ROUND_SEED_ROLES
+        | QUANT_ROUND_SEED_ROLES
+        | TEXT_SEED_ROLES
+    )
     failed = [seed for seed in await seeds_sql.get_failed_seed_tasks(tournament_id, psql_db) if seed.role not in never_halting]
     if not failed:
         return None
@@ -460,8 +481,8 @@ async def draw_affine_compression_task(
 
 
 def affine_slot_in_play(slot: QuantSourceSlot, tournament_id: str, live: QuantTaskSource | None) -> bool:
-    """Whether the slot draws an Affine task: its live source row is an Affine one (a tournament created while a boss-round
-    slot was the Affine slot keeps that task), or it is the tournament's Affine slot (affine_quant.affine_slot) and has no live
+    """Whether the slot draws an Affine task: its live source row is an Affine one (a live Affine
+    source row keeps its task), or it is the tournament's Affine slot (affine_quant.affine_slot) and has no live
     text-seed source row: neither fell back to its normal task (draw_affine_or_fall_back) nor got one before the deploy."""
     if live is not None:
         return live.source_kind == QuantSourceKind.AFFINE
@@ -735,9 +756,9 @@ async def create_seed_tasks(
 ) -> list[TournamentSeedTask]:
     """Create the seed tasks of a tournament (its type's roles: seed_creation_order); a role that already has a live row
     is skipped (its boss assignment is re-checked). Returns the live row of every role."""
-    order = seed_creation_order(tournament_type)
     live = await live_seed_tasks(tournament_id, config.psql_db)
     latest = {seed.role: seed for seed in await seeds_sql.get_latest_seed_tasks(tournament_id, config.psql_db)}
+    order = seed_creation_order(tournament_type, set(latest))
     for role in order:
         if role in live:
             await _ensure_boss_assignment(live[role], config)
@@ -971,7 +992,7 @@ async def _alert_role_out_of_replacements(tournament_id: str, role: SeedRole, de
             config,
         )
         return
-    if role not in BOSS_ROUND_SEED_ROLES and role not in UNCREATED_BOSS_ROUND_SEED_ROLES:
+    if role not in BOSS_ROUND_SEED_ROLES | PREVIOUS_BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES:
         await _alert_halt(tournament_id, f"seed {role.value} {detail}", config)
         return
     await alert_seed_issue(
@@ -1204,7 +1225,10 @@ async def _retry_missing_boss_round_seeds(tournament_id: str, config: Config) ->
     live = await live_seed_tasks(tournament_id, config.psql_db)
     latest = {row.role: row for row in await seeds_sql.get_latest_seed_tasks(tournament_id, config.psql_db)}
     # A quant tournament holding rows of the BOSS_INSTRUCT compression roles re-creates only those two roles.
-    roles = tuple(CHAINED_SEED_TASK_TYPES) if latest.keys() & set(CHAINED_SEED_TASK_TYPES) else SEED_CREATION_ORDER
+    if latest.keys() & set(CHAINED_SEED_TASK_TYPES):
+        roles = tuple(CHAINED_SEED_TASK_TYPES)
+    else:
+        roles = seed_creation_order(TournamentType.QUANT, set(latest))  # an old-layout tournament never gains BOSS_R2_FIXED
     created_rounds: set[int] | None = None
     for role in roles:
         if role in live:

@@ -22,7 +22,8 @@ PINNED_TOURN_1 = [
     ("mlx", "mlx-2bit-g64"),
     ("fixed", "W2A16-asym-g32"),
     ("mixed", "mixed-3.0bpw"),
-    ("gguf", "gguf-IQ3_M"),
+    # The last slot is BOSS_R2_FIXED (it replaced BOSS_CONTINUOUS_FIXED, which drew gguf-IQ3_M here).
+    ("gguf", "gguf-IQ3_XS"),
 ]
 
 
