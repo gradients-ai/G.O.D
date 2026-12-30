@@ -460,11 +460,12 @@ QUANT_INPUT_LISTING_RETRY_DELAY_SECONDS = 5
 # Every validator derives the same seed from the round id; bump the version to reshuffle all rounds.
 R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 
-# The quant boss round is four compression tasks: the text boss's round-2 model, its round-3 model, and its continuous model
-# twice (BOSS_ROUND_SEED_ROLES). The quant boss trains its four entries as soon as each source model has landed (they are
-# seed tasks); the challenger trains the same tasks in the boss round and compresses the same model. The crown is decided
-# over these four and rounds 1-3 (crown.py). Each task draws its kind (quant_kind_draw), so the freeform / fixed split varies
-# by tournament; the crown rule decides each task by its own type.
+# The quant boss round is four compression tasks: the text boss's round-2 model twice, its round-3 model and its continuous
+# model (BOSS_ROUND_SEED_ROLES; tournaments created before had the continuous model twice and the R2 model once). The quant
+# boss trains its four entries as soon as each source model has landed (they are seed tasks); the challenger trains the same
+# tasks in the boss round and compresses the same model. The crown is decided over these four and rounds 1-3 (crown.py). Each
+# task draws its kind (quant_kind_draw), so the freeform / fixed split varies by tournament; the crown rule decides each task
+# by its own type.
 FINAL_ROUND_QUANT_TASKS = len(BOSS_ROUND_SEED_ROLES)
 
 # A tournament type with no completed tournament of its own takes its first boss from the latest completed tournament of the
@@ -484,6 +485,12 @@ QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
     QuantSourceSlot.BOSS_R2_FREEFORM,
     QuantSourceSlot.BOSS_R3_FIXED,
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
+    QuantSourceSlot.BOSS_R2_FIXED,
+)
+# The draw slots of tournaments created before BOSS_R2_FIXED replaced BOSS_CONTINUOUS_FIXED. The draw goes slot by slot,
+# so the first six slots draw the same under both; only BOSS_CONTINUOUS_FIXED is drawn over this tuple.
+PREVIOUS_QUANT_KIND_DRAW_SLOTS: tuple[QuantSourceSlot, ...] = (
+    *QUANT_KIND_DRAW_SLOTS[:-1],
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED,
 )
 

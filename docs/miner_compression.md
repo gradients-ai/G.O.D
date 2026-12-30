@@ -74,14 +74,14 @@ The challenger and the boss meet on four tasks. Both compress the same input mod
 | 1 | drawn | text boss's model on text round 2's instruct task |
 | 2 | drawn | text boss's model on the medium instruct task |
 | 3 | drawn | text boss's continuous model |
-| 4 | drawn | text boss's continuous model |
+| 4 | drawn | text boss's model on text round 2's instruct task |
 
 Source: [`QUANT_KIND_DRAW_SLOTS`](../validator/tournament/constants.py), [`seed_tasks.py`](../validator/tournament/seed_tasks.py).
 
 - The boss trains its four entries in the boss round, alongside the challenger.
 - Both players get the same kind and format on a task. See [How kinds are drawn](#how-kinds-are-drawn).
 - A task drawn free is the freeform track (the format is yours); every other kind is a fixed-track task.
-- From 11 January 2027 task 1 is a [general task](#general-tasks) on a 4-8.25B base model.
+- From 11 January 2027 task 1 is a [general task](#general-tasks) on a 4-8.25B base model, and task 4 compresses the text boss's round-2 model. Before that, task 4 was a second compression of the continuous model.
 
 ## What your code receives
 
