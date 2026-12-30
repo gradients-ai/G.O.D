@@ -255,3 +255,13 @@ async def test_a_latest_round_scored_only_for_others_still_filters(wire):
     slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
 
     assert slots == []
+
+
+@pytest.mark.asyncio
+async def test_a_compression_scored_fail_counts_as_a_result_for_slots(wire):
+    # F's scored fail (adjusted_loss inf) ranks last but is a result, so F keeps a slot; Z has none and takes none.
+    wire([[_result("A", 1.0), _result("F", INF)]])
+
+    slots = await rr._quant_ordered_hotkeys(_tasks(1), psql_db=None, cohort={"A", "F", "Z"}, slots_only=True)
+
+    assert slots == ["A", "F"]
