@@ -8,7 +8,8 @@ holding GRPO eval rows (grpo_generation.load_rows), not tokenised examples.
 Per repo, everything a loss scoring does except the loss:
 
 - materialised as quant.py does (quant.local_model_for): a freeform repo's decoded model from DECODED_MODEL_URLS, an MLX
-  upload decoded by LOCAL_DECODERS, a fixed or mixed checkpoint served as uploaded;
+  upload decoded by LOCAL_DECODERS, a GGUF upload held to its layout check and decoded to bf16 by GRADE_MODE_DECODERS
+  (quant_gguf_decode: vLLM cannot load a .gguf file), a fixed or mixed checkpoint served as uploaded;
 - single_quant_grade.py (one process per repo) runs the fixed-track config check (quant.fixed_config_verdict) and starts
   one vLLM engine per GPU (quant_grade_shard.py), each held to the layer and kernel checks of single_quant
   (quant_vllm.checked_kernel_classes) before it generates GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt with
@@ -53,7 +54,6 @@ from core.models.dataset_models import GrpoDatasetType
 from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantTaskSpec
-from core.models.quant_models import quant_kind_of
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.evaluators.grpo_absolute import Grade
@@ -66,7 +66,6 @@ from validator.evaluation.evaluators.grpo_absolute import self_test
 from validator.evaluation.evaluators.quant import QuantEvalSuccess
 from validator.evaluation.evaluators.quant import _copy_reference_result
 from validator.evaluation.evaluators.quant import _scored_fail
-from validator.evaluation.evaluators.quant import fixed_spec
 from validator.evaluation.evaluators.quant import load_results
 from validator.evaluation.evaluators.quant import loaded_spec
 from validator.evaluation.evaluators.quant import local_model_for
@@ -95,7 +94,7 @@ SHARD_MODULE = "validator.evaluation.evaluators.quant_grade_shard"
 
 class QuantGradeJob(GrpoGenerationJob):
     """A GrpoGenerationJob plus what loss scoring would load and check: model_path is the local model dir to serve (a
-    decoded freeform or MLX model; None serves the repo as uploaded) and quant_spec the spec its config and every loaded
+    decoded freeform, MLX or GGUF model; None serves the repo as uploaded) and quant_spec the spec its config and every loaded
     layer are held to (quant.loaded_spec: None on the freeform track, for a decoded kind and for a bf16 reference)."""
 
     model_config = ConfigDict(protected_namespaces=())
@@ -218,10 +217,6 @@ def run_grade_mode(run: QuantGradeRun, generate: Generate | None = None) -> None
     """Grade every repo of the run into the shared results file (generate: generate_quant_in_subprocess unless given). A
     failing self-test raises before any model is loaded."""
     generate = generate or generate_quant_in_subprocess
-    spec = fixed_spec(run.quant_spec, run.quant_format)
-    if spec is not None and quant_kind_of(spec) in vcst.QUANT_LLAMACPP_KINDS:
-        # Grade mode generates in vLLM, which cannot load a .gguf; the kind draw never gives the Affine slot such a kind.
-        raise ValueError(f"grade mode cannot score a {quant_kind_of(spec).value} task: its files load only in llama.cpp")
     dataset_type, rows = load_task(run.dataset)
     seed_key = os.environ.get(core_cst.GRPO_EVAL_SEED_KEY_ENV, "")
     if not seed_key:
@@ -244,7 +239,7 @@ def run_grade_mode(run: QuantGradeRun, generate: Generate | None = None) -> None
         if repo in load_results():
             logger.info(f"Skipping {repo} as it's already evaluated")
             continue
-        local = local_model_for(repo, run.original_model, run.quant_spec, run.decoded_model_urls, run.eval_gpu)
+        local = local_model_for(repo, run.original_model, run.quant_spec, run.decoded_model_urls, run.eval_gpu, grade_mode=True)
         if not local.proceed:
             continue
         try:

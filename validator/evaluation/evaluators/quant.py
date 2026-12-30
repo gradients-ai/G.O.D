@@ -19,7 +19,8 @@ same rows. An upload that is not the task's format is a scored fail; a failed do
 
 A kind scored in llama.cpp (QUANT_LLAMACPP_KINDS: GGUF) also has an entry in LOCAL_DECODERS: its one .gguf file is
 downloaded and held to its layout check, and that file is what single_quant loads, in llama.cpp, on the same rows. The
-task's bf16 reference is scored in vLLM as on every other task.
+task's bf16 reference is scored in vLLM as on every other task. In grade mode (below) a GGUF upload is decoded instead
+(GRADE_MODE_DECODERS: quant_gguf_decode), after the same check, and generated in vLLM like a decoded MLX model.
 
 Before any model is loaded, the container reads its GPU (quant_gpu.py, in a subprocess) and exits
 non-zero unless its device name and SM count match one of QUANT_EVAL_ALLOWED_SKUS (H100 SXM or PCIe):
@@ -456,6 +457,22 @@ def _decode_mlx(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Pa
         shutil.rmtree(download_dir, ignore_errors=True)
 
 
+def _decode_gguf(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Path) -> str:
+    # Imported here: the decode needs torch and gguf-py, which this module otherwise stays free of.
+    from validator.evaluation.quant_gguf_decode import materialise_gguf_model
+    from validator.evaluation.quant_llamacpp import GgufSubmissionInvalid
+
+    download_dir, dest = workdir / "upload", workdir / "decoded"
+    download_dir.mkdir()
+    dest.mkdir()
+    try:
+        return str(materialise_gguf_model(original_model, repo, spec, download_dir, dest, os.environ.get("HUGGINGFACE_TOKEN")))
+    except GgufSubmissionInvalid as e:
+        raise SubmissionNotDecodable(str(e)) from e
+    finally:
+        shutil.rmtree(download_dir, ignore_errors=True)
+
+
 def _fetch_gguf(original_model: str, repo: str, spec: QuantTaskSpec, workdir: Path) -> str:
     # Imported here: only a GGUF task needs it.
     from validator.evaluation.quant_llamacpp import GgufSubmissionInvalid
@@ -475,15 +492,24 @@ LOCAL_DECODERS: dict[QuantKind, Callable[[str, str, QuantTaskSpec, Path], str]] 
     QuantKind.MLX: _decode_mlx,
     QuantKind.GGUF: _fetch_gguf,
 }
+# Grade mode (evaluators/quant_grade.py) generates in vLLM, so there a llama.cpp kind is decoded to a bf16 model dir
+# instead: these replace the kind's LOCAL_DECODERS entry.
+GRADE_MODE_DECODERS: dict[QuantKind, Callable[[str, str, QuantTaskSpec, Path], str]] = {
+    QuantKind.GGUF: _decode_gguf,
+}
 
 
-def _decode_for_repo(original_model: str, repo: str, spec: QuantTaskSpec, eval_gpu: QuantEvalGpu) -> str | None:
-    """What single_quant loads for a repo of a kind prepared here (LOCAL_DECODERS), or None after recording why it could
-    not be built: a scored fail when the upload is not the task's format, an evaluation error for anything else (the hub,
-    the input model)."""
+def _decode_for_repo(
+    original_model: str, repo: str, spec: QuantTaskSpec, eval_gpu: QuantEvalGpu, grade_mode: bool = False
+) -> str | None:
+    """What single_quant (or, in grade mode, the generation) loads for a repo of a kind prepared here (LOCAL_DECODERS,
+    GRADE_MODE_DECODERS), or None after recording why it could not be built: a scored fail when the upload is not the
+    task's format, an evaluation error for anything else (the hub, the input model)."""
     workdir = Path(tempfile.mkdtemp(prefix="quant-decode-"))
+    kind = quant_kind_of(spec)
+    decoder = GRADE_MODE_DECODERS.get(kind) if grade_mode else None
     try:
-        return LOCAL_DECODERS[quant_kind_of(spec)](original_model, repo, spec, workdir)
+        return (decoder or LOCAL_DECODERS[kind])(original_model, repo, spec, workdir)
     except SubmissionNotDecodable as e:
         logger.info(f"{repo} is not a {spec.name} upload: {e}")
         _record_scored_fail(repo, str(e), eval_gpu)
@@ -510,7 +536,8 @@ def loaded_spec(
 
     None on the freeform track and for a kind prepared before scoring (LOCAL_DECODERS), whose upload was held to its
     format there (_decode_for_repo): a decoded kind (QUANT_DECODED_KINDS), where what is loaded is the decoded bf16
-    model, and a kind scored in llama.cpp (QUANT_LLAMACPP_KINDS), where it is the checked file.
+    model, and a kind scored in llama.cpp (QUANT_LLAMACPP_KINDS), where it is the checked file (in grade mode, the decoded
+    bf16 model).
     """
     spec = fixed_spec(quant_spec, quant_format)
     if spec is None or quant_kind_of(spec) not in vcst.QUANT_DECODED_KINDS | vcst.QUANT_LLAMACPP_KINDS:
@@ -537,16 +564,18 @@ def local_model_for(
     quant_spec: QuantTaskSpec | None,
     decoded_model_urls: dict,
     eval_gpu: QuantEvalGpu,
+    grade_mode: bool = False,
 ) -> LocalModel:
     """Materialise repo as scoring loads it: a freeform repo's decoded model from object storage (DECODED_MODEL_URLS), a
     decoded kind (QUANT_DECODED_KINDS: MLX) rebuilt here and a llama.cpp kind's checked file (QUANT_LLAMACPP_KINDS:
-    GGUF) fetched here, both by LOCAL_DECODERS, anything else loaded from the hub as is.
+    GGUF) fetched here, both by LOCAL_DECODERS, anything else loaded from the hub as is. In grade mode a llama.cpp kind is
+    decoded to bf16 here instead (GRADE_MODE_DECODERS).
     A repo that cannot be materialised has its scored fail or evaluation error recorded and proceed False."""
     if repo in decoded_model_urls:
         model_path = _materialise_for_repo(original_model, repo, decoded_model_urls[repo], eval_gpu)
         return LocalModel(proceed=model_path is not None, model_path=model_path)
     if quant_kind_of(quant_spec) in vcst.QUANT_DECODED_KINDS | vcst.QUANT_LLAMACPP_KINDS:
-        model_path = _decode_for_repo(original_model, repo, quant_spec, eval_gpu)
+        model_path = _decode_for_repo(original_model, repo, quant_spec, eval_gpu, grade_mode)
         return LocalModel(proceed=model_path is not None, model_path=model_path, decoded_here=True)
     return LocalModel(proceed=True)
 

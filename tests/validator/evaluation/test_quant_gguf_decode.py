@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from core.models.quant_models import QuantGgufFormat
 from tests.validator.evaluation.gguf_files import gguf_header_bytes
 from tests.validator.evaluation.gguf_files import qwen35_tensors
 from validator.evaluation.quant_gguf import GGML_TYPES
@@ -577,3 +578,58 @@ class TestTheAffineModel:
         assert by_name["model.norm.weight"].norm_shift == 1.0
         assert by_name["lm_head.weight"].source == "output.weight"
         assert by_name["model.layers.3.self_attn.q_proj.weight"].rope_heads is None
+
+
+class TestMaterialise:
+    """materialise_gguf_model: the layout-checked file (quant_llamacpp.fetch_gguf_file) decoded under the input model's own
+    config and tokenizer."""
+
+    def _hub(self, monkeypatch, tmp_path, checkpoint, config, path, fetch=None):
+        calls = {}
+
+        def fetch_file(original_model, repo, spec, dest, token):
+            calls["fetch"] = (original_model, repo, spec, dest)
+            return path
+
+        def snapshot(repo, local_dir, ignore_patterns, token):
+            calls["snapshot"] = (repo, ignore_patterns)
+            (local_dir / "config.json").write_text(json.dumps(config))
+            (local_dir / "tokenizer.json").write_text("{}")
+            (local_dir / "model.safetensors.index.json").write_text("{}")
+
+        monkeypatch.setattr(quant_gguf_decode, "fetch_gguf_file", fetch or fetch_file)
+        monkeypatch.setattr(quant_gguf_decode, "fetch_tensor_set", lambda repo, token: tensor_set(checkpoint))
+        monkeypatch.setattr(quant_gguf_decode, "fetch_model_config", lambda repo, token: config)
+        monkeypatch.setattr(quant_gguf_decode, "snapshot_download", snapshot)
+        return calls
+
+    def test_the_decoded_dir_is_the_input_models_config_tokenizer_and_bf16_weights(self, monkeypatch, tmp_path):
+        checkpoint = hf_checkpoint(QWEN35, seed=8)
+        path = write_gguf(tmp_path / "model.gguf", convert(checkpoint, QWEN35), Q.BF16, "qwen35")
+        calls = self._hub(monkeypatch, tmp_path, checkpoint, QWEN35, path)
+        download_dir, dest = tmp_path / "upload", tmp_path / "decoded"
+        download_dir.mkdir()
+        dest.mkdir()
+        spec = QuantGgufFormat.GGUF_Q4_K_M.spec()
+
+        got = quant_gguf_decode.materialise_gguf_model("org/base", "miner/repo", spec, download_dir, dest, None)
+
+        assert got == dest
+        assert calls["fetch"] == ("org/base", "miner/repo", spec, download_dir)
+        assert calls["snapshot"][0] == "org/base" and "*.safetensors" in calls["snapshot"][1]
+        assert (dest / "config.json").exists() and (dest / "tokenizer.json").exists()
+        assert not list(dest.glob("*.index.json"))
+        decoded = {name: t for shard in dest.glob("*.safetensors") for name, t in load_file(str(shard)).items()}
+        assert all(torch.equal(decoded[name], value) for name, value in checkpoint.items())
+
+    def test_a_file_that_fails_the_layout_check_is_never_decoded(self, monkeypatch, tmp_path):
+        def failing_fetch(*args):
+            raise GgufSubmissionInvalid("structural: general.file_type is 7, Q4_K_M is 15")
+
+        self._hub(monkeypatch, tmp_path, {}, QWEN35, None, fetch=failing_fetch)
+        monkeypatch.setattr(quant_gguf_decode, "decode_gguf_file", lambda *a: pytest.fail("decoded"))
+
+        with pytest.raises(GgufSubmissionInvalid, match="file_type"):
+            quant_gguf_decode.materialise_gguf_model(
+                "org/base", "miner/repo", QuantGgufFormat.GGUF_Q4_K_M.spec(), tmp_path, tmp_path, None
+            )

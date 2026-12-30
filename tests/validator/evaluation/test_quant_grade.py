@@ -4,6 +4,7 @@ to, the pass-rate result convention, whose fault each failure is, and the bf16 r
 import json
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -350,19 +351,70 @@ def test_the_affine_grade_generation_runs_under_the_4_h_limit(monkeypatch):
     assert seen["module"] == quant_grade.GENERATION_MODULE
 
 
-def test_grade_mode_refuses_a_gguf_task_before_reading_anything(monkeypatch) -> None:
-    # The kind draw keeps GGUF out of the Affine slot; should one reach grade mode anyway, vLLM generation cannot load it.
-    def no_task(dataset):
-        raise AssertionError("the task was read")
+GGUF = QuantGgufFormat.GGUF_Q4_K_M.spec()
 
-    monkeypatch.setattr(quant_grade, "load_task", no_task)
-    run = quant_grade.QuantGradeRun(
-        dataset="/nonexistent",
-        original_model="org/base",
-        repos=["miner/repo"],
-        quant_format=QuantGgufFormat.GGUF_Q4_K_M,
-        eval_gpu=H100_SXM,
-    )
 
-    with pytest.raises(ValueError, match="grade mode cannot score a gguf task"):
-        quant_grade.run_grade_mode(run)
+def test_a_gguf_repo_is_decoded_to_bf16_here_and_graded_in_vllm_with_no_spec(monkeypatch, grade_env):
+    # vLLM cannot load a .gguf file: grade mode decodes it (GRADE_MODE_DECODERS), never the llama.cpp file fetch.
+    generate, results_path = grade_env
+    monkeypatch.setenv(core_cst.QUANT_SPEC_ENV, GGUF.model_dump_json())
+    monkeypatch.setenv(core_cst.QUANT_FORMAT_ENV, QuantGgufFormat.GGUF_Q4_K_M.value)
+    decoded = []
+
+    def decode(original_model, repo, got_spec, workdir):
+        assert (original_model, repo, got_spec) == (KING, REPO, GGUF)
+        model_dir = workdir / "decoded"
+        model_dir.mkdir()
+        decoded.append(model_dir)
+        return str(model_dir)
+
+    monkeypatch.setitem(quant.GRADE_MODE_DECODERS, QuantKind.GGUF, decode)
+    monkeypatch.setitem(quant.LOCAL_DECODERS, QuantKind.GGUF, lambda *a: pytest.fail("the llama.cpp file fetch ran"))
+
+    quant.main()
+
+    (job,) = generate.jobs
+    assert job.model_path == str(decoded[0])
+    assert job.quant_spec is None
+    assert not decoded[0].parent.exists()
+    assert _results(results_path)[REPO]["eval_loss"] == pytest.approx(0.5)
+
+
+def test_a_gguf_upload_that_fails_its_check_or_decode_is_a_scored_fail_without_generation(monkeypatch, grade_env):
+    generate, results_path = grade_env
+    monkeypatch.setenv(core_cst.QUANT_SPEC_ENV, GGUF.model_dump_json())
+    from validator.evaluation import quant_llamacpp
+
+    def materialise(*args):
+        raise quant_llamacpp.GgufSubmissionInvalid("structural: blk.0.ffn_up.weight is Q4_K, Q4_K_M stores it Q6_K")
+
+    fake_decode = types.ModuleType("validator.evaluation.quant_gguf_decode")
+    fake_decode.materialise_gguf_model = materialise
+    monkeypatch.setitem(sys.modules, "validator.evaluation.quant_gguf_decode", fake_decode)
+
+    quant.main()
+
+    assert generate.jobs == []
+    assert _results(results_path)[REPO]["quant_failure"] == "structural: blk.0.ffn_up.weight is Q4_K, Q4_K_M stores it Q6_K"
+
+
+def test_a_failure_decoding_a_gguf_upload_that_is_not_the_miners_is_an_evaluation_error(monkeypatch, grade_env):
+    generate, results_path = grade_env
+    monkeypatch.setenv(core_cst.QUANT_SPEC_ENV, GGUF.model_dump_json())
+
+    def materialise(*args):
+        raise OSError("No space left on device")
+
+    fake_decode = types.ModuleType("validator.evaluation.quant_gguf_decode")
+    fake_decode.materialise_gguf_model = materialise
+    monkeypatch.setitem(sys.modules, "validator.evaluation.quant_gguf_decode", fake_decode)
+
+    quant.main()
+
+    assert generate.jobs == []
+    assert EVALUATION_ERROR_RESULT_KEY in _results(results_path)[REPO]
+
+
+def test_loss_scoring_still_loads_a_gguf_file_in_llamacpp():
+    assert quant.LOCAL_DECODERS[QuantKind.GGUF] is quant._fetch_gguf
+    assert quant.GRADE_MODE_DECODERS == {QuantKind.GGUF: quant._decode_gguf}
