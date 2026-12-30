@@ -277,3 +277,14 @@ async def test_a_scored_fail_on_one_task_of_the_round_keeps_the_slot_of_a_valid_
     slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort={"A", "F"}, slots_only=True)
 
     assert sorted(slots) == ["A", "F"]
+
+
+@pytest.mark.asyncio
+async def test_a_round_where_every_entry_scored_failed_fills_no_slot(wire):
+    # Round 2 was scored, but only with scored fails: nobody has a valid result on it, so nobody advances from it.
+    wire([[_result("B", 1.0), _result("A", 2.0)], [_result("A", INF), _result("B", INF)]])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == []

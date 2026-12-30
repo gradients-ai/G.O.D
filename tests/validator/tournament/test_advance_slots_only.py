@@ -91,3 +91,29 @@ async def test_the_set_advanced_from_round_two_asks_for_slots_only(spy):
 async def test_planned_group_winners_ask_for_slots_only(spy):
     await rr.get_planned_group_winners(_round(1), [], TournamentType.TEXT, psql_db=None)
     _assert_slots_only(spy)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_number", [1, 2])
+@pytest.mark.parametrize("slots_only", [True, False])
+async def test_planned_round_order_forwards_slots_only(monkeypatch, round_number, slots_only):
+    calls: list[bool] = []
+
+    async def ordered(*_, slots_only=False, **__):
+        calls.append(slots_only)
+        return list(ORDER)
+
+    async def _members(*_, **__):
+        return set(ORDER)
+
+    async def _none(*_, **__):
+        return None
+
+    monkeypatch.setattr(rr, "_quant_ordered_hotkeys", ordered)
+    monkeypatch.setattr(rr, "_quant_cumulative_ordered_hotkeys", ordered)
+    monkeypatch.setattr(rr, "_group_members_of_round", _members)
+    monkeypatch.setattr(rr, "round_task_eligible", _none)
+
+    await rr.planned_round_ordered_hotkeys(_round(round_number), [], TournamentType.TEXT, psql_db=None, slots_only=slots_only)
+
+    assert calls == [slots_only]
