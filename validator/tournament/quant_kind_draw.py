@@ -24,7 +24,8 @@ A slot linked to a text task always compresses the model that text task passes i
 model (quant_shapes.check_quant_kind_fit), the slot's kind is changed instead (slot_draw_for_model, refit_slot_draw):
 another kind the model fits, with an option of the same width as the drawn one if there is one, else of a width no other
 slot of the tournament drew, else free. The Affine slot still never takes an excluded kind, and the choice is seeded by
-the tournament and slot, so the same slot on the same model always gets the same kind.
+the tournament and slot, so a task created for the same slot on the same model gets the same kind (a held task whose
+kind already fits a new model keeps it: quant_sources.refit_chained_task).
 """
 
 import random
@@ -222,16 +223,27 @@ async def slot_draw_for_model(tournament_id: str, slot: QuantSourceSlot, model_i
     """The draw a slot linked to a text task takes on that task's model (model_id, the text task's base: the text boss's
     output has its architecture). The drawn one when its kind can use the model (quant_shapes.check_quant_kind_fit);
     else refit_slot_draw over the kinds that can, logged. When none can, the drawn one, logged as an error: the task is
-    still created and released on the model, as before kinds were re-decided."""
+    still created and released on the model, as before kinds were re-decided.
+
+    When the model's config.json cannot be downloaded (quant_shapes.QuantConfigUnavailable) the fit is unknown, never taken
+    as a fit: the drawn one, logged as unchecked. A held task is checked again when it is released
+    (quant_sources.refit_chained_task)."""
     drawn = quant_slot_draw(tournament_id, slot)
-    reason = await quant_shapes.check_quant_kind_fit(model_id, drawn.kind)
-    if reason is None:
+    try:
+        reason = await quant_shapes.check_quant_kind_fit(model_id, drawn.kind)
+        if reason is None:
+            return drawn
+        fitting = [
+            draw_kind.kind
+            for draw_kind in t_cst.QUANT_DRAW_KINDS
+            if draw_kind.kind != drawn.kind and await quant_shapes.check_quant_kind_fit(model_id, draw_kind.kind) is None
+        ]
+    except quant_shapes.QuantConfigUnavailable as e:
+        logger.warning(
+            f"Tournament {tournament_id}: slot {slot.value} keeps {_describe(drawn)} on the text model {model_id} unchecked "
+            f"({e}); the kind is checked again at release"
+        )
         return drawn
-    fitting = [
-        draw_kind.kind
-        for draw_kind in t_cst.QUANT_DRAW_KINDS
-        if draw_kind.kind != drawn.kind and await quant_shapes.check_quant_kind_fit(model_id, draw_kind.kind) is None
-    ]
     refit = refit_slot_draw(tournament_id, slot, fitting)
     if refit is None:
         logger.error(

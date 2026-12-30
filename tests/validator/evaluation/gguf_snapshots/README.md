@@ -6,4 +6,3 @@ model), copied unchanged from `tests/snapshots/` of [ggml-org/llama.cpp](https:/
 the compression scorer image builds (`QUANT_LLAMA_CPP_COMMIT`).
 
 `test_quant_gguf.py` holds the validator's port of the type rule (`validator/evaluation/quant_gguf.py`) to these files.
-When the pinned llama.cpp moves, replace them with the new commit's and update the commit here.

@@ -229,6 +229,27 @@ class TestSlotDrawForModel:
         assert await quant_kind_draw.slot_draw_for_model(QUANT_TID, QuantSourceSlot.R1, "org/remote-code") == drawn
         assert "org/remote-code" in logger.error.call_args.args[0]
 
+    @pytest.mark.parametrize("fails_on", ["drawn", "other"])
+    async def test_an_unreadable_config_is_not_a_fit_the_drawn_kind_stays_unchecked(self, monkeypatch, fails_on):
+        """A config.json that cannot be downloaded tells nothing: it is never counted as a fit for another kind, and the
+        drawn kind stays, logged as unchecked (the release checks again)."""
+        slot = QuantSourceSlot.R2
+        drawn = quant_slot_draw(QUANT_TID, slot)
+
+        async def check(model_id, kind, token=None):
+            if fails_on == "drawn" or kind != drawn.kind:
+                raise quant_shapes.QuantConfigUnavailable(f"could not read config.json of {model_id}: 503")
+            return f"{kind.value} cannot use {model_id}"
+
+        monkeypatch.setattr(quant_shapes, "check_quant_kind_fit", check)
+        logger = MagicMock()
+        monkeypatch.setattr(quant_kind_draw, "logger", logger)
+
+        assert await quant_kind_draw.slot_draw_for_model(QUANT_TID, slot, "org/unreadable") == drawn
+        message = logger.warning.call_args.args[0]
+        assert "unchecked" in message and "org/unreadable" in message and "->" not in message
+        logger.error.assert_not_called()
+
 
 # ------------------------------------------------------------------------------------------------- the task points
 
@@ -471,6 +492,51 @@ class TestRelease:
         task = await rw.create_round_task(1)
         raw = rw.land(SeedRole.TEXT_R1)
         rw.fits[rw.text_task(SeedRole.TEXT_R1).model_id] = frozenset()
+
+        await orchestrator._release_chained_task(task, rw.config)
+
+        stored = rw.stored(task)
+        assert stored.status == TaskStatus.PENDING and stored.model_id == raw
+        _assert_kind(stored, quant_slot_draw(QUANT_TID, QuantSourceSlot.R1))
+
+    async def test_a_task_held_for_its_unprepped_text_task_does_not_check_its_kind(self, rw, monkeypatch):
+        """The kind is decided only once nothing holds the release: a held task does not fetch the config or log a change
+        on every pass."""
+        task = await rw.create_round_task(1)
+        rw.land(SeedRole.TEXT_R1)
+        upstream = rw.text_task(SeedRole.TEXT_R1)
+        prepped = (upstream.training_data, upstream.test_data)
+        upstream.training_data = upstream.test_data = None
+        rw.fits[upstream.model_id] = _other_track(quant_slot_draw(QUANT_TID, QuantSourceSlot.R1).kind)
+        checks = []
+
+        async def check(model_id, kind, token=None):
+            checks.append((model_id, kind))
+            return await rw._check(model_id, kind, token)
+
+        monkeypatch.setattr(quant_shapes, "check_quant_kind_fit", check)
+
+        await orchestrator._release_chained_task(task, rw.config)
+        await orchestrator._release_chained_task(task, rw.config)
+
+        assert checks == []
+        assert rw.stored(task).status == TaskStatus.AWAITING_UPSTREAM
+        _assert_kind(rw.stored(task), quant_slot_draw(QUANT_TID, QuantSourceSlot.R1))
+
+        upstream.training_data, upstream.test_data = prepped
+        await orchestrator._release_chained_task(task, rw.config)
+
+        assert checks and rw.stored(task).status == TaskStatus.PENDING
+        _assert_kind(rw.stored(task), _refit(QuantSourceSlot.R1, rw.fits[upstream.model_id]))
+
+    async def test_an_unreadable_config_at_release_keeps_the_kind_unchecked(self, rw, monkeypatch):
+        task = await rw.create_round_task(1)
+        raw = rw.land(SeedRole.TEXT_R1)
+
+        async def unreadable(model_id, kind, token=None):
+            raise quant_shapes.QuantConfigUnavailable(f"could not read config.json of {model_id}: 503")
+
+        monkeypatch.setattr(quant_shapes, "check_quant_kind_fit", unreadable)
 
         await orchestrator._release_chained_task(task, rw.config)
 

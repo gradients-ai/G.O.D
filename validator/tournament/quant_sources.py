@@ -156,11 +156,17 @@ async def refit_chained_task(task: AnyQuantRawTask, model_id: str, config: Confi
     before its kind could be checked, ends up of a kind the model fits. A task whose kind already fits the model keeps it
     (so a task created under an earlier draw is never changed); else it takes the kind its slot has on the model
     (quant_kind_draw.slot_draw_for_model), as a changed copy (scheduler.change_quant_task_kind). Nothing is saved. Any other
-    task (no source row, an Affine or general one) is returned as it is."""
+    task (no source row, an Affine or general one) is returned as it is. When the model's config.json cannot be downloaded
+    (quant_shapes.QuantConfigUnavailable) the fit is unknown: the task keeps its kind, logged as unchecked."""
     source = await sources_sql.get_quant_task_source(task.task_id, config.psql_db)
     if source is None or source.source_kind != QuantSourceKind.TEXT_SEED:
         return task
-    if await quant_shapes.check_quant_kind_fit(model_id, quant_kind_of(getattr(task, "quant_spec", None))) is None:
+    kind = quant_kind_of(getattr(task, "quant_spec", None))
+    try:
+        if await quant_shapes.check_quant_kind_fit(model_id, kind) is None:
+            return task
+    except quant_shapes.QuantConfigUnavailable as e:
+        logger.warning(f"Quant task {task.task_id}: keeps its kind {kind.value} on {model_id} unchecked ({e})")
         return task
     draw = await slot_draw_for_model(source.quant_tournament_id, source.slot, model_id)
     return await change_quant_task_kind(

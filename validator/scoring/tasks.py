@@ -664,7 +664,7 @@ async def _read_hub_with_retries(read: Callable[[], Awaitable[T]], what: str) ->
 class _StructuralCheck(NamedTuple):
     """A fixed-track kind's pre-check: what a base model holds its entrants to, and why a repo fails it (None: passes)."""
 
-    expected: Callable[[str, QuantTaskSpec], Awaitable[TensorSet | MixedBase | MlxBase | GgufBase]]
+    expected: Callable[[str, AnyTypeRawTask], Awaitable[TensorSet | MixedBase | MlxBase | GgufBase]]
     failure: Callable[[str, Any, QuantTaskSpec], Awaitable[str | None]]
 
 
@@ -672,19 +672,20 @@ class _StructuralCheck(NamedTuple):
 # entry. The functions are looked up when called, so each stays replaceable on this module.
 _STRUCTURAL_CHECKS: dict[QuantKind, _StructuralCheck] = {
     QuantKind.FIXED: _StructuralCheck(
-        expected=lambda model, spec: expected_tensor_set_for(model, spec),
+        expected=lambda model, task: expected_tensor_set_for(model, task.quant_spec),
         failure=lambda repo, expected, spec: fixed_submission_failure(repo, expected),
     ),
     QuantKind.MIXED: _StructuralCheck(
-        expected=lambda model, spec: expected_tensor_set_for(model, spec),
+        expected=lambda model, task: expected_tensor_set_for(model, task.quant_spec),
         failure=lambda repo, expected, spec: mixed_submission_failure(repo, expected, spec),
     ),
     QuantKind.MLX: _StructuralCheck(
-        expected=lambda model, spec: expected_mlx_base_for(model, spec),
+        expected=lambda model, task: expected_mlx_base_for(model, task.quant_spec),
         failure=lambda repo, expected, spec: mlx_submission_failure(repo, expected, spec),
     ),
     QuantKind.GGUF: _StructuralCheck(
-        expected=lambda model, spec: expected_gguf_base_for(model),
+        # The Affine task decodes a GGUF upload to bf16 instead of running it in llama.cpp (quant_gguf_decode).
+        expected=lambda model, task: expected_gguf_base_for(model, decoded=is_affine_quant_task(task)),
         failure=lambda repo, expected, spec: gguf_submission_failure(repo, expected, spec),
     ),
 }
@@ -712,7 +713,7 @@ async def _structurally_checked_repos(
         if reference_model not in expected_by_model and reference_model not in unsupported:
             try:
                 expected_by_model[reference_model] = await _read_hub_with_retries(
-                    lambda: check.expected(reference_model, task.quant_spec),
+                    lambda: check.expected(reference_model, task),
                     f"base {reference_model} (task {task.task_id})",
                 )
             except ValueError as e:

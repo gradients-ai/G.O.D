@@ -22,6 +22,12 @@ from validator.evaluation.quant_gguf import expected_gguf_base
 
 logger = get_logger(__name__)
 
+
+class QuantConfigUnavailable(Exception):
+    """config.json of a model could not be downloaded, so whether a compression kind fits it is not known
+    (check_quant_kind_fit). Never read as a fit: the caller decides what an unchecked model does."""
+
+
 # Dense architectures vLLM loads natively (no trust_remote_code) that every kind of task can use (MLX and GGUF add checks
 # of their own: mlx_supported, gguf_supported). The shared quant pools take these only: their models also train text tasks.
 QUANT_SUPPORTED_MODEL_TYPES = (
@@ -38,7 +44,7 @@ QUANT_SUPPORTED_MODEL_TYPES = (
 )
 # More dense architectures a task of a named kind can use, checked for that kind alone (general slots check their drawn
 # kind). Each was tested kind by kind on one small public model, on an H100 in the quant-evaluator image (GGUF: the
-# layout check, gguf_supported, derived from convert_hf_to_gguf; GPU check pending).
+# layout check, gguf_supported, from convert_hf_to_gguf).
 QUANT_KIND_MODEL_TYPES: dict[QuantKind, tuple[str, ...]] = {
     # Free also takes the types vLLM loads natively and scores within 0.005 nats of HF transformers in bf16 (probe A,
     # 28 Dec 2026, one model each); it needs no packed shapes. starcoder2 runs on vLLM's Transformers backend.
@@ -245,13 +251,13 @@ async def filter_has_chat_template(
 async def check_quant_kind_fit(model_id: str, kind: QuantKind, token: str | None = HUGGINGFACE_TOKEN) -> str | None:
     """Why a task of this kind cannot use the model (quant_kind_supported), else None. For a compression task chained on a
     text task, whose model is drawn from the whole text band: a reason makes the slot take another kind that the model fits
-    (quant_kind_draw.slot_draw_for_model). A config.json that cannot be downloaded gives None (nothing is known, the kind is
-    kept); one that is malformed (not a dict, or shapes the check cannot read) gives a reason: no repo could pass on it."""
+    (quant_kind_draw.slot_draw_for_model). A config.json that cannot be downloaded raises QuantConfigUnavailable (nothing
+    is known, and it is not a fit); one that is malformed (not a dict, or shapes the check cannot read) gives a reason: no
+    repo could pass on it."""
     try:
         config = await _download_config(model_id, token)
     except Exception as e:
-        logger.warning(f"Could not read {QUANT_MODEL_CONFIG_FILENAME} of {model_id} to check it for a {kind.value} task: {e}")
-        return None
+        raise QuantConfigUnavailable(f"could not read {QUANT_MODEL_CONFIG_FILENAME} of {model_id}: {e}") from e
     try:
         reason = quant_kind_supported(config, kind)
     except Exception as e:

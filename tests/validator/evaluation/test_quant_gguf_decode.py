@@ -606,8 +606,9 @@ class TestMaterialise:
     def _hub(self, monkeypatch, tmp_path, checkpoint, config, path, fetch=None):
         calls = {}
 
-        def fetch_file(original_model, repo, spec, dest, token):
+        def fetch_file(original_model, repo, spec, dest, token, *, decoded=False):
             calls["fetch"] = (original_model, repo, spec, dest)
+            calls["decoded"] = decoded
             return path
 
         def snapshot(repo, local_dir, ignore_patterns, token):
@@ -635,6 +636,8 @@ class TestMaterialise:
 
         assert got == dest
         assert calls["fetch"] == ("org/base", "miner/repo", spec, download_dir)
+        # Held to the layout of a decoded file: a tied input model takes no stored output.weight (decode_plan agrees).
+        assert calls["decoded"] is True
         assert calls["snapshot"][0] == "org/base" and "*.safetensors" in calls["snapshot"][1]
         assert (dest / "config.json").exists() and (dest / "tokenizer.json").exists()
         assert not list(dest.glob("*.index.json"))
@@ -642,7 +645,7 @@ class TestMaterialise:
         assert all(torch.equal(decoded[name], value) for name, value in checkpoint.items())
 
     def test_a_file_that_fails_the_layout_check_is_never_decoded(self, monkeypatch, tmp_path):
-        def failing_fetch(*args):
+        def failing_fetch(*args, **kwargs):
             raise GgufSubmissionInvalid("structural: general.file_type is 7, Q4_K_M is 15")
 
         self._hub(monkeypatch, tmp_path, {}, QWEN35, None, fetch=failing_fetch)
@@ -652,3 +655,22 @@ class TestMaterialise:
             quant_gguf_decode.materialise_gguf_model(
                 "org/base", "miner/repo", QuantGgufFormat.GGUF_Q4_K_M.spec(), tmp_path, tmp_path, None
             )
+
+
+class TestTheImagesGgufPy:
+    """check_gguf_py_names runs at the evaluator image build (ops/docker/quant-evaluator.dockerfile)."""
+
+    def test_the_installed_gguf_py_has_every_name_the_decode_needs(self):
+        quant_gguf_decode.check_gguf_py_names()
+
+    def test_a_tensor_name_gguf_py_does_not_have_fails(self, monkeypatch):
+        monkeypatch.setattr(quant_gguf_decode, "JOINED_TENSORS", {**quant_gguf_decode.JOINED_TENSORS, "ssm_ba": ("ssm_b",)})
+
+        with pytest.raises(RuntimeError, match=r"qwen35 has no tensors \['ssm_b', 'ssm_ba'\]"):
+            quant_gguf_decode.check_gguf_py_names()
+
+    def test_an_architecture_gguf_py_does_not_have_fails(self, monkeypatch):
+        monkeypatch.setattr(quant_gguf_decode, "GGUF_ARCHITECTURES", {"NewForCausalLM": "newarch"})
+
+        with pytest.raises(RuntimeError, match="no architecture 'newarch'"):
+            quant_gguf_decode.check_gguf_py_names()

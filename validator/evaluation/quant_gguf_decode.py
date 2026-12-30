@@ -237,6 +237,19 @@ def _joined_source(gguf_name: str, present: dict[str, GgufTensor]) -> tuple[str,
     return None
 
 
+def check_gguf_py_names() -> None:
+    """RuntimeError unless the installed gguf-py knows every architecture of GGUF_ARCHITECTURES and, for qwen35, every
+    tensor the decode splits (JOINED_TENSORS: the joined names and their parts). Run when the evaluator image is built, so
+    a gguf-py from another commit fails the build instead of every Qwen 3.5 decode."""
+    for architecture in sorted(set(GGUF_ARCHITECTURES.values())):
+        _gguf_arch(architecture)
+    qwen35_names = {gguf.TENSOR_NAMES[tensor] for tensor in gguf.MODEL_TENSORS[_gguf_arch(QWEN35)]}
+    needed = {name for joined, members in JOINED_TENSORS.items() for name in (joined, *members)}
+    missing = sorted(name for name in needed if f"blk.{{bid}}.{name}" not in qwen35_names)
+    if missing:
+        raise RuntimeError(f"gguf-py's {QWEN35} has no tensors {missing}")
+
+
 def decode_plan(header: GgufHeader, base: TensorSet, base_config: dict) -> list[TensorPlan]:
     """Where every tensor of the input model is in the file. GgufDecodeInvalid when the file's tensors are not the
     input model's (one missing, one left over, a shape that is not the converter's)."""
@@ -419,7 +432,7 @@ def materialise_gguf_model(
     hold the input model (a scored fail). Anything else (the hub, the input model, the disk) is not the miner's: it
     propagates as an evaluation error.
     """
-    path = fetch_gguf_file(original_model, repo, spec, download_dir, token)
+    path = fetch_gguf_file(original_model, repo, spec, download_dir, token, decoded=True)
     base = fetch_tensor_set(original_model, token)
     base_config = fetch_model_config(original_model, token)
     snapshot_download(original_model, local_dir=dest, ignore_patterns=BASE_WEIGHT_PATTERNS, token=token)

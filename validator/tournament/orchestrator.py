@@ -3397,7 +3397,6 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
     model = await _text_boss_model(task, upstream, seed, config)
     if model is None:
         return
-    task = await quant_sources.refit_chained_task(task, upstream.model_id, config)
     unprepped = upstream.training_data is None or upstream.test_data is None
     # A failed seed, or a replaced one that no successor will replace (the text tournament is over), is never prepped.
     draws_fresh_data = (
@@ -3427,6 +3426,8 @@ async def _release_on_text_boss_model(task: AnyQuantRawTask, upstream, seed: Tou
         task.training_data, task.test_data = chunk.train_url, chunk.test_url
     elif continuous:
         _copy_upstream_chunk_split(task, upstream)
+    # After every hold, so a held task does not fetch the model's config and log its kind change on every pass.
+    task = await quant_sources.refit_chained_task(task, upstream.model_id, config)
     task.model_id = model.repo
     if upstream.model_params_count:
         # The task was created when the text task might not have been prepped yet (no size then): the GPU tier and the hours

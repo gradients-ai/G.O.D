@@ -105,11 +105,9 @@ def typed_tensors(
 
 
 # ---- What convert_hf_to_gguf writes for a config.json ----
-# Derived by reading convert_hf_to_gguf (conversion/base.py TextModel, llama.py LlamaModel and SmolLM3Model, olmo.py
-# Olmo2Model, exaone.py Exaone4Model, phi.py Phi3MiniModel, granite.py GraniteModel, qwen.py Qwen3_5TextModel) and
-# llama.cpp's loaders (src/models/*.cpp) at QUANT_LLAMA_CPP_COMMIT f5e6915c28f10330885fcb9243a93ae98d3115ab, not from a
-# run of the converter.
-# GPU check pending: a real conversion and llama-quantize of each test model must give the same header.
+# Follows convert_hf_to_gguf (conversion/base.py TextModel, llama.py LlamaModel and SmolLM3Model, olmo.py Olmo2Model,
+# exaone.py Exaone4Model, phi.py Phi3MiniModel, granite.py GraniteModel, qwen.py Qwen3_5TextModel) and llama.cpp's loaders
+# (src/models/*.cpp) at QUANT_LLAMA_CPP_COMMIT f5e6915c28f10330885fcb9243a93ae98d3115ab.
 
 
 def _text_model_metadata(config: dict, arch: str) -> dict:

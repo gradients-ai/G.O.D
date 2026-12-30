@@ -1664,3 +1664,32 @@ async def test_compression_linked_seeds_draw_models_some_kind_can_use(monkeypatc
     assert marks == [expected_filter]
     drawn = made.await_args.args[1]
     assert [model async for model in drawn] == ["org/model"]
+
+
+@pytest.mark.parametrize("role", sorted(t_cst.TEXT_SEED_SIZE_B, key=lambda role: role.value))
+async def test_a_text_round_task_drawn_for_a_failed_role_draws_from_the_whole_band(monkeypatch, role):
+    """No compression task compresses a task drawn in place of a failed text role, so its model is drawn from the role's
+    whole size band: no compression-kind filter, unlike the seed it replaces."""
+    bands = []
+
+    async def models(keypair, low, high):
+        bands.append((low, high))
+        for model_id in ("org/moe", "org/remote-code", "org/dense"):
+            yield model_id
+
+    def no_filter(*_args, **_kwargs):
+        raise AssertionError("a text round task drawn for a failed role is never filtered by compression kind")
+
+    made = AsyncMock(return_value="task")
+    monkeypatch.setattr(task_creator, "_get_text_models", models)
+    monkeypatch.setattr(task_creator, "_get_instruct_text_datasets", MagicMock(return_value="datasets"))
+    monkeypatch.setattr(task_creator, "create_synthetic_instruct_text_task", made)
+    monkeypatch.setattr(seed_tasks, "filter_some_kind_supported", no_filter)
+    monkeypatch.setattr(seed_tasks, "filter_quant_compatible", no_filter)
+
+    assert await task_creator.draw_text_round_task(role, SimpleNamespace(keypair=None)) == "task"
+    drawn = made.await_args.args[1]
+    assert [model async for model in drawn] == ["org/moe", "org/remote-code", "org/dense"]
+    assert bands == [t_cst.TEXT_SEED_SIZE_B[role]]
+    assert made.await_args.args[2] == "datasets"
+    assert made.await_args.kwargs == dict(enable_kl=False, allow_augmentation=True, carve_calibration=True)

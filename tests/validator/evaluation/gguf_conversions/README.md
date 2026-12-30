@@ -9,9 +9,5 @@ names, dtypes and shapes from its safetensors headers (`affine-i-9b-text.tensors
 `test_quant_gguf_decode.py`).
 
 `test_quant_gguf.py` builds from each the header a conversion and `llama-quantize` would write
-(`gguf_files.converted_metadata` / `converted_tensors`). Those builders are derived by reading `convert_hf_to_gguf` and
-llama.cpp's loaders at commit `f5e6915c28f10330885fcb9243a93ae98d3115ab` (`QUANT_LLAMA_CPP_COMMIT`), not from a run.
-For qwen35 they were checked against a real run: the Affine 9B base converted with the pinned `convert_hf_to_gguf` and
-quantised with `llama-quantize` (imatrix) to all 12 allowed types passed the layout check, and each decoded to the base's
-tensor names and shapes (the bf16 file decodes exact on every tensor except 7 norms, off by at most 6e-8: the converter
-stores them as 1 + w in f32). When the pinned llama.cpp moves, re-check the builders.
+(`gguf_files.converted_metadata` / `converted_tensors`), following `convert_hf_to_gguf` and llama.cpp's loaders at commit
+`f5e6915c28f10330885fcb9243a93ae98d3115ab` (`QUANT_LLAMA_CPP_COMMIT`).

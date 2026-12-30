@@ -80,6 +80,7 @@ assert hasattr(humming.tune, '_get_heuristics_config'), 'stream-K patch target m
 import validator.evaluation.quant_vllm, validator.evaluation.evaluators.single_quant; \
 import validator.evaluation.quant_mlx_decode, validator.evaluation.quant_gguf_decode, gguf; \
 assert hasattr(gguf.MODEL_ARCH, 'QWEN35'), 'gguf-py lacks qwen35'; \
+validator.evaluation.quant_gguf_decode.check_gguf_py_names(); \
 import math_verify, validator.evaluation.evaluators.quant_grade, validator.evaluation.evaluators.single_quant_grade, \
 validator.evaluation.evaluators.quant_grade_shard"
 # Grade mode grades with the math answer reward function: a known pair must grade 1.0, so a broken math-verify fails the build.

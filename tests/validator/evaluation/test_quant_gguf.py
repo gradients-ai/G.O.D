@@ -731,6 +731,23 @@ class TestTheInputModelsConversion:
         assert base.output_head_allowed
         assert _failure(_metadata(), _honest_tensors(tied=not has_output), base=base) is None
 
+    def test_a_decoded_file_of_a_tied_input_model_never_takes_a_stored_head(self) -> None:
+        """On the Affine task the file is decoded under the input model's tied config.json, which has no head of its own:
+        the layout check refuses a stored output.weight there as decode_plan does, even when the checkpoint stores
+        lm_head.weight."""
+        config = {**BASE_CONFIG, "tie_word_embeddings": True}
+        base = quant_gguf.expected_gguf_base(config, int(BASE_BF16_BYTES), stores_output_head=True, decoded=True)
+
+        assert not base.output_head_allowed
+        assert _failure(_metadata(), _honest_tensors(tied=True), base=base) is None
+        failure = _failure(_metadata(), _honest_tensors(tied=False), base=base)
+        assert failure is not None and "output.weight is present" in failure
+        # An untied input model still needs its head when decoded.
+        untied = quant_gguf.expected_gguf_base(
+            {**BASE_CONFIG, "tie_word_embeddings": False}, int(BASE_BF16_BYTES), stores_output_head=True, decoded=True
+        )
+        assert _failure(_metadata(), _honest_tensors(tied=False), base=untied) is None
+
     @pytest.mark.parametrize("hf_architecture", ["Gemma2ForCausalLM", "Gemma3ForCausalLM"])
     def test_gemma_never_takes_an_output_weight_its_converter_drops(self, hf_architecture) -> None:
         config = {**BASE_CONFIG, "architectures": [hf_architecture], "tie_word_embeddings": True}
@@ -792,8 +809,8 @@ class TestWhichBasesAreSupported:
 
 # ---- Architectures held to a conversion derived from convert_hf_to_gguf ----
 # The fixtures are the config.json files of real public models (gguf_conversions/). The files are built by
-# gguf_files.converted_metadata / converted_tensors, derived from convert_hf_to_gguf at QUANT_LLAMA_CPP_COMMIT
-# (f5e6915c28f10330885fcb9243a93ae98d3115ab), GPU-check pending: no real conversion or llama-quantize run made them.
+# gguf_files.converted_metadata / converted_tensors, following convert_hf_to_gguf at QUANT_LLAMA_CPP_COMMIT
+# (f5e6915c28f10330885fcb9243a93ae98d3115ab).
 
 CONVERSIONS = Path(__file__).parent / "gguf_conversions"
 CONVERTED_MODELS = [
@@ -1027,6 +1044,26 @@ class TestConvertedArchitectures:
 
         assert failure == "structural: smollm3.attention.rope_pattern holds 4 values, a conversion of the input model writes 36"
 
+    def test_the_smollm3_rope_pattern_is_held_to_the_converters_values_and_type(self) -> None:
+        config = _config("SmolLM3-3B")
+        metadata, tensors = _converted_file(config)
+        honest = metadata["smollm3.attention.rope_pattern"]
+        assert honest == [(layer + 1) % 4 != 0 for layer in range(36)]
+        assert _converted_failure(config, metadata, tensors) is None
+
+        shifted = [honest[-1], *honest[:-1]]
+        failure = _converted_failure(config, {**metadata, "smollm3.attention.rope_pattern": shifted}, tensors)
+        assert failure is not None
+        assert failure.startswith("structural: smollm3.attention.rope_pattern is [False, True, True, True, False")
+        as_ints = [int(value) for value in honest]
+        failure = _converted_failure(config, {**metadata, "smollm3.attention.rope_pattern": as_ints}, tensors)
+        assert failure is not None and "is an array of type 5, a conversion of the input model writes 7" in failure
+
+    def test_a_smollm3_base_with_no_rope_layers_as_indices_writes_the_same_pattern(self) -> None:
+        config = {**_config("SmolLM3-3B"), "no_rope_layers": [layer for layer in range(36) if (layer + 1) % 4 == 0]}
+        base = expected_gguf_base(config, 1)
+        assert base.stated_arrays["attention.rope_pattern"] == [(layer + 1) % 4 != 0 for layer in range(36)]
+
     def test_an_array_key_the_conversion_does_not_write_fails(self) -> None:
         config = _config("OLMo-2-0425-1B")
         metadata, tensors = _converted_file(config)
@@ -1246,6 +1283,18 @@ class TestQwen35:
 
         with pytest.raises(ValueError, match=match):
             expected_gguf_base(config, 1)
+
+    def test_integral_float_rope_sections_are_the_same_counts(self) -> None:
+        config, metadata, tensors = _qwen35_file()
+        rope = dict(config["rope_parameters"])
+        as_floats = [float(value) for value in rope["mrope_section"]]
+        floats = {**config, "rope_parameters": {**rope, "mrope_section": as_floats}}
+
+        assert expected_gguf_base(floats, 1).stated_arrays["rope.dimension_sections"] == [11, 11, 10, 0]
+        assert _converted_failure(floats, metadata, tensors) is None
+        for wrong in ([11.5, 11, 10], [float("nan"), 11, 10], [True, 11, 10]):
+            with pytest.raises(ValueError, match="mrope_section"):
+                expected_gguf_base({**config, "rope_parameters": {**rope, "mrope_section": wrong}}, 1)
 
     def test_a_base_without_rope_sections_takes_the_converters_default(self) -> None:
         rope = {key: value for key, value in _config(AFFINE)["rope_parameters"].items() if key != "mrope_section"}
@@ -1948,7 +1997,8 @@ class TestPrecheckDispatch:
             results = {repo: EvaluationResultText(is_finetune=True, eval_loss=1.5) for repo in kwargs["models"]}
             return DockerEvaluationResults(results=results, base_model_params_count=1)
 
-        async def fake_base(model):
+        async def fake_base(model, *, decoded=False):
+            assert decoded is False  # a plain GGUF task runs the file in llama.cpp
             bases.append(model)
             return BASE
 
@@ -1978,6 +2028,24 @@ class TestPrecheckDispatch:
         from validator.scoring import tasks as scoring_tasks
 
         assert set(scoring_tasks._STRUCTURAL_CHECKS) == set(QuantKind) - {QuantKind.FREE}
+
+    @pytest.mark.parametrize("affine", [False, True])
+    async def test_the_affine_task_holds_the_file_to_the_decoded_layout(self, monkeypatch, affine) -> None:
+        from tests.validator.scoring.test_affine_quant_scoring import _fixed_task as affine_task
+        from tests.validator.scoring.test_quant_structural_precheck import _fixed_task
+        from validator.scoring import tasks as scoring_tasks
+
+        seen = []
+
+        async def fake_base(model, *, decoded=False):
+            seen.append((model, decoded))
+            return BASE
+
+        monkeypatch.setattr(scoring_tasks, "expected_gguf_base_for", fake_base)
+        task = (affine_task() if affine else _fixed_task()).model_copy(update={"quant_spec": SPEC})
+
+        assert await scoring_tasks._STRUCTURAL_CHECKS[QuantKind.GGUF].expected("org/base", task) is BASE
+        assert seen == [("org/base", affine)]
 
 
 SCORER_MODULES = ("validator.evaluation.quant_vllm", "validator.evaluation.evaluators.single_quant")

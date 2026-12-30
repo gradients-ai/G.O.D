@@ -298,8 +298,9 @@ async def test_the_kind_fit_check_names_a_kind_the_model_cannot_take(monkeypatch
 
     assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.FIXED) is None
     assert await quant_shapes.check_quant_kind_fit("org/qwen", QuantKind.MIXED) is None
-    # An unreadable config tells nothing: the model is kept.
-    assert await quant_shapes.check_quant_kind_fit("org/gone", QuantKind.FIXED) is None
+    # An unreadable config tells nothing, and is never read as a fit: the caller decides.
+    with pytest.raises(quant_shapes.QuantConfigUnavailable, match="org/gone"):
+        await quant_shapes.check_quant_kind_fit("org/gone", QuantKind.FIXED)
     assert await quant_shapes.check_quant_kind_fit("org/granite", QuantKind.MLX) is None
     # A malformed config (a miner's winner repo can be the model) is a reason, never raised: no repo could pass on it.
     for model_id in ("org/null-kv", "org/list"):

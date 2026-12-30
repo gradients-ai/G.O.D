@@ -390,6 +390,8 @@ GGUF_FLOAT_TENSORS: dict[str, frozenset[str]] = {
 # Array keys under "<architecture>." held by value. A file need not state the recurrent layer pattern: llama.cpp then
 # derives it from full_attention_interval, and a base is only supported when the two agree (_qwen35_layout).
 QWEN35_ROPE_SECTIONS = "rope.dimension_sections"
+# smollm3's per-layer rope flags (TextModel.set_gguf_parameters from no_rope_layers), a BOOL array.
+SMOLLM3_ROPE_PATTERN = "attention.rope_pattern"
 QWEN35_RECURRENT_LAYERS = "attention.recurrent_layers"
 QWEN35_NEXTN_LAYERS = "nextn_predict_layers"
 # convert_hf_to_gguf's sections for a Qwen 3.5 config without mrope_section (_Qwen35MRopeMixin).
@@ -763,10 +765,8 @@ class GgufBase(BaseModel):
     # Float tensors outside the layers a conversion always writes and llama.cpp loads only when present (rope factors):
     # a file without them runs another model.
     required_tensors: frozenset[str] = frozenset()
-    # Array keys under "<architecture>." a conversion writes, with the length each has (the header keeps only lengths).
-    # smollm3: TextModel writes no_rope_layers as attention.rope_pattern; llama.cpp ignores it (_smollm3_rope_pattern).
-    array_hparams: dict[str, int] = {}
-    # Array keys under "<architecture>." held to their values (qwen35: rope sections, recurrent layer pattern); a stated
+    # Array keys under "<architecture>." held to their values and element type (qwen35: rope sections, recurrent layer
+    # pattern; smollm3: TextModel writes no_rope_layers as attention.rope_pattern, which llama.cpp ignores); a stated
     # one must be the base's, a required one (required_hparams) must be stated. The recurrent layer pattern covers the
     # trunk; any MTP layers a file adds follow as non-recurrent.
     stated_arrays: dict[str, list[int | bool]] = {}
@@ -789,6 +789,11 @@ def _config_int(config: dict, key: str) -> int:
 
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_integral(value: object) -> bool:
+    """An int, or a float with an integer value (11.0); never a bool, nan or inf."""
+    return _is_number(value) and math.isfinite(value) and int(value) == value
 
 
 def _rope_parameters(base_config: dict) -> dict:
@@ -870,12 +875,13 @@ def _rope_type(base_config: dict) -> str | None:
     return rope_scaling.get("rope_type", rope_scaling.get("type"))
 
 
-def _smollm3_rope_pattern(base_config: dict, n_layer: int) -> None:
-    """llama.cpp's smollm3 ignores the converter's rope pattern and skips rope on every fourth layer: a base with another
-    pattern would run as another model."""
+def _smollm3_rope_pattern(base_config: dict, n_layer: int) -> list[bool] | None:
+    """The attention.rope_pattern TextModel.set_gguf_parameters writes for the base (one bool per layer, from
+    no_rope_layers), None when it writes none. llama.cpp's smollm3 ignores the pattern and skips rope on every fourth
+    layer: a base with another pattern would run as another model (ValueError)."""
     no_rope_layers = base_config.get("no_rope_layers")
-    if no_rope_layers is None:
-        return
+    if not no_rope_layers:
+        return None
     if not isinstance(no_rope_layers, list):
         raise ValueError(f"config.json no_rope_layers is {no_rope_layers!r}")
     if len(no_rope_layers) == n_layer:
@@ -884,6 +890,7 @@ def _smollm3_rope_pattern(base_config: dict, n_layer: int) -> None:
         pattern = [layer not in no_rope_layers for layer in range(n_layer)]
     if pattern != [(layer + 1) % 4 != 0 for layer in range(n_layer)]:
         raise ValueError("config.json no_rope_layers is not every fourth layer, the only pattern llama.cpp's smollm3 runs")
+    return pattern
 
 
 def _qwen35_rope_parameters(base_config: dict) -> dict:
@@ -938,7 +945,8 @@ def _qwen35_layout(base_config: dict, n_embd: int, n_head: int, n_layer: int) ->
     if not _is_number(rotary) or not 0 < rotary <= 1 or not _is_number(theta):
         raise ValueError("config.json rope_parameters lacks a rope_theta or a partial_rotary_factor in (0, 1]")
     sections = rope.get("mrope_section", list(QWEN35_DEFAULT_ROPE_SECTIONS))
-    if not isinstance(sections, list) or not all(_is_number(value) for value in sections) or len(sections) > 4:
+    # A section is a count of rotary dimensions: an integral float (11.0) is that count, which llama.cpp reads as INT32.
+    if not isinstance(sections, list) or not all(_is_integral(value) for value in sections) or len(sections) > 4:
         raise ValueError(f"config.json mrope_section is {sections!r}")
     nextn_layers = base_config.get("mtp_num_hidden_layers", 0)
     if not isinstance(nextn_layers, int) or isinstance(nextn_layers, bool) or nextn_layers < 0:
@@ -961,10 +969,9 @@ def _qwen35_layout(base_config: dict, n_embd: int, n_head: int, n_layer: int) ->
 
 
 def _check_architecture(architecture: str, base_config: dict, n_layer: int) -> None:
-    """Raises ValueError for a base whose conversion llama.cpp would run as another model, by architecture."""
-    if architecture == "smollm3":
-        _smollm3_rope_pattern(base_config, n_layer)
-    elif architecture == "olmo2":
+    """Raises ValueError for a base whose conversion llama.cpp would run as another model, by architecture (smollm3:
+    _smollm3_rope_pattern, called by expected_gguf_base)."""
+    if architecture == "olmo2":
         # Olmo2Model writes a sliding window (and its pattern) whenever the config has the key; llama.cpp's olmo2 needs
         # output.weight.
         if "sliding_window" in base_config:
@@ -977,11 +984,18 @@ def _check_architecture(architecture: str, base_config: dict, n_layer: int) -> N
             raise ValueError("an exaone4 base with sliding-window layers is not supported for GGUF tasks")
 
 
-def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_head: bool = False) -> GgufBase:
+def expected_gguf_base(
+    base_config: dict, base_bf16_bytes: int, stores_output_head: bool = False, *, decoded: bool = False
+) -> GgufBase:
     """Raises ValueError for a base a GGUF file cannot be held to: one whose config.json lacks the plain decoder fields,
     with experts (llama-quantize types those differently), of an architecture outside GGUF_ARCHITECTURES, with biases
     its architecture does not always have, with a rope scaling the check does not know for its architecture, or with a
-    layout llama.cpp would run differently (_check_architecture)."""
+    layout llama.cpp would run differently (_check_architecture).
+
+    decoded: the file is decoded to bf16 under the input model's own config.json (the Affine task, quant_gguf_decode), not
+    run in llama.cpp. A tied input model then never takes a stored output.weight, even when its checkpoint stores
+    lm_head.weight: the decoded model ties its head to the embeddings, so a head of its own would be dropped
+    (quant_gguf_decode.decode_plan refuses it the same way)."""
     for key in ("num_local_experts", "num_experts", "n_routed_experts"):
         experts = base_config.get(key)
         if isinstance(experts, int) and not isinstance(experts, bool) and experts > 1:
@@ -1003,6 +1017,7 @@ def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_he
     n_embd = _config_int(base_config, "hidden_size")
     n_layer = _config_int(base_config, "num_hidden_layers")
     _check_architecture(architecture, base_config, n_layer)
+    rope_pattern = _smollm3_rope_pattern(base_config, n_layer) if architecture == "smollm3" else None
     float_tensors = set(GGUF_FLOAT_TENSORS[architecture])
     required_tensors: set[str] = set()
     if rope_type == "llama3":
@@ -1010,11 +1025,13 @@ def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_he
     elif architecture == "phi3" and rope_type in ("longrope", "su"):
         required_tensors |= ROPE_FACTORS
     float_tensors |= required_tensors
-    array_hparams = {"attention.rope_pattern": n_layer} if architecture == "smollm3" and base_config.get("no_rope_layers") else {}
     stated_hparams = _base_hparams(base_config, architecture, n_embd, n_head)
     qwen35 = _qwen35_layout(base_config, n_embd, n_head, n_layer) if architecture == "qwen35" else None
     if qwen35 is not None:
         stated_hparams.update(qwen35.hparams)
+    stated_arrays = qwen35.arrays if qwen35 is not None else {}
+    if rope_pattern is not None:
+        stated_arrays = {SMOLLM3_ROPE_PATTERN: rope_pattern}
     tied = base_config.get("tie_word_embeddings")
     return GgufBase(
         n_layer=n_layer,
@@ -1029,11 +1046,10 @@ def expected_gguf_base(base_config: dict, base_bf16_bytes: int, stores_output_he
         required_hparams=GGUF_REQUIRED_HPARAMS.get(architecture, frozenset()),
         float_tensors=frozenset(float_tensors),
         required_tensors=frozenset(required_tensors),
-        array_hparams=array_hparams,
-        stated_arrays=qwen35.arrays if qwen35 is not None else {},
+        stated_arrays=stated_arrays,
         nextn_layers=qwen35.nextn_layers if qwen35 is not None else 0,
         tied_embeddings=tied if isinstance(tied, bool) else None,
-        output_head_allowed=stores_output_head and architecture not in CONVERTER_DROPS_OUTPUT_HEAD,
+        output_head_allowed=stores_output_head and not decoded and architecture not in CONVERTER_DROPS_OUTPUT_HEAD,
     )
 
 
@@ -1118,9 +1134,7 @@ def _block_count(header: GgufHeader, base: GgufBase) -> int:
 def _array_failure(header: GgufHeader, base: GgufBase, name: str) -> str | None:
     key = f"{base.architecture}.{name}"
     length = header.array_lengths[key]
-    if name in base.array_hparams:
-        expected_length = base.array_hparams[name]
-    elif name in base.stated_arrays:
+    if name in base.stated_arrays:
         expected = base.stated_arrays[name]
         if name == QWEN35_RECURRENT_LAYERS:
             expected = expected + [False] * (_block_count(header, base) - base.n_layer)
@@ -1327,14 +1341,14 @@ def base_checkpoint_facts(base_repo: str, token: str | None) -> tuple[int, bool]
     return 2 * sum(metadata.parameter_count.values()), stores_output_head
 
 
-async def expected_gguf_base_for(base_repo: str, token: str | None = HUGGINGFACE_TOKEN) -> GgufBase:
-    """What every entrant of a GGUF task is held to, from the input it was given. ValueError for an unsupported base;
-    raises StructuralCheckUnavailable."""
+async def expected_gguf_base_for(base_repo: str, token: str | None = HUGGINGFACE_TOKEN, *, decoded: bool = False) -> GgufBase:
+    """What every entrant of a GGUF task is held to, from the input it was given (decoded: see expected_gguf_base).
+    ValueError for an unsupported base; raises StructuralCheckUnavailable."""
     try:
         base_config = await asyncio.to_thread(fetch_model_config, base_repo, token)
     except StructuralMismatch as e:
         raise ValueError(f"unsupported base model {base_repo}: {e}") from e
-    return expected_gguf_base(base_config, *await asyncio.to_thread(base_checkpoint_facts, base_repo, token))
+    return expected_gguf_base(base_config, *await asyncio.to_thread(base_checkpoint_facts, base_repo, token), decoded=decoded)
 
 
 async def gguf_submission_failure(
