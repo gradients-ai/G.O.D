@@ -30,7 +30,7 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 
 ## Rounds
 
-The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed.
+In rounds 1 and 2 and the boss round, the models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed. Round 3 here is the [Affine task](#the-affine-task), on Affine's model, with no text task behind it.
 
 Each round is one task. Every miner in the round, and the boss, compresses the same input model at the same time.
 
@@ -44,7 +44,7 @@ Source: [`QUANT_ROUND_PLAN`](../validator/tournament/constants.py), [`round_resu
 
 Each task's kind is free (the freeform track), fixed, mixed precision or MLX, drawn per tournament: see [How kinds are drawn](#how-kinds-are-drawn). The three rounds of a tournament are three different kinds.
 
-- The input models have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all. A compression tournament takes all its tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
+- The input models of rounds 1 and 2 and the boss round have the sizes in the [text guide](miner_text.md#rounds), 1-8B in all; round 3's is Affine-I-9B. A compression tournament takes those tasks from one text tournament: an active one, else one completed in the last 7 days. Until one is available it waits.
 - Advancement uses average rank over every round played so far, ranked among the surviving miners.
 - With fewer miners than slots, all advance.
 - Viability cut: the miners that advance from round 2 are checked against every possible round-3 ranking. A miner that no ranking could place first or joint first on average rank is dropped. Round 3 can therefore have fewer miners than advanced from round 2.

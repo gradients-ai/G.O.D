@@ -549,7 +549,7 @@ class TestTheAffineTaskTopScorer:
         assert _top_scorers(stored) == [(OUTSIDER, None)]
         assert comparisons.await_args.args[1] == AFFINE and comparisons.await_args.args[3] == [OUTSIDER]
 
-    async def test_the_round_three_affine_task_with_four_entrants_gives_the_prize_to_a_scorer_outside_the_top_three(
+    async def test_the_round_three_affine_task_with_three_miners_gives_the_prize_to_a_scorer_outside_the_top_three(
         self, monkeypatch
     ):
         affine = ROUND_TASK_IDS[2]
