@@ -536,6 +536,11 @@ async def _set_metagraph_weights(config: Config) -> None:
     )
 
 
+def block_has_advanced(last_seen_block: int | None, current_block: int) -> bool:
+    """Every loop iteration sleeps at least one block, so a head that has not moved means a stale connection."""
+    return last_seen_block is None or current_block > last_seen_block
+
+
 # To improve: use activity cutoff & The epoch length to set weights at the perfect times
 async def set_weights_periodically(config: Config, just_once: bool = False) -> None:
     substrate = config.substrate
@@ -551,8 +556,16 @@ async def set_weights_periodically(config: Config, just_once: bool = False) -> N
         raise ValueError(f"Can't find hotkey {config.keypair.ss58_address} for our keypair on netuid: {config.netuid}.")
 
     consecutive_failures = 0
+    last_seen_block: int | None = None
     while True:
         substrate, current_block = query_substrate(substrate, "System", "Number", [], return_value=True)
+        if not block_has_advanced(last_seen_block, current_block):
+            logger.warning(
+                f"Chain head did not advance since the last check (block {current_block}); reconnecting to the chain..."
+            )
+            substrate = SubstrateInterface(url=substrate.url)
+            substrate, current_block = query_substrate(substrate, "System", "Number", [], return_value=True)
+        last_seen_block = current_block
         substrate, last_updated_value = query_substrate(
             substrate, "SubtensorModule", "LastUpdate", [config.netuid], return_value=False
         )
