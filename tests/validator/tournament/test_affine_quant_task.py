@@ -155,7 +155,7 @@ class _Affine:
         self.slot = _affine_slot_of(QUANT_TID)
         self.role = _role_of(self.slot)
 
-    async def _create(self, config, task_type, *, model_id, quant_format, tournament_id, nats_budget, model_params_count):
+    async def _create(self, config, task_type, *, model_id, quant_format, nats_budget, model_params_count):
         task = SimpleNamespace(
             task_id=uuid4(),
             task_type=task_type,
@@ -169,7 +169,7 @@ class _Affine:
             training_start_point=None,
             hours_to_complete=3.0,
         )
-        self.calls.append((task_type, model_id, quant_format, tournament_id, nats_budget, model_params_count))
+        self.calls.append((task_type, model_id, quant_format, nats_budget, model_params_count))
         self.built.add(task.task_id)
         self.qw.env.tasks[task.task_id] = task
         return task
@@ -191,13 +191,8 @@ class TestCreation:
         assert source.source_kind == QuantSourceKind.AFFINE and source.source_model_repo == KING_REPO
         assert (source.source_tournament_id, source.source_role, source.source_task_id) == (None, None, None)
         draw = quant_kind_draw.quant_slot_draw(QUANT_TID, affine.slot)
-        ((task_type, _, quant_format, tournament_id, nats_budget, _),) = affine.calls
-        assert (task_type, quant_format, tournament_id, nats_budget) == (
-            draw.task_type,
-            draw.quant_format,
-            QUANT_TID,
-            draw.nats_budget,
-        )
+        ((task_type, _, quant_format, nats_budget, _),) = affine.calls
+        assert (task_type, quant_format, nats_budget) == (draw.task_type, draw.quant_format, draw.nats_budget)
 
     async def test_every_other_slot_is_still_chained_on_its_text_seed(self, qw, affine):  # noqa: F811
         seeds = await qw.create_seeds()

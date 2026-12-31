@@ -1613,7 +1613,6 @@ async def create_affine_quant_task(
     *,
     model_id: str,
     quant_format: AnyQuantFormat | None,
-    tournament_id: str | None = None,
     nats_budget: float | None = None,
     model_params_count: int | None = None,
 ) -> RawTask:

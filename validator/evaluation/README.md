@@ -94,7 +94,7 @@ A change to the generation settings, the token cap, the seed rule, a task's rewa
 
 ### IFEval on the Affine task
 
-`scoring/tasks.py: evaluation_dataset_type` sets `GrpoDatasetType.ifeval_weight` to `IFEVAL_WEIGHT` (0.5) for an Affine task (`tournament/affine_tasks.is_affine_task`) created at or after `AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM` (2027-01-04, `scoring/constants.py`) and for no other; the training request never carries it. Unset, the dataset type, the result and the fingerprint are what they are without IFEval. Set, the score is the Affine data score plus 0.005 × the IFEval score in points (prompt-level strict, 0-100), so it lies in [0, 1.5]:
+`scoring/tasks.py: evaluation_dataset_type` sets `GrpoDatasetType.ifeval_weight` to `IFEVAL_WEIGHT` (0.5) for an Affine GRPO task (`tournament/affine_tasks.is_affine_task` and `GrpoTask`; never the Affine compression task) created at or after `AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM` (2027-01-04, `scoring/constants.py`) and for no other; the training request never carries it. Unset, the dataset type, the result and the fingerprint are what they are without IFEval. Set, the score is the Affine data score plus 0.005 × the IFEval score in points (prompt-level strict, 0-100), so it lies in [0, 1.5]:
 
 | Rule | Detail |
 | --- | --- |

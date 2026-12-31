@@ -411,7 +411,7 @@ changes:
       grows with sequence length) and check that the models it produces keep their loss on long inputs, not only
       on short ones.
     prs: [1557]
-    docs: []
+    docs: [docs/miner_compression.md]
     shipped_on: 2027-01-01
 
   - id: affine-compression-task
@@ -421,7 +421,7 @@ changes:
       model (Affine-I-9B, a text-only copy) with its maths rollouts and a set of maths questions for calibration, and
       compress it in whatever kind the tournament draws: free, fixed, mixed precision or MLX. The compressed model is
       graded on 500 held-out Affine maths questions by pass rate, the same way as the Affine GRPO task in text round
-      3, with 4 hours of generation on 2 H100s. Fixed, mixed and MLX use the usual fixed rule on 1 - pass rate. Free
+      3 (without its IFEval part), with 4 hours of generation on 2 H100s. Fixed, mixed and MLX use the usual fixed rule on 1 - pass rate. Free
       allows the drawn budget as pass-rate points below the uncompressed model, then fewest bytes wins. Merging
       Friday 1 January.
     why: >-

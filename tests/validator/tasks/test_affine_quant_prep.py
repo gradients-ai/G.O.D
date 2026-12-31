@@ -112,7 +112,7 @@ class TestCreation:
         seams = _patch_creation(monkeypatch)
 
         task = await _once(scheduler.create_affine_quant_task)(
-            MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT, tournament_id="tourn_x"
+            MagicMock(), TaskType.QUANTFIXEDTASK, model_id=KING, quant_format=SPEC_FORMAT
         )
 
         assert isinstance(task, QuantFixedRawTask) and is_affine_quant_task(task)
@@ -132,7 +132,7 @@ class TestCreation:
         _patch_creation(monkeypatch)
 
         task = await _once(scheduler.create_affine_quant_task)(
-            MagicMock(), TaskType.QUANTFREEFORMTASK, model_id=KING, quant_format=None, tournament_id="tourn_x", nats_budget=0.1
+            MagicMock(), TaskType.QUANTFREEFORMTASK, model_id=KING, quant_format=None, nats_budget=0.1
         )
 
         assert isinstance(task, QuantFreeformRawTask) and is_affine_quant_task(task)

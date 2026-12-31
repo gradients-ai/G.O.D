@@ -2,7 +2,7 @@
 
 Every freeform slot the tournament creates gets a budget from QUANT_NATS_BUDGET_CHOICES: one slot, picked per tournament,
 takes 0 and the others are drawn at random. Both draws are seeded by the tournament id (and slot), so a restart, a
-replacement or a round task created without its seed gets the same budget as before. A ratio tournament ignores it.
+replacement or a round task created without its seed gets the same budget as before.
 """
 
 import random

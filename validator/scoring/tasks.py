@@ -549,13 +549,15 @@ def _created_at_or_after(created_at: datetime | None, cutoff: datetime) -> bool:
 
 
 async def evaluation_dataset_type(task: AnyTypeRawTask, psql_db) -> TextDatasetType | None:
-    """The dataset type a task's test evaluation runs with: _get_dataset_type's, plus, on an Affine task only, the IFEval
-    weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval, when it was created at or after
+    """The dataset type a task's test evaluation runs with: _get_dataset_type's, plus, on an Affine GRPO task only (never
+    the Affine compression task), the IFEval weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval,
+    when it was created at or after
     scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM (an Affine task created before it, and its opponents, are
     scored as before, also when evaluated after the deploy). Every other task's is unchanged."""
     dataset_type = _get_dataset_type(task)
     if (
-        isinstance(dataset_type, GrpoDatasetType)
+        task.task_type == TaskType.GRPOTASK
+        and isinstance(dataset_type, GrpoDatasetType)
         and _created_at_or_after(task.created_at, scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM)
         and await is_affine_task(task.task_id, psql_db)
     ):

@@ -656,3 +656,15 @@ def test_a_result_must_carry_the_ifeval_part_it_was_asked_for():
     # Not asked for: none expected, and one that came anyway is not scored either.
     assert grpo_absolute_output_gap(_result_with(None)) is None
     assert "not asked for" in grpo_absolute_output_gap(_result_with(_ifeval_part()))
+
+
+
+
+async def test_the_affine_compression_task_never_carries_the_weight(monkeypatch):
+    # The Affine compression task carries a GRPO dataset type and an Affine build too; only the GRPO task scores IFEval.
+    monkeypatch.setattr(scoring_tasks, "is_affine_task", AsyncMock(return_value=True))
+    grpo_dataset_type = scoring_tasks._get_dataset_type(_grpo_task())
+    monkeypatch.setattr(scoring_tasks, "_get_dataset_type", lambda _task: grpo_dataset_type)
+    task = _grpo_task().model_copy(update={"task_type": scoring_tasks.TaskType.QUANTFREEFORMTASK})
+
+    assert (await scoring_tasks.evaluation_dataset_type(task, "db")).ifeval_weight is None

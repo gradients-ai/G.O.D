@@ -452,7 +452,6 @@ async def draw_affine_compression_task(
         draw.task_type,
         model_id=model_id,
         quant_format=draw.quant_format,
-        tournament_id=tournament_id,
         nats_budget=draw.nats_budget,
         model_params_count=params,
     )
