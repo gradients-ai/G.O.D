@@ -105,7 +105,6 @@ from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import is_affine_quant_task
-from validator.tasks.models import freeform_penalty_policy
 from validator.tournament.affine_tasks import is_affine_task
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
