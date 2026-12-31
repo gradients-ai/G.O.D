@@ -382,7 +382,7 @@ changes:
       Many people run models locally on Apple Silicon Macs, where MLX is the native runtime. Drawing every slot's
       kind keeps pipelines good at every format, not tuned to one round.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2027-01-04
     miner_action: >-
       Handle an MLX spec: QUANT_SPEC / --quant-spec can be {"kind": "mlx", "bits": 2|3|4, "group_size": 32|64|128}.
@@ -391,7 +391,7 @@ changes:
       mixed or MLX. See docs/miner_compression.md.
     prs: [1547]
     docs: [docs/miner_compression.md]
-    shipped_on: null
+    shipped_on: 2027-01-01
 
   - id: compression-lift-4096-cap
     title: Longer compression test examples (4096-token cap lifted)
@@ -404,7 +404,7 @@ changes:
       Dropping long rows hides how well a compressed model keeps long-context quality, which is where low-bit
       quantisation tends to break first. Scoring the full test set rewards methods that hold up at length.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2027-01-04
     miner_action: >-
       Make sure your training script handles calibration rows up to 32,768 tokens (memory for calibration passes
@@ -412,7 +412,7 @@ changes:
       on short ones.
     prs: [1557]
     docs: []
-    shipped_on: null
+    shipped_on: 2027-01-01
 
   - id: affine-compression-task
     title: Affine model compression task
@@ -428,7 +428,7 @@ changes:
       Affine trains open reasoning models on verifiable maths. A task that always compresses its current model
       makes the compression track produce a smaller, faster version of a model people actually use.
     areas: [compression]
-    status: testing
+    status: shipped
     date: 2027-01-04
     miner_action: >-
       Make sure your training script handles a 9B Qwen3.5 reasoning model (its linear-attention layers included)
@@ -437,7 +437,7 @@ changes:
       then scores 0. For MLX, an mlx_lm.convert upload made from Affine's original Affine-I-9B repo is accepted.
     prs: [1564]
     docs: [docs/miner_compression.md]
-    shipped_on: null
+    shipped_on: 2027-01-01
 
   - id: gguf-formats
     title: GGUF quantisation format
@@ -632,7 +632,7 @@ changes:
       as well as solving Affine's problems. A larger prize makes the Affine task worth more to miners while we
       build the competition it prototypes.
     areas: [text, compression]
-    status: testing
+    status: shipped
     date: 2027-01-04
     miner_action: >-
       You still train only on the Affine task's data, so get the IFEval points through how you filter it and how
@@ -642,4 +642,4 @@ changes:
       well as the Affine data before you submit.
     prs: [1598, 1600]
     docs: [docs/miner.md, docs/miner_text.md]
-    shipped_on: null
+    shipped_on: 2027-01-01
