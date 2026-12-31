@@ -961,7 +961,7 @@ class TestBossRoundSeedsAreNeverReplacedLate:
         async def flaky(config, task_type, upstream, *, quant_format, boss=True, tournament_id=None, nats_budget=None):
             if broken["value"]:
                 raise RuntimeError("pool is empty")
-            return await real(config, task_type, upstream, quant_format=quant_format, boss=boss, tournament_id=tournament_id)
+            return await real(config, task_type, upstream, quant_format=quant_format, boss=boss)
 
         monkeypatch.setattr(seed_tasks, "create_chained_quant_task", flaky)
         env.tasks[seeds[SeedRole.BOSS_INSTRUCT].task_id].status = TaskStatus.PREP_TASK_FAILURE

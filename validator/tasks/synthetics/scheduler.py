@@ -41,7 +41,6 @@ from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
-from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.affine_grpo import count_affine_grpo_build_prep_failures
 from validator.db.sql.affine_grpo import record_affine_grpo_task_build
 from validator.db.sql.continuous_sft import clear_continuous_sft_winner
@@ -73,8 +72,6 @@ from validator.tasks.models import QuantPreppedSplit
 from validator.tasks.models import RawTask
 from validator.tasks.models import is_affine_quant_task
 from validator.tasks.models import nats_penalty_for_budget
-from validator.tasks.models import quant_draws_nats_budget
-from validator.tasks.models import quant_penalty_unit_for
 from validator.tasks.prep.augmentation import maybe_get_augmentation_config
 from validator.tasks.prep.augmentation import skip_augmentation_for_params
 from validator.tasks.requests import get_model_num_params
@@ -1236,38 +1233,18 @@ async def _draw_quant_instruct_dataset(
     return dataset.dataset_id, dataset_type, dataset.num_rows
 
 
-async def _tournament_created_at(config: Config, task_type: TaskType, tournament_id: str | None) -> datetime | None:
-    """The creation time of the tournament a freeform task is made for; None for the fixed track or outside a tournament."""
-    if task_type != TaskType.QUANTFREEFORMTASK or tournament_id is None:
-        return None
-    tournament, created_at = await tournament_sql.get_tournament_with_created_at(tournament_id, config.psql_db)
-    if tournament is None or created_at is None:
-        raise ValueError(f"Tournament {tournament_id} not found; cannot pick the penalty unit of its compression task")
-    return created_at
-
-
-async def _freeform_penalty_unit(config: Config, task_type: TaskType, tournament_id: str | None) -> QuantPenaltyUnit:
-    """The unit a tournament's freeform tasks are set in, from the tournament's creation time (see quant_penalty_unit_for).
-
-    The fixed track has no penalty, and a task made outside a tournament is a ratio task.
-    """
-    created_at = await _tournament_created_at(config, task_type, tournament_id)
-    return QuantPenaltyUnit.RATIO if created_at is None else quant_penalty_unit_for(created_at)
-
-
-async def _freeform_penalty_fields(
-    config: Config, task_type: TaskType, tournament_id: str | None, nats_budget: float | None
-) -> dict:
-    """The penalty fields a new quant task is created with: its unit (see quant_penalty_unit_for) and, for a nats task
-    of a tournament that draws budgets (quant_draws_nats_budget) given a budget, the budget's knee, curvature and cap
-    (nats_penalty_for_budget). Any other nats task keeps the default 0.04 / 0.08 rule, so a tournament that started
-    before the draw never mixes the two; a ratio task ignores the budget."""
-    created_at = await _tournament_created_at(config, task_type, tournament_id)
-    unit = QuantPenaltyUnit.RATIO if created_at is None else quant_penalty_unit_for(created_at)
-    if unit != QuantPenaltyUnit.NATS or nats_budget is None or not quant_draws_nats_budget(created_at):
-        return dict(penalty_unit=unit)
+def _freeform_penalty_fields(task_type: TaskType, nats_budget: float | None) -> dict:
+    """The penalty fields a new quant task is created with. A freeform task is a nats task: with a budget, the budget's
+    knee, curvature and cap (nats_penalty_for_budget); without one, the default 0.04 / 0.08 rule. The fixed track has no
+    penalty."""
+    if task_type != TaskType.QUANTFREEFORMTASK:
+        return {}
+    if nats_budget is None:
+        return dict(penalty_unit=QuantPenaltyUnit.NATS)
     penalty = nats_penalty_for_budget(nats_budget)
-    return dict(penalty_unit=unit, penalty_knee=penalty.knee, penalty_curvature=penalty.curvature, bar_cap=penalty.cap)
+    return dict(
+        penalty_unit=QuantPenaltyUnit.NATS, penalty_knee=penalty.knee, penalty_curvature=penalty.curvature, bar_cap=penalty.cap
+    )
 
 
 @retry_with_backoff
@@ -1278,7 +1255,6 @@ async def create_chained_quant_task(
     *,
     quant_format: AnyQuantFormat | None,
     boss: bool = True,
-    tournament_id: str | None = None,
     nats_budget: float | None = None,
 ) -> RawTask:
     """Create a chained task held in AWAITING_UPSTREAM on an instruct task (a boss-round instruct or an input seed).
@@ -1289,8 +1265,8 @@ async def create_chained_quant_task(
     rounds R1-R3 on an input seed) takes the non-boss budget instead, which the release recomputes from the seed.
 
     The data is the upstream's (raw columns here; the release re-copies the prepped upstream's columns
-    and URLs). The fixed format is drawn by the caller. A freeform task is set in the unit of the tournament it is
-    created for (tournament_id), pinned for its life; a nats one with nats_budget takes that budget's rule.
+    and URLs). The fixed format is drawn by the caller. A freeform task is a nats task, pinned for its life: with
+    nats_budget it takes that budget's rule, without one the default 0.04 / 0.08 rule.
     """
     ds = upstream.ds
     dataset_type = _upstream_dataset_type(upstream)
@@ -1302,7 +1278,7 @@ async def create_chained_quant_task(
         dataset_type=dataset_type,
         hours_to_complete=_chained_hours(upstream, task_type, boss=boss),
         quant_spec=quant_spec,
-        **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
+        **_freeform_penalty_fields(task_type, nats_budget),
         upstream_task_id=upstream.task_id,
         status=TaskStatus.AWAITING_UPSTREAM,
         model_params_count=upstream.model_params_count,
@@ -1405,7 +1381,7 @@ async def create_chained_continuous_quant_task(
         dataset_type=_continuous_quant_dataset_type(),
         hours_to_complete=quant_flat_hours(task_type, upstream.model_params_count, boss=True),
         quant_spec=quant_spec,
-        **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
+        **_freeform_penalty_fields(task_type, nats_budget),
         file_format=FileFormat.S3,
         training_data=chunk.train_url,
         test_data=chunk.test_url,
@@ -1645,7 +1621,7 @@ async def create_affine_quant_task(
     the data the content service's current Affine GRPO build (train = the rollouts file, test = the eligible test pool,
     from which prep draws the test set and the calibration prompts). The build is recorded in affine_grpo_task_builds, so
     prep fetches it again at fresh urls with its hashes. Hours are the flat budget for the model's size; a
-    fixed task plays quant_format, a freeform one is set in its tournament's unit (and nats_budget's rule).
+    fixed task plays quant_format, a freeform one is a nats task with nats_budget's rule.
     """
     build, check_age_hours, stale = await _current_affine_build(config)
     params = model_params_count or get_model_num_params(model_id)
@@ -1659,7 +1635,7 @@ async def create_affine_quant_task(
         dataset_type=affine_quant_dataset_type(),
         hours_to_complete=quant_flat_hours(task_type, params, boss=True),
         quant_spec=quant_spec,
-        **await _freeform_penalty_fields(config, task_type, tournament_id, nats_budget),
+        **_freeform_penalty_fields(task_type, nats_budget),
         file_format=FileFormat.S3,
         training_data=build.train_s3_url,
         test_data=build.test_s3_url,

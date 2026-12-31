@@ -45,7 +45,7 @@ from validator.app.config import Config
 from validator.app.config import load_config
 from validator.db.sql.nodes import get_vali_node_id
 from validator.scoring.emission_balance import burn_share
-from validator.scoring.emission_balance import get_emission_base_weights
+from validator.scoring.emission_balance import fixed_split
 from validator.scoring.emission_balance import max_weight_by_type
 from validator.tasks.details import save_json_to_temp_file
 from validator.tasks.details import try_db_connections
@@ -82,24 +82,21 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
     """
     Build the per-type tournament pools.
 
-    Until the fixed split is on (emission_balance.fixed_split_active), each type's pool is its participation-driven base
-    share (guaranteed minimum plus flex); the bases sum to exactly 1.0 and nothing is burned. Once it is on, each pool is
-    its fixed share (cts.EMISSION_*_SHARE) and the rest is the burn weight. Either way the pools and the burn weight sum
-    to 1.0 and nothing is renormalised. The burn proportion of a type is the fraction of its cap (minimum plus the whole
-    flex pool, or its fixed share) its pool leaves unused.
+    Each pool is its type's fixed share (cts.EMISSION_*_SHARE) and the rest is the burn weight; the pools and the burn
+    weight sum to 1.0 and nothing is renormalised. The burn proportion of a type is the fraction of its cap (its fixed
+    share) its pool leaves unused.
 
     Returns:
         TournamentBurnData with the pool of each type, the burn weight and the burn proportions
     """
     logger.info("=== CALCULATING TOURNAMENT POOLS ===")
 
-    base_weights, fixed = await get_emission_base_weights(psql_db)
-    max_weights = max_weight_by_type(fixed)
+    base_weights = fixed_split()
+    max_weights = max_weight_by_type()
     text_weight = base_weights[TournamentType.TEXT]
     quant_weight = base_weights[TournamentType.QUANT]
     image_weight = base_weights[TournamentType.IMAGE]
-    # Exactly 0.0 under the participation split, whose pools fill the pie by construction.
-    burn_weight = burn_share(base_weights) if fixed else 0.0
+    burn_weight = burn_share(base_weights)
 
     def unused_proportion(tournament_type: TournamentType) -> float:
         cap = max_weights[tournament_type]
@@ -110,8 +107,7 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
     image_burn_proportion = unused_proportion(TournamentType.IMAGE)
 
     logger.info(
-        f"Pools ({'fixed split' if fixed else 'participation split'}) - Text: {text_weight}, Quant: {quant_weight}, "
-        f"Image: {image_weight}, Burn: {burn_weight}"
+        f"Pools (fixed split) - Text: {text_weight}, Quant: {quant_weight}, Image: {image_weight}, Burn: {burn_weight}"
     )
 
     pool_values = {

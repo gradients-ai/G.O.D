@@ -45,6 +45,8 @@ CAROL = "5GCarol"
 BOSS = "5GBoss"
 CHALLENGER = "5GChallenger"
 DAVE = "5GDave"
+# The display weight the tournament details endpoint scores a retired environment tournament with.
+ENVIRONMENT_DISPLAY_WEIGHT = 0.155
 
 ENV_DICE = EnvironmentName.LIARS_DICE
 ENV_POKER = EnvironmentName.LEDUC_POKER
@@ -534,7 +536,7 @@ class TestCalculateTournamentTypeScores:
         )
 
     def test_none_tournament_data(self):
-        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, None, cts.TOURNAMENT_TEXT_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, None, cts.EMISSION_TEXT_SHARE)
         assert result.scores == []
         assert result.prev_winner_hotkey is None
         assert result.prev_winner_won_final is False
@@ -553,7 +555,7 @@ class TestCalculateTournamentTypeScores:
             ],
             winner_hotkey=ALICE,
         )
-        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, data, cts.TOURNAMENT_TEXT_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, data, cts.EMISSION_TEXT_SHARE)
         hotkeys_with_scores = {s.hotkey for s in result.scores}
         assert ALICE not in hotkeys_with_scores
         assert BOB in hotkeys_with_scores
@@ -578,7 +580,7 @@ class TestCalculateTournamentTypeScores:
             ],
             winner_hotkey=None,
         )
-        result = calculate_tournament_type_scores_from_data(TournamentType.ENVIRONMENT, data, cts.TOURNAMENT_IMAGE_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.ENVIRONMENT, data, ENVIRONMENT_DISPLAY_WEIGHT)
         scores_by_hotkey = {s.hotkey: s.score for s in result.scores}
 
         # Higher test_loss = better for env → Alice ranked 1st, Bob 2nd, Carol 3rd
@@ -605,7 +607,7 @@ class TestCalculateTournamentTypeScores:
             winner_hotkey=cts.EMISSION_BURN_HOTKEY,
             base_winner_hotkey="real_champ",
         )
-        result = calculate_tournament_type_scores_from_data(TournamentType.ENVIRONMENT, data, cts.TOURNAMENT_IMAGE_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.ENVIRONMENT, data, ENVIRONMENT_DISPLAY_WEIGHT)
         hotkeys_with_scores = {s.hotkey for s in result.scores}
 
         assert cts.EMISSION_BURN_HOTKEY not in hotkeys_with_scores
@@ -626,7 +628,7 @@ class TestCalculateTournamentTypeScores:
             ],
             winner_hotkey=ALICE,
         )
-        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, data, cts.TOURNAMENT_TEXT_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, data, cts.EMISSION_TEXT_SHARE)
         assert result.prev_winner_won_final is True
         assert result.prev_winner_hotkey == ALICE
 
@@ -667,11 +669,11 @@ class TestCalculateTournamentTypeScores:
             winner_hotkey=ALICE,
         )
 
-        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, data, cts.TOURNAMENT_TEXT_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.TEXT, data, cts.EMISSION_TEXT_SHARE)
         scores_by_hotkey = {score.hotkey: score.score for score in result.scores}
 
         assert BOB not in scores_by_hotkey
-        assert scores_by_hotkey[CAROL] == 2 * cts.TOURNAMENT_TEXT_WEIGHT
+        assert scores_by_hotkey[CAROL] == 2 * cts.EMISSION_TEXT_SHARE
 
     def test_environment_round_one_tasks_do_not_earn_emissions(self):
         data = self._make_tournament_data(
@@ -698,7 +700,7 @@ class TestCalculateTournamentTypeScores:
             winner_hotkey=None,
         )
 
-        result = calculate_tournament_type_scores_from_data(TournamentType.ENVIRONMENT, data, cts.TOURNAMENT_IMAGE_WEIGHT)
+        result = calculate_tournament_type_scores_from_data(TournamentType.ENVIRONMENT, data, ENVIRONMENT_DISPLAY_WEIGHT)
 
         assert result.scores == []
 

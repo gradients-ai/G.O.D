@@ -1,9 +1,8 @@
-"""The freeform penalty in nats per token: scoring, the published target and the unit gate on a tournament's creation date."""
+"""The freeform penalty in nats per token: scoring, the published target, and an old ratio task's default."""
 
 import math
 import uuid
 from datetime import datetime
-from datetime import timezone
 
 import pytest
 
@@ -17,7 +16,6 @@ from core.models.quant_models import QuantFreeformPenalty
 from core.models.quant_models import QuantPenaltyUnit
 from core.models.quant_models import QuantTarget
 from core.models.task_models import TaskType
-from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
 from validator.scoring.models import MinerResultsText
 from validator.scoring.models import QuantSkuReference
 from validator.scoring.quant_ranking import effective_bytes
@@ -25,7 +23,6 @@ from validator.scoring.quant_ranking import quant_rank_key
 from validator.scoring.quant_ranking import rank_quant_results
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import freeform_penalty_policy
-from validator.tasks.models import quant_penalty_unit_for
 from validator.tournament import orchestrator
 
 
@@ -216,15 +213,6 @@ class TestDerivedTarget:
             )
 
 
-class TestUnitGate:
-    def test_before_the_effective_date_is_ratio(self) -> None:
-        assert quant_penalty_unit_for(datetime(2026, 12, 13, tzinfo=timezone.utc)) == QuantPenaltyUnit.RATIO
-        assert quant_penalty_unit_for(datetime(2026, 12, 13, 23, 59, 59)) == QuantPenaltyUnit.RATIO
-
-    def test_on_and_after_the_effective_date_is_nats(self) -> None:
-        assert quant_penalty_unit_for(QUANT_NATS_BUDGET_EFFECTIVE_FROM) == QuantPenaltyUnit.NATS
-        assert quant_penalty_unit_for(datetime(2026, 12, 14)) == QuantPenaltyUnit.NATS
-        assert quant_penalty_unit_for(datetime(2027, 1, 1, tzinfo=timezone.utc)) == QuantPenaltyUnit.NATS
-
+class TestOldRows:
     def test_a_task_defaults_to_ratio(self) -> None:
         assert QuantFreeformRawTask.model_fields["penalty_unit"].default == QuantPenaltyUnit.RATIO

@@ -21,7 +21,6 @@ from validator.tournament.models import HotkeyTournamentParticipation
 from validator.tournament.models import NodeWeightsResult
 from validator.tournament.models import TournamentAuditData
 from validator.tournament.models import TournamentBurnData
-from validator.tournament.models import TournamentType
 
 
 class TestSeparatedBurnDynamics:
@@ -151,17 +150,14 @@ class TestSeparatedBurnDynamics:
         assert isinstance(tuple_result, tuple)
 
     @pytest.mark.asyncio
-    async def test_pools_come_from_the_dynamic_base_split_whatever_the_latest_tournaments_are(self, mock_psql_db):
-        """The pool of each type is its dynamic base share; no tournament lookup feeds it."""
-        base = {TournamentType.TEXT: 0.3, TournamentType.QUANT: 0.4, TournamentType.IMAGE: 0.3}
+    async def test_pools_are_the_fixed_split_whatever_the_latest_tournaments_are(self, mock_psql_db):
+        """The pool of each type is its fixed share and the rest is burned; no tournament lookup feeds it."""
+        result = await get_tournament_burn_details(mock_psql_db)
 
-        with patch("validator.scoring.weights.get_emission_base_weights", AsyncMock(return_value=(base, False))):
-            result = await get_tournament_burn_details(mock_psql_db)
-
-        assert result.text_tournament_weight == pytest.approx(0.3)
-        assert result.quant_tournament_weight == pytest.approx(0.4)
-        assert result.image_tournament_weight == pytest.approx(0.3)
-        assert result.burn_weight == 0.0
+        assert result.text_tournament_weight == cts.EMISSION_TEXT_SHARE
+        assert result.quant_tournament_weight == cts.EMISSION_QUANT_SHARE
+        assert result.image_tournament_weight == cts.EMISSION_IMAGE_SHARE
+        assert result.burn_weight == pytest.approx(cts.EMISSION_BURN_SHARE)
 
     def test_participation_proportion_calculation(self):
         """Test that participation proportions are calculated correctly."""
@@ -223,23 +219,6 @@ class TestSeparatedBurnDynamics:
             assert isinstance(result, NodeWeightsResult)
             assert len(result.node_ids) == 2
             assert len(result.node_weights) == 2
-
-    @pytest.mark.asyncio
-    async def test_no_champions_falls_back_to_the_anchor_split(self, mock_psql_db):
-        """With no tournament history anywhere, the pools sum to 1.0: each type gets its minimum plus a third of the flex."""
-        with (
-            patch("validator.scoring.emission_balance.get_recent_contender_counts", AsyncMock(return_value=[])),
-            patch("validator.scoring.emission_balance.get_latest_completed_tournament", AsyncMock(return_value=None)),
-        ):
-            result = await get_tournament_burn_details(mock_psql_db)
-
-        total = result.text_tournament_weight + result.quant_tournament_weight + result.image_tournament_weight
-        assert total == pytest.approx(1.0)
-        assert result.burn_weight == 0.0
-        third = cts.EMISSION_FLEX_POOL / 3
-        assert result.text_tournament_weight == pytest.approx(cts.TOURNAMENT_TEXT_WEIGHT + third)
-        assert result.quant_tournament_weight == pytest.approx(cts.TOURNAMENT_QUANT_WEIGHT + third)
-        assert result.image_tournament_weight == pytest.approx(cts.TOURNAMENT_IMAGE_WEIGHT + third)
 
 
 if __name__ == "__main__":

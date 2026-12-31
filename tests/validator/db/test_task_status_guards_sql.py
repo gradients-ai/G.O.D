@@ -10,8 +10,8 @@ import asyncpg
 import pytest
 
 from core.models.task_models import TaskStatus
-from tests.validator.db.test_emission_contender_counts import _Cluster
-from tests.validator.db.test_emission_contender_counts import _Db
+from tests.validator.db.test_recent_completed_tournament_ids import _Cluster
+from tests.validator.db.test_recent_completed_tournament_ids import _Db
 from validator.db.sql import tasks as task_sql
 from validator.tasks.models import InstructTextRawTask
 from validator.tournament.models import TrainingStatus

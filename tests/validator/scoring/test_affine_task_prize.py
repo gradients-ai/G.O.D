@@ -40,7 +40,7 @@ WIN = HeadToHeadOutcome.WIN
 BEYOND = HeadToHeadOutcome.BEYOND
 SMALLER = HeadToHeadOutcome.WITHIN_SMALLER
 
-# Created on or after EMISSION_SPLIT_EFFECTIVE_FROM: PLACE_SHARES, which has the prize.
+# Created on or after PLACE_SHARES_EFFECTIVE_FROM: PLACE_SHARES, which has the prize.
 NEW = datetime(2026, 12, 28, tzinfo=timezone.utc)
 EARLIEST = datetime(2026, 12, 21, tzinfo=timezone.utc)
 # Created before it: LEGACY_PLACE_SHARES, which has none.
