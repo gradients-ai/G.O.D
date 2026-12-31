@@ -143,7 +143,7 @@ A freeform task whose `penalty_unit` is `ratio` has no nats fields: its budget i
 
 The calibration set is tokenised rows, each with the bf16 input model's loss on it. Outside the Affine task, your input model has never trained on them: they are carved from the train side of the text task that trains it, continuous task included, and held out of that task's training. When the input is the text task's base model instead, which never trained on the task's data, the rows are carved from the train side of the compression task's own data. They are disjoint from your train split and from the scored set, and are never scored.
 
-The file holds 100 to 1,000 rows. Every task sets `QUANT_CALIBRATION_PATH`, and every row carries the reference's loss, `null` for a row with no supervised token. On the Affine task the reference fields and every row's `reference_loss` are `null`.
+The file holds 100 to 1,000 rows, each at most 32,768 tokens (less when the model's context is shorter), the same cap as the scored set. Every task sets `QUANT_CALIBRATION_PATH`, and every row carries the reference's loss, `null` for a row with no supervised token. On the Affine task the reference fields and every row's `reference_loss` are `null`.
 
 On the Affine task the rows are maths questions from the same pool as the scored ones, never a scored question. Each row is the task's system prompt and a question, answered only by the gold answer as `\boxed{answer}`; those few tokens are the supervised ones. When graded, your model writes a long reasoning answer instead, so these rows show the prompts it sees, not the text it produces.
 
@@ -477,7 +477,7 @@ Every loss is compared with the reference, the bf16 input model scored on the sa
 | Tokenisation | once, with the input model's tokenizer, so every entry and the reference see identical token ids |
 | Scored tokens, chat rows | exactly the tokens the text eval scores, axolotl's `chat_template` rule ([`axolotl_chat_labels`](../validator/evaluation/axolotl_chat_labels.py)): each assistant turn's content, plus the first eos when it is at most 3 tokens after it. On a tokenizer whose eos is `<|endoftext|>` the turn end `<|im_end|>` and the last turn's empty `<think>` block are not scored. On templates that decorate only the last assistant turn (Qwen3), each earlier assistant turn's span is shifted by the decoration's length, as in the text eval |
 | Loss | mean over examples of each example's mean token loss |
-| Long examples | over 4,096 tokens, or at or over the model's context length, are dropped, not truncated |
+| Long examples | over 32,768 tokens, or at or over the model's context length, are dropped, not truncated |
 
 Source: [`evaluators/quant.py`](../validator/evaluation/evaluators/quant.py), [`validator/tasks/requests.py`](../validator/tasks/requests.py), [`quant_eval_set.py`](../validator/tasks/quant_eval_set.py), [`quant_loss.py`](../validator/evaluation/quant_loss.py).
 

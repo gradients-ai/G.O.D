@@ -137,11 +137,12 @@ QUANT_DECODE_WORK_ROOT = Path(
 QUANT_DECODER_FETCH_SLACK_BYTES = 1024 * 1024  # snapshot download cap = DECODER_MAX_XZ_BYTES + this slack
 QUANT_DECODER_FETCH_TIMEOUT_SECONDS = 60
 # Freeform calibration set (trainer/quant_calibration.py): fetched on the host and handed to the miner as a file.
-QUANT_CALIBRATION_FETCH_TIMEOUT_SECONDS = 60
+QUANT_CALIBRATION_FETCH_TIMEOUT_SECONDS = 120  # up to ~300 MB at the 32,768-token eval cap
 QUANT_CALIBRATION_FETCH_ATTEMPTS = 3  # fetch, check and write attempts before the job fails without a calibration file
 QUANT_CALIBRATION_RETRY_SLEEP_SECONDS = 5
 QUANT_CALIBRATION_ATTEMPT_SLACK_SECONDS = 30  # per attempt, on top of the fetch timeout: parse, fingerprint, write
-QUANT_CALIBRATION_MAX_BYTES = 256 * 1024 * 1024  # the file is ~1,000 tokenised rows; anything larger is not ours
+# The file is up to 1,000 tokenised rows of up to 32,768 tokens (~9 bytes a token); anything larger is not ours.
+QUANT_CALIBRATION_MAX_BYTES = 768 * 1024 * 1024
 # Decoded bf16 shards go to S3-compatible storage as multipart uploads; memory in flight is part size x parallel =
 # 64 MiB. A few parts in flight keep a link busy; more only multiply the chance that one of them hits a dropped
 # connection, which fails the whole file. A part that fails is sent again in full, so smaller parts lose less. S3
