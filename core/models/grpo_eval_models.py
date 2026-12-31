@@ -2,6 +2,8 @@
 
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
 
 
 class GrpoLoopRule(BaseModel):
@@ -25,6 +27,26 @@ class GrpoGenerationSettings(BaseModel):
     seed_rule: str
     # None: no sample is stopped for looping; generation_settings sets the rule (GRPO_EVAL_LOOP_*).
     loop_stop: GrpoLoopRule | None = None
+
+
+class GrpoIfevalReport(BaseModel):
+    """The Affine task's IFEval part (GrpoDatasetType.ifeval_weight set): each part's own score, what IFEval added to the
+    score, the rule's parameters and the IFEval samples' rates. The part scores are in [0, 1], higher is better;
+    eval_loss is affine_score + ifeval_adjustment = affine_score + ifeval_weight x ifeval_prompt_strict."""
+
+    affine_score: float = Field(..., description="Mean sample score on the task's own prompts")
+    ifeval_prompt_strict: float = Field(..., description="Prompt-level strict accuracy, the IFEval part's score")
+    ifeval_prompt_loose: float
+    ifeval_instruction_strict: float
+    ifeval_instruction_loose: float
+    ifeval_adjustment: float = Field(..., description="What IFEval added to the score")
+    ifeval_weight: float
+    n_prompts: int = Field(..., ge=0, description="IFEval prompts, each generated samples_per_prompt times")
+    capped_rate: float = Field(default=0.0, ge=0, le=1)
+    loop_rate: float = Field(default=0.0, ge=0, le=1)
+    unfinished_rate: float = Field(default=0.0, ge=0, le=1)
+    data_sha256: str
+    grader_version: str
 
 
 class GrpoEvalReport(BaseModel):
@@ -58,3 +80,14 @@ class GrpoEvalReport(BaseModel):
         description="Share of raw rewards (one per sample and reward function) outside [0, 1], clipped before weighting",
     )
     generation: GrpoGenerationSettings
+    # Set only on an Affine task; the other fields then describe the task's own prompts alone.
+    ifeval: GrpoIfevalReport | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_ifeval(self, handler: SerializerFunctionWrapHandler):
+        # Without IFEval the report serialises exactly as it did before the field existed. No return annotation, so the
+        # serialisation schema stays the model's own.
+        data = handler(self)
+        if self.ifeval is None:
+            data.pop("ifeval", None)
+        return data

@@ -273,6 +273,10 @@ QUANT_FAILURE = "quant_failure"
 EVAL_GPU = "eval_gpu"  # QuantEvalGpu JSON: the GPU (and, for quant, the SKU) the eval ran on
 DECODER_BUILD_WARNING = "decoder_build_warning"
 
+# Task Nodes Affine columns: the parts of an Affine task's score; NULL for every other task
+AFFINE_SCORE = "affine_score"  # mean sample score on the task's own prompts
+IFEVAL_PROMPT_STRICT = "ifeval_prompt_strict"  # IFEval prompt-level strict accuracy
+
 # Tournament Participants decoder snapshot columns (DECODER_SHA256 above is shared)
 DECODER_OBJECT_NAME = "decoder_object_name"
 DECODER_XZ_BYTES = "decoder_xz_bytes"

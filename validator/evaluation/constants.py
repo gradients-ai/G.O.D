@@ -83,14 +83,16 @@ GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
 GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
 # Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
-# to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
+# to GRPO_EVAL_MAX_NEW_TOKENS tokens, plus 541 IFEval prompts x 4 on an Affine task), counted from the start of its
+# generation subprocess. The time is the model's: at
 # the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the
 # model is scored on the rest. Only an engine that finished no sample at all by then is an evaluation error. Measured
 # on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
 # 9,610 s (48% of its samples capped), a trained one 3,620 s; the base model is the slow case, since capped samples run
 # the full 32k tokens; a model whose samples mostly reach the cap would need about 15,800 s. 3.5 h, plus
 # GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS, leaves GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS of the 4 h backend limits
-# (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT).
+# (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT). The timings above are without IFEval, which about
+# doubles the samples of an Affine task; its added time is not measured yet.
 GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
 # A generation process still running this long after the time limit (its engines should have stopped at the limit and
 # written their samples) is hung: its process tree is killed and the repo gets an evaluation error, so a hung vLLM engine
@@ -158,6 +160,25 @@ EVAL_PROGRESS_LOG_SECONDS = 60
 # The engine's global seed. Every request carries its own seed (grpo_generation), so this only fixes whatever vLLM
 # samples without one; pinned so a re-run of an evaluation draws the same samples.
 GRPO_VLLM_SEED = 0
+
+# IFEval on the Affine task (GrpoDatasetType.ifeval_weight, set only for Affine tasks): google/IFEval's 541 prompts are
+# generated after the task's prompts, in the same generate() call and with the same sampling settings, without the
+# task's system prompt, and graded with the vendored lm-eval grader (validator/evaluation/ifeval). The IFEval part I is
+# prompt-level strict accuracy; grpo_scoring.combine_affine_ifeval combines it with the Affine part A:
+# final = A + IFEVAL_WEIGHT x I, so 0.005 of score per IFEval point.
+IFEVAL_WEIGHT = 0.5
+# The vendored input data: google/IFEval's ifeval_input_data.jsonl at this dataset revision, checked against its sha256
+# whenever it is loaded.
+IFEVAL_DATA_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
+IFEVAL_DATA_SHA256 = "6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2"
+# Names the grader and the combine rule; part of the eval-set fingerprint, so change it whenever either changes.
+IFEVAL_GRADER_VERSION = "lm-eval-0.4.13-ifeval+langdetect-seed-0+random-seed-key;combine=affine-plus-weighted-ifeval-v1"
+# Wall-clock bound on grading one repo's IFEval samples: measured about 0.25 s per answer on average and 7.4 s at worst
+# for a 140k-character answer, so 2,164 long answers are about 550 CPU-seconds, minutes on a pod with few CPUs. With
+# GRPO_EVAL_GRADING_TIMEOUT_SECONDS it fits inside GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS (checked by a test).
+IFEVAL_GRADING_TIMEOUT_SECONDS = 840
+# How often grading in worker processes logs how many samples are graded.
+GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS = 30
 
 BASILICA_GPU_MODELS = ["A100"]
 BASILICA_SGLANG_MIN_GPU_MEMORY_GB = 80

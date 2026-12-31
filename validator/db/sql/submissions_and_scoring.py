@@ -277,10 +277,15 @@ async def set_task_node_losses(
     eval_gpu: QuantEvalGpu | None = None,
     artifact_files: list[HubArtifactFile] | None = None,
     artifact_revision: str | None = None,
+    affine_score: float | None = None,
+    ifeval_prompt_strict: float | None = None,
 ) -> None:
     """Persist raw evaluation outputs without final ranking.
 
     artifact_files / artifact_revision (freeform hub listing) never overwrite a stored value with NULL.
+
+    affine_score / ifeval_prompt_strict: an Affine task's two score parts (test_loss is their weighted sum); NULL for
+    every other task, written like test_loss so a later evaluation without them clears them.
 
     The only write of raw evaluator losses, and so the only place the per-example vector is stored.
     Passed only for head-to-head tasks (see is_paired_comparison_task) since those are its
@@ -304,9 +309,11 @@ async def set_task_node_losses(
                 {cst.QUANT_FAILURE},
                 {cst.EVAL_GPU},
                 {cst.ARTIFACT_FILES},
-                {cst.ARTIFACT_REVISION}
+                {cst.ARTIFACT_REVISION},
+                {cst.AFFINE_SCORE},
+                {cst.IFEVAL_PROMPT_STRICT}
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16)
             ON CONFLICT ({cst.TASK_ID}, {cst.HOTKEY}, {cst.NETUID}) DO UPDATE
             SET
                 {cst.TEST_LOSS} = $4,
@@ -319,7 +326,9 @@ async def set_task_node_losses(
                 {cst.QUANT_FAILURE} = $11,
                 {cst.EVAL_GPU} = $12::jsonb,
                 {cst.ARTIFACT_FILES} = COALESCE($13::jsonb, {cst.TASK_NODES_TABLE}.{cst.ARTIFACT_FILES}),
-                {cst.ARTIFACT_REVISION} = COALESCE($14, {cst.TASK_NODES_TABLE}.{cst.ARTIFACT_REVISION})
+                {cst.ARTIFACT_REVISION} = COALESCE($14, {cst.TASK_NODES_TABLE}.{cst.ARTIFACT_REVISION}),
+                {cst.AFFINE_SCORE} = $15,
+                {cst.IFEVAL_PROMPT_STRICT} = $16
         """
         await connection.execute(
             query,
@@ -337,6 +346,8 @@ async def set_task_node_losses(
             eval_gpu.model_dump() if eval_gpu else None,
             [f.model_dump() for f in artifact_files] if artifact_files else None,
             artifact_revision,
+            affine_score,
+            ifeval_prompt_strict,
         )
 
 
@@ -518,7 +529,9 @@ async def get_all_scores_and_losses_for_task(task_id: UUID, psql_db: PSQLDB) -> 
                 {cst.PASSED_BAR},
                 {cst.FREEFORM_PENALTY},
                 {cst.QUANT_FAILURE},
-                {cst.EVAL_GPU}
+                {cst.EVAL_GPU},
+                {cst.AFFINE_SCORE},
+                {cst.IFEVAL_PROMPT_STRICT}
             FROM {cst.TASK_NODES_TABLE}
             WHERE {cst.TASK_ID} = $1
             AND {cst.NETUID} = $2
@@ -534,8 +547,8 @@ async def get_all_scores_and_losses_for_task(task_id: UUID, psql_db: PSQLDB) -> 
                     return None
             return value
 
-        return [
-            {
+        def score_row(row) -> dict:
+            score = {
                 cst.HOTKEY: row[cst.HOTKEY],
                 cst.TASK_NODE_QUALITY_SCORE: clean_float(row[cst.TASK_NODE_QUALITY_SCORE]),
                 cst.TEST_LOSS: clean_float(row[cst.TEST_LOSS]),
@@ -549,8 +562,14 @@ async def get_all_scores_and_losses_for_task(task_id: UUID, psql_db: PSQLDB) -> 
                 cst.QUANT_FAILURE: row[cst.QUANT_FAILURE],
                 cst.EVAL_GPU: row[cst.EVAL_GPU],  # QuantEvalGpu JSON, parsed by the quant scorer
             }
-            for row in rows
-        ]
+            # An Affine task's score parts, only where stored, so every other task's row is unchanged.
+            for column in (cst.AFFINE_SCORE, cst.IFEVAL_PROMPT_STRICT):
+                value = clean_float(row.get(column))
+                if value is not None:
+                    score[column] = value
+            return score
+
+        return [score_row(row) for row in rows]
 
 
 async def get_all_scores_for_hotkey(hotkey: str, psql_db: PSQLDB) -> list[dict]:

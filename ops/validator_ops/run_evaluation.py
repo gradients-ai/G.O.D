@@ -185,6 +185,9 @@ async def run_evaluation_from_task_id(
         )
     elif task_type == TaskType.GRPOTASK:
         # The validator's own dataset type, so the rollout, SFT and system prompt fields of the task carry through.
+        # Without IFEval: this tool reads the public API and cannot tell an Affine task, so an Affine task created at or
+        # after AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM scores here on the Affine data only (a different scale and
+        # fingerprint from prod); use ops/tools/evaluation/manual_grpo_absolute_eval.py for those.
         dataset_type = _get_dataset_type(task_details)
     elif task_type == TaskType.ENVIRONMENTTASK:
         raise ValueError("Environment tasks are no longer supported by this evaluation tool")

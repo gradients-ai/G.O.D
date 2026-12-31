@@ -56,7 +56,7 @@ Created at or after `PLACE_SHARES_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place is
 | `TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.05 | 2nd place's share with no wins. |
 | `TOURNAMENT_SECOND_PLACE_WIN_BONUS` | 0.05 | Added to 2nd place's share per win against the boss. |
 | `TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.25 | Most 2nd place is paid, reached at four wins. |
-| `TOURNAMENT_AFFINE_TASK_PRIZE_SHARE` | 0.10 | The Affine task prize: paid to the top scorer of an Affine task that won it against the boss, on top of its place share and out of 1st place's share. |
+| `TOURNAMENT_AFFINE_TASK_PRIZE_SHARE` | 0.15 | The Affine task prize: paid to the top scorer of an Affine task that won it against the boss, on top of its place share and out of 1st place's share. |
 
 Created before it (`LEGACY_PLACE_SHARES`): 1st place is paid 0.85 with no bonuses and never less than 0.475. There is no Affine task prize: a win on an Affine task is a win like any other.
 

@@ -122,25 +122,42 @@ def process_evaluation_results(results: dict, is_image: bool = False) -> DockerE
     )
 
 
-def grpo_absolute_output_gap(result: EvaluationResultText) -> str | None:
-    """What a GRPO absolute-scoring result lacks to be scored, or None when it is complete."""
+def grpo_absolute_output_gap(result: EvaluationResultText, ifeval_weight: float | None = None) -> str | None:
+    """What a GRPO absolute-scoring result lacks to be scored, or None when it is complete. With ``ifeval_weight`` set (an
+    Affine task, GrpoDatasetType.ifeval_weight) the result must also carry its IFEval part, at that weight, on the
+    vendored data and grader: a result without it (an evaluator image from before IFEval, which drops the unknown field)
+    is on a different scale from its opponents and is never scored."""
     if result.grpo is None:
         return "no grpo report"
     if not result.eval_set_fingerprint:
         return "no eval-set fingerprint"
     if not result.per_example_losses:
         return "no per-prompt vector"
+    if ifeval_weight is not None:
+        ifeval = result.grpo.ifeval
+        if ifeval is None:
+            return "no IFEval part (evaluator image without IFEval?)"
+        if ifeval.ifeval_weight != ifeval_weight:
+            return f"IFEval weight {ifeval.ifeval_weight}, expected {ifeval_weight}"
+        if ifeval.data_sha256 != vcst.IFEVAL_DATA_SHA256:
+            return f"IFEval data {ifeval.data_sha256}, expected {vcst.IFEVAL_DATA_SHA256}"
+        if ifeval.grader_version != vcst.IFEVAL_GRADER_VERSION:
+            return f"IFEval grader {ifeval.grader_version}, expected {vcst.IFEVAL_GRADER_VERSION}"
+    elif result.grpo.ifeval is not None:
+        return "an IFEval part that was not asked for"
     return None
 
 
-def require_grpo_absolute_outputs(processed: DockerEvaluationResults) -> DockerEvaluationResults:
-    """A GRPO absolute-scoring result without its vector, fingerprint or report is an evaluation error (EvaluationInfraError:
-    re-queued, then held), never a score and never the miner's failure. The evaluator emits all three for every repo it
-    scored and reports every fault of the submission as an error string, so a scored result missing one of them is a fault
-    of the evaluator or of the transfer of its results."""
+def require_grpo_absolute_outputs(
+    processed: DockerEvaluationResults, ifeval_weight: float | None = None
+) -> DockerEvaluationResults:
+    """A GRPO absolute-scoring result without its vector, fingerprint or report, or (``ifeval_weight`` set) without the
+    IFEval part asked for, is an evaluation error (EvaluationInfraError: re-queued, then held), never a score and never the
+    miner's failure. The evaluator emits all of them for every repo it scored and reports every fault of the submission as
+    an error string, so a scored result missing one of them is a fault of the evaluator or of the transfer of its results."""
     for repo, result in processed.results.items():
         if isinstance(result, EvaluationResultText):
-            gap = grpo_absolute_output_gap(result)
+            gap = grpo_absolute_output_gap(result, ifeval_weight)
             if gap is not None:
                 processed.results[repo] = EvaluationInfraError(f"GRPO absolute evaluation of {repo} is incomplete: {gap}")
     return processed

@@ -200,7 +200,7 @@ async def test_set_task_node_losses_persists_hub_listing_without_overwriting_wit
     query, *args = conn.execute.await_args.args
     assert f"{cst.ARTIFACT_FILES} = COALESCE($13::jsonb" in query
     assert f"{cst.ARTIFACT_REVISION} = COALESCE($14" in query
-    assert args[12:] == [[{"name": "m.bin", "bytes": 7, "sha256": "c" * 64, "sha256_kind": "sha256"}], "rev"]
+    assert args[12:14] == [[{"name": "m.bin", "bytes": 7, "sha256": "c" * 64, "sha256_kind": "sha256"}], "rev"]
 
 
 async def test_get_quant_scorecard_rows_maps_columns():

@@ -2,6 +2,8 @@ from enum import Enum
 
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
 
 from core.constants.environments import EnvironmentName
 from core.models.reward_models import RewardFunction
@@ -35,6 +37,19 @@ class GrpoDatasetType(BaseModel):
     )
     field_sft: str | None = Field(default=None, description="Train column of reference traces: a list of {output, ...} per row")
     system_prompt: str | None = Field(default=None, description="System message placed before each prompt at generation")
+    ifeval_weight: float | None = Field(
+        default=None,
+        description="Evaluation only, set for an Affine task: the weight of IFEval in the absolutely scored GRPO result",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_ifeval_weight(self, handler: SerializerFunctionWrapHandler):
+        # Unset, the dataset type serialises exactly as it did before the field existed (the training request and every
+        # other task's evaluation). No return annotation, so the serialisation schema stays the model's own.
+        data = handler(self)
+        if self.ifeval_weight is None:
+            data.pop("ifeval_weight", None)
+        return data
 
 
 class EnvironmentDatasetType(BaseModel):

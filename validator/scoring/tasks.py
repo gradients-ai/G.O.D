@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import datetime
+from datetime import timezone
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Awaitable
@@ -104,6 +105,8 @@ from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import is_affine_quant_task
+from validator.tasks.models import freeform_penalty_policy
+from validator.tournament.affine_tasks import is_affine_task
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.quant_reference import quant_reference_model
@@ -535,6 +538,30 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         return task.dataset_type
     else:
         raise ValueError(f"Unknown task type: {task.task_type}")
+
+
+def _created_at_or_after(created_at: datetime | None, cutoff: datetime) -> bool:
+    """Whether ``created_at`` is at or after ``cutoff``; a naive timestamp is UTC, an unknown one (None) is not."""
+    if created_at is None:
+        return False
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return created_at >= cutoff
+
+
+async def evaluation_dataset_type(task: AnyTypeRawTask, psql_db) -> TextDatasetType | None:
+    """The dataset type a task's test evaluation runs with: _get_dataset_type's, plus, on an Affine task only, the IFEval
+    weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval, when it was created at or after
+    scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM (an Affine task created before it, and its opponents, are
+    scored as before, also when evaluated after the deploy). Every other task's is unchanged."""
+    dataset_type = _get_dataset_type(task)
+    if (
+        isinstance(dataset_type, GrpoDatasetType)
+        and _created_at_or_after(task.created_at, scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM)
+        and await is_affine_task(task.task_id, psql_db)
+    ):
+        return dataset_type.model_copy(update={"ifeval_weight": eval_cst.IFEVAL_WEIGHT})
+    return dataset_type
 
 
 def _create_failed_miner_result(hotkey: str, score_reason: str, task_type: TaskType) -> MinerResults:
@@ -1067,6 +1094,8 @@ async def _persist_raw_task_results(
                 eval_gpu=result.eval_gpu,
                 artifact_files=result.artifact_files,
                 artifact_revision=result.artifact_revision,
+                affine_score=result.affine_score,
+                ifeval_prompt_strict=result.ifeval_prompt_strict,
             )
 
             if result.submission:
@@ -1389,6 +1418,8 @@ async def process_miners_pool(
                     # text evaluator leaves these None and the boss round falls back to the
                     # scalar margin.
                     is_text_result = isinstance(test_result, EvaluationResultText)
+                    # The Affine task's IFEval part: its two score parts are stored beside the combined test_loss.
+                    ifeval = test_result.grpo.ifeval if is_text_result and test_result.grpo is not None else None
                     if is_text_result and test_result.per_example_losses_failed:
                         logger.error(
                             "Repo %s: per-example loss extraction failed after eval_loss; "
@@ -1431,6 +1462,8 @@ async def process_miners_pool(
                             artifact_files=artifact_listing.files if artifact_listing else None,
                             artifact_revision=artifact_listing.revision if artifact_listing else None,
                             eval_gpu=test_result.eval_gpu if is_text_result else None,
+                            affine_score=ifeval.affine_score if ifeval is not None else None,
+                            ifeval_prompt_strict=ifeval.ifeval_prompt_strict if ifeval is not None else None,
                         )
                     )
                 elif task.task_type == TaskType.IMAGETASK:
@@ -1523,7 +1556,7 @@ async def evaluate_and_score_hotkeys(
     if not miner_pool:
         return EvalHotkeyResults(evaluated=[], deferred=deferred)
 
-    dataset_type = _get_dataset_type(task)
+    dataset_type = await evaluation_dataset_type(task, config.psql_db)
     logger.info(f"Beginning evaluation for task {task.task_id} with {len(miner_pool)} miners")
     task_results = await process_miners_pool(miner_pool, task, config, num_gpus, dataset_type)
 

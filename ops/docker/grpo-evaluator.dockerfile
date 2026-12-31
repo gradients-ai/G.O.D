@@ -19,6 +19,8 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY ops/docker/requirements/grpo-evaluator.txt requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
+# The IFEval grader's sentence tokenizer; the grader never downloads it at evaluation time.
+RUN python -m nltk.downloader -d /usr/local/share/nltk_data punkt_tab
 
 COPY . .
 
@@ -37,6 +39,9 @@ from vllm.sampling_params import RequestOutputKind; RequestOutputKind.DELTA"
 # The math reward function grades a known pair in this image, so a broken math-verify fails the build.
 RUN python -c "from validator.tasks.rewards.math_answer import math_boxed_answer_reward as f; \
 assert f(['so \\\\boxed{4}'], extra_data=[{'answer': '4'}]) == [1.0]"
+# The IFEval grader grades a known answer, on the vendored data checked against its sha256, so a broken grader, a
+# missing punkt_tab or changed data fails the build.
+RUN python -c "from validator.evaluation.ifeval import grading as g; g.self_test(g.load_ifeval_rows())"
 RUN cc --version >/dev/null && python -c "import os, sysconfig; \
 assert os.path.exists(os.path.join(sysconfig.get_paths()['include'], 'Python.h')), 'Python.h missing'"
 

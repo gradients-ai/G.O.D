@@ -53,6 +53,7 @@ async def evaluate_organic_repo(task: AnyTypeRawTask, repo: str, num_gpus: int |
         task,
         [repo],
         num_gpus,
+        # Organic (customer) tasks are never Affine tasks, so never carry IFEval (scoring.tasks.evaluation_dataset_type).
         _get_dataset_type(task),
         config=None,
     )

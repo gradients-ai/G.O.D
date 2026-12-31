@@ -25,6 +25,11 @@ container exits non-zero, so a broken task or image never looks like a broken mo
 returns the wrong number of rewards or a non-finite one while grading a repo gives that repo an evaluation error
 (re-queued, then held for a human); it is never scored as zero and never charged to the miner.
 
+On an Affine task (GrpoDatasetType.ifeval_weight set) the 541 vendored IFEval prompts (ifeval/) are generated after the
+task's prompts in the same generation job, with the same settings and without the task's system prompt, and graded
+with the vendored IFEval grader in worker processes. The result combines the two parts (grpo_scoring.combine_affine_ifeval)
+and reports each in grpo.ifeval; the self-test then also grades a known IFEval answer.
+
 This module imports no torch or vLLM: the generation subprocess does. It is testable on CPU with generation mocked.
 """
 
@@ -45,6 +50,7 @@ import core.constants as core_cst
 import validator.evaluation.constants as vcst
 from core.logging import get_logger
 from core.models.dataset_models import GrpoDatasetType
+from core.models.grpo_eval_models import GrpoIfevalReport
 from core.models.reward_models import RewardFunction
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.errors import evaluation_error_result
@@ -70,9 +76,13 @@ from validator.evaluation.grpo_rewards import reward_weights
 from validator.evaluation.grpo_scoring import GrpoEvalSuccess
 from validator.evaluation.grpo_scoring import aggregate
 from validator.evaluation.grpo_scoring import build_report
+from validator.evaluation.grpo_scoring import combine_affine_ifeval
 from validator.evaluation.grpo_scoring import grpo_eval_set_fingerprint
 from validator.evaluation.grpo_scoring import normalised_weights
 from validator.evaluation.grpo_scoring import zero_unscored_rewards
+from validator.evaluation.ifeval import grading as ifeval_grading
+from validator.evaluation.ifeval.grading import IfevalGrade
+from validator.evaluation.ifeval.grading import IfevalRow
 from validator.tasks.rewards.math_answer import math_boxed_answer_reward
 
 
@@ -88,6 +98,8 @@ GENERATION_MODULE = "validator.evaluation.evaluators.single_grpo_absolute"
 
 Generate = Callable[[GrpoGenerationJob], GrpoGenerationOutput | GrpoGenerationFailure]
 Grade = Callable[[list[GradingChunk]], list[list[list[float]]]]
+# (IFEval rows, answers[row][sample] with None for an unscored sample, a label for the progress lines) to the grades.
+GradeIfeval = Callable[[list[IfevalRow], list[list[str | None]], str], list[list[IfevalGrade]]]
 
 
 class GrpoSelfTestFailed(RuntimeError):
@@ -194,16 +206,26 @@ def evaluate_repo(
     seed_key: str,
     generate: Generate,
     grade: Grade,
+    ifeval_rows: list[IfevalRow] | None = None,
+    grade_ifeval: GradeIfeval | None = None,
 ) -> dict | str:
     """The repo's results-file entry: a GrpoEvalSuccess dump, an error string (the repo's failed evaluation: only a
     generation failure the submission caused) or an evaluation-error entry (not the miner's fault: an outage, our own
-    fault, or the task's reward functions failing on this repo's answers)."""
+    fault, or the task's reward functions failing on this repo's answers).
+
+    With dataset_type.ifeval_weight set, ifeval_rows and grade_ifeval are required: the IFEval prompts are generated
+    after the task's, without its system prompt, and the result combines both parts."""
     settings = generation_settings()
+    with_ifeval = dataset_type.ifeval_weight is not None
+    if with_ifeval and (ifeval_rows is None or grade_ifeval is None):
+        raise ValueError("an IFEval evaluation needs the IFEval rows and grader")
+    ifeval_rows = ifeval_rows if with_ifeval else []
     job = GrpoGenerationJob(
         repo=repo,
         original_model=original_model,
-        prompts=[row.prompt for row in rows],
+        prompts=[row.prompt for row in rows] + [row.prompt for row in ifeval_rows],
         system_prompt=dataset_type.system_prompt,
+        system_prompts=[dataset_type.system_prompt] * len(rows) + [None] * len(ifeval_rows) if with_ifeval else None,
         seed_key=seed_key,
         settings=settings,
     )
@@ -215,11 +237,12 @@ def evaluate_repo(
         return {EVALUATION_ERROR_RESULT_KEY: outcome.error} if outcome.evaluation_error else outcome.error
 
     expected = settings.samples_per_prompt
-    if len(outcome.samples) != len(rows) or any(len(samples) != expected for samples in outcome.samples):
+    if len(outcome.samples) != len(rows) + len(ifeval_rows) or any(len(samples) != expected for samples in outcome.samples):
         return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of samples for {repo}"}
+    task_samples, ifeval_samples = outcome.samples[: len(rows)], outcome.samples[len(rows) :]
 
-    answers = [[answer_text(sample.text) for sample in samples] for samples in outcome.samples]
-    unscored = [[sample.scores_zero for sample in samples] for samples in outcome.samples]
+    answers = [[answer_text(sample.text) for sample in samples] for samples in task_samples]
+    unscored = [[sample.scores_zero for sample in samples] for samples in task_samples]
     # A looped or unfinished sample scores 0 whatever its text holds; it is handed to the functions as "" (as the
     # self-test grades) only so every chunk keeps its shape, and its rewards are then replaced.
     graded = [
@@ -235,13 +258,13 @@ def evaluate_repo(
 
     names = [function.name for function in loaded]
     score = aggregate(zero_unscored_rewards(raw_rewards, unscored), names, [function.weight for function in loaded])
-    unfinished = [sample.unfinished for samples in outcome.samples for sample in samples]
+    unfinished = [sample.unfinished for samples in task_samples for sample in samples]
     report = build_report(
         n_prompts=len(rows),
         settings=settings,
-        capped=[sample.capped for samples in outcome.samples for sample in samples],
-        looped=[sample.looped for samples in outcome.samples for sample in samples],
-        texts=[sample.text for samples in outcome.samples for sample in samples],
+        capped=[sample.capped for samples in task_samples for sample in samples],
+        looped=[sample.looped for samples in task_samples for sample in samples],
+        texts=[sample.text for samples in task_samples for sample in samples],
         clipped_reward_rate=score.clipped_reward_rate,
         unfinished=unfinished,
     )
@@ -250,7 +273,12 @@ def evaluate_repo(
             f"{repo}: {sum(unfinished)} of {len(unfinished)} samples were unfinished at the generation time limit and score 0"
         )
     fingerprint = grpo_eval_set_fingerprint(
-        dataset_type.reward_functions, settings, dataset_type.system_prompt, outcome.chat_template_sha256, rows
+        dataset_type.reward_functions,
+        settings,
+        dataset_type.system_prompt,
+        outcome.chat_template_sha256,
+        rows,
+        ifeval_weight=dataset_type.ifeval_weight,
     )
     logger.info(
         f"{repo}: mean sample score {score.eval_loss:.4f} over {len(rows)} prompts x {expected}, "
@@ -262,10 +290,46 @@ def evaluate_repo(
             f"{repo}: {score.clipped_rewards} raw rewards ({score.clipped_reward_rate:.1%}) were outside [0, 1] and clipped; "
             f"the task's reward functions are not bounded to [0, 1]"
         )
+    eval_loss, per_example_losses = score.eval_loss, score.per_example_losses
+    if with_ifeval:
+        # A capped IFEval sample is not graded either: it fails every instruction, with or without </think>.
+        ifeval_answers = [
+            [None if sample.scores_zero or sample.capped else answer_text(sample.text) for sample in samples]
+            for samples in ifeval_samples
+        ]
+        part = ifeval_grading.summarise(grade_ifeval(ifeval_rows, ifeval_answers, repo))
+        combined = combine_affine_ifeval(score.per_example_losses, part.per_prompt_losses, dataset_type.ifeval_weight)
+        eval_loss, per_example_losses = combined.eval_loss, combined.per_example_losses
+        flat_ifeval = [sample for samples in ifeval_samples for sample in samples]
+        report = report.model_copy(
+            update={
+                "ifeval": GrpoIfevalReport(
+                    affine_score=combined.affine_score,
+                    ifeval_prompt_strict=part.prompt_strict,
+                    ifeval_prompt_loose=part.prompt_loose,
+                    ifeval_instruction_strict=part.instruction_strict,
+                    ifeval_instruction_loose=part.instruction_loose,
+                    ifeval_adjustment=combined.ifeval_adjustment,
+                    ifeval_weight=dataset_type.ifeval_weight,
+                    n_prompts=len(ifeval_rows),
+                    capped_rate=sum(sample.capped for sample in flat_ifeval) / len(flat_ifeval),
+                    loop_rate=sum(sample.looped for sample in flat_ifeval) / len(flat_ifeval),
+                    unfinished_rate=sum(sample.unfinished for sample in flat_ifeval) / len(flat_ifeval),
+                    data_sha256=vcst.IFEVAL_DATA_SHA256,
+                    grader_version=vcst.IFEVAL_GRADER_VERSION,
+                )
+            }
+        )
+        logger.info(
+            f"{repo}: Affine score {combined.affine_score:.4f}, IFEval prompt-level strict {part.prompt_strict:.4f} "
+            f"(loose {part.prompt_loose:.4f}, instruction-level strict {part.instruction_strict:.4f}) over "
+            f"{len(ifeval_rows)} prompts x {expected}, IFEval adds {combined.ifeval_adjustment:.4f}, "
+            f"score {combined.eval_loss:.4f}"
+        )
     return GrpoEvalSuccess(
         is_finetune=outcome.is_finetune,
-        eval_loss=score.eval_loss,
-        per_example_losses=score.per_example_losses,
+        eval_loss=eval_loss,
+        per_example_losses=per_example_losses,
         eval_set_fingerprint=fingerprint,
         final_raw_rewards=score.final_raw_rewards,
         final_weighted_rewards=score.final_weighted_rewards,
@@ -366,11 +430,19 @@ def main() -> None:
 
     # Uncaught on failure: the container exits non-zero before any model is loaded.
     loaded = self_test(dataset_type.reward_functions, rows, dataset_type, processes=1)
+    ifeval_rows = None
+    if dataset_type.ifeval_weight is not None:
+        ifeval_rows = ifeval_grading.load_ifeval_rows()
+        ifeval_grading.self_test(ifeval_rows)
+        logger.info(f"IFEval on: {len(ifeval_rows)} prompts, weight {dataset_type.ifeval_weight}")
     sample_rows = self_test_rows(rows)
     cpus = available_cpus()
 
     def grade(chunks: list[GradingChunk]) -> list[list[list[float]]]:
         return grade_in_workers(dataset_type.reward_functions, sample_rows, chunks, grading_processes(len(chunks), cpus))
+
+    def grade_ifeval(ifeval: list[IfevalRow], answers: list[list[str | None]], label: str) -> list[list[IfevalGrade]]:
+        return ifeval_grading.grade_in_workers(ifeval, answers, grading_processes(len(ifeval), cpus), label)
 
     results = load_results()
     targets = _targets(repos, original_model, score_base)
@@ -381,7 +453,16 @@ def main() -> None:
             continue
         try:
             results[key] = evaluate_repo(
-                model, original_model, rows, dataset_type, loaded, seed_key, generate_in_subprocess, grade
+                model,
+                original_model,
+                rows,
+                dataset_type,
+                loaded,
+                seed_key,
+                generate_in_subprocess,
+                grade,
+                ifeval_rows=ifeval_rows,
+                grade_ifeval=grade_ifeval,
             )
         except Exception as e:
             # evaluate_repo turns every fault of the submission into its result, so whatever escapes is ours.

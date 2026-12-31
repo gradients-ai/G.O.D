@@ -12,6 +12,8 @@ from typing import Any
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
+from pydantic import model_serializer
 
 
 class PublicModel(BaseModel):
@@ -31,6 +33,18 @@ class HotkeyDetails(PublicModel):
     rank: int | None = None
     score_reason: str | None = None
     offer_response: dict[str, Any] | None = None
+    # Affine task only: the two parts of test_loss (affine_score + IFEval weight x ifeval_prompt_strict). Left out when
+    # absent, so every other task's row is unchanged.
+    affine_score: float | None = None
+    ifeval_prompt_strict: float | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_affine_parts(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        for field in ("affine_score", "ifeval_prompt_strict"):
+            if getattr(self, field) is None:
+                data.pop(field, None)
+        return data
 
 
 class AuditTask(PublicModel):

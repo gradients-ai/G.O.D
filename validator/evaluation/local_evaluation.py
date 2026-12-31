@@ -376,7 +376,9 @@ async def _run_evaluation_docker_grpo_absolute(
                     logger.info(f"Problem with cleaning up container for {repo}: {e}")
             client.close()
 
-    return require_grpo_absolute_outputs(process_evaluation_results(evaluation_results, is_image=False))
+    return require_grpo_absolute_outputs(
+        process_evaluation_results(evaluation_results, is_image=False), dataset_type.ifeval_weight
+    )
 
 
 async def run_evaluation_docker_image(

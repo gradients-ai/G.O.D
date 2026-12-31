@@ -3,6 +3,7 @@ paid TOURNAMENT_AFFINE_TASK_PRIZE_SHARE of the pool when it won its head-to-head
 holds but 1st, on top of any place share (2nd's maximum included), out of 1st's share. Pure functions over the audit
 data; no database."""
 
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 
@@ -41,7 +42,9 @@ BEYOND = HeadToHeadOutcome.BEYOND
 SMALLER = HeadToHeadOutcome.WITHIN_SMALLER
 
 # Created on or after PLACE_SHARES_EFFECTIVE_FROM: PLACE_SHARES, which has the prize.
-NEW = datetime(2026, 12, 28, tzinfo=timezone.utc)
+NEW = datetime(2027, 1, 4, 8, 0, tzinfo=timezone.utc)
+# A tournament of the week before the prize rose to 15 points (the 28 December tournaments).
+BEFORE_RAISE = datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc)
 EARLIEST = datetime(2026, 12, 21, tzinfo=timezone.utc)
 # Created before it: LEGACY_PLACE_SHARES, which has none.
 OLD = datetime(2026, 12, 14, tzinfo=timezone.utc)
@@ -107,16 +110,21 @@ def _weights(data: TournamentResultsWithWinners) -> dict[str, float]:
 
 
 class TestTheConstant:
-    def test_the_prize_is_ten_points_of_the_pool(self):
-        assert cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE == 0.10
+    def test_the_prize_is_fifteen_points_of_the_pool(self):
+        assert cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE == 0.15
 
     def test_only_the_new_place_shares_pay_it(self):
         assert PLACE_SHARES.affine_task_prize == cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE
         assert LEGACY_PLACE_SHARES.affine_task_prize is None
 
-    def test_there_is_no_date_gate_for_the_prize(self):
-        # The prize is decided at completion and stored on the rows; every tournament under PLACE_SHARES can pay it.
-        assert place_share_rule(EARLIEST) is PLACE_SHARES and place_share_rule(NEW) is PLACE_SHARES
+    def test_the_prize_is_fifteen_points_from_the_4_january_tournaments_and_ten_before(self):
+        # WanderingWeights, 2026-12-29: 10 points for the 28 December tournaments, 15 from the next.
+        assert place_share_rule(NEW) is PLACE_SHARES
+        assert place_share_rule(cts.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM) is PLACE_SHARES
+        for created_at in (EARLIEST, BEFORE_RAISE, BEFORE_RAISE.replace(tzinfo=None)):
+            rule = place_share_rule(created_at)
+            assert rule.affine_task_prize == cts.LEGACY_TOURNAMENT_AFFINE_TASK_PRIZE_SHARE == 0.10
+            assert replace(rule, affine_task_prize=PLACE_SHARES.affine_task_prize) == PLACE_SHARES
 
 
 class TestSecondPlace:
@@ -124,14 +132,14 @@ class TestSecondPlace:
     def test_the_prize_is_paid_on_top_of_the_place_share_and_its_maximum(self, ordinary_wins):
         weights = _weights(_kept(_ordinary(SECOND, 2, ordinary_wins) + [_affine(SECOND, 2)]))
 
-        second = min(0.05 + 0.05 * ordinary_wins, 0.25) + 0.10
+        second = min(0.05 + 0.05 * ordinary_wins, 0.25) + 0.15
         assert weights[SECOND] == pytest.approx(second)
         assert weights[CHAMPION] == pytest.approx(1.0 - second)
 
     def test_second_at_its_maximum_with_the_prize_leaves_first_its_floor(self):
         weights = _weights(_kept(_ordinary(SECOND, 2, 4) + [_affine(SECOND, 2)]))
 
-        assert weights == pytest.approx({CHAMPION: 0.65, SECOND: 0.35})
+        assert weights == pytest.approx({CHAMPION: 0.60, SECOND: 0.40})
 
     def test_a_win_on_the_affine_task_without_the_best_score_adds_nothing(self):
         records = _ordinary(SECOND, 2, 1) + [_affine(SECOND, 2, top_scorer=False)]
@@ -154,13 +162,13 @@ class TestSecondPlace:
             (1, BOSS, 0, 0, 0),
             (2, SECOND, 3, 1, 1),
         ]
-        assert [p.share for p in places] == pytest.approx([0.75, 0.25])
+        assert [p.share for p in places] == pytest.approx([0.70, 0.30])
 
     def test_the_place_shares_at_the_maximum_with_the_prize(self):
         places = paid_place_shares(TournamentType.TEXT, _kept(_ordinary(SECOND, 2, 5) + [_affine(SECOND, 2)]))
 
         assert [(p.hotkey, p.affine_prizes) for p in places] == [(BOSS, 0), (SECOND, 1)]
-        assert [p.share for p in places] == pytest.approx([0.65, 0.35])
+        assert [p.share for p in places] == pytest.approx([0.60, 0.40])
         assert place_share(2, 2, place_bonus_wins(_kept(_ordinary(SECOND, 2, 5) + [_affine(SECOND, 2)])), PLACE_SHARES) == (
             pytest.approx(0.25)
         )
@@ -170,30 +178,30 @@ class TestAPrizeOutsideTheTopTwo:
     def test_third_place_with_no_wins_for_second(self):
         weights = _weights(_kept([_affine(THIRD, 3)]))
 
-        assert weights == pytest.approx({CHAMPION: 0.85, SECOND: 0.05, THIRD: 0.10})
+        assert weights == pytest.approx({CHAMPION: 0.80, SECOND: 0.05, THIRD: 0.15})
 
     def test_a_miner_with_no_place(self):
         weights = _weights(_kept([_affine(OUTSIDER, None)]))
 
-        assert weights == pytest.approx({CHAMPION: 0.85, SECOND: 0.05, OUTSIDER: 0.10})
+        assert weights == pytest.approx({CHAMPION: 0.80, SECOND: 0.05, OUTSIDER: 0.15})
 
     def test_second_at_its_maximum_and_a_prize_elsewhere_leave_first_its_floor(self):
         records = _ordinary(SECOND, 2, 4) + [_affine(SECOND, 2, top_scorer=False), _affine(THIRD, 3)]
 
         weights = _weights(_kept(records))
 
-        assert weights == pytest.approx({CHAMPION: 0.65, SECOND: 0.25, THIRD: 0.10})
+        assert weights == pytest.approx({CHAMPION: 0.60, SECOND: 0.25, THIRD: 0.15})
 
     def test_after_a_crown_the_old_boss_keeps_its_base_share(self):
         weights = _weights(_crowned([_affine(THIRD, 3)]))
 
-        assert weights == pytest.approx({FIRST: 0.85, CHAMPION: 0.05, THIRD: 0.10})
+        assert weights == pytest.approx({FIRST: 0.80, CHAMPION: 0.05, THIRD: 0.15})
 
     def test_the_place_shares_list_the_prize_winner(self):
         places = paid_place_shares(TournamentType.TEXT, _kept([_affine(OUTSIDER, None)]))
 
         assert [(p.position, p.hotkey, p.affine_prizes) for p in places] == [(1, BOSS, 0), (2, SECOND, 0), (None, OUTSIDER, 1)]
-        assert [p.share for p in places] == pytest.approx([0.85, 0.05, 0.10])
+        assert [p.share for p in places] == pytest.approx([0.80, 0.05, 0.15])
         assert sum(p.share for p in places) == pytest.approx(1.0)
 
 
@@ -204,19 +212,19 @@ class TestAPlacementEditMovesThePrizeWithItsMiner:
     def test_stored_with_no_place_then_made_third(self):
         data = _kept([_affine(OUTSIDER, None)], final_positions={BOSS: 1, SECOND: 2, OUTSIDER: 3})
 
-        assert _weights(data) == pytest.approx({CHAMPION: 0.85, SECOND: 0.05, OUTSIDER: 0.10})
+        assert _weights(data) == pytest.approx({CHAMPION: 0.80, SECOND: 0.05, OUTSIDER: 0.15})
 
     def test_stored_for_third_then_left_without_a_place(self):
         data = _kept([_affine(THIRD, 3)], final_positions={BOSS: 1, SECOND: 2, OUTSIDER: 3})
 
-        assert _weights(data) == pytest.approx({CHAMPION: 0.85, SECOND: 0.05, THIRD: 0.10})
+        assert _weights(data) == pytest.approx({CHAMPION: 0.80, SECOND: 0.05, THIRD: 0.15})
 
     def test_stored_with_no_place_then_made_second(self):
         records = _ordinary(SECOND, 2, 2) + [_affine(OUTSIDER, None)]
         data = _kept(records, final_positions={BOSS: 1, OUTSIDER: 2, SECOND: 3})
 
         # 2nd's base share (SECOND's wins were stored for 2nd, which it no longer holds) plus the prize.
-        assert _weights(data) == pytest.approx({CHAMPION: 0.85, OUTSIDER: 0.15})
+        assert _weights(data) == pytest.approx({CHAMPION: 0.80, OUTSIDER: 0.20})
         places = paid_place_shares(TournamentType.TEXT, data)
         assert [(p.position, p.hotkey, p.bonus_wins, p.affine_prizes) for p in places] == [(1, BOSS, 0, 0), (2, OUTSIDER, 0, 1)]
 
@@ -224,12 +232,12 @@ class TestAPlacementEditMovesThePrizeWithItsMiner:
         records = _ordinary(SECOND, 2, 3) + [_affine(SECOND, 2)]
         data = _kept(records, final_positions={BOSS: 1, THIRD: 2, SECOND: 3})
 
-        assert _weights(data) == pytest.approx({CHAMPION: 0.85, THIRD: 0.05, SECOND: 0.10})
+        assert _weights(data) == pytest.approx({CHAMPION: 0.80, THIRD: 0.05, SECOND: 0.15})
 
     def test_a_miner_that_now_holds_first_has_no_prize(self):
         data = _crowned([_affine(FIRST, 3), _affine(THIRD, None)])
 
-        assert _weights(data) == pytest.approx({FIRST: 0.85, CHAMPION: 0.05, THIRD: 0.10})
+        assert _weights(data) == pytest.approx({FIRST: 0.80, CHAMPION: 0.05, THIRD: 0.15})
         assert place_bonus_wins(data).affine_prizes == {THIRD: 1}
 
     def test_the_boss_placeholder_never_has_one(self):
@@ -249,10 +257,10 @@ class TestFirstsShareIsNeverNegative:
         assert place_share(2, 1, wins, PLACE_SHARES) == pytest.approx(split.first)
 
     @pytest.mark.parametrize("second_wins", range(6))
-    def test_first_is_never_below_65_percent_with_one_affine_task(self, second_wins):
+    def test_first_is_never_below_60_percent_with_one_affine_task(self, second_wins):
         records = _ordinary(SECOND, 2, second_wins) + [_affine(SECOND, 2)]
 
-        assert _weights(_kept(records))[CHAMPION] >= 0.65 - 1e-9
+        assert _weights(_kept(records))[CHAMPION] >= 0.60 - 1e-9
 
     def test_too_many_prizes_are_scaled_down_to_what_first_has_left(self):
         wins = PlaceBonusWins(second=4, affine_prizes={f"5Miner{n}": 1 for n in range(10)})
@@ -280,7 +288,7 @@ class TestAPlaceRedirectedToTheBoss:
 
         weights = _weights(_kept(records, boss_rank_comparisons=[comparison]))
 
-        assert weights == pytest.approx({CHAMPION: 0.90, THIRD: 0.10})
+        assert weights == pytest.approx({CHAMPION: 0.85, THIRD: 0.15})
 
     def test_seconds_own_prize_stays_with_it_when_its_place_share_goes_to_the_boss(self):
         comparison = BossRankComparison(hotkey=SECOND, final_position=2, share_to_boss=True)
@@ -290,18 +298,18 @@ class TestAPlaceRedirectedToTheBoss:
         weights = _weights(data)
 
         # 2nd's place share (5% + one win) goes to the boss; its prize is still paid to it.
-        assert weights == pytest.approx({CHAMPION: 0.80 + 0.10, SECOND: 0.10})
+        assert weights == pytest.approx({CHAMPION: 0.75 + 0.10, SECOND: 0.15})
         # The place shares list 2nd's whole share (place share plus prize) under it; who is paid what is not resolved there.
         places = paid_place_shares(TournamentType.TEXT, data)
         assert [(p.position, p.hotkey, p.affine_prizes) for p in places] == [(1, BOSS, 0), (2, SECOND, 1)]
-        assert [p.share for p in places] == pytest.approx([0.80, 0.20])
+        assert [p.share for p in places] == pytest.approx([0.75, 0.25])
 
     def test_a_comparison_for_an_unpaid_third_place_does_not_move_its_prize(self):
         comparison = BossRankComparison(hotkey=THIRD, final_position=3, share_to_boss=True)
 
         weights = _weights(_kept([_affine(THIRD, 3)], boss_rank_comparisons=[comparison]))
 
-        assert weights == pytest.approx({CHAMPION: 0.85, SECOND: 0.05, THIRD: 0.10})
+        assert weights == pytest.approx({CHAMPION: 0.80, SECOND: 0.05, THIRD: 0.15})
 
 
 class TestThePrizeWonByFirst:
@@ -330,7 +338,7 @@ class TestNothingChangesWithoutTheFlags:
 
         weights = _weights(_kept(records, created_at=EARLIEST))
 
-        assert place_share_rule(EARLIEST) is PLACE_SHARES
+        assert place_share_rule(EARLIEST).paid_ranks == PLACE_SHARES.paid_ranks
         assert weights == pytest.approx({CHAMPION: 0.85, SECOND: 0.15})
 
     def test_the_legacy_rule_pays_an_affine_win_as_any_win_and_no_prize(self):
@@ -353,7 +361,7 @@ class TestPlaceShareDirectly:
     def test_a_prize_comes_out_of_first_with_one_paid_place(self):
         wins = PlaceBonusWins(affine_prizes={OUTSIDER: 1})
 
-        assert place_share(1, 1, wins, PLACE_SHARES) == pytest.approx(0.90)
+        assert place_share(1, 1, wins, PLACE_SHARES) == pytest.approx(0.85)
 
     def test_the_legacy_rule_ignores_the_affine_counts(self):
         wins = PlaceBonusWins(second=2, second_affine=1, affine_prizes={OUTSIDER: 1})
@@ -384,7 +392,7 @@ class TestTheAuditPayload:
 
         assert again.boss_head_to_heads == data.boss_head_to_heads
         assert get_boss_round_pair_weights(again) == pytest.approx(get_boss_round_pair_weights(data))
-        assert get_boss_round_pair_weights(again)[OUTSIDER] == pytest.approx(0.10)
+        assert get_boss_round_pair_weights(again)[OUTSIDER] == pytest.approx(0.15)
 
     def test_a_record_written_before_the_flags_reads_as_not_affine(self):
         record = BossHeadToHeadRecord.model_validate(

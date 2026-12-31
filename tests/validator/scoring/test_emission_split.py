@@ -22,6 +22,7 @@ from validator.scoring.emission_balance import fixed_split
 from validator.scoring.emission_balance import max_weight_by_type
 from validator.scoring.tournaments import LEGACY_PLACE_SHARES
 from validator.scoring.tournaments import PLACE_SHARES
+from validator.scoring.tournaments import PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE
 from validator.scoring.tournaments import created_under_place_shares
 from validator.scoring.tournaments import get_boss_round_pair_weights
 from validator.scoring.tournaments import paid_place_shares
@@ -345,8 +346,10 @@ def burn_hotkey():
 
 class TestPlaceSharesByCreationDate:
     def test_the_rule_follows_the_creation_date(self):
-        assert place_share_rule(NEW) is PLACE_SHARES
-        assert place_share_rule(EFFECTIVE) is PLACE_SHARES
+        # From EFFECTIVE the fixed-split place shares; until the 4 January 2027 tournaments with the 10-point Affine prize.
+        assert place_share_rule(NEW) is PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE
+        assert place_share_rule(EFFECTIVE) is PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE
+        assert place_share_rule(cts.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM) is PLACE_SHARES
         assert place_share_rule(OLD) is LEGACY_PLACE_SHARES
         assert place_share_rule(None) is LEGACY_PLACE_SHARES
         assert PLACE_SHARES.paid_ranks == 2

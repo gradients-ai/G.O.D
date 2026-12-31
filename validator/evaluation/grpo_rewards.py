@@ -3,7 +3,8 @@ column, calling a function with or without extra data, and the weights.
 
 evaluators/grpo.py (the within-batch TRL evaluator) uses the TRL wrappers built here; evaluators/grpo_absolute.py
 scores samples with call_reward_function and grades in worker processes with grade_in_workers, which is bounded in wall
-time and raises GradingFailed when its workers die or run past the bound. Reward functions run in
+time and raises GradingFailed when its workers die or run past the bound. Its pool (run_in_workers) also grades the
+Affine task's IFEval samples (ifeval/grading.py). Reward functions run in
 the main thread of whichever process calls them, never in a thread: math-verify's timeouts use signals.
 
 No torch, vLLM or TRL here, so the module imports in the GRPO evaluator image and in the tests.
@@ -15,8 +16,10 @@ import multiprocessing
 import numbers
 import time
 from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import wait
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
@@ -294,23 +297,71 @@ def grade_in_workers(
             progress.update()
         progress.finish()
         return graded_rows
+    graded_chunks = run_in_workers(
+        _grade_chunk_in_worker,
+        chunks,
+        processes,
+        timeout_seconds,
+        initializer=_init_grading_worker,
+        initargs=(reward_functions, sample_rows),
+        on_progress=progress_reporter(progress),
+    )
+    progress.update(len(chunks) - progress.done)
+    progress.finish()
+    return [row for chunk in graded_chunks for row in chunk]
+
+
+def progress_reporter(progress: EvalProgress) -> Callable[[int], None]:
+    """An on_progress for run_in_workers that moves progress to the number of items done."""
+
+    def report(items_done: int) -> None:
+        if items_done > progress.done:
+            progress.update(items_done - progress.done)
+
+    return report
+
+
+def run_in_workers(
+    function: Callable[[Any], Any],
+    items: list[Any],
+    processes: int,
+    timeout_seconds: float,
+    initializer: Callable | None = None,
+    initargs: tuple = (),
+    on_progress: Callable[[int], None] | None = None,
+) -> list[Any]:
+    """function over every item in spawned worker processes (each in its main thread), results in item order.
+
+    GradingFailed when a worker dies or its initializer raises, or when every item is not done within timeout_seconds;
+    an exception function raises is re-raised as it is. On any failure the workers are killed. on_progress, when given,
+    is called with the number of items done (below the total) every GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS while items
+    are pending; the caller writes the final count.
+    """
     executor = ProcessPoolExecutor(
         max_workers=processes,
         mp_context=multiprocessing.get_context("spawn"),
-        initializer=_init_grading_worker,
-        initargs=(reward_functions, sample_rows),
+        initializer=initializer,
+        initargs=initargs,
     )
     deadline = time.monotonic() + timeout_seconds
     try:
-        futures = [executor.submit(_grade_chunk_in_worker, chunk) for chunk in chunks]
-        graded_chunks = []
-        for future in futures:
-            graded_chunks.append(future.result(timeout=max(0.0, deadline - time.monotonic())))
-            progress.update()
-        progress.finish()
+        futures = [executor.submit(function, item) for item in items]
+        pending = set(futures)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FutureTimeoutError()
+            step = remaining if on_progress is None else min(remaining, vcst.GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS)
+            done, pending = wait(pending, timeout=step, return_when=FIRST_EXCEPTION)
+            for future in done:
+                if future.exception() is not None:
+                    future.result()
+            if pending and on_progress is not None:
+                on_progress(len(futures) - len(pending))
+        results = [future.result() for future in futures]
     except FutureTimeoutError:
         _stop_workers(executor)
-        raise GradingFailed(f"grading {len(chunks)} chunks ran past {timeout_seconds:.0f} s; the workers were killed") from None
+        raise GradingFailed(f"grading {len(items)} chunks ran past {timeout_seconds:.0f} s; the workers were killed") from None
     except BrokenProcessPool as e:
         _stop_workers(executor)
         raise GradingFailed(f"a grading worker died or could not start: {e}") from None
@@ -318,4 +369,4 @@ def grade_in_workers(
         _stop_workers(executor)
         raise
     executor.shutdown(wait=True)
-    return [row for chunk in graded_chunks for row in chunk]
+    return results

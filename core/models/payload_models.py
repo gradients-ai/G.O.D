@@ -452,7 +452,9 @@ class EvaluationResultText(BaseModel):
     # The same model's score on the task's calibration rows, set when a reference-only deployment was given them too.
     quant_calibration_reference: QuantReferenceScore | None = None
     # GRPO absolute scoring only: samples, capped and empty-answer rates and the generation settings. eval_loss is then
-    # the mean sample score (higher is better) and per_example_losses is 1 - each prompt's mean sample score.
+    # the mean sample score (higher is better) and per_example_losses is 1 - each prompt's mean sample score; on an Affine
+    # task with IFEval (grpo.ifeval) eval_loss adds 0.5 x the IFEval score and the vector holds weighted entries of both
+    # parts, with mean 1.5 - eval_loss.
     grpo: GrpoEvalReport | None = None
 
     @model_validator(mode="after")

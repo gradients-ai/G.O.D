@@ -3,6 +3,7 @@ import itertools
 from collections import defaultdict
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 
@@ -322,6 +323,9 @@ PLACE_SHARES = PlaceShareRule(
     second_max=cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
     affine_task_prize=cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE,
 )
+# The place shares of a tournament created at or after PLACE_SHARES_EFFECTIVE_FROM and before
+# AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM: the same, with the earlier Affine task prize.
+PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE = replace(PLACE_SHARES, affine_task_prize=cts.LEGACY_TOURNAMENT_AFFINE_TASK_PRIZE_SHARE)
 LEGACY_PLACE_SHARES = PlaceShareRule(
     paid_ranks=cts.LEGACY_TOURNAMENT_PAID_RANKS,
     second_base=cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE,
@@ -344,10 +348,17 @@ def created_under_place_shares(created_at: datetime | None) -> bool:
 
 
 def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
-    """The place rules of the era a tournament was created in, decided by its creation time and nothing else: PLACE_SHARES
-    at or after cts.PLACE_SHARES_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown. Every tournament paid now
-    is under PLACE_SHARES; past tournaments are shown with their own (paid_place_shares)."""
-    return PLACE_SHARES if created_under_place_shares(created_at) else LEGACY_PLACE_SHARES
+    """The place shares a tournament is paid for as long as it is paid, decided by when it was created and nothing else:
+    PLACE_SHARES at or after cts.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM, PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE at or
+    after cts.PLACE_SHARES_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown. Past tournaments are shown with
+    their own (paid_place_shares)."""
+    if not created_under_place_shares(created_at):
+        return LEGACY_PLACE_SHARES
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    if created_at >= cts.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM:
+        return PLACE_SHARES
+    return PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE
 
 
 def _place_bonus_share(base: float, win_bonus: float, maximum: float, wins: int, affine_wins: int, rule: PlaceShareRule) -> float:

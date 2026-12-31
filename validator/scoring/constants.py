@@ -84,7 +84,15 @@ TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins
 # share, 2nd's maximum included. A win on an Affine task earns no win bonus for 2nd. A prize won by 1st changes nothing.
 # It is decided at completion and stored on the head-to-heads: rows stored before it existed hold both flags False and
 # pay as before. See validator.scoring.tournaments.pool_split.
-TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.10
+TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.15
+# The Affine task changes of the 4 January 2027 tournaments, decided by tournament (prize) or task (IFEval) creation time:
+# a tournament created at or after this pays TOURNAMENT_AFFINE_TASK_PRIZE_SHARE, one created before it (and at or after
+# PLACE_SHARES_EFFECTIVE_FROM) pays LEGACY_TOURNAMENT_AFFINE_TASK_PRIZE_SHARE; an Affine task created at or after it
+# is also scored on IFEval (validator.scoring.tasks.evaluation_dataset_type), one created before it is not, so the
+# tasks of a tournament that runs across the deploy keep one scale. WanderingWeights, 2026-12-29: 10 points for the
+# 28 December tournaments, 15 from the next.
+AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM = datetime(2027, 1, 4, tzinfo=timezone.utc)
+LEGACY_TOURNAMENT_AFFINE_TASK_PRIZE_SHARE = 0.10
 
 # Place shares of a tournament created before PLACE_SHARES_EFFECTIVE_FROM: three places are paid, 3rd with its own base
 # share, bonus (wins over rounds 1-3) and maximum. There is no Affine task prize: a win on an Affine task is a win like any

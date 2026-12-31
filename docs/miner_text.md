@@ -226,6 +226,13 @@ Generation settings:
 - On the math task the graded answer is the last `\boxed{}` in that text.
 - The same prompts are used for every model on a task.
 
+On the Affine task in round 3, your score is your Affine data score plus 0.005 × your IFEval score in points (prompt-level strict, 0-100).
+
+- The Affine data score is the score above, on the task's 500 held-out prompts.
+- The IFEval prompts are the 541 prompts of [google/IFEval](https://huggingface.co/datasets/google/IFEval). Each gets four completions in the same generation, with the same settings as above, but without the system message.
+- A completion scores 1 when it follows every instruction of its prompt, graded by lm-eval's IFEval grader (strict) on the text after its last `</think>`, and 0 otherwise. The loop rule and the time limit apply as above. The IFEval score is the mean over a prompt's four completions, then over the prompts, times 100.
+- A score is therefore between 0 and 1.5. For the crown, the per-prompt results are the 500 Affine prompts and the 541 IFEval prompts, weighted so that a gap between two models' results is the gap between their scores.
+
 ## The crown
 
 The crown rule is in [The boss and the crown](miner.md#the-boss-and-the-crown). This table says what a win is on a text task and which value the two sides are compared on.

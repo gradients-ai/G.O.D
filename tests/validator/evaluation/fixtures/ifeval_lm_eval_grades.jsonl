@@ -1,0 +1,400 @@
+{"key": 1000, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1000, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1000, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1000, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1000, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1000, "variant": 5, "strict": false, "loose": false, "instructions_strict": [true, false, true], "instructions_loose": [true, false, true]}
+{"key": 1000, "variant": 6, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1000, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1075, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1075, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1075, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1075, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1075, "variant": 4, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1075, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1075, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1075, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1129, "variant": 0, "strict": true, "loose": false, "instructions_strict": [true, true], "instructions_loose": [false, true]}
+{"key": 1129, "variant": 1, "strict": true, "loose": false, "instructions_strict": [true, true], "instructions_loose": [false, true]}
+{"key": 1129, "variant": 2, "strict": true, "loose": false, "instructions_strict": [true, true], "instructions_loose": [false, true]}
+{"key": 1129, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [false, false]}
+{"key": 1129, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1129, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1129, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1129, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 1174, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1174, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1174, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1174, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1174, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1174, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true, true], "instructions_loose": [false, true, true]}
+{"key": 1174, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1174, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1237, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1237, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1237, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1237, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1237, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1237, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1237, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1237, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1281, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 1281, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1281, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 1281, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1281, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1281, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1281, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1281, "variant": 7, "strict": false, "loose": true, "instructions_strict": [false, true], "instructions_loose": [true, true]}
+{"key": 1342, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1342, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1342, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1342, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1342, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1342, "variant": 5, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1342, "variant": 6, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1342, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 1392, "variant": 0, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1392, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1392, "variant": 2, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1392, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1392, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1392, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true, true], "instructions_loose": [false, true, true]}
+{"key": 1392, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 1392, "variant": 7, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1480, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1480, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1480, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1480, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1480, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1480, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1480, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1480, "variant": 7, "strict": false, "loose": true, "instructions_strict": [false], "instructions_loose": [true]}
+{"key": 1546, "variant": 0, "strict": false, "loose": true, "instructions_strict": [false, false], "instructions_loose": [true, true]}
+{"key": 1546, "variant": 1, "strict": false, "loose": true, "instructions_strict": [false, true], "instructions_loose": [true, true]}
+{"key": 1546, "variant": 2, "strict": false, "loose": true, "instructions_strict": [false, false], "instructions_loose": [true, true]}
+{"key": 1546, "variant": 3, "strict": false, "loose": true, "instructions_strict": [false, true], "instructions_loose": [true, true]}
+{"key": 1546, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 1546, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1546, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 1546, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 16, "variant": 0, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 16, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 16, "variant": 2, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 16, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 16, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 16, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 16, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 16, "variant": 7, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 1644, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1644, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 168, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1773, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1773, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1773, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1773, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1773, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1773, "variant": 5, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1773, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1773, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1825, "variant": 0, "strict": false, "loose": true, "instructions_strict": [false, true, true], "instructions_loose": [true, true, true]}
+{"key": 1825, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true, true, true], "instructions_loose": [true, true, true]}
+{"key": 1825, "variant": 2, "strict": false, "loose": true, "instructions_strict": [false, true, true], "instructions_loose": [true, true, true]}
+{"key": 1825, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true, true, true], "instructions_loose": [true, true, true]}
+{"key": 1825, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1825, "variant": 5, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1825, "variant": 6, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 1825, "variant": 7, "strict": false, "loose": false, "instructions_strict": [true, true, false], "instructions_loose": [true, true, false]}
+{"key": 1893, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1893, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1893, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1893, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 1893, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1893, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1893, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1893, "variant": 7, "strict": false, "loose": true, "instructions_strict": [false], "instructions_loose": [true]}
+{"key": 1939, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 1939, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2015, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2015, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2078, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2078, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2078, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2078, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2078, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2078, "variant": 5, "strict": false, "loose": true, "instructions_strict": [false], "instructions_loose": [true]}
+{"key": 2078, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2078, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2162, "variant": 0, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 2, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 5, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 6, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2162, "variant": 7, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2216, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false, true], "instructions_loose": [false, false, true]}
+{"key": 2216, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true, true, true], "instructions_loose": [true, true, true]}
+{"key": 2216, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false, true], "instructions_loose": [false, false, true]}
+{"key": 2216, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, true, true], "instructions_loose": [false, true, true]}
+{"key": 2216, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 2216, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 2216, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 2216, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, true, false], "instructions_loose": [false, true, false]}
+{"key": 2265, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2265, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2305, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2305, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2357, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2357, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2395, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2395, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2395, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2395, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2395, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 2395, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2395, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2395, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 2439, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 2439, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 2439, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 2439, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 2439, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 2439, "variant": 5, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 2439, "variant": 6, "strict": false, "loose": false, "instructions_strict": [true, false, true], "instructions_loose": [true, false, true]}
+{"key": 2439, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 2482, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2482, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2482, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2482, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2482, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2482, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2482, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2482, "variant": 7, "strict": false, "loose": true, "instructions_strict": [false], "instructions_loose": [true]}
+{"key": 2563, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2563, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2563, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2563, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2563, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2563, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2563, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2563, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2602, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2602, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2602, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2602, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2602, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2602, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2602, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2602, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 4, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 5, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 6, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2674, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2739, "variant": 0, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 2739, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 2739, "variant": 2, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 2739, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2739, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2739, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2739, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 2739, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [true, false]}
+{"key": 279, "variant": 0, "strict": false, "loose": false, "instructions_strict": [true, false, true], "instructions_loose": [true, false, true]}
+{"key": 279, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, false, true], "instructions_loose": [true, false, true]}
+{"key": 279, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false, true], "instructions_loose": [false, false, true]}
+{"key": 279, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false, true], "instructions_loose": [true, false, true]}
+{"key": 279, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false, false], "instructions_loose": [true, false, false]}
+{"key": 279, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 279, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 279, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false, true], "instructions_loose": [true, false, true]}
+{"key": 2829, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2829, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2829, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2829, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 2829, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2829, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2829, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2829, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2880, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 2925, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 30, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 30, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 30, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 30, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false, true], "instructions_loose": [true, false, true]}
+{"key": 30, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 30, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 30, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 30, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false, false], "instructions_loose": [false, false, false]}
+{"key": 3073, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3073, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3130, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3203, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 3263, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3263, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 332, "variant": 0, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 332, "variant": 1, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 332, "variant": 2, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 332, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 332, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 332, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 332, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 332, "variant": 7, "strict": false, "loose": true, "instructions_strict": [false, true], "instructions_loose": [true, true]}
+{"key": 3362, "variant": 0, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3362, "variant": 1, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3362, "variant": 2, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3362, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3362, "variant": 4, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3362, "variant": 5, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3362, "variant": 6, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3362, "variant": 7, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3409, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3409, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3409, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3409, "variant": 3, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3409, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3409, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3409, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3409, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3445, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3445, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3445, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3445, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3445, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3445, "variant": 5, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 3445, "variant": 6, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 3445, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3506, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 3506, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 3506, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 3506, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 3506, "variant": 4, "strict": false, "loose": false, "instructions_strict": [true, false], "instructions_loose": [true, false]}
+{"key": 3506, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 3506, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 3506, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3567, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3567, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 0, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3624, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3691, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 1, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 2, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 4, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 5, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 6, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 3691, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true, true], "instructions_loose": [true, true]}
+{"key": 374, "variant": 0, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 374, "variant": 1, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 374, "variant": 2, "strict": false, "loose": true, "instructions_strict": [true, false], "instructions_loose": [true, true]}
+{"key": 374, "variant": 3, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, true]}
+{"key": 374, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 374, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 374, "variant": 6, "strict": false, "loose": false, "instructions_strict": [false, true], "instructions_loose": [false, true]}
+{"key": 374, "variant": 7, "strict": false, "loose": false, "instructions_strict": [false, false], "instructions_loose": [false, false]}
+{"key": 3756, "variant": 0, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 3756, "variant": 1, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3756, "variant": 2, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3756, "variant": 3, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 3756, "variant": 4, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3756, "variant": 5, "strict": false, "loose": false, "instructions_strict": [false], "instructions_loose": [false]}
+{"key": 3756, "variant": 6, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
+{"key": 3756, "variant": 7, "strict": true, "loose": true, "instructions_strict": [true], "instructions_loose": [true]}
