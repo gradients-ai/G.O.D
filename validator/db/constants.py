@@ -364,9 +364,13 @@ QUANT_SOURCE_TOURNAMENT_ID = "source_tournament_id"
 QUANT_SOURCE_SLOT = "slot"
 QUANT_SOURCE_ROLE = "source_role"
 QUANT_SOURCE_TASK_ID = "source_task_id"
+QUANT_SOURCE_KIND = "source_kind"
 QUANT_SOURCE_MODEL_REPO = "source_model_repo"
 QUANT_SOURCE_IS_FALLBACK = "source_is_fallback"
 QUANT_SOURCE_SUPERSEDED = "superseded"
+# The Affine slots that fell back to their normal compression task (validator/tournament/seed_tasks.py)
+QUANT_AFFINE_FALLBACKS_TABLE = "quant_affine_fallbacks"
+QUANT_AFFINE_FALLBACK_REASON = "reason"
 
 
 # Boss rank comparisons: a paid contender of a tournament the boss kept, compared with the boss on average round rank

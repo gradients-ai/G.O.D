@@ -521,8 +521,16 @@ def gpu_devices() -> list[str | None]:
     return [str(index) for index in range(count)] if count else [None]
 
 
-def run_engine_shards(jobs: list[GrpoShardJob], devices: list[str | None]) -> list[GrpoShardOutput | GrpoShardFailure]:
+def run_engine_shards(
+    jobs: list[GrpoShardJob],
+    devices: list[str | None],
+    shard_module: str | None = None,
+    output_type: type[GrpoShardOutput] = GrpoShardOutput,
+) -> list[GrpoShardOutput | GrpoShardFailure]:
     """Run each job in its own engine process on its device, all at once. Results in job order.
+
+    shard_module (SHARD_MODULE when None) is the engine module each process runs and output_type what its output file is
+    read as: quant grade mode (evaluators/single_quant_grade.py) runs its own engine module with the same contract.
 
     The first engine to fail (an exit without a GrpoShardOutput) stops the others: their GPUs would only finish work
     that can no longer be used. A process that exits without writing its output, or is stopped that way, is a
@@ -537,7 +545,7 @@ def run_engine_shards(jobs: list[GrpoShardJob], devices: list[str | None]) -> li
             env = dict(os.environ)
             if device is not None:
                 env[CUDA_VISIBLE_DEVICES_ENV] = device
-            command = [sys.executable, "-m", SHARD_MODULE, str(job_path), str(outputs[index])]
+            command = [sys.executable, "-m", shard_module or SHARD_MODULE, str(job_path), str(outputs[index])]
             # Its own process group: vLLM starts an engine-core child that must go down with it.
             processes.append(subprocess.Popen(command, env=env, start_new_session=True))
 
@@ -548,7 +556,7 @@ def run_engine_shards(jobs: list[GrpoShardJob], devices: list[str | None]) -> li
                 for index, process in enumerate(processes):
                     if results[index] is not None or process.poll() is None:
                         continue
-                    results[index] = _shard_result(outputs[index], process.returncode)
+                    results[index] = _shard_result(outputs[index], process.returncode, output_type)
                     failed = failed or isinstance(results[index], GrpoShardFailure)
                 if not failed and any(result is None for result in results):
                     time.sleep(vcst.GRPO_EVAL_SHARD_POLL_SECONDS)
@@ -568,7 +576,9 @@ def _kill_process_group(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def _shard_result(output: Path, returncode: int) -> GrpoShardOutput | GrpoShardFailure:
+def _shard_result(
+    output: Path, returncode: int, output_type: type[GrpoShardOutput] = GrpoShardOutput
+) -> GrpoShardOutput | GrpoShardFailure:
     if not output.exists():
         return GrpoShardFailure(
             stage=GrpoShardStage.GENERATION,
@@ -577,7 +587,7 @@ def _shard_result(output: Path, returncode: int) -> GrpoShardOutput | GrpoShardF
         )
     text = output.read_text()
     try:
-        return GrpoShardOutput.model_validate_json(text)
+        return output_type.model_validate_json(text)
     except ValueError:
         return GrpoShardFailure.model_validate_json(text)
 

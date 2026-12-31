@@ -106,11 +106,14 @@ def test_a_quant_request_without_calibration_is_rejected():
         TrainRequestQuant(**payload)
 
 
-def test_a_calibration_request_requires_its_reference():
+def test_a_quant_request_on_loss_requires_its_calibration_reference():
+    payload = _quant_payload()
+    payload["calibration"] = {**payload["calibration"], "reference": None}
     with pytest.raises(ValidationError, match="reference"):
-        QuantCalibrationRequest(examples_url="u", eval_set_fingerprint="f", n_examples=1)
+        TrainRequestQuant(**payload)
+    del payload["calibration"]["reference"]
     with pytest.raises(ValidationError, match="reference"):
-        QuantCalibrationRequest(examples_url="u", eval_set_fingerprint="f", n_examples=1, reference=None)
+        TrainRequestQuant(**payload)
 
 
 def test_a_calibration_reference_may_carry_none_for_a_row_with_no_scored_token():
@@ -162,3 +165,16 @@ def test_a_text_payload_is_untouched():
     request = TrainerProxyRequest.model_validate(_proxy(payload))
 
     assert isinstance(request.training_data, TrainRequestText)
+
+
+def test_an_affine_calibration_set_has_no_reference():
+    calibration_set = QuantCalibrationSet(
+        task_id="t",
+        eval_set_fingerprint="f",
+        reference_model=None,
+        reference_loss=None,
+        reference_sku=None,
+        examples=[QuantCalibrationExample(input_ids=[1, 2], labels=[-100, 2], reference_loss=None)],
+    )
+
+    assert QuantCalibrationSet.model_validate_json(calibration_set.model_dump_json()) == calibration_set

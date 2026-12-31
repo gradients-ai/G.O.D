@@ -650,6 +650,7 @@ async def _deploy_basilica_eval_repo(
     repo_to_hotkey: dict[str, str],
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None,
     reserve_deployment_id: bool,
+    max_duration_seconds: int | None = None,
 ):
     client = basilica.BasilicaClient()
     await asyncio.sleep(random.uniform(0.0, 0.25))
@@ -693,7 +694,8 @@ async def _deploy_basilica_eval_repo(
         "memory": vcst.EVAL_BASILICA_MEMORY,
         "storage": storage,
         "ttl_seconds": vcst.EVAL_BASILICA_TTL_SECONDS,
-        "timeout": vcst.EVAL_BASILICA_TIMEOUT,
+        # A longer limit for an evaluation that needs one (an Affine compression task's 4 h generation).
+        "timeout": max_duration_seconds or vcst.EVAL_BASILICA_TIMEOUT,
         "env": env,
     }
     if gpu_count and gpu_count > 0:
@@ -840,6 +842,8 @@ async def _run_single_basilica_eval_repo(
     requeue_infra_errors: bool = False,
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
     reserve_deployment_id: bool = True,
+    max_duration_seconds: int | None = None,
+    deployment_name_prefix: str | None = None,
 ) -> dict | str:
     """Run one repo eval with retries. Supports resume via existing_deployment_name."""
     eval_id = str(uuid.uuid4())
@@ -919,7 +923,7 @@ async def _run_single_basilica_eval_repo(
 
     for attempt in range(1, vcst.EVAL_BASILICA_MAX_RETRIES + 1):
         deployment = None
-        deployment_name = f"{vcst.EVAL_BASILICA_DEPLOYMENT_NAME_PREFIX}{uuid.uuid4()}"
+        deployment_name = f"{deployment_name_prefix or vcst.EVAL_BASILICA_DEPLOYMENT_NAME_PREFIX}{uuid.uuid4()}"
         cost_run_key = (
             _evaluation_cost_run_key(task_id, deployment_name)
             if task_id is not None and psql_db is not None and (gpu_count or 0) > 0
@@ -945,6 +949,7 @@ async def _run_single_basilica_eval_repo(
                 repo_to_hotkey=repo_to_hotkey,
                 deployment_id_persister=deployment_id_persister,
                 reserve_deployment_id=reserve_deployment_id,
+                max_duration_seconds=max_duration_seconds,
             )
             update_environment_logger_labels(
                 eval_logger,
@@ -1080,6 +1085,8 @@ async def run_basilica_eval_repos(
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
     reserve_deployment_id: bool = False,
     propagate_retryable: bool = True,
+    max_duration_seconds: int | None = None,
+    deployment_name_prefix: str | None = None,
 ) -> dict[str, dict | str | EvaluationRetryableError]:
     deployment_ids_by_repo = deployment_ids_by_repo or {}
 
@@ -1113,6 +1120,8 @@ async def run_basilica_eval_repos(
                 local_logging=local_logging,
                 deployment_id_persister=effective_persister,
                 reserve_deployment_id=reserve_deployment_id,
+                max_duration_seconds=max_duration_seconds,
+                deployment_name_prefix=deployment_name_prefix,
                 requeue_infra_errors=requeue_infra_errors,
             )
             for repo in repos

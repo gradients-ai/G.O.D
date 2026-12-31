@@ -417,7 +417,7 @@ changes:
   - id: affine-compression-task
     title: Affine model compression task
     summary: >-
-      One boss-round compression task in each tournament becomes an Affine task. You get Affine's maths reasoning
+      Round 3 of each compression tournament becomes an Affine task. You get Affine's maths reasoning
       model (Affine-I-9B, a text-only copy) with its maths rollouts and a set of maths questions for calibration, and
       compress it in whatever kind the tournament draws: free, fixed, mixed precision or MLX. The compressed model is
       graded on 500 held-out Affine maths questions by pass rate, the same way as the Affine GRPO task in text round
@@ -596,8 +596,8 @@ changes:
     summary: >-
       From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of
       that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the
-      crown margin. This covers the Affine GRPO task in text round 3 and the Affine compression task in the
-      compression boss round, from its first tournament. The 10 points come out of 1st place's share. For 2nd
+      crown margin. This covers the Affine GRPO task in text round 3 and the Affine compression task in
+      compression round 3, from its first tournament. The 10 points come out of 1st place's share. For 2nd
       place, every other task still adds 5 points per win. Tournaments created before 28 December are paid as
       before. Details: PR #1576 (https://github.com/gradients-ai/G.O.D/pull/1576), merging Friday 25 December.
     why: >-

@@ -46,6 +46,9 @@ from trainer.model_prep.reward_probe import row_extra_data
 BPB_REFERENCE_MODEL = "gpt2"
 # Column holding the messages of chat-format records (validator STANDARD_CHAT_MESSAGES_COLUMN).
 CHAT_MESSAGES_COLUMN = "conversations"
+# An Affine compression task's train columns (scheduler.affine_quant_dataset_type).
+GRPO_PROMPT_COLUMN = "prompt"
+ROLLOUTS_COLUMN = "rollouts"
 
 # Token-length stats are computed on a random sample and scaled to the full
 # record count; model forward passes use a smaller subset of the SAME sample.
@@ -128,15 +131,28 @@ def _extract_chat_texts(records: list[dict]) -> list[tuple[str, str]]:
     return results
 
 
+def _extract_rollout_texts(records: list[dict]) -> list[tuple[str, str]]:
+    """(prompt, completion) from GRPO rollout rows: the prompt and the first rollout's output ("" when there is none)."""
+    results = []
+    for r in records:
+        rollouts = r.get(ROLLOUTS_COLUMN)
+        first = rollouts[0] if isinstance(rollouts, list) and rollouts else None
+        completion = str(first.get("output", "")) if isinstance(first, dict) else ""
+        results.append((str(r.get(GRPO_PROMPT_COLUMN, "")), completion))
+    return results
+
+
 def text_extractor_for(task_type: TaskType, records: list[dict]) -> Callable[[list[dict]], list[tuple[str, str]]]:
     """(prompt, completion) extractor for an instruct-like task.
 
     A quant task carries instruct or chat data, so its records decide: a quant task on
-    chat data would otherwise get an empty-completion baseline.
+    chat data would otherwise get an empty-completion baseline. An Affine compression task's
+    train file is GRPO rollout rows (a prompt column, no instruct or chat column).
     """
-    is_chat = task_type == TaskType.CHATTASK or (
-        task_type in QUANT_TASK_TYPES and bool(records) and CHAT_MESSAGES_COLUMN in records[0]
-    )
+    is_quant = task_type in QUANT_TASK_TYPES and bool(records)
+    if is_quant and GRPO_PROMPT_COLUMN in records[0] and CHAT_MESSAGES_COLUMN not in records[0] and "instruct" not in records[0]:
+        return _extract_rollout_texts
+    is_chat = task_type == TaskType.CHATTASK or (is_quant and CHAT_MESSAGES_COLUMN in records[0])
     return _extract_chat_texts if is_chat else _extract_instruct_texts
 
 

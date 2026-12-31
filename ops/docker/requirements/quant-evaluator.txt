@@ -15,3 +15,12 @@ compressed-tensors==0.17.0
 humming-kernels[cu13]==0.1.16
 # core.constants loads .env files.
 python-dotenv==1.0.1
+# Grade mode (evaluators/quant_grade.py, Affine compression tasks) runs the GRPO generation and grading code, pinned as in
+# grpo-evaluator.txt: single_grpo_absolute imports peft and model_checks (tenacity), and the math answer reward function
+# (validator/tasks/rewards/math_answer.py) needs math-verify and the closure Affine pins.
+peft
+tenacity==9.0.0
+math-verify==0.9.0
+latex2sympy2_extended==1.11.0
+sympy==1.14.0
+antlr4-python3-runtime==4.13.2

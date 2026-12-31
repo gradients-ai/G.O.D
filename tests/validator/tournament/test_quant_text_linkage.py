@@ -12,7 +12,6 @@ of the neighbouring tests) and against the SQL text and the migration:
 
 import inspect
 import re
-from collections import Counter
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -31,9 +30,7 @@ import validator.db.constants as db_cst
 import validator.tournament.tournament_manager as tm
 from core.constants.environments import TrainingStartPoint
 from core.models.dataset_models import FileFormat
-from core.models.quant_models import LAUNCH_QUANT_FORMATS
 from core.models.quant_models import QuantFormat
-from core.models.quant_models import QuantMixedFormat
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
@@ -58,6 +55,7 @@ from validator.tasks.synthetics import scheduler
 from validator.tournament import chaining
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
+from validator.tournament import quant_kind_draw
 from validator.tournament import quant_sources
 from validator.tournament import seed_tasks
 from validator.tournament import task_creator
@@ -68,7 +66,6 @@ from validator.tournament.models import QUANT_SLOT_BY_SEED_ROLE
 from validator.tournament.models import QUANT_SLOT_SPECS
 from validator.tournament.models import RETIRED_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import TEXT_SEED_ROLES
-from validator.tournament.models import UNCREATED_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import ChunkScheme
 from validator.tournament.models import ContinuousSftTaskChunk
 from validator.tournament.models import Group
@@ -440,7 +437,7 @@ class TestSlotTable:
     def test_the_round_plan_follows_the_slot_table(self):
         for spec in t_cst.QUANT_ROUND_PLAN:
             slot_spec = QUANT_SLOT_SPECS[spec.slot]
-            assert (spec.task_type, spec.input_role) == (slot_spec.task_type, slot_spec.text_role)
+            assert spec.input_role == slot_spec.text_role
             assert slot_spec.quant_seed_role in QUANT_ROUND_SEED_ROLES and spec.input_role in TEXT_SEED_ROLES
         assert [spec.slot for spec in t_cst.QUANT_ROUND_PLAN] == list(ROUND_SLOTS)
 
@@ -459,67 +456,12 @@ class TestSlotTable:
             if role in QUANT_ROUND_SEED_ROLES:
                 continue
             assert slot.value == role.value
-            assert QUANT_SLOT_SPECS[slot].task_type == (
-                TaskType.QUANTFREEFORMTASK if role.value.endswith("freeform") else TaskType.QUANTFIXEDTASK
-            )
 
     def test_the_old_roles_are_kept_for_old_rows_but_not_created(self):
         old = {SeedRole.INPUT_SMALL, SeedRole.INPUT_LARGE, SeedRole.BOSS_INSTRUCT, SeedRole.BOSS_CONTINUOUS_INSTRUCT}
         assert not old & set(seed_tasks.SEED_CREATION_ORDER)
         assert {SeedRole.BOSS_CHAINED_FREEFORM, SeedRole.BOSS_CHAINED_FIXED} <= ANY_BOSS_ROUND_SEED_ROLES
         assert not {SeedRole.BOSS_CHAINED_FREEFORM, SeedRole.BOSS_CHAINED_FIXED} & BOSS_ROUND_SEED_ROLES
-
-    def test_every_fixed_slot_has_a_format_and_none_repeats_within_a_tournament(self):
-        fixed = [slot for slot, spec in QUANT_SLOT_SPECS.items() if spec.task_type == TaskType.QUANTFIXEDTASK]
-        created = [slot for slot in fixed if QUANT_SLOT_SPECS[slot].quant_seed_role not in UNCREATED_BOSS_ROUND_SEED_ROLES]
-        plain_or_mixed = set(t_cst.QUANT_FIXED_FORMAT_SLOTS) | set(t_cst.QUANT_MIXED_FORMAT_SLOTS)
-        assert sorted(plain_or_mixed) == sorted(created)
-        assert sorted(plain_or_mixed | set(t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS)) == sorted(fixed)
-        assert len(t_cst.QUANT_FIXED_FORMAT_SLOTS) + len(t_cst.QUANT_UNCREATED_FIXED_FORMAT_SLOTS) <= len(
-            LAUNCH_QUANT_FORMATS
-        )  # one pass covers a tournament
-        for index in range(200):
-            formats = [task_creator.quant_slot_format(f"t{index}", slot) for slot in fixed]
-            assert len(set(formats)) == len(fixed)
-
-    def test_round_one_is_always_mixed_and_draws_every_budget(self):
-        counts = Counter(task_creator.quant_slot_format(f"tourn_{index}", QuantSourceSlot.R1) for index in range(3000))
-        assert set(counts) == set(QuantMixedFormat)
-        for count in counts.values():
-            assert abs(count - 1000) < 100
-
-    def test_round_two_and_the_boss_round_three_task_play_one_two_bit_and_one_three_bit_format(self):
-        counts = Counter()
-        for index in range(2000):
-            tournament_id = f"tourn_{index}"
-            formats = [
-                task_creator.quant_slot_format(tournament_id, slot)
-                for slot in (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED)
-            ]
-            assert all(isinstance(quant_format, QuantFormat) for quant_format in formats)
-            assert sorted(quant_format.spec().weight_bits for quant_format in formats) == [2, 3]
-            counts.update(formats)
-        # Each slot is 2-bit half the time; a 2-bit format (four of them) is in 1/4 of tournaments, a 3-bit one (two) in 1/2.
-        for quant_format in LAUNCH_QUANT_FORMATS:
-            expected = 2000 * (1 / 2 if quant_format.spec().weight_bits == 3 else 1 / 4)
-            assert abs(counts[quant_format] - expected) < 0.1 * expected
-
-    def test_the_boss_continuous_task_is_mixed_half_the_time_on_a_budget_round_one_did_not_get(self):
-        mixed = 0
-        for index in range(2000):
-            tournament_id = f"tourn_{index}"
-            quant_format = task_creator.quant_slot_format(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
-            assert quant_format == task_creator.quant_slot_format(tournament_id, QuantSourceSlot.BOSS_CONTINUOUS_FIXED)
-            if isinstance(quant_format, QuantMixedFormat):
-                mixed += 1
-                assert quant_format != task_creator.quant_slot_format(tournament_id, QuantSourceSlot.R1)
-            else:
-                others = [
-                    task_creator.quant_slot_format(tournament_id, slot)
-                    for slot in (QuantSourceSlot.R2, QuantSourceSlot.BOSS_R3_FIXED)
-                ]
-                assert quant_format not in others
-        assert abs(mixed - 1000) < 100
 
 
 # ------------------------------------------------------------------------------------------------------ the SQL module
@@ -651,7 +593,9 @@ class TestSql:
             None,
             False,
             False,
+            "text_seed",
         )
+        assert "source_kind" in flat
         assert result.inserted is True and result.source.quant_task_id == source.quant_task_id
 
     async def test_a_slot_conflict_returns_the_existing_live_row_instead_of_succeeding_with_a_second_task(self):
@@ -1147,9 +1091,9 @@ class _ReplaceHarness:
         (task,) = self.created
         live = _source(self.qw, QuantSourceSlot.R2)
         assert live.quant_task_id == task.task_id
-        assert [
-            s.quant_task_id for s in self.qw.sources.sources if not s.superseded and s.slot == QuantSourceSlot.R2
-        ] == [task.task_id]
+        assert [s.quant_task_id for s in self.qw.sources.sources if not s.superseded and s.slot == QuantSourceSlot.R2] == [
+            task.task_id
+        ]
         assert self.qw.registered == [task.task_id]
         assert {n.hotkey for n in self.nodes[str(task.task_id)]} == {"hk1", "hk2"}
         assert len(self.nodes[str(task.task_id)]) == 2
@@ -1263,7 +1207,10 @@ class TestCompressionSeeds:
             text_task = qw.text_task(QUANT_SLOT_SPECS[slot].text_role)
             task = qw.env.tasks[seed.task_id]
             assert task.task_id != text_task.task_id and task.upstream_task_id == text_task.task_id
-            assert task.status == TaskStatus.AWAITING_UPSTREAM and task.task_type == QUANT_SLOT_SPECS[slot].task_type
+            assert (
+                task.status == TaskStatus.AWAITING_UPSTREAM
+                and task.task_type == quant_kind_draw.quant_slot_draw(QUANT_TID, slot).task_type
+            )
             source = _source(qw, slot)
             assert (source.quant_task_id, source.source_tournament_id, source.source_task_id) == (
                 task.task_id,
@@ -1292,25 +1239,24 @@ class TestCompressionSeeds:
             upstream, fmt, boss = by_task[seeds[role].task_id]
             spec = next(plan for plan in t_cst.QUANT_ROUND_PLAN if plan.slot == QUANT_SLOT_BY_SEED_ROLE[role])
             assert boss is False and upstream.task_id == qw.text_task(spec.input_role).task_id  # the miner-round budget
-            slot = QUANT_SLOT_BY_SEED_ROLE[role]
-            fixed = role in (SeedRole.QUANT_R1, SeedRole.QUANT_R2)
-            assert fmt == (task_creator.quant_slot_format(QUANT_TID, slot) if fixed else None)
+            assert fmt == quant_kind_draw.quant_slot_draw(QUANT_TID, QUANT_SLOT_BY_SEED_ROLE[role]).quant_format
         for role in (SeedRole.BOSS_R2_FREEFORM, SeedRole.BOSS_R3_FIXED):
             upstream, fmt, boss = by_task[seeds[role].task_id]
             assert boss is True
-            assert (fmt is not None) == (role == SeedRole.BOSS_R3_FIXED)
-            assert fmt is None or fmt == task_creator.quant_slot_format(QUANT_TID, QuantSourceSlot.BOSS_R3_FIXED)
+            assert fmt == quant_kind_draw.quant_slot_draw(QUANT_TID, QUANT_SLOT_BY_SEED_ROLE[role]).quant_format
         assert by_task[seeds[SeedRole.BOSS_R2_FREEFORM].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R2).task_id
         assert by_task[seeds[SeedRole.BOSS_R3_FIXED].task_id][0].task_id == qw.text_task(SeedRole.TEXT_R3).task_id
 
-    async def test_every_fixed_seed_of_a_tournament_gets_a_different_format(self, qw):
+    async def test_every_seed_takes_its_drawn_format_and_no_format_repeats_within_a_tournament(self, qw):
         seeds = await qw.create_seeds()
 
         drawn = {task.task_id: fmt for task, _upstream, fmt, _boss in qw.created}
         drawn.update({task.task_id: fmt for task, _upstream, fmt, _index, _tid in qw.continuous_calls})
-        fixed_roles = (SeedRole.QUANT_R2, SeedRole.BOSS_R3_FIXED, SeedRole.BOSS_CONTINUOUS_FIXED)
-        formats = [drawn[seeds[role].task_id] for role in fixed_roles]
-        assert None not in formats and len(set(formats)) == len(fixed_roles)
+        formats = {role: drawn[seed.task_id] for role, seed in seeds.items()}
+        for role, fmt in formats.items():
+            assert fmt == quant_kind_draw.quant_slot_draw(QUANT_TID, QUANT_SLOT_BY_SEED_ROLE[role]).quant_format
+        named = [fmt for fmt in formats.values() if fmt is not None]
+        assert named and len(set(named)) == len(named)
 
     async def test_the_continuous_seeds_take_the_chunk_index_from_the_text_tasks_chunk_record(self, qw):
         await qw.create_seeds()

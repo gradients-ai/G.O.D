@@ -99,7 +99,6 @@ async def world(monkeypatch):
 
 async def test_the_quant_round_is_four_compression_tasks():
     assert t_cst.FINAL_ROUND_QUANT_TASKS == 4
-    assert t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION == {TaskType.QUANTFREEFORMTASK: 2, TaskType.QUANTFIXEDTASK: 2}
     assert t_cst.expected_boss_round_task_count(TournamentType.QUANT) == 4
     assert not hasattr(t_cst, "CHAINED_BOSS_SLOTS")
 

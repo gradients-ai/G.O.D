@@ -921,6 +921,9 @@ async def quant_task_head_to_head(
     gate included (challenger_within_paired_allowed_loss), sets ``boss_takes``. Neither is a win for the challenger: under
     fixed_head_to_head they change only the reason of the non-win, which is banded on the scalar loss. A boss entry that is
     a scored fail or absent is the exception: the challenger wins it with or without vectors.
+
+    An Affine compression task is decided the same way on its stored 1 - pass rate values (scoring/affine_quant_ranking.py):
+    its free track on the persisted passed_bar of its own policy.
     """
     boss_hotkey = EMISSION_BURN_HOTKEY
     boss_result, challenger_result = await _pair_results(task_id, boss_hotkey, challenger_hotkey, psql_db, reads)

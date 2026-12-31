@@ -1,0 +1,103 @@
+"""The kind of every compression slot of a quant tournament: free, fixed, mixed precision or MLX.
+
+This is the one place that decides what a slot is. quant_slot_draw gives a slot's kind, named format, bit width and (free
+only) nats budget; the slot's task type follows the kind (QuantSlotDraw.task_type). Everything is seeded by the tournament
+id, so every validator, a restart, a replacement and a round task created without its seed get the same answer.
+
+The draw applies to every compression tournament and goes through QUANT_KIND_DRAW_SLOTS in order:
+
+- Kinds are drawn without replacement: the tournament's kinds (QUANT_DRAW_KINDS) are shuffled and handed out one per slot
+  until each has been used, then shuffled again for the next pass.
+- Each kind picks one of its options (named format, bit width) at random. In the first pass any option may be picked.
+  From the second pass on, an option whose width was already picked in the tournament is left out; a kind with no option
+  left is skipped for that pass. free has no width, so it may repeat.
+- A mixed-precision budget is a width of its own; whole-bit widths are shared across kinds (fixed 3-bit uses up MLX 3-bit).
+- A slot drawn free takes its nats budget from quant_nats_budget.slot_nats_budget over the slots the draw made free: one of
+  them has budget 0, the others are drawn, and a free slot never repeats the budget of another one (free_slot_budgets).
+  The first pass holds every kind, so every tournament has a free slot.
+"""
+
+import random
+
+from core.models.quant_models import QuantKind
+from validator.scoring.constants import QUANT_NATS_BUDGET_CHOICES
+from validator.tournament import constants as t_cst
+from validator.tournament.models import QuantDrawKind
+from validator.tournament.models import QuantKindOption
+from validator.tournament.models import QuantSlotDraw
+from validator.tournament.models import QuantSourceSlot
+from validator.tournament.quant_nats_budget import slot_nats_budget
+from validator.tournament.quant_nats_budget import zero_budget_slot
+
+
+def _open_options(draw_kind: QuantDrawKind, draw_pass: int, used_widths: set[str]) -> list[QuantKindOption]:
+    """The options a kind may still take: all of them in the first pass, then only widths the tournament has not used."""
+    if draw_pass == 0:
+        return list(draw_kind.options)
+    return [option for option in draw_kind.options if option.width_key is None or option.width_key not in used_widths]
+
+
+def draw_quant_kinds(
+    tournament_id: str,
+    kinds: tuple[QuantDrawKind, ...] = t_cst.QUANT_DRAW_KINDS,
+    slots: tuple[QuantSourceSlot, ...] = t_cst.QUANT_KIND_DRAW_SLOTS,
+) -> dict[QuantSourceSlot, QuantSlotDraw]:
+    """The draw of a tournament: each slot's kind, named format, bit width and, for a free slot, nats budget."""
+    if not any(option.width_key is None for draw_kind in kinds for option in draw_kind.options):
+        raise ValueError("the kind draw needs a kind with no width (free), or a later pass could run out of options")
+    picked: dict[QuantSourceSlot, tuple[QuantKind, QuantKindOption]] = {}
+    used_widths: set[str] = set()
+    pool: list[QuantDrawKind] = []
+    draw_pass = -1
+    for slot in slots:
+        while slot not in picked:
+            if not pool:
+                draw_pass += 1
+                pool = list(kinds)
+                random.Random(f"{tournament_id}:quant_kind_pass:{draw_pass}").shuffle(pool)
+            draw_kind = pool.pop(0)
+            options = _open_options(draw_kind, draw_pass, used_widths)
+            if not options:
+                continue
+            option = random.Random(f"{tournament_id}:quant_kind_option:{slot.value}").choice(options)
+            picked[slot] = (draw_kind.kind, option)
+            if option.width_key is not None:
+                used_widths.add(option.width_key)
+    budgets = free_slot_budgets(tournament_id, tuple(slot for slot in slots if picked[slot][0] == QuantKind.FREE))
+    return {
+        slot: QuantSlotDraw(
+            slot=slot,
+            kind=kind,
+            quant_format=option.quant_format,
+            bit_width=option.bit_width,
+            nats_budget=budgets.get(slot),
+        )
+        for slot, (kind, option) in picked.items()
+    }
+
+
+def free_slot_budgets(tournament_id: str, free_slots: tuple[QuantSourceSlot, ...]) -> dict[QuantSourceSlot, float]:
+    """The nats budget of each slot the draw made free: no two free slots of a tournament share a budget.
+
+    Each slot starts from quant_nats_budget.slot_nats_budget over free_slots (one slot takes 0, the others draw). The
+    slot with budget 0 keeps it. Any other slot whose draw repeats a budget already given (0 included) draws again,
+    seeded by the tournament and slot, among the budgets not yet given; with every budget given, it keeps its draw.
+    """
+    zero_slot = zero_budget_slot(tournament_id, free_slots) if free_slots else None
+    budgets: dict[QuantSourceSlot, float] = {} if zero_slot is None else {zero_slot: 0.0}
+    for slot in free_slots:
+        if slot == zero_slot:
+            continue
+        budget = slot_nats_budget(tournament_id, slot, free_slots)
+        unused = [choice for choice in QUANT_NATS_BUDGET_CHOICES if choice not in budgets.values()]
+        if budget in budgets.values() and unused:
+            budget = random.Random(f"{tournament_id}:nats_budget:{slot.value}:distinct").choice(unused)
+        budgets[slot] = budget
+    return budgets
+
+
+def quant_slot_draw(tournament_id: str, slot: QuantSourceSlot) -> QuantSlotDraw:
+    """What a slot of a quant tournament is. Only the slots in QUANT_KIND_DRAW_SLOTS have a task; any other raises."""
+    if slot not in t_cst.QUANT_KIND_DRAW_SLOTS:
+        raise ValueError(f"Compression slot {slot.value} is not in the kind draw (QUANT_KIND_DRAW_SLOTS)")
+    return draw_quant_kinds(tournament_id)[slot]

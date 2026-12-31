@@ -3,13 +3,13 @@ import sys
 from pathlib import Path
 
 import validator.evaluation.constants as vcst
-from core.models.quant_models import QuantTaskSpec
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.evaluators.quant import FixedConfigCheck
 from validator.evaluation.evaluators.quant import QuantEvaluationArgs
 from validator.evaluation.evaluators.quant import evaluate_repo
 from validator.evaluation.evaluators.quant import load_hub_config
 from validator.evaluation.evaluators.quant import load_results
+from validator.evaluation.evaluators.quant import loaded_spec
 from validator.evaluation.evaluators.quant import record_base_model_params
 from validator.evaluation.evaluators.quant import save_results
 from validator.evaluation.quant_loss import QuantEvalExample
@@ -22,16 +22,6 @@ from validator.evaluation.quant_vllm import resolved_model_config
 
 
 logger = logging.getLogger(__name__)
-
-
-def _fixed_spec(evaluation_args: QuantEvaluationArgs) -> QuantTaskSpec | None:
-    """The spec every layer must match, or None on the freeform track."""
-    spec, quant_format = evaluation_args.quant_spec, evaluation_args.quant_format
-    if quant_format is None:
-        return spec
-    if spec is not None and quant_format.spec() != spec:
-        raise ValueError(f"QUANT_FORMAT {quant_format.value} does not match QUANT_SPEC {spec.name}")
-    return quant_format.spec()
 
 
 def _calibration_examples(evaluation_args: QuantEvaluationArgs) -> list[QuantEvalExample]:
@@ -56,7 +46,7 @@ def run(evaluation_args: QuantEvaluationArgs) -> None:
         # Before any engine is built, and outside evaluate_repo: a missing patch target is an
         # evaluation error, not the miner's scored fail.
         disable_humming_stream_k()
-        spec = _fixed_spec(evaluation_args)
+        spec = loaded_spec(evaluation_args.quant_spec, evaluation_args.quant_format, evaluation_args.model_path)
         expected_kernels = expected_kernels_for(spec) if spec is not None else None
         examples = load_examples(Path(evaluation_args.dataset))
         if not examples:
