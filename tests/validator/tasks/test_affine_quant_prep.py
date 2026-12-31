@@ -6,7 +6,6 @@ import os
 import shutil
 import uuid
 from datetime import datetime
-from datetime import timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -101,11 +100,6 @@ def _patch_creation(monkeypatch, response=None, pinned_build_id=None):
     monkeypatch.setattr(scheduler, "record_affine_grpo_task_build", seams.record)
     monkeypatch.setattr(scheduler, "delete_task", seams.delete)
     monkeypatch.setattr(scheduler, "get_model_num_params", seams.params)
-    monkeypatch.setattr(
-        scheduler.tournament_sql,
-        "get_tournament_with_created_at",
-        AsyncMock(return_value=(MagicMock(), datetime(2027, 1, 4, 10, tzinfo=timezone.utc))),
-    )
     return seams
 
 
@@ -134,7 +128,7 @@ class TestCreation:
         assert record.task_id == task.task_id and record.build_id == 17
         assert get_task_gpu_requirement(task).gpu_count == 2
 
-    async def test_a_freeform_task_takes_its_tournaments_unit_and_budget(self, monkeypatch):
+    async def test_a_freeform_task_is_a_nats_task_with_its_budget(self, monkeypatch):
         _patch_creation(monkeypatch)
 
         task = await _once(scheduler.create_affine_quant_task)(
