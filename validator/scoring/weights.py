@@ -33,6 +33,7 @@ from uuid import UUID
 
 from async_substrate_interface import SubstrateInterface
 from fiber.chain import fetch_nodes
+from fiber.chain import interface
 from fiber.chain import weights
 from fiber.chain.chain_utils import query_substrate
 from fiber.chain.models import Node
@@ -215,9 +216,7 @@ def apply_quant_tournament_weights(
     scaled_quant_tournament_weight: float,
 ) -> float:
     """Pay the quant pool the way apply_tournament_weights pays text and image. Returns the undistributed weight."""
-    return _apply_pool(
-        "quant", quant_tournament_weights, hotkey_to_node_id, all_node_weights, scaled_quant_tournament_weight
-    )
+    return _apply_pool("quant", quant_tournament_weights, hotkey_to_node_id, all_node_weights, scaled_quant_tournament_weight)
 
 
 async def get_node_weights_from_tournament_audit_data(
@@ -274,8 +273,7 @@ async def get_node_weights_from_tournament_audit_data(
         + participation_total
     )
     logger.info(
-        "Scaled weights sum (scaled_text + scaled_quant + scaled_image + scaled_burn + participation): "
-        f"{scaled_weight_sum:.10f}"
+        f"Scaled weights sum (scaled_text + scaled_quant + scaled_image + scaled_burn + participation): {scaled_weight_sum:.10f}"
     )
     logger.info(f"Scaled weights sum to 1.0? {abs(scaled_weight_sum - 1.0) < 0.0001}")
 
@@ -536,6 +534,17 @@ async def _set_metagraph_weights(config: Config) -> None:
     )
 
 
+def _reconnect_substrate(config: Config, stale: SubstrateInterface) -> SubstrateInterface:
+    """Open a fresh connection and make it the one every later chain read uses (config.substrate included)."""
+    fresh = interface.get_substrate(subtensor_address=stale.url)
+    try:
+        stale.close()
+    except Exception as e:
+        logger.warning(f"Could not close the stale chain connection: {e}")
+    config.substrate = fresh
+    return fresh
+
+
 def block_has_advanced(last_seen_block: int | None, current_block: int) -> bool:
     """Every loop iteration sleeps at least one block, so a head that has not moved means a stale connection."""
     return last_seen_block is None or current_block > last_seen_block
@@ -563,8 +572,12 @@ async def set_weights_periodically(config: Config, just_once: bool = False) -> N
             logger.warning(
                 f"Chain head did not advance since the last check (block {current_block}); reconnecting to the chain..."
             )
-            substrate = SubstrateInterface(url=substrate.url)
+            substrate = _reconnect_substrate(config, substrate)
             substrate, current_block = query_substrate(substrate, "System", "Number", [], return_value=True)
+            if not block_has_advanced(last_seen_block, current_block):
+                logger.error(f"Chain head still at block {current_block} after reconnecting; trying again shortly...")
+                await asyncio.sleep(12)
+                continue
         last_seen_block = current_block
         substrate, last_updated_value = query_substrate(
             substrate, "SubtensorModule", "LastUpdate", [config.netuid], return_value=False
