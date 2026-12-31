@@ -463,9 +463,6 @@ QUANT_ROUND_TWO_ADVANCE = QUANT_ROUND_PLAN[1].advance
 QUANT_ROUND_THREE_ADVANCE = QUANT_ROUND_PLAN[2].advance
 # Pause before re-listing a round-2 quant input repo after a hub error, so a transient one can clear.
 QUANT_INPUT_LISTING_RETRY_DELAY_SECONDS = 5
-# Salts the per-round seed that breaks group-standing ties left after average rank, most-recent-round rank and summed gap.
-# Every validator derives the same seed from the round id; bump the version to reshuffle all rounds.
-R2_TIEBREAK_SEED_SALT = "quant-r2-tiebreak-v1"
 
 # The quant boss round is four compression tasks: the text boss's round-2 model, its round-3 model, and its continuous model
 # twice (BOSS_ROUND_SEED_ROLES). The quant boss trains its four entries as soon as each source model has landed (they are

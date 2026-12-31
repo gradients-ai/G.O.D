@@ -358,8 +358,21 @@ class GroupMatchStanding(BaseModel):
     summed_gap: float = 0.0
     # Matches this competitor ranked first on; in quant tournaments the tiebreak right after average rank.
     first_places: int = 0
-    # Average rank on the most recent round's task(s) within the cohort (R3 viability; not a tiebreak). 0 when not tracked.
+    # Average rank on the most recent round's task(s) within the cohort (R3 viability, and the tiebreak after summed
+    # gap). 0 when not tracked.
     recent_round_rank: float = 0.0
+    # Matches of the most recent round that were scored, and how many of them this competitor has a valid (finite) result
+    # on; a compression scored fail is not one.
+    recent_round_matches: int = 0
+    recent_round_attended: int = 0
+    # Whether any task of the most recent round has a result from anyone (the boss and non-cohort entries included).
+    recent_round_scored: bool = False
+
+    @property
+    def has_recent_result(self) -> bool:
+        """A valid result on a task of the most recent round, so it may take an advancement slot. True when nobody at all
+        has a result on that round (e.g. an eval outage), as there is then nothing to tell entries apart by."""
+        return self.recent_round_attended > 0 or not self.recent_round_scored
 
     @property
     def average_rank(self) -> float:
