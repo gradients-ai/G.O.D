@@ -612,3 +612,34 @@ async def test_a_task_that_is_not_freeform_carries_no_loss_rule(
     task = details.rounds[0].tasks[0]
     rule = (task.penalty_unit, task.knee, task.cap, task.penalty_curvature, task.budget_nats, task.cap_nats)
     assert rule == (None,) * 6 and task.penalty_curvature_nats is None
+
+
+@pytest.mark.asyncio
+async def test_a_cascade_tournament_carries_its_cascade_block_and_others_none(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    from validator.tournament.models import CascadeDetails
+    from validator.tournament.models import CascadePrize
+
+    block = CascadeDetails(week_one=True, prize=CascadePrize(emission_share=0.2))
+    with patch("validator.endpoints.tournament_analytics.cascade_details", AsyncMock(return_value=block)) as built:
+        text = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+        built.assert_not_awaited()
+        cascade = MOCK_TOURNAMENT.model_copy(update={"tournament_type": TournamentType.CASCADE})
+        mock_tournament_sql.get_tournament = AsyncMock(return_value=cascade)
+        details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+
+    assert text.cascade is None
+    assert details.cascade == block
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cascade_block_does_not_fail_the_endpoint(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    cascade = MOCK_TOURNAMENT.model_copy(update={"tournament_type": TournamentType.CASCADE})
+    mock_tournament_sql.get_tournament = AsyncMock(return_value=cascade)
+    with patch("validator.endpoints.tournament_analytics.cascade_details", AsyncMock(side_effect=RuntimeError("db"))):
+        details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+
+    assert details.cascade is None

@@ -261,7 +261,7 @@ async def _get_boss_comparisons(
 
     Reporting only: a failure here leaves the field out and never fails the endpoint.
     """
-    if tournament.tournament_type == TournamentType.ENVIRONMENT:
+    if tournament.tournament_type in (TournamentType.ENVIRONMENT, TournamentType.CASCADE):  # no round plan, no boss in rounds
         return None
     if round_data.status != RoundStatus.COMPLETED or round_data.is_final_round or len(tasks) != 1 or task_details is None:
         return None
