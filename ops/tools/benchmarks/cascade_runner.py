@@ -6,7 +6,7 @@ ops/docker/requirements/grpo-evaluator.txt, and the repo installed with --no-dep
 
     python -m ops.tools.benchmarks.cascade_runner --job job.json --out out/
 
-The job (CrownJob, written by validator/side_tournament/crown_bench.py) names each model to run (repo, pinned hub
+The job (CrownJob, written by validator/side_tournament/lium.py) names each model to run (repo, pinned hub
 revision, and the expected hash of every weight file) and each benchmark's prompts, sampling seed key and samples per
 item. For every model the runner downloads exactly those files at that revision, refuses to run when any file's hash
 differs from the job's (WeightsMismatch: LFS files by sha256, the others by their git blob sha1, as the hub lists them),
@@ -15,14 +15,17 @@ renders the prompts with the original model's tokenizer and generates with the G
 seeds and loop rule), with the samples per item of each benchmark. Nothing is graded here: the validator grades the
 outputs itself and never reads a score from the box.
 
-Output layout (what the validator collects, or an operator uploads to the content-service bucket under the job's
-results prefix, see docs/miner_cascade.md "Benchmark settings"):
+Output (what the validator collects from the node, or what an operator uploads to the content-service bucket next to
+the job file, validator/side_tournament/lium.py bucket_prefix; settings in docs/miner_cascade.md "Benchmark settings"):
 
-    out/manifest.json                 job_sha256, per model the verified file hashes, the GPUs, the vLLM version
-    out/<model index>/<benchmark>.json  the raw outputs: a validator.evaluation.code_grading.CodeGeneration (per item and
-                                        sample the answer after the reasoning, the cap/loop/time-limit flags, the seed)
-    out/DONE                          written last, once every file is there
-    out/FAILED                        instead of DONE: why the run stopped (e.g. a weights hash mismatch)
+    out/results.json   one file: job_sha256, the manifest (per model the verified file hashes, the GPUs, the vLLM version)
+                       and the raw generations, "<model index>/<benchmark>" -> a validator.evaluation.code_grading
+                       CodeGeneration (per item and sample the answer after the reasoning, the cap/loop/time-limit flags,
+                       the seed)
+    out/DONE           written last, once results.json is complete
+    out/FAILED         instead of DONE: why the run stopped (e.g. a weights hash mismatch)
+
+No access keys live here: a gated model's download reads HUGGINGFACE_TOKEN (or HF_TOKEN) from the environment.
 """
 
 import argparse
@@ -41,7 +44,7 @@ from core.models.grpo_eval_models import GrpoGenerationSettings
 
 
 JOB_VERSION = 1
-MANIFEST_FILE = "manifest.json"
+RESULTS_FILE = "results.json"
 DONE_FILE = "DONE"
 FAILED_FILE = "FAILED"
 HF_TOKEN_ENV = "HUGGINGFACE_TOKEN"
@@ -61,7 +64,7 @@ class FileHash(BaseModel):
 
 
 class JobModel(BaseModel):
-    label: str  # the validator's name for the model's vectors (crown_bench.model_label), the generation's repo
+    label: str  # the validator's name for the model's vectors (gates.model_label), the generation's repo
     repo: str
     revision: str
     files: dict[str, FileHash]  # file name -> expected hash: config.json, the safetensors and their index
@@ -98,8 +101,8 @@ def job_sha256(job: CrownJob) -> str:
 
 
 def output_name(model_index: int, benchmark: str) -> str:
-    """A model's raw outputs on a benchmark, relative to the output directory (and to the bucket's results prefix)."""
-    return f"{model_index}/{benchmark}.json"
+    """The key of a model's raw outputs on a benchmark in the results file's generations."""
+    return f"{model_index}/{benchmark}"
 
 
 def file_sha256(path: Path) -> str:
@@ -247,8 +250,8 @@ def run_job(
     stop_tokens: Callable = _stop_token_ids,
     token: str | None = None,
 ) -> dict:
-    """Generate every model's outputs into out_dir and write the manifest; raises WeightsMismatch before any generation
-    of a model whose files are not the expected ones. Returns the manifest."""
+    """Generate every model's outputs and write them, with the manifest, to out_dir/results.json; raises WeightsMismatch
+    before any generation of a model whose files are not the expected ones. Returns the results file's content."""
     from validator.evaluation.grpo_generation import chat_template_sha256
     from validator.evaluation.grpo_generation import render_prompt
 
@@ -257,10 +260,12 @@ def run_job(
     stop_token_ids = stop_tokens(job.original_model, token)
     template = chat_template_sha256(tokenizer)
     rendered = {
-        bench.name: [render_prompt(tokenizer, prompt, bench.system_prompt) for prompt in bench.prompts] for bench in job.benchmarks
+        bench.name: [render_prompt(tokenizer, prompt, bench.system_prompt) for prompt in bench.prompts]
+        for bench in job.benchmarks
     }
     deadline = time.time() + job.generation_timeout_s
     manifest = {"job_sha256": job_sha256(job), "models": [], "environment": _environment()}
+    generations: dict[str, dict] = {}
     for index, model in enumerate(job.models):
         model_dir = work_dir / f"model{index}"
         download(model, model_dir, token)
@@ -272,18 +277,18 @@ def run_job(
         )
         if len(samples) != len(requests):
             raise RuntimeError(f"{len(samples)} samples for {len(requests)} requests")
-        (out_dir / str(index)).mkdir(exist_ok=True)
         cursor = 0
         for name in model.benchmarks:
             _, rows = spans[name]
             count = rows * job.benchmark(name).samples_per_item
             generation = split_generation(job, model, name, rendered[name], samples[cursor : cursor + count], template)
             cursor += count
-            (out_dir / output_name(index, name)).write_text(generation.model_dump_json())
+            generations[output_name(index, name)] = generation.model_dump(mode="json")
         manifest["models"].append({"label": model.label, "repo": model.repo, "revision": model.revision, "files": checked})
-    (out_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=1))
+    results = {"job_sha256": manifest["job_sha256"], "manifest": manifest, "generations": generations}
+    (out_dir / RESULTS_FILE).write_text(json.dumps(results))
     (out_dir / DONE_FILE).write_text(manifest["job_sha256"])
-    return manifest
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -293,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work", type=Path, default=None, help="where the weights are downloaded (default: <out>/../work)")
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
-    for marker in (DONE_FILE, FAILED_FILE):
+    for marker in (DONE_FILE, FAILED_FILE, RESULTS_FILE):
         (args.out / marker).unlink(missing_ok=True)
     try:
         job = CrownJob.model_validate_json(args.job.read_text())

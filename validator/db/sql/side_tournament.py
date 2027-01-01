@@ -452,30 +452,6 @@ async def get_side_benchmarks(
         return out
 
 
-async def get_side_benchmarks_of_hotkey(hotkey: str, benchmark: str, psql_db: PSQLDB, limit: int = 20) -> list[dict]:
-    """hotkey's runs of benchmark in every tournament, the earliest first, at most limit. details is decoded."""
-    async with await psql_db.connection() as connection:
-        connection: Connection
-        rows = await connection.fetch(
-            f"""
-            SELECT * FROM {cst.SIDE_BENCHMARKS_TABLE}
-            WHERE hotkey = $1 AND benchmark = $2
-            ORDER BY created_at, tournament_id, round_number, run_index
-            LIMIT $3
-            """,
-            hotkey,
-            benchmark,
-            limit,
-        )
-        out = []
-        for row in rows:
-            item = dict(row)
-            if isinstance(item.get("details"), str):
-                item["details"] = json.loads(item["details"])
-            out.append(item)
-        return out
-
-
 async def update_side_submission_code_review(
     tournament_id: str, hotkey: str, status: str, reason: str | None, psql_db: PSQLDB
 ) -> None:
