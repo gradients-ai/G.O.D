@@ -103,9 +103,8 @@ class TestZeroBudgetScoring:
 
 
 class TestDraw:
-    def test_the_freeform_slots_are_the_four_created_ones(self) -> None:
+    def test_the_freeform_slots_are_the_three_created_ones(self) -> None:
         assert set(FREEFORM_BUDGET_SLOTS) == {
-            QuantSourceSlot.R1,
             QuantSourceSlot.R3,
             QuantSourceSlot.BOSS_R2_FREEFORM,
             QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM,
@@ -284,8 +283,8 @@ class TestTournamentPaths:
 class TestFablePoints:
     def test_known_draws_never_move(self) -> None:
         # Pinned: a change here moves the budget of tasks in running tournaments.
-        assert [slot_nats_budget("tourn_a", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.02, 0.0, 0.05, 0.05]
-        assert [slot_nats_budget("tourn_b", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.0, 0.02, 0.03, 0.03]
+        assert [slot_nats_budget("tourn_a", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.0, 0.05, 0.05]
+        assert [slot_nats_budget("tourn_b", slot) for slot in FREEFORM_BUDGET_SLOTS] == [0.02, 0.03, 0.0]
 
     def test_zero_budget_penalty_inside_the_cap(self) -> None:
         policy = freeform_penalty_policy(_nats_task(0.0))

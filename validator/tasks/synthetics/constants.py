@@ -120,10 +120,13 @@ NEAR_DUP_HISTORY_LOOKBACK_DAYS = 180
 MIN_NUM_REWARD_FUNCTIONS = 2
 MAX_NUM_REWARD_FUNCTIONS = 4
 
-# Affine GRPO task (create_affine_grpo_task). A build the content service has confirmed as the newest possible (its
-# checked_at) within this many hours is fresh. built_at may be older: the service rebuilds only when Affine publishes a
-# new batch or draws a newer round. The service's worker checks every hour, so 6 h is several missed runs in a row: an
-# Affine or worker outage, not one slow run.
+# Affine GRPO task (create_affine_grpo_task). When set, every task uses this content service build instead of the latest:
+# the data stays fixed while Affine publishes nothing new (frozen at build 8, affine-grpo:r000286:b104:build8, on
+# 2026-12-22 after Affine finished their 8B run). A pinned build is not checked for staleness. None uses the latest build.
+AFFINE_GRPO_PINNED_BUILD_ID: int | None = 8
+# Unpinned: a build the content service has confirmed as the newest possible (its checked_at) within this many hours is
+# fresh. built_at may be older: the service rebuilds only when Affine publishes a new batch or draws a newer round. The
+# service's worker checks every hour, so 6 h is several missed runs in a row: an Affine or worker outage, not one slow run.
 AFFINE_GRPO_MAX_CHECK_AGE_HOURS = 6
 # A build checked longer ago is stale but still used, with an alert, up to this age: an Affine outage keeps the last
 # good build served, and its train file and test pool still exclude each other, so a stale build is a valid task. Past
@@ -132,11 +135,14 @@ AFFINE_GRPO_MAX_STALE_DAYS = 14
 # A refused build is retried every cycle; its hold alert is repeated at most this often, per build: often enough that a
 # round held overnight is not forgotten, rarely enough that a long Affine outage does not flood the channel.
 AFFINE_GRPO_HOLD_ALERT_INTERVAL_HOURS = 6
-# Tasks created from one build that may fail prep before the build is refused. A task cannot be redrawn: its replacement
-# is the same build again, so a failure that is a property of the build would otherwise re-create the identical task
-# forever. Two allows one replacement after a failure that was not the build's (a prep worker dying); past it the
-# round holds with an alert until the content service has a newer build.
+# Tasks created from one build within AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS that may fail prep before the build is
+# refused. A task cannot be redrawn: its replacement is the same build again, so a failure that is a property of the
+# build would otherwise re-create the identical task forever. Two allows one replacement after a failure that was not the
+# build's (a prep worker dying); past it the round holds with an alert until a newer build or the failures age out.
 AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD = 2
+# Only failures of tasks created this recently count. Shorter than a week, so one week's failures never hold the next
+# week's round 3 when the same build is used again (a pinned build is used every week).
+AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS = 5
 # The eligible test pool must hold at least a full test sample, so every task scores the same number of prompts.
 AFFINE_GRPO_MIN_TEST_PROMPTS = GRPO_ROLLOUT_TEST_SAMPLE_ROWS
 # Prompts whose rollouts have both passing and failing rewards carry the GRPO learning signal (an all-pass or all-fail

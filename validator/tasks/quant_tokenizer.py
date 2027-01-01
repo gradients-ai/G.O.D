@@ -16,7 +16,7 @@ from transformers.utils.import_utils import is_jinja_available
 
 from core.constants.credentials import HUGGINGFACE_TOKEN
 from core.constants.quant import QUANT_MODEL_CONFIG_FILENAME
-from validator.evaluation.chat_labels import ChatTokenizer
+from validator.evaluation.axolotl_chat_labels import AxolotlChatTokenizer
 from validator.evaluation.chat_templates import HfChatTokenizer
 from validator.evaluation.chat_templates import resolve_chat_template
 from validator.tasks.datasets.fetch import DataFetchError
@@ -70,7 +70,7 @@ class HfQuantTokenizer:
     def encode(self, text: str, add_special_tokens: bool) -> list[int]:
         return self._tokenizer.encode(text, add_special_tokens=add_special_tokens)
 
-    def chat_labeller(self, chat_template: str | None) -> ChatTokenizer:
+    def chat_labeller(self, chat_template: str | None) -> AxolotlChatTokenizer:
         # Without jinja2, apply_chat_template raises NameError on every row, which tokenize_chat would
         # count as unrenderable rows: hold prep on the environment (an ImportError) instead of blaming the data.
         if not is_jinja_available():

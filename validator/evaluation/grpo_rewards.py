@@ -26,6 +26,7 @@ from pydantic import ConfigDict
 import validator.evaluation.constants as vcst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
+from validator.evaluation.evaluation_logging import EvalProgress
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.rewards.functions import supports_extra_data
 from validator.tasks.rewards.functions import validate_reward_function
@@ -284,9 +285,15 @@ def grade_in_workers(
     when a worker dies or its initializer raises (a broken pool), or when all chunks are not graded within timeout_seconds.
     On any failure the workers are killed.
     """
+    progress = EvalProgress(len(chunks), "grpo grading", vcst.EVAL_PROGRESS_LOG_SECONDS, eval_logger=logger)
     if processes <= 0:
         loaded = load_reward_functions(reward_functions, sample_rows)
-        return [row for chunk in chunks for row in grade_chunk(loaded, chunk)]
+        graded_rows = []
+        for chunk in chunks:
+            graded_rows.extend(grade_chunk(loaded, chunk))
+            progress.update()
+        progress.finish()
+        return graded_rows
     executor = ProcessPoolExecutor(
         max_workers=processes,
         mp_context=multiprocessing.get_context("spawn"),
@@ -296,7 +303,11 @@ def grade_in_workers(
     deadline = time.monotonic() + timeout_seconds
     try:
         futures = [executor.submit(_grade_chunk_in_worker, chunk) for chunk in chunks]
-        graded_chunks = [future.result(timeout=max(0.0, deadline - time.monotonic())) for future in futures]
+        graded_chunks = []
+        for future in futures:
+            graded_chunks.append(future.result(timeout=max(0.0, deadline - time.monotonic())))
+            progress.update()
+        progress.finish()
     except FutureTimeoutError:
         _stop_workers(executor)
         raise GradingFailed(f"grading {len(chunks)} chunks ran past {timeout_seconds:.0f} s; the workers were killed") from None

@@ -41,6 +41,8 @@ from validator.evaluation.common import load_tokenizer
 from validator.evaluation.common import log_memory_stats
 from validator.evaluation.common import sanitize_tokenizer_for_models
 from validator.evaluation.common import save_results_dict
+from validator.evaluation.evaluation_logging import EvalProgress
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.model_checks import check_for_lora
 from validator.evaluation.model_checks import model_is_a_finetune
 from validator.evaluation.models import EvaluationArgs
@@ -187,6 +189,9 @@ def _compute_per_example_losses(
     # Chunk CE over sequence positions so we never hold a full seq×vocab fp32 logits copy on top
     # of the 70B bf16 weights (multi-GPU evals were OOMing / fragmenting on the longest examples).
     ce_chunk_size = eval_cst.PER_EXAMPLE_LOSS_CE_CHUNK_SIZE
+    progress = EvalProgress(len(eval_dataset), "instruct per-example", eval_cst.EVAL_PROGRESS_LOG_SECONDS, "eval_loss", logger)
+    finite_sum = 0.0
+    finite_count = 0
 
     for start in range(0, len(eval_dataset), batch_size):
         batch = eval_dataset[start : start + batch_size]
@@ -229,8 +234,14 @@ def _compute_per_example_losses(
             # No supervised tokens means no comparable loss; NaN so the pairing drops it rather
             # than dividing by zero. _load_evaluation_dataset already filters these out.
             per_example = torch.where(token_counts > 0, summed / token_counts, torch.full_like(summed, float("nan")))
-            losses.extend(per_example.tolist())
+            batch_losses = per_example.tolist()
+            losses.extend(batch_losses)
             del shift_labels, per_token, supervised, summed, token_counts, per_example
+        finite = [loss for loss in batch_losses if math.isfinite(loss)]
+        finite_sum += sum(finite)
+        finite_count += len(finite)
+        progress.update(len(batch), finite_sum / finite_count if finite_count else None)
+    progress.finish(finite_sum / finite_count if finite_count else None)
 
     # No empty_cache() in this loop. Batch size is pinned to 1, so it would fire once per example -
     # roughly a thousand times per repo - and each call synchronises the device and hands blocks
@@ -256,6 +267,7 @@ def _calculate_instruct_kl_divergence(
 
     total_kl = 0.0
     total_tokens = 0
+    progress = EvalProgress(len(eval_dataset), "instruct kl", eval_cst.EVAL_PROGRESS_LOG_SECONDS, "kl", logger)
     for i in range(0, len(eval_dataset), batch_size):
         batch = eval_dataset[i : i + batch_size]
         collated = _collate_evaluation_batch(batch, tokenizer)
@@ -279,6 +291,8 @@ def _calculate_instruct_kl_divergence(
             total_tokens += int(mask.sum().item())
 
         torch.cuda.empty_cache()
+        progress.update(len(batch), total_kl / total_tokens if total_tokens else None)
+    progress.finish(total_kl / total_tokens if total_tokens else None)
 
     if total_tokens == 0:
         logger.warning("No trainable tokens found for KL divergence calculation; returning 0.0")
@@ -317,14 +331,18 @@ def evaluate_instruct_text_model(
             bf16=True,
         )
 
+        progress_callback = ProgressLoggerCallback(
+            log_interval_seconds=evaluation_config.log_interval_seconds, stage="instruct eval"
+        )
         trainer = Trainer(
             model=language_model,
             args=training_args,
             processing_class=tokenizer,
             eval_dataset=eval_dataset,
             data_collator=custom_data_collator,
-            callbacks=[ProgressLoggerCallback(log_interval_seconds=evaluation_config.log_interval_seconds)],
+            callbacks=[progress_callback],
         )
+        progress_callback.attach(trainer)
 
         eval_results = trainer.evaluate()
         return eval_results
@@ -538,7 +556,8 @@ def main():
 
     repos = [m.strip() for m in models_str.split(",") if m.strip()]
 
-    for repo in repos:
+    for index, repo in enumerate(repos, start=1):
+        log_model_start(logger, index, len(repos), repo)
         try:
             evaluation_args = EvaluationArgs(
                 dataset=dataset, original_model=original_model, dataset_type=dataset_type, file_format=file_format_str, repo=repo

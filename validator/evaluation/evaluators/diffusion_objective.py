@@ -14,7 +14,9 @@ from pathlib import Path
 import yaml
 
 from validator.evaluation.edit_masks import build_edit_mask
+from validator.evaluation.evaluation_logging import EvalProgress
 from validator.evaluation.evaluation_logging import configure_eval_logging
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.image_artifacts import atomic_json
 from validator.evaluation.image_artifacts import materialize_model
 from validator.evaluation.image_test_data import read_generation_dataset
@@ -482,6 +484,7 @@ def evaluate(config: dict, output_path: Path) -> dict:
         hidream_checkpoint = _hidream_checkpoint(work_dir) if hidream_edit else None
         hidream_caches = {}
         for index, repo in enumerate(config["models"]):
+            log_model_start(logger, index + 1, len(config["models"]), repo)
             model_dir = work_dir / f"model-{index:03d}"
             model_dir.mkdir()
             try:
@@ -521,8 +524,14 @@ def evaluate(config: dict, output_path: Path) -> dict:
                             config["repeats"],
                             config["seed"],
                         )
+                # Cases are scored inside the AI Toolkit / Musubi subprocess, so progress here is per pass (captioned,
+                # then blank); running eval_loss is the mean per-sample loss of the passes done.
+                progress = EvalProgress(2, "image eval", 0, "eval_loss", logger)
                 captioned = run(conditional, "conditional")
+                progress.update(1, math.fsum(captioned["losses"]) / len(captioned["losses"]) if captioned["losses"] else None)
                 blank = run(no_text, "no_text")
+                pass_losses = captioned["losses"] + blank["losses"]
+                progress.finish(math.fsum(pass_losses) / len(pass_losses) if pass_losses else None)
                 eval_loss = {
                     "text_guided_losses": captioned["losses"],
                     "no_text_losses": blank["losses"],

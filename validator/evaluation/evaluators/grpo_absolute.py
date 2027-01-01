@@ -54,6 +54,7 @@ from validator.evaluation.code_grading import encode_generation
 from validator.evaluation.code_grading import generation_from_output
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.errors import evaluation_error_result
+from validator.evaluation.evaluation_logging import log_model_start
 from validator.evaluation.evaluators.quant import load_results
 from validator.evaluation.evaluators.quant import record_base_model_params
 from validator.evaluation.evaluators.quant import save_results
@@ -483,7 +484,9 @@ def main() -> None:
         return grade_in_workers(dataset_type.reward_functions, sample_rows, chunks, processes)
 
     results = load_results()
-    for key, model in _targets(repos, original_model, score_base):
+    targets = _targets(repos, original_model, score_base)
+    for index, (key, model) in enumerate(targets, start=1):
+        log_model_start(logger, index, len(targets), model)
         if key in results:
             logger.info(f"Skipping {model} as it's already evaluated")
             continue

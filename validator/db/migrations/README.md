@@ -145,8 +145,11 @@ task dbup
 | `20261125170000_tournament_images.sql` | Add `tournament_images`: the trainer image built once per tournament participant and Dockerfile variant. |
 | `20261129120000_tournament_boss_head_to_heads.sql` | Create `tournament_boss_head_to_heads`. |
 | `20261207120000_quant_freeform_nats_budget.sql` | Add `quant_tasks.penalty_unit` (`ratio` or `nats`), the unit a freeform task's penalty constants are set in. |
+| `20261221120000_tournament_image_reuse.sql` | Add `tournament_images.reused_from_scope` and an index on (`source`, `variant`): a recent image built for one scope is reused by another. |
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
+| `20261221130000_tournament_image_failure_class.sql` | Add `dockerfile`, `rebuild_attempts` and `failure_class` to `tournament_images`: failed builds are classified and rebuilt from the same snapshot. |
+| `20261222120000_boss_head_to_head_affine_prize.sql` | Add `is_affine_task` and `affine_top_scorer` to `tournament_boss_head_to_heads` and allow a NULL `final_position` (the Affine task prize). |
 | `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the Cascade tournament. |
 | `20261224130000_task_nodes_answers_url.sql` | Add `answers_url` to `task_nodes`: the cleaned answers file a side tournament player's job gets. |
 | `20261224140000_side_submissions_code_review.sql` | Add `code_review` and `code_review_reason` to `side_submissions`. |

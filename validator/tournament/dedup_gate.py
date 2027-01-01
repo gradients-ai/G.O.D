@@ -224,9 +224,12 @@ async def _run_and_record_gate(
 
     unresolved_note = None
     if result.unresolved_pairs:
-        unresolved_note = "Judge returned no verdict for (skipped; manual check needed): " + ", ".join(
-            f"{a[:8]} vs {b[:8]}" for a, b in result.unresolved_pairs
+        unresolved_note = (
+            f"Judge failed on {len(result.unresolved_pairs)} of {result.pairs_judged} pairs "
+            "(no verdict; manual check needed): " + ", ".join(f"{a[:8]} vs {b[:8]}" for a, b in result.unresolved_pairs)
         )
+        if result.judge_errors:
+            unresolved_note += ". Judge error: " + " || ".join(result.judge_errors)
 
     if not result.flagged_hotkeys and not result.unresolved_pairs:
         review = TournamentDedupReview(
@@ -270,6 +273,9 @@ async def _run_and_record_gate(
             result.flagged_hotkeys,
             report_url,
             config.discord_url,
+            unresolved_pairs=result.unresolved_pairs,
+            pairs_judged=result.pairs_judged,
+            judge_errors=result.judge_errors,
         )
     return GateDecision(halt=True)
 

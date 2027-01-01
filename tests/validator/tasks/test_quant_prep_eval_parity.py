@@ -5,8 +5,8 @@ ids to the engine. So parity has three parts, checked here on a tokenizer saved 
 chat_template.jinja), fully offline:
 
 * the ids prep writes are the ids `apply_chat_template(tokenize=True)` gives on the same tokenizer;
-* the labelled tokens are exactly each assistant turn's content plus the template's turn end (chat_labels' rule, the
-  module the text eval and the miners' training share);
+* the labelled tokens follow the text eval's axolotl chat_template rule (axolotl_chat_labels): the assistant turn's
+  content plus the eos when it directly follows, never the template's last-turn decoration;
 * the JSONL prep uploads loads back through the scorer's own loader unchanged, with the same fingerprint.
 
 tests/test_transformers_pins.py holds the validator's transformers equal to the quant evaluator image's.
@@ -19,7 +19,7 @@ import pytest
 
 from core.models.dataset_models import ChatTemplateDatasetType
 from core.models.dataset_models import InstructTextDatasetType
-from validator.evaluation import chat_labels
+from validator.evaluation import axolotl_chat_labels
 from validator.evaluation.chat_labels import IGNORE_INDEX
 from validator.evaluation.quant_loss import load_examples
 from validator.evaluation.quant_loss import quant_eval_set_fingerprint
@@ -127,10 +127,10 @@ def test_the_fixture_is_saved_the_way_current_transformers_saves_a_tokenizer(mod
     assert "chat_template" not in json.loads((model_dir / "tokenizer_config.json").read_text())
 
 
-def test_prep_labels_chat_rows_with_the_shared_chat_labels_module(model_dir):
+def test_prep_labels_chat_rows_with_the_axolotl_chat_labels_module(model_dir):
     labeller = quant_tokenizer.load_quant_tokenizer(str(model_dir)).chat_labeller(CHAT_DATASET.chat_template)
 
-    assert quant_eval_set.label_chat is chat_labels.label_chat
+    assert quant_eval_set.label_conversation is axolotl_chat_labels.label_conversation
     assert isinstance(labeller, chat_templates.HfChatTokenizer)
     assert labeller.chat_template == CHAT_TEMPLATE
 
@@ -142,13 +142,12 @@ def test_prep_chat_ids_and_labels_match_transformers_on_the_same_rows(model_dir,
     for row, example in zip(CHAT_ROWS, build.examples):
         messages = row["conversations"]
         assert example.input_ids == _ids(reference_tokenizer.apply_chat_template(messages, tokenize=True))
-        # The scored text starts where the generation prompt ends, so the last turn's decoration is scored with it.
-        expected_spans = [
-            (LAST_TURN_DECORATION if index == len(messages) - 1 else "") + message["content"] + TURN_END
-            for index, message in enumerate(messages)
-            if message["role"] == "assistant"
-        ]
-        assert [reference_tokenizer.decode(run) for run in _scored_runs(example.input_ids, example.labels)] == expected_spans
+        runs = [reference_tokenizer.decode(run) for run in _scored_runs(example.input_ids, example.labels)]
+        # The last assistant turn: its content plus the eos (<|im_end|> on this fixture), never the decoration before it.
+        assert runs[-1] == messages[-1]["content"] + "<|im_end|>"
+        assert all(LAST_TURN_DECORATION not in run and "<think>" not in run for run in runs)
+        if sum(message["role"] == "assistant" for message in messages) == 1:
+            assert len(runs) == 1
 
 
 def test_prep_instruct_ids_match_transformers_on_the_same_rows(model_dir, reference_tokenizer):

@@ -10,6 +10,9 @@ from pydantic import model_validator
 
 
 QUANT_GROUP_SIZES = frozenset({32, 64, 128})
+# Bits of one stored scale (bf16) and of one packing word (int32), as the pack-quantized layout stores them.
+QUANT_SCALE_BITS = 16
+QUANT_PACK_WORD_BITS = 32
 
 
 class QuantActivationFormat(str, Enum):
@@ -47,6 +50,75 @@ class QuantFixedSpec(BaseModel):
             activation = f"A8{self.activation.value}"
         symmetry = "sym" if self.symmetric else "asym"
         return f"W{self.weight_bits}{activation}-{symmetry}-g{self.group_size}"
+
+    def stored_bits(self, out_features: int, in_features: int) -> int:
+        """Bits one [out, in] Linear weight takes in this format, as the pack-quantized layout stores it: the packed
+        weights (int32 words along the input dimension), the bf16 scales and, when asymmetric, the packed zero points
+        (int32 words along the output dimension). The unpacked-shape tensor (two int64) is not counted."""
+        groups = in_features // self.group_size
+        bits = out_features * math.ceil(in_features * self.weight_bits / QUANT_PACK_WORD_BITS) * QUANT_PACK_WORD_BITS
+        bits += out_features * groups * QUANT_SCALE_BITS
+        if not self.symmetric:
+            bits += math.ceil(out_features * self.weight_bits / QUANT_PACK_WORD_BITS) * groups * QUANT_PACK_WORD_BITS
+        return bits
+
+
+# Mixed precision: the weight bit-widths, group sizes and symmetries a layer may take, and the budgets a task is set with
+# (average stored bits per weight, see QuantMixedSpec).
+QUANT_MIXED_WEIGHT_BITS = (2, 3, 4)
+QUANT_MIXED_GROUP_SIZES = (32, 64, 128)
+QUANT_MIXED_SYMMETRIES = (True, False)
+
+
+class QuantMixedSpec(BaseModel):
+    """A fixed-track task in mixed precision: every quantised Linear layer picks its own format from layer_formats()
+    (int weights of QUANT_MIXED_WEIGHT_BITS bits, any group size of QUANT_MIXED_GROUP_SIZES, symmetric or not, bf16
+    activations), and the model's average stored bits per weight must be at most max_bits_per_weight.
+
+    The average is total stored bits (packed weights, bf16 scales and packed zero points: QuantFixedSpec.stored_bits)
+    over all quantised Linear layers, divided by their weight count (out x in). Embeddings and lm_head stay bf16 and
+    are not counted. Layers vLLM fuses (q/k/v, gate/up) must share one format.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["mixed"] = "mixed"
+    max_bits_per_weight: float = Field(gt=0)
+    weight_bits: tuple[int, ...] = QUANT_MIXED_WEIGHT_BITS
+    group_sizes: tuple[int, ...] = QUANT_MIXED_GROUP_SIZES
+    symmetric: tuple[bool, ...] = QUANT_MIXED_SYMMETRIES
+    activation: Literal[QuantActivationFormat.BF16] = QuantActivationFormat.BF16
+    scale_dtype: Literal["bfloat16"] = "bfloat16"
+    kv_cache_dtype: Literal["bfloat16"] = "bfloat16"
+    act_order: Literal[False] = False
+
+    @field_validator("group_sizes")
+    @classmethod
+    def validate_group_sizes(cls, v: tuple[int, ...]) -> tuple[int, ...]:
+        if not v or not set(v) <= QUANT_GROUP_SIZES:
+            raise ValueError(f"group_sizes must be a non-empty subset of {sorted(QUANT_GROUP_SIZES)}")
+        return v
+
+    @property
+    def name(self) -> str:
+        """Short label, e.g. mixed-3.0bpw."""
+        return f"mixed-{self.max_bits_per_weight:.1f}bpw"
+
+    def layer_formats(self) -> tuple[QuantFixedSpec, ...]:
+        """Every format a layer may take."""
+        return tuple(
+            QuantFixedSpec(weight_bits=bits, activation=self.activation, group_size=group_size, symmetric=symmetric)
+            for bits in self.weight_bits
+            for group_size in self.group_sizes
+            for symmetric in self.symmetric
+        )
+
+    def allows(self, layer_format: QuantFixedSpec) -> bool:
+        return layer_format in self.layer_formats()
+
+
+# What a fixed-track task requires: one format for every layer, or a per-layer choice under a bits budget.
+QuantTaskSpec = QuantFixedSpec | QuantMixedSpec
 
 
 class QuantEvalSku(BaseModel):
@@ -338,6 +410,35 @@ _QUANT_FORMAT_SPECS: dict[QuantFormat, QuantFixedSpec] = {
         weight_bits=2, activation=QuantActivationFormat.BF16, group_size=32, symmetric=False
     ),
 }
+
+class QuantMixedFormat(str, Enum):
+    """The mixed-precision budgets a fixed-track task is drawn with (average stored bits per weight)."""
+
+    MIXED_2_5 = "mixed-2.5bpw"
+    MIXED_3_0 = "mixed-3.0bpw"
+    MIXED_3_5 = "mixed-3.5bpw"
+
+    def spec(self) -> QuantMixedSpec:
+        return _QUANT_MIXED_FORMAT_SPECS[self]
+
+
+_QUANT_MIXED_FORMAT_SPECS: dict[QuantMixedFormat, QuantMixedSpec] = {
+    QuantMixedFormat.MIXED_2_5: QuantMixedSpec(max_bits_per_weight=2.5),
+    QuantMixedFormat.MIXED_3_0: QuantMixedSpec(max_bits_per_weight=3.0),
+    QuantMixedFormat.MIXED_3_5: QuantMixedSpec(max_bits_per_weight=3.5),
+}
+
+# Any format a fixed-track task can be set with.
+AnyQuantFormat = QuantFormat | QuantMixedFormat
+
+
+def quant_format_of(spec: QuantTaskSpec | None) -> AnyQuantFormat | None:
+    """The named format a spec is, or None (no spec, or a spec no format names)."""
+    if spec is None:
+        return None
+    formats = QuantMixedFormat if isinstance(spec, QuantMixedSpec) else QuantFormat
+    return next((quant_format for quant_format in formats if quant_format.spec() == spec), None)
+
 
 # Fixed-track formats drawn for new tasks. The other QuantFormats remain valid specs.
 LAUNCH_QUANT_FORMATS: tuple[QuantFormat, ...] = (

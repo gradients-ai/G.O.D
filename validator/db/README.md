@@ -23,7 +23,7 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 | `tournaments`, `tournament_rounds`, `tournament_participants`, `tournament_tasks` | Tournament state. |
 | `tournament_task_hotkey_trainings` | One row per (task, miner) training run. |
 | `tournament_seed_tasks` | The tasks a boss trains ahead of the round that uses them. |
-| `tournament_images` | The trainer image built once per participant and Dockerfile variant when a tournament starts, and its build state. |
+| `tournament_images` | The trainer image of each participant's code and Dockerfile variant, per tournament (or prebuild) scope, its build state, and the scope it was reused from. |
 | `quant_tournament_sources`, `quant_task_sources` | Which text tournament and text task each compression tournament and task takes its model from. |
 | `quant_sku_references` | The uncompressed reference loss per task, hotkey and evaluation GPU type. |
 | `continuous_sft_state`, `continuous_sft_task_chunks` | The position of each continuous-SFT lineage and the position each task was created with. |
@@ -32,7 +32,7 @@ Postgres access for the validator: the connection pool, the schema migrations, t
 | `side_round_results` | Per side tournament round: the start model, the winner or carried forward, the gates and each player's head-to-head against the boss. |
 | `side_final_candidates`, `side_final_verdicts`, `side_payouts` | The side tournament final: the finalist's model, its regression checks and crown (or stored benchmark scores), the verdict and champion, and the 1st and 2nd payout rows. |
 | `tournament_boss_rank_comparisons` | The rank comparison between the boss and each paid contender, written when a text or compression tournament completes with the boss keeping the crown. |
-| `tournament_boss_head_to_heads` | The head-to-heads against the boss of the miners in 2nd and 3rd place, one row per task, written when a tournament that plays the round plan completes. Each win adds a bonus to that place's share. |
+| `tournament_boss_head_to_heads` | The head-to-heads against the boss of the miners in 2nd and 3rd place, one row per task, written when a tournament that plays the round plan completes. Each win adds a bonus to that place's share. `is_affine_task` marks a row whose task is an Affine task and `affine_top_scorer` the row of the miner with the best score on it, which earns the Affine task prize on a win; the top scorer outside 2nd and 3rd has a row of its own (`final_position` NULL outside the top three). |
 | `trainers_gpus` | The GPUs each trainer reports. |
 | `transfers`, `coldkey_balances`, `balance_events` | Entry-fee transfers and balances. |
 

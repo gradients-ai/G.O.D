@@ -10,8 +10,9 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `comfy_workflows/` | Location for ComfyUI workflow templates. |
 | `basilica.py` | Basilica backend: deploys an evaluator, polls its result, retries and cleans up. |
 | `basilica_deployments.py` | Deployment health checks, deletion and the runner source a deployment starts. |
-| `chat_labels.py` | The chat labelling rule: which tokens of a conversation are scored. Standard library and pydantic only. |
-| `chat_templates.py` | Chat template resolution by name, and the tokenizer adapter for `chat_labels`. |
+| `axolotl_chat_labels.py` | Compression chat labels: a port of the axolotl `chat_template` labelling the text eval uses. Pydantic only. |
+| `chat_labels.py` | The chat labelling rule copied verbatim into the miner repos (`scripts/chat_labels.py`), and the chat role mapping. Standard library and pydantic only. |
+| `chat_templates.py` | Chat template resolution by name, and the tokenizer adapter for `chat_labels` and `axolotl_chat_labels`. |
 | `common.py` | Shared text evaluation helpers: model and tokenizer loading, parameter counts. Re-exports the eval-set fingerprint. |
 | `constants.py` | Evaluation constants: GPU SKUs, engine settings, deployment timings and container env. |
 | `dataset_configs.py` | Picks a dataset's default config name. |
@@ -22,7 +23,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `denoising_mse.py` | Shared flow-prediction cases and the L2 error for image evaluation. |
 | `docker_evaluation.py` | Remote evaluation dispatch per task type, and presigned URLs for decoded models. |
 | `errors.py` | Failure classes, `is_infra_error` and `describe_error`. Standard library only. |
-| `evaluation_logging.py` | Evaluation step logging and cleaning of relayed deployment logs. |
+| `evaluation_logging.py` | Evaluation step logging, cleaning of relayed deployment logs, and the progress lines every evaluator writes and the ops dashboard parses: `Eval progress [<stage>]: <done>/<total> (<pct>%), elapsed <s>s, ETA <s>s` (`ETA ?` when unknown) with an optional `, running <metric>=<value>`, and `Evaluating model <k>/<n>: <repo>`. Standard library only. |
 | `fingerprint.py` | The eval-set fingerprint. Standard library only. |
 | `grpo_generation.py` | GRPO absolute scoring inputs and outputs: test rows, prompt rendering, seeds, the reasoning split. No torch or vLLM. |
 | `grpo_loops.py` | The GRPO loop rule on generated token ids. Standard library and pydantic only. |

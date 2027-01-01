@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import validator.tasks.synthetics.constants as synth_cst
 from core.models.model_prep_models import AugmentationConfig
 from core.models.model_prep_models import AugmentationScope
 from core.models.model_prep_models import AugmentationType
@@ -22,6 +23,7 @@ async def test_affine_grpo_task_is_never_augmented(monkeypatch):
         )
 
     add_task = AsyncMock(side_effect=assign_task_id)
+    monkeypatch.setattr(synth_cst, "AFFINE_GRPO_PINNED_BUILD_ID", None)
     monkeypatch.setattr(scheduler, "call_content_service", AsyncMock(return_value=_response()))
     monkeypatch.setattr(scheduler, "add_task", add_task)
     monkeypatch.setattr(scheduler, "get_model_num_params", MagicMock(return_value=9_000_000_000))

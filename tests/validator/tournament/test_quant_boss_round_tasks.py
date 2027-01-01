@@ -482,12 +482,10 @@ def test_the_eval_row_seed_is_the_chunk_index_not_the_label():
 
 
 class _FakeChatTokenizer:
-    def render(self, messages: list[dict], add_generation_prompt: bool) -> str:
-        text = "\x01" + "".join(f"<{m['role']}>{m['content']}</>" for m in messages)
-        return text + ("<assistant>" if add_generation_prompt else "")
+    eos_token_id = 2
 
-    def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
-        return [ord(c) for c in text], [(i, i + 1) for i in range(len(text))]
+    def encode_chat(self, messages: list[dict], real_last_index: int | None = None) -> list[int]:
+        return [ord(c) for c in "\x01" + "".join(f"<{m['role']}>{m['content']}</>" for m in messages)]
 
 
 class _FakeTokenizer:
