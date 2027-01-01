@@ -129,7 +129,8 @@ class World:
         async def eval_sets(tid, number, _):
             return [{"question_ids": ids}]
 
-        async def run_eval(task, repo, plan, records, seed_key, ledger=None):
+        async def run_eval(task, repo, plan, records, seed_key, ledger=None, eval_key=None):
+            assert eval_key == final.SIDE_FINAL_ROUND_NUMBER
             world.ledgers.append((ledger.tournament_id, ledger.round_number, ledger.hotkey))
             hotkey = next(h for h in world.vectors if repo.endswith(h[:8]))
             world.evaluated.append(hotkey)

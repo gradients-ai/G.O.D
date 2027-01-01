@@ -210,3 +210,53 @@ async def test_field_at_most_keep_needs_no_store(store):
 async def test_empty_field_advances_nobody(store):
     cut = await _cut(n=2)
     assert cut.advanced == [] and cut.decided
+
+
+# --- the extension eval names its stage's question id key (IF rows: extra.id) ----------------------------------------------
+
+
+async def test_an_if_extension_eval_shards_if_records_by_extra_id(monkeypatch):
+    """The R1 (IF) extension's records carry the question id under extra.id: the eval must be given the extension's key, so
+    sharding reads extra.id, not the maths default extra.task_id ("planned questions are not in the test file")."""
+    import json
+
+    from validator.side_tournament import sharded_eval
+
+    key = extensions.extension_key(1, 1)
+    plan = [[f"s-{i:04d}" for i in range(5)]]
+    records = [{"prompt": f"q {qid}", "extra_data": json.dumps({"id": qid})} for qid in plan[0]]
+    calls = []
+
+    async def run_eval(task, repo, plan_, records_, seed_key, ledger=None, eval_key=None, **_):
+        shards = sharded_eval.shard_records(records_, plan_, eval_key)  # the real sharding, keyed as the caller says
+        assert [[sharded_eval.record_question_id(r, eval_key) for r in shard] for shard in shards] == plan_
+        calls.append(eval_key)  # only reached when every planned question was found (the caller swallows errors)
+        return "combined"
+
+    async def store_eval(*_):
+        return None
+
+    async def get_pool(tid, db, split=None, stage=None):
+        return [dict(question_id="x", stage="if", source_ref="side-if:v1")]
+
+    async def get_task(task_id, db):
+        return SimpleNamespace(task_id=task_id)
+
+    async def repo_name(task_id, hotkey, db):
+        return f"out-{hotkey}"
+
+    async def load_records(config, task, question_ids, stage):
+        return records
+
+    monkeypatch.setattr(side_sql, "get_side_pool", get_pool)
+    monkeypatch.setattr(extensions.task_sql, "get_task", get_task)
+    monkeypatch.setattr(extensions.task_sql, "get_expected_repo_name", repo_name)
+    monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run_eval)
+    monkeypatch.setattr(sharded_eval, "store_sharded_eval", store_eval)
+    monkeypatch.setattr(sharded_eval, "ShardLedger", lambda *a: SimpleNamespace(round_number=a[1]))
+    with pytest.raises(evals.SideEvalError):
+        sharded_eval.shard_records(records, plan)  # the default (maths) key finds none of them
+    config = SimpleNamespace(psql_db=object())
+    task_id = "00000000-0000-0000-0000-000000000001"
+    await extensions._evaluate_extension(TID, 1, key, plan, task_id, ["h1"], config, load_records)
+    assert calls == [key]

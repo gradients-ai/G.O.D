@@ -165,7 +165,13 @@ async def _evaluate_extension(
             raise evals.SideEvalError(f"{hotkey[:8]} has no output repo on the round {round_number} task")
         ledger = sharded_eval.ShardLedger(tournament_id, key, hotkey, db)
         combined = await sharded_eval.run_sharded_grpo_eval(
-            task, f"{RAYONLABS_HF_USERNAME}/{repo_name}", plan, records, seed_key=f"{tournament_id}:{key}", ledger=ledger
+            task,
+            f"{RAYONLABS_HF_USERNAME}/{repo_name}",
+            plan,
+            records,
+            seed_key=f"{tournament_id}:{key}",
+            ledger=ledger,
+            eval_key=key,  # the extension's key names its stage's question id key (IF rows: extra.id)
         )
         await sharded_eval.store_sharded_eval(tournament_id, key, hotkey, combined, db)
 

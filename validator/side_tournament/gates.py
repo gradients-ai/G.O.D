@@ -420,7 +420,14 @@ async def _evaluate(
     async def one(label: str, repo: str, revision: str) -> None:
         ledger = sharded_eval.ShardLedger(tournament_id, key, label, db)
         combined = await sharded_eval.run_sharded_grpo_eval(
-            task, repo, plan, gate_set.records, seed_key=seed_key, resolve_revision=_pinned(revision), ledger=ledger
+            task,
+            repo,
+            plan,
+            gate_set.records,
+            seed_key=seed_key,
+            resolve_revision=_pinned(revision),
+            ledger=ledger,
+            eval_key=key,  # a held-out IF gate's records carry extra.id
         )
         await sharded_eval.store_sharded_eval(tournament_id, key, label, combined, db)
 

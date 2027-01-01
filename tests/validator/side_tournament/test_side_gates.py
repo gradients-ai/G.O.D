@@ -741,3 +741,30 @@ async def test_the_final_gates_on_both_held_out_slices_and_the_benchmarks(held):
         assert run.per_benchmark[name]["split"] == "gate_final" and run.allowances[name] is not None
     maths_tasks = {t.task_id for t in held.eval_tasks if t.system_prompt == "maths system prompt"}
     assert maths_tasks == {held.round_tasks[2].task_id}
+
+
+@pytest.mark.prod_gates
+async def test_a_held_out_if_gate_eval_is_given_its_gate_key_for_extra_id_records(held, monkeypatch):
+    """The held-out IF gate's records carry extra.id: the eval must be given the gate key (eval_key) so sharding reads
+    extra.id, not the default maths key extra.task_id."""
+    store_eval = sharded_eval.run_sharded_grpo_eval
+    keys = []
+
+    async def run_eval(task, repo, plan, records, seed_key, eval_key=None, **kwargs):
+        sharded_eval.shard_records(records, plan, eval_key)  # raises when the key is missing: IF ids are under extra.id
+        keys.append(eval_key)
+        return await store_eval(task, repo, plan, records, seed_key, **kwargs)
+
+    monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run_eval)
+    key = stages.gate_eval_key(2, gates.GATE_BENCHMARK_INDEX["heldout:if"])
+    records = await held_records(held, key)
+    with pytest.raises(evals.SideEvalError):
+        sharded_eval.shard_records(records, [_split_ids("if", "gate_r2")])  # the default key finds none of them
+    run = await _until_done(held, 2, X, Y)
+    assert run.failed is None and keys == [key, key]
+
+
+async def held_records(held, key):
+    gate_set = await gates.build_heldout_gate_set(TID, 2, "heldout:if", held.config)
+    assert json.loads(gate_set.records[0]["extra_data"]).keys() >= {"id"}
+    return gate_set.records
