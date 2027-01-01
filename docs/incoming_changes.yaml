@@ -651,7 +651,7 @@ changes:
       questions. Miners bring their own answers and their own training script, and the model is cascaded between
       rounds: each round's winner is the start model of the next. To take the crown, the final model must beat the
       boss across a set of benchmark comparisons. Prize to be announced. Branch (draft):
-      https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
+      https://github.com/gradients-ai/G.O.D/tree/teambot/cascade-tournament
     why: >-
       Lets miners bring their own answers and training for instruction following, maths and code, builds one model
       across the stages, and crowns a new boss only when it is better across the benchmarks, not on one task.
@@ -666,8 +666,8 @@ changes:
       in; you need at least one, and a hash without its URL refuses the whole entry. Then add cascade to
       MINER_TOURNAMENT_TYPES and restart your miner, early: the first valid response is binding and nothing can be
       added or changed after it. Rows with an id from the stage's train file are graded and kept, right or wrong;
-      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
-      Code to test against (branch): https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
+      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/cascade-tournament/docs/miner_cascade.md
+      Code to test against (branch): https://github.com/gradients-ai/G.O.D/tree/teambot/cascade-tournament
     prs: []
     docs: []
     shipped_on: null
