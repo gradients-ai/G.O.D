@@ -1,10 +1,11 @@
 """Benchmark contamination checks of the Cascade tournament: the crown benchmarks' item text against our own question sets
 and against what a miner submits.
 
-One index (benchmark_index): word n-grams of every item of every crown benchmark whose text the validator can load
-(SCAN_BENCHMARKS through gates.GATE_LOADERS: IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro, the whole item pools, not
-only the drawn gate sets; TB2 has task ids only, no text, and is not indexed). Hashes are stable blake2b digests
-(scan._phrase_hash) kept as one sorted uint64 array, built once per process. N-grams in BOILERPLATE_MIN_DOCS or more
+One index (benchmark_index): word n-grams of every item of every crown benchmark (SCAN_BENCHMARKS: IFEval, AIME,
+BeyondAIME, LiveCodeBench, MMLU-Pro, TB2; the whole item pools, not only the drawn gate sets). Hashes are stable blake2b
+digests (scan._phrase_hash) kept as one sorted uint64 array. The repo holds them, never the text, in HASHES_PATH
+(built by ops/tools/side_tournament/benchmark_hashes.py, TB2 from a clone of its task repo); without that file the index
+is built once per process from gates.GATE_LOADERS (no TB2). N-grams in BOILERPLATE_MIN_DOCS or more
 benchmark items are prompt boilerplate ("think step by step, then finish with ...") and are not indexed. A text matches
 when it holds MIN_NGRAMS distinct indexed n-grams.
 
@@ -61,8 +62,12 @@ COMMON_MAX_DOCS = 10
 HOLD_MIN_ROWS = 10
 HOLD_MIN_REPO_FILES = 1
 HOLD_PREFIX = "benchmark scan:"
-# The crown benchmarks with item text (TB2 is task ids only).
-SCAN_BENCHMARKS = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
+# The crown benchmarks ("maths" is AIME). TB2's task instructions are in its git repo, not in a loader: its n-grams come
+# only from the hash file.
+SCAN_BENCHMARKS = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2")
+# The committed hash file of every crown benchmark's n-grams (save_index; built by
+# ops/tools/side_tournament/benchmark_hashes.py). Hashes only: no benchmark text is stored in the repo.
+HASHES_PATH: Path | None = Path(__file__).with_name("benchmark_ngrams.npz")
 # The benchmarks our IF and maths question sets are decontaminated against at the pool draw.
 POOL_BENCHMARKS: dict[stages.Stage, tuple[str, ...]] = {
     stages.Stage.IF: ("ifeval", "maths", "beyond_aime", "mmlu_pro"),
@@ -145,22 +150,53 @@ def build_index(items_by_benchmark: dict[str, Iterable]) -> BenchmarkIndex:
     return BenchmarkIndex(unique[keep], owner[first[keep]], names, counts)
 
 
+def save_index(index: BenchmarkIndex, path: str | Path) -> None:
+    """Write the index as HASHES_PATH holds it: the n-gram hashes, their owners and the benchmark names and item counts,
+    never any benchmark text."""
+    np.savez_compressed(
+        path,
+        hashes=index.hashes.astype(np.uint64),
+        owners=index.owners.astype(np.uint8),
+        names=np.array(json.dumps(list(index.names))),
+        items=np.array(json.dumps(index.items)),
+    )
+
+
+def load_index(path: str | Path, names: Collection[str] | None = None) -> BenchmarkIndex:
+    """An index written by save_index; names: keep only these benchmarks' n-grams."""
+    with np.load(path, allow_pickle=False) as data:
+        hashes, owners = data["hashes"], data["owners"]
+        stored = tuple(json.loads(str(data["names"])))
+        items = {name: int(count) for name, count in json.loads(str(data["items"])).items()}
+    if names is not None:
+        keep = np.isin(owners, [code for code, name in enumerate(stored) if name in set(names)])
+        hashes, owners = hashes[keep], owners[keep]
+        items = {name: count for name, count in items.items() if name in set(names)}
+    return BenchmarkIndex(hashes, owners, stored, items)
+
+
 _INDEX_CACHE: dict[tuple, BenchmarkIndex] = {}
 
 
 def benchmark_index(names: tuple[str, ...] = SCAN_BENCHMARKS) -> BenchmarkIndex:
-    """The index of the named benchmarks' whole item pools, built once per process. Raises when a pool cannot be loaded
-    (the caller retries: no check runs on a partial index)."""
+    """The index of the named benchmarks' whole item pools, built once per process: from the committed hash file
+    (HASHES_PATH, ops/tools/side_tournament/benchmark_hashes.py) when it is there, else from the loaders (no TB2).
+    Raises when a pool cannot be loaded (the caller retries: no check runs on a partial index)."""
     if LOADERS is None:
         from validator.side_tournament import gates
 
         loaders = gates.GATE_LOADERS
     else:
         loaders = LOADERS
-    key = (names, id(loaders))
+    from_file = HASHES_PATH is not None and Path(HASHES_PATH).is_file()
+    key = (names, str(HASHES_PATH) if from_file else id(loaders))
     if key not in _INDEX_CACHE:
-        available = tuple(name for name in names if name in loaders)
-        index = build_index({name: loaders[name]() for name in available})
+        if from_file:
+            index = load_index(HASHES_PATH, names)
+        else:
+            logger.warning(f"No benchmark hash file at {HASHES_PATH}: the index is built from the loaders, without TB2")
+            available = tuple(name for name in names if name in loaders)
+            index = build_index({name: loaders[name]() for name in available})
         logger.info(f"Benchmark contamination index: {len(index)} n-grams of {index.items}")
         _INDEX_CACHE.clear()
         _INDEX_CACHE[key] = index
@@ -191,7 +227,7 @@ def check_question_set(
         hit = index.match(text)
         if hit:
             matched[str(qid)] = hit
-            docs.update(hit)
+            docs.update(hit.keys())  # per hash, the questions holding it
     common = frozenset(h for h, count in docs.items() if count > COMMON_MAX_DOCS)
     wanted = set(POOL_BENCHMARKS.get(stage, ()))
     excluded: dict[str, dict[str, int]] = {}
