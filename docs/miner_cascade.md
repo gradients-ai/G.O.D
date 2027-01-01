@@ -464,6 +464,19 @@ The review and the checks are a floor, not the full rule.
 
 Source: [`review.py`](../validator/side_tournament/review.py), [`copy_check.py`](../validator/side_tournament/copy_check.py), [`copy_stage.py`](../validator/side_tournament/copy_stage.py).
 
+### Contamination checks
+
+The validator compares text against the crown benchmarks' items (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro, Terminal-Bench 2) by word n-grams: a text matches when it shares a run of 14 or more words with an item. The repository holds only hashes of the n-grams, never the benchmark text. Prompt boilerplate that many items share is ignored.
+
+- **Our pools.** The IF and maths question sets are checked against IFEval, AIME, BeyondAIME and MMLU-Pro. A question that overlaps one is never drawn into a pool (it stays in the public train file).
+- **Your answers rows.** A row that matches a crown benchmark is dropped, like any other dropped row. You can see the count in `rows_dropped_scan`.
+- **Your repository.** At the reveal, every text file outside `answers/` at your commit is checked the same way (parquet text columns too).
+- **Heavy matches hold you.** 10 or more matching answers rows over your files, or any matching repository file, holds you like a review hold: an operator agrees (you are out) or skips (you play). The numbers are defaults and may change.
+
+The crown has a hold of its own. If the challenger's crown benchmark scores jump over the boss's stored scores (5 points on average, or 10 on one benchmark) but the final's held-out gates, our own test splits, show no matching gain, the crown is held for an operator instead of awarded. An operator then awards it or lets the boss hold.
+
+Source: [`contamination.py`](../validator/side_tournament/contamination.py), [`final.py`](../validator/side_tournament/final.py) (`crown_mismatch`).
+
 ## Local testing
 
 `ops/examples/training/run_grpo_task.sh` runs one GRPO task through the downloader, your trainer image and the uploader ([Local testing](miner_text.md#local-testing)). It sets neither `ANSWERS_PATH` nor `SIDE_STAGE`. To test a stage, add these to its trainer `docker run`:
