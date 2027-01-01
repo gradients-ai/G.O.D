@@ -643,3 +643,31 @@ changes:
     prs: [1598, 1600]
     docs: [docs/miner.md, docs/miner_text.md]
     shipped_on: null
+
+  - id: cascade-tournament
+    title: Cascade tournament
+    summary: >-
+      A new tournament: one model is trained through three stages, instruction following, maths and code, and each
+      round's winner starts the next. You bring your own training script and your own answers data for each stage;
+      the test questions stay hidden. Prize to be announced. Branch (draft):
+      https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
+    why: >-
+      Lets miners bring their own data for instruction following, maths and code while the test questions stay
+      hidden, builds one model across the stages, and checks that a gain in one stage is not paid for in another.
+    areas: [text]
+    status: in_progress
+    date: 2027-01-18
+    miner_action: >-
+      Optional. To enter: first make your training script read the round's answers file from ANSWERS_PATH and the
+      stage (if, maths or code) from SIDE_STAGE, save full weights (adapters cannot win) and need no internet, and
+      commit it. Check each answers file with `python -m ops.tools.side_tournament.check_answers answers.json` and set
+      MINER_ANSWERS_SHA256_<STAGE> and MINER_ANSWERS_URL_<STAGE> (IF, MATHS, CODE) for every stage you want answers
+      in; you need at least one, and a hash without its URL refuses the whole entry. Then add cascade to
+      MINER_TOURNAMENT_TYPES and restart your miner, early: the first valid response is binding and nothing can be
+      added or changed after it. Rows with an id from the stage's train file are graded and kept, right or wrong;
+      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. In the first
+      edition 2nd is round 2's runner-up at 5%. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
+      Code to test against (branch): https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
+    prs: []
+    docs: []
+    shipped_on: null
