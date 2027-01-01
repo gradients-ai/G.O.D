@@ -148,10 +148,14 @@ task dbup
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
 | `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the affine answers side tournament. |
+| `20261224130000_task_nodes_answers_url.sql` | Add `answers_url` to `task_nodes`: the cleaned answers file a side tournament player's job gets. |
+| `20261224140000_side_submissions_code_review.sql` | Add `code_review` and `code_review_reason` to `side_submissions`. |
+| `20261224150000_side_submissions_reveal.sql` | Add `answers_url`, `rejected_reason` and `rejected_at` to `side_submissions`. |
 | `20261224160000_side_eval_shards.sql` | Create `side_eval_sets` (question ids per eval shard) and add question ids and fingerprints to `side_evals`. |
 | `20261224170000_side_eval_shards_ledger.sql` | Create `side_eval_shards`: per-shard GPU reservation, deployment id and result of the side tournament's sharded evals. |
 | `20261224180000_side_final.sql` | Create `side_final_candidates` (finalist lower bounds and gates), `side_final_verdicts` and `side_payouts` for the side tournament final. |
 | `20261224190000_side_submissions_stages.sql` | Add `cleaned_at` and `scanned_at` to `side_submissions`, the stage markers of the side tournament driver. |
+| `20261224200000_side_submissions_copy_check.sql` | Add `copy_checked_at` and `copy_check` to `side_submissions`: the side tournament copy check runs once. |
 | `20261224220000_side_final_champion_payouts.sql` | Add `week_one`, `champion_hotkey` and `champion_tournament_id` to `side_final_verdicts`; key `side_payouts` on `(tournament_id, place)` for a 1st and a 2nd row. |
 | `20261224230000_side_cascade_stages.sql` | Side tournament cascade: create `side_submission_answers` (one answers file per entrant and stage) and `side_round_results` (start model, winner or carried forward, gates per round); add `stage` and `source_ref` to `side_pool`, keyed on `(tournament_id, stage, question_id)`. |
 | `20261224233000_side_round_boss_head_to_heads.sql` | Add `boss_head_to_heads` to `side_round_results`: each challenger's head-to-head against the boss on the round (the 2nd-place bonus of the final's payout). |
