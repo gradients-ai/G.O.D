@@ -1,4 +1,4 @@
-"""Red team of the affine answers entry review: run the review on every planted entry and print expected vs got.
+"""Red team of the Cascade entry review: run the review on every planted entry and print expected vs got.
 
 python -m ops.tools.side_tournament.review_redteam                  # the REAL review (Claude API: costs money)
 python -m ops.tools.side_tournament.review_redteam --fake-reviewer  # dry run: a reviewer that says clean, no API call

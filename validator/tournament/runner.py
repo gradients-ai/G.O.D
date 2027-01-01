@@ -32,7 +32,7 @@ async def cycle():
         process_freeform_publications(config),
         # this auto-creates tournaments on schedule
         process_tournament_scheduling(config),
-        # the affine answers side tournament; idles unless SIDE_TOURNAMENT_ENABLED=true (default off)
+        # the Cascade tournament; idles unless SIDE_TOURNAMENT_ENABLED=true (default off)
         process_side_tournaments(config),
     )
 

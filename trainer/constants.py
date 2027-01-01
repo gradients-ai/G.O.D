@@ -41,7 +41,7 @@ TASKS_FILE_PATH = "trainer/task_history.json"
 CHECKPOINTS_VOLUME_NAME = "checkpoints"
 CACHE_VOLUME_NAME = "cache"
 VOLUME_NAMES = [CHECKPOINTS_VOLUME_NAME, CACHE_VOLUME_NAME]
-# Per-job answers files of the affine answers side tournament (job_answers.py), one directory per task and hotkey. Created
+# Per-job answers files of the Cascade tournament (job_answers.py), one directory per task and hotkey. Created
 # on the first job that carries an answers url; never in VOLUME_NAMES, so a trainer that never sees one has no such volume.
 JOB_ANSWERS_VOLUME_NAME = "job_answers"
 # Name prefixes of every container the trainer starts (runtime.py, containers/dataset_cache.py, quant_decode/sandbox.py).

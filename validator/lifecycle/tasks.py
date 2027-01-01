@@ -279,7 +279,7 @@ async def _processing_pending_tasks(config: Config):
 
 
 async def _is_side_final_task(task: AnyTypeRawTask, config: Config) -> bool:
-    """The affine answers side tournament's final task: final.py evaluates it itself (sharded, on its 2k questions), so the
+    """The Cascade tournament's final task: final.py evaluates it itself (sharded, on its 2k questions), so the
     lifecycle never seeds or runs its evaluation, and its task is SUCCESS once its training has settled."""
     return await side_sql.is_side_final_task(str(task.task_id), SIDE_FINAL_ROUND_NUMBER, config.psql_db)
 

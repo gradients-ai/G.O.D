@@ -4,7 +4,7 @@ VALIDATOR_DOCKER_IMAGE_QUANT = "gradientsio/quant-evaluator:basilica"
 VALIDATOR_DOCKER_IMAGE_DIFFUSION_TOOLKIT = "gradientsio/image-evaluator-toolkit:basilica"
 # GRPO absolute scoring (validator/evaluation/evaluators/grpo_absolute.py): vLLM generation plus the reward libraries.
 GRPO_EVALUATOR_DOCKER_IMAGE = "gradientsio/grpo-evaluator:basilica"
-# Affine answers side tournament: the JSON job of the embedding scan (ops/tools/side_tournament/scan_embed.py), which runs on
+# Cascade tournament: the JSON job of the embedding scan (ops/tools/side_tournament/scan_embed.py), which runs on
 # the GRPO evaluator image.
 SIDE_EMBED_SCAN_JOB_ENV = "SIDE_EMBED_SCAN_JOB"
 
@@ -52,7 +52,7 @@ DECODED_MODEL_URLS_ENV = "DECODED_MODEL_URLS"
 # GRPO_BASE_REFERENCE_RESULT_KEY (validator/evaluation/constants.py) next to the repos' results.
 GRPO_EVAL_SEED_KEY_ENV = "GRPO_EVAL_SEED_KEY"
 GRPO_SCORE_BASE_MODEL_ENV = "GRPO_SCORE_BASE_MODEL"
-# "1": a LoRA adapter submission is the miner's failed evaluation, never merged. Set by the dispatcher for affine answers
+# "1": a LoRA adapter submission is the miner's failed evaluation, never merged. Set by the dispatcher for Cascade
 # side tournament round tasks (OWN_PREVIOUS_ROUND), where each miner trains from its own previous output, so the task's
 # original model is not the base an adapter was trained on.
 GRPO_REQUIRE_FULL_WEIGHTS_ENV = "GRPO_REQUIRE_FULL_WEIGHTS"

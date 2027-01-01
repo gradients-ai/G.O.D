@@ -58,9 +58,7 @@ def env(monkeypatch):
         update_repo=AsyncMock(),
         responding=[],
     )
-    monkeypatch.setattr(
-        enrol, "get_tournament", AsyncMock(return_value=SimpleNamespace(tournament_type=TournamentType.AFFINE_ANSWERS))
-    )
+    monkeypatch.setattr(enrol, "get_tournament", AsyncMock(return_value=SimpleNamespace(tournament_type=TournamentType.CASCADE)))
     monkeypatch.setattr(enrol.side_sql, "get_side_submissions", AsyncMock(side_effect=lambda *a: m.committed))
     monkeypatch.setattr(enrol.side_sql, "insert_side_submission", m.insert)
     monkeypatch.setattr(enrol.side_sql, "get_side_submission_answers", AsyncMock(side_effect=lambda *a, **k: m.stored))

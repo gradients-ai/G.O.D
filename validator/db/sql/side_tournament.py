@@ -705,7 +705,7 @@ async def record_side_final_verdict(
 
 
 async def get_previous_side_champion(tournament_id: str, psql_db: PSQLDB) -> dict | None:
-    """The champion left by the latest verdict of an affine answers tournament created before this one (champion_hotkey,
+    """The champion left by the latest verdict of a Cascade tournament created before this one (champion_hotkey,
     champion_tournament_id, tournament_id of that verdict); None when there is none (week 1: no boss yet)."""
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -826,7 +826,7 @@ async def get_side_round_evaluated_at(tournament_id: str, round_number: int, psq
 
 
 async def is_side_final_task(task_id: str, final_round_number: int, psql_db: PSQLDB) -> bool:
-    """Whether the task is the final's (the given round of an affine answers tournament). The lifecycle does not evaluate
+    """Whether the task is the final's (the given round of a Cascade tournament). The lifecycle does not evaluate
     it: validator/side_tournament/final.py evaluates the final itself, sharded."""
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -840,7 +840,7 @@ async def is_side_final_task(task_id: str, final_round_number: int, psql_db: PSQ
                     JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = tt.{cst.TOURNAMENT_ID}
                     WHERE tt.{cst.TASK_ID}::TEXT = $1
                       AND tr.{cst.ROUND_NUMBER} = $2
-                      AND t.{cst.TOURNAMENT_TYPE} = 'affine_answers'
+                      AND t.{cst.TOURNAMENT_TYPE} = 'cascade'
                 )
                 """,
                 str(task_id),

@@ -1,4 +1,4 @@
-"""Draw of the question pools of an Affine answers side tournament.
+"""Draw of the question pools of a Cascade tournament.
 
 Pure and deterministic: the same candidates and seed always give the same draw. The seed is chosen by the validator after
 the miners' answers are revealed, so the draw cannot be known when answers are written.

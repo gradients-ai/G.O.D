@@ -22,7 +22,7 @@ Whose fault a failure is. The miner is charged only for properties of the submis
 - a LoRA adapter that cannot be loaded onto the original model or merged into it;
 - a submission that is not a fine-tune of the original model (model_checks.model_is_a_finetune) fails to start in the
   engine;
-- a LoRA adapter on a job that requires full weights (GrpoGenerationJob.require_full_weights: affine answers side
+- a LoRA adapter on a job that requires full weights (GrpoGenerationJob.require_full_weights: Cascade
   tournament rounds, where each miner trains from its own previous output, never the original model).
 
 Everything else is ours (evaluation_error=True): hub outages, the original model (loading it for a merge included), saving

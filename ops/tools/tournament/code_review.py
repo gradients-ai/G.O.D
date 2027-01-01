@@ -4,11 +4,11 @@ Usage:
     python -m ops.tools.tournament.code_review agree <tournament_id> <hotkey>
     python -m ops.tools.tournament.code_review skip  <tournament_id> <hotkey>
     python -m ops.tools.tournament.code_review show  <tournament_id>
-    python -m ops.tools.tournament.code_review --side agree|skip|show ...   (affine answers side tournament entrants)
+    python -m ops.tools.tournament.code_review --side agree|skip|show ...   (Cascade tournament entrants)
     python -m ops.tools.tournament.code_review --side --round <n> agree|skip|show ...   (a cascade round's stage commit)
-    python -m ops.tools.tournament.code_review check <repo> [--commit SHA] [--type affine_answers]
+    python -m ops.tools.tournament.code_review check <repo> [--commit SHA] [--type cascade]
 
-`check` runs the review on one repository with the rules of that tournament type (default affine_answers, the side
+`check` runs the review on one repository with the rules of that tournament type (default cascade, the side
 rules) and prints the verdict; it needs the LLM key and writes nothing to the database.
 
 --side --round <n> acts on the review of the commit that round's stage trains from (round 1 IF, round 2 maths, round 4
@@ -166,7 +166,7 @@ async def resolve_side(connection, tournament_id: str, hotkey: str, command: str
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Resolve a round-2 challenger code review.")
-    parser.add_argument("--side", action="store_true", help="act on affine answers side tournament entrants")
+    parser.add_argument("--side", action="store_true", help="act on Cascade tournament entrants")
     parser.add_argument(
         "--round",
         dest="round_number",
@@ -186,7 +186,7 @@ async def main() -> None:
     manual.add_argument(
         "--type",
         dest="tournament_type",
-        default=TournamentType.AFFINE_ANSWERS.value,
+        default=TournamentType.CASCADE.value,
         choices=[member.value for member in TournamentType],
     )
     args = parser.parse_args()

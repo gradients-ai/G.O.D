@@ -1,4 +1,4 @@
-"""The round task of an affine answers side tournament cascade stage (stages.py): IF, maths and code alike.
+"""The round task of a Cascade tournament stage (stages.py): IF, maths and code alike.
 
 Kept here rather than in the synthetic task scheduler: a stage task reads only the stage's frozen file set, never the
 content service's live Affine builds (create_affine_grpo_task is not used).

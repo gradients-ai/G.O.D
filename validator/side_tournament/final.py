@@ -1,4 +1,4 @@
-"""Boss, final and verdict of the affine answers side tournament (plan steps 16 and 18, decisions D4, D6 and D7).
+"""Boss, final and verdict of the Cascade tournament (plan steps 16 and 18, decisions D4, D6 and D7).
 
 run_final_step(tournament_id, finalists, config, start_model_repo) takes the round 2 placings of the cascade (stages.py: R1 IF,
 R2 maths, the final code), best first: finalists[0] is the round 2 winner of the cut (the challenger), finalists[1], when there

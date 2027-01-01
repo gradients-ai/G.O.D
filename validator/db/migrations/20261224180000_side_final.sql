@@ -1,5 +1,5 @@
 -- migrate:up
--- Final of the affine answers side tournament.
+-- Final of the Cascade tournament.
 --   side_final_candidates  one row per finalist: its 99% lower bound against the boss on the final question set, whether it
 --                          beat the boss, and (once run, only for those that did) the benchmark gates and their detail.
 --   side_final_verdicts    the verdict, once: the winner (NULL: the boss holds), its text (lower bounds and gates only).

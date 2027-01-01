@@ -153,12 +153,10 @@ def world(monkeypatch):
     w.config = config
 
     async def get_tournament(tid, db):
-        return SimpleNamespace(
-            tournament_id=tid, tournament_type=TournamentType.AFFINE_ANSWERS, status=w.status, created_at=CREATED
-        )
+        return SimpleNamespace(tournament_id=tid, tournament_type=TournamentType.CASCADE, status=w.status, created_at=CREATED)
 
     async def get_by_status(status, db):
-        return [SimpleNamespace(tournament_id=TID, tournament_type=TournamentType.AFFINE_ANSWERS)] if status == w.status else []
+        return [SimpleNamespace(tournament_id=TID, tournament_type=TournamentType.CASCADE)] if status == w.status else []
 
     async def activate(tid, db):
         w.calls.append("activate")

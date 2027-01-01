@@ -1,4 +1,4 @@
-"""Round advancement and the final gate of the affine-answers side tournament. Pure functions, no I/O.
+"""Round advancement and the final gate of the Cascade tournament. Pure functions, no I/O.
 
 Scores are accuracies (higher is better), one per-question vector per miner over the same question ids in the same order.
 validator.tournament.thresholds.compare_paired_losses is loss based: its gap is boss_loss - challenger_loss, positive when

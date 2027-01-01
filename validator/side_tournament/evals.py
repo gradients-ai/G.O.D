@@ -1,4 +1,4 @@
-"""Round and final evals of the affine answers side tournament: per-question vectors keyed by question id, shards, and the
+"""Round and final evals of the Cascade tournament: per-question vectors keyed by question id, shards, and the
 public aggregates.
 
 Scores here are accuracies, higher is better: 1 - the GRPO absolute evaluator's per-prompt loss (grpo_scoring: the loss is

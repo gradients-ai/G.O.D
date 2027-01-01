@@ -6,7 +6,7 @@ Python and shell tools for operators, grouped by domain. Run Python tools from t
 
 | Path | Purpose |
 | --- | --- |
-| `benchmarks/` | Benchmark "no worse" gates for the affine-answers final (TB2, LiveCodeBench, maths, IFEval). |
+| `benchmarks/` | Benchmark "no worse" gates for the Cascade final (TB2, LiveCodeBench, maths, IFEval). |
 | `config/` | Interactive env-file generation. |
 | `datasets/` | Dataset generation tools. |
 | `db/` | SQL snippets for inspecting task state. |

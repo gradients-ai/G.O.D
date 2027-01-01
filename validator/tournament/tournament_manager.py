@@ -1792,9 +1792,9 @@ async def process_pending_tournaments(config: Config) -> list[str]:
                             )
                             continue
 
-                        if tournament.tournament_type == TournamentType.AFFINE_ANSWERS:
+                        if tournament.tournament_type == TournamentType.CASCADE:
                             logger.info(
-                                f"Skipping affine answers tournament {tournament.tournament_id}; "
+                                f"Skipping Cascade tournament {tournament.tournament_id}; "
                                 f"it is run by the side tournament driver"
                             )
                             continue
@@ -1903,8 +1903,8 @@ async def process_pending_rounds(config: Config):
                         tournament = await get_tournament(round_data.tournament_id, config.psql_db)
                         logger.info(f"Found tournament {tournament.tournament_id} with status {tournament.status}")
 
-                        if tournament.tournament_type == TournamentType.AFFINE_ANSWERS:
-                            logger.info(f"Skipping round {round_data.round_id} of affine answers tournament")
+                        if tournament.tournament_type == TournamentType.CASCADE:
+                            logger.info(f"Skipping round {round_data.round_id} of Cascade tournament")
                             continue
 
                         if round_data.round_type == RoundType.GROUP:
@@ -2015,9 +2015,9 @@ async def process_active_tournaments(config: Config):
                             )
                             continue
 
-                        if tournament.tournament_type == TournamentType.AFFINE_ANSWERS:
+                        if tournament.tournament_type == TournamentType.CASCADE:
                             logger.info(
-                                f"Skipping affine answers tournament {tournament.tournament_id}; "
+                                f"Skipping Cascade tournament {tournament.tournament_id}; "
                                 f"it is run by the side tournament driver"
                             )
                             continue

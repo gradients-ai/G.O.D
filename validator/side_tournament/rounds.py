@@ -1,4 +1,4 @@
-"""Round tasks of the affine answers side tournament cascade: one GRPO task per round, every player on it.
+"""Round tasks of the Cascade tournament: one GRPO task per round, every player on it.
 
 The cascade (stages.py): round 1 IF, round 2 maths, the final (round 4) code. A round task is its stage's GRPO task with
 training_start_point OWN_PREVIOUS_ROUND:
@@ -161,8 +161,8 @@ async def create_side_round_task(
     stage = stages.stage_of_round(round_number)
     hours = SIDE_ROUND_HOURS if hours is None else hours
     tournament = await tournament_sql.get_tournament(tournament_id, psql_db)
-    if tournament is None or tournament.tournament_type != TournamentType.AFFINE_ANSWERS:
-        raise SideRoundError(f"{tournament_id} is not an affine answers side tournament")
+    if tournament is None or tournament.tournament_type != TournamentType.CASCADE:
+        raise SideRoundError(f"{tournament_id} is not a Cascade tournament")
     if await _round_task_id(tournament_id, round_number, psql_db) is not None:
         raise SideRoundError(f"Side round {round_number} of {tournament_id} already has its task")
     split = round_split(round_number)

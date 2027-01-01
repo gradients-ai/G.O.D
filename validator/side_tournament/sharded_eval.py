@@ -1,4 +1,4 @@
-"""Sharded GRPO absolute evals of the affine answers side tournament: the final's 2,000 questions (optionally a round's) as
+"""Sharded GRPO absolute evals of the Cascade tournament: the final's 2,000 questions (optionally a round's) as
 N eval jobs of at most 500 questions, each dispatched through the existing absolute GRPO eval
 (docker_evaluation.run_evaluation_basilica_grpo_absolute: Runpod or Basilica, 2 GPUs data parallel, the 4 h pod limit,
 k=4 and the current decoding, D9), and combined by question id (evals.combine_shards).

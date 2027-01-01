@@ -1,5 +1,5 @@
 -- migrate:up
--- Affine answers side tournament cascade (build plan C1, decisions of 2027-01-01): R1 IF, R2 maths, final code; one upfront
+-- Cascade tournament (build plan C1, decisions of 2027-01-01): R1 IF, R2 maths, final code; one upfront
 -- submission per miner (one repo, one answers file per stage); a hidden pool per stage; a round result per round.
 --
 --   side_submission_answers  one row per (entrant, stage) of a cascade entry: the stage's committed hash and url, then that

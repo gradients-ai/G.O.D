@@ -1,5 +1,5 @@
 -- migrate:up
--- Affine answers side tournament cascade (build plan C8): a benchmark run belongs to a round. side_benchmarks gains
+-- Cascade tournament (build plan C8): a benchmark run belongs to a round. side_benchmarks gains
 -- round_number (default 4: every existing row is a final's run, SIDE_FINAL_ROUND_NUMBER) and its primary key includes it,
 -- so a model's TB2 runs of a round's gate and of the final are separate rows. hotkey holds the model label of the gates
 -- ("gate:<repo>@<revision>") for gate runs.

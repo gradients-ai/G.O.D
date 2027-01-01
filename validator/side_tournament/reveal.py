@@ -1,4 +1,4 @@
-"""Reveal of the affine answers side tournament: after the deadline, fetch each committed answers file, check it against the
+"""Reveal of the Cascade tournament: after the deadline, fetch each committed answers file, check it against the
 committed sha256 and the caps, and store the raw bytes in the bucket at side/<tournament_id>/<hotkey>/raw.json.
 
 A mismatch, an oversize file or a file that is not an answers list rejects the submission with a reason (side_submissions.

@@ -1,4 +1,4 @@
-"""Enrolment and hash commit of the affine answers side tournament.
+"""Enrolment and hash commit of the Cascade tournament.
 
 Each miner answers the training repo request with its repo, commit and one answers file per stage (the cascade, stages.py:
 TrainingRepoResponse.stage_answers, stage -> sha256 and url). A response without stage_answers commits its single
@@ -102,7 +102,7 @@ async def _fetch_responding_nodes(nodes: list, config: Config) -> list[Respondin
     for i in range(0, len(nodes), batch_size):
         batch = nodes[i : i + batch_size]
         results = await asyncio.gather(
-            *[_get_miner_training_repo(node, config, TournamentType.AFFINE_ANSWERS) for node in batch], return_exceptions=True
+            *[_get_miner_training_repo(node, config, TournamentType.CASCADE) for node in batch], return_exceptions=True
         )
         for node, result in zip(batch, results):
             if isinstance(result, Exception):
@@ -134,8 +134,8 @@ async def enrol_side_tournament(
     now = now or datetime.now(timezone.utc)
     report = EnrolReport()
     tournament = await get_tournament(tournament_id, psql_db)
-    if not tournament or tournament.tournament_type != TournamentType.AFFINE_ANSWERS:
-        logger.error(f"Tournament {tournament_id} is not an affine answers side tournament")
+    if not tournament or tournament.tournament_type != TournamentType.CASCADE:
+        logger.error(f"Tournament {tournament_id} is not a Cascade tournament")
         return report
     accepting = now < deadline
 

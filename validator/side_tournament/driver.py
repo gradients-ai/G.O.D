@@ -1,4 +1,4 @@
-"""Driver of the affine answers side tournament cascade (TournamentType.AFFINE_ANSWERS): one periodic cycle advances every
+"""Driver of the Cascade tournament (TournamentType.CASCADE): one periodic cycle advances every
 active side tournament by one step. The stage is derived from the database on every call, never from memory, so a cycle can
 run every few minutes and again after a validator restart, and a step that already happened does nothing.
 
@@ -925,7 +925,7 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
     now = _utc(now or datetime.now(timezone.utc))
     db = config.psql_db
     tournament = await tournament_sql.get_tournament(tournament_id, db)
-    if tournament is None or tournament.tournament_type != TournamentType.AFFINE_ANSWERS:
+    if tournament is None or tournament.tournament_type != TournamentType.CASCADE:
         return "skipped"
     if tournament.status == TournamentStatus.PENDING:
         await tournament_sql.activate_pending_tournament(tournament_id, db)
@@ -967,7 +967,7 @@ async def run_side_tournament_cycle(config: Config) -> None:
     """One pass over every pending or active side tournament. One tournament raising does not stop the others."""
     for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE):
         for tournament in await tournament_sql.get_tournaments_with_status(status, config.psql_db):
-            if tournament.tournament_type != TournamentType.AFFINE_ANSWERS:
+            if tournament.tournament_type != TournamentType.CASCADE:
                 continue
             with LogContext(tournament_id=tournament.tournament_id):
                 try:

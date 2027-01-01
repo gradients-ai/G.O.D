@@ -1,6 +1,6 @@
 -- migrate:up
 
--- Eval sets of the affine answers side tournament and the question ids behind every stored per-question vector.
+-- Eval sets of the Cascade tournament and the question ids behind every stored per-question vector.
 --   side_eval_sets   one row per shard of a round's (or the final's) eval set: its question ids in file order, the task
 --                    whose test file they came from, and the sha256 of the whole set (every shard's ids, in shard order).
 --                    A round has one shard (its task's 500-question test file); the final has N shards of at most 500.

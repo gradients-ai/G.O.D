@@ -1,4 +1,4 @@
-"""Build the public instruction-following (IF) question set of the affine answers side tournament (cascade stage 1,
+"""Build the public instruction-following (IF) question set of the Cascade tournament (cascade stage 1,
 build plan C4).
 
 An IF question is a public base prompt plus 1-3 verifiable constraints drawn from our own templates (several phrasings per

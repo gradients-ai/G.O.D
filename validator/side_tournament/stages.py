@@ -1,4 +1,4 @@
-"""The stages of the affine answers side tournament cascade: the single description the driver, the pool, the task
+"""The stages of the Cascade tournament: the single description the driver, the pool, the task
 factory and the checks read (build plan C1, with the decisions of 2027-01-01).
 
     round 1                IF      ('if')     cut 8 -> 4

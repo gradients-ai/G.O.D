@@ -1,4 +1,4 @@
-"""Code review of every enrolled affine answers side tournament entrant, before round 1.
+"""Code review of every enrolled Cascade tournament entrant, before round 1.
 
 Runs the same challenger code review as the main tournaments (validator.infrastructure.challenger_code_review, with the
 side_rules block of its config, which lets the script read the validator-placed answers file at ANSWERS_PATH and nothing
@@ -224,7 +224,7 @@ async def review_with_answers(
     if side_answers:
         kwargs["side_answers"] = side_answers
     try:
-        verdict = await reviewer(participant, TournamentType.AFFINE_ANSWERS.value, **kwargs)
+        verdict = await reviewer(participant, TournamentType.CASCADE.value, **kwargs)
     except Exception as exc:  # noqa: BLE001 - a failed review holds that miner, never the others
         status, reason = _apply_q7("error", _failure_reason(exc, bool(participant.github_token)))
         return ReviewOutcome("error", status, reason, ["the review crashed"], [])
@@ -299,7 +299,7 @@ async def _notify(
     action = "rejected" if status == "accepted" else "held"
     lines = [
         f"{source} {action} a miner {held} ({status}). The tournament and other miners go on.",
-        f"Tournament: {tournament_id} ({TournamentType.AFFINE_ANSWERS.value})",
+        f"Tournament: {tournament_id} ({TournamentType.CASCADE.value})",
         f"Miner: {hotkey}",
     ]
     if patterns is not None:

@@ -1,4 +1,4 @@
-"""The frozen question sets of the affine answers side tournament's stages: IF, maths and code (build plan C6).
+"""The frozen question sets of the Cascade tournament's stages: IF, maths and code (build plan C6).
 
 A stage's file set (ops/tools/side_tournament/build_if_dataset.py, freeze_maths_dataset.py, build_code_dataset.py) lives
 in the bucket under stages.stage_dataset(stage).prefix: manifest.json and the files it lists, each with its sha256. The

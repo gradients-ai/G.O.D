@@ -1,4 +1,4 @@
-"""Build the public code question set of the affine answers side tournament (cascade stage 3, build plan C5).
+"""Build the public code question set of the Cascade tournament (cascade stage 3, build plan C5).
 
 Sources are public Hugging Face datasets, streamed and pinned to a revision (never downloaded whole):
 
@@ -831,7 +831,7 @@ def run_tests(code: str, tests: list[dict], cfg: BuildConfig) -> bool:
     if not tests:
         return False
     cpu = max(1, int(cfg.timeout_s + 0.999))
-    with tempfile.TemporaryDirectory(prefix="aa-code-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cascade-code-") as tmp:
         Path(tmp, "solution.py").write_text(code)
         in_path, out_path = Path(tmp, "input.txt"), Path(tmp, "output.txt")
         for test in tests:

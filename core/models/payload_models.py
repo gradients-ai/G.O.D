@@ -76,7 +76,7 @@ class TrainRequestText(TrainRequest):
         default=None,
         repr=False,
         description=(
-            "Affine answers side tournament only: a presigned url of this miner's own answers file. The trainer places it "
+            "Cascade tournament only: a presigned url of this miner's own answers file. The trainer places it "
             "in this job only, read-only at trainer.constants.JOB_ANSWERS_FILE_PATH, and names it in the ANSWERS_PATH env "
             "var. Left out of the payload when None, so every other request is unchanged; a trainer without the field "
             "ignores it (unknown fields are ignored)."
@@ -86,7 +86,7 @@ class TrainRequestText(TrainRequest):
     side_stage: str | None = Field(
         default=None,
         description=(
-            "Affine answers side tournament only: the cascade stage of this round task ('if', 'maths' or 'code', "
+            "Cascade tournament only: the cascade stage of this round task ('if', 'maths' or 'code', "
             "validator/side_tournament/stages.py). The trainer names it in the SIDE_STAGE env var of the training "
             "container (env only, never a flag). Left out of the payload when None, like answers_url."
         ),
@@ -320,9 +320,9 @@ class ModelPrepJob(TrainerJob):
     model_config = ConfigDict(protected_namespaces=())
 
 
-# MINER-FACING: the per-stage answers files of the affine answers side tournament (build plan C2).
+# MINER-FACING: the per-stage answers files of the Cascade tournament (build plan C2).
 class StageAnswers(BaseModel):
-    """One stage's answers file of an Affine answers side tournament entry (TrainingRepoResponse.stage_answers)."""
+    """One stage's answers file of a Cascade tournament entry (TrainingRepoResponse.stage_answers)."""
 
     answers_sha256: str = Field(..., description="sha256 (hex) of the stage's answers JSON the miner commits to")
     answers_url: str = Field(..., description="URL the stage's answers file is fetched from after the deadline")
@@ -336,16 +336,16 @@ class TrainingRepoResponse(BaseModel):
         default=None, description="Optional list of HuggingFace dataset repo IDs from the whitelist"
     )
     answers_sha256: str | None = Field(
-        default=None, description="Affine answers side tournament only: sha256 (hex) of the answers JSON the miner commits to"
+        default=None, description="Cascade tournament only: sha256 (hex) of the answers JSON the miner commits to"
     )
     answers_url: str | None = Field(
-        default=None, description="Affine answers side tournament only: URL the answers file is fetched from after the deadline"
+        default=None, description="Cascade tournament only: URL the answers file is fetched from after the deadline"
     )
     # MINER-FACING: optional; a response without it parses as before and its answers_sha256/answers_url are stage "if".
     stage_answers: dict[str, StageAnswers] | None = Field(
         default=None,
         description=(
-            "Affine answers side tournament only: one answers file per stage ('if', 'maths', 'code'), each with its own "
+            "Cascade tournament only: one answers file per stage ('if', 'maths', 'code'), each with its own "
             "sha256 and url. When set, answers_sha256/answers_url are ignored; when unset, they are the 'if' stage's "
             "file. A stage left out is played without answers. Left out of the response when None, so every other "
             "response is unchanged."

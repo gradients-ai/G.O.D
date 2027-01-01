@@ -1,5 +1,5 @@
 -- migrate:up
--- Affine answers side tournament final, D4 and D7 (WanderingWeights 2026-12-26).
+-- Cascade tournament final, D4 and D7 (WanderingWeights 2026-12-26).
 --   side_final_verdicts  week_one: there was no previous champion, so the boss was a baseline only and the round 3 winner won.
 --                        champion_hotkey / champion_tournament_id: the champion after this edition, the next edition's boss
 --                        (its script is that hotkey's participant row in champion_tournament_id).

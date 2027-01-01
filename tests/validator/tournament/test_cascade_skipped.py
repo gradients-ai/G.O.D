@@ -1,4 +1,4 @@
-"""TournamentType.AFFINE_ANSWERS is run by its own driver: the main tournament loops, the weights and the emission
+"""TournamentType.CASCADE is run by its own driver: the main tournament loops, the weights and the emission
 balance must ignore it."""
 
 from unittest.mock import AsyncMock
@@ -27,11 +27,11 @@ def one_pass(monkeypatch):
 
 
 def _side(status: TournamentStatus) -> TournamentData:
-    return TournamentData(tournament_id="side_1", tournament_type=TournamentType.AFFINE_ANSWERS, status=status)
+    return TournamentData(tournament_id="side_1", tournament_type=TournamentType.CASCADE, status=status)
 
 
 def test_the_type_value():
-    assert TournamentType("affine_answers") is TournamentType.AFFINE_ANSWERS
+    assert TournamentType("cascade") is TournamentType.CASCADE
 
 
 async def test_pending_loop_skips_it(monkeypatch, one_pass):
@@ -57,9 +57,7 @@ async def test_active_loop_skips_it(monkeypatch, one_pass):
 
 
 async def test_pending_rounds_loop_skips_it(monkeypatch, one_pass):
-    round_data = TournamentRoundData(
-        round_id="r1", tournament_id="side_1", round_number=1, round_type=RoundType.GROUP
-    )
+    round_data = TournamentRoundData(round_id="r1", tournament_id="side_1", round_number=1, round_type=RoundType.GROUP)
     create_tasks = AsyncMock()
     monkeypatch.setattr(tm, "get_tournament_rounds_with_status", AsyncMock(return_value=[round_data]))
     monkeypatch.setattr(tm, "get_tournament", AsyncMock(return_value=_side(TournamentStatus.ACTIVE)))
@@ -88,17 +86,17 @@ async def test_scheduling_loop_never_starts_it(monkeypatch):
         await tm.process_tournament_scheduling(AsyncMock())
 
     assert started
-    assert TournamentType.AFFINE_ANSWERS not in started
+    assert TournamentType.CASCADE not in started
 
 
 def test_emission_balance_ignores_it():
-    assert TournamentType.AFFINE_ANSWERS not in emission_balance._TYPES
-    assert TournamentType.AFFINE_ANSWERS not in emission_balance.fixed_split()
-    assert TournamentType.AFFINE_ANSWERS not in emission_balance._minimums()
+    assert TournamentType.CASCADE not in emission_balance._TYPES
+    assert TournamentType.CASCADE not in emission_balance.fixed_split()
+    assert TournamentType.CASCADE not in emission_balance._minimums()
 
     counts = {TournamentType.TEXT: 10.0, TournamentType.QUANT: 10.0, TournamentType.IMAGE: 10.0}
     base = emission_balance.compute_dynamic_base_weights(counts)
-    with_side = emission_balance.compute_dynamic_base_weights({**counts, TournamentType.AFFINE_ANSWERS: 1.0})
+    with_side = emission_balance.compute_dynamic_base_weights({**counts, TournamentType.CASCADE: 1.0})
 
     assert with_side == base
     assert set(base) == {TournamentType.TEXT, TournamentType.QUANT, TournamentType.IMAGE}
@@ -109,6 +107,4 @@ def test_weights_helpers_do_not_read_it():
     from validator.scoring import weights
 
     source = open(weights.__file__).read()
-    assert "AFFINE_ANSWERS" not in source
-
-
+    assert "CASCADE" not in source

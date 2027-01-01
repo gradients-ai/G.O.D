@@ -1,4 +1,4 @@
-"""Audit of the code question set of the affine answers side tournament: the questions a program passes without solving.
+"""Audit of the code question set of the Cascade tournament: the questions a program passes without solving.
 
 For every question of a built set (build_code_dataset.py: questions.jsonl and manifest.json) it runs cheat programs
 through the real code tests reward (validator.tasks.rewards.code_tests, the same sandbox, limits and output rule the

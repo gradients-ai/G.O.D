@@ -1,1 +1,1 @@
-"""Benchmark "no worse" gates for the affine-answers side tournament final. See README.md."""
+"""Benchmark "no worse" gates for the Cascade tournament final. See README.md."""

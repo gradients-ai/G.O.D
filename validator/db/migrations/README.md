@@ -147,7 +147,7 @@ task dbup
 | `20261207120000_quant_freeform_nats_budget.sql` | Add `quant_tasks.penalty_unit` (`ratio` or `nats`), the unit a freeform task's penalty constants are set in. |
 | `20261130120000_grpo_rollout_columns.sql` | Add `field_rollouts`, `field_sft` and `system_prompt` to `grpo_tasks`. |
 | `20261201130000_affine_grpo_task_builds.sql` | Create `affine_grpo_task_builds`. |
-| `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the affine answers side tournament. |
+| `20261224120000_side_tournament.sql` | Create `side_submissions`, `side_pool`, `side_evals` and `side_benchmarks` for the Cascade tournament. |
 | `20261224130000_task_nodes_answers_url.sql` | Add `answers_url` to `task_nodes`: the cleaned answers file a side tournament player's job gets. |
 | `20261224140000_side_submissions_code_review.sql` | Add `code_review` and `code_review_reason` to `side_submissions`. |
 | `20261224150000_side_submissions_reveal.sql` | Add `answers_url`, `rejected_reason` and `rejected_at` to `side_submissions`. |

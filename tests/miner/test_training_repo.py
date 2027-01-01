@@ -38,13 +38,13 @@ def test_stage_answers_come_from_the_per_stage_env(client: TestClient, monkeypat
     from validator.side_tournament import stages
 
     assert ANSWER_STAGES == stages.STAGE_NAMES
-    monkeypatch.setenv("MINER_TOURNAMENT_TYPES", "affine_answers")
+    monkeypatch.setenv("MINER_TOURNAMENT_TYPES", "cascade")
     for stage in ANSWER_STAGES:
         monkeypatch.delenv(f"MINER_ANSWERS_SHA256_{stage.upper()}", raising=False)
         monkeypatch.delenv(f"MINER_ANSWERS_URL_{stage.upper()}", raising=False)
-    assert "stage_answers" not in client.get("/training_repo/affine_answers").json()
+    assert "stage_answers" not in client.get("/training_repo/cascade").json()
 
     monkeypatch.setenv("MINER_ANSWERS_SHA256_CODE", "c" * 64)
     monkeypatch.setenv("MINER_ANSWERS_URL_CODE", "https://x.example/c.json")
-    body = client.get("/training_repo/affine_answers").json()
+    body = client.get("/training_repo/cascade").json()
     assert body["stage_answers"] == {"code": {"answers_sha256": "c" * 64, "answers_url": "https://x.example/c.json"}}

@@ -1,5 +1,5 @@
 -- migrate:up
--- Tables of the affine answers side tournament (tournaments.tournament_type = 'affine_answers', a VARCHAR, so no enum change).
+-- Tables of the Cascade tournament (tournaments.tournament_type = 'cascade', a VARCHAR, so no enum change).
 --   side_submissions  one row per entrant: the hash committed before the deadline, then the revealed answers file and the
 --                     row counts kept and dropped by the pool, smuggling and cleaning passes.
 --   side_pool         the question ids drawn for the tournament and the split each belongs to.

@@ -84,7 +84,7 @@ def _import_claude_sdk():
 
 
 def _system_prompt(config: dict[str, Any], tournament_type: str) -> str:
-    if tournament_type == TournamentType.AFFINE_ANSWERS.value:
+    if tournament_type == TournamentType.CASCADE.value:
         return f"{config['system_prompt']}\n\n{config['side_rules']}"
     if tournament_type != TournamentType.IMAGE.value:
         return config["system_prompt"]
@@ -98,7 +98,7 @@ def _system_prompt(config: dict[str, Any], tournament_type: str) -> str:
 
 def _user_prompt_template(config: dict[str, Any], tournament_type: str) -> str:
     """The side review runs before round 1, so it has its own wording; every other type keeps the round-2 text."""
-    if tournament_type == TournamentType.AFFINE_ANSWERS.value:
+    if tournament_type == TournamentType.CASCADE.value:
         return config["side_user_prompt_template"]
     return config["user_prompt_template"]
 
@@ -161,11 +161,11 @@ async def _run_claude(
     side_stage: str | None = None,
     side_answers: dict[str, str] | None = None,
 ) -> IntegrityVerdict:
-    """side_answers (affine answers only): file name -> content, put under ./_answers and named in the side prompt."""
+    """side_answers (Cascade only): file name -> content, put under ./_answers and named in the side prompt."""
     ClaudeAgentOptions, ResultMessage, query = _import_claude_sdk()
     config = _load_config()
     answers_files = None
-    if side_answers and tournament_type == TournamentType.AFFINE_ANSWERS.value:
+    if side_answers and tournament_type == TournamentType.CASCADE.value:
         answers_files = _write_side_answers(cwd, side_answers)
     prompt = _user_prompt_template(config, tournament_type).format(
         tournament_type=tournament_type,
@@ -291,8 +291,8 @@ async def review_challenger_code(
     side_stage: str | None = None,
     side_answers: dict[str, str] | None = None,
 ) -> IntegrityVerdict:
-    """side_stage: the affine answers cascade stage whose commit this is (named in the side prompt); None elsewhere.
-    side_answers: the affine answers profiles for ./_answers (validator.side_tournament.review); None elsewhere."""
+    """side_stage: the Cascade tournament stage whose commit this is (named in the side prompt); None elsewhere.
+    side_answers: the Cascade answers profiles for ./_answers (validator.side_tournament.review); None elsewhere."""
     if not participant.training_repo:
         raise RuntimeError("challenger has no training repository")
 

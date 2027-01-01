@@ -19,8 +19,8 @@ def test_config_selection_by_type():
     assert cr._system_prompt(CONFIG, TournamentType.TEXT.value) == base
     assert cr._system_prompt(CONFIG, TournamentType.ENVIRONMENT.value) == base
     image = cr._system_prompt(CONFIG, TournamentType.IMAGE.value)
-    assert image.startswith(base) and "Image tournament rules" in image and "Affine answers side tournament" not in image
-    side = cr._system_prompt(CONFIG, TournamentType.AFFINE_ANSWERS.value)
+    assert image.startswith(base) and "Image tournament rules" in image and "Cascade tournament" not in image
+    side = cr._system_prompt(CONFIG, TournamentType.CASCADE.value)
     assert side == f"{base}\n\n{CONFIG['side_rules']}" and "Image tournament rules" not in side
 
 
@@ -138,14 +138,14 @@ async def test_the_answers_profile_reaches_the_side_prompt_and_the_review_direct
     _fake_sdk(monkeypatch, seen)
     profile = '{"stage": "maths", "suspicious": true}'
     await cr._run_claude(
-        tmp_path, TournamentType.AFFINE_ANSWERS.value, [], side_stage=cr.SIDE_ENTRY, side_answers={"maths_profile.json": profile}
+        tmp_path, TournamentType.CASCADE.value, [], side_stage=cr.SIDE_ENTRY, side_answers={"maths_profile.json": profile}
     )
     assert (tmp_path / "_answers" / "maths_profile.json").read_text() == profile
     assert "Answers profile: ./_answers/maths_profile.json\n" in seen["prompt"]
     assert "Stage: the entry's commit" in seen["prompt"]
     assert "D8 Answers rows as a carrier" in seen["system_prompt"]
 
-    await cr._run_claude(tmp_path, TournamentType.AFFINE_ANSWERS.value, [], side_stage="if")
+    await cr._run_claude(tmp_path, TournamentType.CASCADE.value, [], side_stage="if")
     assert "Answers profile: none (no cleaned answers file reached this review)" in seen["prompt"]
 
 
@@ -170,10 +170,10 @@ async def test_run_claude_sends_the_side_rules(monkeypatch):
     monkeypatch.setattr(cr, "run_review_query", fake_review_query)
     monkeypatch.setattr(cr, "agent_env", lambda: {})
     monkeypatch.setattr(cr, "confine_to_cwd_hooks", lambda cwd: {})
-    verdict = await cr._run_claude(cr.Path("."), TournamentType.AFFINE_ANSWERS.value, [])
+    verdict = await cr._run_claude(cr.Path("."), TournamentType.CASCADE.value, [])
     assert not verdict.flagged and not verdict.needs_review
     assert "ANSWERS_PATH" in seen["system_prompt"] and seen["allowed_tools"] == ["Read", "Glob", "Grep"]
-    assert "affine_answers" in seen["prompt"]
+    assert "for a cascade entrant" in seen["prompt"]
 
 
 class _Db:
@@ -259,7 +259,7 @@ async def test_verdict_handling_holds_only_that_miner(store):
         ("unsure", "needs_review"),
         ("boom", "error"),
     }
-    assert all(call[1] == "affine_answers" and call[3] == "a" * 40 for call in calls)
+    assert all(call[1] == "cascade" and call[3] == "a" * 40 for call in calls)
     assert len(store.sent) == 3 and all("--side agree t1" in message for message in store.sent)
 
 
@@ -293,7 +293,7 @@ def test_review_migration_is_an_up_down_pair():
 
 
 def test_the_side_prompt_is_not_a_round_2_prompt_and_the_main_one_is_unchanged():
-    side = cr._user_prompt_template(CONFIG, TournamentType.AFFINE_ANSWERS.value)
+    side = cr._user_prompt_template(CONFIG, TournamentType.CASCADE.value)
     assert "round-2" not in side and "round 2" not in side.lower() and "before round 1" in side
     for tournament_type in (TournamentType.TEXT, TournamentType.IMAGE, TournamentType.ENVIRONMENT):
         main = cr._user_prompt_template(CONFIG, tournament_type.value)
@@ -471,16 +471,16 @@ async def test_rejected_entries_and_stage_files_are_not_reviewed(store):
 
 
 def test_the_side_prompt_names_the_stage_and_its_answers_file():
-    side = cr._user_prompt_template(CONFIG, TournamentType.AFFINE_ANSWERS.value)
+    side = cr._user_prompt_template(CONFIG, TournamentType.CASCADE.value)
     for stage, where, kind in (
         ("if", "round 1", "IF responses"),
         ("maths", "round 2", "maths answers"),
         ("code", "the final", "code solutions"),
     ):
-        text = side.format(tournament_type="affine_answers", requested_datasets="none", **cr.side_stage_prompt_values(stage))
+        text = side.format(tournament_type="cascade", requested_datasets="none", **cr.side_stage_prompt_values(stage))
         assert f"Stage: {stage} ({where}; SIDE_STAGE={stage})" in text
         assert f"the {stage} stage's answers file ({kind}), not any other stage's" in text
-    legacy = side.format(tournament_type="affine_answers", requested_datasets="none", **cr.side_stage_prompt_values(None))
+    legacy = side.format(tournament_type="cascade", requested_datasets="none", **cr.side_stage_prompt_values(None))
     assert "single-stage" in legacy
     assert "SIDE_STAGE" in CONFIG["side_rules"] and "round 1 IF, round 2 maths, the final code" in CONFIG["side_rules"]
     # the main tournaments' prompt ignores the stage fields
@@ -505,7 +505,7 @@ async def test_run_claude_puts_the_stage_in_the_prompt(monkeypatch):
     monkeypatch.setattr(cr, "run_review_query", fake_review_query)
     monkeypatch.setattr(cr, "agent_env", lambda: {})
     monkeypatch.setattr(cr, "confine_to_cwd_hooks", lambda cwd: {})
-    await cr._run_claude(cr.Path("."), TournamentType.AFFINE_ANSWERS.value, [], side_stage="code")
+    await cr._run_claude(cr.Path("."), TournamentType.CASCADE.value, [], side_stage="code")
     assert "Stage: code (the final; SIDE_STAGE=code)" in seen["prompt"]
 
 

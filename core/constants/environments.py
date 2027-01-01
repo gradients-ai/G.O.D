@@ -20,7 +20,7 @@ class TrainingStartPoint(str, Enum):
     # Boss-round chained slots: each player starts from, and is referenced against, its OWN output on the upstream
     # (instruct) task of the same round (the validator sets task_nodes.starting_model_repo per miner).
     OWN_UPSTREAM_MODEL = "own_upstream_model"
-    # Affine answers side tournament rounds (validator/side_tournament/rounds.py): each miner starts round 1 from the
+    # Cascade tournament rounds (validator/side_tournament/rounds.py): each miner starts round 1 from the
     # task's model and every later round from its own full-weights output of the round before (task_nodes.starting_model_repo).
     # No model prep; the test set is the round's question ids; adapters are refused at evaluation.
     OWN_PREVIOUS_ROUND = "own_previous_round"

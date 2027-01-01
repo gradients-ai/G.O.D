@@ -1,5 +1,5 @@
 -- migrate:up
--- Affine answers side tournament cascade (build plan C10): the code review per stage. Each stage's answers file may come
+-- Cascade tournament (build plan C10): the code review per stage. Each stage's answers file may come
 -- with its own commit of the miner's repo (the stage's script); NULL means the entry's commit (side_submissions).
 -- A stage's commit is reviewed only when no review of the same miner has covered that commit yet (the entry's commit or
 -- another stage's); otherwise the stage row takes that review's status. code_review_commit is the commit the stored

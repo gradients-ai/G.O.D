@@ -1,5 +1,5 @@
 -- migrate:up
--- Affine answers side tournament cascade (WanderingWeights, 2027-01-01): later rounds are gated on held-out slices of the
+-- Cascade tournament (WanderingWeights, 2027-01-01): later rounds are gated on held-out slices of the
 -- earlier stages' pools. side_pool.split also accepts gate_r2 (the IF pool's round 2 gate) and gate_final (the IF and maths
 -- pools' final gate).
 ALTER TABLE side_pool DROP CONSTRAINT IF EXISTS side_pool_split_check;

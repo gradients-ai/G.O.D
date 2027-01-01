@@ -1,4 +1,4 @@
-"""Freeze one content-service Affine GRPO build as the maths stage's question set of the affine answers side tournament.
+"""Freeze one content-service Affine GRPO build as the maths stage's question set of the Cascade tournament.
 
 The maths stage (validator/side_tournament/stages.py) reads a frozen file set like the IF and code stages, not the live
 build: the build's train and test files (JSON arrays with one row per line, as the content service writes them) become

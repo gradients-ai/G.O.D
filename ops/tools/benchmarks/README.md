@@ -1,4 +1,4 @@
-# Benchmark gates (affine-answers final)
+# Benchmark gates (Cascade final)
 
 `gates.run_benchmark_gates(challenger_repo, boss_repo, config) -> GateResults` runs TB2, LiveCodeBench, maths and IFEval for both models on the same seeded item draw. Per benchmark it records the paired 99% bootstrap lower bound of mean(challenger - boss) per-item score next to its margin (`validator.side_tournament.advance.accuracy_gap_lower_bound`); `per_benchmark[name]` holds `lower_bound, margin, n_items, passed, seed, items_sha256, challenger_mean, boss_mean`. `GateResults.passed` is `gates.uplift_rule` (D6): the average uplift (challenger_mean - boss_mean) over the enabled benchmarks is above 0, at most one benchmark regresses, and by no more than its allowance (`constants.BENCHMARK_ALLOWANCES`). A benchmark that cannot run (no loader, no runner, generation error) fails closed with an `error` entry. The final (`validator/side_tournament/final.py`) applies `uplift_rule` to the per-benchmark scores; the pod that will run the gates for it (D6b) is not built.
 

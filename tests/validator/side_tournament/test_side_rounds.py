@@ -1,4 +1,4 @@
-"""Affine answers side tournament rounds (validator/side_tournament/rounds.py) and the per-miner answers file.
+"""Cascade tournament rounds (validator/side_tournament/rounds.py) and the per-miner answers file.
 
 - A task row without an answers url builds the same training request as before; with one, the request carries it freshly
   presigned.
@@ -331,7 +331,7 @@ class FakeRoundsDb:
         from validator.side_tournament import stage_task
 
         async def get_tournament(tournament_id, psql_db):
-            return SimpleNamespace(tournament_id=tournament_id, tournament_type=TournamentType.AFFINE_ANSWERS)
+            return SimpleNamespace(tournament_id=tournament_id, tournament_type=TournamentType.CASCADE)
 
         async def get_tournament_tasks(round_id, psql_db):
             return self.round_tasks.get(round_id, [])

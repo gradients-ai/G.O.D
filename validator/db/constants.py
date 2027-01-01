@@ -84,7 +84,7 @@ AFFINE_GRPO_CHECKED_AT = "checked_at"
 AFFINE_GRPO_CHECK_AGE_HOURS = "check_age_hours"
 AFFINE_GRPO_STALE = "stale"
 
-# Affine answers side tournament
+# Cascade tournament
 SIDE_SUBMISSIONS_TABLE = "side_submissions"
 SIDE_POOL_TABLE = "side_pool"
 SIDE_EVALS_TABLE = "side_evals"

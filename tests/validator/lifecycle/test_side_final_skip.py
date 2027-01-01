@@ -1,4 +1,4 @@
-"""The affine answers side final is not evaluated by the lifecycle (final.py evaluates it, sharded); rounds 1-3 and normal
+"""The Cascade final is not evaluated by the lifecycle (final.py evaluates it, sharded); rounds 1-3 and normal
 tournament tasks still are."""
 
 from types import SimpleNamespace
