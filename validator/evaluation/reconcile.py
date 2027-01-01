@@ -161,13 +161,17 @@ def _parse_created_at(value) -> datetime.datetime | None:
     return None
 
 
-async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
-    """Reconcile live Basilica deployments against the eval reservation ledger.
+@dataclass(frozen=True)
+class LiveListing:
+    live: list[LiveDeployment]  # every live deployment on the providers that could be listed
+    managed_names: set[str]  # those the validator owns (its eval deployments)
+    basilica_available: bool
+    runpod_available: bool
 
-    Kills orphaned deployments and releases ghost reservations so the `EVAL_MAX_GPUS` accounting
-    reflects reality. Best-effort: never raises to the caller (the eval loop must keep running).
-    Returns the plan that was applied, or None if the live deployments could not be listed.
-    """
+
+async def list_live_eval_deployments() -> LiveListing:
+    """The live Basilica and Runpod (dstack) deployments; a provider that cannot be listed is marked unavailable (its
+    deployments are then unknown, never taken as gone)."""
     basilica_available = True
     try:
         client = basilica.BasilicaClient()
@@ -209,6 +213,20 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
                 managed_deployment_names.add(deployment.deployment_id)
         except Exception as e:
             logger.warning(f"eval reconcile: could not list Runpod deployments: {e}")
+
+    return LiveListing(live, managed_deployment_names, basilica_available, runpod_available)
+
+
+async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
+    """Reconcile live Basilica deployments against the eval reservation ledger.
+
+    Kills orphaned deployments and releases ghost reservations so the `EVAL_MAX_GPUS` accounting
+    reflects reality. Best-effort: never raises to the caller (the eval loop must keep running).
+    Returns the plan that was applied, or None if the live deployments could not be listed.
+    """
+    listing = await list_live_eval_deployments()
+    live, managed_deployment_names = listing.live, listing.managed_names
+    basilica_available, runpod_available = listing.basilica_available, listing.runpod_available
 
     if not basilica_available and not runpod_available:
         logger.warning("eval reconcile: no deployment provider could be listed; skipping")

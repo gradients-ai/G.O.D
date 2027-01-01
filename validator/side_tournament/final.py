@@ -49,11 +49,15 @@ Lium); all three refuse otherwise. The final eval, the gate evals and the Lium r
 """
 
 import json
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 from uuid import UUID
 
 import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
+import validator.evaluation.constants as vcst
 from core.constants.credentials import RAYONLABS_HF_USERNAME
 from core.logging import get_logger
 from ops.tools.benchmarks import constants as bcst
@@ -613,6 +617,50 @@ async def live_benchmark_runs(tournament_id: str, db) -> list[str]:
     return runs
 
 
+async def shard_rows(tournament_id: str, db, listing=None) -> list[dict]:
+    """The tournament's running shard rows (side_eval_shards), each with stale: True when no live deployment backs it, so
+    no job can finish it (final_operator release-shards may drop it). Stale: its deployment id is not in a fresh listing
+    of its provider (Runpod or Basilica), or it has no deployment id and was not updated for EVAL_ORPHAN_GRACE_SECONDS
+    (a launch that died before its deployment was stamped). A row on a provider that could not be listed is never stale.
+    listing: reconcile.list_live_eval_deployments() (tests pass their own)."""
+    from validator.evaluation import reconcile
+    from validator.evaluation.runpod import is_runpod_deployment_id
+
+    rows = await side_sql.get_running_side_eval_shards(tournament_id, db)
+    if not rows:
+        return []
+    listing = listing if listing is not None else await reconcile.list_live_eval_deployments()
+    live = {deployment.name for deployment in listing.live}
+    now = datetime.now(timezone.utc)
+    grace = timedelta(seconds=vcst.EVAL_ORPHAN_GRACE_SECONDS)
+    out = []
+    for row in rows:
+        deployment_id = row.get("deployment_id")
+        if deployment_id:
+            listed = listing.runpod_available if is_runpod_deployment_id(deployment_id) else listing.basilica_available
+            stale = listed and deployment_id not in live
+        else:
+            updated = row.get("updated_at")
+            stale = updated is not None and now - updated >= grace
+        out.append({**row, "stale": bool(stale)})
+    return out
+
+
+async def release_stale_shard_rows(tournament_id: str, db, listing=None) -> list[dict]:
+    """Drop the tournament's stale running shard rows (shard_rows: no live deployment backs them): their GPU
+    reservation stops counting against the eval cap, and the final's next step runs the shard again. A row with a live
+    deployment is never touched: delete the deployment first if it is stuck. Returns the rows dropped."""
+    dropped = []
+    for row in await shard_rows(tournament_id, db, listing):
+        if row["stale"] and await side_sql.drop_stale_side_eval_shard(
+            tournament_id, row["round_number"], row["hotkey"], row["shard"], row.get("deployment_id"), db
+        ):
+            dropped.append(row)
+    if dropped:
+        logger.warning(f"Side final {tournament_id}: {len(dropped)} stale running shard rows dropped by an operator")
+    return dropped
+
+
 async def final_state(tournament_id: str, finalists: list[str], db) -> dict:
     """What the final holds now, for the operator: the verdict, the candidates (gates passed, a crown hold), the
     evaluated finalists by mean and the live benchmark runs. Never a model's own score beyond the finalists' order."""
@@ -654,7 +702,9 @@ async def _refuse_while_live(tournament_id: str, db) -> None:
     live = await live_benchmark_runs(tournament_id, db)
     if live:
         raise FinalOperatorError(
-            "a benchmark run of the final is live (it is never stopped before it is done; wait for it): " + "; ".join(live)
+            "a benchmark run of the final is live (it is never stopped before it is done; wait for it): "
+            + "; ".join(live)
+            + ". A running shard row whose deployment is gone: final_operator shards / release-shards."
         )
 
 
@@ -707,9 +757,12 @@ async def fail_final_by_operator(tournament_id: str, reason: str, config: Config
 
 async def retry_final_benchmarks(tournament_id: str, config: Config, rerun_tb2: bool = False) -> str:
     """An operator retry of a parked final: every gate attempt row back to no failure (gates.reset_gate_attempts), every
-    held or parked crown run started over (lium.reset_crown_status) and, with rerun_tb2, the final's TB2 runs and their
-    verifications dropped, so TB2 is run again on new rentals (after a held verification, too few scored tasks or
-    different tooling). FinalOperatorError with a verdict recorded or a benchmark run live. Returns what was reset."""
+    held or parked crown run started over (lium.reset_crown_status: a held run's results file moved aside and its node
+    never rented again for it), the Lium rentals' failed-node lists cleared (lium.clear_failed_nodes: a node whose run
+    failed for a reason not its own may be rented again; a held node stays excluded) and, with rerun_tb2, the final's TB2
+    runs and their verifications dropped, so TB2 is run again on new rentals (after a held verification, too few scored
+    tasks or different tooling; the node of a held verification's runs is not rented again, lium.hold_tb2_nodes).
+    FinalOperatorError with a verdict recorded or a benchmark run live. Returns what was reset."""
     from validator.side_tournament import lium
 
     db = config.psql_db
@@ -718,12 +771,17 @@ async def retry_final_benchmarks(tournament_id: str, config: Config, rerun_tb2: 
     await _refuse_while_live(tournament_id, db)
     attempts = await gates.reset_gate_attempts(tournament_id, db)
     crown = await lium.reset_crown_status(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
-    dropped = 0
+    dropped, tb2_held = 0, []
     if rerun_tb2:
+        tb2_held = await lium.hold_tb2_nodes(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
         for name in (gates.TB2_BENCHMARK, gates.TB2_VERIFY_BENCHMARK):
             dropped += await side_sql.delete_side_benchmarks(tournament_id, name, db, round_number=SIDE_FINAL_ROUND_NUMBER)
-    text = f"Side final {tournament_id}: {attempts} attempt rows reset, crown runs restarted: {crown or 'none'}"
+    cleared = await lium.clear_failed_nodes(db)
+    text = (
+        f"Side final {tournament_id}: {attempts} attempt rows reset, crown runs restarted: {crown or 'none'}, "
+        f"failed-node lists cleared on {cleared} Lium rental records"
+    )
     if rerun_tb2:
-        text += f", {dropped} TB2 rows dropped (TB2 runs again)"
+        text += f", {dropped} TB2 rows dropped (TB2 runs again; held TB2 nodes not rented again: {tb2_held or 'none'})"
     logger.warning(text)
     return text

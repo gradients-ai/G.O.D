@@ -431,6 +431,49 @@ async def test_a_retry_after_a_failed_or_dead_run_never_rents_the_same_node(tmp_
     assert ("POST", "/api/executors/f/rent") in calls and ("POST", "/api/executors/e/rent") not in calls
 
 
+async def test_an_operator_retry_clears_failed_nodes_and_never_rents_a_held_node_again(tmp_path, monkeypatch):
+    """A run whose results were held ends as a success (its node is not in failed_executors): the retry excludes it
+    through held_executors, and clears failed_executors (a node may have failed for a reason not its own)."""
+    store = lium.MemoryRentals()
+    (tmp_path / "key.pub").write_text("ssh-ed25519 AAA")
+    cfg = lium.LiumConfig("k", 50.0, 100.0, str(tmp_path / "key"), rentals=store)
+    job = _job()
+    name = lium.crown_pod_name(job)
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    calls = []
+    with pytest.raises(lium.LiumError, match="died on the box"):  # e fails (say the hub was down at setup)
+        await _run(
+            job, cfg, _client([_executor("e", 1.0), _executor("f", 2.0), _executor("g", 3.0)], calls), FakeBox({}, dead=True)
+        )
+    assert await _run(job, cfg, _client([_executor("e", 1.0), _executor("f", 2.0), _executor("g", 3.0)], calls), FakeBox(results))
+    assert store.records[name]["failed_executors"] == ["e"] and store.records[name]["last_executor_id"] == "f"
+    # f's results are held; an operator presses retry
+    rows = [
+        {
+            "hotkey": "org/fin",
+            "details": {"status": lium.BENCHMARKS_HELD, "job_sha256": runner.job_sha256(job), "lium_executor": "f"},
+        }
+    ]
+
+    async def get(tid, db, benchmark=None, round_number=None):
+        return rows
+
+    async def put(tid, r, label, details, db):
+        pass
+
+    monkeypatch.setattr(lium.side_sql, "get_side_benchmarks", get)
+    monkeypatch.setattr(lium, "_set_status", put)
+    monkeypatch.setattr(lium, "BUCKET", Bucket())
+    assert await lium.reset_crown_status("t1", 4, None, rentals=store) == ["org/fin"]
+    assert await lium.clear_failed_nodes(None, rentals=store) == 1
+    assert store.records[name]["failed_executors"] == [] and store.records[name]["held_executors"] == ["f"]
+    calls.clear()
+    assert await _run(job, cfg, _client([_executor("e", 1.0), _executor("f", 2.0), _executor("g", 3.0)], calls), FakeBox(results))
+    rents = [path for method, path in calls if path.endswith("/rent")]
+    assert rents == ["/api/executors/e/rent"]  # e may be rented again; f never is
+    assert store.records[name]["held_executors"] == ["f"]  # kept across the rental's records
+
+
 async def test_the_run_s_progress_is_recorded_on_every_wait(tmp_path):
     class Progressing(FakeBox):
         async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
@@ -633,6 +676,9 @@ class Bucket:
 
     async def read_text(self, path):
         return self.files.get(path)
+
+    async def delete(self, path):
+        self.files.pop(path, None)
 
 
 @pytest.fixture
@@ -957,7 +1003,7 @@ async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_g
     (tmp_path / "key").write_text("x")
     (tmp_path / "key.pub").write_text("y")
     env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
-    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], SimpleNamespace(psql_db="db"))  # a db: rental records kept
     release = asyncio.Event()
     results = {"job_sha256": runner.job_sha256(step_env.job), "generations": {}}
 
@@ -974,8 +1020,13 @@ async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_g
         step_env.finished.append(res)
         return True
 
+    async def rental_record(name, db):
+        assert name == lium.crown_pod_name(step_env.job)
+        return {"last_executor_id": "e9", "ended_at": 1.0}
+
     monkeypatch.setattr(lium, "RUN_ON_LIUM", slow_run)
     monkeypatch.setattr(lium, "_finish", finish)
+    monkeypatch.setattr(lium.side_sql, "get_side_lium_rental", rental_record)
     from validator.side_tournament import benchmark_jobs
 
     monkeypatch.setattr(benchmark_jobs, "GRACE_S", 0.0)
@@ -989,6 +1040,7 @@ async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_g
     assert await lium.crown_benchmarks_step(*args, environ=env) is False  # grading failed after the run
     status = step_env.statuses["org/fin"]
     assert status["status"] == lium.CHECKING_BENCHMARKS and status["from_lium"] and status["finish_failures"] == 1
+    assert status["lium_executor"] == "e9"  # the node the results came from (excluded on a retry if they are held)
     assert json.loads(step_env.bucket.files[status["results_path"]]) == results  # kept: no second rental for a retry
     grading["fail"] = False
     assert await lium.crown_benchmarks_step(*args, environ=env) is True
@@ -1009,10 +1061,18 @@ async def test_an_operator_retry_restarts_held_and_parked_crown_runs(monkeypatch
     async def put(tid, r, label, details, db):
         written[label] = details
 
+    bucket = Bucket()
+    for label in ("a", "b"):
+        bucket.files[lium.bucket_prefix("t1", label) + lium.RESULTS_FILE] = f'{{"label": "{label}"}}'
     monkeypatch.setattr(lium.side_sql, "get_side_benchmarks", get)
     monkeypatch.setattr(lium, "_set_status", put)
-    assert await lium.reset_crown_status("t1", 3, None) == ["a", "b"]
+    monkeypatch.setattr(lium, "BUCKET", bucket)
+    assert await lium.reset_crown_status("t1", 3, None, rentals=lium.MemoryRentals()) == ["a", "b"]
     assert set(written) == {"a", "b"} and all("status" not in d and "lium_failures" not in d for d in written.values())
+    # the held run's results are moved aside (only fresh results are checked after the retry); a parked run's stay
+    a, b = lium.bucket_prefix("t1", "a"), lium.bucket_prefix("t1", "b")
+    assert a + lium.RESULTS_FILE not in bucket.files and b + lium.RESULTS_FILE in bucket.files
+    assert [text for path, text in bucket.files.items() if path.startswith(a + "held-")] == ['{"label": "a"}']
 
 
 # --- one "grade, check, store" per crown job (B3): the finish lease, one slice, a hold is final -------------------------

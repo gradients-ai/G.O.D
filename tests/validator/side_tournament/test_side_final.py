@@ -144,6 +144,8 @@ class World:
         self.running_shards: list[dict] = []  # side_eval_shards rows still running
         self.live_pods: list = []  # live Cascade pods on Lium
         self.benchmark_rows: list[dict] = []  # side_benchmarks rows (crown runner status, TB2 runs and verifications)
+        self.rentals = None  # side_lium_rentals (lium.MemoryRentals), set in install
+        self.bucket: dict[str, str] = {}  # the content-service bucket's objects
 
     def install(self, monkeypatch):
         db = SimpleNamespace()
@@ -293,7 +295,32 @@ class World:
             world.benchmark_rows = [row for row in world.benchmark_rows if row["benchmark"] != benchmark]
             return before - len(world.benchmark_rows)
 
+        world.rentals = lium.MemoryRentals()
+
+        async def get_rental(name, _):
+            return await world.rentals.get(name)
+
+        async def put_rental(name, record, _):
+            await world.rentals.put(name, record)
+
+        async def clear_failed(_):
+            return await world.rentals.clear_failed()
+
+        class Bucket:
+            async def read_text(self, path):
+                return world.bucket.get(path)
+
+            async def write_text(self, path, text):
+                world.bucket[path] = text
+
+            async def delete(self, path):
+                world.bucket.pop(path, None)
+
         side = final.side_sql
+        monkeypatch.setattr(side, "get_side_lium_rental", get_rental)
+        monkeypatch.setattr(side, "put_side_lium_rental", put_rental)
+        monkeypatch.setattr(side, "clear_side_lium_failed_executors", clear_failed)
+        monkeypatch.setattr(lium, "BUCKET", Bucket())
         monkeypatch.setattr(side, "get_side_benchmarks", benchmarks)
         monkeypatch.setattr(side, "delete_side_benchmarks", delete_benchmarks)
         monkeypatch.setattr(side, "get_running_side_eval_shards", running_shards)
@@ -896,6 +923,62 @@ async def test_an_operator_can_neither_conclude_nor_fail_while_a_benchmark_run_i
     assert world.verdict is not None
 
 
+async def test_an_operator_lists_and_drops_only_the_shard_rows_no_live_deployment_backs(monkeypatch):
+    """A running shard row nothing polls holds its GPUs and blocks conclude/fail/retry: release-shards drops it, but only
+    when its deployment is provably gone (or it never got one and is old); a live or unlisted deployment's row stays."""
+    import datetime
+
+    from ops.tools.side_tournament import final_operator
+    from validator.evaluation import reconcile
+    from validator.evaluation.runpod import encode_runpod_deployment_id
+
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    gone, live = encode_runpod_deployment_id("gone"), encode_runpod_deployment_id("live")
+    world.running_shards = [
+        {"round_number": 4, "hotkey": A, "shard": 0, "deployment_id": gone, "updated_at": now},
+        {"round_number": 4, "hotkey": A, "shard": 1, "deployment_id": live, "updated_at": now},
+        {"round_number": 4, "hotkey": B, "shard": 0, "deployment_id": "basilica-x", "updated_at": now},  # not listed
+        {"round_number": 4, "hotkey": B, "shard": 1, "deployment_id": None, "updated_at": now - datetime.timedelta(hours=3)},
+        {"round_number": 4, "hotkey": B, "shard": 2, "deployment_id": None, "updated_at": now},  # launching
+    ]
+    listing = reconcile.LiveListing([reconcile.LiveDeployment(live, now)], {live}, False, True)
+    dropped_calls = []
+
+    async def drop(tid, r, hotkey, shard, deployment_id, _):
+        dropped_calls.append((hotkey, shard, deployment_id))
+        world.running_shards = [
+            row
+            for row in world.running_shards
+            if (row["hotkey"], row["shard"], row["deployment_id"]) != (hotkey, shard, deployment_id)
+        ]
+        return True
+
+    async def list_live():
+        return listing
+
+    async def round_result(tid, r, _):
+        return None
+
+    monkeypatch.setattr(final.side_sql, "get_side_round_result", round_result)
+    monkeypatch.setattr(final.side_sql, "drop_stale_side_eval_shard", drop)
+    monkeypatch.setattr(reconcile, "list_live_eval_deployments", list_live)
+    rows = await final.shard_rows(TID, config.psql_db)
+    assert [(r["hotkey"], r["shard"], r["stale"]) for r in rows] == [
+        (A, 0, True),
+        (A, 1, False),
+        (B, 0, False),
+        (B, 1, True),
+        (B, 2, False),
+    ]
+    assert json.loads(await final_operator.run("shards", TID, "", config.psql_db))[0]["stale"] is True
+    out = await final_operator.run("release-shards", TID, "", config.psql_db)
+    assert out.startswith("2 stale running shard rows dropped")
+    assert dropped_calls == [(A, 0, gone), (B, 1, None)]
+    assert [(r["hotkey"], r["shard"]) for r in world.running_shards] == [(A, 1), (B, 0), (B, 2)]
+
+
 @pytest.mark.parametrize("previous", [PREVIOUS, None], ids=["week-2", "week-1"])
 async def test_an_operator_fails_a_final_with_no_winner_and_no_payout(monkeypatch, previous):
     world = World(previous)
@@ -938,11 +1021,19 @@ async def test_an_operator_retry_resets_parked_benchmarks_and_can_rerun_tb2(monk
     world = World(PREVIOUS)
     config = world.install(monkeypatch)
     in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")] = {"failures": 6, "parked": "failed 6 times"}
+    sha = "ab" * 32
+    held_crown = {"status": lium.BENCHMARKS_HELD, "job_sha256": sha, "lium_executor": "e-held"}
+    tb2_run = {"repo": "org/x", "revision": "r", "task_ids": ["t1", "t2"], "node": {"executor_id": "e-tb2", "host": "h"}}
     world.benchmark_rows = [
-        {"benchmark": lium.CROWN_STATUS_BENCHMARK, "hotkey": "gate:x@r", "details": {"status": lium.BENCHMARKS_HELD}},
-        {"benchmark": "tb2", "hotkey": "gate:x@r", "details": {}},
+        {"benchmark": lium.CROWN_STATUS_BENCHMARK, "hotkey": "gate:x@r", "details": held_crown},
+        {"benchmark": "tb2", "hotkey": "gate:x@r", "details": tb2_run, "round_number": final.SIDE_FINAL_ROUND_NUMBER},
         {"benchmark": "tb2_verify", "hotkey": "gate:x@r", "details": {"status": "held"}},
     ]
+    crown_name, tb2_name = lium._crown_pod_name(sha), lium.tb2_pod_name("org/x", "r", ["t1", "t2"])
+    world.rentals.records[crown_name] = {"failed_executors": ["e-setup-failed"], "last_executor_id": "e-held"}
+    world.rentals.records["cascade-other"] = {"failed_executors": ["e-hub-down"]}
+    prefix = lium.bucket_prefix(TID, "gate:x@r")
+    world.bucket[prefix + lium.RESULTS_FILE] = '{"held": true}'
     shown = await final.final_state(TID, [A, B], config.psql_db)
     assert shown["benchmark_attempts"][0]["parked"] and {r["benchmark"] for r in shown["benchmark_status"]} == {
         lium.CROWN_STATUS_BENCHMARK,
@@ -960,5 +1051,13 @@ async def test_an_operator_retry_resets_parked_benchmarks_and_can_rerun_tb2(monk
     world.live_pods = []
     text = await final.retry_final_benchmarks(TID, config, rerun_tb2=True)
     assert "2 TB2 rows dropped" in text and written == {"gate:x@r": written["gate:x@r"]}
+    # the failed-node lists are cleared; the nodes whose results were held stay excluded
+    assert "cleared on 2 Lium rental records" in text and "e-tb2" in text
+    assert all(not record.get("failed_executors") for record in world.rentals.records.values())
+    assert world.rentals.records[crown_name]["held_executors"] == ["e-held"]
+    assert world.rentals.records[tb2_name]["held_executors"] == ["e-tb2"]
+    # the held results are moved aside: no later step reads them without a person
+    assert prefix + lium.RESULTS_FILE not in world.bucket
+    assert [text for path, text in world.bucket.items() if path.startswith(prefix + "held-")] == ['{"held": true}']
     assert in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")]["failures"] == 0
     assert "parked" not in in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")]

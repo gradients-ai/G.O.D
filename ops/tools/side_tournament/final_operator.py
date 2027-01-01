@@ -8,13 +8,23 @@ Usage:
     python -m ops.tools.side_tournament.final_operator conclude <tournament_id>
     python -m ops.tools.side_tournament.final_operator fail     <tournament_id> --reason TEXT
     python -m ops.tools.side_tournament.final_operator retry    <tournament_id> [--tb2]
+    python -m ops.tools.side_tournament.final_operator shards   <tournament_id>
+    python -m ops.tools.side_tournament.final_operator release-shards <tournament_id>
 
 show: the final's state (verdict, finalists, the evaluated ones best first, each candidate's gates and crown hold, and
 its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows with failures or parked, and the crown
 runner's and TB2 verification's status rows).
 retry: start the parked benchmarks again (final.retry_final_benchmarks): every failure count and backoff reset, held or
 parked crown runs restarted; --tb2 also drops the final's TB2 runs and verifications so TB2 runs again on new rentals
-(after a held TB2 verification, too few scored tasks or different tooling).
+(after a held TB2 verification, too few scored tasks or different tooling). It also clears the Lium rentals' failed-node
+lists (a node that failed for a reason not its own may be rented again); a node whose results were held is never rented
+again for that job, and a held crown run's results file is moved aside (held-<time>-results.json) so only fresh results
+are checked.
+shards: the tournament's running Runpod/Basilica shard rows (final.shard_rows), each marked stale when no live deployment
+backs it (its provider listed and the deployment not there, or no deployment id and not updated for 2 h).
+release-shards: drop the stale rows only (final.release_stale_shard_rows): their GPUs stop counting against the eval cap
+and the final runs those shards again. A row with a live deployment is never touched: delete the deployment first if it
+is stuck. A row on a provider that cannot be listed (Basilica or dstack settings missing here) is never stale.
 conclude: record the verdict from what the final holds now (final.conclude_final_by_operator): the evaluated finalist with
 the better mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
 hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no finalist was evaluated (use fail).
@@ -49,6 +59,14 @@ async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool
     finalists = list((last or {}).get("advanced_hotkeys") or [])
     if command == "show":
         return json.dumps(await final.final_state(tournament_id, finalists, db), indent=2, default=str)
+    if command == "shards":
+        return json.dumps(await final.shard_rows(tournament_id, db), indent=2, default=str)
+    if command == "release-shards":
+        dropped = await final.release_stale_shard_rows(tournament_id, db)
+        return f"{len(dropped)} stale running shard rows dropped" + "".join(
+            f"\n  round {r['round_number']} {r['hotkey']} shard {r['shard']} (deployment {r.get('deployment_id')})"
+            for r in dropped
+        )
     config = SimpleNamespace(psql_db=db)
     if command == "retry":
         try:
@@ -72,7 +90,7 @@ async def main() -> None:
     from validator.db.database import PSQLDB
 
     parser = argparse.ArgumentParser(description="Retry, conclude or fail a Cascade final (no live benchmark run).")
-    parser.add_argument("command", choices=("show", "conclude", "fail", "retry"))
+    parser.add_argument("command", choices=("show", "conclude", "fail", "retry", "shards", "release-shards"))
     parser.add_argument("tournament_id")
     parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict)")
     parser.add_argument("--tb2", action="store_true", help="retry: also run the final's TB2 again (drops its TB2 runs)")

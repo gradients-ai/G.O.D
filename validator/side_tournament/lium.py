@@ -668,9 +668,11 @@ def stall_level(quiet_s: float, stall_alert_s: float) -> int:
 # --- Rental records ----------------------------------------------------------------------------------------------------
 # One record per pod name (lium_rental): pod_id, executor_id, price_per_hour (the price at rent: Lium's pod listing may
 # carry none), rented_at and progress_at (unix seconds), progress (the run's last counter), spend_alerts and stall_alerts
-# (multiples alerted), and failed_executors (the nodes whose runs under this name failed or died: never rented again for
-# it). In the database (DbRentals, with_db) the record survives a restart, so the spend clock, the last progress and the
-# alerts sent go on across a re-attach.
+# (multiples alerted), failed_executors (the nodes whose runs under this name failed or died: not rented again for it until
+# an operator retry clears the list, clear_failed), held_executors (the nodes whose results under this name were held:
+# never rented again for it, an operator retry keeps them) and, once ended, last_pod_id and last_executor_id. In the
+# database (DbRentals, with_db) the record survives a restart, so the spend clock, the last progress and the alerts sent go
+# on across a re-attach.
 
 
 class RentalStore:
@@ -678,6 +680,10 @@ class RentalStore:
         raise NotImplementedError
 
     async def put(self, name: str, record: dict) -> None:
+        raise NotImplementedError
+
+    async def clear_failed(self) -> int:
+        """Empty failed_executors on every record (an operator retry; held_executors are kept): the number changed."""
         raise NotImplementedError
 
 
@@ -691,6 +697,12 @@ class MemoryRentals(RentalStore):
     async def put(self, name: str, record: dict) -> None:
         self.records[name] = dict(record)
 
+    async def clear_failed(self) -> int:
+        changed = [record for record in self.records.values() if record.get("failed_executors")]
+        for record in changed:
+            record["failed_executors"] = []
+        return len(changed)
+
 
 class DbRentals(RentalStore):
     """side_lium_rentals."""
@@ -703,6 +715,16 @@ class DbRentals(RentalStore):
 
     async def put(self, name: str, record: dict) -> None:
         await side_sql.put_side_lium_rental(name, record, self._db)
+
+    async def clear_failed(self) -> int:
+        return await side_sql.clear_side_lium_failed_executors(self._db)
+
+
+async def hold_executor(store: RentalStore, name: str, executor: str) -> None:
+    """Never rent executor again under name (its results were held): added to the record's held_executors."""
+    record = await store.get(name) or {}
+    held = list(dict.fromkeys([*(record.get("held_executors") or []), executor]))
+    await store.put(name, {**record, "held_executors": held})
 
 
 class Rental:
@@ -849,15 +871,17 @@ async def lium_rental(
 ) -> AsyncIterator[Rental]:
     """A running pod named name: the live pod of that name when there is one (re-attached: its run goes on), else the
     cheapest node within the price limit, rented (never a node a failed run under this name had, nor one a live rental of
-    this process holds). Its spend and progress are watched (watch_rental) from its record (cfg.rentals), which keeps the
-    price at rent and the rent time across a restart. The pod is deleted when the body ends, done or failed (a failure
-    adds its node to the record's failed_executors); not when the body is cancelled (the validator stopping): a live run
-    is left up for the next run of the same name to re-attach to. exclude: a node ({executor_id, host}) this pod must not
-    be: that executor is never rented, and a pod on that host is refused (deleted, LiumError)."""
+    this process holds, nor one whose results under this name were held). Its spend and progress are watched
+    (watch_rental) from its record (cfg.rentals), which keeps the price at rent and the rent time across a restart. The
+    pod is deleted when the body ends, done or failed (a failure adds its node to the record's failed_executors); not
+    when the body is cancelled (the validator stopping): a live run is left up for the next run of the same name to
+    re-attach to. exclude: a node ({executor_id, host}) this pod must not be: that executor is never rented, and a pod on
+    that host is refused (deleted, LiumError)."""
     exclude = exclude or {}
     store = cfg.rentals or MemoryRentals()
     record = await store.get(name) or {}
     failed = [str(value) for value in record.get("failed_executors") or []]
+    held = [str(value) for value in record.get("held_executors") or []]
     now = time.time()
     fresh = False
     existing = next((pod for pod in await client.pods() if pod.pod_name == name and _pod_live(pod)), None)
@@ -871,6 +895,7 @@ async def lium_rental(
                 "rented_at": now,
                 "progress_at": now,
                 "failed_executors": failed,
+                "held_executors": held,
             }
             await store.put(name, record)
         executor = record.get("executor_id") or existing.node_id()
@@ -879,7 +904,7 @@ async def lium_rental(
         with open(cfg.ssh_key_path + ".pub") as handle:
             public_key = handle.read()
         async with _rent_lock():
-            skip = tuple(dict.fromkeys(v for v in (exclude.get("executor_id"), *failed, *sorted(_HELD_EXECUTORS)) if v))
+            skip = tuple(dict.fromkeys(v for v in (exclude.get("executor_id"), *held, *failed, *sorted(_HELD_EXECUTORS)) if v))
             node, pod_id = await rent_within_cap(client, cfg.max_usd_per_hour, name, public_key, skip)
             executor, fresh = node.id, True
             _HELD_EXECUTORS.add(executor)
@@ -890,6 +915,7 @@ async def lium_rental(
             "rented_at": now,
             "progress_at": now,
             "failed_executors": failed,
+            "held_executors": held,
         }
     if executor:
         _HELD_EXECUTORS.add(executor)
@@ -919,10 +945,10 @@ async def lium_rental(
         logger.warning(f"Lium pod {pod_id} ({name}): the validator stopped while it runs; left up to be re-attached")
         raise
     except BaseException:
-        await _end_rental(client, store, name, pod_id, pod, failed + ([executor] if executor else []))
+        await _end_rental(client, store, name, pod_id, pod, failed + ([executor] if executor else []), held, executor)
         raise
     else:
-        await _end_rental(client, store, name, pod_id, pod, failed)
+        await _end_rental(client, store, name, pod_id, pod, failed, held, executor)
     finally:
         if watch is not None:
             watch.cancel()
@@ -930,12 +956,30 @@ async def lium_rental(
             _HELD_EXECUTORS.discard(executor)
 
 
-async def _end_rental(client: LiumClient, store: RentalStore, name: str, pod_id: str, pod: Pod | None, failed: list) -> None:
-    """Delete the pod and close its record (failed: the nodes not to rent again under this name)."""
+async def _end_rental(
+    client: LiumClient,
+    store: RentalStore,
+    name: str,
+    pod_id: str,
+    pod: Pod | None,
+    failed: list,
+    held: list,
+    executor: str | None,
+) -> None:
+    """Delete the pod and close its record (failed, held: the nodes not to rent again under this name)."""
     await delete_pod(client, pod_id)
     _forget_host_key(pod)
     try:
-        await store.put(name, {"failed_executors": list(dict.fromkeys(failed)), "ended_at": time.time(), "last_pod_id": pod_id})
+        await store.put(
+            name,
+            {
+                "failed_executors": list(dict.fromkeys(failed)),
+                "held_executors": held,
+                "ended_at": time.time(),
+                "last_pod_id": pod_id,
+                "last_executor_id": executor,
+            },
+        )
     except Exception as error:  # noqa: BLE001 - the pod is deleted; the record is an aid for the next rental
         logger.error(f"Lium pod {pod_id} ({name}): its rental record could not be closed: {error}")
 
@@ -1000,7 +1044,11 @@ async def _run_retrying(
 
 
 def crown_pod_name(job: CrownJob) -> str:
-    return f"{POD_NAME_PREFIX}crown-{job_sha256(job)[:12]}"
+    return _crown_pod_name(job_sha256(job))
+
+
+def _crown_pod_name(sha256: str) -> str:
+    return f"{POD_NAME_PREFIX}crown-{sha256[:12]}"
 
 
 async def run_job_on_lium(
@@ -1247,6 +1295,12 @@ class ContentBucket:
                 raise RuntimeError(f"upload of {path} failed")
         finally:
             os.remove(local)
+
+    async def delete(self, path: str) -> None:
+        from core.constants.credentials import BUCKET_NAME
+        from validator.infrastructure.minio_client import async_minio_client
+
+        await async_minio_client.delete_file(BUCKET_NAME, path)
 
     async def read_text(self, path: str) -> str | None:
         """The object's text, or None when it is not there."""
@@ -1661,6 +1715,13 @@ def _lium_job(tournament_id, round_number, job: CrownJob, cfg: LiumConfig, bench
         path = prefix + RESULTS_FILE
         await BUCKET.write_text(path, await asyncio.to_thread(json.dumps, results))
         status = {**base, "status": CHECKING_BENCHMARKS, "results_path": path, "from_lium": True}
+        try:  # the node the results came from: never rented again for the job if they are held (reset_crown_status)
+            record = await cfg.rentals.get(crown_pod_name(job)) if cfg.rentals is not None else None
+        except Exception as error:  # noqa: BLE001 - the results are in: the node is only an aid for a retry
+            record = None
+            logger.warning(f"Crown benchmarks {tournament_id} {job.models[0].label}: the node of the run is unknown: {error}")
+        if (record or {}).get("last_executor_id"):
+            status["lium_executor"] = record["last_executor_id"]
         await _set_status(tournament_id, round_number, job.models[0].label, status, config.psql_db)
         return await _finish(tournament_id, round_number, job, results, benches, status, config)
 
@@ -1805,18 +1866,67 @@ async def crown_state(tournament_id: str, round_number: int, repo: str, db) -> s
     return (await _status(tournament_id, round_number, label, db) or {}).get("status")
 
 
-async def reset_crown_status(tournament_id: str, round_number: int, db) -> list[str]:
+async def reset_crown_status(tournament_id: str, round_number: int, db, rentals: RentalStore | None = None) -> list[str]:
     """An operator retry: every held or parked crown run of the round starts over (no failure count, no backoff); the
-    labels reset."""
+    labels reset. A held run's results file is moved aside first (_set_aside_results: only fresh results are checked
+    after the retry) and the node they came from (lium_executor) is never rented again for the job (hold_executor)."""
+    rentals = rentals if rentals is not None else DbRentals(db)
     rows = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=CROWN_STATUS_BENCHMARK, round_number=round_number)
     reset = []
     for row in rows:
         details = row.get("details") or {}
         if details.get("status") == BENCHMARKS_DONE:
             continue
+        if details.get("status") == BENCHMARKS_HELD:
+            await _set_aside_results(bucket_prefix(tournament_id, row["hotkey"]), details.get("results_path"))
+            if details.get("lium_executor") and details.get("job_sha256"):
+                await hold_executor(rentals, _crown_pod_name(details["job_sha256"]), str(details["lium_executor"]))
         await _set_status(tournament_id, round_number, row["hotkey"], {"reset_at": gates._now().isoformat()}, db)
         reset.append(row["hotkey"])
     return reset
+
+
+async def _set_aside_results(prefix: str, results_path: str | None) -> None:
+    """Move a held job's results files (the job's results.json, and results_path when it is under the job's prefix) to
+    held-<time>-<name>, so no later step reads them: a held result is only ever looked at again by a person."""
+    stamp = gates._now().strftime("%Y%m%dT%H%M%S")
+    for path in dict.fromkeys(p for p in (prefix + RESULTS_FILE, results_path) if p and p.startswith(prefix)):
+        text = await BUCKET.read_text(path)
+        if text is None:
+            continue
+        aside = f"{prefix}held-{stamp}-{path.rsplit('/', 1)[-1]}"
+        await BUCKET.write_text(aside, text)
+        await BUCKET.delete(path)
+        logger.warning(f"Crown benchmarks: the held results {path} moved to {aside}")
+
+
+async def hold_tb2_nodes(tournament_id: str, round_number: int, db, rentals: RentalStore | None = None) -> list[str]:
+    """An operator retry that reruns TB2: the node of every held TB2 verification's runs (the TB2 rows' node) is never
+    rented again for that model's TB2 (hold_executor on its tb2_pod_name). Returns the executors held."""
+    rentals = rentals if rentals is not None else DbRentals(db)
+    checks = await side_sql.get_side_benchmarks(
+        tournament_id, db, benchmark=gates.TB2_VERIFY_BENCHMARK, round_number=round_number
+    )
+    held_labels = {row["hotkey"] for row in checks if (row.get("details") or {}).get("status") == gates.TB2_VERIFY_HELD}
+    runs = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=gates.TB2_BENCHMARK, round_number=round_number)
+    held = []
+    for row in runs:
+        details = row.get("details") or {}
+        executor = (details.get("node") or {}).get("executor_id")
+        if row["hotkey"] not in held_labels or not executor or not details.get("repo") or not details.get("task_ids"):
+            continue
+        name = tb2_pod_name(details["repo"], details.get("revision") or "", list(details["task_ids"]))
+        await hold_executor(rentals, name, str(executor))
+        held.append(str(executor))
+    return list(dict.fromkeys(held))
+
+
+async def clear_failed_nodes(db, rentals: RentalStore | None = None) -> int:
+    """An operator retry: every Cascade rental record's failed_executors emptied, so a node whose run failed for a reason
+    not its own may be rented again (held_executors stay). One Cascade tournament rents at a time and the retry refuses
+    while any Cascade pod is live, so these are the retried tournament's jobs (an ended tournament's pod names are never
+    used again). Returns the number of records changed."""
+    return await (rentals if rentals is not None else DbRentals(db)).clear_failed()
 
 
 async def resume_from_bucket(

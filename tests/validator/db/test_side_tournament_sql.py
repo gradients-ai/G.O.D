@@ -197,7 +197,6 @@ def test_the_node_identity_migration_adds_the_coldkey_and_ip_of_an_entry():
         assert "coldkey, ip)" in inspect.getsource(function)
 
 
-
 def test_the_run_watch_migration_adds_the_shard_clock_and_the_lium_rentals():
     migration = Path(__file__).parents[3] / "validator/db/migrations/20270101160000_side_run_watch.sql"
     up, down = migration.read_text().split("-- migrate:down")
@@ -496,3 +495,14 @@ async def test_stage_commits_and_their_reviews_round_trip(connection: asyncpg.Co
     assert (code["code_review"], code["code_review_reason"], code["code_review_commit"]) == ("pending", "bank", "f" * 40)
     with pytest.raises(RuntimeError):
         await side_tournament.update_side_answers_code_review("side_1", "hk", "maths", "clean", None, "e" * 40, db)
+
+
+async def test_an_operator_retry_clears_the_failed_nodes_of_lium_rentals_and_keeps_the_held_ones(connection: asyncpg.Connection):
+    db = _Db(connection)
+    await connection.execute("DELETE FROM side_lium_rentals")
+    await side_tournament.put_side_lium_rental("a", {"failed_executors": ["e1"], "held_executors": ["h1"]}, db)
+    await side_tournament.put_side_lium_rental("b", {"failed_executors": [], "pod_id": "p"}, db)
+    await side_tournament.put_side_lium_rental("c", {"pod_id": "q"}, db)
+    assert await side_tournament.clear_side_lium_failed_executors(db) == 1
+    assert await side_tournament.get_side_lium_rental("a", db) == {"failed_executors": [], "held_executors": ["h1"]}
+    assert await side_tournament.get_side_lium_rental("c", db) == {"pod_id": "q"}

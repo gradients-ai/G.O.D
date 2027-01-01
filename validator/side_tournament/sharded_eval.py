@@ -107,8 +107,10 @@ async def alert_long_run(key: tuple, deployment_id: str, age_s: float, level: in
         None,
         f"Cascade {tournament_id}: shard job {shard} of {hotkey} (eval key {round_number}) on deployment {deployment_id} "
         f"has been live {age_s / 3600:.1f} h, past {level} x the {alert_s / 3600:.0f} h alert ({SHARD_ALERT_HOURS_ENV}). "
-        "It keeps running: no duration cap stops it. If it is stuck, delete the deployment (the shard then fails and "
-        f"is retried) or: python -m ops.tools.side_tournament.final_operator show {tournament_id}",
+        "It keeps running: no duration cap stops it. If it is stuck, delete the deployment. A step that polls the shard "
+        "then fails it and runs it again; if none does (the final parked or waiting for a person), the running row stays "
+        "and still holds its GPUs: drop it with python -m ops.tools.side_tournament.final_operator release-shards "
+        f"{tournament_id} once the deployment is gone (final_operator shards {tournament_id} lists the rows).",
     )
 
 

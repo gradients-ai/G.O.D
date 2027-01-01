@@ -614,6 +614,21 @@ async def put_side_lium_rental(pod_name: str, record: dict, psql_db: PSQLDB) -> 
         )
 
 
+async def clear_side_lium_failed_executors(psql_db: PSQLDB) -> int:
+    """Empty failed_executors on every rental record that has any (an operator retry); held_executors are kept. Returns
+    the number of records changed."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        result = await connection.execute(
+            f"""
+            UPDATE {SIDE_LIUM_RENTALS_TABLE}
+            SET record = jsonb_set(record, '{{failed_executors}}', '[]'::JSONB), updated_at = NOW()
+            WHERE jsonb_typeof(record->'failed_executors') = 'array' AND jsonb_array_length(record->'failed_executors') > 0
+            """
+        )
+    return int(result.split()[-1]) if result else 0
+
+
 # The persistent attempt state of the gate evals and benchmark runs (validator/side_tournament/gates.py, attempt rows):
 # side_benchmarks rows of this benchmark name, hotkey = the model label (or gates.ANY_LABEL), run_index = the gate eval key.
 SIDE_GATE_ATTEMPTS_BENCHMARK = "gate_attempts"
@@ -769,6 +784,28 @@ async def get_live_side_eval_shard_deployments(psql_db: PSQLDB) -> list[dict]:
             """
         )
         return [dict(row) for row in rows]
+
+
+async def drop_stale_side_eval_shard(
+    tournament_id: str, round_number: int, hotkey: str, shard: int, deployment_id: str | None, psql_db: PSQLDB
+) -> bool:
+    """Drop one running shard row an operator found with no live deployment (final.release_stale_shard_rows), only if it
+    is still running on that deployment id (a row re-launched meanwhile is kept). True when dropped."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        status = await connection.execute(
+            f"""
+            DELETE FROM {cst.SIDE_EVAL_SHARDS_TABLE}
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4 AND status = 'running'
+              AND deployment_id IS NOT DISTINCT FROM $5
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            shard,
+            deployment_id,
+        )
+        return bool(status) and status.split()[-1] == "1"
 
 
 async def release_side_eval_shards_of_ended_tournaments(psql_db: PSQLDB) -> int:
