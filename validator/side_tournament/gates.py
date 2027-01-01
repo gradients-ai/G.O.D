@@ -1,11 +1,21 @@
 """The side tournament's benchmark gates on the GRPO eval path (build plan C7).
 
-After a round the round's winning candidate is gated against the round's start model (driver.ROUND_GATES:
-driver_round_gates, ops.tools.benchmarks.gates.no_regression_rule, DP4: no benchmark falls by more than its allowance).
-In the final the challenger is gated against the boss (final._run_gates, uplift_rule, D6). Both read run_round_gates.
+Regression gates: after a round the round's winning candidate is gated against the round's start model (driver.ROUND_GATES:
+driver_round_gates; in the final final._run_gates), ops.tools.benchmarks.gates.no_regression_rule (DP4: no benchmark falls
+by more than its allowance), on stages.StageSpec.gate_benchmarks (round_benchmarks; WanderingWeights, 2027-01-01): R1
+mmlu_pro; R2 heldout:if; the final heldout:if and maths (AIME).
 
-Gate benchmarks per round: stages.StageSpec.gate_benchmarks (WanderingWeights, 2027-01-01): R1 none; R2 heldout:if; the
-final heldout:if, heldout:maths, ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED.
+Boss benchmarks (the final only): a finalist that beat the boss on code and passed its regression gates runs
+StageSpec.boss_benchmarks (boss_benchmarks: ifeval, mmlu_pro, lcb, plus tb2 when GATE_TB2_ENABLED) against the boss
+reference model (final.boss_reference_repo), uplift_rule (D6). The boss's vector on each is its first stored measurement on
+that set, from any tournament (see Storage), so it is not evaluated again; only the finalist is. Both kinds run through
+run_round_gates (the final calls it twice: once per list).
+
+Code grading: lcb is graded by code_tests like the code pool. A gate eval goes through the same path as the final's code
+pool eval (sharded_eval.run_sharded_grpo_eval, run_evaluation_basilica_grpo_absolute), which splits any task graded by
+code_tests: the GPU pod only generates, and the configured code grader (validator/evaluation/code_grader.py,
+SIDE_CODE_GRADER_BACKEND, the rented CPU box) grades. No grader configured: the lcb eval is an evaluation error, retried and
+then failed closed.
 
 Held-out gates ("heldout:<stage>", WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test set",
 "also not in R1"): the set is the stage's pool split for this round (stages.gate_split_name: gate_r2 in round 2,
@@ -17,27 +27,33 @@ an earlier stage. Its allowance is the binomial placeholder (GATE_ALLOWANCES Non
 
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through TB2_RUNNER (an
 ops.tools.benchmarks.tb2_box.TB2BoxRunner, set by whoever rents the box; None fails tb2 closed). Its set is a seeded draw of
-TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed), each run TB2_RUNS_PER_TASK times per
-model. A model's runs are stored in side_benchmarks (round_number, hotkey = the model label, one row per run, item_scores
-per task with None for an infra failure, details: set hash, task ids, tooling) and reused from any round of the tournament
-with the same set hash and label. Per task the score is the resolved rate over its scored runs; a task not scored for
-either model is left out for both, and fewer than TB2_MIN_SCORED_FRACTION of the tasks scored, or two models run on
-different tooling (box GPU type, pins, agent cap), fails closed.
+TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed, tournament_gate_seed: tb2's set stays
+per tournament), each run TB2_RUNS_PER_TASK times per model. A model's runs are stored in side_benchmarks (round_number,
+hotkey = the model label, one row per run, item_scores per task with None for an infra failure, details: set hash, task
+ids, tooling) and reused from any round of the tournament with the same set hash and label (never from another
+tournament: the box's tooling may differ week to week). Per task the score is the resolved rate over its scored runs; a
+task not scored for either model is left out for both, and fewer than TB2_MIN_SCORED_FRACTION of the tasks scored, or two
+models run on different tooling (box GPU type, pins, agent cap), fails closed.
 
-Gate sets (build_gate_set): one seeded draw per benchmark and tournament (tournament_gate_seed; benchmark_seed per
-benchmark), so every round and every model of a tournament sees the same items of a benchmark. Items come from the
-ops/tools/benchmarks loaders (GATE_LOADERS) and are written as GRPO eval records (prompt + extra_data JSON, extra_data
-carrying the question id under task_id) with the reward function that grades them: if_checks (IFEval, without the
-minimum-content check), code_tests (LiveCodeBench), math_answer (AIME), mmlu_pro_reward (MMLU-Pro).
+Gate sets (build_gate_set): one seeded draw per public benchmark, the same in every tournament (public_gate_seed, a fixed
+seed of GATE_SET_VERSION; benchmark_seed per benchmark), so every round, model and week sees the same items and set hash
+of a benchmark. Items come from the ops/tools/benchmarks loaders (GATE_LOADERS) and are written as GRPO eval records
+(prompt + extra_data JSON, extra_data carrying the question id under task_id) with the reward function that grades them:
+if_checks (IFEval, without the minimum-content check), code_tests (LiveCodeBench), math_answer (AIME), mmlu_pro_reward
+(MMLU-Pro).
 
 Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval_key(round, GATE_BENCHMARK_INDEX[name]) in
 side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items). Models are stored under
 a label "gate:<repo>@<hub revision>" in the hotkey column, so a vector is always tied to one revision. A model's vector
 on a set is reused from any gate key of the tournament holding the same benchmark's set with the same hash and the same
 label: round n's winner is round n+1's start model, so its vectors on a public benchmark both rounds gate on
-are not evaluated again (a held-out set is another split each round, so it is never reused across rounds).
-Every gate eval of a benchmark uses one sampling seed key (tournament, benchmark, set hash), so a
-reused vector is the one a new eval would give.
+are not evaluated again (a held-out set is another split each round, so it is never reused across rounds). On a public
+benchmark the boss role's vector is then looked up in other tournaments too (side_sql.get_first_side_eval_keys: its
+earliest stored eval with that label and set hash, at most CROSS_TOURNAMENT_LOOKUPS tried). Every gate eval of a public
+set uses one sampling seed key (benchmark, set hash), with no tournament in it, so a vector reused from any tournament is
+the one a new eval would give; a held-out set's key is (tournament, benchmark, set hash). A reused vector whose eval-set
+fingerprints differ from the challenger's (the fingerprint includes the original model's chat template) is not paired:
+the boss is evaluated again in this tournament.
 
 run_round_gates is idempotent and does one step per call (plan the missing sets and evaluate, all at once, the models
 missing on any set), and returns None until every set holds both vectors. It FAILS CLOSED: a benchmark with no GRPO gate,
@@ -100,6 +116,11 @@ GATE_BENCHMARK_INDEX = {
 }
 GATE_LABEL_PREFIX = "gate:"
 GATE_SEED_KEY = "side-gates"
+# The public benchmarks' draw: one fixed seed for every tournament, so a set (and its hash) is the same every week and a
+# model's stored vector on it is reused from any tournament. Bump the version to draw new public sets.
+GATE_SET_VERSION = 1
+# At most this many earlier stored evals of a model on a set are tried when a vector is looked up in other tournaments.
+CROSS_TOURNAMENT_LOOKUPS = 5
 _SET_CACHE_SIZE = 8
 
 ItemLoader = Callable[[], list[BenchmarkItem]]
@@ -293,16 +314,36 @@ async def _round_gate_set(tournament_id: str, round_number: int, benchmark: str,
 
 
 def tournament_gate_seed(tournament_id: str) -> int:
+    """The seed of a tournament's own draws: tb2's task set (the public GRPO sets use public_gate_seed)."""
     return int.from_bytes(hashlib.sha256(f"{GATE_SEED_KEY}:{tournament_id}".encode()).digest()[:8], "big")
 
 
+def public_gate_seed() -> int:
+    """The one seed of the public benchmarks' sets (ifeval, maths, lcb, mmlu_pro), the same in every tournament."""
+    return int.from_bytes(hashlib.sha256(f"{GATE_SEED_KEY}:public:v{GATE_SET_VERSION}".encode()).digest()[:8], "big")
+
+
 def round_benchmarks(round_number: int) -> tuple[str, ...]:
-    """The gate benchmarks of a cascade round: its stage's gate_benchmarks, plus tb2 in the final when GATE_TB2_ENABLED."""
+    """The regression gates of a cascade round against its start model: its stage's gate_benchmarks."""
+    return tuple(stages.spec(stages.stage_of_round(round_number)).gate_benchmarks)
+
+
+def boss_benchmarks(round_number: int) -> tuple[str, ...]:
+    """The benchmarks the final's challenger runs against the boss's stored scores: the stage's boss_benchmarks, plus tb2
+    in the final when GATE_TB2_ENABLED. Empty for a round without any."""
     item = stages.spec(stages.stage_of_round(round_number))
-    names = tuple(item.gate_benchmarks)
+    names = tuple(item.boss_benchmarks)
     if item.is_final and bcst.GATE_TB2_ENABLED and "tb2" not in names:
         names += ("tb2",)
     return names
+
+
+def _seed_key(tournament_id: str, benchmark: str, set_hash: str) -> str:
+    """The sampling seed key of every gate eval of a set: a public set's does not name the tournament, so a vector stored
+    in any tournament is the one a new eval would give; a held-out set's does (its set is the tournament's own split)."""
+    if heldout_stage(benchmark) is None:
+        return f"{GATE_SEED_KEY}:{benchmark}:{set_hash[:16]}"
+    return f"{GATE_SEED_KEY}:{tournament_id}:{benchmark}:{set_hash[:16]}"
 
 
 def gate_allowance(benchmark: str, n_items: int) -> float | None:
@@ -379,16 +420,28 @@ async def _label_vector(tournament_id: str, key: int, label: str, set_hash: str,
     return vectors[label], fingerprints
 
 
-async def _find_vector(tournament_id: str, round_number: int, benchmark: str, label: str, set_hash: str, db):
-    """label's vector on this round's set, else on the same benchmark's set of another round with the same hash:
-    (vector, fingerprints, key it came from) or None."""
+async def _find_vector(
+    tournament_id: str, round_number: int, benchmark: str, label: str, set_hash: str, db, other_tournaments: bool = False
+):
+    """label's vector on this round's set, else on the same benchmark's set of another round with the same hash, else
+    (other_tournaments, public benchmarks only) its first stored vector on a set with that hash in another tournament
+    (side_sql.get_first_side_eval_keys): (vector, fingerprints, key, tournament it came from) or None."""
     index = GATE_BENCHMARK_INDEX[benchmark]
     keys = [stages.gate_eval_key(round_number, index)]
     keys += [stages.gate_eval_key(n, index) for n in stages.CASCADE_ROUND_NUMBERS if n != round_number]
     for key in keys:
         found = await _label_vector(tournament_id, key, label, set_hash, db)
         if found is not None:
-            return (*found, key)
+            return (*found, key, tournament_id)
+    if not other_tournaments or heldout_stage(benchmark) is not None:
+        return None
+    stored = await side_sql.get_first_side_eval_keys(
+        label, set_hash, keys, db, exclude_tournament_id=tournament_id, limit=CROSS_TOURNAMENT_LOOKUPS
+    )
+    for other, key in stored:
+        found = await _label_vector(other, key, label, set_hash, db)
+        if found is not None:
+            return (*found, key, other)
     return None
 
 
@@ -415,7 +468,7 @@ async def _evaluate(
     A failure is counted (GATE_EVAL_ATTEMPTS) and retried on the next call."""
     task = gate_set.task or _gate_task(tournament_id, gate_set.benchmark, gate_set, start_repo)
     set_hash = evals.question_set_sha256(plan)
-    seed_key = f"{GATE_SEED_KEY}:{tournament_id}:{gate_set.benchmark}:{set_hash[:16]}"
+    seed_key = _seed_key(tournament_id, gate_set.benchmark, set_hash)
 
     async def one(label: str, repo: str, revision: str) -> None:
         ledger = sharded_eval.ShardLedger(tournament_id, key, label, db)
@@ -589,12 +642,24 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
     return "row", row
 
 
-async def run_round_gates(tournament_id: str, round_number: int, start_repo: str, candidate_repo: str, config) -> GateRun | None:
-    """One step of the gates of candidate_repo (the challenger) against start_repo (the boss: the round's start model, or
-    the final's boss) on round_number's gate benchmarks. None while a step ran or is still needed (call again); the
-    GateRun once every benchmark has both vectors or one failed closed. Idempotent: everything is read from the database."""
+async def run_round_gates(
+    tournament_id: str,
+    round_number: int,
+    start_repo: str,
+    candidate_repo: str,
+    config,
+    benchmarks: tuple[str, ...] | None = None,
+) -> GateRun | None:
+    """One step of the gates of candidate_repo (the challenger) against start_repo (the boss role: the round's start
+    model, or in the final's boss pass the boss reference model) on benchmarks (None: round_number's regression gates,
+    round_benchmarks). None while a step ran or is still needed (call again); the GateRun once every benchmark has both
+    vectors or one failed closed. Idempotent: everything is read from the database.
+
+    On a public benchmark the boss role's vector is also looked up in other tournaments (its first stored vector on the
+    same set, same label), so it is evaluated once and then reused every week; the challenger is always evaluated in
+    this tournament. A reused vector whose eval-set fingerprints differ from the challenger's is evaluated again here."""
     db = config.psql_db
-    names = list(round_benchmarks(round_number))
+    names = list(round_benchmarks(round_number) if benchmarks is None else benchmarks)
     run = GateRun(round_number=round_number, benchmarks=names)
     if not names:
         run.per_benchmark["-"] = {"error": "the round has no gate benchmark"}
@@ -610,7 +675,7 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
         "challenger": (model_label(candidate_repo, candidate_rev), candidate_repo, candidate_rev),
         "boss": (model_label(start_repo, start_rev), start_repo, start_rev),
     }
-    seed = tournament_gate_seed(tournament_id)
+    seed, public_seed = tournament_gate_seed(tournament_id), public_gate_seed()
 
     pending: list[tuple[int, GateSet, list[list[str]], dict[str, tuple[str, str]]]] = []
     tb2_pending = []
@@ -629,7 +694,7 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
             continue
         key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
         try:
-            gate_set = await _round_gate_set(tournament_id, round_number, name, seed, config)
+            gate_set = await _round_gate_set(tournament_id, round_number, name, public_seed, config)
         except GateSetError as error:  # fail closed: a set that cannot be built does not pass
             return _closed(run, name, f"{type(error).__name__}: {error}")
         except Exception as error:  # noqa: BLE001 - an outage (bucket, content service): retried, closed after a few tries
@@ -648,18 +713,26 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
 
         found, missing = {}, {}
         for role, (label, repo, revision) in models.items():
-            vector = await _find_vector(tournament_id, round_number, name, label, set_hash, db)
+            vector = await _find_vector(tournament_id, round_number, name, label, set_hash, db, other_tournaments=role == "boss")
             if vector is not None:
                 found[role] = vector
             elif label not in missing:
                 if _FAILED_EVALS.get((tournament_id, key, label), 0) >= bcst.GATE_EVAL_ATTEMPTS:
                     return _closed(run, name, f"the eval of {label} failed {bcst.GATE_EVAL_ATTEMPTS} times")
                 missing[label] = (repo, revision)
+        reused = found.get("boss")
+        if (
+            reused is not None and "challenger" in found and reused[3] != tournament_id and found["challenger"][1] != reused[1]
+        ):  # a stored boss vector from another eval set (e.g. another chat template): the boss is evaluated here once
+            label, repo, revision = models["boss"]
+            if _FAILED_EVALS.get((tournament_id, key, label), 0) >= bcst.GATE_EVAL_ATTEMPTS:
+                return _closed(run, name, f"the eval of {label} failed {bcst.GATE_EVAL_ATTEMPTS} times")
+            missing[label] = (repo, revision)
         if missing:
             pending.append((key, gate_set, plan, missing))
             continue
 
-        (challenger, c_prints, c_key), (boss, b_prints, b_key) = found["challenger"], found["boss"]
+        (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
         if c_prints != b_prints:
             return _closed(run, name, "the two models were evaluated on different eval-set fingerprints")
         n_items = len(challenger)
@@ -675,6 +748,7 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
             "challenger_model": models["challenger"][0],
             "boss_model": models["boss"][0],
             "boss_vector_from_key": b_key,
+            "boss_vector_from_tournament": b_tournament,
             "challenger_vector_from_key": c_key,
         }
         if gate_set.split is not None:

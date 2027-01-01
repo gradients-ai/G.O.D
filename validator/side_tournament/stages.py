@@ -12,7 +12,8 @@ seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question
 round tests on (r1, r2 or final), a spare split for the top-ups of an undecided cut and, for the IF and maths stages, the
 held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test
 set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and gate_final (the final's), the maths pool
-gate_final. A gate split is never a round's test set or a top-up, and like every pool question it is not in the train file.
+gate_final (drawn, no gate reads it since the final's maths check is on AIME). A gate split is never a round's test set
+or a top-up, and like every pool question it is not in the train file.
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
@@ -100,9 +101,13 @@ class StageSpec:
     dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
-    # Gates (WanderingWeights, 2027-01-01): R1 none; R2 the held-out IF slice; the final the held-out IF and maths slices
-    # plus the public benchmarks. Never the stage's own skill.
+    # Regression gates against the round's start model (gates.no_regression_rule), WanderingWeights, 2027-01-01: R1
+    # MMLU-Pro; R2 the held-out IF slice; the final the held-out IF slice and maths (AIME). Never the stage's own skill.
     gate_benchmarks: tuple[str, ...] = field(default=())
+    # The final only: the benchmarks the finalist then runs against the boss's stored scores (gates.uplift_rule; the boss's
+    # vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks adds tb2
+    # when enabled.
+    boss_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
     # each file's sha256); the task's train and test files by name (code: one questions file for both).
@@ -144,7 +149,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=4,
-        gate_benchmarks=(),  # WanderingWeights, 2027-01-01: no R1 gates for now; add one if regressions show up
+        gate_benchmarks=("mmlu_pro",),  # WanderingWeights, 2027-01-01: R1 checks MMLU-Pro does not regress
         # The IF set built by build_if_dataset.py (58,091 questions), in side/datasets/if/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="a921de6032b001f6223ed5dfdc44d40f1ab722087fa385453c069177f7e53b87",
@@ -185,9 +190,11 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
-        # WanderingWeights, 2027-01-01: the held-out IF and maths slices (gate_final) "plus the bench" (IFEval stays);
-        # maths and mmlu_pro are bot defaults; gates.round_benchmarks adds tb2 when enabled
-        gate_benchmarks=("heldout:if", "heldout:maths", "ifeval", "maths", "mmlu_pro"),
+        # WanderingWeights, 2027-01-01: regression checks on the held-out IF slice (gate_final) and maths (AIME) against
+        # the round's start model, then "the other benchmarks" against the boss's stored scores. The maths pool's
+        # gate_final split is still drawn (kept out of the train file) but no gate reads it.
+        gate_benchmarks=("heldout:if", "maths"),
+        boss_benchmarks=("ifeval", "mmlu_pro", "lcb"),
         # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",
@@ -231,7 +238,7 @@ def round_split_name(round_number: int) -> str:
 
 def gate_split_name(round_number: int) -> str:
     """The held-out gate split a round is gated on (in the earlier stages' pools): round 2 gate_r2, the final gate_final.
-    Raises UnknownStageError for a round with no held-out gate split (round 1 is ungated)."""
+    Raises UnknownStageError for a round with no held-out gate split (round 1: it gates on MMLU-Pro only)."""
     if round_number == 2:
         return GATE_SPLIT_R2
     if round_number == SIDE_FINAL_ROUND_NUMBER:

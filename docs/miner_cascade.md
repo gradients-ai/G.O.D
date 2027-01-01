@@ -252,13 +252,17 @@ A gate checks that a new model did not lose an earlier stage's skill.
 
 | Round | Compared | Gates | Rule |
 | --- | --- | --- | --- |
-| 1 (IF) | | none | |
+| 1 (IF) | the candidate against the round's start model | MMLU-Pro | no gate falls by more than its allowance |
 | 2 (maths) | the candidate against the round's start model | the IF pool's round 2 slice (300 held-out IF questions) | no gate falls by more than its allowance |
-| Final (code), from week 2 | the challenger against the boss | the IF pool's final slice and the maths pool's final slice (300 held-out questions each), IFEval, maths (AIME-style), MMLU-Pro. Terminal-Bench 2: planned | see [The final and the boss](#the-final-and-the-boss) |
+| Final (code), from week 2 | the challenger against the final's start model | the IF pool's final slice (300 held-out IF questions), maths (AIME-style) | no gate falls by more than its allowance |
+| Final (code), from week 2, after the checks above pass | the challenger against the boss's stored scores | IFEval, MMLU-Pro, LiveCodeBench. Terminal-Bench 2: planned | see [The final and the boss](#the-final-and-the-boss) |
 
 - A held-out slice is graded with its stage's own reward function, with the same prompts as that stage's round.
 - Round 2 and the final use different IF slices, so the final's IF gate questions were never evaluated before the final.
-- Each public benchmark's items are drawn once per tournament, so every round and model sees the same items. Set sizes are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
+- Each public benchmark's items are drawn once, with one fixed seed, so every round, model and week sees the same items. Set sizes are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
+- A model's score on a public benchmark is measured once and then reused. The boss's scores are the ones measured when it was first gated; only the challenger is evaluated each week.
+- A held-out slice is new every tournament, so both models are evaluated on it every time.
+- LiveCodeBench is graded like the code stage: the GPU only generates, and the same sandboxed CPU grader runs the tests.
 - An allowance is set just above that gate's run-to-run noise. The values are TBD. Until they are measured, the code uses a placeholder from the set's size.
 - A gate that fails to run fails the gate.
 
@@ -271,6 +275,7 @@ The miner kept by round 2's cut is the challenger. It plays the boss on the code
 - **The boss.** From week 2 the boss is the previous Cascade champion's script at the commit it won with. In week 1 there is no champion: the current text champion's script plays, as a baseline only.
 - Both train from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model). The challenger gets its code answers file; the boss gets none.
 - Both are scored on the code pool's 500 final questions.
+- **The boss's benchmark scores.** For the benchmarks against the boss, the boss is the champion's final model from the tournament it won, not the boss trained this week. Its scores are its first stored ones. If it has none yet, it is evaluated once and those are kept.
 - Planned: from week 2, round 1 starts from the previous champion's final model. Today round 1 starts from the task's model.
 
 | Week | The challenger wins when |

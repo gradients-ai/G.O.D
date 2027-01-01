@@ -57,6 +57,9 @@ class World:
         self.previous = previous
         self.uplifts = uplifts or GOOD
         self.gate_calls: list[tuple[str, str]] = []
+        self.regression_calls: list[tuple[str, str]] = []
+        self.regression_regress: dict[str, float] = {}  # benchmark -> drop of the challenger against the start model
+        self.previous_candidates: list[dict] = [{"hotkey": C, "repo": "org/c-crowned-final", "lower_bound": 0.1}]
         self.created = 0
         self.participants: dict = {}
         self.task_created = False
@@ -146,6 +149,9 @@ class World:
             return dict(world.evals)
 
         async def get_candidates(tid, _):
+            if tid != TID:
+                won = world.previous and tid == world.previous["champion_tournament_id"]
+                return list(world.previous_candidates) if won else []
             return sorted(world.candidates.values(), key=lambda c: -c["lower_bound"])
 
         async def insert_candidates(tid, rows, _):
@@ -177,6 +183,19 @@ class World:
                 allowances={name: BENCHMARK_ALLOWANCES[name] for name in world.uplifts},
             )
 
+        async def regression(tid, challenger_repo, start_repo, config):
+            world.regression_calls.append((challenger_repo, start_repo))
+            names = ["heldout:if", "maths"]
+            return final.gates.GateRun(
+                round_number=final.SIDE_FINAL_ROUND_NUMBER,
+                benchmarks=names,
+                per_benchmark={
+                    name: {"challenger_mean": POINT - world.regression_regress.get(name, 0.0), "boss_mean": POINT}
+                    for name in names
+                },
+                allowances={name: 0.02 for name in names},
+            )
+
         side = final.side_sql
         monkeypatch.setattr(side, "get_side_final_verdict", get_verdict)
         monkeypatch.setattr(side, "get_previous_side_champion", previous_champion)
@@ -194,6 +213,7 @@ class World:
         monkeypatch.setattr(final.tournament_sql, "get_training_status_for_task", statuses)
         monkeypatch.setattr(final, "get_base_contestant", base_contestant)
         monkeypatch.setattr(final, "_benchmark_scores", scores)
+        monkeypatch.setattr(final, "_regression_scores", regression)
         monkeypatch.setattr(final.rounds, "create_side_round_task", create_task)
         monkeypatch.setattr(final.task_sql, "get_nodes_assigned_to_task", nodes)
         monkeypatch.setattr(final.task_sql, "get_task", get_task)
@@ -302,6 +322,33 @@ async def test_week_two_challenger_beating_the_boss_and_the_gate_wins(monkeypatc
     assert (world.verdict["champion_hotkey"], world.verdict["champion_tournament_id"]) == (A, TID)
     assert world.payouts == [(1, A, pytest.approx(FIRST)), (2, C, pytest.approx(SECOND))]  # the old boss's owner 2nd
     assert len(world.gate_calls) == 1
+    # the regression checks against the final's start model, then the boss benchmarks against the champion's crowned
+    # model (its stored first scores), not the boss retrained this week
+    assert world.regression_calls == [(f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{A[:8]}", START)]
+    assert world.gate_calls == [(world.regression_calls[0][0], "org/c-crowned-final")]
+    assert world.candidates[A]["gates"]["regression"]["passed"] is True
+
+
+@pytest.mark.asyncio
+async def test_week_two_challenger_that_regresses_against_the_start_model_does_not_win(monkeypatch):
+    world = _world({A: 0.9, BOSS: 0.5})
+    world.regression_regress = {"maths": 0.2}
+    config = world.install(monkeypatch)
+    assert (await _drive(world, config))[-1] is True
+    assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] == C
+    assert world.gate_calls == []  # the boss benchmarks never run after a failed regression check
+    gates_row = world.candidates[A]["gates"]
+    assert gates_row["passed"] is False and gates_row["regression"]["regressed"] == ["maths"]
+    assert "regression check" in world.verdict["verdict_text"]
+
+
+@pytest.mark.asyncio
+async def test_the_boss_reference_falls_back_to_this_weeks_boss_without_a_crowned_model(monkeypatch):
+    world = _world({A: 0.9, BOSS: 0.5})
+    world.previous_candidates = []  # e.g. a week-1 champion whose baseline boss did not train: no candidate row
+    config = world.install(monkeypatch)
+    assert (await _drive(world, config))[-1] is True
+    assert world.gate_calls[0][1] == f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{BOSS[:8]}"
 
 
 @pytest.mark.asyncio
@@ -389,14 +436,22 @@ async def test_week_two_gates_still_running_hold_the_final(monkeypatch):
 async def test_the_final_gates_are_the_gates_module_challenger_against_the_boss(monkeypatch):
     calls = []
 
-    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config):
-        calls.append((tid, round_number, start_repo, candidate_repo))
+    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=None):
+        calls.append((tid, round_number, start_repo, candidate_repo, benchmarks))
+        if benchmarks is None:  # the regression pass: passes
+            return final.gates.GateRun(
+                round_number=round_number,
+                benchmarks=["heldout:if", "maths"],
+                per_benchmark={n: {"challenger_mean": 0.5, "boss_mean": 0.5} for n in ("heldout:if", "maths")},
+                allowances={"heldout:if": 0.02, "maths": 0.02},
+            )
         return None
 
     monkeypatch.setattr(final.gates, "run_round_gates", run_round_gates)
     assert await final._benchmark_scores(TID, "challenger", "boss", SimpleNamespace()) is None
-    assert await final._run_gates(TID, "challenger", "boss", SimpleNamespace()) is None
-    assert calls == [(TID, final.SIDE_FINAL_ROUND_NUMBER, "boss", "challenger")] * 2
+    assert await final._run_gates(TID, "challenger", "start", "boss", SimpleNamespace()) is None
+    boss = (TID, final.SIDE_FINAL_ROUND_NUMBER, "boss", "challenger", ("ifeval", "mmlu_pro", "lcb"))
+    assert calls == [boss, (TID, final.SIDE_FINAL_ROUND_NUMBER, "start", "challenger", None), boss]
 
 
 @pytest.mark.asyncio
@@ -409,8 +464,17 @@ async def test_the_final_gate_fails_closed_on_a_benchmark_without_an_allowance(m
             allowances={"maths": 0.02, "mmlu_pro": None},
         )
 
+    async def no_regression(*_):
+        return final.gates.GateRun(
+            round_number=final.SIDE_FINAL_ROUND_NUMBER,
+            benchmarks=["maths"],
+            per_benchmark={"maths": {"challenger_mean": 0.5, "boss_mean": 0.5}},
+            allowances={"maths": 0.02},
+        )
+
     monkeypatch.setattr(final, "_benchmark_scores", scores)
-    passed, view = await final._run_gates(TID, "challenger", "boss", SimpleNamespace())
+    monkeypatch.setattr(final, "_regression_scores", no_regression)
+    passed, view = await final._run_gates(TID, "challenger", "start", "boss", SimpleNamespace())
     assert passed is False and view["reason"] == "mmlu_pro has no allowance"
 
 

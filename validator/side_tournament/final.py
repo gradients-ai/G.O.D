@@ -15,9 +15,14 @@ holds, and returns True once the verdict is recorded (a later call returns True 
 3. once both trainings have settled, each trained model is evaluated on the code pool's final split (sharded_eval, one model
    per call), keeping the same questions, decoding and eval-set fingerprint for both;
 4. the challenger is paired against the boss with advance.final_beats_boss (99% lower bound of challenger - boss above 0);
-5. from week 2, a challenger that beat the boss goes through the benchmark gates (D6): ops.tools.benchmarks.gates.uplift_rule
-   over the per-benchmark scores of gates.run_round_gates (the final's gate benchmarks on the GRPO eval path, one step per
-   call; a benchmark that cannot run fails the gate closed);
+5. from week 2, a challenger that beat the boss goes through two gate passes of gates.run_round_gates (GRPO eval path, one
+   step per call; a benchmark that cannot run fails the gate closed). First the regression checks against the final's
+   start model (start_model_repo; StageSpec.gate_benchmarks: heldout:if and maths, no_regression_rule, as round 2). If
+   they pass, the boss benchmarks (StageSpec.boss_benchmarks: ifeval, mmlu_pro, lcb; uplift_rule, D6) against the boss
+   reference model (boss_reference_repo: the champion's final model of the tournament it won, the model gated when it
+   took the crown). The boss reference's vector on each is its first stored measurement (gates: reused from any
+   tournament on the same fixed set), so after the first week it is not evaluated again; only the challenger is. The boss
+   retrained this week plays the code head-to-head only;
 6. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
    tournaments' rule, 2nd place plus a bonus per task the overall challenger won against the boss, see place_payouts). Week 1: the
    challenger wins and becomes the champion, the boss's result is recorded as a baseline. Week 2+: a challenger that beat the
@@ -261,16 +266,64 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
     return len(todo) == 1
 
 
+async def boss_reference_repo(previous: dict | None, boss_repo: str, config: Config) -> str:
+    """The boss model of the boss benchmarks: the champion's final model in the tournament it won (its side_final_candidates
+    repo there, the model gated when it took the crown), so its stored first scores are reused every week it holds. When
+    that tournament has no candidate row for it (a week-1 champion whose baseline boss did not train): boss_repo, this
+    week's trained boss."""
+    if previous is not None:
+        rows = await side_sql.get_side_final_candidates(previous["champion_tournament_id"], config.psql_db)
+        row = next((r for r in rows if r["hotkey"] == previous["champion_hotkey"] and r.get("repo")), None)
+        if row is not None:
+            return row["repo"]
+    return boss_repo
+
+
+async def _regression_scores(tournament_id: str, challenger_repo: str, start_repo: str, config: Config) -> gates.GateRun | None:
+    """One step of the final's regression checks: gates.run_round_gates on the final's gate_benchmarks, the challenger
+    against the final's start model. None while the gate evals run."""
+    return await gates.run_round_gates(tournament_id, SIDE_FINAL_ROUND_NUMBER, start_repo, challenger_repo, config)
+
+
 async def _benchmark_scores(tournament_id: str, challenger_repo: str, boss_repo: str, config: Config) -> gates.GateRun | None:
-    """One step of the final's gates (gates.run_round_gates on the final's gate benchmarks, the challenger against the
-    boss): per benchmark {challenger_mean, boss_mean} or an error (fail closed). None while the gate evals run."""
-    return await gates.run_round_gates(tournament_id, SIDE_FINAL_ROUND_NUMBER, boss_repo, challenger_repo, config)
+    """One step of the final's boss benchmarks (gates.run_round_gates on gates.boss_benchmarks, the challenger against the
+    boss reference, whose stored vectors are reused): per benchmark {challenger_mean, boss_mean} or an error (fail closed).
+    None while the gate evals run."""
+    return await gates.run_round_gates(
+        tournament_id,
+        SIDE_FINAL_ROUND_NUMBER,
+        boss_repo,
+        challenger_repo,
+        config,
+        benchmarks=gates.boss_benchmarks(SIDE_FINAL_ROUND_NUMBER),
+    )
 
 
-async def _run_gates(tournament_id: str, challenger_repo: str, boss_repo: str, config: Config) -> tuple[bool, dict] | None:
-    """The final gate (D6, uplift_rule) over the final's gate benchmarks; None while the gate evals still run."""
+def _regression_view(rule: dict) -> dict:
+    return {key: rule.get(key) for key in ("passed", "reason", "uplifts", "allowances", "dropped", "regressed")}
+
+
+async def _run_gates(
+    tournament_id: str, challenger_repo: str, start_repo: str, boss_repo: str, config: Config
+) -> tuple[bool, dict] | None:
+    """The final gate: the regression checks against start_repo (no_regression_rule), then, if they pass, the boss
+    benchmarks against boss_repo (D6, uplift_rule). None while either pass's gate evals still run. The view is the boss
+    pass's (_gate_view) with the regression pass under "regression"; a failed regression pass is the reason."""
+    from ops.tools.benchmarks.gates import no_regression_rule
     from ops.tools.benchmarks.gates import uplift_rule
 
+    if gates.round_benchmarks(SIDE_FINAL_ROUND_NUMBER):
+        run = await _regression_scores(tournament_id, challenger_repo, start_repo, config)
+        if run is None:
+            return None
+        check = no_regression_rule(run.per_benchmark, run.allowances, benchmarks=tuple(run.benchmarks))
+        if run.failed is not None:
+            check = check.model_copy(update={"passed": False, "reason": run.closed_reason()})
+        regression = _regression_view(check.model_dump())
+        if not check.passed:
+            return False, {"passed": False, "reason": f"regression check: {check.reason}", "regression": regression}
+    else:
+        regression = None
     run = await _benchmark_scores(tournament_id, challenger_repo, boss_repo, config)
     if run is None:
         return None
@@ -278,7 +331,7 @@ async def _run_gates(tournament_id: str, challenger_repo: str, boss_repo: str, c
     rule = uplift_rule(run.per_benchmark, tuple(run.benchmarks), allowances)
     if run.failed is not None:
         rule = rule.model_copy(update={"passed": False, "reason": run.closed_reason()})
-    return rule.passed, _gate_view(rule.model_dump())
+    return rule.passed, {**_gate_view(rule.model_dump()), "regression": regression}
 
 
 async def _conclude(
@@ -388,9 +441,11 @@ async def run_final_step(
     if week_one or candidate is None or not candidate["beats_boss"]:
         return await _conclude(tournament_id, challenger, runner_up, previous, False, absent, config)
     if candidate["gates_passed"] is None:
-        boss_repo = _repo(await task_sql.get_expected_repo_name(UUID(task_id), BOSS_HOTKEY, db))
         try:
-            outcome = await _run_gates(tournament_id, candidate["repo"], boss_repo, config)
+            boss_repo = _repo(await task_sql.get_expected_repo_name(UUID(task_id), BOSS_HOTKEY, db))
+            reference = await boss_reference_repo(previous, boss_repo, config)
+            start_repo = start_model_repo or (await task_sql.get_task(UUID(task_id), db)).model_id
+            outcome = await _run_gates(tournament_id, candidate["repo"], start_repo, reference, config)
         except Exception as error:  # a benchmark run that cannot finish is retried, never a verdict
             logger.error(f"Side final {tournament_id}: gates of {challenger[:8]} failed to run, will retry: {error}")
             return False

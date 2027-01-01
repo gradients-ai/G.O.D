@@ -379,6 +379,36 @@ async def get_side_evals(tournament_id: str, round_number: int, psql_db: PSQLDB)
         return [dict(row) for row in rows]
 
 
+async def get_first_side_eval_keys(
+    hotkey: str,
+    test_set_sha256: str,
+    round_numbers: list[int],
+    psql_db: PSQLDB,
+    exclude_tournament_id: str | None = None,
+    limit: int = 5,
+) -> list[tuple[str, int]]:
+    """(tournament_id, round_number) of the stored evals of hotkey on a set with this hash under one of round_numbers, in
+    any tournament but exclude_tournament_id: the earliest first (by the first shard's created_at), at most limit."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT tournament_id, round_number FROM {cst.SIDE_EVALS_TABLE}
+            WHERE hotkey = $1 AND test_set_sha256 = $2 AND round_number = ANY($3::INT[])
+              AND ($4::TEXT IS NULL OR tournament_id <> $4)
+            GROUP BY tournament_id, round_number
+            ORDER BY MIN(created_at), tournament_id, round_number
+            LIMIT $5
+            """,
+            hotkey,
+            test_set_sha256,
+            list(round_numbers),
+            exclude_tournament_id,
+            limit,
+        )
+        return [(row["tournament_id"], row["round_number"]) for row in rows]
+
+
 async def insert_side_benchmark(
     tournament_id: str,
     hotkey: str,

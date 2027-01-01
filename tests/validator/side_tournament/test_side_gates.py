@@ -24,7 +24,9 @@ from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
 # The gate machinery tests gate R1, R2 and the final on public benchmarks only (the prod lists, WanderingWeights,
-# 2027-01-01: R1 none, R2 heldout:if, the final heldout:if, heldout:maths and public benchmarks; tests marked prod_gates).
+# 2027-01-01: R1 mmlu_pro, R2 heldout:if, the final heldout:if and maths, then ifeval, mmlu_pro and lcb against the boss;
+# tests marked prod_gates).
+MACHINERY_BOSS_GATES = ("ifeval", "maths", "mmlu_pro")
 MACHINERY_GATES = {
     stages.Stage.IF: ("maths", "lcb", "mmlu_pro"),
     stages.Stage.MATHS: ("ifeval", "lcb", "mmlu_pro"),
@@ -40,6 +42,7 @@ def _machinery_gates(request, monkeypatch):
     patched = dict(stages.STAGES)
     for stage, names in MACHINERY_GATES.items():
         patched[stage] = dataclasses.replace(patched[stage], gate_benchmarks=names)
+    patched[stages.Stage.CODE] = dataclasses.replace(patched[stages.Stage.CODE], boss_benchmarks=MACHINERY_BOSS_GATES)
     monkeypatch.setattr(stages, "STAGES", patched)
 
 
@@ -77,6 +80,7 @@ class Store:
         self.eval_tasks: list = []
         self.fail: dict[str, int] = {}  # repo -> evals left to fail
         self.fingerprint = "fp"
+        self.lookups: list[tuple] = []
 
     def rate(self, repo: str, benchmark: str) -> float:
         return self.rates.get((repo, benchmark), 0.5)
@@ -99,6 +103,16 @@ class Store:
         async def insert_evals(rows, db):
             for row in rows:
                 self.evals.setdefault((row["tournament_id"], row["round_number"]), []).append(dict(row))
+
+        async def first_keys(hotkey, set_hash, round_numbers, db, exclude_tournament_id=None, limit=5):
+            self.lookups.append((hotkey, set_hash))
+            out = []
+            for (tid, key), rows in self.evals.items():  # insertion order: the first stored first
+                if tid == exclude_tournament_id or key not in round_numbers:
+                    continue
+                if any(r["hotkey"] == hotkey and r.get("test_set_sha256") == set_hash for r in rows):
+                    out.append((tid, key))
+            return out[:limit]
 
         async def hub_revision(repo):
             return self.revisions[repo]
@@ -137,6 +151,7 @@ class Store:
         monkeypatch.setattr(side, "get_side_eval_sets", get_sets)
         monkeypatch.setattr(side, "get_side_evals", get_evals)
         monkeypatch.setattr(side, "insert_side_evals", insert_evals)
+        monkeypatch.setattr(side, "get_first_side_eval_keys", first_keys)
         monkeypatch.setattr(sharded_eval, "hub_revision", hub_revision)
         monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run_eval)
         monkeypatch.setattr(gates, "GATE_LOADERS", {name: (lambda items=items: list(items)) for name, items in pools.items()})
@@ -159,12 +174,23 @@ def store(monkeypatch):
     return s
 
 
-async def _until_done(store, round_number, start, candidate, calls=6):
+async def _until_done(store, round_number, start, candidate, calls=6, tid=TID, benchmarks=None):
     for _ in range(calls):
-        run = await gates.run_round_gates(TID, round_number, start, candidate, store.config)
+        run = await gates.run_round_gates(tid, round_number, start, candidate, store.config, benchmarks=benchmarks)
         if run is not None:
             return run
     raise AssertionError("the gates did not finish")
+
+
+async def _boss_step(store, boss, candidate, tid=TID):
+    return await gates.run_round_gates(tid, FINAL, boss, candidate, store.config, benchmarks=gates.boss_benchmarks(FINAL))
+
+
+async def _boss_done(store, boss, candidate, tid=TID):
+    """The final's boss pass: the challenger against the boss reference on gates.boss_benchmarks."""
+    return await _until_done(
+        store, stages.SIDE_FINAL_ROUND_NUMBER, boss, candidate, tid=tid, benchmarks=gates.boss_benchmarks(FINAL)
+    )
 
 
 # ---- gate sets
@@ -172,31 +198,32 @@ async def _until_done(store, round_number, start, candidate, calls=6):
 
 @pytest.mark.prod_gates
 def test_round_benchmarks_are_the_agreed_lists():
-    # WanderingWeights, 2027-01-01: R1 runs no gates; R2 only the R1 skill, on the IF pool's held-out slice; the final the
-    # held-out IF and maths slices "plus the bench"
-    assert gates.round_benchmarks(1) == ()
+    # WanderingWeights, 2027-01-01: regression checks against the start model: R1 MMLU-Pro; R2 the held-out IF slice; the
+    # final the held-out IF slice and maths (AIME). Then the finalist runs ifeval, mmlu_pro and lcb against the boss.
+    assert gates.round_benchmarks(1) == ("mmlu_pro",)
     assert gates.round_benchmarks(2) == ("heldout:if",)
-    assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == (
-        "heldout:if",
-        "heldout:maths",
-        "ifeval",
-        "maths",
-        "mmlu_pro",
-    )
+    assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("heldout:if", "maths")
+    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "mmlu_pro", "lcb")
+    assert "lcb" in gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
+    assert gates.boss_benchmarks(1) == gates.boss_benchmarks(2) == ()
     assert bcst.GATE_TB2_ENABLED is False
 
 
 @pytest.mark.prod_gates
 def test_prod_gates_fit_the_key_space_and_have_an_allowance():
-    names = {name for n in stages.CASCADE_ROUND_NUMBERS for name in gates.round_benchmarks(n)} | {"tb2"}
+    names = {name for n in stages.CASCADE_ROUND_NUMBERS for name in gates.round_benchmarks(n) + gates.boss_benchmarks(n)}
+    names |= {"tb2"}
     assert names <= set(gates.GATE_BENCHMARK_INDEX) and names <= set(bcst.GATE_ALLOWANCES)
     assert len(set(gates.GATE_BENCHMARK_INDEX.values())) == len(gates.GATE_BENCHMARK_INDEX)
     assert max(gates.GATE_BENCHMARK_INDEX.values()) < stages.MAX_GATE_BENCHMARKS
     assert bcst.GATE_ALLOWANCES["heldout:if"] is None and bcst.GATE_ALLOWANCES["heldout:maths"] is None  # placeholder
 
 
-@pytest.mark.prod_gates
 async def test_an_ungated_round_passes_without_any_eval(monkeypatch):
+    patched = dict(stages.STAGES)
+    patched[stages.Stage.IF] = dataclasses.replace(patched[stages.Stage.IF], gate_benchmarks=())
+    monkeypatch.setattr(stages, "STAGES", patched)
+
     async def no_run(*args, **kwargs):
         raise AssertionError("an ungated round must not launch gate evals")
 
@@ -205,10 +232,11 @@ async def test_an_ungated_round_passes_without_any_eval(monkeypatch):
     assert outcome.passed is True and outcome.ran is False
 
 
-def test_tb2_joins_the_final_only_when_enabled(monkeypatch):
+def test_tb2_joins_the_final_boss_benchmarks_only_when_enabled(monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
-    assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2")
-    assert "tb2" not in gates.round_benchmarks(1) + gates.round_benchmarks(2)
+    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2")
+    assert "tb2" not in gates.round_benchmarks(1) + gates.round_benchmarks(2) + gates.round_benchmarks(FINAL)
+    assert "tb2" not in gates.boss_benchmarks(1) + gates.boss_benchmarks(2)
 
 
 def test_build_gate_set_is_a_seeded_draw_of_grpo_records_with_the_matching_reward(monkeypatch):
@@ -309,7 +337,7 @@ async def test_a_benchmark_that_cannot_be_built_fails_closed(store, monkeypatch)
 
 async def test_tb2_enabled_without_a_runner_fails_the_final_closed(store, monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
-    run = await _until_done(store, stages.SIDE_FINAL_ROUND_NUMBER, BASE, X)
+    run = await _boss_done(store, BASE, X)
     assert "no TB2 runner" in run.per_benchmark["tb2"]["error"]
     from ops.tools.benchmarks.gates import uplift_rule
 
@@ -486,7 +514,7 @@ def test_the_tb2_pool_is_the_runners_87_tasks():
 async def test_tb2_runs_both_models_on_the_same_seeded_tasks_and_stores_each_run(tb2_store):
     store = tb2_store
     store.tb2.rates[X] = 0.6
-    run = await _until_done(store, FINAL, BASE, X)
+    run = await _boss_done(store, BASE, X)
     assert run.benchmarks == ["ifeval", "maths", "mmlu_pro", "tb2"]
     assert [(repo, rev) for repo, rev, _, _ in store.tb2.calls] == [(X, "rev-x1"), (BASE, "rev-base")]
     tasks = {call[2] for call in store.tb2.calls}
@@ -505,19 +533,19 @@ async def test_tb2_runs_both_models_on_the_same_seeded_tasks_and_stores_each_run
     assert len(stored) == 2 * bcst.TB2_RUNS_PER_TASK and {r["round_number"] for r in stored} == {FINAL}
     assert {r["hotkey"] for r in stored} == {gates.model_label(X, "rev-x1"), gates.model_label(BASE, "rev-base")}
     assert all(r["details"]["task_ids"] == drawn and len(r["item_scores"]) == 10 for r in stored)
-    again = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)  # idempotent: nothing runs again
+    again = await _boss_step(store, BASE, X)  # idempotent: nothing runs again
     assert again == run and len(store.tb2.calls) == 2
 
 
 async def test_tb2_resumes_after_a_restart_with_the_missing_model_only(tb2_store, monkeypatch):
     store = tb2_store
     store.tb2.fail[X] = 1
-    assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None
+    assert await _boss_step(store, BASE, X) is None
     monkeypatch.setattr(gates, "_FAILED_EVALS", {})
     monkeypatch.setattr(gates, "_SET_CACHE", {})
-    assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None
+    assert await _boss_step(store, BASE, X) is None
     assert [repo for repo, *_ in store.tb2.calls] == [X, BASE, X]
-    run = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)
+    run = await _boss_step(store, BASE, X)
     assert run is not None and "error" not in run.per_benchmark["tb2"]
 
 
@@ -525,7 +553,7 @@ async def test_a_tb2_task_not_scored_for_one_model_is_left_out_for_both(tb2_stor
     store = tb2_store
     _, drawn, _ = gates.tb2_task_set(gates.tournament_gate_seed(TID))
     store.tb2.infra[X] = {drawn[0]}
-    run = await _until_done(store, FINAL, BASE, X)
+    run = await _boss_done(store, BASE, X)
     row = run.per_benchmark["tb2"]
     assert row["n_items"] == 9 and row["left_out"] == [drawn[0]] and row["n_tasks"] == 10
 
@@ -534,17 +562,17 @@ async def test_too_few_scored_tb2_tasks_fail_closed(tb2_store):
     store = tb2_store
     _, drawn, _ = gates.tb2_task_set(gates.tournament_gate_seed(TID))
     store.tb2.infra[BASE] = set(drawn[:3])  # 7 of 10 scored: below TB2_MIN_SCORED_FRACTION
-    run = await _until_done(store, FINAL, BASE, X)
+    run = await _boss_done(store, BASE, X)
     assert run.failed == "tb2" and "7 of 10" in run.per_benchmark["tb2"]["error"]
 
 
 async def test_tb2_runs_on_different_tooling_fail_closed(tb2_store):
     store = tb2_store
-    assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None  # both stored on H200
+    assert await _boss_step(store, BASE, X) is None  # both stored on H200
     for row in store.benchmarks:
         if row["hotkey"] == gates.model_label(BASE, "rev-base"):
             row["details"]["tooling"] = {**row["details"]["tooling"], "gpu_name": "NVIDIA A100"}
-    run = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)
+    run = await _boss_step(store, BASE, X)
     assert run.failed == "tb2" and "tooling" in run.per_benchmark["tb2"]["error"]
 
 
@@ -552,8 +580,8 @@ async def test_a_tb2_run_that_keeps_failing_fails_closed(tb2_store):
     store = tb2_store
     store.tb2.fail[X] = 100
     for _ in range(bcst.GATE_EVAL_ATTEMPTS):
-        assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None
-    run = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)
+        assert await _boss_step(store, BASE, X) is None
+    run = await _boss_step(store, BASE, X)
     assert run.failed == "tb2" and "failed 3 times" in run.per_benchmark["tb2"]["error"]
 
 
@@ -561,7 +589,7 @@ async def test_tb2_stays_out_of_rounds_1_and_2_and_of_the_final_when_off(tb2_sto
     store = tb2_store
     await _until_done(store, 1, BASE, X)
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
-    run = await _until_done(store, FINAL, BASE, X)
+    run = await _boss_done(store, BASE, X)
     assert "tb2" not in run.benchmarks and store.tb2.calls == []
 
 
@@ -732,15 +760,99 @@ async def test_a_held_out_gate_without_its_split_fails_closed(held):
 
 
 @pytest.mark.prod_gates
-async def test_the_final_gates_on_both_held_out_slices_and_the_benchmarks(held):
+async def test_the_final_regression_checks_are_held_out_if_and_maths_against_the_start_model(held):
     run = await _until_done(held, FINAL, BASE, X)
-    assert run.benchmarks == ["heldout:if", "heldout:maths", "ifeval", "maths", "mmlu_pro"] and run.failed is None
-    for name, stage in (("heldout:if", "if"), ("heldout:maths", "maths")):
-        key = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX[name])
-        assert [row["question_ids"] for row in held.sets[(TID, key)]] == [_split_ids(stage, "gate_final")]
-        assert run.per_benchmark[name]["split"] == "gate_final" and run.allowances[name] is not None
-    maths_tasks = {t.task_id for t in held.eval_tasks if t.system_prompt == "maths system prompt"}
-    assert maths_tasks == {held.round_tasks[2].task_id}
+    assert run.benchmarks == ["heldout:if", "maths"] and run.failed is None
+    key = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX["heldout:if"])
+    assert [row["question_ids"] for row in held.sets[(TID, key)]] == [_split_ids("if", "gate_final")]
+    assert run.per_benchmark["heldout:if"]["split"] == "gate_final" and run.allowances["heldout:if"] is not None
+    assert {t.task_id for t in held.eval_tasks if t.system_prompt is None and t.ds == "side-if:v1"} == {
+        held.round_tasks[1].task_id
+    }
+    assert "heldout:maths" not in run.per_benchmark  # dropped from the final (its pool split is still drawn)
+
+
+# ---- the boss benchmarks: the boss reference's first stored scores, reused across tournaments
+
+TID2, TID3 = "tourn-gates-2", "tourn-gates-3"
+REF, REF2 = "org/champion-final", "org/champion-final-2"
+
+
+@pytest.fixture
+def boss_store(store):
+    store.revisions.update({REF: "rev-ref", REF2: "rev-ref2"})
+    return store
+
+
+async def test_a_public_set_is_the_same_in_every_tournament(store):
+    one = await _until_done(store, 1, BASE, X)
+    two = await _until_done(store, 1, BASE, Y, tid=TID2)
+    for name in one.benchmarks:
+        assert one.per_benchmark[name]["set_hash"] == two.per_benchmark[name]["set_hash"]
+        assert one.per_benchmark[name]["seed"] == two.per_benchmark[name]["seed"]
+        key = one.per_benchmark[name]["eval_key"]
+        assert store.sets[(TID, key)] == store.sets[(TID2, key)]
+    seeds = {(bench, seed) for _, _, bench, seed in store.eval_calls}
+    assert len(seeds) == len(one.benchmarks)  # one sampling seed key per public set, whatever the tournament
+    assert all(TID not in seed and TID2 not in seed for _, seed in seeds)
+
+
+@pytest.mark.prod_gates
+async def test_the_boss_reference_is_evaluated_once_then_reused_in_later_tournaments(boss_store):
+    store = boss_store
+    store.rates[(REF, "lcb")] = 0.3
+    week2 = await _boss_done(store, REF, X)  # no stored vector of REF yet: evaluated once, here
+    assert week2.benchmarks == ["ifeval", "mmlu_pro", "lcb"] and week2.failed is None
+    ref = gates.model_label(REF, "rev-ref")
+    assert sorted(bench for _, label, bench, _ in store.eval_calls if label == ref) == ["ifeval", "lcb", "mmlu_pro"]
+    assert {row["boss_vector_from_tournament"] for row in week2.per_benchmark.values()} == {TID}
+
+    before = len(store.eval_calls)
+    week3 = await _boss_done(store, REF, Y, tid=TID2)  # the boss holds: only the new finalist is evaluated
+    new = store.eval_calls[before:]
+    assert {label for _, label, _, _ in new} == {gates.model_label(Y, "rev-y1")}
+    assert sorted(bench for _, _, bench, _ in new) == ["ifeval", "lcb", "mmlu_pro"]
+    for name in week3.benchmarks:
+        row = week3.per_benchmark[name]
+        assert row["boss_vector_from_tournament"] == TID and row["set_hash"] == week2.per_benchmark[name]["set_hash"]
+        assert row["boss_mean"] == week2.per_benchmark[name]["boss_mean"]
+    assert week3.per_benchmark["lcb"]["boss_mean"] == 0.3
+    assert (TID2, week3.per_benchmark["lcb"]["eval_key"]) in store.sets  # the set is planned in this tournament too
+
+    before = len(store.eval_calls)
+    await _boss_done(store, REF2, Y, tid=TID3)  # a new boss with no stored vector: evaluated once
+    ref2 = gates.model_label(REF2, "rev-ref2")
+    assert sorted(bench for _, label, bench, _ in store.eval_calls[before:] if label == ref2) == ["ifeval", "lcb", "mmlu_pro"]
+    again = len(store.eval_calls)
+    await gates.run_round_gates(TID3, FINAL, REF2, Y, store.config, benchmarks=gates.boss_benchmarks(FINAL))
+    assert len(store.eval_calls) == again
+
+
+@pytest.mark.prod_gates
+async def test_held_out_gates_are_evaluated_for_both_models_every_tournament(held):
+    await _until_done(held, FINAL, BASE, X)
+    before = len(held.eval_calls)
+    run = await _until_done(held, FINAL, BASE, Y, tid=TID2)  # the same start model in another tournament
+    new = held.eval_calls[before:]
+    base = gates.model_label(BASE, "rev-base")
+    assert sorted(label for _, label, bench, _ in new if bench == "heldout:if") == sorted(
+        [base, gates.model_label(Y, "rev-y1")]
+    )  # never reused from another tournament (its split is the tournament's own)
+    assert [label for _, label, bench, _ in new if bench == "maths"] == [gates.model_label(Y, "rev-y1")]  # public: reused
+    assert run.per_benchmark["heldout:if"]["boss_vector_from_tournament"] == TID2
+    assert run.per_benchmark["maths"]["boss_vector_from_tournament"] == TID
+
+
+@pytest.mark.prod_gates
+async def test_a_reused_boss_vector_on_another_eval_set_fingerprint_is_evaluated_again_here(boss_store):
+    store = boss_store
+    await _boss_done(store, REF, X)
+    store.fingerprint = "other chat template"
+    before = len(store.eval_calls)
+    run = await _boss_done(store, REF, Y, tid=TID2)
+    ref = gates.model_label(REF, "rev-ref")
+    assert sorted(bench for _, label, bench, _ in store.eval_calls[before:] if label == ref) == ["ifeval", "lcb", "mmlu_pro"]
+    assert run.failed is None and {row["boss_vector_from_tournament"] for row in run.per_benchmark.values()} == {TID2}
 
 
 @pytest.mark.prod_gates

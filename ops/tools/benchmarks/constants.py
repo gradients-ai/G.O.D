@@ -50,9 +50,10 @@ BENCHMARK_ALLOWANCES = {
 # scored by the absolute GRPO evaluator (k samples per item at its own decoding,
 # validator.evaluation.constants.GRPO_EVAL_SAMPLES_PER_PROMPT), not by this harness's runners.
 #
-# The gate benchmarks per round (WanderingWeights, 2027-01-01, in stages.StageSpec.gate_benchmarks): R1 none; R2 heldout:if
-# (a held-out slice of the IF stage's own pool); the final heldout:if, heldout:maths, ifeval, maths, mmlu_pro, plus tb2
-# when GATE_TB2_ENABLED.
+# The gate benchmarks per round (WanderingWeights, 2027-01-01): regression checks against the round's start model
+# (stages.StageSpec.gate_benchmarks): R1 mmlu_pro; R2 heldout:if (a held-out slice of the IF stage's own pool); the final
+# heldout:if and maths. Then the final's boss benchmarks (StageSpec.boss_benchmarks) against the boss's stored scores:
+# ifeval, mmlu_pro, lcb, plus tb2 when GATE_TB2_ENABLED.
 #
 # D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
 # figure where one exists, else measured. A float here is that figure. None: NOT MEASURED YET (placeholder): the gate uses
