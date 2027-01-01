@@ -74,7 +74,6 @@ from validator.evaluation.code_grading import check_generation
 from validator.evaluation.code_grading import encode_generation
 from validator.evaluation.grpo_generation import generation_settings
 from validator.evaluation.grpo_generation import rows_from_records
-from validator.evaluation.grpo_scoring import GrpoEvalSuccess
 from validator.evaluation.grpo_scoring import canonical_settings_json
 from validator.side_tournament import evals
 from validator.side_tournament import gates
@@ -669,14 +668,14 @@ async def grade_results(
         entry = await code_grader.grade_entry(model.label, encode_generation(generation), rows, dataset_type, runner)
         if not isinstance(entry, dict) or "per_example_losses" not in entry:
             raise CrownResultsError(f"{bench.name}: grading failed: {entry}")
-        success = GrpoEvalSuccess.model_validate(entry)
+        # entry: a GrpoEvalSuccess dump (grade_entry validated it)
         try:
-            scores = evals.accuracies_from_losses(success.per_example_losses)
+            scores = evals.accuracies_from_losses(list(entry["per_example_losses"]))
         except evals.SideEvalError as error:
             raise CrownResultsError(f"{bench.name}: {error}") from None
         if len(scores) != len(bench.gate_set.question_ids):
             raise CrownResultsError(f"{bench.name}: {len(scores)} scores for {len(bench.gate_set.question_ids)} items")
-        graded[bench.name] = GradedBench(dict(zip(bench.gate_set.question_ids, scores)), success.eval_set_fingerprint)
+        graded[bench.name] = GradedBench(dict(zip(bench.gate_set.question_ids, scores)), str(entry["eval_set_fingerprint"]))
     return graded
 
 
