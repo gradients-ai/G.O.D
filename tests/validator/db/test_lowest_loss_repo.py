@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from validator.db.database import PSQLDB
 from validator.db.sql.tasks import NETUID
+from validator.db.sql.tasks import get_lowest_loss_ranked_repo_for_task
 from validator.db.sql.tasks import get_lowest_loss_repo_for_task
 
 
@@ -114,3 +115,40 @@ class TestLowestLossRepo:
         tid = await _new_task(db, ids)
         await _seed_miner(db, tid, "hkPenalized", "org/x", test_loss=0.1, quality_score=0.0)
         assert await get_lowest_loss_repo_for_task(tid, db) is None
+
+
+async def _seed_ranked_miner(db, task_id, hotkey, repo, *, reason, test_loss=0.5):
+    await _seed_miner(db, task_id, hotkey, repo, test_loss=test_loss, quality_score=0.0)
+    async with await db.connection() as conn:
+        await conn.execute(
+            "UPDATE task_nodes SET score_reason=$3 WHERE task_id=$1 AND hotkey=$2", task_id, hotkey, reason
+        )
+
+
+RANKED = ("Ranked 1st by ", "Ranked below top 1 by ", "Bottom 25% ranked by ")
+
+
+class TestLowestLossRankedRepo:
+    """get_lowest_loss_ranked_repo_for_task: the classification carry-forward's pick, by score reason, not quality_score."""
+
+    async def test_picks_the_lowest_ranked_loss_and_skips_unranked_results(self, winner_db):
+        db, ids = winner_db
+        tid = await _new_task(db, ids)
+        await _seed_ranked_miner(db, tid, "hkA", "org/A", reason="Ranked 1st by loss", test_loss=0.3)
+        await _seed_ranked_miner(db, tid, "hkB", "org/B", reason="Ranked below top 1 by loss", test_loss=0.4)
+        await _seed_ranked_miner(db, tid, "hkFail", "org/fail", reason="Non-finetuned submission", test_loss=0.1)
+        assert await get_lowest_loss_ranked_repo_for_task(tid, db, ranked_reason_prefixes=RANKED) == "org/A"
+
+    async def test_an_excluded_hotkey_falls_through_to_the_next_ranked_result(self, winner_db):
+        db, ids = winner_db
+        tid = await _new_task(db, ids)
+        await _seed_ranked_miner(db, tid, "hkA", "org/A", reason="Ranked 1st by loss", test_loss=0.3)
+        await _seed_ranked_miner(db, tid, "hkB", "org/B", reason="Ranked below top 1 by loss", test_loss=0.4)
+        picked = await get_lowest_loss_ranked_repo_for_task(tid, db, ranked_reason_prefixes=RANKED, exclude_hotkeys=["hkA"])
+        assert picked == "org/B"
+
+    async def test_none_when_nothing_ranked_is_left(self, winner_db):
+        db, ids = winner_db
+        tid = await _new_task(db, ids)
+        await _seed_ranked_miner(db, tid, "hkA", "org/A", reason="Ranked 1st by loss", test_loss=0.3)
+        assert await get_lowest_loss_ranked_repo_for_task(tid, db, ranked_reason_prefixes=RANKED, exclude_hotkeys=["hkA"]) is None
