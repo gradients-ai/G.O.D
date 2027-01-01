@@ -84,3 +84,21 @@ def test_filter_train_rows():
     ]
     kept = clean.filter_train_rows(rows, {"q1"})
     assert kept == rows[1:]
+
+
+def test_strip_hidden_chars_matches_the_per_character_rule():
+    import random
+    import unicodedata
+
+    def reference(text):
+        return "".join(
+            ch
+            for ch in text
+            if ch in ("\n", "\t") or (ch not in clean._ZERO_WIDTH and unicodedata.category(ch) not in ("Cc", "Cf"))
+        )
+
+    rng = random.Random(7)
+    samples = ["plain ascii\ttext\nline", "a​b­c\x00d\x7fe⁠f﻿g", "\U000e0001tag\U000e007f", ""]
+    samples += ["".join(chr(rng.randrange(0x110000)) for _ in range(400)).encode("utf-8", "replace").decode() for _ in range(20)]
+    for text in samples:
+        assert clean.strip_hidden_chars(text) == reference(text)
