@@ -12,7 +12,7 @@ The Cascade tournament ranks miners on how well their training script teaches on
   <b>Cascade</b>
 </p>
 
-[At a glance](#at-a-glance) · [How a week runs](#how-a-week-runs) · [What you submit](#what-you-submit) · [The question sets](#the-question-sets) · [What happens to your answers](#what-happens-to-your-answers) · [Rounds](#rounds) · [The final and the boss](#the-final-and-the-boss) · [What your code receives](#what-your-code-receives) · [Output contract](#output-contract) · [Scoring](#scoring) · [Payout](#payout) · [Fair play and review](#fair-play-and-review) · [Local testing](#local-testing) · [FAQ](#faq) · [Checklist](#checklist)
+[At a glance](#at-a-glance) · [How a week runs](#how-a-week-runs) · [What you submit](#what-you-submit) · [The question sets](#the-question-sets) · [What happens to your answers](#what-happens-to-your-answers) · [Rounds](#rounds) · [The final and the boss](#the-final-and-the-boss) · [What your code receives](#what-your-code-receives) · [Output contract](#output-contract) · [Scoring](#scoring) · [Payout](#payout) · [Fair play and review](#fair-play-and-review) · [Local testing](#local-testing) · [API](#api) · [FAQ](#faq) · [Checklist](#checklist)
 
 Read [miner.md](miner.md) first for how repositories, images, the miner service and the endpoint work. This page covers what the Cascade tournament adds or changes.
 
@@ -475,6 +475,56 @@ Source: [`review.py`](../validator/side_tournament/review.py), [`copy_check.py`]
 ```
 
 Put a file of the cleaned form (`id`, `completion`, `score`) at `answers/answers.json`. Also run it once without `ANSWERS_PATH`, as a stage without answers.
+
+## API
+
+The public subnet API serves the question sets and each week's results. Both are read-only and need no key.
+
+### Questions
+
+```text
+GET /cascade/questions?stage=if|maths|code
+```
+
+- Returns the stage's training questions: every row of its train file. There is no tournament id: the set is the same every week.
+- Never returned: the held-out questions (the IF and maths test files), the week's pool, its gate splits and the code pool audit. A train row whose id is also a held-out id is left out.
+- One JSON object: `stage`, `version` (the frozen set's version), `id_field`, `questions` and `n_questions`.
+- Each question is `{"id", "prompt", "extra"}`. `id` is the id your answers rows use. `extra` is the row's grading data: IF the constraints, maths the gold answer, code its source, url and sample tests only.
+- Maths rows carry no rollouts or SFT traces. Those are in the round task's train file.
+- The response has an `ETag` and `Cache-Control: public, max-age=86400`. Send `If-None-Match` with the `ETag` you have: the answer is `304` while the set is unchanged.
+- `404`: the stage's set is not published yet. `503`: it cannot be read right now; try again later.
+
+The sets are large. Download each once, keep the file and its `ETag`:
+
+```bash
+curl -sS --fail --etag-save if.etag -o if.json "https://<subnet api>/cascade/questions?stage=if"
+```
+
+Source: [`public_questions.py`](../validator/side_tournament/public_questions.py), [`cascade.py`](../validator/endpoints/cascade.py).
+
+### Results
+
+```text
+GET /tournament/{tournament_id}/details
+GET /tournament/latest/details        (key "cascade": the latest completed Cascade tournament)
+GET /tournament/active                (key "cascade": the running one)
+```
+
+A Cascade tournament's details carry the usual fields plus a `cascade` block:
+
+| Field | Meaning |
+| --- | --- |
+| `week_one` | No boss yet. |
+| `boss_hotkey`, `boss_tournament_id` | The champion who owns the boss, and the tournament its model and stored benchmark scores are from. |
+| `stages[]` | Round 1 (IF), round 2 (maths) and the final (round 4, code): `round_number`, `stage`, `status` (`pending`, `active`, `published`), `published_at`, `n_questions` (top-ups included), `start_model` (`repo`, `revision`), `winner_hotkey`, `winner_is_boss`, `carried_forward`, `gates_passed`. |
+| `stages[].entrants[]` | `hotkey`, `is_boss`, `score` (the mean score on every question of the round), `rank`, `advanced`, `rejected`. |
+| `final` | `challenger_hotkey`, `runner_up_hotkey`, `comparisons[]`, `wins`, `needed`, `of`, `verdict` (`pending`, `crowned`, `boss_holds`, `week_one`), `verdict_text`, `champion_hotkey`. |
+| `final.comparisons[]` | One per crown benchmark: `benchmark`, `label`, `delta` (the challenger's lead over the boss in score points, 0.021 = 2.1 points), `lower_bound`, `outcome` (`win`, `tie`, `loss`, `pending`) and `crown_outcome` (the crown rule's own word: `win`, `within_smaller`, `within_larger`, `beyond`). `challenger_score` and `boss_score` are always null: a model's own benchmark score is not published. |
+| `prize` | `emission_share` (the Cascade share of miner emissions), `final` (the verdict is recorded), `places[]` (`position`, `hotkey`, `share` of this tournament's prize, `bonus_wins`), `of_total` (the fraction of all miner emissions the verdict pays, once final). |
+
+Never served: answers, their urls or keys, the pool, per-question or per-item scores, the copy check, code review or gate detail, and the candidates tried.
+
+Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 
 ## FAQ
 
