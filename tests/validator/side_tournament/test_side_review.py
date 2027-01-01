@@ -453,8 +453,35 @@ async def test_a_copy_check_hold_on_the_entry_is_not_a_review_of_the_commit(stor
 
     result = await review.review_side_stage("t1", "if", object(), None, _stage_reviewer(calls))
 
-    assert calls == [] and result.allowed == ["ok"]  # the commit's review was clean: the hold only replaces clean
+    # the copy check runs before round 1, before any code review: its hold says nothing about the commit, which is reviewed
+    assert calls == [("ok", "a" * 40, "if")] and result.allowed == ["ok"]
     assert not review.stage_review_passed(store.rows["ok"], store.stage_rows[0])  # but the entry is still held
+
+
+async def test_only_the_hotkeys_given_are_reviewed(store):
+    calls = []
+    result = await review.review_side_submissions("t1", object(), None, _reviewer(calls), hotkeys={"ok", "bad"})
+    assert sorted(call[0] for call in calls) == ["bad", "ok"]
+    assert {hotkey for hotkey, _, _ in store.writes} == {"ok", "bad"}
+    assert store.rows["unsure"].get("code_review") is None and store.rows["boom"].get("code_review") is None
+    assert result.allowed == ["ok"] and set(result.held) == {"bad"}
+
+
+async def test_only_the_hotkeys_given_have_their_stages_reviewed(store):
+    _cascade(store, ("ok", "bad"))
+    _stage_rows(store, "ok", {"if": B})
+    _stage_rows(store, "bad", {"if": B})
+    calls = []
+    await review.review_side_stages("t1", object(), None, _stage_reviewer(calls), hotkeys={"bad"})
+    assert [hotkey for hotkey, _, _ in calls] == ["bad"]
+
+
+async def test_an_entry_let_play_past_a_copy_check_hold_is_still_reviewed(store):
+    calls = []
+    store.rows["ok"].update(code_review="rejected", code_review_reason="if: copy check: 60% near-copies of x")
+    result = await review.review_side_submissions("t1", object(), None, _reviewer(calls), hotkeys={"ok"})
+    assert len(calls) == 1 and result.allowed == ["ok"]  # the operator's skip of the copy hold is no code review
+    assert store.rows["ok"]["code_review"] == "clean"
 
 
 async def test_rejected_entries_and_stage_files_are_not_reviewed(store):
@@ -602,7 +629,7 @@ def test_decision_q7_default_holds_every_outcome_and_rejects_nothing(monkeypatch
     assert status == "accepted" and status in review.EXCLUDED and reason == review.AUTO_REJECTED + "ships a bank"
 
 
-def test_round_1_waits_the_q7_hold_hours():
+def test_round_2_waits_the_q7_hold_hours():
     from validator.side_tournament import driver
 
     assert driver.SIDE_REVIEW_HOLD_HOURS == review.Q7_REVIEW_HOLD_HOURS > 0
