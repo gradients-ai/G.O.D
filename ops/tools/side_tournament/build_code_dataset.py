@@ -121,9 +121,11 @@ class BuildConfig:
     cluster_fail_share: float = 0.05
     # decontamination
     decontam_ngram: int = 9
-    decontam_min_shared: int = 3  # shared LCB 9-grams for a match
+    decontam_min_shared: int = 3  # shared LCB 9-grams for a match, and at least
+    decontam_min_share: float = 0.2  # this share of the LCB statement's 9-grams (boilerplate links old problems with a few)
     decontam_max_df: int = 3  # LCB 9-grams in more LCB problems than this are boilerplate and ignored
     decontam_title_min_chars: int = 8
+    decontam_max_source_clusters: int = 2  # 9-grams also in more source clusters are ignored
 
 
 # ---- text helpers
@@ -1118,6 +1120,22 @@ def lcb_index_rows(rows: Iterable[dict], file_name: str) -> Iterator[dict]:
         }
 
 
+def _lcb_row(line: bytes) -> dict:
+    """An LCB line without its private tests (most of its bytes): the fields before them are parsed alone when the
+    line has the released key order, else the whole line."""
+    cut = line.find(b', "private_test_cases"')
+    if cut > 0:
+        try:
+            head = json.loads(line[:cut] + b"}")
+        except json.JSONDecodeError:
+            head = {}
+        if isinstance(head, dict) and "question_id" in head and "question_content" in head:
+            return head
+    row = json.loads(line)
+    row.pop("private_test_cases", None)
+    return row
+
+
 def load_lcb(work: Path, local_paths: list[str], limit: int | None, revision: str) -> tuple[list[dict], dict]:
     """LCB problems of every release (test.jsonl .. test6.jsonl) with only ids, keys, titles and statements, cached in
     work/lcb_index.jsonl. Each line also holds the private tests, so the first remote read is long, but it streams."""
@@ -1137,9 +1155,7 @@ def load_lcb(work: Path, local_paths: list[str], limit: int | None, revision: st
                 if limit is not None and n >= limit:
                     break
                 if line.strip():
-                    row = json.loads(line)
-                    row.pop("private_test_cases", None)
-                    rows.append(row)
+                    rows.append(_lcb_row(line))
             out += list(lcb_index_rows(rows, source.rsplit("/", 1)[-1]))
         print(f"[lcb] {source.rsplit('/', 1)[-1]}: {len(out)} problems", file=sys.stderr)
     with open(cache, "w") as f:
@@ -1156,7 +1172,7 @@ def load_lcb(work: Path, local_paths: list[str], limit: int | None, revision: st
     return out, info
 
 
-def lcb_matches(metas: dict[str, Meta], lcb: list[dict], cfg: BuildConfig) -> dict[str, list[dict]]:
+def lcb_matches(metas: dict[str, Meta], lcb: list[dict], cfg: BuildConfig, cluster_of: dict[str, str]) -> dict[str, list[dict]]:
     """Per matched problem id: the LCB problems it matches and how (key, title, ngram)."""
     by_key = {r["key"]: r for r in lcb if r["key"]}
     by_title: dict[str, list[dict]] = defaultdict(list)
@@ -1165,10 +1181,21 @@ def lcb_matches(metas: dict[str, Meta], lcb: list[dict], cfg: BuildConfig) -> di
         if len(title) >= cfg.decontam_title_min_chars:
             by_title[title].append(r)
     gram_index: dict[int, list[int]] = defaultdict(list)
+    lcb_sizes: list[int] = []
     for i, r in enumerate(lcb):
-        for h in ngram_hashes(r["statement"], cfg.decontam_ngram):
+        lcb_grams = ngram_hashes(r["statement"], cfg.decontam_ngram)
+        lcb_sizes.append(max(1, len(lcb_grams)))
+        for h in lcb_grams:
             gram_index[h].append(i)
     grams = {h: idx for h, idx in gram_index.items() if len(idx) <= cfg.decontam_max_df}
+    # A 9-gram shared with LCB that also occurs in many source clusters is boilerplate ("the first line contains a
+    # single integer t"), not a copied statement: only LCB 9-grams are counted, so this stays small.
+    hits: dict[str, set[int]] = {}
+    gram_clusters: dict[int, set[str]] = defaultdict(set)
+    for meta in metas.values():
+        hits[meta.id] = ngram_hashes(load_record(meta)["statement"], cfg.decontam_ngram) & grams.keys()
+        for h in hits[meta.id]:
+            gram_clusters[h].add(cluster_of.get(meta.id, meta.id))
     matches: dict[str, list[dict]] = defaultdict(list)
     for meta in metas.values():
         for key in sorted(meta.keys):
@@ -1178,11 +1205,13 @@ def lcb_matches(metas: dict[str, Meta], lcb: list[dict], cfg: BuildConfig) -> di
             for r in by_title.get(title, []):
                 matches[meta.id].append({"how": "title", "lcb": r["question_id"], "detail": title})
         shared: Counter = Counter()
-        for h in ngram_hashes(load_record(meta)["statement"], cfg.decontam_ngram):
-            shared.update(grams.get(h, ()))
+        for h in hits.get(meta.id, ()):
+            if len(gram_clusters[h]) <= cfg.decontam_max_source_clusters:
+                shared.update(grams[h])
         for i, count in sorted(shared.items()):
-            if count >= cfg.decontam_min_shared:
-                matches[meta.id].append({"how": "ngram", "lcb": lcb[i]["question_id"], "detail": count})
+            if count >= max(cfg.decontam_min_shared, cfg.decontam_min_share * lcb_sizes[i]):
+                detail = {"shared": count, "share": round(count / lcb_sizes[i], 3)}
+                matches[meta.id].append({"how": "ngram", "lcb": lcb[i]["question_id"], "detail": detail})
     return dict(matches)
 
 
@@ -1276,7 +1305,7 @@ def build(
     cluster_of = {qid: cid for cid, members in clusters.items() for qid in members}
 
     lcb, lcb_info = load_lcb(work, lcb_paths or [], lcb_limit, lcb_revision)
-    matches = lcb_matches(metas, lcb, cfg)
+    matches = lcb_matches(metas, lcb, cfg, cluster_of)
     dropped_clusters = {cluster_of[qid] for qid in matches}
     decontam = []
     for cid in sorted(dropped_clusters):

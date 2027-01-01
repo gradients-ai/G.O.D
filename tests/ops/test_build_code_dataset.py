@@ -405,3 +405,41 @@ def test_runner_limits_and_empty_environment():
     assert not b.run_tests("while True:\n    print('y' * 1000)", one, cfg)
     assert not b.run_tests("print(1)", one, cfg)
     assert not b.run_tests("import sys\nsys.exit(3)", one, cfg)
+
+
+def test_ngram_boilerplate_shared_by_many_source_problems_is_not_a_match(tmp_path):
+    boiler = "The first line contains a single integer t the number of test cases in the input data"
+    lcb = [{"question_id": "x1", "title": "", "key": None, "statement": boiler + ". " + LAMP_TEXT}]
+    lcb += [{"question_id": f"y{i}", "title": "", "key": None, "statement": f"Story number {i} about trains."} for i in range(3)]
+    directory = tmp_path / "normalized" / "taco_verified"
+    directory.mkdir(parents=True)
+    texts = [f"Unique legend {i} about apples and pears. " + boiler for i in range(4)] + [LAMP_TEXT]
+    test = {"input": "1 2", "output": "3", "sample": False}
+    records = [
+        {
+            "id": f"q{i}",
+            "source": "taco_verified",
+            "source_id": str(i),
+            "title": None,
+            "url": None,
+            "key": None,
+            "statement": text,
+            "tests": [test],
+            "solutions": ["print(3)"],
+            "meta": {},
+        }
+        for i, text in enumerate(texts)
+    ]
+    (directory / "chunk-00000.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (directory / "chunk-00000.done.json").write_text("{}")
+    metas, _ = b.load_metas(tmp_path, ["taco_verified"], b.BuildConfig())
+    matches = b.lcb_matches(metas, lcb, b.BuildConfig(), {qid: qid for qid in metas})
+    assert set(matches) == {"q4"} and matches["q4"][0]["lcb"] == "x1"
+
+
+def test_lcb_row_drops_private_tests():
+    line = json.dumps(
+        {"question_id": "a", "question_content": "c", "public_test_cases": "[]", "private_test_cases": "zz", "metadata": "{}"}
+    ).encode()
+    assert b._lcb_row(line) == {"question_id": "a", "question_content": "c", "public_test_cases": "[]"}
+    assert b._lcb_row(json.dumps({"private_test_cases": "zz", "question_id": "b"}).encode()) == {"question_id": "b"}
