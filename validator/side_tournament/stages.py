@@ -6,19 +6,18 @@ factory and the checks read (build plan C1, with the decisions of 2027-01-01).
     round 2          maths   ('maths')  R1's top 8        2 x H100           2       top 2 (FINAL_FIELD)
     final (round 4)  code    ('code')   R2's top 2        4 x H100           4       the code winner, then the crown
 
-(WanderingWeights, 2027-01-01; the GPUs and hours are constants in validator/tournament/gpu_requirements.py:
-SIDE_R1_*, SIDE_R2_*, SIDE_FINAL_*, the table above shows their values at the time.) Round 1 has no entrant cap: its players train in batches on the tournament GPUs. The Claude
+(WanderingWeights, 2027-01-01; the GPUs and hours are constants in validator/tournament/gpu_requirements.py, SIDE_R1_*,
+SIDE_R2_* and SIDE_FINAL_*.) Round 1 has no entrant cap: its players train in batches on the tournament GPUs. The Claude
 code review runs before round 2 on round 1's top 8 (driver), not before round 1. There is no round 3: the final keeps
 SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the final already use for the final task. The
 boss trains in no round; the code round's winner meets its stored benchmark scores (the crown, final.py). Each miner
-submits once, before round 1: one
-repo (script) and one answers file per stage. Each stage has its own hidden pool, drawn after the deadline with its own
-seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question set; a stage's pool holds the split its
-round tests on (r1, r2 or final), a spare split for the top-ups of an undecided cut and, for the IF and maths stages, the
-held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test
-set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and gate_final (the final's), the maths pool
-gate_final (drawn, no gate reads it since the final's maths check is on AIME). A gate split is never a round's test set
-or a top-up, and like every pool question it is not in the train file.
+submits once, before round 1: one repo (script) and one answers file per stage. Each stage has its own hidden pool,
+drawn after the deadline with its own seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question
+set; a stage's pool holds the split its round tests on (r1, r2 or final), a spare split for the top-ups of an undecided
+cut and, for the IF and maths stages, the held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01:
+"not on the actual benchmark, but from the test set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and
+gate_final (the final's), the maths pool gate_final (drawn, no gate reads it since the final's maths check is on AIME).
+A gate split is never a round's test set or a top-up, and like every pool question it is not in the train file.
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
