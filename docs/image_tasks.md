@@ -22,10 +22,10 @@ AI Toolkit does not expose O1 reference-image conditioning.
 Each round task is one random draw of a `(model, mode)` slot. The full rules
 are in the [image miner guide](miner_image.md#rounds).
 
-- **Round 1**: one text-to-image task — Z-Image, FLUX.2, or MOSS — capped at
-  30 source pairs.
-- **Round 2**: one task from the slots of Qwen-Image (t2i), Krea2 (t2i),
+- **Round 1**: one task from the slots of Qwen-Image (t2i), Krea2 (t2i),
   Qwen-Image-Edit (edit), and HiDream (t2i and edit).
+- **Round 2**: one text-to-image task — Z-Image, FLUX.2, or MOSS — capped at
+  30 source pairs.
 - **Round 3**: one of six final slots — FLUX.2 / HiDream / MOSS edit, plus
   Krea2 / HiDream / MOSS text-to-image.
 - **Boss round**: four tasks, two edit and two text-to-image, from the final

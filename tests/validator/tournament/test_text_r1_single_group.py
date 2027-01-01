@@ -129,9 +129,9 @@ async def test_image_round_one_single_large_group_creates_three_family_tasks(mon
         _group_round(1, members_per_group=20), "tourn", MagicMock(), image_models=MagicMock()
     )
 
-    assert [call.args[1] for call in image_mock.call_args_list] == list(t_cst.ROUND_ONE_IMAGE_MODEL_TYPES)
+    assert [call.args[1] for call in image_mock.call_args_list] == list(t_cst.SMALL_IMAGE_MODEL_TYPES)
     assert all(
-        call.kwargs["max_num_prompts"] == t_cst.ROUND_ONE_IMAGE_MAX_SYNTH_PAIRS
+        call.kwargs["max_num_prompts"] == t_cst.SMALL_IMAGE_PAIR_CAP
         for call in image_mock.call_args_list
     )
     assert all(
@@ -175,7 +175,7 @@ async def test_image_round_two_picks_model_and_capability_slot(monkeypatch):
 
     await task_creator.create_image_tournament_tasks(round_data, "tourn", MagicMock())
 
-    assert t_cst.ROUND_TWO_IMAGE_TASK_SPECS == (
+    assert t_cst.LARGE_IMAGE_TASK_SPECS == (
         (ImageModelType.QWEN_IMAGE, ImageTrainingMode.TEXT_TO_IMAGE),
         (ImageModelType.KREA2, ImageTrainingMode.TEXT_TO_IMAGE),
         (ImageModelType.QWEN_IMAGE_EDIT_2511, ImageTrainingMode.EDIT),
