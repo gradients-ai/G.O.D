@@ -1133,14 +1133,31 @@ async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatc
         await driver.load_extension_records(None, SimpleNamespace(ds="side-code:v1"), ["i1"], stage="code")
 
 
-def _stage_set(monkeypatch, stage, train_rows, test_rows):
-    """stage_data.stage_files / load_stage_datasets faked: the stage's file set is side-<stage>:v1."""
+def _stage_set(monkeypatch, stage, train_rows, test_rows, audit=None, audit_sha256=None):
+    """stage_data.stage_files / load_stage_datasets faked: the stage's file set is side-<stage>:v1. audit: the bytes of a
+    pinned pool audit in the bucket (MISSING: pinned but not stored), pinned at audit_sha256 (default: its own sha256)."""
+    import hashlib
+
     from datasets import Dataset
 
     from validator.side_tournament import stage_data
 
-    dataset = stages.StageDataset(stages.as_stage(stage), "v1", f"side/datasets/{stage}/v1/", "a" * 64, "train", "test")
-    files = stage_data.StageFiles(dataset, "https://s3/train", "1" * 64, "https://s3/test", "2" * 64)
+    prefix = f"side/datasets/{stage}/v1/"
+    pinned = {}
+    if audit is not None:
+        digest = audit_sha256 or (hashlib.sha256(audit).hexdigest() if isinstance(audit, bytes) else "f" * 64)
+        pinned = {"pool_audit_file": "cheatable.json", "pool_audit_sha256": digest}
+
+        async def download_file(bucket, key, path):
+            assert key == prefix + "cheatable.json"
+            if audit is MISSING:
+                raise OSError("NoSuchKey")
+            with open(path, "wb") as f:
+                f.write(audit)
+
+        monkeypatch.setattr(stage_data, "async_minio_client", SimpleNamespace(download_file=download_file))
+    dataset = stages.StageDataset(stages.as_stage(stage), "v1", prefix, "a" * 64, "train", "test", **pinned)
+    files = stage_data.StageFiles(dataset, "https://s3/train", "1" * 64, "https://s3/test", QUESTIONS_SHA256)
 
     async def stage_files(name):
         assert stages.as_stage(name) == stages.as_stage(stage)
@@ -1152,6 +1169,87 @@ def _stage_set(monkeypatch, stage, train_rows, test_rows):
 
     monkeypatch.setattr(stage_data, "stage_files", stage_files)
     monkeypatch.setattr(stage_data, "load_stage_datasets", load)
+
+
+MISSING = object()
+QUESTIONS_SHA256 = "2" * 64  # the faked test file's (code: the questions file's) manifest sha256
+
+
+def _code_row(qid):
+    extra = {"task_id": qid, "tests": [{"input": qid, "output": qid[::-1]}]}
+    return {"prompt": f"Print {qid} reversed.", "extra": json.dumps(extra)}
+
+
+def _audit(excluded, questions_sha256=QUESTIONS_SHA256, complete=True):
+    doc = {"questions_sha256": questions_sha256, "complete": complete, "pool_excluded": {q: ["cluster"] for q in excluded}}
+    return json.dumps(doc).encode()
+
+
+CODE_ROWS = [_code_row(f"c{i}") for i in range(1100)]  # 100 excluded: exactly the code pool's 1,000 left
+CODE_EXCLUDED = {f"c{i}" for i in range(0, 1100, 11)}
+
+
+async def test_the_code_pool_source_carries_its_audit_exclusions(monkeypatch):
+    _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=_audit(CODE_EXCLUDED))
+    source = await driver.load_stage_source(SimpleNamespace(), "code")
+    assert source.pool_excluded == CODE_EXCLUDED and len(source.candidates) == 1100
+
+
+def _real_code_loader(world, monkeypatch):
+    """The world's sources, but the code stage through the real loader (load_stage_manifest_source) and its pool audit."""
+    fake = driver.load_stage_source
+
+    async def source(config, stage):
+        if stages.as_stage(stage) is stages.Stage.CODE:
+            return await driver.load_stage_manifest_source(config, stages.Stage.CODE)
+        return await fake(config, stage)
+
+    monkeypatch.setattr(driver, "load_stage_source", source)
+
+
+async def test_the_code_pool_never_draws_an_audit_excluded_question(world, monkeypatch):
+    _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=_audit(CODE_EXCLUDED))
+    _real_code_loader(world, monkeypatch)
+    world.add(A)
+    assert await step(world) == "pool"
+    code = {r["question_id"] for r in world.pool if r["stage"] == "code"}
+    assert code == {f"c{i}" for i in range(1100)} - CODE_EXCLUDED  # every drawable one, no excluded one
+    for stage in ("if", "maths"):  # unchanged: their full pools from their own sets
+        rows = [r for r in world.pool if r["stage"] == stage]
+        assert len(rows) == stages.spec(stage).pool_size and all(r["question_id"].startswith(PREFIX[stage]) for r in rows)
+
+
+@pytest.mark.parametrize(
+    "audit, audit_sha256",
+    [
+        (_audit(CODE_EXCLUDED), "0" * 64),  # not the pinned file
+        (_audit(CODE_EXCLUDED, questions_sha256="9" * 64), None),  # an audit of another questions file
+        (_audit(CODE_EXCLUDED, complete=False), None),  # a slice
+        (b"{not json", None),
+        (MISSING, None),  # pinned but not in the bucket
+    ],
+    ids=["sha256-mismatch", "questions-sha256-mismatch", "incomplete", "unreadable", "missing"],
+)
+async def test_a_bad_or_missing_code_pool_audit_holds_every_pool(world, monkeypatch, audit, audit_sha256):
+    from validator.tasks.datasets.fetch import DataFetchError
+
+    _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=audit, audit_sha256=audit_sha256)
+    with pytest.raises(DataFetchError):
+        await driver.load_stage_manifest_source(SimpleNamespace(), stages.Stage.CODE)
+    _real_code_loader(world, monkeypatch)
+    world.add(A)
+    assert await step(world) == "pool-hold"
+    assert not world.pool  # no stage drawn, the code pool never without its exclusions
+    _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=_audit(CODE_EXCLUDED))  # fixed: the next step draws
+    assert await step(world) == "pool"
+    assert not {r["question_id"] for r in world.pool if r["stage"] == "code"} & CODE_EXCLUDED
+
+
+async def test_stages_without_a_pinned_audit_draw_without_exclusions(monkeypatch):
+    _stage_set(monkeypatch, "if", [_if_row("i1", "lantern")], [_if_row("i2", "orchid")])
+    assert (await driver.load_stage_source(SimpleNamespace(), "if")).pool_excluded == frozenset()
+    _stage_set(monkeypatch, "maths", [_maths_row("t2", "7", ["x"])], [_maths_row("t1", "42")])
+    assert (await driver.load_stage_source(SimpleNamespace(), "maths")).pool_excluded == frozenset()
 
 
 def _if_row(qid, keyword):

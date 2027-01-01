@@ -65,6 +65,10 @@ DATASET_BUCKET_ENV = "SIDE_DATASET_BUCKET"
 DATASET_VERSION_ENV = "SIDE_DATASET_VERSION_{stage}"  # e.g. SIDE_DATASET_VERSION_IF=2027-01-01
 DATASET_MANIFEST_SHA256_ENV = "SIDE_DATASET_MANIFEST_SHA256_{stage}"
 DATASET_KEY_PREFIX_ENV = "SIDE_DATASET_PREFIX_{stage}"  # e.g. SIDE_DATASET_PREFIX_CODE=side/datasets/code/v1/
+# A stage's pool audit (code: audit_code_dataset.py's cheatable.json, pool.audit_excluded_ids), in the same prefix and
+# pinned by its own sha256. Bucket only, never public: it names the questions a cheat passes.
+DATASET_POOL_AUDIT_FILE_ENV = "SIDE_DATASET_POOL_AUDIT_FILE_{stage}"
+DATASET_POOL_AUDIT_SHA256_ENV = "SIDE_DATASET_POOL_AUDIT_SHA256_{stage}"
 
 ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the final
 TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
@@ -105,6 +109,10 @@ class StageSpec:
     dataset_manifest_sha256: str | None = None
     dataset_train_file: str | None = None
     dataset_test_file: str | None = None
+    # The stage's pool audit file in its file set and that file's sha256 (None: no audit, nothing excluded from the draw).
+    # A stage with one pinned never draws without it (stage_data.pool_audit_exclusions).
+    dataset_pool_audit_file: str | None = None
+    dataset_pool_audit_sha256: str | None = None
     # The round task's GRPO columns beyond prompt and extra (maths: the Affine build's rollouts and SFT traces; None: none),
     # and its system prompt as "module:NAME" (None: no system prompt; IF and code carry their instructions in the prompt).
     rollouts_column: str | None = None
@@ -185,6 +193,10 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",
         dataset_train_file="questions.jsonl",  # one file: the train file is it minus the pool, the test set its pool rows
         dataset_test_file="questions.jsonl",
+        # audit_code_dataset.py's audit of that questions file (questions_sha256 c7e8cbf6..., reward 1/code-tests): 6,345
+        # pool exclusions (18 cheatable plus every question of a near-duplicate cluster of two or more), 3,024 drawable
+        dataset_pool_audit_file="cheatable.json",
+        dataset_pool_audit_sha256="ace3ddff0116422b73dff7b36570c0b73372e51af14bfe6a4a89e696e6f61d42",
     ),
 }
 
@@ -324,10 +336,16 @@ class StageDataset:
     manifest_sha256: str
     train_file: str
     test_file: str
+    pool_audit_file: str | None = None
+    pool_audit_sha256: str | None = None
 
     @property
     def manifest_key(self) -> str:
         return self.prefix + DATASET_MANIFEST_NAME
+
+    @property
+    def pool_audit_key(self) -> str | None:
+        return self.prefix + self.pool_audit_file if self.pool_audit_file else None
 
     @property
     def source_ref(self) -> str:
@@ -337,7 +355,8 @@ class StageDataset:
 
 def stage_dataset(stage: Stage | str) -> StageDataset:
     """A "stage_manifest" stage's file set from stages.STAGES, each value overridable by env (SIDE_DATASET_VERSION_<STAGE>,
-    SIDE_DATASET_MANIFEST_SHA256_<STAGE>, SIDE_DATASET_PREFIX_<STAGE>). Raises StageDatasetNotConfigured without a version
+    SIDE_DATASET_MANIFEST_SHA256_<STAGE>, SIDE_DATASET_PREFIX_<STAGE>, SIDE_DATASET_POOL_AUDIT_FILE_<STAGE>,
+    SIDE_DATASET_POOL_AUDIT_SHA256_<STAGE>). Raises StageDatasetNotConfigured without a version
     or manifest sha256, ValueError for a stage whose questions come from elsewhere."""
     item = spec(stage)
     if item.dataset_source != "stage_manifest":
@@ -355,6 +374,13 @@ def stage_dataset(stage: Stage | str) -> StageDataset:
     )
     if not prefix.endswith("/"):
         prefix += "/"
+    audit_file = os.getenv(_env_name(DATASET_POOL_AUDIT_FILE_ENV, item.stage), "").strip() or item.dataset_pool_audit_file
+    audit_sha256 = os.getenv(_env_name(DATASET_POOL_AUDIT_SHA256_ENV, item.stage), "").strip() or item.dataset_pool_audit_sha256
+    if bool(audit_file) != bool(audit_sha256):
+        raise StageDatasetNotConfigured(
+            f"The {item.stage.value} stage's pool audit needs both a file and a sha256 "
+            f"({_env_name(DATASET_POOL_AUDIT_FILE_ENV, item.stage)}, {_env_name(DATASET_POOL_AUDIT_SHA256_ENV, item.stage)})"
+        )
     return StageDataset(
         stage=item.stage,
         version=version,
@@ -362,6 +388,8 @@ def stage_dataset(stage: Stage | str) -> StageDataset:
         manifest_sha256=sha256.lower(),
         train_file=item.dataset_train_file,
         test_file=item.dataset_test_file,
+        pool_audit_file=audit_file or None,
+        pool_audit_sha256=audit_sha256.lower() if audit_sha256 else None,
     )
 
 

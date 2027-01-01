@@ -154,6 +154,7 @@ class PoolSource:
     candidates: list[pool.Candidate]
     train_ids: set[str]
     source_ref: str | None = None
+    pool_excluded: frozenset[str] = frozenset()  # ids the pool draw never takes (code: its audit's, pool_audit_exclusions)
 
 
 @dataclass(frozen=True)
@@ -230,15 +231,17 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
     """A stage's question set from its frozen stage file set (stage_data.stage_files: the manifest pinned by sha256, every
     file checked against its hash). Every question of the train and test file (code: the one questions file) is a
     candidate, its texts the scan's (scan.pool_texts: maths the prompt and the gold answer, IF the prompt and the
-    constraint arguments, code the legend and the tests); train_ids are the train file's. Raises
+    constraint arguments, code the legend and the tests); train_ids are the train file's; pool_excluded the ids its pinned
+    pool audit keeps out of the draw (code; stage_data.pool_audit_exclusions, empty for IF and maths). Raises
     stages.StageDatasetNotConfigured (a NotImplementedError) while the stage has no version, DataFetchError while the set
-    cannot be read: the pool stage holds with the reason."""
+    or its pinned audit cannot be read or does not match: the pool stage holds with the reason."""
     from validator.side_tournament import stage_data
     from validator.side_tournament.round_test_set import question_id
 
     stage = stages.as_stage(stage)
     files = await stage_data.stage_files(stage)
     train_ds, test_ds = await stage_data.load_stage_datasets(files)
+    pool_excluded = await stage_data.pool_audit_exclusions(files)
     key = stages.question_id_key(stage)
     candidates: dict[str, pool.Candidate] = {}
     train_ids: set[str] = set()
@@ -252,7 +255,13 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
             if qid not in candidates:
                 question, answer = scan.pool_texts(stage, str(prompt), extra)
                 candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
-    return PoolSource(build_id=None, candidates=list(candidates.values()), train_ids=train_ids, source_ref=files.source_ref)
+    return PoolSource(
+        build_id=None,
+        candidates=list(candidates.values()),
+        train_ids=train_ids,
+        source_ref=files.source_ref,
+        pool_excluded=pool_excluded,
+    )
 
 
 async def load_stage_source(config: Config, stage: stages.Stage | str) -> PoolSource:
@@ -489,8 +498,10 @@ async def _draw_pools(run: _Run) -> str | None:
         try:
             source = await load_stage_source(run.config, item.stage)
             seed = pool.derive_seed(secret, tid, item.stage)
-            drawn.append((item, source, seed, pool.draw_stage_pool(source.candidates, seed, item.stage)))
-        except Exception as e:  # noqa: BLE001 - bucket down, too few questions, set not configured: retried
+            drawn.append(
+                (item, source, seed, pool.draw_stage_pool(source.candidates, seed, item.stage, exclude=source.pool_excluded))
+            )
+        except Exception as e:  # noqa: BLE001 - bucket down, too few questions, set or pool audit missing: retried
             logger.error(f"Side tournament {tid}: the {item.stage.value} pool cannot be drawn yet: {e}")
             return "pool-hold"
     for item, source, seed, splits in drawn:  # inserted only once every missing stage could be drawn

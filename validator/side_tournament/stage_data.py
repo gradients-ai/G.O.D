@@ -8,7 +8,9 @@ from it).
 
 IF and maths: train.jsonl and test.jsonl (maths: a frozen copy of one content-service Affine GRPO build, with its
 rollouts and SFT columns in the train file). Code: one questions.jsonl, the task's train and test file both (prep keeps
-the round's pool rows as the test set and drops every pool question from the train file, round_test_set.side_round_split).
+the round's pool rows as the test set and drops every pool question from the train file, round_test_set.side_round_split),
+and its pool audit cheatable.json (pinned by its own sha256, bucket only): the ids the pool draw excludes
+(pool_audit_exclusions).
 
 Used by the pool draw (driver.load_stage_manifest_source), the task factory (stage_task.create_side_stage_task), prep
 (preparation.prepare_text_task, at fresh urls), the maths rollouts of the copy check (driver.load_rollout_chunks) and the
@@ -23,6 +25,7 @@ from dataclasses import dataclass
 from core.constants.credentials import BUCKET_NAME
 from core.logging import get_logger
 from validator.infrastructure.minio_client import async_minio_client
+from validator.side_tournament import pool
 from validator.side_tournament import stages
 from validator.tasks.datasets.fetch import DataFetchError
 
@@ -111,3 +114,37 @@ async def load_stage_datasets(files: StageFiles):
         return train_ds, train_ds
     test_ds = await download_and_load_dataset(files.test_url, FileFormat.S3, expected_sha256=files.test_sha256)
     return train_ds, test_ds
+
+
+async def pool_audit_exclusions(files: StageFiles) -> frozenset[str]:
+    """The ids the stage's pool audit keeps out of its pool (pool.audit_excluded_ids); empty for a stage with no audit
+    pinned. A stage with one pinned fails closed: an audit that cannot be read, is not the pinned file, is not of the
+    stage's questions file (its manifest sha256) or is incomplete is a DataFetchError, so the pool holds and is never
+    drawn without its exclusions."""
+    dataset = files.dataset
+    key = dataset.pool_audit_key
+    if key is None:
+        return frozenset()
+    with tempfile.TemporaryDirectory() as scratch:
+        path = os.path.join(scratch, os.path.basename(key))
+        try:
+            await async_minio_client.download_file(dataset_bucket(), key, path)
+            with open(path, "rb") as f:
+                raw = f.read()
+        except Exception as e:  # noqa: BLE001 - the bucket is down or the audit is not uploaded: hold and retry
+            raise DataFetchError(f"The {dataset.stage.value} stage pool audit {key} cannot be read: {e}") from e
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != dataset.pool_audit_sha256:
+        raise DataFetchError(
+            f"The {dataset.stage.value} stage pool audit {key} has sha256 {actual}, pinned {dataset.pool_audit_sha256}"
+        )
+    try:
+        audit = json.loads(raw)
+        if not isinstance(audit, dict):
+            raise ValueError("not a JSON object")
+        # the questions file the pool is drawn from (code: train and test are the one file)
+        excluded = pool.audit_excluded_ids(audit, files.test_sha256)
+    except ValueError as e:
+        raise DataFetchError(f"The {dataset.stage.value} stage pool audit {key} cannot be used: {e}") from e
+    logger.info(f"Side stage {dataset.stage.value}: pool audit {key} excludes {len(excluded)} questions")
+    return excluded

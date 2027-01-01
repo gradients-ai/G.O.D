@@ -216,3 +216,23 @@ class TestHeldOutGateSplits:
         answers = [{"id": f"q{i}", "completion": "x"} for i in range(8)]
         cleaned, report = clean.clean_answers(answers, {f"q{i}" for i in range(8)}, pool_ids)
         assert [row["id"] for row in cleaned] == ["q0", "q7"] and report.dropped_pool == 6
+
+
+def test_only_the_code_stage_pins_a_pool_audit(monkeypatch):
+    for name in ("CODE", "IF", "MATHS"):
+        monkeypatch.delenv(f"SIDE_DATASET_POOL_AUDIT_FILE_{name}", raising=False)
+        monkeypatch.delenv(f"SIDE_DATASET_POOL_AUDIT_SHA256_{name}", raising=False)
+        monkeypatch.delenv(f"SIDE_DATASET_PREFIX_{name}", raising=False)
+        monkeypatch.delenv(f"SIDE_DATASET_VERSION_{name}", raising=False)
+    code = stages.stage_dataset("code")
+    assert code.pool_audit_key == "side/datasets/code/2027-01-01/cheatable.json"
+    assert code.pool_audit_sha256 == "ace3ddff0116422b73dff7b36570c0b73372e51af14bfe6a4a89e696e6f61d42"
+    for stage in ("if", "maths"):
+        assert stages.stage_dataset(stage).pool_audit_key is None and stages.stage_dataset(stage).pool_audit_sha256 is None
+    monkeypatch.setenv("SIDE_DATASET_POOL_AUDIT_FILE_CODE", "cheatable-v2.json")
+    monkeypatch.setenv("SIDE_DATASET_POOL_AUDIT_SHA256_CODE", "AB" * 32)
+    code = stages.stage_dataset("code")
+    assert code.pool_audit_key == "side/datasets/code/2027-01-01/cheatable-v2.json" and code.pool_audit_sha256 == "ab" * 32
+    monkeypatch.setenv("SIDE_DATASET_POOL_AUDIT_FILE_IF", "cheatable.json")  # a file without its sha256
+    with pytest.raises(stages.StageDatasetNotConfigured):
+        stages.stage_dataset("if")
