@@ -10,7 +10,7 @@ from validator.tournament.models import TournamentType
 from validator.tournament.performance_utils import calculate_tournament_projection
 
 
-async def project(percentage_improvement: float = 10.0):
+async def project(percentage_improvement: float = 10.0, tournament_type: TournamentType = TournamentType.TEXT):
     from unittest.mock import patch
 
     with (
@@ -18,7 +18,7 @@ async def project(percentage_improvement: float = 10.0):
     ):
         return await calculate_tournament_projection(
             psql_db=None,
-            tournament_type=TournamentType.TEXT,
+            tournament_type=tournament_type,
             percentage_improvement=percentage_improvement,
             base_weight=cts.EMISSION_TEXT_SHARE,
         )
@@ -75,7 +75,8 @@ async def test_a_champion_projects_on_the_base_first_place_share():
     projection = await project()
 
     assert projection.placement == "champion"
-    assert projection.initial_weight == pytest.approx(0.95 * cts.EMISSION_TEXT_SHARE)
+    # text: 2nd's base share is TOURNAMENT_SECOND_PLACE_BASE_SHARE_TEXT (0.10), so 1st's is 0.90
+    assert projection.initial_weight == pytest.approx(0.90 * cts.EMISSION_TEXT_SHARE)
 
 
 @pytest.mark.asyncio
@@ -83,4 +84,14 @@ async def test_a_runner_up_projects_on_the_base_second_place_share():
     projection = await project(percentage_improvement=0.5)
 
     assert projection.placement == "runner_up"
-    assert projection.initial_weight == pytest.approx(0.05 * cts.EMISSION_TEXT_SHARE)
+    assert projection.initial_weight == pytest.approx(0.10 * cts.EMISSION_TEXT_SHARE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tournament_type", [TournamentType.QUANT, TournamentType.IMAGE])
+async def test_other_types_project_on_the_five_percent_second_place_share(tournament_type):
+    champion = await project(tournament_type=tournament_type)
+    runner_up = await project(percentage_improvement=0.5, tournament_type=tournament_type)
+
+    assert champion.initial_weight == pytest.approx(0.95 * cts.EMISSION_TEXT_SHARE)
+    assert runner_up.initial_weight == pytest.approx(0.05 * cts.EMISSION_TEXT_SHARE)
