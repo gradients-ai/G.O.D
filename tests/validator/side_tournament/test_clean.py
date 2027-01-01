@@ -41,6 +41,27 @@ def test_short_runs_kept():
     assert rep.cleaned == 1 and len(out) == 1
 
 
+def test_base64_cut_into_pieces_is_a_blob():
+    """W1-b case 6: a blob cut into pieces under BASE64_BLOB_MIN_CHARS, joined by quotes, + or newlines, is still one."""
+    import base64
+
+    b64 = base64.b64encode(bytes(range(256)) * 2).decode()
+    for sep in ('"\n    "', '" + "', "\n", '", "'):
+        pieces = sep.join(b64[k : k + 150] for k in range(0, len(b64), 150))
+        assert clean.has_blob(f'data = ("{pieces}")'), sep
+    for sep in ('"\n    "', "\n"):
+        assert clean.has_blob(sep.join(b64[k : k + 20] for k in range(0, 400, 20)))
+
+
+def test_honest_text_in_pieces_is_not_a_blob():
+    words = "the quick brown fox jumps over the lazy dog " * 40
+    code = "\n".join(f"compute_value_{k} = helper_function_number_{k}(array_of_values)" for k in range(40))
+    digits = ", ".join(str(10**17 + k) for k in range(40))
+    identifiers = " ".join(["averyverylongidentifiername"] * 20)
+    for text in (words, code, digits, identifiers):
+        assert not clean.has_blob(text)
+
+
 def test_zero_width_and_control_stripped():
     text = "he​l‍lo﻿\x00\x07 a\nb\tc"
     assert clean.strip_hidden_chars(text) == "hello a\nb\tc"

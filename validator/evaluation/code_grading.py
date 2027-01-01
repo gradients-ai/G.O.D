@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import json
 import math
+import zlib
 
 from pydantic import BaseModel
 
@@ -36,6 +37,15 @@ from validator.tasks.rewards.code_tests import SAMPLE_BUDGET_S
 
 # Results-file key of a repo's generation on a generate-only run: {CODE_GENERATION_RESULT_KEY: base64 of gzipped JSON}.
 CODE_GENERATION_RESULT_KEY = "code_generation"
+# A sample's answer is at most this many characters per token of the validator's token cap (a token decodes to a few
+# characters; 64 leaves room for long whitespace or punctuation tokens): 2 M characters at 32,768 tokens. Longer is not a
+# generation of these settings. It also bounds the answers rows the side tournament grades as one-sample generations
+# (validator/side_tournament/grade.py): a row over it makes its batch an evaluation error.
+# MINER-FACING: a code answers row whose answer is longer than MAX_ANSWER_CHARS cannot be graded.
+MAX_ANSWER_CHARS_PER_TOKEN = 64
+MAX_ANSWER_CHARS = MAX_ANSWER_CHARS_PER_TOKEN * vcst.GRPO_EVAL_MAX_NEW_TOKENS
+# The decoded generation JSON is read up to this size (a small gzip can inflate to any size).
+MAX_GENERATION_BYTES = 2 << 30
 
 
 class CodeGenerationError(ValueError):
@@ -146,28 +156,52 @@ def is_generation_entry(entry: object) -> bool:
     return isinstance(entry, dict) and CODE_GENERATION_RESULT_KEY in entry
 
 
+def _gunzip(packed: bytes, max_bytes: int) -> bytes:
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    data = inflater.decompress(packed, max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"the generation inflates past {max_bytes} bytes")
+    if not inflater.eof or inflater.unused_data:
+        raise ValueError("the generation is not one complete gzip stream")
+    return data
+
+
 def decode_generation(entry: dict) -> CodeGeneration:
     try:
         packed = base64.b64decode(entry[CODE_GENERATION_RESULT_KEY], validate=True)
-        return CodeGeneration.model_validate_json(gzip.decompress(packed))
-    except (KeyError, TypeError, ValueError, OSError, EOFError) as e:
+        return CodeGeneration.model_validate_json(_gunzip(packed, MAX_GENERATION_BYTES))
+    except (KeyError, TypeError, ValueError, OSError, EOFError, zlib.error) as e:
         raise CodeGenerationError(f"unreadable code generation: {type(e).__name__}: {e}") from e
 
 
-def check_generation(generation: CodeGeneration, repo: str, rows: list[GrpoEvalRow]) -> None:
+def check_generation(
+    generation: CodeGeneration, repo: str, rows: list[GrpoEvalRow], expected_settings: GrpoGenerationSettings | None = None
+) -> None:
     """CodeGenerationError unless the generation is repo's, on these rows in this order, with every sample's seed the
-    seed rule gives and the settings' sample count on every row."""
+    seed rule gives, the settings' sample count on every row, one reasoning flag per row, and every answer within
+    MAX_ANSWER_CHARS and its token count within the settings' cap. expected_settings: the settings the caller asked the
+    pod for; the generation's must be the same (None: the generation's own settings give the sample count)."""
     if generation.repo != repo:
         raise CodeGenerationError(f"the generation is of {generation.repo}, not {repo}")
+    if expected_settings is not None and generation.settings != expected_settings:
+        raise CodeGenerationError(f"the generation of {repo} was not made with the settings asked for")
     if len(generation.samples) != len(rows) or generation.prompts_sha256 != prompts_sha256([row.prompt for row in rows]):
         raise CodeGenerationError(f"the generation of {repo} is not of these {len(rows)} test rows")
+    if len(generation.prompt_opens_reasoning) != len(rows):
+        raise CodeGenerationError(f"the generation of {repo} has {len(generation.prompt_opens_reasoning)} reasoning flags")
     expected = generation.settings.samples_per_prompt
+    max_tokens = generation.settings.max_new_tokens
     for row_index, samples in enumerate(generation.samples):
         if len(samples) != expected:
             raise CodeGenerationError(f"row {row_index} of {repo} has {len(samples)} samples, not {expected}")
         for sample_index, sample in enumerate(samples):
             if sample.seed != sample_seed(generation.seed_key, row_index, sample_index):
                 raise CodeGenerationError(f"sample {sample_index} of row {row_index} of {repo} has the wrong seed")
+            if len(sample.answer) > MAX_ANSWER_CHARS or not 0 <= sample.n_tokens <= max_tokens:
+                raise CodeGenerationError(
+                    f"sample {sample_index} of row {row_index} of {repo} is over the size cap "
+                    f"({len(sample.answer)} characters, {sample.n_tokens} tokens)"
+                )
 
 
 def generation_records(rows: list[GrpoEvalRow], dataset_type: GrpoDatasetType) -> tuple[list[dict], GrpoDatasetType]:

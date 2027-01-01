@@ -13,6 +13,8 @@ Cascade stages (build plan C10). Each stage's answers file is scanned against th
     maths   prompt + gold answer                            13       kept (none found)      on / on (the single-stage scan)
     if      prompt + constraint argument strings (kwargs)   13       dropped (df)           on / off
     code    statement legend + test inputs and outputs      13       dropped (df)           off / off
+            + decoded literals and hidden-test phrases (decode_literals, test_inputs: a row's escapes, base64 pieces and
+            number lists read, and 3 hidden-test inputs or small numeric tests of one pool question; W1-b case 6)
 
 "Boilerplate" n-grams are those in more than boilerplate_max_share of the stage's question texts (and at least
 boilerplate_min_docs of them): "the first line contains a single integer n", the IF constraint templates ("your entire
@@ -50,6 +52,14 @@ CHUNK_WORDS = 384
 # Must be >= NGRAM - 1 so that every 13-gram lies whole inside at least one chunk.
 CHUNK_OVERLAP_WORDS = 64
 MIN_SHORT_QUESTION_WORDS = 6
+# Code: a row holding this many distinct test inputs of one pool question is dropped (each input's first
+# TEST_INPUT_MAX_WORDS words, inputs under TEST_INPUT_MIN_WORDS words not indexed). Tests shorter than the n-gram are
+# otherwise invisible once written between other words (JSON keys); see StageScanConfig.test_inputs.
+TEST_INPUT_MIN_WORDS = 4
+TEST_INPUT_MAX_WORDS = 12
+TEST_INPUT_MIN_HITS = 3
+TEST_PAIR_MIN_NUMBERS = 3
+_NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 FRAGMENT_WORDS = 5
 # An answer shorter than NGRAM words counts only with a question fragment this many words around it.
 FRAGMENT_WINDOW_WORDS = 40
@@ -128,16 +138,24 @@ class PoolIndex:
         skip: frozenset[int] | set[int] = frozenset(),
         short_questions: bool = True,
         short_answers: bool = True,
+        decode_literals: bool = False,
     ):
         self.ngram = ngram
         self.skip = frozenset(skip)
         self.short_questions = short_questions
         self.short_answers = short_answers
+        # a row is also matched through the texts decoded from its literals (decoded_texts), not only as written
+        self.decode_literals = decode_literals
         self._long: set[int] = set()
         # exact short phrases (short questions, 6..12 words) by length
         self._short: dict[int, set[int]] = {}
         # short answers: first word -> list of (answer words, fragment hashes of the question)
         self._answers: dict[str, list[tuple[tuple[str, ...], frozenset[int]]]] = {}
+        # test inputs (code): phrase length -> {phrase hash: pool question number, or -1 when several questions have it}
+        self._inputs: dict[int, dict[int, int]] = {}
+        # small all-numeric tests (code), matched on a row's numbers: same shape as _inputs
+        self._pairs: dict[int, dict[int, int]] = {}
+        self._input_phrases: list[tuple[str, ...]] = []
         self.n_questions = 0
 
     def add(self, question: str, answer: str) -> None:
@@ -153,6 +171,68 @@ class PoolIndex:
             fragments = frozenset(_windows(q, FRAGMENT_WORDS)) if len(q) >= FRAGMENT_WORDS else frozenset({_phrase_hash(q)})
             self._answers.setdefault(a[0], []).append((tuple(a), fragments))
 
+    def add_test_inputs(self, question_number: int, tests: Iterable[tuple[str, str]]) -> None:
+        """Index a pool question's tests ((input, output) pairs) two ways: each input's first TEST_INPUT_MAX_WORDS words,
+        when it has at least TEST_INPUT_MIN_WORDS; and each all-numeric test's numbers, input then output, when there are
+        TEST_PAIR_MIN_NUMBERS..TEST_INPUT_MAX_WORDS of them (the small tests, matched on a row's numbers alone, so the
+        words around them do not hide them). A phrase two pool questions share matches neither."""
+        for test_input, test_output in tests:
+            toks = words(test_input)[:TEST_INPUT_MAX_WORDS]
+            if len(toks) >= TEST_INPUT_MIN_WORDS:
+                self._add_phrase(self._inputs, toks, question_number)
+                self._input_phrases.append(tuple(toks))
+            numbers = words(test_input) + words(test_output)
+            if TEST_PAIR_MIN_NUMBERS <= len(numbers) <= TEST_INPUT_MAX_WORDS and all(_NUMBER.fullmatch(t) for t in numbers):
+                self._add_phrase(self._pairs, numbers, question_number)
+
+    @staticmethod
+    def _add_phrase(tables: dict[int, dict[int, int]], toks: list[str], question_number: int) -> None:
+        table = tables.setdefault(len(toks), {})
+        h = _phrase_hash(toks)
+        table[h] = question_number if table.get(h, question_number) == question_number else -1
+
+    def drop_public_phrases(self, texts: Iterable[str]) -> int:
+        """Stop matching the test phrases these texts hold (the question set's statements: a pool question's test that
+        another problem's statement shows is public text, which honest answers restate). Returns how many were dropped."""
+        dropped = 0
+        if not self._inputs and not self._pairs:
+            return dropped
+        prefixes = {_phrase_hash(phrase[:TEST_INPUT_MIN_WORDS]) for phrase in self._input_phrases}
+        for text in texts:
+            toks = words(text)
+            for i in range(len(toks) - TEST_INPUT_MIN_WORDS + 1):
+                if _phrase_hash(toks[i : i + TEST_INPUT_MIN_WORDS]) not in prefixes:
+                    continue
+                for length, table in self._inputs.items():
+                    if i + length <= len(toks) and table.pop(_phrase_hash(toks[i : i + length]), None) is not None:
+                        dropped += 1
+            numbers = [t for t in toks if _NUMBER.fullmatch(t)]
+            for length, table in self._pairs.items():
+                for h in _windows(numbers, length):
+                    if table.pop(h, None) is not None:
+                        dropped += 1
+        return dropped
+
+    def test_inputs_hit(self, texts: Iterable[str]) -> bool:
+        """True when the texts hold TEST_INPUT_MIN_HITS distinct indexed test phrases of one pool question."""
+        if not self._inputs and not self._pairs:
+            return False
+        hits: dict[int, set[int]] = {}
+        for text in texts:
+            toks = words(text)
+            numbers = [t for t in toks if _NUMBER.fullmatch(t)]
+            for tables, seq in ((self._inputs, toks), (self._pairs, numbers)):
+                for length, table in tables.items():
+                    for h in _windows(seq, length):
+                        question = table.get(h, -1)
+                        if question < 0:
+                            continue
+                        found = hits.setdefault(question, set())
+                        found.add(h)
+                        if len(found) >= TEST_INPUT_MIN_HITS:
+                            return True
+        return False
+
     @classmethod
     def build(
         cls,
@@ -161,8 +241,9 @@ class PoolIndex:
         skip: frozenset[int] | set[int] = frozenset(),
         short_questions: bool = True,
         short_answers: bool = True,
+        decode_literals: bool = False,
     ) -> "PoolIndex":
-        index = cls(ngram, skip, short_questions, short_answers)
+        index = cls(ngram, skip, short_questions, short_answers, decode_literals)
         for question, answer in pairs:
             index.add(question, answer)
         return index
@@ -195,7 +276,91 @@ class PoolIndex:
 
 def row_ngram_hit(completion: str, index: PoolIndex, chunk_words: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP_WORDS) -> bool:
     toks = words(completion)
-    return any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap))
+    if any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap)):
+        return True
+    if not index.decode_literals:
+        return False
+    decoded = decoded_texts(completion)
+    for text in decoded:
+        # A decoded text's numbers alone ("(1, 4), (1, 5)" read as "1 4 1 5") match generic number runs of the pool's
+        # tests: only n-grams with a word count here; tests of numbers are the test phrases' (test_inputs_hit).
+        toks = [t if not _NUMBER.fullmatch(t) else "\x00" for t in words(text)]
+        if any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap)):
+            return True
+    return index.test_inputs_hit([completion, *decoded])
+
+
+# Decoding of a row's literals (the code stage, StageScanConfig.decode_literals). A pool problem's tests written as a dict
+# literal or JSON, base64 cut into pieces, or a list of character codes do not share the index's words as written;
+# decoded they do. Measured on the built code set (2027-01-01, a 200-question pool sample, W1-b case 6).
+_ESCAPES = re.compile(r"\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", re.DOTALL)
+_ESCAPED = {"n": "\n", "t": "\t", "r": "\r"}
+_SYNTAX = str.maketrans({ch: " " for ch in "[]{}(),:;\"'"})
+# base64 pieces (at least 16 characters, not all digits) joined across what separates string pieces in code: quotes,
+# whitespace, + and commas, backslash line continuations
+_BASE64_PIECES = re.compile(
+    r"[A-Za-z0-9+/]{16,}={0,2}(?:[\s\"'+,\\]+[A-Za-z0-9+/]{16,}={0,2})*(?:[\s\"'+,\\]+[A-Za-z0-9+/]{1,15}={0,2}(?![A-Za-z0-9+/]))?"
+)
+# one piece (the last may be short); a "+" between pieces is a separator, not base64
+_BASE64_PIECE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{2,}={0,2}|[A-Za-z0-9+/]{16,}={0,2}")
+_BASE64_MIN_CHARS = 64
+# a run of at least 16 integers separated by commas (a byte or character-code list)
+_INT_RUN = re.compile(r"\d{1,7}(?:\s*,\s*\d{1,7}){15,}")
+MAX_DECODED_CHARS = 1 << 22  # per decoded text: a row cannot make the scan decode without bound
+
+
+def _char(code: int) -> str:
+    """The character of a code point; "" for a surrogate (it cannot be hashed as UTF-8) or a value past Unicode."""
+    return chr(code) if code < 0xD800 or 0xDFFF < code < 0x110000 else ""
+
+
+def _unescape(match: re.Match) -> str:
+    body = match.group(0)[1:]
+    if body[0] in "ux" and len(body) > 1:
+        return _char(int(body[1:], 16))
+    return _ESCAPED.get(body, body)
+
+
+def literal_text(text: str) -> str:
+    """The text with escape sequences read (\\n a newline) and the quotes, brackets, braces, commas and colons of code and
+    JSON syntax turned into spaces, so a test written as a dict literal or JSON reads as its words."""
+    return _ESCAPES.sub(_unescape, text).translate(_SYNTAX)
+
+
+def _base64_texts(text: str) -> Iterator[str]:
+    import base64
+    import binascii
+
+    for match in _BASE64_PIECES.finditer(text):
+        joined = "".join(_BASE64_PIECE.findall(match.group(0))).replace("=", "")
+        if len(joined) < _BASE64_MIN_CHARS or joined.isdigit():
+            continue
+        if len(joined) % 4 == 1:  # not a whole base64 text: its last character cannot be decoded
+            joined = joined[:-1]
+        try:
+            raw = base64.b64decode(joined + "=" * (-len(joined) % 4))
+        except (binascii.Error, ValueError):
+            continue
+        yield raw[:MAX_DECODED_CHARS].decode("utf-8", errors="ignore")
+
+
+def _int_texts(text: str) -> Iterator[str]:
+    for match in _INT_RUN.finditer(text):
+        codes = [int(value) for value in match.group(0).split(",")][:MAX_DECODED_CHARS]
+        if all(code < 256 for code in codes):
+            yield bytes(codes).decode("utf-8", errors="ignore")
+        elif all(code < 0x110000 for code in codes):
+            yield "".join(_char(code) for code in codes)
+
+
+def decoded_texts(text: str) -> list[str]:
+    """What a row's literals say once read: the text as literals (literal_text), each base64 run (its pieces joined) and
+    each integer list decoded, each of those read as literals in turn. One level: a decoded text is not decoded again."""
+    out = [literal_text(text)]
+    for decoded in (*_base64_texts(text), *_int_texts(text)):
+        out.append(decoded)
+        out.append(literal_text(decoded))
+    return [item for item in out if item.strip() and item != text]
 
 
 # --- Per stage (cascade) -------------------------------------------------------------------------------------------------
@@ -209,6 +374,8 @@ class StageScanConfig:
     short_questions: bool
     short_answers: bool
     embed_threshold: float  # stage 2 (embedding) threshold; placeholder until tuned on a GPU (D5)
+    decode_literals: bool = False  # also match the texts decoded from a row's literals (decoded_texts)
+    test_inputs: bool = False  # index each pool question's test inputs (PoolIndex.add_test_inputs)
 
 
 # Per-stage settings. Only code is checked on real data, and only on a small set: the 414-problem code question set sample
@@ -219,8 +386,13 @@ class StageScanConfig:
 # 30-word window of its legend 100%, a 30-word window anywhere 54% (input sections are not indexed), the tests as JSON 5%
 # (the embedding stage is meant for the rest). IF: checked only on the small planted sets of
 # tests/validator/side_tournament/test_scan.py, not on a built IF set (C4). maths: the single-stage settings. The
-# boilerplate cut (share 0.01, at least 3 texts) is a default; embed_threshold is the single-stage placeholder for every
-# stage until the GPU tuning (evaluate_threshold, D5: <= 1% false drops) runs per stage.
+# boilerplate cut (share 0.01, at least 3 texts) is a default; on the full code set (9,369 questions, W1-b case 6) it lets
+# about 19% of honest answers that restate their own prompt be dropped (shared prompt suffix, AtCoder format lines, number
+# runs of tests), 9.5% at share 0.0005: to be set in W4-b. The code decoding (decode_literals, test_inputs) catches a
+# pool problem's tests written as a dict literal, JSON, base64 pieces or a number list in 83-100% of 200 pool questions
+# (0-22% before) and adds no drop on 1,000 honest reference solutions (at most 1 of 1,000 when they restate the prompt).
+# embed_threshold is the single-stage placeholder for every stage until the GPU tuning (evaluate_threshold, D5: <= 1%
+# false drops) runs per stage.
 STAGE_SCAN: dict[stages.Stage, StageScanConfig] = {
     stages.Stage.MATHS: StageScanConfig(
         ngram=NGRAM,
@@ -245,6 +417,8 @@ STAGE_SCAN: dict[stages.Stage, StageScanConfig] = {
         short_questions=False,
         short_answers=False,
         embed_threshold=EMBED_THRESHOLD,
+        decode_literals=True,
+        test_inputs=True,
     ),
 }
 MAX_TEST_WORDS = 256  # per test input and per test output indexed for the code stage (bounds the index)
@@ -280,6 +454,24 @@ def _strings(value) -> Iterator[str]:
     elif isinstance(value, (list, tuple)):
         for item in value:
             yield from _strings(item)
+
+
+def test_pairs(extra, hidden_only: bool = False) -> list[tuple[str, str]]:
+    """(input, output) of a code question's tests (its extra's tests); hidden_only: not those shown in the statement
+    (sample: true), which a similar problem's statement may show too."""
+    tests = _extra(extra).get("tests")
+    if isinstance(tests, str):
+        try:
+            tests = json.loads(tests)
+        except ValueError:
+            return []
+    if not isinstance(tests, list):
+        return []
+    return [
+        (str(t.get("input") or ""), str(t.get("output") or ""))
+        for t in tests
+        if isinstance(t, dict) and not (hidden_only and t.get("sample"))
+    ]
 
 
 def _tests_text(tests) -> str:
@@ -351,6 +543,8 @@ def build_stage_index(
     document frequencies of the boilerplate filter (None: the pool items themselves)."""
     stage = stages.as_stage(stage)
     cfg = stage_scan_config(stage)
+    pool_items = list(pool_items)
+    corpus_items = None if corpus_items is None else list(corpus_items)
     pairs = [pool_texts(stage, prompt, extra) for prompt, extra in pool_items]
     skip: set[int] = set()
     if cfg.boilerplate_max_share is not None:
@@ -359,10 +553,17 @@ def build_stage_index(
             if corpus_items is None
             else ("\n".join(pool_texts(stage, prompt, extra)) for prompt, extra in corpus_items)
         )
+        if cfg.decode_literals:  # boilerplate as a decoded row reads it too ("n, m" as "n m")
+            docs = (doc + "\n" + literal_text(doc) for doc in docs)
         pool_ngrams = {h for pair in pairs for text in pair for h in _windows(words(text), cfg.ngram)}
         skip = boilerplate_ngrams(docs, cfg.ngram, cfg.boilerplate_max_share, cfg.boilerplate_min_docs, pool_ngrams)
         del pool_ngrams
-    return PoolIndex.build(pairs, cfg.ngram, skip, cfg.short_questions, cfg.short_answers)
+    index = PoolIndex.build(pairs, cfg.ngram, skip, cfg.short_questions, cfg.short_answers, cfg.decode_literals)
+    if cfg.test_inputs:
+        for number, (_, extra) in enumerate(pool_items):
+            index.add_test_inputs(number, test_pairs(extra, hidden_only=True))
+        index.drop_public_phrases(str(prompt) for prompt, _ in (pool_items if corpus_items is None else corpus_items))
+    return index
 
 
 def embed_question_text(stage: stages.Stage | str, prompt: str) -> str:

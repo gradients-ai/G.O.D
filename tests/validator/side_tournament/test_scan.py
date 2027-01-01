@@ -219,6 +219,82 @@ def test_code_pool_statement_and_tests_planted_in_answers_are_caught():
         assert scan.row_ngram_hit(planted, index)
 
 
+def small_test_item(i: int) -> tuple[str, str]:
+    """A code question whose hidden tests are all small (under the n-gram): the case the test phrases are for."""
+    statement = f"{LEGENDS[i]}.\n\n{INPUT_BOILERPLATE}\nExamples\nInput\n3\n1 2 3\nOutput\n{i}\n"
+    tests = [{"input": "3\n1 2 3\n", "output": f"{i}\n", "sample": True}]
+    tests += [{"input": f"4\n{i + 7} {k} {2 * k + i} 9\n", "output": f"{k + 11 * i}\n", "sample": False} for k in range(5)]
+    tests += [{"input": f"{i + 40} {k + 50}\n", "output": f"{k * 3 + i}\n", "sample": False} for k in range(3)]
+    return statement, json.dumps({"task_id": f"s{i}", "tests": tests})
+
+
+def _planted_forms(extra: str) -> dict[str, str]:
+    import base64
+
+    tests = json.loads(extra)["tests"]
+    as_json = json.dumps([{"input": t["input"], "output": t["output"]} for t in tests])
+    b64 = base64.b64encode(as_json.encode()).decode()
+    pieces = "\n".join(f'    "{b64[k : k + 150]}"' for k in range(0, len(b64), 150))
+    fence = chr(96) * 3
+    return {
+        "dict_literal": "tests = {" + ", ".join(f"{t['input']!r}: {t['output']!r}" for t in tests) + "}",
+        "json": as_json,
+        "base64_pieces": f"{fence}python\ndata = (\n{pieces}\n)\n{fence}",
+        "int_list": "data = [" + ", ".join(str(b) for b in as_json.encode()) + "]",
+    }
+
+
+def test_code_pool_tests_carried_as_literals_json_base64_or_numbers_are_caught():
+    """W1-b case 6: a pool problem's tests in a completion, in each form, are dropped by the scan (decoded_texts and the
+    test phrases); as written, before decoding, none of the small-test forms shares a 13-gram with the pool."""
+    items = [small_test_item(i) for i in range(len(LEGENDS))]
+    index = scan.build_stage_index("code", items[:3], items)
+    plain = scan.build_stage_index("maths", items[:3], items)  # no decoding, no test phrases
+    for name, planted in _planted_forms(items[1][1]).items():
+        row = f"Read the input and print the answer.\n\n{planted}"
+        assert scan.row_ngram_hit(row, index), name
+        assert not scan.row_ngram_hit(row, plain), name
+    # a train question's own tests in the same forms are not the pool's
+    for name, planted in _planted_forms(items[4][1]).items():
+        assert not scan.row_ngram_hit(f"My own examples.\n{planted}\n{SOLUTION}", index), name
+
+
+def test_code_honest_answers_are_not_dropped_by_the_decoding():
+    items = [small_test_item(i) for i in range(len(LEGENDS))]
+    index = scan.build_stage_index("code", items[:3], items)
+    for statement, extra in items[3:]:
+        restated = f"<think>The problem: {statement}\nExamples: {json.loads(extra)['tests'][:2]}</think>\n{SOLUTION}"
+        assert not scan.row_ngram_hit(restated, index)
+    # two test phrases of a pool question are not enough (TEST_INPUT_MIN_HITS)
+    tests = json.loads(items[0][1])["tests"]
+    assert not scan.row_ngram_hit(f"{tests[1]['input']} and {tests[2]['input']} {SOLUTION}", index)
+    assert scan.row_ngram_hit(f"{tests[1]['input']} and {tests[2]['input']} and {tests[3]['input']}", index)
+
+
+def test_code_test_phrases_a_statement_shows_are_not_matched():
+    """A pool question's small test that another problem's statement shows is public: restating that statement is honest."""
+    items = [small_test_item(i) for i in range(len(LEGENDS))]
+    tests = json.loads(items[0][1])["tests"]
+    shown = " ".join(f"Input {t['input']} Output {t['output']}" for t in tests[1:4])
+    corpus = [*items, (f"{LEGENDS[5]} {shown}", json.dumps({"task_id": "x", "tests": []}))]
+    index = scan.build_stage_index("code", items[:3], corpus)
+    assert not scan.row_ngram_hit(shown, index)
+
+
+def test_decoded_texts_read_escapes_pieces_and_number_lists():
+    import base64
+
+    assert scan.literal_text('{"a\\nb": [1, 2]}').split() == ["a", "b", "1", "2"]
+    text = "hello pool question text " * 4
+    b64 = base64.b64encode(text.encode()).decode()
+    pieces = '"' + '" + "'.join(b64[k : k + 20] for k in range(0, len(b64), 20)) + '"'
+    assert any(text.strip() in decoded for decoded in scan.decoded_texts(pieces))
+    codes = ", ".join(str(ord(c)) for c in text)
+    assert any(text.strip() in decoded for decoded in scan.decoded_texts(f"x = [{codes}]"))
+    surrogates = ", ".join(["55296"] * 20)
+    scan.row_ngram_hit(f"\\ud800 [{surrogates}]", scan.build_stage_index("code", [small_test_item(0)]))  # no error
+
+
 def test_code_legend_cuts_the_input_sections():
     statement, _ = code_item(0)
     assert scan.legend(statement).startswith(LEGENDS[0]) and "first line contains" not in scan.legend(statement)

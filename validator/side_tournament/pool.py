@@ -9,11 +9,14 @@ Two shapes:
                         round's split, spare and the stage's held-out gate splits, all disjoint), each from the stage's
                         own question set with its own seed
                         derive_seed(secret, tournament_id, stage), all from one secret made after the deadline.
+                        exclude: ids never drawn; for code the audit's pool exclusions (audit_excluded_ids: cheatable
+                        and clustered questions), which stay in the training set.
 """
 
 import hashlib
 import random
 import secrets
+from collections.abc import Collection
 from dataclasses import dataclass
 from dataclasses import field
 
@@ -63,12 +66,17 @@ def derive_rng(seed: str) -> random.Random:
 
 
 def draw_pool(
-    candidates: list[Candidate], seed: str, pool_size: int | None = None, sizes: dict[str, int] | None = None
+    candidates: list[Candidate],
+    seed: str,
+    pool_size: int | None = None,
+    sizes: dict[str, int] | None = None,
+    exclude: Collection[str] = (),
 ) -> dict[str, list[str]]:
     """Draw ids and split them; splits are disjoint and come in the order of sizes.
 
     sizes None (legacy): pool_size (default POOL_SIZE) ids into r1/r2/r3/final (ROUND_SPLIT_SIZES) and spare, the remainder.
     sizes given (a stage pool, stages.stage_split_sizes): exactly sum(sizes) ids, each split its size; pool_size unused.
+    exclude: ids never drawn (they stay candidates for training: the caller's train ids are not changed).
     """
     if sizes is None:
         pool_size = POOL_SIZE if pool_size is None else pool_size
@@ -79,7 +87,8 @@ def draw_pool(
     if set(sizes) - set(POOL_SPLITS) or any(size < 0 for size in sizes.values()):
         raise ValueError(f"Bad pool split sizes {sizes} (splits: {POOL_SPLITS}, sizes >= 0)")
     total = sum(sizes.values())
-    ids = sorted({c.id for c in candidates})
+    excluded = set(exclude)
+    ids = sorted({c.id for c in candidates} - excluded)
     if len(ids) < total:
         raise InsufficientCandidatesError(f"Need {total} distinct candidate questions, got {len(ids)}")
     drawn = derive_rng(seed).sample(ids, total)
@@ -91,9 +100,28 @@ def draw_pool(
     return splits
 
 
-def draw_stage_pool(candidates: list[Candidate], seed: str, stage: stages.Stage | str) -> dict[str, list[str]]:
-    """A cascade stage's pool: stages.stage_split_sizes(stage) drawn from that stage's own candidates and seed."""
-    return draw_pool(candidates, seed, sizes=stages.stage_split_sizes(stage))
+def draw_stage_pool(
+    candidates: list[Candidate], seed: str, stage: stages.Stage | str, exclude: Collection[str] = ()
+) -> dict[str, list[str]]:
+    """A cascade stage's pool: stages.stage_split_sizes(stage) drawn from that stage's own candidates and seed, never an
+    id of exclude (code: the audit's pool exclusions, audit_excluded_ids)."""
+    return draw_pool(candidates, seed, sizes=stages.stage_split_sizes(stage), exclude=exclude)
+
+
+def audit_excluded_ids(audit: dict, questions_sha256: str) -> frozenset[str]:
+    """The ids a code question set audit (ops/tools/side_tournament/audit_code_dataset.py, its cheatable.json) keeps out of
+    every pool (its pool_excluded): the questions some cheat program passes or that cannot be graded, and every question
+    of a cluster of two or more, whose same-problem copy would be in the train file. ValueError unless the audit is
+    complete and of this questions file (its sha256, as the stage manifest lists it), so a slice or a stale audit never
+    stands in for the real one."""
+    if audit.get("questions_sha256") != questions_sha256:
+        raise ValueError(f"the audit is of questions file {audit.get('questions_sha256')}, not {questions_sha256}")
+    if audit.get("complete") is not True:
+        raise ValueError("the audit did not cover every question of the set")
+    excluded = audit.get("pool_excluded")
+    if not isinstance(excluded, dict):
+        raise ValueError("the audit lists no pool exclusions")
+    return frozenset(str(qid) for qid in excluded)
 
 
 def pool_ids(splits: dict[str, list[str]]) -> set[str]:

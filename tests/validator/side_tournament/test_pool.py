@@ -118,3 +118,25 @@ def test_explicit_sizes_are_checked():
         pool.draw_pool(_cands(10), "s", sizes={"r9": 3})
     with pytest.raises(ValueError):
         pool.draw_pool(_cands(10), "s", sizes={"r1": -1})
+
+
+def test_excluded_ids_are_never_drawn_and_the_draw_stays_deterministic():
+    cands = _cands(1500)
+    exclude = {f"q{i}" for i in range(0, 1500, 5)}
+    splits = pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude=exclude)
+    assert not pool.pool_ids(splits) & exclude
+    assert splits == pool.draw_stage_pool(list(reversed(cands)), "s", stages.Stage.CODE, exclude=exclude)
+    assert pool.draw_stage_pool(cands, "s", stages.Stage.CODE) == pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude=())
+    with pytest.raises(pool.InsufficientCandidatesError):
+        pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude={f"q{i}" for i in range(600)})
+
+
+def test_audit_excluded_ids_needs_a_complete_audit_of_this_questions_file():
+    audit = {"questions_sha256": "a" * 64, "complete": True, "pool_excluded": {"q1": ["echo"], "q2": ["clustered"]}}
+    assert pool.audit_excluded_ids(audit, "a" * 64) == frozenset({"q1", "q2"})
+    with pytest.raises(ValueError, match="not"):
+        pool.audit_excluded_ids(audit, "b" * 64)
+    with pytest.raises(ValueError, match="every question"):
+        pool.audit_excluded_ids({**audit, "complete": False}, "a" * 64)
+    with pytest.raises(ValueError, match="no pool exclusions"):
+        pool.audit_excluded_ids({k: v for k, v in audit.items() if k != "pool_excluded"}, "a" * 64)

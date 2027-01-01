@@ -12,6 +12,15 @@ HEX_BLOB_MIN_CHARS = 200
 
 _BASE64_BLOB = re.compile(rf"[A-Za-z0-9+/=]{{{BASE64_BLOB_MIN_CHARS},}}")
 _HEX_BLOB = re.compile(rf"[0-9a-fA-F]{{{HEX_BLOB_MIN_CHARS},}}")
+# A blob cut into pieces: runs of at least BASE64_PIECE_MIN_CHARS base64 characters separated only by what joins string
+# pieces in code or JSON (quotes, whitespace, +, commas, backslashes), BASE64_BLOB_MIN_CHARS together, with upper and
+# lower case letters and digits (as any long base64 text has; prose, numbers and identifiers do not come in such runs).
+# Measured on 1,000 honest reference solutions of the code set (W1-b case 6): no drop.
+BASE64_PIECE_MIN_CHARS = 16
+_BASE64_PIECES = re.compile(
+    rf"[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*(?:[\s\"'+,\\]+[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*)+"
+)
+_BASE64_PIECE = re.compile(rf"[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*")
 _ZERO_WIDTH = {"​", "‌", "‍", "‎", "‏", "⁠", "⁡", "⁢", "⁣", "⁤", "﻿", "­"}
 _KEEP = {"\n", "\t"}
 
@@ -48,8 +57,21 @@ def strip_hidden_chars(text: str) -> str:
     return "".join(ch for ch in text if ch in _KEEP or (ch not in _ZERO_WIDTH and unicodedata.category(ch) not in ("Cc", "Cf")))
 
 
+def _split_blob(text: str) -> bool:
+    for match in _BASE64_PIECES.finditer(text):
+        joined = "".join(_BASE64_PIECE.findall(match.group(0)))
+        if (
+            len(joined) >= BASE64_BLOB_MIN_CHARS
+            and re.search(r"[A-Z]", joined)
+            and re.search(r"[a-z]", joined)
+            and re.search(r"[0-9]", joined)
+        ):
+            return True
+    return False
+
+
 def has_blob(text: str) -> bool:
-    return bool(_BASE64_BLOB.search(text) or _HEX_BLOB.search(text))
+    return bool(_BASE64_BLOB.search(text) or _HEX_BLOB.search(text) or _split_blob(text))
 
 
 def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) -> tuple[list[dict[str, str]], CleanReport]:
