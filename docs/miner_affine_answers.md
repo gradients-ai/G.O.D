@@ -61,10 +61,10 @@ Each file is a JSON list. Each row is an object with two string fields:
 Run the checker before you commit:
 
 ```
-python -m ops.tools.side_tournament.check_answers answers.json
+python -m ops.tools.side_tournament.check_answers answers.json --stage maths
 ```
 
-It checks the format, prints the row count and size, and prints the sha256. It does not know the stages yet (a `--stage` option is planned) and does not run the cleaning or the scan, so a file that passes can still lose rows.
+It checks the format, prints the row count and size, and prints the sha256 and the two env vars it goes in for that stage (`MINER_ANSWERS_SHA256_MATHS`, `MINER_ANSWERS_URL_MATHS`). It does not check the ids against the stage's train file and does not run the cleaning or the scan, so a file that passes can still lose rows.
 
 ## Timeline
 
@@ -89,7 +89,7 @@ Each stage has its own question set, built from public data, and its own hidden 
 | Stage | Question set |
 | --- | --- |
 | IF | Public prompts with checkable constraints, decontaminated against IFEval and IFBench. The published file set: TBD. |
-| Maths | The Affine maths data, train and test, pinned for the tournament. |
+| Maths | A frozen copy of Affine's maths data (GRPO build 8: 8,627 train questions with their rollouts and SFT traces, 5,920 test questions), stored by us, so it does not change during the tournament. The published file set: TBD. |
 | Code | Our own set of stdin/stdout problems from public sources, grouped by near-duplicates and decontaminated against LiveCodeBench. The published file set: TBD. |
 
 - After the last reveal the validator makes a new secret and draws each stage's pool with its own seed. Nobody can know a pool when writing answers.

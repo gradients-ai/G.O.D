@@ -34,3 +34,14 @@ def test_several_rows_per_id_pass(tmp_path, capsys):
 def test_not_a_list_or_json(tmp_path, capsys):
     assert check_answers.main([_write(tmp_path, {"a": 1})]) == 1
     assert check_answers.main([_write(tmp_path, b"nope")]) == 1
+
+
+def test_the_hint_names_the_per_stage_env_vars(tmp_path, capsys):
+    path = _write(tmp_path, [{"id": "q1", "completion": "x"}])
+    assert check_answers.main([path, "--stage", "maths"]) == 0
+    out = capsys.readouterr().out
+    assert "MINER_ANSWERS_SHA256_MATHS" in out and "MINER_ANSWERS_URL_MATHS" in out
+    assert check_answers.main([path]) == 0
+    out = capsys.readouterr().out
+    assert "MINER_ANSWERS_SHA256_<STAGE>" in out and "MINER_ANSWERS_URL_<STAGE>" in out
+    assert "MINER_ANSWERS_SHA256," not in out and "MINER_ANSWERS_SHA256 " not in out
