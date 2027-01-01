@@ -173,6 +173,7 @@ async def test_tournament_schedule_routes_relay_public_fields_only() -> None:
             },
             "image": None,
             "quant": {"tournament_id": "tourn_q", "tournament_type": "quant", "status": "active", "participants": []},
+            "cascade": {"tournament_id": "tourn_c", "tournament_type": "cascade", "status": "active", "participants": []},
         },
     )
     validator.respond(
@@ -223,6 +224,7 @@ async def test_tournament_schedule_routes_relay_public_fields_only() -> None:
     assert next_dates.json()["image"]["scheduled_hour"] == 14
     # Compression (quant) is passed through on both, not dropped.
     assert active.json()["quant"]["tournament_id"] == "tourn_q"
+    assert active.json()["cascade"]["tournament_id"] == "tourn_c"
     assert next_dates.json()["quant"]["next_start_date"] == "2026-11-23T16:00:00Z"
     assert history.status_code == 200
     assert history.json()["tournaments"][0]["winner_hotkey"] == HOTKEY
@@ -418,3 +420,112 @@ async def test_tournament_details_pass_the_place_shares_and_boss_head_to_heads_t
 
     assert body["place_shares"][1] == {"position": 2, "hotkey": "b", "share": 0.25, "bonus_wins": 3}
     assert body["boss_head_to_heads"] == details["boss_head_to_heads"]
+
+
+CASCADE = {
+    "week_one": False,
+    "boss_hotkey": "z",
+    "boss_tournament_id": "tourn_prev",
+    "stages": [
+        {
+            "round_number": 1,
+            "stage": "if",
+            "status": "published",
+            "n_questions": 500,
+            "start_model": {"repo": "start", "revision": None},
+            "entrants": [{"hotkey": HOTKEY, "score": 0.8, "rank": 1, "advanced": True, "rejected": False, "answers_url": "x"}],
+            "winner_hotkey": HOTKEY,
+            "gates_passed": True,
+            "gates": {"private": "detail"},
+        }
+    ],
+    "final": {
+        "challenger_hotkey": HOTKEY,
+        "comparisons": [
+            {"benchmark": "ifeval", "label": "IFEval", "delta": 0.02, "lower_bound": 0.004, "outcome": "win", "reason": "x"}
+        ],
+        "wins": 1,
+        "needed": 3,
+        "of": 5,
+        "verdict": "pending",
+    },
+    "prize": {
+        "emission_share": 0.2,
+        "final": True,
+        "places": [
+            {"position": 1, "hotkey": HOTKEY, "share": 0.95, "bonus_wins": 0},
+            {"position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 2},
+        ],
+        "of_total": 0.2,
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_tournament_details_pass_the_cascade_block_through_its_allowlist() -> None:
+    details = DETAILS | {"tournament_type": "cascade", "cascade_tournament_weight": 0.2, "cascade": CASCADE}
+    validator = FakeValidator()
+    validator.respond("/v1/tournaments/tourn_abc/details", json=details)
+    validator.respond("/v1/tournaments/latest/details", json={"cascade": details})
+    async with client(validator) as api:
+        body = (await api.get("/tournament/tourn_abc/details")).json()
+        latest = (await api.get("/tournament/latest/details")).json()
+
+    block = body["cascade"]
+    assert body["cascade_tournament_weight"] == 0.2
+    assert block["stages"][0]["entrants"][0] == {
+        "hotkey": HOTKEY,
+        "is_boss": False,
+        "score": 0.8,
+        "rank": 1,
+        "advanced": True,
+        "rejected": False,
+    }
+    assert "gates" not in block["stages"][0]
+    assert block["final"]["comparisons"][0] == {
+        "benchmark": "ifeval",
+        "label": "IFEval",
+        "challenger_score": None,
+        "boss_score": None,
+        "delta": 0.02,
+        "lower_bound": 0.004,
+        "outcome": "win",
+        "crown_outcome": None,
+    }
+    assert block["prize"]["places"][1] == {"position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 2}
+    assert block["prize"]["of_total"] == 0.2
+    assert latest["cascade"]["cascade"]["boss_hotkey"] == "z"
+
+
+@pytest.mark.asyncio
+async def test_cascade_questions_are_streamed_with_the_validators_cache_headers() -> None:
+    validator = FakeValidator()
+    body = b'{"stage": "if", "questions": [{"id": "if-1", "prompt": "p", "extra": {}}], "n_questions": 1}'
+    headers = {"content-type": "application/json", "etag": '"if-v"', "cache-control": "public, max-age=86400"}
+    validator.routes["/v1/cascade/questions"] = httpx.Response(200, content=body, headers=headers)
+    async with client(validator) as api:
+        first = await api.get("/cascade/questions", params={"stage": "if"})
+        second = await api.get("/cascade/questions", params={"stage": "if"})
+        bad = await api.get("/cascade/questions", params={"stage": "r3"})
+
+    assert first.status_code == 200 and first.json()["n_questions"] == 1
+    assert first.headers["etag"] == '"if-v"' and "max-age" in first.headers["cache-control"]
+    assert second.status_code == 200
+    assert bad.status_code == 422
+    assert [c.url.params["stage"] for c in validator.calls] == ["if", "if"]  # streamed, never cached here
+
+
+@pytest.mark.asyncio
+async def test_cascade_questions_pass_revalidation_and_errors_through() -> None:
+    validator = FakeValidator()
+    validator.routes["/v1/cascade/questions"] = httpx.Response(304, headers={"etag": '"if-v"'})
+    async with client(validator) as api:
+        not_modified = await api.get("/cascade/questions", params={"stage": "if"}, headers={"If-None-Match": '"if-v"'})
+    assert not_modified.status_code == 304
+    assert validator.calls[0].headers["if-none-match"] == '"if-v"'
+
+    validator = FakeValidator()
+    validator.respond("/v1/cascade/questions", status_code=503, json={"detail": "down"})
+    async with client(validator) as api:
+        failed = await api.get("/cascade/questions", params={"stage": "maths"})
+    assert failed.status_code == 502

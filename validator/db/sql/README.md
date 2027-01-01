@@ -19,6 +19,7 @@ Query functions for the validator database, one module per domain. Table and col
 | `quant_references.py` | Reference loss per task, hotkey and evaluation GPU type (`quant_sku_references`). |
 | `quant_sources.py` | Links from a compression tournament and its tasks to their text tournament, task and model. |
 | `side_tournament.py` | Submissions, question pool, eval sets (question ids per shard), evals, benchmarks, final candidates, verdict and payout row of the Cascade tournament (`side_*` tables). |
+| `side_tournament_dashboard.py` | Read-only per-round mean scores and question counts of a Cascade tournament for its public details block. |
 | `submissions_and_scoring.py` | Submissions, task node scores and losses, compression decode results. |
 | `task_failure_reviews.py` | Reviews of tasks where most trainings failed (`tournament_task_failure_reviews`). |
 | `tasks.py` | Task create, read, update, stats and status transitions. |

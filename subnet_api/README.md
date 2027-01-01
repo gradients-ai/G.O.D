@@ -22,7 +22,9 @@ It forwards requests to the validator API on the same machine, keeps only allowl
 | `GET /auditing/tasks`, `/auditing/tasks/hotkey/{hotkey}`, `/auditing/tasks/{task_id}` | Task audit data. |
 | `GET /auditing/scores-url` | Location of the latest published scores. |
 | `GET /tournament/fees`, `/tournament/balance/{coldkey}` | Entry fees and a coldkey's balance. |
-| `GET /tournament/latest/details`, `/tournament/{tournament_id}/details` | Tournament details. |
+| `GET /tournament/latest/details`, `/tournament/{tournament_id}/details` | Tournament details; a Cascade tournament's carry its `cascade` block ([Cascade API](../docs/miner_cascade.md#api)). |
+| `GET /tournament/active` | The running tournament of each type (`text`, `image`, `quant`, `cascade`). |
+| `GET /cascade/questions?stage=if\|maths\|code` | A Cascade stage's public training questions, streamed through uncached (the validator's `ETag` and `Cache-Control` are kept, `If-None-Match` is passed on). |
 | `GET /v1/performance/latest-tournament-weights`, `/weight-projection`, `/weight-projection-static`, `/last-boss-battle` | Weights and performance. |
 
 ## Run it on the validator

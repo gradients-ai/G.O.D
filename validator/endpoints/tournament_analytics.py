@@ -31,6 +31,7 @@ from validator.scoring.tournaments import paid_place_shares
 from validator.scoring.weights import get_tournament_burn_details
 from validator.scoring.weights import stored_boss_head_to_heads
 from validator.scoring.weights import stored_boss_rank_comparisons
+from validator.side_tournament.dashboard import cascade_details
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import is_absolutely_scored_grpo
@@ -260,7 +261,7 @@ async def _get_boss_comparisons(
 
     Reporting only: a failure here leaves the field out and never fails the endpoint.
     """
-    if tournament.tournament_type == TournamentType.ENVIRONMENT:
+    if tournament.tournament_type in (TournamentType.ENVIRONMENT, TournamentType.CASCADE):  # no round plan, no boss in rounds
         return None
     if round_data.status != RoundStatus.COMPLETED or round_data.is_final_round or len(tasks) != 1 or task_details is None:
         return None
@@ -521,6 +522,13 @@ async def get_tournament_details(
             except Exception as e:
                 logger.warning(f"Failed to get sync performance data: {e}")
 
+        cascade = None
+        if tournament_type == TournamentType.CASCADE:
+            try:
+                cascade = await cascade_details(tournament, config.psql_db)
+            except Exception as e:
+                logger.warning(f"Failed to build the cascade block of {tournament_id}: {e}", exc_info=True)
+
         response = TournamentDetailsResponse(
             tournament_id=tournament.tournament_id,
             tournament_type=tournament.tournament_type,
@@ -538,6 +546,8 @@ async def get_tournament_details(
             sync_performance=sync_performance,
             boss_head_to_heads=tournament_results_with_winners.boss_head_to_heads,
             place_shares=paid_place_shares(tournament_type, tournament_results_with_winners),
+            cascade_tournament_weight=base_weights.get(TournamentType.CASCADE, 0.0),
+            cascade=cascade,
         )
 
         logger.info(f"Retrieved tournament details for {tournament_id}")
@@ -561,6 +571,7 @@ async def get_latest_tournaments_details(
         latest_text = await tournament_sql.get_latest_completed_tournament(config.psql_db, TournamentType.TEXT)
         latest_image = await tournament_sql.get_latest_completed_tournament(config.psql_db, TournamentType.IMAGE)
         latest_quant = await tournament_sql.get_latest_completed_tournament(config.psql_db, TournamentType.QUANT)
+        latest_cascade = await tournament_sql.get_latest_completed_tournament(config.psql_db, TournamentType.CASCADE)
 
         text_details = None
         image_details = None
@@ -575,6 +586,10 @@ async def get_latest_tournaments_details(
         if latest_quant:
             quant_details = await get_tournament_details(latest_quant.tournament_id, config)
 
+        cascade_details_response = None
+        if latest_cascade:
+            cascade_details_response = await get_tournament_details(latest_cascade.tournament_id, config)
+
         burn_data = await get_tournament_burn_details(config.psql_db)
 
         result = LatestTournamentsDetailsResponse(
@@ -582,6 +597,7 @@ async def get_latest_tournaments_details(
             image=image_details,
             burn_data=burn_data,
             quant=quant_details,
+            cascade=cascade_details_response,
         )
 
         cache_data = result.model_dump()
@@ -741,6 +757,7 @@ async def get_active_tournaments(
         text_info = await get_active_tournament_info(TournamentType.TEXT)
         image_info = await get_active_tournament_info(TournamentType.IMAGE)
         quant_info = await get_active_tournament_info(TournamentType.QUANT)
+        cascade_info = await get_active_tournament_info(TournamentType.CASCADE)
 
         logger.info(
             f"Retrieved active tournaments: text={text_info.tournament_id if text_info else None}, "
@@ -748,7 +765,7 @@ async def get_active_tournaments(
             f"quant={quant_info.tournament_id if quant_info else None}"
         )
 
-        return ActiveTournamentsResponse(text=text_info, image=image_info, quant=quant_info)
+        return ActiveTournamentsResponse(text=text_info, image=image_info, quant=quant_info, cascade=cascade_info)
 
     except Exception as e:
         logger.error(f"Error retrieving active tournaments: {str(e)}")

@@ -101,6 +101,14 @@ OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
         "summary": "Get a tournament",
         "description": ("One tournament: who entered, every round and its tasks, head-to-head results and the final ranking."),
     },
+    ("get", "/cascade/questions"): {
+        "tags": ["Tournaments"],
+        "summary": "Cascade question set",
+        "description": (
+            "The public question set of one Cascade stage, the same every week: each row's `id` is the id an answers row "
+            "uses. Large; send `If-None-Match` with the `ETag` you have to get a `304` while the set is unchanged."
+        ),
+    },
     ("get", "/tournament/active"): {
         "tags": ["Tournaments"],
         "summary": "Active tournaments",
@@ -193,6 +201,7 @@ PARAMETERS: dict[str, str] = {
     "task_id": "Task id (UUID).",
     "tournament_id": "Tournament id, e.g. `tourn_7057f4bd8e7bd216_20261026`.",
     "percentage_improvement": "How much better than the champion the challenger scored, in percent.",
+    "stage": "Cascade stage: `if`, `maths` or `code`.",
 }
 
 
