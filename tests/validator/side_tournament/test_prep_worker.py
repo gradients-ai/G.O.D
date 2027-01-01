@@ -112,6 +112,37 @@ def test_a_grading_failure_writes_nothing(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["extras.jsonl", "raw.json"]
 
 
+def test_a_file_over_the_row_cap_is_a_format_error(tmp_path):
+    raw = _write(tmp_path / "raw.json", json.dumps([{"id": "t", "completion": "a"}] * 6))
+    extras = _write_extras(tmp_path / "extras.jsonl", {"t": {"answer": "a"}})
+    assert prep_worker.clean_and_grade(raw, {"t"}, set(), "if", extras, grader=_stub, max_rows=6)[1].clean.cleaned == 6
+    with pytest.raises(clean.AnswersFormatError, match="over the cap of 5 rows per stage"):
+        prep_worker.clean_and_grade(raw, {"t"}, set(), "if", extras, grader=_stub, max_rows=5, piece_rows=2)
+
+
+def test_grading_stops_at_the_deadline_while_1_pass_rows(tmp_path):
+    """Rows that burn their whole time limit stop at the file's deadline: AnswersTooSlow (the driver rejects the file)."""
+    import time
+
+    rows = [{"id": "t", "completion": "```\nwhile 1: pass\n```"}] * 50
+    raw = _write(tmp_path / "raw.json", json.dumps(rows))
+    extras = _write_extras(tmp_path / "extras.jsonl", {"t": {"answer": "x"}})
+    calls = []
+
+    def spinning(completions, extra_data=None):
+        calls.append(len(completions))
+        time.sleep(0.05)  # each batch runs to its time limit
+        return [0.0] * len(completions)
+
+    start = time.monotonic()
+    with pytest.raises(clean.AnswersTooSlow, match="time budget"):
+        prep_worker.clean_and_grade(
+            raw, {"t"}, set(), "if", extras, grader=spinning, piece_rows=5, deadline=time.monotonic() + 0.1
+        )
+    assert time.monotonic() - start < 1.0 and 1 <= len(calls) < 10
+    assert sorted(os.listdir(tmp_path)) == ["extras.jsonl", "raw.json"]  # nothing written
+
+
 def _run_worker(tmp_path, raw, stage, train, pool, extras, env=None):
     train_path = _write(tmp_path / "train.txt", "\n".join(sorted(train)) + "\n")
     pool_path = _write(tmp_path / "pool.txt", "\n".join(sorted(pool)) + "\n")

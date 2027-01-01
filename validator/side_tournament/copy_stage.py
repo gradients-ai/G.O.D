@@ -2,11 +2,11 @@
 flags.
 
 copy_check.py does the comparing, with the stage's constants (copy_check.stage_copy_config). run_stage_copy_check loads what
-it needs (each live miner's cleaned answers of the stage, one miner at a time and only the id and completion of rows long
-enough to be compared; for maths the public Affine rollouts a slice at a time), turns the flags into holds, stores the
-result and tells an operator. A hold is the code review's own: the entry's code_review = needs_review with the reason
-(prefixed with the stage), so the miner is out of round 1 until `python -m ops.tools.tournament.code_review --side
-agree|skip` resolves it.
+it needs (each live miner's cleaned answers of the stage, one miner at a time, streamed, and only the id and MinHash
+signature of rows long enough to be compared, compact_rows; for maths the public Affine rollouts a slice at a time),
+turns the flags into holds, stores the result and tells an operator. A hold is the code review's own: the entry's
+code_review = needs_review with the reason (prefixed with the stage), so the miner is out of round 1 until
+`python -m ops.tools.tournament.code_review --side agree|skip` resolves it.
 
 Order with the code review: this runs before round 1, before any code review (which runs after round 1 on its top 8).
 The hold is placed on an entry with no review status yet (or a clean one, for a tournament whose review ran first); an
@@ -18,13 +18,17 @@ The "ran" marker is copy_checked_at on the stage's side_submission_answers rows,
 holds (record_side_answers_copy_check).
 """
 
+import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterable
 from collections.abc import Iterator
+from collections.abc import Mapping
 
 from core.logging import get_logger
 from validator.db.database import PSQLDB
 from validator.db.sql.side_tournament import record_side_answers_copy_check
+from validator.side_tournament import clean
 from validator.side_tournament import copy_check
 from validator.side_tournament import review
 from validator.side_tournament import stages
@@ -39,13 +43,32 @@ HOLDABLE = frozenset({None, "clean"})
 ReadObject = Callable[[str], Awaitable[bytes]]
 
 
-def _compact(rows: list[dict], min_words: int = copy_check.MIN_WORDS) -> list[dict]:
-    """Only what copy_check reads: id and completion, and only completions long enough to be compared."""
-    return [
-        {"id": row["id"], "completion": row["completion"]}
-        for row in rows
-        if len(copy_check.normalise(row.get("completion") or "")) >= min_words
-    ]
+def compact_rows(
+    rows: Iterable[dict],
+    min_words: int = copy_check.MIN_WORDS,
+    question_texts: Mapping[str, str] | None = None,
+    rollout_check: bool = False,
+    max_rows: int = clean.MAX_ANSWERS_ROWS,
+) -> list[dict]:
+    """Only what copy_check reads, rows streamed: per row long enough to be compared its id and MinHash signature (with
+    its question's shingles left out, as find_copy_pairs does) and, for the rollout check, its plain signature. No
+    completion text is kept: memory is about 1 KiB per row (2 KiB with rollouts), at most max_rows rows."""
+    skip = copy_check.QuestionSkip(question_texts)
+    out: list[dict] = []
+    for index, row in enumerate(rows):
+        if index >= max_rows:
+            raise ValueError(f"the cleaned file {clean.too_many_rows_reason(max_rows)}")
+        text = row.get("completion") or ""
+        if len(copy_check.normalise(text)) < min_words:
+            continue
+        qid = str(row["id"])
+        item = {"id": row["id"], "sig": copy_check.signature(text, min_words, skip(qid))}
+        if rollout_check:
+            item["rollout_sig"] = copy_check.signature(text)
+        if item["sig"] is None and item.get("rollout_sig") is None:
+            continue
+        out.append(item)
+    return out
 
 
 def _check_rollouts(answers: dict[str, list[dict]], chunks: Iterator[dict[str, list[str]]]) -> list[copy_check.RolloutFlag]:
@@ -86,7 +109,7 @@ def _holds(pairs: list[copy_check.PairFlag], rollouts: list[copy_check.RolloutFl
     return holds
 
 
-LoadAnswers = Callable[[str], Awaitable[list[dict]]]  # hotkey -> that miner's cleaned answers of the stage
+LoadAnswers = Callable[[str], Awaitable[Iterable[dict]]]  # hotkey -> that miner's cleaned answers of the stage
 
 
 async def run_stage_copy_check(
@@ -124,9 +147,10 @@ async def run_stage_copy_check(
     if not checked:
         return None
     answers: dict[str, list[dict]] = {}
+    rollout_check = bool(cfg.rollout_check and load_rollout_chunks is not None)
     for hotkey in checked:
-        rows = await load_answers(hotkey)
-        answers[hotkey] = _compact(rows, cfg.min_words)
+        rows = await load_answers(hotkey)  # a list, or a scan.RowsFile streamed from disk
+        answers[hotkey] = await asyncio.to_thread(compact_rows, rows, cfg.min_words, question_texts, rollout_check)
         del rows
     for row in stage_rows:  # a stage file's own commit time, when it has one, orders the pair
         if row["hotkey"] in answers and row.get("committed_at"):

@@ -10,6 +10,11 @@ from dataclasses import dataclass
 
 # MINER-FACING: at most this much answers data per stage, the stage's files together (WanderingWeights, 2027-01-01).
 MAX_ANSWERS_BYTES = 1024 * 1024 * 1024
+# MINER-FACING: at most this many rows per stage, the stage's files together (so also per file). About 2 rows per IF
+# question, 7 per maths and 10 per code question of the sets. It bounds what one stage file can cost: the grading (a code
+# row's tests run up to their time limit), the scan, and the copy check's memory (one 1 KiB signature per row and
+# entrant). Over it, the stage is rejected with a reason and played without answers.
+MAX_ANSWERS_ROWS = 100_000
 BASE64_BLOB_MIN_CHARS = 200
 HEX_BLOB_MIN_CHARS = 200
 
@@ -31,6 +36,14 @@ _KEEP = {"\n", "\t"}
 
 class AnswersFormatError(ValueError):
     """The answers file is too large or not a JSON list of {"id", "completion"} objects."""
+
+
+class AnswersTooSlow(AnswersFormatError):
+    """Cleaning, grading or scanning the file took longer than its time budget: the file is rejected, not retried."""
+
+
+def too_many_rows_reason(max_rows: int = MAX_ANSWERS_ROWS) -> str:
+    return f"holds more than {max_rows} rows, over the cap of {max_rows} rows per stage"
 
 
 @dataclass

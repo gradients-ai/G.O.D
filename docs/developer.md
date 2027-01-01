@@ -128,6 +128,7 @@ Added by hand:
 | `S3_SECURE` | `validator/infrastructure/minio_client.py` | Default `true` (HTTPS). Set `false` only for a plain-HTTP store. |
 | `SUBNET_API_PORT` | `ops/validator_ops/start_validator.sh` | Starts the public API. See [subnet_api/README.md](../subnet_api/README.md). |
 | `SIDE_TOURNAMENT_ENABLED` | `validator/side_tournament/driver.py` | `true` turns on the Cascade tournament's loop (checked each pass). Default off: the loop idles. See [miner_cascade.md](miner_cascade.md). |
+| `SIDE_ANSWERS_FILE_BUDGET_SECONDS`, `SIDE_PREP_CONCURRENCY` | same | Optional. The time one Cascade answers file's cleaning and grading, and its scan, may each take before the file is rejected (default 5400), and how many files are cleaned or scanned at once (default 4). |
 | `LIUM_API_KEY`, `CASCADE_LIUM_MAX_USD`, `CASCADE_LIUM_SSH_KEY` | `validator/side_tournament/lium.py` | The Cascade crown benchmarks' Lium node: the API key, the most one rental may cost in USD (unset or not above 0: nothing is rented and the final parks), and the path of the private ssh key the validator reaches the node with (`<path>.pub` is given to Lium). |
 | `CASCADE_RUNNER_REF`, `HUGGINGFACE_TOKEN` | same | Optional. The ref of the public crown runner the node checks out (default `main`), and a Hugging Face token passed to the node. |
 | `SIDE_DATASET_BUCKET` | `validator/side_tournament/stage_data.py` | Optional. The bucket of the Cascade stage question sets. Default `S3_BUCKET_NAME`. |

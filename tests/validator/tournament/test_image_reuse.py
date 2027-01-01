@@ -116,7 +116,11 @@ async def test_a_reused_row_is_not_a_donor(store):
 
 @pytest.mark.parametrize(
     "donor_type, wanted_type",
-    [(TournamentType.TEXT, TournamentType.CASCADE), (TournamentType.CASCADE, TournamentType.TEXT), (None, TournamentType.CASCADE)],
+    [
+        (TournamentType.TEXT, TournamentType.CASCADE),
+        (TournamentType.CASCADE, TournamentType.TEXT),
+        (None, TournamentType.CASCADE),
+    ],
     ids=["text-to-cascade", "cascade-to-text", "prebuild-to-cascade"],
 )
 async def test_an_image_is_never_reused_between_a_cascade_and_another_scope(store, donor_type, wanted_type):

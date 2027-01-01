@@ -2,10 +2,10 @@
 
 MINER-FACING layout (decision of 2027-01-01): answers/<stage>/*.json in the repo, for stage if, maths and code. A stage may
 have several files (each under GitHub's 100 MB per-file limit); they are read in name order and their rows concatenated.
-A stage with no file has no answers (it is played without). Caps: clean.MAX_ANSWERS_BYTES per stage (the files' total)
-and MAX_ENTRY_ANSWERS_BYTES for the whole entry. Git LFS is not supported: an LFS pointer file rejects its stage. A file
-(or directory) that is a symlink resolving outside the repository rejects its stage. Only *.json files directly in
-answers/<stage>/ count; anything else there is ignored.
+A stage with no file has no answers (it is played without). Caps: clean.MAX_ANSWERS_BYTES and clean.MAX_ANSWERS_ROWS per
+stage (the files' total) and MAX_ENTRY_ANSWERS_BYTES for the whole entry. Git LFS is not supported: an LFS pointer file
+rejects its stage. A file (or directory) that is a symlink resolving outside the repository rejects its stage. Only
+*.json files directly in answers/<stage>/ count; anything else there is ignored.
 
 The validator (reveal.reveal_entry_answers) and the miner CLI (ops/tools/side_tournament/check_answers.py) share
 list_answers and read_stage, so a repo that passes the CLI reads the same way after the deadline. Files are streamed
@@ -160,9 +160,12 @@ def _is_answer_row(row) -> bool:
     return isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("completion"), str)
 
 
-def read_stage(listing: StageListing, out_path: str | None = None, max_examples: int = 20) -> StageRead:
+def read_stage(
+    listing: StageListing, out_path: str | None = None, max_examples: int = 20, max_rows: int = clean.MAX_ANSWERS_ROWS
+) -> StageRead:
     """Stream the stage's files, in name order, into out_path as one JSON list (None: only check). StageRejected when
-    the listing is rejected, a file is an LFS pointer, not UTF-8 or not a JSON list, or no row has the answers form."""
+    the listing is rejected, a file is an LFS pointer, not UTF-8 or not a JSON list, the stage has more than max_rows
+    rows (reading stops at the first row over), or no row has the answers form."""
     if listing.rejected_reason:
         raise StageRejected(listing.rejected_reason)
     result = StageRead()
@@ -175,6 +178,8 @@ def read_stage(listing: StageListing, out_path: str | None = None, max_examples:
             _check_file_bytes(rel, path, digest)
             try:
                 for index, row in enumerate(iter_json_list(str(path), max_bytes=clean.MAX_ANSWERS_BYTES)):
+                    if result.rows >= max_rows:
+                        raise StageRejected(f"{ANSWERS_DIR}/{listing.stage} {clean.too_many_rows_reason(max_rows)}")
                     if not _is_answer_row(row):
                         result.bad_rows += 1
                         if len(result.bad_examples) < max_examples:

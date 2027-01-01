@@ -274,3 +274,21 @@ async def test_maths_stage_copy_check_compares_rollouts(monkeypatch):
     holds = await copy_stage.run_stage_copy_check("t1", "maths", _entries("a", "b"), _rows("a", "b"), object(), load, rollouts)
     assert list(holds) == ["a"] and "public Affine rollouts" in holds["a"]
     assert store.recorded[0][1]["a"]["rollouts"]["flagged"] is True
+
+
+def test_compacted_rows_keep_no_text_and_give_the_same_flags():
+    """copy_stage.compact_rows keeps only signatures (memory per row is fixed, whatever the completion's length)."""
+    a, c = _answers(1), _answers(3)
+    answers = {"a": a, "b": _tweak(a), "c": c}
+    committed = {"a": T0, "b": T0 + timedelta(hours=1), "c": T0}
+    compact = {h: copy_stage.compact_rows(iter(rows), rollout_check=True) for h, rows in answers.items()}
+    assert all(set(row) == {"id", "sig", "rollout_sig"} for rows in compact.values() for row in rows)
+    assert find_copy_pairs(compact, committed) == find_copy_pairs(answers, committed)
+    rng = random.Random(9)
+    rollouts = {str(i): [a[i]["completion"], _text(rng)] for i in range(100)}
+    assert check_against_rollouts(compact, rollouts) == check_against_rollouts(answers, rollouts)
+
+
+def test_compacting_a_file_over_the_row_cap_fails():
+    with pytest.raises(ValueError, match="over the cap of 5 rows per stage"):
+        copy_stage.compact_rows(iter(_answers(1, n=6)), max_rows=5)

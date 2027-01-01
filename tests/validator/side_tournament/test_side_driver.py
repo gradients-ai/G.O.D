@@ -8,6 +8,7 @@ bucket are replaced by fakes that write to the same world. Every step builds its
 import asyncio
 import json
 import sys
+import time
 import uuid
 from datetime import datetime
 from datetime import timedelta
@@ -108,8 +109,8 @@ class World:
         self.final_calls: list[dict] = []
         self.final_done = False
         self.boss_entered = 0
-        self.boss_missing = False
         self.embed_available = True
+        self.slow_row_seconds = 0.0
         self.embed_flags: dict[tuple[str, str], list[str]] = {}
         self.rollouts: dict[str, list[str]] = {}
         self.rollouts_fail = False
@@ -410,14 +411,21 @@ def world(monkeypatch):
                 code_review_commit=review.stage_commit(entry, row),
             )
 
-    async def fake_clean_and_grade(stage, raw_path, train_ids, pool_ids, question_extras, out_path):
-        """The real streamed clean and grade, with the stage grader stubbed: a row is right when it says "correct"."""
+    async def fake_clean_and_grade(stage, raw_path, train_ids, pool_ids, question_extras, out_path, deadline=None):
+        """The real streamed clean and grade, with the stage grader stubbed: a row is right when it says "correct"; a
+        "while 1: pass" row takes w.slow_row_seconds."""
         w.calls.append(f"grade:{stage}")
 
         def grader(completions, extra_data=None):
+            for c in completions:
+                if "while 1: pass" in c:
+                    time.sleep(w.slow_row_seconds)
             return [1.0 if "correct" in c else 0.0 for c in completions]
 
-        _, reports = prep_worker.clean_and_grade(raw_path, train_ids, pool_ids, stage, question_extras, out_path, grader=grader)
+        _, reports = await asyncio.to_thread(
+            prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path, grader=grader,
+            deadline=deadline,
+        )  # fmt: skip
         return reports.clean, reports.grade
 
     async def fake_source(config, stage):
@@ -657,6 +665,69 @@ async def test_roster_waits_for_every_stage_file_then_drops_only_the_unchecked_f
     assert await step(world) == "r1-created"  # fail closed: the files are rejected, the entrants play without answers
     assert all(row["rejected_at"] for row in world.files.values())
     assert set(world.created(1)) == {A, B} and not world.answers_urls
+
+
+async def test_a_file_of_while_1_rows_hits_the_time_budget_and_only_that_file_is_rejected(world, monkeypatch):
+    """Rows whose grading burns its time limit ("while 1: pass" code) cannot stall the tournament: grading stops at the
+    file's budget, the file is rejected with the reason, and everyone else (the same miner's other stages too) plays."""
+    monkeypatch.setattr(driver, "SIDE_ANSWERS_FILE_BUDGET_SECONDS", 0.2)
+    world.slow_row_seconds = 0.01
+    spinning = [{"id": f"{PREFIX['code']}{i % N_QUESTIONS}", "completion": "```\nwhile 1: pass\n```"} for i in range(300)]
+    world.add(A)
+    world.add(B, answers={"code": spinning})
+    assert await _to_round_one(world) == "r1-created"
+    code = world.files[(B, "code")]
+    assert code["rejected_at"] and "cleaning and grading took over 0.2 s" in code["rejected_reason"]
+    assert "time budget" in code["rejected_reason"]
+    assert not world.files[(B, "if")]["rejected_at"] and not world.files[(A, "code")]["rejected_at"]
+    assert set(world.created(1)) == {A, B}
+    task = world.task_of(1)
+    assert (task, B) in world.answers_urls  # B keeps its IF answers
+
+
+async def test_a_scan_past_the_time_budget_rejects_the_file(world, monkeypatch):
+    real = driver.scan_stage_file
+
+    def slow_scan(path, index, benchmark_index, hotkey, survivors_path, deadline=None, max_rows=driver.clean.MAX_ANSWERS_ROWS):
+        if hotkey == B:
+            deadline = 0.0  # long past
+        return real(path, index, benchmark_index, hotkey, survivors_path, deadline, max_rows)
+
+    monkeypatch.setattr(driver, "scan_stage_file", slow_scan)
+    world.add(A)
+    world.add(B)
+    assert await _to_round_one(world) == "r1-created"
+    assert all("the scan took over" in world.files[(B, s)]["rejected_reason"] for s in STAGES)
+    assert not any(world.files[(A, s)]["rejected_at"] for s in STAGES)
+
+
+async def test_no_file_is_started_after_the_stage_grace(world, monkeypatch):
+    world.add(A)
+    assert await step(world) == "pool"
+    world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
+    assert await step(world) == "r1-created"
+    assert not any(c.startswith("grade:") for c in world.calls)
+    assert all("did not finish in time" in row["rejected_reason"] for row in world.files.values())
+
+
+async def test_the_scan_never_holds_a_stage_files_rows(world, monkeypatch):
+    """The scan reads the cleaned file from disk (reveal.read_rows, which loads a whole file, is never called) and hands
+    the embedding job a file, not a list."""
+    seen = []
+
+    async def no_read_rows(key):
+        raise AssertionError("a whole file was loaded into the runner")
+
+    async def spy_embed(tid, hotkey, rows, pool_questions, db=None, stage=None):
+        seen.append(type(rows).__name__)
+        return []
+
+    monkeypatch.setattr(reveal, "read_rows", no_read_rows)
+    monkeypatch.setattr(driver, "run_embedding_scan_job", spy_embed)
+    world.add(A)
+    world.add(B)
+    assert await _to_round_one(world) == "r1-created"
+    assert seen and set(seen) == {"RowsFile"}
 
 
 async def test_round_one_is_not_created_while_one_entrants_file_is_unread(world):

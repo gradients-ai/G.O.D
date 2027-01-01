@@ -17,6 +17,7 @@ from pathlib import Path
 
 from validator.side_tournament import repo_answers
 from validator.side_tournament.clean import MAX_ANSWERS_BYTES
+from validator.side_tournament.clean import MAX_ANSWERS_ROWS
 from validator.side_tournament.repo_answers import MAX_ENTRY_ANSWERS_BYTES
 from validator.side_tournament.stages import STAGE_NAMES
 
@@ -46,7 +47,10 @@ def check_repo(repo: str | Path, out=None, err=None) -> int:
     problems: list[str] = []
     listing = repo_answers.list_answers(repo)
     print(f"answers in {repo / repo_answers.ANSWERS_DIR}", file=out)
-    print(f"caps: {_size(MAX_ANSWERS_BYTES)} per stage, {_size(MAX_ENTRY_ANSWERS_BYTES)} per entry", file=out)
+    print(
+        f"caps: {_size(MAX_ANSWERS_BYTES)} and {MAX_ANSWERS_ROWS:,} rows per stage, {_size(MAX_ENTRY_ANSWERS_BYTES)} per entry",
+        file=out,
+    )
     for stage in STAGE_NAMES:
         stage_listing = listing.stages.get(stage)
         if stage_listing is None:
@@ -63,7 +67,7 @@ def check_repo(repo: str | Path, out=None, err=None) -> int:
             problems.append(f"{stage}: {e}")
             continue
         print(
-            f"{stage}: {read.rows:,} rows in {len(stage_listing.files)} file(s) ({names}), "
+            f"{stage}: {read.rows:,} of {MAX_ANSWERS_ROWS:,} rows in {len(stage_listing.files)} file(s) ({names}), "
             f"{_size(stage_listing.total_bytes)} of {_size(MAX_ANSWERS_BYTES)}",
             file=out,
         )

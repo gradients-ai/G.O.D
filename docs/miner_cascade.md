@@ -91,14 +91,15 @@ answers/
 
 | Limit | Value |
 | --- | --- |
-| One stage | at most 1 GiB (1,073,741,824 bytes), all its files together. Over it, that stage is rejected and played without answers |
+| One stage | at most 1 GiB (1,073,741,824 bytes) and at most 100,000 rows, all its files together (so also per file). Over either, that stage is rejected with the reason and played without answers. 100,000 is about 2 rows per IF question, 7 per maths and 10 per code question |
+| Time | each stage file's cleaning and grading, and its scan, have 90 minutes each. A file still being cleaned, graded or scanned after that is rejected with the reason (for example code rows whose programs all run to their time limit) and played without answers. Keep code completions to programs that finish |
 | One entry | at most 2 GiB (2,147,483,648 bytes), all stages together. Over it, the entry is out |
 | One file | GitHub refuses a file over 100 MB: split a stage into several files under that |
 | One push | GitHub refuses a single push over 2 GB: push large answers in more than one push (for example one commit and push per stage) |
 | Git LFS | not supported. An LFS pointer file rejects its stage with the reason "is a Git LFS pointer". Commit the files themselves |
 | Symlinks | a file or folder that is a symlink pointing out of the repository rejects its stage |
 
-Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES`](../validator/side_tournament/clean.py).
+Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES` and `MAX_ANSWERS_ROWS`](../validator/side_tournament/clean.py), `SIDE_ANSWERS_FILE_BUDGET_SECONDS` in [`driver.py`](../validator/side_tournament/driver.py).
 
 ### Answers files
 
@@ -587,7 +588,7 @@ Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 
 **Should I leave out wrong answers?** No need. Every row is graded, wrong rows stay with `"score": 0`, and your script can use or drop them.
 
-**Why was my stage rejected?** Run `check_answers` on a checkout of your entered commit. The usual causes: a Git LFS pointer instead of the file, a symlink out of the repository, a file that is not a JSON list, or a stage over 1 GiB.
+**Why was my stage rejected?** Run `check_answers` on a checkout of your entered commit. The usual causes: a Git LFS pointer instead of the file, a symlink out of the repository, a file that is not a JSON list, a stage over 1 GiB or 100,000 rows, or a file whose grading or scan ran past its 90 minutes.
 
 **My push was refused.** GitHub refuses a file over 100 MB and a push over 2 GB. Split big files, and push the stages one at a time.
 
@@ -607,7 +608,7 @@ Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 - [ ] `cascade` is in `MINER_TOURNAMENT_TYPES`, and the miner is restarted.
 - [ ] Your answers are in `answers/if/`, `answers/maths/` and `answers/code/` of your repository, committed and pushed at your entered commit, without Git LFS.
 - [ ] `check_answers` passes on your repository, and the ids come from that stage's question set.
-- [ ] Each stage is at most 1 GiB, the entry at most 2 GiB, each file under 100 MB.
+- [ ] Each stage is at most 1 GiB and 100,000 rows, the entry at most 2 GiB, each file under 100 MB.
 - [ ] Every completion is about its own question. No pool-like text, no encoded blobs, no numbers meant to be decoded.
 - [ ] The script reads answers only through `ANSWERS_PATH`, and works when it is not set.
 - [ ] The script handles every `SIDE_STAGE`: `if`, `maths`, `code`.

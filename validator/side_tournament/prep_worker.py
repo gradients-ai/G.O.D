@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -160,6 +161,11 @@ def _add(total: clean.CleanReport, part: clean.CleanReport) -> None:
         setattr(total, name, getattr(total, name) + value)
 
 
+def _check_deadline(deadline: float | None, step: str) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise clean.AnswersTooSlow(f"{step} passed the file's time budget")
+
+
 def clean_and_grade(
     raw_path: str,
     train_ids: set[str],
@@ -169,12 +175,15 @@ def clean_and_grade(
     out_path: str | None = None,
     grader: grade.Grader | None = None,
     piece_rows: int = PIECE_ROWS,
+    max_rows: int = clean.MAX_ANSWERS_ROWS,
+    deadline: float | None = None,
 ) -> tuple[str, PrepReports]:
     """Clean raw_path against the stage's train and pool ids, grade every kept row (grade.grading: grade, don't drop) and
     write the cleaned file; (its path, the clean and grade reports). Raises clean.AnswersFormatError for a file that is
     not an answers file, grade.GraderUnavailable / GraderFailed when grading cannot finish; out_path is then not
     written. grader is grade_rows' test hook. extras_path may also be the extras themselves (question id -> extra), as the
-    driver holds them."""
+    driver holds them. A file of more than max_rows rows is an AnswersFormatError (read no further); one still being
+    cleaned or graded at deadline (time.monotonic()) is clean.AnswersTooSlow: both reject the file."""
     stage = stages.as_stage(stage)
     out_path = out_path or f"{raw_path}.cleaned.json"
     spool_path = f"{out_path}.spool.jsonl"
@@ -184,18 +193,25 @@ def clean_and_grade(
     try:
         with open(spool_path, "w", encoding="utf-8") as spool:
             for piece in _pieces(iter_json_list(raw_path), piece_rows):
+                if clean_report.rows_submitted + len(piece) > max_rows:
+                    raise clean.AnswersFormatError(f"the answers file {clean.too_many_rows_reason(max_rows)}")
+                _check_deadline(deadline, "cleaning")
                 cleaned, part = clean.clean_answers(piece, train_ids, pool_ids)
                 _add(clean_report, part)
                 for row in cleaned:
                     kept_ids.add(row["id"])
                     spool.write(json.dumps(row, ensure_ascii=False) + "\n")
         extras = extras_path if isinstance(extras_path, Mapping) else _read_extras(extras_path, kept_ids)
-        with grade.grading(stage, grader) as session, open(spool_path, encoding="utf-8") as spool:
+        with grade.grading(stage, grader, deadline=deadline) as session, open(spool_path, encoding="utf-8") as spool:
             with open(partial_path, "w", encoding="utf-8") as out:
                 out.write("[")
                 first = True
                 for piece in _pieces((json.loads(line) for line in spool), piece_rows):
-                    session.grade(piece, extras)
+                    _check_deadline(deadline, "grading")
+                    try:
+                        session.grade(piece, extras)
+                    except grade.GradingTimedOut as e:
+                        raise clean.AnswersTooSlow(str(e)) from e
                     for row in piece:
                         out.write(("" if first else ", ") + json.dumps(row, ensure_ascii=False))
                         first = False

@@ -644,13 +644,13 @@ def answers_store(store, monkeypatch):
     async def load(tournament_id, hotkey, stage):
         if store.files[(hotkey, stage)] is None:
             raise OSError("object not found")
-        return store.files[(hotkey, stage)]
+        return review.profile_answers(store.files[(hotkey, stage)], stage)
 
     async def put(tournament_id, hotkey, stage, profile):
         store.stored.append((hotkey, stage, profile.suspicious))
         return f"side/{tournament_id}/{hotkey}/{stage}/answers_profile.json"
 
-    monkeypatch.setattr(review, "load_stage_answers", load)
+    monkeypatch.setattr(review, "profile_stage_file", load)
     monkeypatch.setattr(review, "store_profile", put)
     monkeypatch.setattr(review, "_PROFILE_CACHE", {})
     return store

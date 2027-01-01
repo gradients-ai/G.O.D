@@ -16,9 +16,9 @@ def test_prints_rows_and_sizes_per_stage_and_the_total(tmp_path, capsys):
     write_answers(tmp_path, "code", "a.json", ROWS)
     assert check_answers.main([str(tmp_path)]) == 0
     out = capsys.readouterr().out
-    assert "if: 3 rows in 2 file(s) (a.json, b.json)" in out
+    assert "if: 3 of 100,000 rows in 2 file(s) (a.json, b.json)" in out
     assert "maths: no files (played without answers)" in out
-    assert "code: 2 rows in 1 file(s)" in out
+    assert "code: 2 of 100,000 rows in 1 file(s)" in out
     assert "of 1,073,741,824 bytes (1,024.0 MiB)" in out  # the stage cap
     assert "total: " in out and "of 2,147,483,648 bytes (2,048.0 MiB)" in out  # the entry cap
     assert out.strip().endswith("OK")

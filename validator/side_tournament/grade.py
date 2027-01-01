@@ -39,6 +39,7 @@ import concurrent.futures
 import importlib
 import json
 import multiprocessing
+import time
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -72,6 +73,10 @@ Grader = Callable[..., list[float]]  # grader(completions, extra_data=[...]) -> 
 class GraderUnavailable(RuntimeError):
     """The stage's grader cannot run: its reward cannot be imported (a dependency such as math-verify is missing), or no
     code grader is configured."""
+
+
+class GradingTimedOut(RuntimeError):
+    """The file's grading passed its time budget (Grading.deadline): the file is rejected, not retried."""
 
 
 class GraderFailed(RuntimeError):
@@ -332,8 +337,9 @@ class Grading:
     """One stage's grading session (grading()): grade() sets the scores of rows in place and adds them to report. The
     grading child or the code runner is set up on the first row to grade, so a file with none needs neither."""
 
-    def __init__(self, stage: stages.Stage, grader: Grader | None, batch_rows: int):
+    def __init__(self, stage: stages.Stage, grader: Grader | None, batch_rows: int, deadline: float | None = None):
         self.stage = stage
+        self.deadline = deadline  # time.monotonic() past which no new batch starts (GradingTimedOut)
         self.report = GradeReport()
         self._grader = grader
         self._batch_rows = max(1, batch_rows)
@@ -350,7 +356,12 @@ class Grading:
             self.report.rows_correct += row[SCORE_KEY] >= 1.0
             self.report.score_sum += row[SCORE_KEY]
 
+    def _check_deadline(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise GradingTimedOut(f"grading passed its time budget after {self.report.rows_scored} rows")
+
     def _grade_code(self, pending: list[tuple[dict, dict]]) -> None:
+        self._check_deadline()
         if self._runner is None:
             self._runner = _code_runner()
         batches = [pending[start : start + CODE_JOB_ROWS] for start in range(0, len(pending), CODE_JOB_ROWS)]
@@ -377,6 +388,7 @@ class Grading:
             self._child = _ChildGrader(self.stage, CHILD_START_TIMEOUT_S, CHILD_BATCH_TIMEOUT_S)
         function = self._grader or self._child
         for start in range(0, len(pending), self._batch_rows):
+            self._check_deadline()
             batch = pending[start : start + self._batch_rows]
             self._apply(batch, function([row["completion"] for row, _ in batch], extra_data=[extra for _, extra in batch]))
 
@@ -387,9 +399,12 @@ class Grading:
 
 
 @contextmanager
-def grading(stage: stages.Stage | str, grader: Grader | None = None, batch_rows: int = GRADE_BATCH_ROWS) -> Iterator[Grading]:
-    """A grading session for one stage file (see the module docstring for where each stage's rows are graded)."""
-    session = Grading(stages.as_stage(stage), grader, batch_rows)
+def grading(
+    stage: stages.Stage | str, grader: Grader | None = None, batch_rows: int = GRADE_BATCH_ROWS, deadline: float | None = None
+) -> Iterator[Grading]:
+    """A grading session for one stage file (see the module docstring for where each stage's rows are graded). deadline
+    (time.monotonic()): no batch starts after it, GradingTimedOut instead; a running batch keeps its own timeout."""
+    session = Grading(stages.as_stage(stage), grader, batch_rows, deadline)
     try:
         yield session
     finally:

@@ -640,6 +640,26 @@ def keyed_rows(rows: Iterable[dict]) -> list[dict]:
     return [{"id": str(index), "completion": row["completion"]} for index, row in enumerate(rows)]
 
 
+def iter_keyed_rows(rows: Iterable[dict]) -> Iterator[dict]:
+    """keyed_rows, streamed."""
+    return ({"id": str(index), "completion": row["completion"]} for index, row in enumerate(rows))
+
+
+@dataclass(frozen=True)
+class RowsFile:
+    """A JSON list of rows on disk, read from the file again on every iteration: it stands in for a list of rows that is
+    never held whole in memory (the driver's scan of a stage file, the embedding job's upload)."""
+
+    path: str
+
+    def __iter__(self) -> Iterator[dict]:
+        import sys
+
+        from validator.side_tournament.prep_worker import iter_json_list
+
+        return iter(iter_json_list(self.path, max_bytes=sys.maxsize))
+
+
 def keep_rows(rows: Iterable[dict], report: MinerScanReport) -> Iterator[dict]:
     """The rows that survive both stages, streamed. The report's ids are row positions (keyed_rows)."""
     drop = report.dropped_ids()

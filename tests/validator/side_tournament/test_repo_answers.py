@@ -157,3 +157,20 @@ def test_fetch_of_a_missing_commit_is_a_fetch_error(monkeypatch, tmp_path):
         repo_answers.fetch_repo_at_commit("https://github.com/o/r", "f" * 40, None, str(tmp_path / "d"))
     with pytest.raises(repo_answers.RepoFetchError):
         repo_answers.fetch_repo_at_commit("https://example.com/o/r", "f" * 40, None, str(tmp_path / "d2"))
+
+
+def test_a_stage_over_the_row_cap_is_rejected_and_read_no_further(tmp_path):
+    write_answers(tmp_path, "code", "a.json", _rows("a", 3))
+    write_answers(tmp_path, "code", "b.json", _rows("b", 3))
+    listing = repo_answers.list_answers(tmp_path).stages["code"]
+    assert repo_answers.read_stage(listing, max_rows=6).rows == 6
+    with pytest.raises(StageRejected, match="answers/code holds more than 5 rows, over the cap of 5 rows per stage"):
+        repo_answers.read_stage(listing, str(tmp_path / "out.json"), max_rows=5)
+
+
+def test_the_row_cap_is_the_documented_one():
+    from validator.side_tournament import clean
+
+    assert clean.MAX_ANSWERS_ROWS == 100_000
+    doc = open(os.path.join(os.path.dirname(__file__), "../../../docs/miner_cascade.md"), encoding="utf-8").read()
+    assert "100,000 rows" in doc

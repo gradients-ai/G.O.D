@@ -10,12 +10,14 @@ EmbeddingScanUnavailable. The driver then leaves the miner unscanned and retries
 A miner is never passed on a job that did not finish.
 """
 
+import asyncio
 import hashlib
 import json
 import os
 import tempfile
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterable
 
 import validator.db.sql.side_tournament as side_sql
 from core.constants.credentials import BUCKET_NAME
@@ -24,6 +26,7 @@ from validator.db.database import PSQLDB
 from validator.evaluation import constants as vcst
 from validator.side_tournament import stages
 from validator.side_tournament.scan import EMBED_THRESHOLD
+from validator.side_tournament.scan import RowsFile
 from validator.side_tournament.scan import stage_scan_config
 
 
@@ -49,20 +52,35 @@ def scan_ledger_key(tournament_id: str, hotkey: str, stage: stages.Stage | str |
     return (tournament_id, SCAN_ROUND_NUMBER, hotkey, shard)
 
 
-def _digest(model: str, threshold: float, pool_questions: list[dict], rows: list[dict]) -> str:
-    payload = json.dumps([model, threshold, pool_questions, rows], sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(payload.encode()).hexdigest()
+def _digest(model: str, threshold: float, pool_questions: list[dict], rows: Iterable[dict]) -> str:
+    """sha256 of json.dumps([model, threshold, pool_questions, rows], sort_keys=True), with rows streamed (a RowsFile is
+    read from disk a row at a time)."""
+
+    def dumps(value) -> str:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+    digest = hashlib.sha256(f"[{dumps(model)}, {dumps(threshold)}, {dumps(pool_questions)}, [".encode())
+    for index, row in enumerate(rows):
+        digest.update(((", " if index else "") + dumps(row)).encode())
+    digest.update(b"]]")
+    return digest.hexdigest()
 
 
 async def upload_json(name: str, data: object) -> str:
-    """Upload data as a JSON object to the bucket and return its presigned url."""
+    """Upload data as a JSON object to the bucket and return its presigned url. A RowsFile is uploaded as it is on disk."""
     from validator.tasks.details import upload_file_to_minio
 
+    object_name = f"side_scan/{name}/{os.urandom(8).hex()}.json"
+    if isinstance(data, RowsFile):
+        url = await upload_file_to_minio(data.path, BUCKET_NAME, object_name)
+        if not url:
+            raise EmbedJobError(f"{name} did not upload")
+        return url.strip('"')
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
         json.dump(data, handle, ensure_ascii=False)
         path = handle.name
     try:
-        url = await upload_file_to_minio(path, BUCKET_NAME, f"side_scan/{name}/{os.urandom(8).hex()}.json")
+        url = await upload_file_to_minio(path, BUCKET_NAME, object_name)
     finally:
         os.remove(path)
     if not url:
@@ -70,17 +88,18 @@ async def upload_json(name: str, data: object) -> str:
     return url.strip('"')
 
 
-def flagged_ids_from_result(result: dict, hotkey: str, rows: list[dict]) -> list[str]:
+def flagged_ids_from_result(result: dict, hotkey: str, rows: Iterable[dict]) -> list[str]:
     """The miner's flagged row ids from the pod's result file, or EmbedJobError when it does not cover the miner."""
+    ids = [row["id"] for row in rows]
     entry = (result.get("miners") or {}).get(hotkey) if isinstance(result, dict) else None
     if not isinstance(entry, dict):
         raise EmbedJobError("the scan result has no entry for the miner")
     if entry.get("error"):
         raise EmbedJobError(f"the scan could not read the miner's answers: {str(entry['error'])[:100]}")
     flagged = entry.get("flagged_ids")
-    if not isinstance(flagged, list) or entry.get("rows_scanned") != len(rows):
+    if not isinstance(flagged, list) or entry.get("rows_scanned") != len(ids):
         raise EmbedJobError("the scan result is incomplete")
-    known = {row["id"] for row in rows}
+    known = set(ids)
     if not all(isinstance(i, str) and i in known for i in flagged):
         raise EmbedJobError("the scan flagged ids that are not the miner's rows")
     return list(dict.fromkeys(flagged))
@@ -89,7 +108,7 @@ def flagged_ids_from_result(result: dict, hotkey: str, rows: list[dict]) -> list
 async def run_embedding_scan(
     tournament_id: str,
     hotkey: str,
-    rows: list[dict],
+    rows: "list[dict] | RowsFile",
     pool_questions: list[dict],
     psql_db: PSQLDB,
     launch: Launch | None = None,
@@ -99,6 +118,7 @@ async def run_embedding_scan(
     stage: stages.Stage | str | None = None,
 ) -> list[str]:
     """Ids of rows that embed near a pool question, from one scan pod. Raises EmbedJobError (retry later, never a verdict).
+    rows may be a scan.RowsFile: it is streamed from disk, never held whole.
 
     stage: the cascade stage whose answers these are (its own ledger row, scan_ledger_key, and its threshold,
     scan.STAGE_SCAN); None is the single-stage scan. threshold overrides the stage's."""
@@ -108,11 +128,11 @@ async def run_embedding_scan(
         from ops.tools.side_tournament.scan_embed import EMBED_MODEL_NAME as model
     if threshold is None:
         threshold = EMBED_THRESHOLD if stage is None else stage_scan_config(stage).embed_threshold
-    if not rows:
+    if next(iter(rows), None) is None:
         return []
     key = scan_ledger_key(tournament_id, hotkey, stage)
     gpus = vcst.SIDE_EMBED_SCAN_GPU_COUNT
-    set_hash = _digest(model, threshold, pool_questions, rows)
+    set_hash = await asyncio.to_thread(_digest, model, threshold, pool_questions, rows)
     row = await side_sql.get_side_eval_shard(*key, psql_db)
     same_run = row is not None and row["revision"] == model and row["set_hash"] == set_hash
     if same_run and row["status"] == "done" and row.get("result"):

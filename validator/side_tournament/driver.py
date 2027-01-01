@@ -23,8 +23,11 @@ Stages, in order (what in the database says the stage is done; the returned name
                (grade.grade_rows: grade, don't drop; each row keeps its "score"), then the n-gram scan on the stage's own
                index (scan.build_stage_index, scan.STAGE_SCAN), the crown benchmarks' n-gram scan (contamination.scan_rows) and
                the embedding scan on the stage's own ledger shard
-               (embed_job.SCAN_SHARDS). A stage file not cleaned and scanned SIDE_STAGE_GRACE_HOURS after the draw is
-               rejected (fail closed: the entrant plays without it).            done: side_submission_answers.scanned_at
+               (embed_job.SCAN_SHARDS). Files run SIDE_PREP_CONCURRENCY at a time, streamed from disk (the runner
+               never holds a file's rows); a file over clean.MAX_ANSWERS_ROWS, or whose clean and grade or scan passes
+               SIDE_ANSWERS_FILE_BUDGET_SECONDS, is rejected with the reason. A stage file not cleaned and scanned
+               SIDE_STAGE_GRACE_HOURS after the draw is rejected, and none is started after it (fail closed: the entrant
+               plays without it).                                               done: side_submission_answers.scanned_at
   copy check   copy_stage.run_stage_copy_check once per stage, with the stage's constants, on that stage's checked files;
                a copier is held (code_review needs_review) until an operator resolves it. Then
                contamination.apply_benchmark_holds: an entry with heavy crown benchmark matches (answers rows or repo
@@ -53,6 +56,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Collection
@@ -126,6 +130,11 @@ SIDE_STAGE_GRACE_HOURS = (
 # Decision Q7 default (6 h), waits on WanderingWeights: round 1 waits this long after the draw for a copy check hold, and
 # round 2 this long after round 1's evals for a held code review (the held miner is then replaced by the next).
 SIDE_REVIEW_HOLD_HOURS = review.Q7_REVIEW_HOLD_HOURS
+# One stage file's clean and grade, and its scan, each stop after this long: the file is then rejected with a reason
+# (clean.AnswersTooSlow), never retried. With clean.MAX_ANSWERS_ROWS it bounds what one entrant's file can cost.
+SIDE_ANSWERS_FILE_BUDGET_SECONDS = float(os.getenv("SIDE_ANSWERS_FILE_BUDGET_SECONDS", "5400"))
+# Stage files cleaned and graded (or scanned) at once: a slow file does not hold up the others.
+SIDE_PREP_CONCURRENCY = max(1, int(os.getenv("SIDE_PREP_CONCURRENCY", "4")))
 SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R2
 # Whether an undecided cut may also use the stage pool's final split once the spare split is used up
 # (extensions.reserve_ids). In the cascade only the code stage has a final split, and it has no cut: off.
@@ -365,13 +374,21 @@ async def run_embedding_scan_job(
 
 
 async def clean_and_grade_file(
-    stage: str, raw_path: str, train_ids: set[str], pool_ids: set[str], question_extras, out_path: str
+    stage: str,
+    raw_path: str,
+    train_ids: set[str],
+    pool_ids: set[str],
+    question_extras,
+    out_path: str,
+    deadline: float | None = None,
 ) -> tuple[clean.CleanReport, grade.GradeReport]:
     """Clean a stage file against its train and pool ids and grade every kept row with the stage's grader (grade, don't
     drop), streamed and off the event loop (prep_worker.clean_and_grade): the code grader runs every row's tests. Raises
-    when the grader is unavailable or fails, or the file is not an answers file: the file stays uncleaned (retried)."""
+    clean.AnswersFormatError when the file is not an answers file or over clean.MAX_ANSWERS_ROWS, clean.AnswersTooSlow
+    past deadline (time.monotonic()): the caller rejects it. Other errors (the grader unavailable or failing) leave the
+    file uncleaned (retried)."""
     _, reports = await asyncio.to_thread(
-        prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path
+        prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path, deadline=deadline
     )
     return reports.clean, reports.grade
 
@@ -575,17 +592,37 @@ async def _draw_pools(run: _Run) -> str | None:
     return "pool"
 
 
+async def _reject_file(run: _Run, row: dict, reason: str) -> None:
+    tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
+    logger.warning(f"Rejecting the {stage} file of {hotkey} in {tid}: {reason}")
+    await side_sql.mark_side_answers_rejected(tid, hotkey, stage, reason, run.db)
+
+
+def _budget_deadline() -> float:
+    return time.monotonic() + SIDE_ANSWERS_FILE_BUDGET_SECONDS
+
+
 async def _clean_one(run: _Run, row: dict) -> None:
     """Clean and grade one stage file, streamed (prep_worker.clean_and_grade): the raw file is read a row at a time and
-    the cleaned file written piece by piece, so memory never holds the file."""
+    the cleaned file written piece by piece, so memory never holds the file. A file that is not an answers file, is over
+    clean.MAX_ANSWERS_ROWS, or is still being cleaned or graded after SIDE_ANSWERS_FILE_BUDGET_SECONDS is rejected with
+    the reason."""
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
     source = await run.source(stage)
     with tempfile.TemporaryDirectory(prefix="side-clean-") as scratch:
         raw_path = await reveal.download_to(row["answers_object_key"], os.path.join(scratch, "raw.json"))
         out_path = os.path.join(scratch, "cleaned.json")
-        report, graded = await clean_and_grade_file(
-            stage, raw_path, source.train_ids, run.pool_ids(stage), await run.question_extras(stage), out_path
-        )
+        try:
+            report, graded = await clean_and_grade_file(
+                stage, raw_path, source.train_ids, run.pool_ids(stage), await run.question_extras(stage), out_path,
+                deadline=_budget_deadline(),
+            )  # fmt: skip
+        except clean.AnswersTooSlow as e:
+            await _reject_file(run, row, f"cleaning and grading took over {SIDE_ANSWERS_FILE_BUDGET_SECONDS:g} s ({e})")
+            return
+        except clean.AnswersFormatError as e:
+            await _reject_file(run, row, str(e))
+            return
         await reveal.upload_stage_file(tid, hotkey, stage, out_path)
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
     await side_sql.mark_side_answers_cleaned(
@@ -598,34 +635,99 @@ async def _clean_one(run: _Run, row: dict) -> None:
     )
 
 
+def scan_stage_file(
+    path: str,
+    index: scan.PoolIndex,
+    benchmark_index: contamination.BenchmarkIndex,
+    hotkey: str,
+    survivors_path: str,
+    deadline: float | None = None,
+    max_rows: int = clean.MAX_ANSWERS_ROWS,
+) -> tuple[scan.MinerScanReport, contamination.RowsReport]:
+    """The CPU half of a stage file's scan, streamed from the cleaned file at path: the pool n-gram scan and the crown
+    benchmark scan of every row (keyed by position, scan.keyed_rows), and the rows neither dropped written to
+    survivors_path (a JSON list, for the embedding job). Memory is one row and the dropped ids. clean.AnswersTooSlow at
+    deadline (time.monotonic()), clean.AnswersFormatError for a file over max_rows rows."""
+    report = scan.MinerScanReport(hotkey=hotkey)
+    bench = contamination.RowsReport()
+    with open(survivors_path, "w", encoding="utf-8") as out:
+        out.write("[")
+        kept = 0
+        for row in scan.iter_keyed_rows(scan.RowsFile(path)):
+            if report.rows_scanned >= max_rows:
+                raise clean.AnswersFormatError(f"the cleaned file {clean.too_many_rows_reason(max_rows)}")
+            if deadline is not None and time.monotonic() > deadline:
+                raise clean.AnswersTooSlow(f"the scan passed the file's time budget after {report.rows_scanned} rows")
+            row_report = scan.scan_ngram([row], index)
+            row_bench = contamination.scan_rows([row], benchmark_index)
+            report.rows_scanned += 1
+            bench.rows_scanned += 1
+            report.dropped_ngram_ids.extend(row_report.dropped_ngram_ids)
+            if row_bench.dropped_ids and not row_report.dropped_ngram_ids:
+                report.dropped_benchmark_ids.extend(row_bench.dropped_ids)
+            bench.dropped_ids.extend(row_bench.dropped_ids)
+            bench.by_benchmark.update(row_bench.by_benchmark)
+            if not row_report.dropped_ngram_ids and not row_bench.dropped_ids:
+                out.write(("," if kept else "") + json.dumps(row, ensure_ascii=False))
+                kept += 1
+        out.write("]")
+    report.dropped_ngram = len(report.dropped_ngram_ids)
+    return report, bench
+
+
 async def _scan_one(run: _Run, row: dict) -> None:
+    """Scan one stage file, streamed from disk (scan_stage_file, then the embedding job on the survivors' file): the
+    tournament runner never holds the file's rows. A scan still running after SIDE_ANSWERS_FILE_BUDGET_SECONDS rejects
+    the file with the reason."""
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
-    rows = await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
-    keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
-    report = scan.scan_ngram(keyed, await run.index(stage), hotkey)
-    bench = contamination.scan_rows(keyed, await run.benchmark_index(stage))
-    report.dropped_benchmark_ids = [row_id for row_id in bench.dropped_ids if row_id not in set(report.dropped_ngram_ids)]
-    dropped = report.dropped_ids()
-    survivors = [r for r in keyed if r["id"] not in dropped]
+    index, benchmark_index = await run.index(stage), await run.benchmark_index(stage)
     questions = scan.embed_pool_questions(stage, ((c.id, c.prompt) for c in await run.pool_candidates(stage)))
-    scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions, run.db, stage=stage))
-    if report.dropped_scan:
-        await reveal.upload_stage_answers(tid, hotkey, stage, list(scan.keep_rows(rows, report)))
+    with tempfile.TemporaryDirectory(prefix="side-scan-") as scratch:
+        path = await reveal.download_to(reveal.cleaned_object_key(tid, hotkey, stage), os.path.join(scratch, "cleaned.json"))
+        survivors = os.path.join(scratch, "survivors.json")
+        try:
+            report, bench = await asyncio.to_thread(
+                scan_stage_file, path, index, benchmark_index, hotkey, survivors, _budget_deadline()
+            )
+        except clean.AnswersTooSlow as e:
+            await _reject_file(run, row, f"the scan took over {SIDE_ANSWERS_FILE_BUDGET_SECONDS:g} s ({e})")
+            return
+        except clean.AnswersFormatError as e:
+            await _reject_file(run, row, str(e))
+            return
+        flagged = await run_embedding_scan_job(tid, hotkey, scan.RowsFile(survivors), questions, run.db, stage=stage)
+        scan.apply_embed_flags(report, flagged)
+        if report.dropped_scan:
+            kept = os.path.join(scratch, "kept.json")
+            await asyncio.to_thread(reveal.write_rows, kept, scan.keep_rows(scan.RowsFile(path), report))
+            await reveal.upload_stage_file(tid, hotkey, stage, kept)
     await side_sql.mark_side_answers_scanned(tid, hotkey, stage, report.dropped_scan, run.db, benchmark_scan=bench.record())
     logger.info(f"Scanned the {stage} file of {hotkey} in {tid}: {report.summary(max_examples=0)}")
 
 
-async def _per_file(step_name: str, run: _Run, rows: list[dict], step) -> None:
-    """Run a step for each stage file; one file's failure is logged and retried next cycle, never blocking the others."""
-    for row in rows:
-        with LogContext(node_hotkey=row["hotkey"]):
-            try:
-                await step(run, row)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    f"Side {step_name} of the {row['stage']} file of {row['hotkey']} in {run.tournament_id} failed, "
-                    f"retrying later: {e}"
-                )
+async def _per_file(
+    step_name: str, run: _Run, rows: list[dict], step, now: datetime | None = None, stop_at: datetime | None = None
+) -> None:
+    """Run a step for each stage file, SIDE_PREP_CONCURRENCY at a time; one file's failure is logged and retried next
+    cycle, never blocking the others. No file is started once now plus the time spent here reaches stop_at (the stage
+    grace: the file is then rejected)."""
+    limit = asyncio.Semaphore(SIDE_PREP_CONCURRENCY)
+    started = time.monotonic()
+
+    async def one(row: dict) -> None:
+        async with limit:
+            if stop_at is not None and now is not None and now + timedelta(seconds=time.monotonic() - started) >= stop_at:
+                return
+            with LogContext(node_hotkey=row["hotkey"]):
+                try:
+                    await step(run, row)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"Side {step_name} of the {row['stage']} file of {row['hotkey']} in {run.tournament_id} failed, "
+                        f"retrying later: {e}"
+                    )
+
+    await asyncio.gather(*(one(row) for row in rows))
 
 
 READY, HELD, EXCLUDED, UNREVIEWED = "ready", "held", "excluded", "unreviewed"
@@ -695,21 +797,26 @@ async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
         if not checked or any(row.get("copy_checked_at") for row in rows):
             continue  # nothing to compare, or already run: the question set is not loaded for it
 
-        async def load_answers(hotkey: str, stage: str = stage) -> list[dict]:
-            return await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
-
         try:
-            await copy_stage.run_stage_copy_check(
-                tid,
-                stage,
-                list(entries.values()),
-                rows,
-                run.db,
-                load_answers,
-                run.rollout_chunks,
-                question_texts=await run.question_texts(stage),
-                discord_url=run.config.discord_url,
-            )
+            with tempfile.TemporaryDirectory(prefix="side-copy-") as scratch:
+                path = os.path.join(scratch, "answers.json")
+
+                async def load_answers(hotkey: str, stage: str = stage, path: str = path) -> scan.RowsFile:
+                    # one miner's file at a time, on disk: copy_stage.compact_rows streams it before the next is loaded
+                    await reveal.download_to(reveal.cleaned_object_key(tid, hotkey, stage), path)
+                    return scan.RowsFile(path)
+
+                await copy_stage.run_stage_copy_check(
+                    tid,
+                    stage,
+                    list(entries.values()),
+                    rows,
+                    run.db,
+                    load_answers,
+                    run.rollout_chunks,
+                    question_texts=await run.question_texts(stage),
+                    discord_url=run.config.discord_url,
+                )
         except Exception as e:  # noqa: BLE001 - answers or rollouts unreadable: nobody plays unchecked, retried next cycle
             logger.warning(f"Side tournament {tid}: the {stage} copy check could not run, retrying later: {e}")
             return False
@@ -722,22 +829,25 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
     1). The hotkeys that play round 1 once the roster is complete (_roster_complete), else None."""
     tid = run.tournament_id
     entries = await _entries(run)
+    drawn_at = _utc(await side_sql.get_side_pool_drawn_at(tid, run.db) or now)
+    grace_end = drawn_at + timedelta(hours=SIDE_STAGE_GRACE_HOURS)
     for item in stages.CASCADE:
         stage = item.stage.value
         files = await _stage_files(run, entries, stage)
         await _per_file(
-            "clean", run, [r for r in files if r.get("revealed_at") and not r.get("cleaned_at") and _open(r)], _clean_one
-        )
+            "clean", run, [r for r in files if r.get("revealed_at") and not r.get("cleaned_at") and _open(r)], _clean_one,
+            now=now, stop_at=grace_end,
+        )  # fmt: skip
         files = await _stage_files(run, entries, stage)
         await _per_file(
-            "scan", run, [r for r in files if r.get("cleaned_at") and not r.get("scanned_at") and _open(r)], _scan_one
-        )
+            "scan", run, [r for r in files if r.get("cleaned_at") and not r.get("scanned_at") and _open(r)], _scan_one,
+            now=now, stop_at=grace_end,
+        )  # fmt: skip
 
     files = await _stage_files(run, entries)
-    drawn_at = _utc(await side_sql.get_side_pool_drawn_at(tid, run.db) or now)
     unsettled = [row for row in files if not _settled(row)]
     if unsettled:
-        if now < drawn_at + timedelta(hours=SIDE_STAGE_GRACE_HOURS):
+        if now < grace_end:
             return None
         for row in unsettled:
             logger.warning(

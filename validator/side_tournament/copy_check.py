@@ -132,7 +132,7 @@ class RolloutFlag(BaseModel):
     flagged: bool
 
 
-class _QuestionSkip:
+class QuestionSkip:
     """Per question id, the shingles of its question text (computed once per id; empty without texts)."""
 
     def __init__(self, question_texts: Mapping[str, str] | None):
@@ -151,7 +151,7 @@ def _signatures(
     answers: dict[str, list[dict]], min_words: int = MIN_WORDS, question_texts: Mapping[str, str] | None = None
 ) -> tuple[list[str], list[str], np.ndarray, np.ndarray, np.ndarray]:
     """Every distinct (miner, id, signature) row: (hotkeys, qids, sigs (N, SIGNATURE_SIZE), owner (N,), qid index (N,))."""
-    skip = _QuestionSkip(question_texts)
+    skip = QuestionSkip(question_texts)
     hotkeys = sorted(answers)
     qid_index: dict[str, int] = {}
     sigs: list[np.ndarray] = []
@@ -161,7 +161,8 @@ def _signatures(
         seen: set[tuple[str, bytes]] = set()
         for row in answers[hotkey]:
             qid = str(row["id"])
-            sig = signature(row.get("completion") or "", min_words, skip(qid))
+            # a compacted row (copy_stage.compact_rows) carries its signature, computed with the same skip
+            sig = row["sig"] if "sig" in row else signature(row.get("completion") or "", min_words, skip(qid))
             if sig is None:
                 continue
             key = (qid, sig.tobytes())
@@ -330,7 +331,10 @@ def check_against_rollouts(
         comparable = copied = 0
         for row in rows:
             refs = ref_sigs.get(str(row["id"]))
-            sig = signature(row.get("completion") or "") if refs is not None else None
+            if refs is None:
+                sig = None
+            else:
+                sig = row["rollout_sig"] if "rollout_sig" in row else signature(row.get("completion") or "")
             if sig is None:
                 continue
             comparable += 1

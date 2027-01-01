@@ -30,6 +30,7 @@ import json
 import math
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
@@ -190,9 +191,10 @@ def _sample(row_id: str, text: str, entropy: float, forms: list[str]) -> RowSamp
     return RowSample(id=row_id, length=len(text), entropy=round(entropy, 3), forms=forms, text=shown)
 
 
-def profile_answers(rows: list[dict], stage: str) -> AnswersProfile:
-    """The profile of one stage's cleaned answers rows ({"id", "completion"[, "score"]})."""
-    profile = AnswersProfile(stage=stage, rows=len(rows))
+def profile_answers(rows: Iterable[dict], stage: str) -> AnswersProfile:
+    """The profile of one stage's cleaned answers rows ({"id", "completion"[, "score"]}). rows may be a scan.RowsFile:
+    it is read twice (the profile, then the sample rows), a row at a time."""
+    profile = AnswersProfile(stage=stage, rows=0)
     per_id: Counter = Counter()
     lengths: list[int] = []
     entropies: list[float] = []
@@ -221,6 +223,7 @@ def profile_answers(rows: list[dict], stage: str) -> AnswersProfile:
             classes[key] += n
         form_rows.update(row_forms(text, stage, counts))
         scored.append((len(text), entropy, index))
+    n_rows = profile.rows = len(scored)
 
     profile.ids = len(per_id)
     if per_id:
@@ -248,19 +251,24 @@ def profile_answers(rows: list[dict], stage: str) -> AnswersProfile:
     }
     for form in ROW_FORMS:
         count = form_rows[form]
-        share = count / len(rows) if rows else 0.0
+        share = count / n_rows if n_rows else 0.0
         profile.forms[form] = {"rows": count, "share": round(share, 4)}
         if form not in REPORT_ONLY_FORMS and count >= SUSPICIOUS_MIN_ROWS and share > SUSPICIOUS_SHARE:
-            profile.reasons.append(f"{_FORM_TEXT[form]}: {count} of {len(rows)} ({share:.1%})")
+            profile.reasons.append(f"{_FORM_TEXT[form]}: {count} of {n_rows} ({share:.1%})")
     profile.suspicious = bool(profile.reasons)
+
+    longest = sorted(scored, key=lambda item: (-item[0], item[2]))[:SAMPLE_ROWS]
+    highest = sorted(scored, key=lambda item: (-item[1], item[2]))[:SAMPLE_ROWS]
+    wanted = {index for _, _, index in longest + highest}
+    picked = {index: row for index, row in enumerate(rows) if index in wanted}  # a second pass: only the sample rows
 
     def samples(order: list[tuple[int, float, int]]) -> list[RowSample]:
         out = []
-        for _, entropy, index in order[:SAMPLE_ROWS]:
-            text = str(rows[index].get("completion", ""))
-            out.append(_sample(str(rows[index].get("id", "")), text, entropy, row_forms(text, stage)))
+        for _, entropy, index in order:
+            text = str(picked[index].get("completion", ""))
+            out.append(_sample(str(picked[index].get("id", "")), text, entropy, row_forms(text, stage)))
         return out
 
-    profile.longest = samples(sorted(scored, key=lambda item: (-item[0], item[2])))
-    profile.highest_entropy = samples(sorted(scored, key=lambda item: (-item[1], item[2])))
+    profile.longest = samples(longest)
+    profile.highest_entropy = samples(highest)
     return profile

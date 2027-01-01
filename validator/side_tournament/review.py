@@ -57,6 +57,7 @@ from validator.infrastructure.challenger_code_review import _load_config as load
 from validator.infrastructure.challenger_code_review import review_challenger_code
 from validator.infrastructure.minio_client import async_minio_client
 from validator.side_tournament import reveal
+from validator.side_tournament import scan
 from validator.side_tournament import stages
 from validator.side_tournament.answers_audit import AnswersProfile
 from validator.side_tournament.answers_audit import profile_answers
@@ -150,10 +151,12 @@ def profile_object_key(tournament_id: str, hotkey: str, stage: str) -> str:
     return reveal.cleaned_object_key(tournament_id, hotkey, stage).rsplit("/", 1)[0] + "/answers_profile.json"
 
 
-async def load_stage_answers(tournament_id: str, hotkey: str, stage: str) -> list:
-    """The cleaned (and scanned) rows of a stage file, as the miner's job gets them (parsed a row at a time: the file's
-    bytes are never held). Only its profile (answers_audit.profile_answers) reaches the reviewer."""
-    return await reveal.read_rows(reveal.cleaned_object_key(tournament_id, hotkey, stage))
+async def profile_stage_file(tournament_id: str, hotkey: str, stage: str) -> AnswersProfile:
+    """The profile (answers_audit.profile_answers) of a cleaned (and scanned) stage file, as the miner's job gets it,
+    streamed from a file on disk: its rows are never held. Only the profile reaches the reviewer."""
+    with tempfile.TemporaryDirectory(prefix="side-profile-") as scratch:
+        path = await reveal.download_to(reveal.cleaned_object_key(tournament_id, hotkey, stage), os.path.join(scratch, "a.json"))
+        return await asyncio.to_thread(profile_answers, scan.RowsFile(path), stage)
 
 
 async def store_profile(tournament_id: str, hotkey: str, stage: str, profile: AnswersProfile) -> str:
@@ -185,9 +188,7 @@ async def _profiles_of(tournament_id: str, hotkey: str, rows: list[dict]) -> tup
         stage = row["stage"]
         cache_key = (tournament_id, hotkey, stage, str(row.get("scanned_at") or row.get("cleaned_at")))
         if cache_key not in _PROFILE_CACHE:
-            answers = await load_stage_answers(tournament_id, hotkey, stage)
-            profile = await asyncio.to_thread(profile_answers, answers, stage)
-            del answers
+            profile = await profile_stage_file(tournament_id, hotkey, stage)
             _PROFILE_CACHE[cache_key] = (profile, await store_profile(tournament_id, hotkey, stage, profile))
         profiles[stage], keys[stage] = _PROFILE_CACHE[cache_key]
     return profiles, keys
