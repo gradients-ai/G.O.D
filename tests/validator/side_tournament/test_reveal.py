@@ -183,3 +183,33 @@ async def test_a_cleaned_stage_file_sets_no_task(env, monkeypatch):
     key = await reveal.upload_stage_answers("t1", "hk1", "if", ROWS)
     assert key == "side/t1/if/hk1/cleaned.json" and key in env.uploaded
     rounds_lookup.assert_not_awaited()  # the driver sets the url on the stage's round task only
+
+
+BENCH_ITEM = (
+    "Configure the nginx server in the container so that requests to the metrics path are proxied to the local exporter "
+    "on port 9100 and every other path returns a static page reading hello terminal."
+)
+
+
+@pytest.mark.asyncio
+async def test_the_repo_files_are_scanned_against_the_crown_benchmarks(env, monkeypatch):
+    from ops.tools.benchmarks.common import BenchmarkItem
+
+    monkeypatch.setattr(reveal.contamination, "LOADERS", {"lcb": lambda: [BenchmarkItem(id="x", prompt=BENCH_ITEM)]})
+    (env.repo / "data.txt").write_text(f"warm-up prompts:\n{BENCH_ITEM}\n")
+    write_answers(env.repo, "if", "a.json", [{"id": "q1", "completion": BENCH_ITEM}])  # answers/: scanned as rows later
+    commit = commit_all(env.repo)
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "revealed"
+    scan = env.recorded.await_args.kwargs["benchmark_scan"]
+    assert [m["path"] for m in scan["matched_files"]] == ["data.txt"] and scan["files_scanned"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_benchmark_pool_that_cannot_load_retries_the_reveal(env, monkeypatch):
+    def down():
+        raise OSError("hub down")
+
+    monkeypatch.setattr(reveal.contamination, "LOADERS", {"lcb": down})
+    commit = commit_all(env.repo)
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "retry"
+    env.recorded.assert_not_awaited()

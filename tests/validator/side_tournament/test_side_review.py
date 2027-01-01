@@ -687,3 +687,9 @@ async def test_a_file_is_profiled_once_per_cycle(answers_store):
     await review.review_side_submissions("t1", object(), None, _answers_reviewer([]))
     await review.review_side_stage("t1", "if", object(), None, _answers_reviewer(calls := []))
     assert answers_store.stored == [("ok", "if", False)] and calls == []
+
+
+def test_a_benchmark_scan_hold_is_a_hold_of_the_entry_not_a_review_of_its_commit():
+    assert review.is_copy_check_hold("benchmark scan: 12 answers rows match crown benchmark items (mmlu_pro 12)")
+    assert review.is_copy_check_hold("maths: copy check: 80% near-copies of hotkey-a")
+    assert not review.is_copy_check_hold("the script reads the eval set")
