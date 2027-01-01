@@ -424,8 +424,9 @@ def _prior_review(entry: dict, rows: list[dict], stage: stages.Stage, commit: st
 
 
 def is_copy_check_hold(reason: str) -> bool:
-    """A needs_review reason written by the copy check (copy_stage._holds; a stage's is prefixed with the stage)."""
-    return reason.startswith(("copy check:", *(f"{name}: copy check:" for name in stages.STAGE_NAMES)))
+    """A needs_review reason written by the copy check (copy_stage._holds; a stage's is prefixed with the stage) or the
+    benchmark scan (contamination.hold_reason): a hold of the entry, not a review of its commit."""
+    return reason.startswith(("copy check:", "benchmark scan:", *(f"{name}: copy check:" for name in stages.STAGE_NAMES)))
 
 
 async def review_side_stage(

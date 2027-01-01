@@ -207,8 +207,10 @@ def world(monkeypatch):
             rows_scored=rows_scored, mean_row_score=mean_row_score,
         )  # fmt: skip
 
-    async def mark_scanned(tid, hotkey, stage, dropped_scan, db):
-        return file_update(hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan)
+    async def mark_scanned(tid, hotkey, stage, dropped_scan, db, benchmark_scan=None):
+        return file_update(
+            hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan, benchmark_scan=benchmark_scan
+        )
 
     async def record_copy_check(tid, stage, results, holds, db):
         w.calls.append(f"copy_check:{stage}")
