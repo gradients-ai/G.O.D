@@ -114,6 +114,32 @@ async def test_a_reused_row_is_not_a_donor(store):
     assert donor.scope == PREBUILD
 
 
+@pytest.mark.parametrize(
+    "donor_type, wanted_type",
+    [(TournamentType.TEXT, TournamentType.CASCADE), (TournamentType.CASCADE, TournamentType.TEXT), (None, TournamentType.CASCADE)],
+    ids=["text-to-cascade", "cascade-to-text", "prebuild-to-cascade"],
+)
+async def test_an_image_is_never_reused_between_a_cascade_and_another_scope(store, donor_type, wanted_type):
+    """A text image holds the raw answers/ files, a Cascade image does not: neither serves the other."""
+    _donor(store, TournamentImageStatus.READY, scope="tourn_donor")
+    if donor_type is not None:
+        store.tournament_types["tourn_donor"] = donor_type
+    store.tournament_types[TOURNAMENT] = wanted_type
+    wanted = wanted_image(TOURNAMENT, REPO, COMMIT, None, "hk1", TEXT)
+
+    assert await place_image(wanted, CONFIG) == Placement.QUEUED
+    row = store.rows[(TOURNAMENT, wanted.source, TEXT.value)]
+    assert row.status == TournamentImageStatus.PENDING and row.reused_from_scope is None
+
+
+async def test_one_cascade_scope_reuses_another(store):
+    _donor(store, TournamentImageStatus.READY, scope="tourn_cascade_old")
+    store.tournament_types.update({"tourn_cascade_old": TournamentType.CASCADE, TOURNAMENT: TournamentType.CASCADE})
+    wanted = wanted_image(TOURNAMENT, REPO, COMMIT, None, "hk1", TEXT)
+
+    assert await place_image(wanted, CONFIG) == Placement.REUSED
+
+
 async def test_scheduler_gate_reuses_a_ready_donor(store, monkeypatch):
     monkeypatch.setattr(image_builds, "load_image_build_settings", lambda: object())
     _donor(store, TournamentImageStatus.READY, scope="tourn_text")

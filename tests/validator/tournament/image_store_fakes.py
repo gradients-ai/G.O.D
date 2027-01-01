@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 
 from validator.db.sql import tournament_images as images_sql
+from validator.db.sql import tournaments as tournament_sql
 from validator.tournament.models import TournamentImage
 from validator.tournament.models import TournamentImageStatus
 
@@ -16,6 +17,7 @@ class FakeImageStore:
         self.rows: dict[tuple[str, str, str], TournamentImage] = {}
         self.age_hours: dict[tuple[str, str, str], float] = {}
         self.order: list[tuple[str, str, str]] = []  # insertion order stands in for created_at
+        self.tournament_types: dict = {}  # scope -> TournamentType, for the scopes a test makes a tournament
 
     def install(self, monkeypatch) -> "FakeImageStore":
         for name in (
@@ -34,7 +36,12 @@ class FakeImageStore:
             "record_rebuild",
         ):
             monkeypatch.setattr(images_sql, name, getattr(self, name))
+        monkeypatch.setattr(tournament_sql, "get_tournament", self.get_tournament)
         return self
+
+    async def get_tournament(self, tournament_id, _db):
+        kind = self.tournament_types.get(tournament_id)
+        return SimpleNamespace(tournament_type=kind) if kind is not None else None
 
     @staticmethod
     def _key(image: TournamentImage) -> tuple[str, str, str]:

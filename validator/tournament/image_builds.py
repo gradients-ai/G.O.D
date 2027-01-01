@@ -660,6 +660,11 @@ async def place_image(wanted: TournamentImage, config: Config, prebuild_prefix: 
         return Placement.EXISTS
     if wanted.commit_hash is not None:
         donor = await images_sql.get_reusable_image(wanted.source, wanted.variant, REUSE_MAX_AGE_HOURS, config.psql_db)
+        # Never across scopes that snapshot different paths: a Cascade job must not get a text image with the raw
+        # answers/ inside, and a text job must not get a Cascade image without them.
+        if donor is not None and donor.scope != wanted.scope and not await _same_snapshot_paths(wanted, donor, config):
+            logger.info(f"Image {image_tag(wanted)} not reusing scope {donor.scope}: it snapshots other paths")
+            donor = None
         if donor is not None and donor.scope != wanted.scope:
             if donor.status == TournamentImageStatus.READY:
                 if await images_sql.add_reused_image(wanted, donor, config.psql_db):
@@ -715,6 +720,10 @@ async def _scope_excluded_paths(scope: str, config: Config) -> tuple[str, ...]:
     if tournament is not None and tournament.tournament_type == TournamentType.CASCADE:
         return CASCADE_SNAPSHOT_EXCLUDED_PATHS
     return ()
+
+
+async def _same_snapshot_paths(wanted: TournamentImage, donor: TournamentImage, config: Config) -> bool:
+    return await _scope_excluded_paths(wanted.scope, config) == await _scope_excluded_paths(donor.scope, config)
 
 
 async def _start_source(rows: list[TournamentImage], settings: ImageBuildSettings, config: Config) -> None:
