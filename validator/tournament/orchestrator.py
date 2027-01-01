@@ -103,6 +103,7 @@ from validator.tournament.boss_round_order import ExtraReleaseContext
 from validator.tournament.boss_round_order import allows_extra_release
 from validator.tournament.boss_round_order import released_task_ids
 from validator.tournament.boss_round_order import wants_extra_release
+from validator.tournament.classification import is_classification_task
 from validator.tournament.gpu_requirements import get_task_gpu_requirement
 from validator.tournament.image_builds import ImageGate
 from validator.tournament.image_builds import image_for_training
@@ -2577,7 +2578,7 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
 
     Only text tasks (instruct/dpo/grpo) carry dataset stats; env tasks and any
     stats without a dataset are never rejected. Organic tasks, continuous-SFT
-    chunks and absolutely scored GRPO tasks are exempt: we log but let them
+    and classification chunks and absolutely scored GRPO tasks are exempt: we log but let them
     proceed. Instruct tasks are gated too: dropping exact duplicate
     rows before the split does not remove near-duplicates.
     """
@@ -2600,6 +2601,14 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
         logger.warning(
             f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
             f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is organic — allowing through"
+        )
+        return False
+
+    # A classification chunk is fixed like the continuous chunk (preparation.reject_near_duplicate_dataset).
+    if is_classification_task(task):
+        logger.warning(
+            f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
+            f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is a classification lineage chunk — allowing through"
         )
         return False
 

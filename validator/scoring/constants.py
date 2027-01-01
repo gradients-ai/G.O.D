@@ -85,8 +85,11 @@ EMISSION_BURN_SHARE = 1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSI
 # See validator.scoring.tournaments.place_share.
 TOURNAMENT_PAID_RANKS = 2
 TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.05
+# A text tournament's 2nd place starts on this base share instead (same bonus and maximum, so it reaches the maximum at 3
+# wins). Applies to every text tournament paid on the place shares below, whatever its creation time.
+TOURNAMENT_SECOND_PLACE_BASE_SHARE_TEXT = 0.10
 TOURNAMENT_SECOND_PLACE_WIN_BONUS = 0.05
-TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins
+TOURNAMENT_SECOND_PLACE_MAX_SHARE = 0.25  # reached at 4 wins (3 for text)
 # The Affine task prize, under the same place shares: on each Affine task (validator.tournament.affine_tasks), the miner
 # with the best score on it among the miners other than the boss is paid this share if it won its head-to-head against
 # the boss on that task, whatever place it holds other than 1st. It comes out of 1st and is paid on top of any place

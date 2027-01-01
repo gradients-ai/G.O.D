@@ -4,7 +4,9 @@ import math
 import secrets
 from datetime import datetime
 from typing import TYPE_CHECKING
+from typing import Collection
 from typing import Literal
+from typing import Sequence
 from uuid import UUID
 
 from asyncpg.connection import Connection
@@ -167,6 +169,45 @@ async def get_lowest_loss_repo_for_task(task_id: UUID, psql_db: PSQLDB) -> str |
             """,
             task_id,
             NETUID,
+        )
+        return row[cst.REPO] if row else None
+
+
+async def get_lowest_loss_ranked_repo_for_task(
+    task_id: UUID, psql_db: PSQLDB, *, ranked_reason_prefixes: Sequence[str], exclude_hotkeys: Collection[str] = ()
+) -> str | None:
+    """The submission repo with the lowest finite test loss among a ranked task's results that the ranking placed (a score
+    reason starting with one of ranked_reason_prefixes), leaving out exclude_hotkeys; None when none is left.
+
+    Unlike get_lowest_loss_repo_for_task this does not need the positive quality_score only the first place holds, so the
+    best remaining result is found when the first place is excluded (a disqualified miner).
+    """
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        row = await connection.fetchrow(
+            f"""
+            SELECT submissions.{cst.REPO}
+            FROM {cst.SUBMISSIONS_TABLE} submissions
+            JOIN {cst.TASK_NODES_TABLE} task_nodes
+              ON submissions.{cst.TASK_ID} = task_nodes.{cst.TASK_ID}
+              AND submissions.{cst.HOTKEY} = task_nodes.{cst.HOTKEY}
+              AND submissions.{cst.NETUID} = task_nodes.{cst.NETUID}
+            WHERE submissions.{cst.TASK_ID} = $1
+              AND task_nodes.{cst.NETUID} = $2
+              AND task_nodes.{cst.TEST_LOSS} IS NOT NULL
+              AND task_nodes.{cst.TEST_LOSS} NOT IN ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)
+              AND EXISTS (
+                  SELECT 1 FROM unnest($3::text[]) AS prefix
+                  WHERE left(task_nodes.{cst.SCORE_REASON}, length(prefix)) = prefix
+              )
+              AND NOT (task_nodes.{cst.HOTKEY} = ANY($4::text[]))
+            ORDER BY task_nodes.{cst.TEST_LOSS} ASC, submissions.{cst.CREATED_ON} DESC
+            LIMIT 1
+            """,
+            task_id,
+            NETUID,
+            list(ranked_reason_prefixes),
+            list(exclude_hotkeys),
         )
         return row[cst.REPO] if row else None
 

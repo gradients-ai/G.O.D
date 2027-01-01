@@ -29,6 +29,8 @@ CLASSIFICATION_CHUNKS_LOW_ALERT = 3
 # Round 3 holds (stays PENDING, retried every cycle) while no chunk can be served, for at most this long from the round's
 # creation; after that it plays one ordinary instruct task instead (the fallback) and the lineage's cursor does not move.
 CLASSIFICATION_HOLD_MAX_HOURS = 6
+# While it holds, the round alerts Discord at most this often.
+CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS = 6
 # The fallback task's model: drawn from the standard pool in this size band (KL off, no calibration carve, no seed row).
 CLASSIFICATION_FALLBACK_MIN_SIZE_B = 1.5
 CLASSIFICATION_FALLBACK_MAX_SIZE_B = 4.0

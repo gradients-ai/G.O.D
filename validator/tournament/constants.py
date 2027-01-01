@@ -657,12 +657,14 @@ MINER_HOLD_MARGIN_HOURS = 6
 
 # Rounds 1-3 of a seeded text tournament are one task each, in one group. Rounds 1 and 2 play the text_r1 and text_r2
 # instruct seeds: trained by the boss at tournament start and by the round's miners when the round is reached. Round 3 has
-# no seed (seed_role None): it creates the GRPO task (create_affine_grpo_task) when it starts, and the boss trains it
-# alongside the round's miners. A round 3 given a seed role here attaches that seed instead, and the boss round then draws
-# its own GRPO task (task_creator.round_three_played_grpo); change the plan only between tournaments.
+# no seed (seed_role None): it creates the classification lineage's task (task_creator.create_text_round_classification_task,
+# validator/tournament/classification.py) when it starts, and the boss trains it alongside the round's miners. A round 3
+# given a seed role here attaches that seed instead, and the boss round then draws its own GRPO task
+# (task_creator.boss_round_attaches_text_r3); change the plan only between tournaments.
 # Round 1 advances on its task; rounds 2 and 3 on average rank over every round played so far, among the remaining miners.
-# Round 3 advances only one of its top TEXT_ROUND_THREE_TASK_TOP miners on the GRPO task itself (round_task_top), so a lead
-# built in rounds 1 and 2 cannot carry a weak GRPO result into the boss round.
+# Round 3 advances only one of its top TEXT_ROUND_THREE_TASK_TOP miners on round 3's own task (round_task_top), the only
+# place the classification skill is tested, so a lead built in rounds 1 and 2 cannot carry a weak round-3 result into the
+# boss round.
 # The boss's entry is ranked in a round's standings but never takes an advancement slot.
 TEXT_ROUND_THREE_TASK_TOP = 2
 TEXT_ROUND_PLAN = (

@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from typing import Collection
 from uuid import UUID
 
 from fiber.chain.models import Node
@@ -64,7 +65,9 @@ from validator.db.sql.tournaments import update_tournament_winner_hotkey
 from validator.infrastructure.content_service import process_non_stream_fiber_get
 from validator.infrastructure.service_constants import TRAINING_REPO_ENDPOINT
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.scoring.tasks import RANKED_REASON_PREFIXES
 from validator.tasks.models import AnyTypeTask
+from validator.tournament import classification as cls_cst
 from validator.tournament import constants as t_cst
 from validator.tournament.benchmark_utils import create_benchmark_tasks_for_tournament_winner
 from validator.tournament.boss_head_to_heads import record_boss_head_to_heads
@@ -153,6 +156,7 @@ from validator.tournament.seed_tasks import retire_unattached_quant_seeds
 from validator.tournament.seed_tasks import seed_creation_order
 from validator.tournament.seed_tasks import seed_halt_reason
 from validator.tournament.task_creator import MissingBossRoundSeeds
+from validator.tournament.task_creator import boss_trains_text_round_task
 from validator.tournament.task_creator import create_boss_round_decider_tasks
 from validator.tournament.task_creator import create_image_tournament_tasks
 from validator.tournament.task_creator import create_quant_tournament_tasks
@@ -412,6 +416,42 @@ async def _carry_forward_seeded_text_continuous(
     await advance_continuous_sft_state(lineage, winner_repo, completed_round.round_id, psql_db, task_id=seed.task_id)
 
 
+async def _carry_forward_classification(
+    tournament: TournamentData, psql_db: PSQLDB, *, exclude_hotkeys: Collection[str] = ()
+) -> None:
+    """Carry the classification lineage forward from round 3 of a seeded text tournament: its lowest-loss valid repo on
+    the round's classification task (the boss included, exclude_hotkeys such as a disqualified challenger left out) becomes
+    the lineage's next base, and the cursor moves past the chunk the task trained on. None when no valid result is left:
+    the lineage keeps its previous model and the cursor still moves. A round 3 that played the fallback instruct task (or
+    was never reached) carries nothing and moves nothing.
+
+    Idempotent on round 3's id. A failed advance propagates, so the caller does not persist the tournament's completion and
+    the next cycle retries. A no-op for any other tournament.
+    """
+    if tournament.tournament_type != TournamentType.TEXT or not await seeds_sql.is_seeded_text_tournament(
+        tournament.tournament_id, psql_db
+    ):
+        return
+    round_three_id = generate_round_id(tournament.tournament_id, t_cst.TEXT_ROUND_PLAN[-1].round_number)
+    for round_task in await get_tournament_tasks(round_three_id, psql_db):
+        task_obj = await task_sql.get_task(round_task.task_id, psql_db)
+        if task_obj is None or not cls_cst.is_classification_task(task_obj):
+            logger.info(f"Round {round_three_id} task {round_task.task_id} is not a classification task; nothing to carry")
+            continue
+        lineage = cls_cst.classification_lineage_from_ds(task_obj.ds)
+        if lineage not in cls_cst.CLASSIFICATION_LINEAGES:
+            logger.warning(f"Classification task {task_obj.task_id} has unknown lineage {lineage!r}; skipping carry-forward")
+            continue
+        winner_repo = await task_sql.get_lowest_loss_ranked_repo_for_task(
+            task_obj.task_id, psql_db, ranked_reason_prefixes=RANKED_REASON_PREFIXES, exclude_hotkeys=exclude_hotkeys
+        )
+        logger.info(
+            f"Classification carry-forward: lineage={lineage} task={task_obj.task_id} carried_winner={winner_repo} "
+            f"excluded={sorted(exclude_hotkeys)}"
+        )
+        await advance_continuous_sft_state(lineage, winner_repo, round_three_id, psql_db, task_id=task_obj.task_id)
+
+
 def select_boss_group_index(groups: list[Group]) -> int:
     """Return the index of the smallest group for boss injection."""
     return min(range(len(groups)), key=lambda index: len(groups[index].member_ids))
@@ -468,13 +508,14 @@ async def assign_nodes_to_tournament_tasks(
                     and task_obj.task_type in QUANT_TASK_TYPES
                     and task_obj.training_start_point == TrainingStartPoint.OWN_R1_MODEL
                 )
-                # The boss trains each round's task of a planned image tournament, and the GRPO task of a seeded text
-                # tournament's round, alongside the group, without being a member.
+                # The boss trains each round's task of a planned image tournament, and round 3's own task of a seeded text
+                # tournament (the classification task, its fallback, or a GRPO task), alongside the group, without being a
+                # member.
                 boss_enters = bool(task_obj) and (
                     (task_obj.task_type == TaskType.IMAGETASK and await is_planned_image_tournament(tournament_id, psql_db))
                     or (
-                        task_obj.task_type == TaskType.GRPOTASK
-                        and await seeds_sql.is_seeded_text_tournament(tournament_id, psql_db)
+                        await seeds_sql.is_seeded_text_tournament(tournament_id, psql_db)
+                        and await boss_trains_text_round_task(task_obj, round_structure.round_number, psql_db)
                     )
                 )
                 task_participants = [*participants_to_assign, EMISSION_BURN_HOTKEY] if boss_enters else participants_to_assign
@@ -727,6 +768,7 @@ async def _complete_without_boss_round(
         third_place = await get_quant_round_runner_up(tournament.tournament_id, completed_round, challenger_hotkey, psql_db)
     else:
         await _carry_forward_seeded_text_continuous(tournament, completed_round, psql_db)
+        await _carry_forward_classification(tournament, psql_db)
         third_place = await get_planned_runner_up(tournament, challenger_hotkey, psql_db)
     # Like a challenger beaten in a boss round, it is out: it must not keep drawing participation weight.
     await eliminate_tournament_participants(tournament.tournament_id, completed_round.round_id, [challenger_hotkey], psql_db)
@@ -931,6 +973,7 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
             # Boss retained in this round. Environment pays the top non-boss challengers
             # of the retention round as 2nd/3rd so the pool is not 100% champion-only.
             await _carry_forward_seeded_text_continuous(tournament, completed_round, psql_db)
+            await _carry_forward_classification(tournament, psql_db)
             await _complete_with_defending_champion(
                 tournament,
                 completed_round,
@@ -1024,6 +1067,9 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
                     if not carried:
                         # A seeded boss round that stopped before its continuous task closed the seed unplayed.
                         await _carry_forward_seeded_text_continuous(tournament, completed_round, psql_db)
+                    await _carry_forward_classification(
+                        tournament, psql_db, exclude_hotkeys=[challenger.hotkey] if integrity.disqualified else []
+                    )
                 except Exception:
                     logger.error(
                         f"Continuous-SFT carry-forward failed for tournament {tournament.tournament_id}; "
@@ -1136,6 +1182,7 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
                     return
                 if not any(hotkey != EMISSION_BURN_HOTKEY for hotkey in winners):
                     await _carry_forward_seeded_text_continuous(tournament, completed_round, psql_db)
+                    await _carry_forward_classification(tournament, psql_db)
                     await _complete_with_defending_champion(
                         tournament,
                         completed_round,

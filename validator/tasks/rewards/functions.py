@@ -2,7 +2,6 @@ import inspect
 import numbers
 from typing import Callable
 
-
 import validator.tasks.datasets.constants as cst
 from core.logging import get_logger
 

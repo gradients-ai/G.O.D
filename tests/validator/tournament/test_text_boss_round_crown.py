@@ -350,9 +350,9 @@ class TestTheCrownRule:
 class Cup:
     """An in-memory seeded text tournament, wired into the real round_results / task_creator / tournament_manager code.
 
-    grpo_round_three=True (the default) is the production layout: round 3 plays a GRPO task it created and the boss round
-    attaches the text_r3 seed. grpo_round_three=False is a tournament already in flight when round 3 became GRPO, whose round
-    3 played an instruct task: its boss round draws its GRPO and DPO tasks (the fallback_cup tests).
+    grpo_round_three=True (the default): round 3 plays a task of its own (here a GRPO task) and the boss round attaches the
+    text_r3 seed. grpo_round_three=False is a tournament whose round 3 played the text_r3 seed itself (an instruct task with
+    the text_r3 seed row): its boss round draws its GRPO and DPO tasks (the fallback_cup tests).
     """
 
     def __init__(self, monkeypatch, seeded: bool = True, grpo_round_three: bool = True) -> None:
@@ -433,6 +433,8 @@ class Cup:
                 )
             )
             task = self.add_task(TaskType.GRPOTASK) if number == 3 and self.grpo_round_three else self.add_task()
+            if number == 3 and not self.grpo_round_three:
+                self._round_three_played_the_text_r3_seed(task)
             self.score(task, boss, challenger)
             self.registry.append(
                 TournamentTask(tournament_id=TID, round_id=round_id, task_id=task.task_id, group_id=f"{round_id}_group_001")
@@ -460,10 +462,18 @@ class Cup:
             )
         )
         task = self.add_task(task_type)
+        if task_type == TaskType.INSTRUCTTEXTTASK and not self.grpo_round_three:
+            self._round_three_played_the_text_r3_seed(task)
         self.registry.append(
             TournamentTask(tournament_id=TID, round_id=round_id, task_id=task.task_id, group_id=f"{round_id}_group_001")
         )
         return task
+
+    def _round_three_played_the_text_r3_seed(self, task) -> None:
+        """The in-flight layout: round 3's instruct task is the text_r3 seed itself, attached there."""
+        self.seeds.append(
+            TournamentSeedTask(tournament_id=TID, role=SeedRole.TEXT_R3, task_id=task.task_id, status=SeedStatus.TRAINED)
+        )
 
     async def start_boss_round(self) -> list[str]:
         """Stage 1 through the real creation entry point; the continuous seed is a task the boss already trained. Round 3

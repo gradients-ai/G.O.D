@@ -1615,8 +1615,9 @@ class TournamentRoundRanks(BaseModel):
 class TextRoundSpec(BaseModel):
     """One miner round of a seeded text tournament: the task every entrant plays and the cut after it.
 
-    seed_role is the seed the round attaches as its task. None for a round that has no seed: it creates the GRPO task when
-    it starts and the boss trains it alongside the round's miners (round 3: task_creator.create_text_round_grpo_task).
+    seed_role is the seed the round attaches as its task. None for a round that has no seed: it creates its own task when it
+    starts and the boss trains it alongside the round's miners (round 3: the classification lineage's task,
+    task_creator.create_text_round_classification_task).
 
     round_task_top, when set, limits who may advance to the miners placed in that many top places on the round's own task
     (with a valid result there); average rank over every round played so far then orders them as usual. None: no limit."""
