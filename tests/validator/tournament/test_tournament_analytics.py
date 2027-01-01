@@ -559,7 +559,8 @@ async def test_the_details_show_the_affine_task_prize_of_a_miner_outside_the_pai
         (2, MOCK_TOURNAMENT.base_winner_hotkey, 0),
         (3, third, 1),
     ]
-    assert [place.share for place in details.place_shares] == pytest.approx([0.85, 0.05, 0.10])
+    # A text tournament: 2nd keeps the 10% text base (PLACE_SHARES_TEXT), 3rd holds only its Affine task prize.
+    assert [place.share for place in details.place_shares] == pytest.approx([0.80, 0.10, 0.10])
 
 
 @pytest.mark.asyncio
