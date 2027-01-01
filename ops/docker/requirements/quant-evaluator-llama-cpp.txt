@@ -1,0 +1,5 @@
+# llama.cpp for GGUF compression tasks, built from source with CUDA in the builder stage of quant-evaluator.dockerfile.
+# The release and its sdist hash pin the llama.cpp commit it vendors (QUANT_LLAMA_CPP_COMMIT in
+# validator/evaluation/constants.py): the tensor type rule in validator/evaluation/quant_gguf.py is a port of that
+# commit's, so a bump here needs the rule re-checked against the new commit's tests/snapshots.
+llama-cpp-python==0.3.38 --hash=sha256:0570c9736b5e2a239b651da18687238eeba7fc2369dcdfd8cbb009dc1321e23f

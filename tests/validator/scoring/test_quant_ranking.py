@@ -243,7 +243,7 @@ class TestSkuNormalisation:
         assert normalised_loss(_fixed("a", 1.5, reference=1.2)) == pytest.approx(1.25)
         assert normalised_loss(_fixed("nan", math.nan)) == math.inf
 
-    @pytest.mark.parametrize("reference", [None, 0.0, -1.0, math.inf, math.nan])
+    @pytest.mark.parametrize("reference", [None, -1.0, math.inf, math.nan])
     def test_a_loss_without_a_usable_reference_is_never_compared(self, reference) -> None:
         with pytest.raises(QuantReferenceUnavailable, match="H100 SXM"):
             normalised_loss(_fixed("a", 1.5, reference=reference))

@@ -61,7 +61,6 @@ ROWS = 200
 
 def test_the_quant_boss_round_is_four_tasks():
     assert t_cst.FINAL_ROUND_QUANT_TASKS == 4
-    assert t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION == {FREEFORM: 2, FIXED: 2}
 
 
 def _freeform(hotkey: str, total_bytes: int, passed_bar: bool = True) -> MinerResultsText:

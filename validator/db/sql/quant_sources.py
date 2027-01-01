@@ -1,5 +1,7 @@
 """SQL for quant_tournament_sources and quant_task_sources: which text tournament feeds a quant tournament, and which text
-seed task and boss model each quant task came from (see validator/tournament/quant_sources.py)."""
+seed task and boss model each quant task came from, or that it is a task with no text seed (an Affine or a general task;
+see validator/tournament/quant_sources.py); and quant_affine_fallbacks: the Affine slots that fell back to their normal
+task."""
 
 from uuid import UUID
 
@@ -18,9 +20,9 @@ logger = get_logger(__name__)
 
 _TOURNAMENT_SOURCE_COLUMNS = f"{cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_TOURNAMENT_ID}, {cst.CREATED_AT}"
 _TASK_SOURCE_COLUMNS = (
-    f"{cst.QUANT_TASK_ID}, {cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}, {cst.QUANT_SOURCE_TOURNAMENT_ID}, "
-    f"{cst.QUANT_SOURCE_ROLE}, {cst.QUANT_SOURCE_TASK_ID}, {cst.QUANT_SOURCE_MODEL_REPO}, {cst.QUANT_SOURCE_IS_FALLBACK}, "
-    f"{cst.QUANT_SOURCE_SUPERSEDED}, {cst.CREATED_AT}, {cst.UPDATED_AT}"
+    f"{cst.QUANT_TASK_ID}, {cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}, {cst.QUANT_SOURCE_KIND}, "
+    f"{cst.QUANT_SOURCE_TOURNAMENT_ID}, {cst.QUANT_SOURCE_ROLE}, {cst.QUANT_SOURCE_TASK_ID}, {cst.QUANT_SOURCE_MODEL_REPO}, "
+    f"{cst.QUANT_SOURCE_IS_FALLBACK}, {cst.QUANT_SOURCE_SUPERSEDED}, {cst.CREATED_AT}, {cst.UPDATED_AT}"
 )
 
 
@@ -119,8 +121,8 @@ async def insert_quant_task_source(
                 INSERT INTO {cst.QUANT_TASK_SOURCES_TABLE}
                     ({cst.QUANT_TASK_ID}, {cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}, {cst.QUANT_SOURCE_TOURNAMENT_ID},
                      {cst.QUANT_SOURCE_ROLE}, {cst.QUANT_SOURCE_TASK_ID}, {cst.QUANT_SOURCE_MODEL_REPO},
-                     {cst.QUANT_SOURCE_IS_FALLBACK}, {cst.QUANT_SOURCE_SUPERSEDED})
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     {cst.QUANT_SOURCE_IS_FALLBACK}, {cst.QUANT_SOURCE_SUPERSEDED}, {cst.QUANT_SOURCE_KIND})
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 ON CONFLICT ({cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}) WHERE NOT {cst.QUANT_SOURCE_SUPERSEDED}
                 DO NOTHING
                 RETURNING {_TASK_SOURCE_COLUMNS}
@@ -129,11 +131,12 @@ async def insert_quant_task_source(
                 source.quant_tournament_id,
                 source.slot.value,
                 source.source_tournament_id,
-                source.source_role.value,
+                source.source_role.value if source.source_role is not None else None,
                 source.source_task_id,
                 source.source_model_repo,
                 source.source_is_fallback,
                 source.superseded,
+                source.source_kind.value,
             )
             if inserted is not None:
                 return QuantTaskSourceInsert(source=_task_source_from_row(inserted), inserted=True)
@@ -253,3 +256,35 @@ async def repoint_quant_task_source(quant_task_id: UUID | str, new_source_task_i
             UUID(str(quant_task_id)),
             UUID(str(new_source_task_id)),
         )
+
+
+async def record_affine_fallback(quant_tournament_id: str, slot: QuantSourceSlot, reason: str, psql_db: PSQLDB) -> None:
+    """Record that the quant tournament's Affine slot fell back to its normal compression task (the first reason stays)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            INSERT INTO {cst.QUANT_AFFINE_FALLBACKS_TABLE} ({cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT},
+                {cst.QUANT_AFFINE_FALLBACK_REASON})
+            VALUES ($1, $2, $3)
+            ON CONFLICT ({cst.QUANT_TOURNAMENT_ID}, {cst.QUANT_SOURCE_SLOT}) DO NOTHING
+            """,
+            quant_tournament_id,
+            slot.value,
+            reason,
+        )
+
+
+async def affine_slot_fell_back(quant_tournament_id: str, slot: QuantSourceSlot, psql_db: PSQLDB) -> bool:
+    """Whether the quant tournament's Affine slot fell back to its normal compression task (record_affine_fallback)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        found = await connection.fetchval(
+            f"""
+            SELECT 1 FROM {cst.QUANT_AFFINE_FALLBACKS_TABLE}
+            WHERE {cst.QUANT_TOURNAMENT_ID} = $1 AND {cst.QUANT_SOURCE_SLOT} = $2
+            """,
+            quant_tournament_id,
+            slot.value,
+        )
+    return found is not None

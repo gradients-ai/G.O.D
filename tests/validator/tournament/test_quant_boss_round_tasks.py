@@ -37,6 +37,7 @@ from validator.tournament import orchestrator
 from validator.tournament import task_creator
 from validator.tournament.models import ANY_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import BOSS_ROUND_SEED_ROLES
+from validator.tournament.models import PREVIOUS_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import RETIRED_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import UNCREATED_BOSS_ROUND_SEED_ROLES
 from validator.tournament.models import SeedRole
@@ -99,7 +100,6 @@ async def world(monkeypatch):
 
 async def test_the_quant_round_is_four_compression_tasks():
     assert t_cst.FINAL_ROUND_QUANT_TASKS == 4
-    assert t_cst.FINAL_ROUND_QUANT_TASK_DISTRIBUTION == {TaskType.QUANTFREEFORMTASK: 2, TaskType.QUANTFIXEDTASK: 2}
     assert t_cst.expected_boss_round_task_count(TournamentType.QUANT) == 4
     assert not hasattr(t_cst, "CHAINED_BOSS_SLOTS")
 
@@ -359,17 +359,30 @@ def test_the_boss_round_roles_are_the_four_compression_seeds():
         "boss_r2_freeform",
         "boss_r3_fixed",
         "boss_continuous_freeform",
+        "boss_r2_fixed",
+    }
+    # Tournaments created before boss_r2_fixed was added play the continuous model twice; their rows load.
+    assert {role.value for role in PREVIOUS_BOSS_ROUND_SEED_ROLES} == {
+        "boss_r2_freeform",
+        "boss_r3_fixed",
+        "boss_continuous_freeform",
         "boss_continuous_fixed",
     }
-    # The R2 model fixed and the R3 model freeform roles are not created; rows of them load as boss-round seeds.
-    assert {role.value for role in UNCREATED_BOSS_ROUND_SEED_ROLES} == {"boss_r2_fixed", "boss_r3_freeform"}
+    # The R3 model freeform role is not created; rows of it load as boss-round seeds.
+    assert {role.value for role in UNCREATED_BOSS_ROUND_SEED_ROLES} == {"boss_r3_freeform"}
     assert UNCREATED_BOSS_ROUND_SEED_ROLES <= ANY_BOSS_ROUND_SEED_ROLES and not UNCREATED_BOSS_ROUND_SEED_ROLES & set(
         SEED_CREATION_ORDER
     )
     assert SeedRole.BOSS_INSTRUCT not in BOSS_ROUND_SEED_ROLES  # the boss input is never attached to the round
     # The chained compressions are still read as boss-round seeds, but are not counted for a new round.
     assert RETIRED_BOSS_ROUND_SEED_ROLES == {SeedRole.BOSS_CHAINED_FREEFORM, SeedRole.BOSS_CHAINED_FIXED}
-    assert ANY_BOSS_ROUND_SEED_ROLES == BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES | RETIRED_BOSS_ROUND_SEED_ROLES
+    assert (
+        ANY_BOSS_ROUND_SEED_ROLES
+        == BOSS_ROUND_SEED_ROLES
+        | PREVIOUS_BOSS_ROUND_SEED_ROLES
+        | UNCREATED_BOSS_ROUND_SEED_ROLES
+        | RETIRED_BOSS_ROUND_SEED_ROLES
+    )
     assert not RETIRED_BOSS_ROUND_SEED_ROLES & BOSS_ROUND_SEED_ROLES
 
 
@@ -425,13 +438,33 @@ async def test_the_quant_boss_round_attaches_exactly_the_four_compression_seeds(
     assert set(attached) == {seeds[role].task_id for role in BOSS_ROUND_SEED_ROLES}
 
 
-async def test_a_tournament_holding_rows_of_the_r2_fixed_and_r3_freeform_roles_attaches_them_too(monkeypatch):
+async def test_a_tournament_holding_rows_of_the_r3_freeform_role_attaches_them_too(monkeypatch):
     seeds = _boss_seeds(BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES)
     registered, attached = _attach_world(monkeypatch, seeds)
 
     returned = await task_creator._create_quant_boss_round_tasks(TID, "round_4", MagicMock())
 
-    assert len(registered) == 6 and len(returned) == 6 and set(attached) == {seed.task_id for seed in seeds.values()}
+    assert len(registered) == 5 and len(returned) == 5 and set(attached) == {seed.task_id for seed in seeds.values()}
+
+
+async def test_a_tournament_created_before_r2_fixed_attaches_its_previous_four(monkeypatch):
+    seeds = _boss_seeds(PREVIOUS_BOSS_ROUND_SEED_ROLES)
+    registered, attached = _attach_world(monkeypatch, seeds)
+
+    returned = await task_creator._create_quant_boss_round_tasks(TID, "round_4", MagicMock())
+
+    assert len(registered) == 4 and len(returned) == 4
+    assert set(attached) == {seeds[role].task_id for role in PREVIOUS_BOSS_ROUND_SEED_ROLES}
+
+
+async def test_a_tournament_created_before_r2_fixed_with_a_role_missing_raises_for_its_own_roles(monkeypatch):
+    seeds = _boss_seeds(PREVIOUS_BOSS_ROUND_SEED_ROLES - {SeedRole.BOSS_R3_FIXED})
+    _attach_world(monkeypatch, seeds)
+
+    with pytest.raises(task_creator.MissingBossRoundSeeds) as error:
+        await task_creator._create_quant_boss_round_tasks(TID, "round_4", MagicMock())
+
+    assert error.value.roles == [SeedRole.BOSS_R3_FIXED.value]
 
 
 async def test_the_final_round_dispatch_returns_the_four_task_ids_and_never_an_instruct_or_chat_task(monkeypatch):

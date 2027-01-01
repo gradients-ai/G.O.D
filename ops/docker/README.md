@@ -16,7 +16,7 @@ Dockerfiles and build support files for the trainer, model prep, decoder sandbox
 | `model-prep-text.dockerfile` | Model prep image for text tasks. |
 | `quant-decoder-build.dockerfile` | Decoder sandbox build phase: the run image plus a C/C++ toolchain. |
 | `quant-decoder-run.dockerfile` | Decoder sandbox run phase: pinned numpy, CPU torch, safetensors, zstd and xz, with no compiler. |
-| `quant-evaluator.dockerfile` | Compression task scorer image. The build checks its pinned versions and the packed tensor layout. |
+| `quant-evaluator.dockerfile` | Compression task scorer image: vLLM, plus llama.cpp built with CUDA for GGUF tasks. The build checks its pinned versions and the packed tensor layout. |
 | `standalone-image-toolkit-trainer.dockerfile` | Reference ai-toolkit image trainer. |
 | `trainer-downloader.dockerfile` | Model and dataset downloader image. |
 | `validator.dockerfile` | Text evaluator image (`gradientsio/text-evaluator`), also the devcontainer base. |

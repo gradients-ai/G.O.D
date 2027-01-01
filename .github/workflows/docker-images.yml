@@ -99,6 +99,7 @@ jobs:
                       "pyproject.toml",
                       "ops/docker/quant-evaluator.dockerfile",
                       "ops/docker/requirements/quant-evaluator.txt",
+                      "ops/docker/requirements/quant-evaluator-llama-cpp.txt",
                       ".dockerignore",
                   ],
                   "exclude_patterns": [
