@@ -239,7 +239,7 @@ async def _apply_measured_training_hours(task, config: Config) -> bool:
         await task_sql.update_task(task, config.psql_db)
         return True
 
-    if task.task_type in NON_BOSS_CAPPED_TASK_TYPES and await _is_non_boss_tournament_task(task, config):
+    if await _has_non_boss_hours_cap(task, config):
         new_hours = min(new_hours, data_cst.NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS)
     task.hours_to_complete = new_hours
     task.termination_at = datetime.utcnow() + timedelta(hours=new_hours)
@@ -2496,7 +2496,8 @@ async def _hours_after_prep(task, config: Config) -> float:
     Quant budgets are resized from the task's own prep stats (flat when they are unusable); the boss
     multiplier follows the round.
     Instruct/chat/DPO tournament tasks that are non-boss tasks (_is_non_boss_tournament_task) are capped at
-    NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS; other boss-round tasks and organic tasks keep the MAX_TRAINING_HOURS cap of the
+    NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS, except a classification lineage task, which keeps its fixed
+    CONTINUOUS_SFT_TRAINING_HOURS; other boss-round tasks and organic tasks keep the MAX_TRAINING_HOURS cap of the
     throughput estimate.
     """
     if task.task_type in QUANT_TASK_TYPES:
@@ -2510,9 +2511,20 @@ async def _hours_after_prep(task, config: Config) -> float:
         training_start_point=task.training_start_point,
         ds=task.ds,
     )
-    if task.task_type in NON_BOSS_CAPPED_TASK_TYPES and await _is_non_boss_tournament_task(task, config):
+    if await _has_non_boss_hours_cap(task, config):
         return min(hours, data_cst.NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS)
     return hours
+
+
+async def _has_non_boss_hours_cap(task, config: Config) -> bool:
+    """Whether the task's hours are capped at NON_BOSS_INSTRUCT_MAX_TRAINING_HOURS: an instruct/chat/DPO non-boss task
+    (_is_non_boss_tournament_task), except a classification lineage task, which keeps its fixed
+    CONTINUOUS_SFT_TRAINING_HOURS."""
+    return (
+        task.task_type in NON_BOSS_CAPPED_TASK_TYPES
+        and not is_classification_task(task)
+        and await _is_non_boss_tournament_task(task, config)
+    )
 
 
 async def _seed_role(task, config: Config) -> SeedRole | None:
@@ -2527,7 +2539,7 @@ async def _is_non_boss_tournament_task(task, config: Config) -> bool:
     An input seed, a quant round seed (rounds 1-3) and a text instruct seed (text_r1 to text_r3) are non-boss tasks, even
     before a round attaches them: text_r3 keeps that in the boss round, which plays it. Any other seed (a boss-round
     compression, the continuous text seed) is a boss task. A task a miner round of a seeded text tournament holds with no
-    seed row (round 3's GRPO task, or the task drawn for a failed seed role) is a non-boss task, and so is the instruct task
+    seed row (round 3's own task, or the task drawn for a failed seed role) is a non-boss task, and so is the instruct task
     its boss round drew in place of a failed text_r3 role: an instruct task there that is not the big task
     (task_creator.is_text_big_task).
     """
