@@ -6,7 +6,8 @@ factory and the checks read (build plan C1, with the decisions of 2027-01-01).
     round 2          maths   ('maths')  R1's top 8        2 x H100           2       top 2 (FINAL_FIELD)
     final (round 4)  code    ('code')   R2's top 2        4 x H100           4       the code winner, then the crown
 
-(WanderingWeights, 2027-01-01.) Round 1 has no entrant cap: its players train in batches on the tournament GPUs. The Claude
+(WanderingWeights, 2027-01-01; the GPUs and hours are constants in validator/tournament/gpu_requirements.py:
+SIDE_R1_*, SIDE_R2_*, SIDE_FINAL_*, the table above shows their values at the time.) Round 1 has no entrant cap: its players train in batches on the tournament GPUs. The Claude
 code review runs before round 2 on round 1's top 8 (driver), not before round 1. There is no round 3: the final keeps
 SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the final already use for the final task. The
 boss trains in no round; the code round's winner meets its stored benchmark scores (the crown, final.py). Each miner

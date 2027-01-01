@@ -39,6 +39,9 @@ from validator.side_tournament.round_test_set import round_split
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tournament.constants import AFFINE_GRPO_MODEL_ID
+from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
+from validator.tournament.gpu_requirements import SIDE_R1_HOURS
+from validator.tournament.gpu_requirements import SIDE_R2_HOURS
 from validator.tournament.models import Group
 from validator.tournament.models import GroupRound
 from validator.tournament.models import RoundType
@@ -49,10 +52,14 @@ from validator.tournament.models import generate_round_id
 
 logger = get_logger(__name__)
 
-# Training hours of each round the driver plays (WanderingWeights, 2027-01-01: R1 IF 1 h, R2 maths 2 h, each entrant on
-# 2 x H100, gpu_requirements); the final's is gpu_requirements.SIDE_FINAL_HOURS. Read at call time (round_hours); the test
-# harness may patch it to one number for every round.
-SIDE_ROUND_HOURS: dict[int, float] | float = {1: 1.0, 2: 2.0}
+# Training hours of each round (WanderingWeights, 2027-01-01; the constants and the GPUs per entrant are in
+# gpu_requirements: R1 IF, R2 maths, the code round). Read at call time (round_hours); the test harness may patch it to
+# one number for every round.
+SIDE_ROUND_HOURS: dict[int, float] | float = {
+    stages.CASCADE_ROUND_NUMBERS[0]: SIDE_R1_HOURS,
+    stages.CASCADE_ROUND_NUMBERS[1]: SIDE_R2_HOURS,
+    stages.CASCADE_ROUND_NUMBERS[2]: SIDE_FINAL_HOURS,
+}
 SIDE_ROUND_NUMBERS = stages.CASCADE_ROUND_NUMBERS  # (1, 2, 4): the final is round SIDE_FINAL_ROUND_NUMBER, no round 3
 BASE_START_MODEL = AFFINE_GRPO_MODEL_ID  # round 1's start model: the task's own model
 
@@ -162,8 +169,8 @@ async def create_side_round_task(
 
     The stage is the round's (stages.stage_of_round). start_model_repo is the model every player starts from (the relay);
     None or the task's own model means no per-player starting model. hours is read at call time: None is the round's
-    round_hours (R1 1 h, R2 2 h: 2 x H100 per entrant), the final passes SIDE_FINAL_HOURS (which puts it on 4 x H100 per
-    entrant, gpu_requirements). The task's
+    round_hours (gpu_requirements.SIDE_R1_HOURS, SIDE_R2_HOURS; the final passes SIDE_FINAL_HOURS). The GPUs per entrant
+    follow the round's stage (gpu_requirements.SIDE_STAGE_GPU_REQUIREMENTS, read from the task's ds). The task's
     question set must be the pool's (side_pool.source_ref), and a set not configured yet raises SideRoundError.
     answers_urls (hotkey -> the player's cleaned answers file of the round's stage) is set on each player's node before
     the task is registered, so no player trains without it; a player not in it trains on the plain train file (a stage
