@@ -154,3 +154,66 @@ async def test_poll_without_a_limit_keeps_polling_a_live_deployment_until_its_re
     result = await basilica._poll_basilica_result(deployment, "repo", logger, poll_interval_seconds=0, max_poll_seconds=None)
 
     assert result == {"ok": 1}
+
+
+@pytest.mark.asyncio
+async def test_deploy_timeout_with_dropped_row_still_deletes(monkeypatch):
+    import asyncio
+
+    from validator.db.sql.side_tournament import SideEvalShardRowGone
+
+    deployment_name = "late-after-timeout"
+    deployment = SimpleNamespace(name=deployment_name, url=f"https://{deployment_name}.deployments.basilica.ai")
+    lookups = []
+    deleted = []
+
+    async def create_times_out(_client, _kwargs):
+        raise asyncio.TimeoutError()
+
+    async def lookup(_client, _name):
+        lookups.append(_name)
+        return None if len(lookups) == 1 else deployment  # not listed yet at create, listed by the handler
+
+    async def delete_ok(_ctx, _client, dep, name, reason):
+        deleted.append((name, reason))
+        return True
+
+    async def row_gone(_name: str):
+        raise SideEvalShardRowGone("row dropped")
+
+    monkeypatch.setattr(basilica, "_create_basilica_deployment", create_times_out)
+    monkeypatch.setattr(basilica, "_get_deployment_by_name", lookup)
+    monkeypatch.setattr(basilica, "_delete_eval_deployment", delete_ok)
+
+    with pytest.raises(SideEvalShardRowGone):
+        await basilica._deploy_with_readiness_timeout(
+            ctx=SimpleNamespace(log_eval_step=lambda *_args, **_kwargs: None),
+            client=SimpleNamespace(),
+            deployment_name=deployment_name,
+            deploy_kwargs={"name": deployment_name},
+            on_verified_deployment_name=row_gone,
+        )
+
+    assert deleted == [(deployment_name, "deploy_ready_timeout")]
+
+
+@pytest.mark.asyncio
+async def test_db_call_with_retry_does_not_retry_a_gone_row(monkeypatch):
+    from validator.db.sql.side_tournament import SideEvalShardRowGone
+
+    calls = []
+
+    async def gone():
+        calls.append(1)
+        raise SideEvalShardRowGone("row dropped")
+
+    async def no_sleep(_s):
+        raise AssertionError("must not back off")
+
+    monkeypatch.setattr(basilica.asyncio, "sleep", no_sleep)
+    logger = SimpleNamespace(warning=lambda *_a, **_k: None, error=lambda *_a, **_k: None)
+
+    with pytest.raises(SideEvalShardRowGone):
+        await basilica._db_call_with_retry(gone, "stamp", logger, "repo")
+
+    assert calls == [1]

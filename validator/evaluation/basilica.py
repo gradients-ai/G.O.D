@@ -118,6 +118,8 @@ async def _db_call_with_retry(coro_factory, op_name: str, eval_logger: logging.L
         try:
             return await coro_factory()
         except Exception as exc:
+            if getattr(exc, "no_db_retry", False):  # e.g. SideEvalShardRowGone: a retry cannot succeed
+                raise
             last_exc = exc
             delay = vcst.EVAL_DB_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
             jitter = random.uniform(0.0, 0.3)
@@ -413,10 +415,18 @@ async def _deploy_with_readiness_timeout(
         ctx.log_eval_step("deploy_ready_timeout", deployment=deployment_name, timeout_seconds=timeout_seconds)
         existing = deployment or await _get_deployment_by_name(client, deployment_name)
         if existing is not None:
-            await persist_once(deployment_name)
+            # Stamp first so a failed delete leaves a row the reconciler can find; a stamp that fails (the row was
+            # dropped) must not skip the delete.
+            stamp_exc = None
+            try:
+                await persist_once(deployment_name)
+            except Exception as stamp_error:
+                stamp_exc = stamp_error
             deleted = await _delete_eval_deployment(ctx, client, existing, deployment_name, "deploy_ready_timeout")
             if not deleted:
                 raise EvaluationRetryableError(f"Failed to verify deletion for not-ready deployment {deployment_name}") from exc
+            if stamp_exc is not None:
+                raise stamp_exc from exc
         raise DeploymentNotReadyError(f"Deployment {deployment_name} was not ready within {timeout_seconds}s") from exc
     except DeploymentNotReadyError:
         existing = deployment or await _get_deployment_by_name(client, deployment_name)

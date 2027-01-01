@@ -873,6 +873,9 @@ class SideEvalShardRowGone(EvaluationRetryableError):
     deployment no row backs (the reconciler would reap it). Retryable: the Runpod attempt loop stops at once, and the
     final's next step reserves a new row and runs the shard again."""
 
+    # _db_call_with_retry (validator/evaluation/basilica.py) re-raises this at once: retrying cannot bring the row back.
+    no_db_retry = True
+
 
 async def set_side_eval_shard_deployment(
     tournament_id: str, round_number: int, hotkey: str, shard: int, deployment_id: str | None, psql_db: PSQLDB
