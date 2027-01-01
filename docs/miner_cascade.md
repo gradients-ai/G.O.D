@@ -26,7 +26,7 @@ Read [miner.md](miner.md) first for how repositories, images, the miner service 
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository, as in the text tournament |
 | Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey) |
 | Questions | each stage's full question set from `GET /cascade/questions?stage=if\|maths\|code` ([Where to find the questions](#where-to-find-the-questions)) |
-| Rounds | round 1 IF (top 4 go on), round 2 maths (top 1 goes on), the final code (the challenger only), then the crown against the boss's stored benchmark scores |
+| Rounds | round 1 IF (every entrant, top 8 go on), round 2 maths (top 2 go on), the final code (those 2), then the crown against the boss's stored benchmark scores. The boss plays no round |
 | Start model | `gradients-io-tournaments/affine-challenge-starting-point` in round 1, then the previous round's winning model |
 | Task score | accuracy on the round's questions: the mean of the stage's 0-or-1 grade over 4 samples per question, higher is better |
 | Entry fee | TBD. The enrolment code charges none today |
@@ -45,10 +45,10 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Answers read | After the deadline | The validator reads `answers/<stage>/` of each entrant's repository at its commit and checks the files. An entrant whose repository cannot be read 12 hours (placeholder) after the deadline is out. |
 | Pools drawn | After every entrant's answers are read | One hidden pool per stage, from one new secret. |
 | Clean, grade, scan | After the draw | Each file is cleaned, graded and scanned against its stage's pool. A file not through 6 hours (placeholder) after the draw is rejected. |
-| Code review, copy check | After that | Every entry is reviewed and every stage's files are compared. |
-| Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 2 hours (placeholder) on 2 H100s, then evaluation, top-ups if needed, the round's winner. |
-| Round 2 (maths) | After round 1 is published | The same. |
-| Final (code) | After round 2 is published | The challenger trains 4 hours (placeholder) on 8 H100s, then its checks, the crown and the verdict. If it is not done 12 hours (placeholder) after round 2 was published, an operator takes over. |
+| Cheap checks | After that | Only the cheap checks run before round 1: the enrolment checks, the answers scans and the copy check. |
+| Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 8. Then the Claude code review of those 8: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
+| Round 2 (maths) | After round 1 is published and its top 8 are reviewed | Training 2 hours on 2 H100s, then evaluation, top-ups if needed, the top 2. |
+| Final (code) | After round 2 is published | Each of the 2 finalists trains 4 hours on 4 H100s, then its checks, the crown and the verdict. If it is not done 12 hours (placeholder) after round 2 was published, an operator takes over. |
 
 Round hours will be set per week from measured step times (TBD).
 
@@ -226,13 +226,15 @@ Source: [`clean.py`](../validator/side_tournament/clean.py), [`grade.py`](../val
 
 | Round | Stage | Players | Keeps | Starts from |
 | --- | --- | --- | --- | --- |
-| 1 | IF | every ready entrant, plus the boss | top 4 | `gradients-io-tournaments/affine-challenge-starting-point` |
-| 2 | Maths | round 1's advancers, plus the boss | top 1, the challenger (and a runner-up) | round 1's winning model |
-| Final | Code | the challenger only | | round 2's winning model |
+| 1 | IF | every ready entrant (no cap) | top 8, then reviewed | `gradients-io-tournaments/affine-challenge-starting-point` |
+| 2 | Maths | round 1's top 8 (after the review) | top 2 | round 1's winning model |
+| Final | Code | round 2's top 2 | the better is the challenger | round 2's winning model |
 
 - There is no round 3. The final is stored as round 4.
-- **Relay.** Every player of a round, the boss included, starts from the same model: the previous round's winner. You never train on from your own earlier output.
-- **The boss plays rounds 1 and 2**, like a normal player. It is ranked but never cut and never takes an advancement place. It has no answers file. It does not train in the final.
+- **Relay.** Every player of a round starts from the same model: the previous round's winner. You never train on from your own earlier output.
+- **The boss plays no round.** It has no answers file and does not train. It is met only at the crown, through its stored benchmark scores.
+- **GPUs and hours.** Round 1: 2 H100s for 1 hour. Round 2: 2 H100s for 2 hours. Final: 4 H100s for 4 hours.
+- **The Claude review.** Only the cheap checks run before round 1. The Claude code review runs on round 1's top 8. An entry it catches is replaced by the next one in the ranking, which is reviewed too, until 8 are clean or the field is exhausted. A review that cannot run does not pass the entry (fail closed).
 - A player with no result on the round (training failed, no model, an adapter, a failed evaluation) has no scores and does not advance.
 - **Questions.** Round 1 is scored on questions of the IF set, round 2 on the maths set, the final on the code set, each drawn from the set you can download ([Where to find the questions](#where-to-find-the-questions)). Each round's job gets your answers from that stage's folder only: round 1 from `answers/if/`, round 2 from `answers/maths/`, the final from `answers/code/`.
 
@@ -251,14 +253,14 @@ Source: [`advance.py`](../validator/side_tournament/advance.py), [`extensions.py
 
 The round's winner gives every player's start model in the next round.
 
-1. The advancers and the boss are tried in order of mean on the round's questions, best first.
+1. The advancers are tried in order of mean on the round's questions, best first.
 2. A candidate whose model is not full weights is skipped.
 3. The next candidate must pass the round's gates ([Gates](#gates)). Round 1 has none.
 4. The first that passes wins.
 
 If nobody passes, the next round starts from this round's start model again. The advancers advance either way.
 
-**Head-to-heads.** Each round records every player's head-to-head against the boss on the round's questions: a win is a paired 99% lower bound of (player minus boss) above zero. They count for the [payout](#payout).
+**Head-to-heads.** The boss plays no round, so there is no round head-to-head against it. The +5 bonus comes only from the crown's benchmark wins ([Payout](#payout)).
 
 ### Gates
 
@@ -284,13 +286,13 @@ Source: [`gates.py`](../validator/side_tournament/gates.py), [`ops/tools/benchma
 
 ## The final and the boss
 
-The miner kept by round 2's cut is the challenger. Round 2's runner-up does not play; it can still be paid 2nd in week 1.
+Round 2 keeps two finalists. The final trains both.
 
-**The final round.** The challenger alone trains on the code stage, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), with its code answers file. It is scored on the code pool's 500 final questions. The boss does not train in the final.
+**The final round.** Both finalists train on the code stage, 4 hours on 4 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. Both are scored on the code pool's 500 final questions. The better by mean is the challenger and the other the runner-up. The boss does not train.
 
 **The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF final slice and maths (see [Gates](#gates)). If it fails, the boss holds.
 
-**The boss.** From week 2 the boss is the current Cascade champion: in rounds 1 and 2 its script plays at the commit it won with. In week 1 there is no champion: the current text champion's script plays rounds 1 and 2, as a baseline only. In the final the boss is the model the champion won with: its trained model from the week it took the title. Nothing is trained or evaluated again for it: its scores on the crown benchmarks were measured and stored in that week, and they are reused every week it holds.
+**The boss.** From week 2 the boss is the current Cascade champion: it plays no round. It is the model the champion won with: its trained model from the week it took the title. Nothing is trained or evaluated again for it: its scores on the crown benchmarks were measured and stored in that week, and they are reused every week it holds.
 
 **The crown.** The challenger's model is then scored on the crown benchmarks, the same questions the boss's scores were measured on:
 
