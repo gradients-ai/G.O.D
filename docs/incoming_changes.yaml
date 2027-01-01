@@ -681,8 +681,8 @@ changes:
       continuous task it is a lineage: each week round 3 trains the previous week's best classifier on the next
       data chunk. If no chunk is ready in time, round 3 plays an ordinary instruct task instead. The top
       2 on the round 3 task still gate advancement. Affine moves to its own Cascade tournament, so text no
-      longer pays an Affine task prize. Instead, from the Friday 15 January merge, 2nd place in text starts at
-      10% of the text pool instead of 5%. The Affine compression task keeps its prize. Work in progress:
+      longer pays an Affine task prize. 2nd place in text keeps its 5% base share. The Affine compression task
+      keeps its prize. Work in progress:
       https://github.com/gradients-ai/G.O.D/tree/teambot/classification-task, merging Friday 15 January.
     why: >-
       Fast, calibrated classifiers that answer in one pass are in demand. A lineage trained week after week
