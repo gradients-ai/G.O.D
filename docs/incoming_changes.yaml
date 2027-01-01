@@ -647,13 +647,15 @@ changes:
   - id: affine-answers-side-tournament
     title: Affine answers side tournament
     summary: >-
-      A new side tournament in three stages: instruction following, maths, then code. Before the start you submit
-      one training script plus your own answers file for each stage. After the start we draw a hidden question pool
-      per stage and remove it from the training data. Round 1 trains on instruction following and round 2 on maths,
-      and the final trains longer on code. Each round's winning model is everyone's start model for the next round.
-      The boss plays every round. Round 2 and the final must also not get worse on held-out questions of the
-      earlier stages, and the final on public benchmarks as well. Payout: 95/5 to 1st and 2nd, and the finalist gets
-      5 more points for each task won against the boss. Draft rules: https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_affine_answers.md
+      A new side tournament in three stages: instruction following, maths, then code. Before the commit deadline you
+      submit a training script and an answers file per stage; after it, a hidden question pool per stage is drawn and
+      removed from the training data. Each round's winner is the next round's start model; the boss plays every round.
+      Round 2's winning model is only carried forward if it does not get worse on held-out instruction-following
+      questions. The first edition has no champion, so its finalist wins; from the second edition the finalist must
+      beat the boss on code and hold its level on held-out questions of the earlier stages and on public benchmarks.
+      Payout: 95% to 1st, 5% to 2nd. From the second edition, a finalist who loses to the boss is 2nd and gets 5
+      percentage points more, out of 1st's share, for each task it won against the boss. Prize size to be announced.
+      Rules (draft): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_affine_answers.md
     why: >-
       Lets miners bring their own data for instruction following, maths and code while the test questions stay
       hidden, builds one model across the stages, and checks that a gain in one stage is not paid for in another.
@@ -661,11 +663,14 @@ changes:
     status: in_progress
     date: 2027-01-18
     miner_action: >-
-      Optional. To enter, make your training script read the round's answers file from ANSWERS_PATH and the stage
-      (if, maths or code) from SIDE_STAGE, and make sure it trains full weights (adapters are refused) without
-      internet. For each stage you answer, set MINER_ANSWERS_SHA256_<STAGE> and MINER_ANSWERS_URL_<STAGE>, check the
-      file with the check_answers tool, and commit early. Every row is graded and kept with its score, right or
-      wrong; pool questions and smuggled content are dropped. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_affine_answers.md
+      Optional. To enter, add affine_answers to MINER_TOURNAMENT_TYPES and restart your miner. Make your training
+      script read the round's answers file from ANSWERS_PATH and the stage (if, maths or code) from SIDE_STAGE, save
+      full weights (adapters cannot win) and need no internet. For each stage you answer, set
+      MINER_ANSWERS_SHA256_<STAGE> and MINER_ANSWERS_URL_<STAGE> (IF, MATHS, CODE), check the file with
+      `python -m ops.tools.side_tournament.check_answers answers.json`, and commit early. Rows with an id from the
+      stage's train file are graded and kept, right or wrong; rows on pool questions, unknown ids, malformed rows and
+      encoded or smuggled rows are dropped. In the first edition 2nd is round 2's runner-up at 5%. Full rules (draft,
+      being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_affine_answers.md
     prs: []
     docs: []
     shipped_on: null
