@@ -205,7 +205,9 @@ def check_question_set(
 _SET_CACHE: dict[tuple, QuestionSetCheck] = {}
 
 
-def question_set_check(stage: stages.Stage | str, questions: Iterable[tuple[str, str]], source_ref: str | None) -> QuestionSetCheck:
+def question_set_check(
+    stage: stages.Stage | str, questions: Iterable[tuple[str, str]], source_ref: str | None
+) -> QuestionSetCheck:
     """check_question_set on the full index, cached per (stage, source_ref): a pinned set is checked once per process."""
     stage = stages.as_stage(stage)
     index = benchmark_index()
@@ -379,7 +381,9 @@ def hold_reason(entry: dict, files: list[dict]) -> str | None:
     return f"{HOLD_PREFIX} {'; '.join(reasons)}" if reasons else None
 
 
-async def apply_benchmark_holds(tournament_id: str, entries: dict[str, dict], files: list[dict], psql_db, discord_url=None) -> dict:
+async def apply_benchmark_holds(
+    tournament_id: str, entries: dict[str, dict], files: list[dict], psql_db, discord_url=None
+) -> dict:
     """Hold (code_review = needs_review) every entry with a heavy benchmark match whose code review passed ('clean'); run
     after the reviews and copy checks, like copy_stage. Returns the holds placed (hotkey -> reason)."""
     import validator.db.sql.side_tournament as side_sql
