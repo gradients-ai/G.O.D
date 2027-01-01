@@ -107,6 +107,10 @@ GRPO_EVAL_SELF_TEST_ROWS = 10
 # gold column fails every row; Affine's question bank has a few answers math-verify cannot read back (about 0.7% of
 # rollouts disagree with Affine's own reward), and one of those among the first rows must not hold every evaluation.
 GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE = 0.5
+# The verifiable maths reward (validator/tasks/rewards/verifiable_math.py) is recognised by the name of the function its
+# source defines, like the math answer reward: a GRPO task graded by it is scored absolutely (grpo_requires_absolute_scoring)
+# and its gold answers are self-tested like the math answer reward's.
+VERIFIABLE_MATH_REWARD_NAME = "verifiable_math_reward"
 # GPUs per GRPO absolute-scoring evaluation, used data parallel: one full engine per GPU (a 9B model fits one H100 with
 # room for the KV cache), the prompts split between them. Generation is decode-bound and the requests are independent,
 # so two engines halve the wall time where tensor parallel would buy far less. Two are what keeps the base model's

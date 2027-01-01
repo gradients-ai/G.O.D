@@ -82,6 +82,7 @@ async def test_boss_round_preference_tasks_draw_from_the_capped_pool(sizes, monk
 async def test_the_affine_grpo_task_is_never_redrawn_under_the_cap(sizes, monkeypatch):
     made = AsyncMock(return_value=SimpleNamespace(task_id="affine"))
     monkeypatch.setattr(task_creator, "create_affine_grpo_task", made)
+    monkeypatch.setattr(task_creator, "get_verifiable_grpo_task_build", AsyncMock(return_value=None))
     task = _task(TaskType.GRPOTASK, 9.0)
     task.model_id = t_cst.AFFINE_GRPO_MODEL_ID
 

@@ -154,3 +154,29 @@ AFFINE_GRPO_SYSTEM_PROMPT = (
     "Solve the math problem. Reason step by step in plain text, then end your response with the final answer "
     "in `\\boxed{}`. Emit exactly one `\\boxed{}` block and nothing after it."
 )
+
+# Verifiable maths GRPO task (create_verifiable_grpo_task): prompts with gold answers that the content service collects
+# from many Hugging Face maths datasets. When set, every task uses this build instead of the latest; a pinned build is not
+# checked for staleness. None uses the latest build.
+VERIFIABLE_GRPO_PINNED_BUILD_ID: int | None = None
+# The kind of build this task is made from: maths only (rows with answer options are dropped by the service).
+VERIFIABLE_GRPO_BUILD_KIND = "maths"
+# Unpinned: a build the service confirmed as its newest (checked_at) within this many hours is fresh. The source datasets
+# change rarely, so an older check is a worker outage, not old data: a stale build is used with an alert up to
+# VERIFIABLE_GRPO_MAX_STALE_DAYS, then refused (round 3 then plays the Affine task).
+VERIFIABLE_GRPO_MAX_CHECK_AGE_HOURS = 24
+VERIFIABLE_GRPO_MAX_STALE_DAYS = 14
+# As AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD and AFFINE_GRPO_PREP_FAILURE_WINDOW_DAYS: a build whose tasks keep failing prep
+# is refused, since a new task from it would be the same task.
+VERIFIABLE_GRPO_MAX_PREP_FAILURES_PER_BUILD = 2
+VERIFIABLE_GRPO_PREP_FAILURE_WINDOW_DAYS = 5
+# The test pool must hold a full test sample, so every task scores the same number of prompts, and the train file enough
+# prompts for a GRPO run; a build under either is broken, not small.
+VERIFIABLE_GRPO_MIN_TEST_PROMPTS = GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+VERIFIABLE_GRPO_MIN_TRAIN_ROWS = 5_000
+# The system message of every prompt: one final answer in one box, the form verifiable_math_reward grades.
+VERIFIABLE_GRPO_SYSTEM_PROMPT = (
+    "Solve the math problem. Reason step by step in plain text, then end your response with the final answer "
+    "in `\\boxed{}`. Emit exactly one `\\boxed{}` block and nothing after it. If the problem asks for several values, "
+    "put all of them in that one box, separated by commas."
+)

@@ -22,6 +22,8 @@ from core.models.task_models import TaskType
 from validator.db.database import PSQLDB
 from validator.db.sql.affine_grpo import get_affine_grpo_task_build
 from validator.db.sql.affine_grpo import record_affine_grpo_task_build
+from validator.db.sql.verifiable_grpo import get_verifiable_grpo_task_build
+from validator.db.sql.verifiable_grpo import record_verifiable_grpo_task_build
 from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.models import AnyQuantRawTask
 from validator.tasks.models import AnyTypeRawTask
@@ -2990,10 +2992,16 @@ async def copy_task_for_benchmark(
 
         copied_task = await add_task(copied_task, psql_db)
 
-        # An Affine GRPO task's prep fetches its build again by the recorded build id: the copy needs that record too.
+        # An Affine or verifiable GRPO task's prep fetches its build again by the recorded build id: the copy needs that
+        # record too.
         build = await get_affine_grpo_task_build(original_task.task_id, psql_db)
         if build is not None:
             await record_affine_grpo_task_build(build.model_copy(update={"task_id": copied_task.task_id}), psql_db)
+        verifiable_build = await get_verifiable_grpo_task_build(original_task.task_id, psql_db)
+        if verifiable_build is not None:
+            await record_verifiable_grpo_task_build(
+                verifiable_build.model_copy(update={"task_id": copied_task.task_id}), psql_db
+            )
 
         logger.info(f"Created benchmark task copy {copied_task.task_id} from original {original_task.task_id}")
         return copied_task

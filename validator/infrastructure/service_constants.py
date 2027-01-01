@@ -42,6 +42,9 @@ GET_CONTINUOUS_SFT_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/continuous-sft-data"
 # Latest Affine GRPO build: train and test files (rollouts, SFT traces, gold answers) at fresh presigned URLs per call.
 # Optional `build_id` query param re-reads a specific build.
 GET_AFFINE_GRPO_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/affine-grpo-data"
+# Latest verifiable maths GRPO build: train and test files of prompts with gold answers from many Hugging Face maths datasets,
+# at fresh presigned URLs per call. Optional `build_id` query param re-reads a specific build.
+GET_VERIFIABLE_GRPO_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/verifiable-grpo-data"
 
 GET_ALL_MODELS_ID = "model_id"
 

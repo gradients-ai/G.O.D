@@ -1,5 +1,6 @@
 import hashlib
 import math
+import re
 from datetime import datetime
 from datetime import timezone
 from enum import Enum
@@ -32,6 +33,7 @@ from core.models.reward_models import RewardFunction
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
+from validator.evaluation.constants import VERIFIABLE_MATH_REWARD_NAME
 from validator.scoring.constants import QUANT_BAR_CAP
 from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_NATS_CAP_MULTIPLE
@@ -150,23 +152,38 @@ class GrpoRawTask(RawTask):
         return self
 
 
+_VERIFIABLE_MATH_REWARD_DEF = re.compile(rf"^def {VERIFIABLE_MATH_REWARD_NAME}\(", re.MULTILINE)
+
+
+def grades_verifiable_math(reward_functions: list[RewardFunction] | None) -> bool:
+    """Whether one of the reward functions is the verifiable maths reward (the verifiable maths GRPO task's)."""
+    return any(_VERIFIABLE_MATH_REWARD_DEF.search(function.reward_func) for function in reward_functions or [])
+
+
 def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
     """Whether a GRPO task can only be scored per model (evaluators/grpo_absolute.py), never by the within-batch evaluator.
 
-    True for a task whose train file carries rollouts or reference traces (the Affine GRPO task): it is built for the
-    per-model evaluator's image and settings, and cross-repo normalisation on the text image would score it wrongly.
-    Every GRPO dispatch entry point routes such a task to the absolute path whatever its caller asked for, and the
-    within-batch functions refuse it.
+    True for a task whose train file carries rollouts or reference traces (the Affine GRPO task), and for a task graded by
+    the verifiable maths reward (the verifiable maths GRPO task, played in round 3 in the Affine task's place): both are
+    built for the per-model evaluator's image and settings, and cross-repo normalisation on the text image would score
+    them wrongly. Every GRPO dispatch entry point routes such a task to the absolute path whatever its caller asked for,
+    and the within-batch functions refuse it.
     """
-    return bool(dataset_type.field_rollouts or dataset_type.field_sft)
+    return bool(dataset_type.field_rollouts or dataset_type.field_sft) or grades_verifiable_math(dataset_type.reward_functions)
 
 
 def is_absolutely_scored_grpo(task: RawTask) -> bool:
     """Whether a task is a GRPO task scored per model (grpo_requires_absolute_scoring): its score is the mean reward in
     [0, 1] and it stores a per-prompt vector with an eval-set fingerprint for every model."""
     return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
-        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
+        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft, reward_functions=task.reward_functions)
     )
+
+
+def is_verifiable_grpo_task(task: RawTask) -> bool:
+    """Whether a task is the verifiable maths GRPO task: a GRPO task graded by the verifiable maths reward. Its build record
+    (verifiable_grpo_task_builds) is what prep fetches; this needs no database."""
+    return isinstance(task, GrpoRawTask) and grades_verifiable_math(task.reward_functions)
 
 
 def evaluation_errors_are_never_the_miners(task: RawTask) -> bool:
@@ -186,7 +203,7 @@ def refuse_within_batch_grpo(dataset_type: GrpoDatasetType) -> None:
     """Raise when the within-batch GRPO evaluator is handed a task that requires absolute scoring."""
     if grpo_requires_absolute_scoring(dataset_type):
         raise ValueError(
-            "This GRPO task has rollout or SFT columns and requires absolute scoring "
+            "This GRPO task has rollout or SFT columns or the verifiable maths reward and requires absolute scoring "
             "(evaluators/grpo_absolute.py on the GRPO evaluator image); the within-batch evaluator refuses it"
         )
 
@@ -339,6 +356,60 @@ class AffineGrpoBuild(BaseModel):
 class AffineGrpoTaskBuild(BaseModel):
     """The Affine GRPO build one task was created from, and whether it was stale (checked over
     AFFINE_GRPO_MAX_CHECK_AGE_HOURS before creation). Recorded once per task; the urls are not kept."""
+
+    task_id: UUID
+    build_id: int
+    ds: str
+    built_at: datetime
+    checked_at: datetime
+    check_age_hours: float = Field(ge=0, description="Hours from checked_at to the task's creation")
+    stale: bool
+
+
+class VerifiableGrpoBuildReport(BaseModel):
+    """The content service's report on one verifiable maths GRPO build. Task creation checks the row counts against floors;
+    the rest is logged. Fields the service adds later are ignored, not refused."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    train_rows: int = Field(ge=0, description="Prompts in the train file")
+    test_rows: int = Field(ge=0, description="Prompts in the test file: the pool each task's test sample is drawn from")
+    datasets: list[str] | dict[str, int] | int | None = Field(
+        default=None, description="The source datasets, as the service reports them"
+    )
+    rows_dropped_by_reason: dict[str, int] = Field(default_factory=dict)
+
+
+class VerifiableGrpoBuild(BaseModel):
+    """One verifiable maths GRPO build as GET_VERIFIABLE_GRPO_DATA_ENDPOINT returns it. Rows of both files are
+    {prompt, answer (a string, or a list of parts), source, row_id}.
+
+    The two urls are presigned and are kept out of the model's repr, so they never reach a log line by accident.
+    """
+
+    build_id: int
+    built_at: datetime
+    checked_at: datetime = Field(description="When the service's worker last confirmed this is its newest build")
+    ds: str = Field(description="Label for the task's ds field, e.g. verifiable-math:build12; never a url")
+    kind: str = Field(description="The kind of rows: maths")
+    n_datasets: int = Field(ge=0)
+    train_s3_url: str = Field(min_length=1, repr=False)
+    test_s3_url: str = Field(min_length=1, repr=False)
+    train_sha256: str
+    test_sha256: str
+    report: VerifiableGrpoBuildReport
+
+    @field_validator("ds")
+    @classmethod
+    def ds_is_a_label(cls, v: str) -> str:
+        if not v or "://" in v:
+            raise ValueError("ds must be a non-empty label, not a url")
+        return v
+
+
+class VerifiableGrpoTaskBuild(BaseModel):
+    """The verifiable maths GRPO build one task was created from, and whether it was stale (checked over
+    VERIFIABLE_GRPO_MAX_CHECK_AGE_HOURS before creation). Recorded once per task; the urls are not kept."""
 
     task_id: UUID
     build_id: int

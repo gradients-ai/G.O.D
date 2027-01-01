@@ -20,6 +20,7 @@ Tests for `validator/evaluation`: evaluators, the compression scorer, remote bac
 | `test_eval_progress.py` | The progress and model line formats, `EvalProgress` rate limiting and ETA, and the Trainer progress callback's total and running loss. |
 | `test_grpo_absolute_dispatch.py` | GRPO dispatch with and without absolute scoring, on Basilica, Runpod and local Docker. |
 | `test_grpo_absolute_scoring.py` | GRPO absolute scoring with generation mocked: samples, score, vector, report and failures. |
+| `test_grpo_verifiable_gold_self_test.py` | The gold self-test for the verifiable maths reward, string and list golds. |
 | `test_grpo_fingerprint.py` | What the GRPO eval-set fingerprint changes with. |
 | `test_grpo_generation.py` | Prompt rendering, seeds, test rows and sample grouping. |
 | `test_grpo_image_imports.py` | The GRPO scorer imports without torch or vLLM. |

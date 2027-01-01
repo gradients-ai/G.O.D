@@ -9,6 +9,7 @@ import stat
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Callable
 from collections.abc import Mapping
 from math import ceil
 from pathlib import Path
@@ -49,6 +50,8 @@ from validator.tasks.datasets.fetch import DataFetchError
 from validator.tasks.datasets.fetch import fetch_s3_file
 from validator.tasks.datasets.fetch import is_transient_hub_error
 from validator.tasks.datasets.hub_safety import resolve_code_free_hub_dataset
+from validator.tasks.datasets.verifiable_grpo_data import fresh_verifiable_grpo_task_data
+from validator.tasks.datasets.verifiable_grpo_data import write_verifiable_rows
 from validator.tasks.details import save_json_to_temp_file
 from validator.tasks.details import upload_file_to_minio
 from validator.tasks.models import AnyTextTypeRawTask
@@ -59,6 +62,7 @@ from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import QuantRawTask
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tasks.models import is_verifiable_grpo_task
 
 
 logger = get_logger(__name__)
@@ -154,10 +158,14 @@ def _file_sha256(path: str) -> str:
 
 
 async def load_dataset_from_s3(
-    dataset_url: str, max_file_size_bytes: int = None, expected_sha256: str | None = None
+    dataset_url: str,
+    max_file_size_bytes: int = None,
+    expected_sha256: str | None = None,
+    rewrite_rows: Callable[[str, str], None] | None = None,
 ) -> Dataset | DatasetDict:
     """Load a dataset from S3 storage. With expected_sha256, a downloaded file of another hash is a DataFetchError (a
-    truncated or swapped download), so prep fetches it again instead of failing the task."""
+    truncated or swapped download), so prep fetches it again instead of failing the task. rewrite_rows(source, target)
+    rewrites the checked file before it is loaded (a verifiable maths GRPO build's rows: write_verifiable_rows)."""
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             local_file_path = await fetch_s3_file(dataset_url, save_path=temp_dir)
@@ -169,6 +177,10 @@ async def load_dataset_from_s3(
                 file_size = os.path.getsize(local_file_path)
                 if file_size > max_file_size_bytes:
                     raise ValueError(f"File size {file_size} exceeds max file size {max_file_size_bytes}")
+            if rewrite_rows is not None:
+                rewritten_path = os.path.join(temp_dir, "rewritten_rows.jsonl")
+                await asyncio.to_thread(rewrite_rows, local_file_path, rewritten_path)
+                local_file_path = rewritten_path
 
             dataset = load_dataset("json", data_files=local_file_path, split="train", trust_remote_code=False)
 
@@ -359,10 +371,13 @@ async def download_and_load_dataset(
     file_format: FileFormat,
     max_file_size_bytes: int = cst.MAX_FILE_SIZE_BYTES,
     expected_sha256: str | None = None,
+    rewrite_rows: Callable[[str, str], None] | None = None,
 ) -> Dataset:
-    """expected_sha256 (S3 files only) is the hash the downloaded file must have (load_dataset_from_s3)."""
+    """expected_sha256 and rewrite_rows (S3 files only): see load_dataset_from_s3."""
     if file_format == FileFormat.S3:
-        dataset = await load_dataset_from_s3(dataset_name, max_file_size_bytes, expected_sha256=expected_sha256)
+        dataset = await load_dataset_from_s3(
+            dataset_name, max_file_size_bytes, expected_sha256=expected_sha256, rewrite_rows=rewrite_rows
+        )
     else:
         try:
             revision = resolve_code_free_hub_dataset(dataset_name)
@@ -948,28 +963,35 @@ async def prepare_text_task(
             train_ds = train_ds.remove_columns([ROW_HASH_COLUMN])
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
     else:
-        # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
-        affine_data = (
-            await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
-            if _is_given_rollout_split(task) and keypair is not None and psql_db is not None
-            else None
-        )
-        if affine_data is not None:
-            task.training_data, task.test_data = affine_data.train_url, affine_data.test_url
+        # An Affine or verifiable GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with
+        # its hashes.
+        build_data = None
+        if keypair is not None and psql_db is not None:
+            if _is_given_rollout_split(task):
+                build_data = await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
+            elif _is_given_verifiable_split(task):
+                build_data = await fresh_verifiable_grpo_task_data(task.task_id, keypair, psql_db)
+        if build_data is not None:
+            task.training_data, task.test_data = build_data.train_url, build_data.test_url
+        # A verifiable build's rows are rewritten before loading (write_verifiable_rows); passed only then, so every other
+        # task's download is called as before.
+        rewrite = {"rewrite_rows": write_verifiable_rows} if _is_given_verifiable_split(task) else {}
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
             train_ds = await download_and_load_dataset(
                 task.training_data,
                 task.file_format,
-                expected_sha256=affine_data.train_sha256 if affine_data is not None else None,
+                expected_sha256=build_data.train_sha256 if build_data is not None else None,
+                **rewrite,
             )
             train_ds = select_continuous_rows(task, train_ds)
             test_ds = await download_and_load_dataset(
                 task.test_data,
                 task.file_format,
-                expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
+                expected_sha256=build_data.test_sha256 if build_data is not None else None,
+                **rewrite,
             )
-            if _is_given_rollout_split(task):
+            if _is_given_build_split(task):
                 test_ds = sample_rollout_test_rows(task, test_ds)
             if carve:  # hashed on the raw rows, before standardisation, like the self-split path
                 train_ds = with_row_hashes(train_ds)
@@ -998,7 +1020,7 @@ async def prepare_text_task(
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
 
     total_size = len(train_ds) + len(test_ds)
-    check_ds_num_rows(total_size, minimum=1 if _is_given_rollout_split(task) else cst.MINIMUM_DATASET_ROWS)
+    check_ds_num_rows(total_size, minimum=1 if _is_given_build_split(task) else cst.MINIMUM_DATASET_ROWS)
     await reject_near_duplicate_dataset(task, train_ds)
 
     columns_to_sample = pick_columns_to_sample(task, train_ds)
@@ -1125,12 +1147,12 @@ async def _check_file_size(file_size: int, file_type: str) -> None:
 
 
 def sample_rollout_test_rows(task: GrpoRawTask, test_ds: Dataset) -> Dataset:
-    """The task's test set drawn from a given rollout split's pool of eligible test prompts: GRPO_ROLLOUT_TEST_SAMPLE_ROWS
+    """The task's test set drawn from a given build split's pool of eligible test prompts: GRPO_ROLLOUT_TEST_SAMPLE_ROWS
     rows (all of them when the pool is no larger), in the file's order, seeded by the task id. The id is a random uuid
     assigned when the task is stored, so the sample is fixed for the task (a re-run of prep keeps it) and cannot be
     known before the task exists."""
     if task.task_id is None:
-        raise ValueError("A GRPO task with a given rollout split needs its task id to draw its test set")
+        raise ValueError("A GRPO task with a given build split needs its task id to draw its test set")
     if len(test_ds) <= cst.GRPO_ROLLOUT_TEST_SAMPLE_ROWS:
         return test_ds
     seed = f"{cst.GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL}:{task.task_id}"
@@ -1142,6 +1164,17 @@ def sample_rollout_test_rows(task: GrpoRawTask, test_ds: Dataset) -> Dataset:
 def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
     """A GRPO task with its own test file and a rollout column: its row count is the build's, not a dataset to reject."""
     return isinstance(task, GrpoRawTask) and bool(task.test_data) and bool(task.field_rollouts)
+
+
+def _is_given_verifiable_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
+    """The verifiable maths GRPO task with its own test file: a content service build of prompts with gold answers."""
+    return is_verifiable_grpo_task(task) and bool(task.test_data)
+
+
+def _is_given_build_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
+    """A GRPO task given a content service build (Affine or verifiable): its test file is a pool prep samples from, and its
+    row count is the build's, not a dataset to reject."""
+    return _is_given_rollout_split(task) or _is_given_verifiable_split(task)
 
 
 def check_ds_num_rows(num_rows: int, minimum: int = cst.MINIMUM_DATASET_ROWS) -> int:
