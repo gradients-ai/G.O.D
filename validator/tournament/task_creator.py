@@ -25,6 +25,8 @@ from validator.db.sql import submissions_and_scoring as submissions_and_scoring_
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournament_seeds as seeds_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.db.sql.continuous_sft import count_round_chunk_prep_failures
+from validator.db.sql.continuous_sft import get_continuous_sft_task_chunk
 from validator.db.sql.continuous_sft import warn_orphaned_continuous_sft_state
 from validator.db.sql.tournaments import add_tournament_tasks
 from validator.db.sql.tournaments import get_tournament_rounds
@@ -32,6 +34,7 @@ from validator.db.sql.tournaments import get_tournament_tasks
 from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.datasets.classification_data import ClassificationChunkGone
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_shapes import filter_quant_compatible
@@ -313,51 +316,105 @@ async def draw_classification_fallback_task(config: Config) -> RawTask:
     )
 
 
-# Process-local: when each holding round 3 last alerted, so the hold alert repeats every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS.
+# Process-local: when each holding round 3 last alerted, so the hold alert repeats every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS,
+# and when this process first saw it fail, so the fallback needs the hold to have been watched
+# (CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS) and not only the round's age: after the process was down past the round's
+# CLASSIFICATION_HOLD_MAX_HOURS, one transient failure on restart does not skip the week's chunk.
 _CLASSIFICATION_HOLD_LAST_ALERTED: dict[str, datetime] = {}
+_CLASSIFICATION_HOLD_FIRST_SEEN: dict[str, datetime] = {}
 
 
-async def create_text_round_classification_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
+async def _alert_classification_hold(round_id: str, message: str, config: Config) -> None:
+    """Send a holding round 3's alert, at most every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS."""
+    now = datetime.now(timezone.utc)
+    last = _CLASSIFICATION_HOLD_LAST_ALERTED.get(round_id)
+    if last is None or now - last >= timedelta(hours=cls_cst.CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS):
+        if await send_classification_alert(message, config):
+            _CLASSIFICATION_HOLD_LAST_ALERTED[round_id] = now
+
+
+def _clear_classification_hold(round_id: str) -> None:
+    _CLASSIFICATION_HOLD_LAST_ALERTED.pop(round_id, None)
+    _CLASSIFICATION_HOLD_FIRST_SEEN.pop(round_id, None)
+
+
+async def play_classification_fallback(tournament_id: str, round_id: str, why: str, config: Config) -> RawTask:
+    """Draw round 3's fallback instruct task (draw_classification_fallback_task) and alert that the round plays it. When the
+    draw itself fails (the fallback needs the same content service) the round keeps holding: the error is raised and the
+    alert repeats at the hold interval."""
+    lineage, _ = cls_cst.round_three_lineage()
+    try:
+        task = await draw_classification_fallback_task(config)
+    except Exception as e:
+        reason = redact_url_queries(str(e) or type(e).__name__)
+        message = (
+            f"Tournament {tournament_id}: round {round_id} should play its FALLBACK instruct task ({why}) but could not "
+            f"draw it ({reason}); it is HOLDING and retries every cycle."
+        )
+        logger.error(message)
+        await _alert_classification_hold(round_id, message, config)
+        raise RuntimeError(f"Round {round_id}: the fallback task cannot be created yet ({reason})") from None
+    message = (
+        f"Tournament {tournament_id}: round {round_id} {why}. It plays the FALLBACK instruct task {task.task_id} "
+        f"({task.model_id}) instead; the boss trains it with the round and lineage {lineage} does not advance."
+    )
+    logger.error(message)
+    await send_classification_alert(message, config)
+    _clear_classification_hold(round_id)
+    return task
+
+
+async def create_text_round_classification_task(
+    tournament_id: str, round_id: str, config: Config, replacing: RawTask | None = None
+) -> RawTask:
     """Round 3's task: the classification lineage's task on its next chunk (create_classification_task).
 
     When creation raises (the content service cannot be reached, has no such chunk, serves one under its floors or checked
     against another tokenizer, or the task cannot be stored) the round holds: the error is raised, so it stays PENDING and
     the next cycle tries again, with a Discord alert at most every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS. Once the round
-    has held for CLASSIFICATION_HOLD_MAX_HOURS since it was created it plays the fallback instruct task instead
-    (draw_classification_fallback_task), and the lineage's cursor does not move. Errors are redacted: the chunk's urls are
-    presigned.
+    is CLASSIFICATION_HOLD_MAX_HOURS old and this process has seen it hold for CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS, it
+    plays the fallback instruct task instead (play_classification_fallback), and the lineage's cursor does not move.
+
+    replacing: the classification task that failed prep, when this is its replacement (same chunk: the cursor moves only at
+    tournament completion). The round plays the fallback at once when CLASSIFICATION_MAX_PREP_FAILURES tasks on that chunk
+    already failed prep this round, or when the chunk is now gone (404/410), so a bad chunk never loops and the round never
+    sits on a failed task. Errors are redacted: the chunk's urls are presigned.
     """
     lineage, seed_model = cls_cst.round_three_lineage()
+    if replacing is not None:
+        record = await get_continuous_sft_task_chunk(replacing.task_id, config.psql_db)
+        if record is not None:
+            failures = await count_round_chunk_prep_failures(record.lineage, record.train_index, round_id, config.psql_db)
+            if failures >= cls_cst.CLASSIFICATION_MAX_PREP_FAILURES:
+                why = f"had {failures} classification tasks on chunk {record.train_index} of {record.lineage} fail prep"
+                return await play_classification_fallback(tournament_id, round_id, why, config)
     try:
         task = await create_classification_task(config, lineage, seed_model)
     except Exception as e:
-        created_at = await tournament_sql.get_round_created_at(round_id, config.psql_db)
-        now = datetime.now(timezone.utc)
-        held_hours = (now - created_at).total_seconds() / 3600 if created_at is not None else 0.0
         reason = redact_url_queries(str(e) or type(e).__name__)
-        if held_hours >= cls_cst.CLASSIFICATION_HOLD_MAX_HOURS:
-            task = await draw_classification_fallback_task(config)
-            message = (
-                f"Tournament {tournament_id}: round {round_id} could not create its classification task for "
-                f"{held_hours:.1f} h ({reason}). It plays the FALLBACK instruct task {task.task_id} ({task.model_id}) "
-                f"instead; the boss trains it with the round and lineage {lineage} does not advance."
-            )
-            logger.error(message)
-            await send_classification_alert(message, config)
-            _CLASSIFICATION_HOLD_LAST_ALERTED.pop(round_id, None)
-            return task
+        if replacing is not None and isinstance(e, ClassificationChunkGone):
+            why = f"could not replace its classification task {replacing.task_id}: the chunk is gone ({reason})"
+            return await play_classification_fallback(tournament_id, round_id, why, config)
+        now = datetime.now(timezone.utc)
+        first_seen = _CLASSIFICATION_HOLD_FIRST_SEEN.setdefault(round_id, now)
+        created_at = await tournament_sql.get_round_created_at(round_id, config.psql_db)
+        held_hours = (now - created_at).total_seconds() / 3600 if created_at is not None else 0.0
+        observed_hours = (now - first_seen).total_seconds() / 3600
+        if (
+            held_hours >= cls_cst.CLASSIFICATION_HOLD_MAX_HOURS
+            and observed_hours >= cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS
+        ):
+            why = f"could not create its classification task for {held_hours:.1f} h ({reason})"
+            return await play_classification_fallback(tournament_id, round_id, why, config)
         message = (
             f"Tournament {tournament_id}: round {round_id} could not create its classification task ({reason}); it is "
             f"HOLDING ({held_hours:.1f} h of {cls_cst.CLASSIFICATION_HOLD_MAX_HOURS} h) and retries every cycle, then plays "
             f"a fallback instruct task. Check the content service's classification chunks for lineage {lineage}."
         )
         logger.warning(message)
-        last = _CLASSIFICATION_HOLD_LAST_ALERTED.get(round_id)
-        if last is None or now - last >= timedelta(hours=cls_cst.CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS):
-            if await send_classification_alert(message, config):
-                _CLASSIFICATION_HOLD_LAST_ALERTED[round_id] = now
+        await _alert_classification_hold(round_id, message, config)
         raise RuntimeError(f"Round {round_id}: the classification task cannot be created yet ({reason})") from None
-    _CLASSIFICATION_HOLD_LAST_ALERTED.pop(round_id, None)
+    _clear_classification_hold(round_id)
     return task
 
 
@@ -1527,18 +1584,17 @@ async def replace_tournament_task(
             )
             new_task = await create_affine_grpo_task(config)
         elif boss_trains_with_round and cls_cst.is_classification_task(original_task_obj):
-            # The cursor moves only at tournament completion, so this is the same lineage, model and chunk at fresh urls.
-            lineage = cls_cst.classification_lineage_from_ds(original_task_obj.ds)
-            seed_model = cls_cst.CLASSIFICATION_LINEAGES.get(lineage)
-            if seed_model is None:
-                raise ValueError(
-                    f"Cannot replace classification task {original_task_id}: unknown lineage in ds {original_task_obj.ds!r}"
-                )
-            logger.info(f"Replacing the classification task of seeded text round {round_number} on lineage {lineage}")
-            new_task = await create_classification_task(config, lineage, seed_model)
+            # The same chunk at fresh urls (the cursor moves only at tournament completion), else the fallback once the
+            # chunk keeps failing prep or is gone.
+            logger.info(f"Replacing the classification task of seeded text round {round_number}")
+            new_task = await create_text_round_classification_task(
+                tournament_id, round_id, config, replacing=original_task_obj
+            )
         elif boss_trains_with_round:
             logger.info(f"Replacing the fallback instruct task of seeded text round {round_number} with another fallback")
-            new_task = await draw_classification_fallback_task(config)
+            new_task = await play_classification_fallback(
+                tournament_id, round_id, f"replaces its fallback task {original_task_id}, which failed prep", config
+            )
         elif is_seeded_text_round_task:
             logger.info(f"Replacing the task of seeded text round {round_number} with a new task drawn like its seed")
             new_task = await draw_text_round_task(_round_instruct_role(round_number), config)

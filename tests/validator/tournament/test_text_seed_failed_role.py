@@ -252,6 +252,11 @@ class TestAttachedSeedThatFails:
             task_sql, "get_task", AsyncMock(side_effect=lambda task_id, *_a, **_k: world.env.tasks.get(UUID(str(task_id))))
         )
         monkeypatch.setattr(task_sql, "get_expected_repo_name", AsyncMock(side_effect=lambda t, hk, _db: f"orig-{hk}"))
+        # the first prep failure on the round's chunk: under CLASSIFICATION_MAX_PREP_FAILURES, so replaced on the chunk
+        monkeypatch.setattr(task_creator, "get_continuous_sft_task_chunk", AsyncMock(return_value=SimpleNamespace(
+            lineage=cls_cst.round_three_lineage()[0], train_index=0
+        )))
+        monkeypatch.setattr(task_creator, "count_round_chunk_prep_failures", AsyncMock(return_value=1))
 
         completed, reason = await tm.is_tourn_task_completed(world.registry[original.task_id], original, world.env.config)
 

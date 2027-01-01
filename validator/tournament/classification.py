@@ -29,6 +29,15 @@ CLASSIFICATION_CHUNKS_LOW_ALERT = 3
 # Round 3 holds (stays PENDING, retried every cycle) while no chunk can be served, for at most this long from the round's
 # creation; after that it plays one ordinary instruct task instead (the fallback) and the lineage's cursor does not move.
 CLASSIFICATION_HOLD_MAX_HOURS = 6
+# The fallback also needs the running process to have seen the hold for this long, so a round whose age passed the limit
+# while the process was down gets this much retrying before its chunk is skipped.
+CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS = 1
+# Tasks on the round's chunk that may fail prep in one round 3 (the first one and its replacements); at this many the
+# next replacement is the fallback instruct task.
+CLASSIFICATION_MAX_PREP_FAILURES = 2
+# A classification task whose prep cannot fetch its data (content service down, a sha256 mismatch) is held PENDING like
+# any task, but only for this long from its creation; after that its prep fails, and the round replaces it.
+CLASSIFICATION_PREP_FETCH_HOLD_HOURS = 3
 # While it holds, the round alerts Discord at most this often.
 CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS = 6
 # The fallback task's model: drawn from the standard pool in this size band (KL off, no calibration carve, no seed row).

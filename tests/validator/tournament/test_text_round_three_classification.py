@@ -81,7 +81,10 @@ def _chunk_response(index: int) -> dict:
 class Round3:
     """An in-memory round 3: its tournament_tasks rows, the tasks, the seed rows, the lineage state and the chunk service."""
 
-    def __init__(self, monkeypatch, *, train_index: int = 0, round_age_hours: float = 0.0) -> None:
+    def __init__(
+        self, monkeypatch, *, train_index: int = 0, round_age_hours: float = 0.0, observed_hours: float | None = None
+    ) -> None:
+        """observed_hours: how long this process has already seen round 3 hold (None: not yet)."""
         self.mp = monkeypatch
         self.config = SimpleNamespace(keypair=None, psql_db=None, discord_url="https://discord.example/webhook")
         self.registry: list[TournamentTask] = []
@@ -95,6 +98,7 @@ class Round3:
         self.round_created_at = datetime.now(timezone.utc) - timedelta(hours=round_age_hours)
         self.fallback = AsyncMock(side_effect=self._fallback_task)
         self.alerts: list[str] = []
+        self.observed_hours = observed_hours
         self._wire()
 
     def _store(self, task):
@@ -159,6 +163,25 @@ class Round3:
         # the round
         mp.setattr(task_creator.tournament_sql, "get_round_created_at", AsyncMock(side_effect=lambda *_: self.round_created_at))
         mp.setattr(task_creator, "_CLASSIFICATION_HOLD_LAST_ALERTED", {})
+        first_seen = {}
+        if self.observed_hours is not None:
+            first_seen[ROUND_ID] = datetime.now(timezone.utc) - timedelta(hours=self.observed_hours)
+        mp.setattr(task_creator, "_CLASSIFICATION_HOLD_FIRST_SEEN", first_seen)
+
+        async def chunk_of(task_id, _db):
+            return next((record for record in self.records if str(record.task_id) == str(task_id)), None)
+
+        async def prep_failures(lineage, train_index, round_id, _db):
+            assert round_id == ROUND_ID
+            return sum(
+                1
+                for record in self.records
+                if (record.lineage, record.train_index) == (lineage, train_index)
+                and self.tasks[str(record.task_id)].status == TaskStatus.PREP_TASK_FAILURE
+            )
+
+        mp.setattr(task_creator, "get_continuous_sft_task_chunk", chunk_of)
+        mp.setattr(task_creator, "count_round_chunk_prep_failures", prep_failures)
         mp.setattr(task_creator, "draw_classification_fallback_task", self.fallback)
         mp.setattr(task_creator, "add_tournament_tasks", add_tournament_tasks)
         mp.setattr(task_creator, "get_tournament_tasks", tournament_tasks)
@@ -284,7 +307,12 @@ class TestTheHold:
         r3.fallback.assert_not_called()
 
     async def test_after_the_limit_the_fallback_task_is_played_with_the_boss_and_the_cursor_unchanged(self, monkeypatch):
-        r3 = Round3(monkeypatch, train_index=2, round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 0.5)
+        r3 = Round3(
+            monkeypatch,
+            train_index=2,
+            round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 0.5,
+            observed_hours=cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS,
+        )
         r3.chunk_service.side_effect = classification_data.ClassificationChunkGone("gone", 404)
         advance = AsyncMock()
         monkeypatch.setattr(tm, "advance_continuous_sft_state", advance)
@@ -301,6 +329,59 @@ class TestTheHold:
         assert any("FALLBACK" in alert for alert in r3.alerts)
         # and a later pass keeps it
         assert await r3.create() == task_ids and r3.fallback.await_count == 1
+
+    async def test_after_downtime_past_the_limit_one_failure_does_not_skip_the_chunk(self, monkeypatch):
+        # The process was down while the round aged past the limit: its first failure after restart holds.
+        r3 = Round3(monkeypatch, round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 10)
+        r3.chunk_service.side_effect = classification_data.DataFetchError("content service unreachable")
+
+        with pytest.raises(RuntimeError, match="cannot be created yet"):
+            await r3.create()
+        r3.fallback.assert_not_called()
+
+        # a later cycle, the content service back: the week's chunk is played
+        r3.chunk_service.side_effect = lambda *_a, params, **_k: _chunk_response(params["train_index"])
+        await r3.create()
+        assert cls_cst.is_classification_task(r3.round_task())
+        assert task_creator._CLASSIFICATION_HOLD_FIRST_SEEN == {}
+
+    async def test_the_fallback_comes_once_the_hold_was_observed_long_enough(self, monkeypatch):
+        r3 = Round3(
+            monkeypatch,
+            round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 10,
+            observed_hours=cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS - 0.1,
+        )
+        r3.chunk_service.side_effect = classification_data.DataFetchError("content service unreachable")
+        with pytest.raises(RuntimeError):
+            await r3.create()
+        r3.fallback.assert_not_called()
+
+        task_creator._CLASSIFICATION_HOLD_FIRST_SEEN[ROUND_ID] -= timedelta(hours=0.2)
+        await r3.create()
+        r3.fallback.assert_awaited_once()
+
+    async def test_a_failing_fallback_keeps_alerting_at_the_interval(self, monkeypatch):
+        r3 = Round3(
+            monkeypatch,
+            round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 1,
+            observed_hours=cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS,
+        )
+        r3.chunk_service.side_effect = classification_data.DataFetchError("content service unreachable")
+        r3.fallback.side_effect = RuntimeError("no instruct datasets")
+
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="fallback task cannot be created yet"):
+                await r3.create()
+        assert r3.registry == []
+        assert len(r3.alerts) == 1 and "could not draw it" in r3.alerts[0] and "HOLDING" in r3.alerts[0]
+
+        last = task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[ROUND_ID]
+        task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[ROUND_ID] = last - timedelta(
+            hours=cls_cst.CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS
+        )
+        with pytest.raises(RuntimeError):
+            await r3.create()
+        assert len(r3.alerts) == 2
 
     async def test_the_fallback_is_a_small_standard_pool_instruct_task_with_kl_and_carve_off(self, monkeypatch):
         monkeypatch.setattr(task_creator, "_get_text_models", MagicMock(return_value="models"))
@@ -323,6 +404,7 @@ class TestTheReplacement:
         await r3.create()
         await r3.assign_nodes()
         original = r3.round_task()
+        original.status = TaskStatus.PREP_TASK_FAILURE  # the first failure on the chunk: replaced on it
 
         new_id = await task_creator.replace_tournament_task(str(original.task_id), TID, ROUND_ID, GROUP_ID, None, r3.config)
 
@@ -333,8 +415,58 @@ class TestTheReplacement:
         assert sorted(r3.assigned[str(new_id)]) == sorted([*MINERS, EMISSION_BURN_HOTKEY])
         r3.fallback.assert_not_called()
 
+    async def test_a_chunk_that_keeps_failing_prep_ends_in_the_fallback_with_an_alert(self, monkeypatch):
+        r3 = Round3(monkeypatch, train_index=6)
+        await r3.create()
+        first = r3.round_task()
+        first.status = TaskStatus.PREP_TASK_FAILURE
+        second_id = await task_creator.replace_tournament_task(str(first.task_id), TID, ROUND_ID, GROUP_ID, None, r3.config)
+        r3.tasks[str(second_id)].status = TaskStatus.PREP_TASK_FAILURE
+        fetches = r3.chunk_service.await_count
+
+        third_id = await task_creator.replace_tournament_task(str(second_id), TID, ROUND_ID, GROUP_ID, None, r3.config)
+
+        third = r3.round_task()
+        assert str(third.task_id) == str(third_id) and not cls_cst.is_classification_task(third)
+        assert r3.chunk_service.await_count == fetches  # the bad chunk is not fetched again
+        r3.fallback.assert_awaited_once()
+        assert [record.train_index for record in r3.records] == [6, 6] and r3.state.train_index == 6
+        assert any("FALLBACK" in alert and "fail prep" in alert for alert in r3.alerts)
+
+    async def test_a_chunk_gone_at_replacement_plays_the_fallback_at_once(self, monkeypatch):
+        r3 = Round3(monkeypatch)
+        await r3.create()
+        await r3.assign_nodes()
+        original = r3.round_task()
+        original.status = TaskStatus.PREP_TASK_FAILURE
+        r3.chunk_service.side_effect = classification_data.ClassificationChunkGone("chunk 0 is retired", 410)
+
+        new_id = await task_creator.replace_tournament_task(str(original.task_id), TID, ROUND_ID, GROUP_ID, None, r3.config)
+
+        assert not cls_cst.is_classification_task(r3.round_task()) and str(r3.round_task().task_id) == str(new_id)
+        r3.fallback.assert_awaited_once()
+        assert sorted(r3.assigned[str(new_id)]) == sorted([*MINERS, EMISSION_BURN_HOTKEY])
+        assert any("FALLBACK" in alert and "gone" in alert for alert in r3.alerts)
+
+    async def test_a_content_service_error_at_replacement_holds_with_an_alert(self, monkeypatch):
+        r3 = Round3(monkeypatch)
+        await r3.create()
+        original = r3.round_task()
+        original.status = TaskStatus.PREP_TASK_FAILURE
+        r3.chunk_service.side_effect = classification_data.DataFetchError("content service unreachable")
+
+        with pytest.raises(RuntimeError, match="cannot be created yet"):
+            await task_creator.replace_tournament_task(str(original.task_id), TID, ROUND_ID, GROUP_ID, None, r3.config)
+
+        r3.fallback.assert_not_called()
+        assert len(r3.alerts) == 1 and "HOLDING" in r3.alerts[0]
+
     async def test_a_fallback_task_is_replaced_by_another_fallback_with_the_boss(self, monkeypatch):
-        r3 = Round3(monkeypatch, round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 1)
+        r3 = Round3(
+            monkeypatch,
+            round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 1,
+            observed_hours=cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS,
+        )
         r3.chunk_service.side_effect = classification_data.ClassificationChunkGone("gone", 404)
         await r3.create()
         await r3.assign_nodes()
