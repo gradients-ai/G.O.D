@@ -25,7 +25,8 @@ the job file, validator/side_tournament/lium.py bucket_prefix; settings in docs/
     out/DONE           written last, once results.json is complete
     out/FAILED         instead of DONE: why the run stopped (e.g. a weights hash mismatch)
 
-No access keys live here: a gated model's download reads HUGGINGFACE_TOKEN (or HF_TOKEN) from the environment.
+No access keys live here. The validator runs it on the Lium node with no token (public models only); run by hand, a
+gated model's download reads HUGGINGFACE_TOKEN (or HF_TOKEN) from the environment.
 """
 
 import argparse

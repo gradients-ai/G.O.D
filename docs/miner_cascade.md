@@ -339,7 +339,7 @@ The crown benchmarks are generated the same way for every model, with the settin
 | MMLU-Pro | 500 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 
 - A question's score is the mean over its samples. A sample that does not finish in time, or repeats itself in a loop, scores 0.
-- The generation runs on a rented node with vLLM and the public script [`cascade_runner.py`](../ops/tools/benchmarks/cascade_runner.py). It checks the hash of every weight file against the hub at the pinned revision before it generates, and it holds no secret.
+- The generation runs on a rented node with vLLM and the public script [`cascade_runner.py`](../ops/tools/benchmarks/cascade_runner.py). It checks the hash of every weight file against the hub at the pinned revision before it generates, and it holds no secret: the node gets no token, so it downloads only public models. The finalist's model is made public before its run.
 - The validator grades the raw outputs itself, then re-runs a random slice of questions on its usual evaluation pods. If the two disagree beyond a set tolerance, the result is held until a person checks it.
 
 ## What your code receives

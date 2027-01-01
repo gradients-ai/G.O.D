@@ -7,7 +7,8 @@ Flow of one finalist (crown_benchmarks_step, one step per call, state in a side_
      hash of every weight file; the job is also written to the content-service bucket (bucket_prefix).
   2. With LIUM_API_KEY (and the cap CASCADE_LIUM_MAX_USD, and the ssh key CASCADE_LIUM_SSH_KEY) set: run_job_on_lium rents
      the cheapest free secure node whose price over LIUM_RUN_TIMEOUT_S stays within the cap (none: refused, SpendCapExceeded),
-     runs the public runner there and reads back its results file; the node is deleted when done, on a failure and on the
+     runs the public runner there with no secret (no token, no env: ensure_models_public first makes sure every model it
+     downloads is public) and reads back its results file; the node is deleted when done, on a failure and on the
      timeout (try/finally). Without a key (or after LIUM_ATTEMPTS failed rentals) the final parks: status
      AWAITING_BENCHMARKS, until someone runs the runner on the job file and uploads results.json next to it (or calls
      resume_from_bucket with another path).
@@ -321,7 +322,9 @@ LIUM_ATTEMPTS = 2
 RUNNER_REPO_URL = "https://github.com/gradients-ai/G.O.D"
 RUNNER_REF_ENV = "CASCADE_RUNNER_REF"
 NODE_WORK_DIR = "/root/cascade"
-HF_TOKEN_ENV = "HUGGINGFACE_TOKEN"
+# The node gets no secret: no Hugging Face token, no environment of the validator. Every model it downloads (the
+# finalist's, the original model's tokenizer) must be readable anonymously at the pinned revision; a finalist repo of the
+# tournament org (RAYONLABS_HF_USERNAME) is made public from the validator before the rental (ensure_models_public).
 
 # The weight files a job pins by hash (the runner downloads exactly these).
 WEIGHT_FILE_PATTERNS = ("config.json", "generation_config.json", "*.safetensors", "*.safetensors.index.json")
@@ -466,8 +469,7 @@ async def _rent_and_run(
     if setup.exit_code != 0:
         raise LiumError(f"runner setup failed on pod {pod_id}: {setup.stderr[-300:]}")
     await box.put_text(f"{NODE_WORK_DIR}/{JOB_OBJECT}", job.model_dump_json())
-    env = {HF_TOKEN_ENV: os.environ[HF_TOKEN_ENV]} if os.environ.get(HF_TOKEN_ENV) else None
-    await box.run(_runner_script(), timeout_s=job.generation_timeout_s + LIUM_FETCH_TIMEOUT_S, env=env)
+    await box.run(_runner_script(), timeout_s=job.generation_timeout_s + LIUM_FETCH_TIMEOUT_S)  # no env: no secret
     out = f"{NODE_WORK_DIR}/out"
     failed = await box.run(f"cat {out}/{FAILED_FILE} 2>/dev/null || true", timeout_s=60)
     if failed.stdout.strip():
@@ -488,6 +490,7 @@ async def run_job_on_lium(
 ) -> dict:
     """Rent a secure node within the cap, run the public runner on the job there and return its results file. The node is
     deleted in every case: done, failed, or cut at timeout_s (try/finally)."""
+    await ensure_models_public(job)  # before anything is rented: the node downloads with no token
     client = client or LiumClient(cfg.api_key)
     pod_holder: list[str] = []
     try:
@@ -499,6 +502,59 @@ async def run_job_on_lium(
     finally:
         for pod_id in pod_holder:
             await delete_pod(client, pod_id)
+
+
+# --- Public models only on the node ------------------------------------------------------------------------------------
+
+
+class ModelNotPublic(LiumError):
+    """A model the node would download is not readable without a token: nothing is rented."""
+
+
+def _is_public(repo: str, revision: str | None) -> bool:
+    """The repo is readable anonymously (token=False: no token of this process is sent) at the revision."""
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import GatedRepoError
+    from huggingface_hub.errors import RepositoryNotFoundError
+    from huggingface_hub.errors import RevisionNotFoundError
+
+    try:
+        info = HfApi(token=False).model_info(repo, revision=revision)
+    except (RepositoryNotFoundError, GatedRepoError, RevisionNotFoundError):
+        return False
+    return not getattr(info, "private", False) and not getattr(info, "gated", False)
+
+
+def _make_public(repo: str) -> None:
+    """Make a tournament org repo public, on the validator with its own token (the token never leaves this process)."""
+    from huggingface_hub import HfApi
+
+    from core.constants.credentials import HUGGINGFACE_TOKEN
+
+    HfApi(token=HUGGINGFACE_TOKEN).update_repo_settings(repo, private=False)
+
+
+# Tests replace them: (repo, revision) -> readable without a token; repo -> made public.
+IS_PUBLIC: Callable[[str, str | None], bool] = _is_public
+MAKE_PUBLIC: Callable[[str], None] = _make_public
+
+
+async def ensure_models_public(job: CrownJob) -> None:
+    """Every model the node downloads is public: the finalist at its pinned revision (a private repo of the tournament org
+    is made public here first: it is published before its benchmark) and the original model (its tokenizer). Anything
+    else not public raises ModelNotPublic: the node never gets a token to read it."""
+    from core.constants.credentials import RAYONLABS_HF_USERNAME
+
+    wanted = [(model.repo, model.revision) for model in job.models] + [(job.original_model, None)]
+    for repo, revision in wanted:
+        if await asyncio.to_thread(IS_PUBLIC, repo, revision):
+            continue
+        if repo.split("/", 1)[0] != RAYONLABS_HF_USERNAME or revision is None:
+            raise ModelNotPublic(f"{repo} is not public: the Lium node downloads with no token")
+        logger.info(f"Crown benchmarks: making {repo} public before its benchmark run")
+        await asyncio.to_thread(MAKE_PUBLIC, repo)
+        if not await asyncio.to_thread(IS_PUBLIC, repo, revision):
+            raise ModelNotPublic(f"{repo} is still not public after it was made public")
 
 
 # --- The content-service bucket ------------------------------------------------------------------------------------------

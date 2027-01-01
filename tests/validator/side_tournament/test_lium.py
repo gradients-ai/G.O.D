@@ -81,12 +81,22 @@ def _client(executors, calls):
     return lium.LiumClient("k", transport=httpx.MockTransport(handler))
 
 
+@pytest.fixture(autouse=True)
+def public_models(monkeypatch):
+    """Every model is public unless a test says otherwise (ensure_models_public runs before any rental)."""
+    made_public = []
+    monkeypatch.setattr(lium, "IS_PUBLIC", lambda repo, revision: True)
+    monkeypatch.setattr(lium, "MAKE_PUBLIC", made_public.append)
+    return made_public
+
+
 class FakeBox:
     def __init__(self, results: dict, fail: bool = False, hang: bool = False):
-        self.results, self.fail, self.hang, self.scripts = results, fail, hang, []
+        self.results, self.fail, self.hang, self.scripts, self.envs, self.files = results, fail, hang, [], [], {}
 
     async def run(self, script, timeout_s=0, env=None):
         self.scripts.append(script)
+        self.envs.append(env)
         if self.hang and "cascade_runner" in script:
             await asyncio.sleep(3600)
         if "2>/dev/null" in script and "FAILED" in script:
@@ -97,6 +107,7 @@ class FakeBox:
 
     async def put_text(self, path, text):
         self.scripts.append(f"put {path}")
+        self.files[path] = text
 
 
 def _cfg(tmp_path) -> lium.LiumConfig:
@@ -172,6 +183,60 @@ async def test_nothing_deleted_when_nothing_was_rented(tmp_path):
     with pytest.raises(lium.SpendCapExceeded):
         await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}), timeout_s=3600, poll_s=0)
     assert not [c for c in calls if c[0] == "DELETE"]
+
+
+SECRETS = {
+    "HUGGINGFACE_TOKEN": "hf_validator_secret_token",
+    "HF_TOKEN": "hf_other_secret_token",
+    "LIUM_API_KEY": "lium_secret_key",
+    "WANDB_API_KEY": "wandb_secret",
+    "LLM_API_KEY": "llm_secret",
+    "S3_SECRET_KEY": "s3_secret",
+    "DATABASE_URL": "postgres://secret@db",
+}
+
+
+async def test_no_env_secret_reaches_the_node(tmp_path, monkeypatch):
+    """Nothing sent to the rented node (scripts, exported env, uploaded files) holds a secret of the validator's env."""
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    box = FakeBox(results)
+    await lium.run_job_on_lium(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), lambda *a: box, timeout_s=3600, poll_s=0)
+    assert any("cascade_runner" in script for script in box.scripts)
+    assert all(not env for env in box.envs)
+    sent = "\n".join(box.scripts + list(box.files.values()))
+    for value in SECRETS.values():
+        assert value not in sent
+
+
+async def test_a_private_org_model_is_made_public_before_the_rental(tmp_path, monkeypatch, public_models):
+    from core.constants.credentials import RAYONLABS_HF_USERNAME
+
+    public = set()
+    monkeypatch.setattr(lium, "IS_PUBLIC", lambda repo, revision: repo in public or repo == "org/base")
+    monkeypatch.setattr(lium, "MAKE_PUBLIC", lambda repo: (public_models.append(repo), public.add(repo)))
+    job = _job()
+    repo = f"{RAYONLABS_HF_USERNAME}/finalist"
+    job = job.model_copy(update={"models": [job.models[0].model_copy(update={"repo": repo})]})
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    await lium.run_job_on_lium(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), lambda *a: FakeBox(results), 3600, 0)
+    assert public_models == [repo]
+
+
+async def test_a_private_model_outside_the_org_rents_nothing(tmp_path, monkeypatch, public_models):
+    calls = []
+    monkeypatch.setattr(lium, "IS_PUBLIC", lambda repo, revision: repo != "org/fin")
+    with pytest.raises(lium.ModelNotPublic, match="org/fin is not public"):
+        await lium.run_job_on_lium(_job(), _cfg(tmp_path), _client([_executor("e", 1.0)], calls), lambda *a: FakeBox({}), 3600, 0)
+    assert not calls and not public_models
+
+
+def test_lium_sends_no_token():
+    text = Path(lium.__file__).read_text()
+    assert "env=" not in text.split("async def _rent_and_run", 1)[1].split("async def run_job_on_lium", 1)[0]
+    assert "HF_TOKEN_ENV" not in text
 
 
 def test_parse_results_checks_the_job():
