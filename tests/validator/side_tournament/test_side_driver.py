@@ -208,9 +208,7 @@ def world(monkeypatch):
         )  # fmt: skip
 
     async def mark_scanned(tid, hotkey, stage, dropped_scan, db, benchmark_scan=None):
-        return file_update(
-            hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan, benchmark_scan=benchmark_scan
-        )
+        return file_update(hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan, benchmark_scan=benchmark_scan)
 
     async def record_copy_check(tid, stage, results, holds, db):
         w.calls.append(f"copy_check:{stage}")
@@ -1427,3 +1425,69 @@ async def test_maths_rollouts_come_from_the_stage_train_file(monkeypatch):
     assert chunks == [{"t1": ["out 1 a", "out 1 b"]}, {"t3": ["out 3 a", "out 3 b"]}]
     with pytest.raises(ValueError, match="side-maths:v0"):  # the maths pool was drawn from another set
         await driver.load_rollout_chunks(None, "side-maths:v0", {"t1"})
+
+
+# --- Crown benchmark contamination (contamination.py) ---------------------------------------------------------------------
+
+BENCH_ITEM = (
+    "Which of the following best explains why the quarterly yield of the fictional Zanthor bond rose sharply after "
+    "the central bank of Veltria lowered its overnight lending rate? Options: A B C D E F G H I J"
+)
+
+
+def _bench(monkeypatch, **pools):
+    from ops.tools.benchmarks.common import BenchmarkItem
+    from validator.side_tournament import contamination
+
+    loaders = {
+        name: (lambda texts=texts: [BenchmarkItem(id=f"b{n}", prompt=t) for n, t in enumerate(texts)])
+        for name, texts in pools.items()
+    }
+    monkeypatch.setattr(contamination, "LOADERS", loaders)
+    return contamination
+
+
+async def test_scan_drops_rows_matching_a_crown_benchmark_and_holds_a_heavy_entry(world, monkeypatch):
+    contamination = _bench(monkeypatch, mmlu_pro=[BENCH_ITEM])
+    monkeypatch.setattr(contamination, "HOLD_MIN_ROWS", 2)
+
+    async def hold(tid, hotkey, reason, db):  # the same condition as the real UPDATE
+        if world.submissions[hotkey]["code_review"] != "clean":
+            return False
+        world.submissions[hotkey].update(code_review="needs_review", code_review_reason=reason)
+        return True
+
+    monkeypatch.setattr(side_sql, "hold_clean_side_submission", hold)
+    world.add(A)
+    world.add(B)
+    assert await step(world) == "pool"
+    pool_ids = {r["question_id"] for r in world.pool if r["stage"] == "maths"}
+    kept = [c.id for c in QUESTIONS["maths"] if c.id not in pool_ids]
+    for hotkey, copies in ((A, 2), (B, 1)):
+        answers = [{"id": kept[n], "completion": f"Recall: {BENCH_ITEM} So B."} for n in range(copies)]
+        answers.append({"id": kept[5], "completion": "an honest row"})
+        world.objects[reveal.raw_object_key(TID, hotkey, "maths")] = json.dumps(answers).encode()
+    await step(world)
+    for hotkey, copies in ((A, 2), (B, 1)):
+        row = world.files[(hotkey, "maths")]
+        assert row["rows_dropped_scan"] == copies
+        assert row["benchmark_scan"]["rows_matched"] == copies and row["benchmark_scan"]["benchmarks"] == {"mmlu_pro": copies}
+        final = json.loads(world.objects[reveal.cleaned_object_key(TID, hotkey, "maths")])
+        assert [r["id"] for r in final] == [kept[5]]
+    assert world.submissions[A]["code_review"] == "needs_review"
+    assert world.submissions[A]["code_review_reason"].startswith("benchmark scan: 2 answers rows match")
+    assert world.submissions[B]["code_review"] == "clean"  # one matched row: dropped, not held
+
+
+async def test_the_maths_and_if_pools_never_draw_a_question_overlapping_a_crown_benchmark(monkeypatch):
+    _bench(
+        monkeypatch,
+        mmlu_pro=[BENCH_ITEM],
+        lcb=["Count the indices i of a string S of length N such that the substring at i reads the same both ways"],
+    )
+    train = [_maths_row("t1", "1"), {"prompt": f"Solve: {BENCH_ITEM}", "extra": json.dumps({"answer": "B", "task_id": "t2"})}]
+    _stage_set(monkeypatch, "maths", train, [_maths_row("e1", "2")])
+    source = await driver.load_stage_source(SimpleNamespace(), "maths")
+    assert source.pool_excluded == {"t2"} and {c.id for c in source.candidates} == {"t1", "t2", "e1"}
+    _stage_set(monkeypatch, "if", [_if_row("i1", "lantern")], [{**_if_row("i2", "orchid"), "prompt": BENCH_ITEM}])
+    assert (await driver.load_stage_source(SimpleNamespace(), "if")).pool_excluded == {"i2"}
