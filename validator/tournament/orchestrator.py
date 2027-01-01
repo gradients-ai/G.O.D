@@ -70,6 +70,9 @@ from validator.infrastructure.service_constants import MODEL_PREP_STATUS_ENDPOIN
 from validator.infrastructure.service_constants import PROXY_TRAINING_IMAGE_ENDPOINT
 from validator.infrastructure.service_constants import TASK_DETAILS_ENDPOINT
 from validator.infrastructure.trainer_auth import trainer_auth_headers
+from validator.scoring.affine_quant_ranking import AFFINE_FREE_QUALIFY_CONFIDENCE
+from validator.scoring.affine_quant_ranking import freeform_policy
+from validator.scoring.affine_quant_ranking import pass_rate
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import QuantSkuReference
 from validator.scoring.tasks import _get_dataset_type
@@ -80,9 +83,9 @@ from validator.tasks.models import Backend
 from validator.tasks.models import ChatRawTask
 from validator.tasks.models import EnvRawTask
 from validator.tasks.models import InstructTextRawTask
-from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import has_published_calibration
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tasks.models import is_affine_quant_task
 from validator.tasks.prep.model import TrainerGpuConflictError
 from validator.tasks.prep.model import dispatch_augmentation_and_stats
 from validator.tasks.quant_input_repo import delete_merged_repo
@@ -1388,6 +1391,9 @@ async def _reference_ready(task: AnyTypeRawTask, hotkey: str, config: Config) ->
     references = await get_quant_sku_references(task.task_id, config.psql_db)
     if not any(stored_hotkey == reference_hotkey for stored_hotkey, _ in references):
         return False
+    if is_affine_quant_task(task):
+        # Scored on graded generations: its calibration rows are prompts, with no reference loss to measure on them.
+        return True
     return await _calibration_reference_ready(task, hotkey, config)
 
 
@@ -1575,11 +1581,34 @@ def quant_target_from_reference(task: AnyQuantRawTask, reference: QuantSkuRefere
     as a formula in loss / reference_loss, so a miner that reads them is scored correctly under either unit. bar_cap / bar
     point at the knee for a penalised task. A task with no curvature has its knee at its cap and the curvature 0. A nats task
     adds penalty_unit and the budget, cap and curvature as set in nats per token.
+
+    An Affine compression task is graded by pass rate (reference.loss = 1 - the bf16 model's pass rate): its target adds
+    reference_pass_rate, and on the free track states its rule as the allowed pass-rate drop and the confidence of the paired
+    test that decides qualification, with the pass-rate line on the reference as an indication (penalty_unit "pass_rate"),
+    and no ratio or nats fields.
     """
+    pass_rate_fields = dict(reference_pass_rate=pass_rate(reference.loss)) if is_affine_quant_task(task) else {}
     if task.task_type != TaskType.QUANTFREEFORMTASK:
-        return QuantTarget(reference_model=reference.model, reference_loss=reference.loss, reference_sku=reference.sku)
-    policy = freeform_penalty_policy(task)
+        return QuantTarget(
+            reference_model=reference.model, reference_loss=reference.loss, reference_sku=reference.sku, **pass_rate_fields
+        )
+    policy = freeform_policy(task)
     loss = reference.loss
+    if policy.unit == QuantPenaltyUnit.PASS_RATE:
+        line = policy.cap_loss(loss)
+        return QuantTarget(
+            reference_model=reference.model,
+            reference_loss=loss,
+            reference_sku=reference.sku,
+            **pass_rate_fields,
+            penalty_unit=policy.unit,
+            allowed_pass_rate_drop=policy.cap,
+            min_pass_rate=pass_rate(line),
+            pass_rate_test_confidence=AFFINE_FREE_QUALIFY_CONFIDENCE,
+            knee_loss=line,
+            cap_loss=line,
+            bar=line,
+        )
     common = dict(
         reference_model=reference.model,
         reference_loss=loss,
@@ -1663,24 +1692,31 @@ async def _quant_target_for(task: AnyQuantRawTask, hotkey: str, config: Config) 
 async def _quant_calibration_for(task: AnyQuantRawTask, hotkey: str, config: Config) -> QuantCalibrationRequest:
     """The calibration rows a quant miner is handed (fixed or freeform), with the reference's bf16 loss on them.
 
+    An Affine compression task (is_affine_quant_task) hands its rows without a reference: it is graded by pass rate, and
+    the pre-pass measures no loss on its calibration rows.
     Raises QuantInputsUnavailable when the task has no published calibration set, when its presigned URL or example count
     is unavailable, or when the reference's losses are not measured on the task's current calibration rows (no record, or
     a record on another example set). The URL is presigned and never logged.
     """
     if not has_published_calibration(task):
         raise QuantInputsUnavailable("the task has no published calibration set")
-    records = await get_quant_calibration_references(task.task_id, config.psql_db)
-    record = records.get(reference_hotkey_for(task, hotkey))
-    if record is None:
-        raise QuantInputsUnavailable("its bf16 reference is not measured on the calibration rows")
-    if record.eval_set_fingerprint != task.calibration_fingerprint:
-        raise QuantInputsUnavailable("its bf16 reference on the calibration rows was measured on another example set")
-    reference = QuantCalibrationReference(
-        model=record.model,
-        loss=record.loss,
-        per_example_losses=[None if math.isnan(loss) else loss for loss in record.per_example_losses],
-        sku=record.sku,
-    )
+    if is_affine_quant_task(task):
+        reference = None
+        n_examples = task.calibration_n_examples  # > 0: has_published_calibration
+    else:
+        records = await get_quant_calibration_references(task.task_id, config.psql_db)
+        record = records.get(reference_hotkey_for(task, hotkey))
+        if record is None:
+            raise QuantInputsUnavailable("its bf16 reference is not measured on the calibration rows")
+        if record.eval_set_fingerprint != task.calibration_fingerprint:
+            raise QuantInputsUnavailable("its bf16 reference on the calibration rows was measured on another example set")
+        reference = QuantCalibrationReference(
+            model=record.model,
+            loss=record.loss,
+            per_example_losses=[None if math.isnan(loss) else loss for loss in record.per_example_losses],
+            sku=record.sku,
+        )
+        n_examples = len(reference.per_example_losses)
     try:
         url = await async_minio_client.get_new_presigned_url(task.calibration_data)
     except Exception as e:
@@ -1691,7 +1727,7 @@ async def _quant_calibration_for(task: AnyQuantRawTask, hotkey: str, config: Con
     return QuantCalibrationRequest(
         examples_url=url,
         eval_set_fingerprint=task.calibration_fingerprint,
-        n_examples=len(reference.per_example_losses),
+        n_examples=n_examples,
         reference=reference,
     )
 
@@ -2577,7 +2613,7 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
 
     Only text tasks (instruct/dpo/grpo) carry dataset stats; env tasks and any
     stats without a dataset are never rejected. Organic tasks, continuous-SFT
-    chunks and absolutely scored GRPO tasks are exempt: we log but let them
+    chunks, absolutely scored GRPO tasks and Affine compression tasks are exempt: we log but let them
     proceed. Instruct tasks are gated too: dropping exact duplicate
     rows before the split does not remove near-duplicates.
     """
@@ -2604,10 +2640,11 @@ def _exceeds_near_duplicate_threshold(task, baseline_stats) -> bool:
         return False
 
     # A fixed build a replacement cannot redraw, scored on its own held-out pool (preparation.reject_near_duplicate_dataset).
-    if is_absolutely_scored_grpo(task):
+    # An Affine compression task trains on the same build and is graded on the same pool.
+    if is_absolutely_scored_grpo(task) or is_affine_quant_task(task):
         logger.warning(
             f"Task {task.task_id} has near_duplicate_rate={rate:.3f} "
-            f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is an absolutely scored GRPO task — allowing through"
+            f">= {cst.MAX_NEAR_DUPLICATE_RATE} but is an absolutely scored GRPO or Affine compression task — allowing through"
         )
         return False
 

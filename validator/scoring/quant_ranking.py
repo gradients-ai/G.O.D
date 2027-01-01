@@ -14,21 +14,35 @@ above it. Entries over the cap rank after every under-cap entry by level, so whe
 closest entry wins rather than the smallest garbage. A cliff policy (knee == cap, no curvature) is a plain
 pass/fail bar. Scored fails (the submission did not load or failed the structural check) rank
 after everything.
+
+An Affine compression task stores eval_loss = 1 - pass rate (evaluators/quant_grade.py), so it ranks here unchanged:
+fixed as above, free under the policy affine_quant_ranking.freeform_policy gives it. Callers take a freeform task's policy
+from affine_quant_ranking.freeform_policy, never from the task's columns directly.
 """
 
 import math
 
+from core.logging import get_logger
 from core.models.quant_models import QuantEvalGpu
 from core.models.quant_models import QuantFreeformPenalty
+from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
+from validator.scoring.affine_quant_ranking import affine_free_qualifies
 from validator.scoring.models import MinerResultsText
 from validator.scoring.models import QuantSkuReference
 from validator.scoring.models import QuantSkuReferences
 
 
+logger = get_logger(__name__)
+
+
 SCORED_FAIL_REASON_PREFIX = "Scored fail: "
 MISSING_BYTE_COUNT_REASON = "missing byte count"
 
+
+# r's denominator floor. Only an Affine compression task's reference (1 - the bf16 model's pass rate) reaches 0, when the
+# model passes every prompt; its rows share one reference, so the floor keeps their order and their relative margins.
+MIN_RATIO_REFERENCE_LOSS = 1e-6
 
 # The freeform task's penalty policy; None re-ranks on each row's persisted passed_bar and freeform_penalty instead.
 QuantFreeformPolicy = QuantFreeformPenalty | None
@@ -58,18 +72,20 @@ def passes_bar(test_loss: float, bar: float) -> bool:
 
 
 def _usable_reference(result: MinerResultsText) -> float:
+    """The row's reference loss: finite and at least 0 (0 only on an Affine task whose bf16 model passes every prompt)."""
     reference_loss = result.reference_loss
-    if reference_loss is None or not math.isfinite(reference_loss) or reference_loss <= 0:
+    if reference_loss is None or not math.isfinite(reference_loss) or reference_loss < 0:
         sku = result.eval_gpu.reference_key if result.eval_gpu else None
         raise QuantReferenceUnavailable(f"Quant result {result.hotkey} has no usable reference on SKU {sku}: {reference_loss}")
     return reference_loss
 
 
 def normalised_loss(result: MinerResultsText) -> float:
-    """test_loss as a multiple of the bf16 reference on the row's own SKU; inf for a non-finite loss."""
+    """test_loss as a multiple of the bf16 reference on the row's own SKU (floored at MIN_RATIO_REFERENCE_LOSS); inf for a
+    non-finite loss."""
     if not math.isfinite(result.test_loss):
         return math.inf
-    return result.test_loss / _usable_reference(result)
+    return result.test_loss / max(_usable_reference(result), MIN_RATIO_REFERENCE_LOSS)
 
 
 def excess_nats(result: MinerResultsText) -> float:
@@ -91,8 +107,29 @@ def row_bar(result: MinerResultsText, policy: QuantFreeformPenalty) -> float:
     return policy.cap_loss(_usable_reference(result))
 
 
+def paired_pass_rate_passed(result: MinerResultsText, policy: QuantFreeformPenalty) -> bool:
+    """A free Affine row's qualification: the paired per-question test against the bf16 reference
+    (affine_quant_ranking.affine_free_qualifies, allowed drop = the policy's cap). A row without both vectors, or with
+    vectors that do not pair, has no reference to be judged against yet: QuantReferenceUnavailable, never the flat line."""
+    _usable_reference(result)
+    entry, reference = result.per_example_losses, result.reference_per_example_losses
+    try:
+        if not entry or not reference:
+            raise ValueError(
+                f"missing per-question losses (entry: {len(entry or [])}, reference: {len(reference or [])})"
+            )
+        return affine_free_qualifies(entry, reference, policy.cap)
+    except ValueError as e:
+        message = f"Free Affine result {result.hotkey} cannot be paired with its bf16 reference: {e}"
+        logger.error(message)
+        raise QuantReferenceUnavailable(message) from e
+
+
 def freeform_passed(result: MinerResultsText, policy: QuantFreeformPolicy) -> bool:
-    """Under-cap status from the row's own bar, or from the persisted passed_bar when re-ranking without a policy."""
+    """Under-cap status from the row's own bar (the paired test on a pass-rate task), or from the persisted passed_bar
+    when re-ranking without a policy."""
+    if policy is not None and policy.unit == QuantPenaltyUnit.PASS_RATE:
+        return math.isfinite(result.test_loss) and paired_pass_rate_passed(result, policy)
     if policy is not None:
         return passes_bar(result.test_loss, row_bar(result, policy))
     if result.passed_bar is None:

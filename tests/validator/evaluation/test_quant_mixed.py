@@ -482,3 +482,11 @@ def test_named_targets_tolerates_a_malformed_config():
     assert named_targets({"quantization_config": {"config_groups": {"g": {"targets": ["a", 3]}}}}) == {"a"}
     assert named_targets({"quantization_config": []}) == set()
     assert named_targets(None) == set()
+
+
+def test_gated_deltanet_in_projections_are_fused_siblings():
+    # vLLM loads in_proj_qkv+in_proj_z and in_proj_b+in_proj_a as one layer each, so each pair shares a format.
+    prefix = "model.layers.0.linear_attn"
+    assert quant_structure._fused_siblings(f"{prefix}.in_proj_a") == [f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"]
+    assert quant_structure._fused_siblings(f"{prefix}.in_proj_z") == [f"{prefix}.in_proj_qkv", f"{prefix}.in_proj_z"]
+    assert quant_structure._fused_siblings(f"{prefix}.out_proj") == [f"{prefix}.out_proj"]

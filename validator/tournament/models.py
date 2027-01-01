@@ -15,7 +15,9 @@ from core.constants.environments import EnvironmentName as EnvironmentName
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import TrainingRepoResponse
+from core.models.quant_models import AnyQuantFormat
 from core.models.quant_models import QuantFreeformRule
+from core.models.quant_models import QuantKind
 from core.models.task_models import TaskType
 from core.models.tournament_models import TournamentType
 from core.models.trainer_contract_models import GPUInfo
@@ -187,9 +189,7 @@ class TournamentData(BaseModel):
         default=None,
         description="Stored boss-round review. The live cheat check is per participant and runs before round 2.",
     )
-    diff_report: str | None = Field(
-        default=None, description="Optional S3 URL for the winner-vs-previous-boss diff report."
-    )
+    diff_report: str | None = Field(default=None, description="Optional S3 URL for the winner-vs-previous-boss diff report.")
     winner_model_repo: str | None = Field(
         default=None, description="HF repo of the winning trained model (for next tournament's final round)"
     )
@@ -696,6 +696,11 @@ class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):
     pvp_individual_scores: list[PvPIndividualEnvScore] | None = None
     paired_example_wins: PairedExampleWins | None = None
     boss_comparisons: list[BossComparison] | None = None
+    # A general compression task only (a base model on general web text): the corpus the train rows and half the eval
+    # rows come from, the second corpus of the other half, and each scored entry's perplexity, exp(test loss), by hotkey.
+    general_primary_corpus: str | None = None
+    general_secondary_corpus: str | None = None
+    perplexities: dict[str, float] | None = None
 
 
 class DetailedTournamentRoundResult(TournamentRoundResult):
@@ -1436,11 +1441,15 @@ INPUT_SEED_ROLES = frozenset({SeedRole.INPUT_SMALL, SeedRole.INPUT_LARGE})
 
 
 class QuantSourceSlot(str, Enum):
-    """The place a quant task takes in a quant tournament, and so which text seed task's boss model it compresses.
+    """The place a quant task takes in a quant tournament, and so which text seed task's boss model it compresses (r3: the
+    Affine task on Affine's model, the text_r3 model only after its fallback).
 
     r1, r2 and r3 are the miner rounds (one quant task each, a seed trained by the quant boss and the round's miners);
-    the boss_* slots are the compressions of the quant boss round: the R2 model freeform, the R3 model fixed and the
-    continuous model freeform and fixed. Nothing creates boss_r2_fixed or boss_r3_freeform; rows of them load.
+    the boss_* slots are the compressions of the quant boss round: the R2 model twice (boss_r2_freeform and
+    boss_r2_fixed), the R3 model (boss_r3_fixed) and the continuous model (boss_continuous_freeform). Tournaments created
+    before boss_r2_fixed was added played the continuous model twice (boss_continuous_fixed); rows of it load. Nothing
+    creates boss_r3_freeform; rows of it load. The freeform / fixed in a name is historical: each slot's kind is drawn
+    (quant_kind_draw.py).
     """
 
     R1 = "r1"
@@ -1455,44 +1464,30 @@ class QuantSourceSlot(str, Enum):
 
 
 class QuantSlotSpec(BaseModel):
-    """What a slot is made of: the text seed role whose boss model it compresses, its quant task type and the quant seed role
-    that holds its task (the boss trains every slot's task as a seed)."""
+    """What a slot is made of: the text seed role whose boss model it compresses and the quant seed role that holds its
+    task (the boss trains every slot's task as a seed).
+
+    A slot's kind, and so its task type, is drawn per tournament (quant_kind_draw.quant_slot_draw): the slot names keep
+    their freeform / fixed suffix as stable identifiers only."""
 
     text_role: SeedRole
-    task_type: TaskType
     quant_seed_role: SeedRole | None = None
 
 
 QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
-    QuantSourceSlot.R1: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R1, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R1
-    ),
-    QuantSourceSlot.R2: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.QUANT_R2
-    ),
-    QuantSourceSlot.R3: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R3, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.QUANT_R3
-    ),
-    QuantSourceSlot.BOSS_R2_FREEFORM: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.BOSS_R2_FREEFORM
-    ),
-    QuantSourceSlot.BOSS_R2_FIXED: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R2, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.BOSS_R2_FIXED
-    ),
-    QuantSourceSlot.BOSS_R3_FREEFORM: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R3, task_type=TaskType.QUANTFREEFORMTASK, quant_seed_role=SeedRole.BOSS_R3_FREEFORM
-    ),
-    QuantSourceSlot.BOSS_R3_FIXED: QuantSlotSpec(
-        text_role=SeedRole.TEXT_R3, task_type=TaskType.QUANTFIXEDTASK, quant_seed_role=SeedRole.BOSS_R3_FIXED
-    ),
+    QuantSourceSlot.R1: QuantSlotSpec(text_role=SeedRole.TEXT_R1, quant_seed_role=SeedRole.QUANT_R1),
+    QuantSourceSlot.R2: QuantSlotSpec(text_role=SeedRole.TEXT_R2, quant_seed_role=SeedRole.QUANT_R2),
+    QuantSourceSlot.R3: QuantSlotSpec(text_role=SeedRole.TEXT_R3, quant_seed_role=SeedRole.QUANT_R3),
+    QuantSourceSlot.BOSS_R2_FREEFORM: QuantSlotSpec(text_role=SeedRole.TEXT_R2, quant_seed_role=SeedRole.BOSS_R2_FREEFORM),
+    QuantSourceSlot.BOSS_R2_FIXED: QuantSlotSpec(text_role=SeedRole.TEXT_R2, quant_seed_role=SeedRole.BOSS_R2_FIXED),
+    QuantSourceSlot.BOSS_R3_FREEFORM: QuantSlotSpec(text_role=SeedRole.TEXT_R3, quant_seed_role=SeedRole.BOSS_R3_FREEFORM),
+    QuantSourceSlot.BOSS_R3_FIXED: QuantSlotSpec(text_role=SeedRole.TEXT_R3, quant_seed_role=SeedRole.BOSS_R3_FIXED),
     QuantSourceSlot.BOSS_CONTINUOUS_FREEFORM: QuantSlotSpec(
         text_role=SeedRole.TEXT_CONTINUOUS,
-        task_type=TaskType.QUANTFREEFORMTASK,
         quant_seed_role=SeedRole.BOSS_CONTINUOUS_FREEFORM,
     ),
     QuantSourceSlot.BOSS_CONTINUOUS_FIXED: QuantSlotSpec(
         text_role=SeedRole.TEXT_CONTINUOUS,
-        task_type=TaskType.QUANTFIXEDTASK,
         quant_seed_role=SeedRole.BOSS_CONTINUOUS_FIXED,
     ),
 }
@@ -1500,6 +1495,45 @@ QUANT_SLOT_SPECS: dict[QuantSourceSlot, QuantSlotSpec] = {
 QUANT_SLOT_BY_SEED_ROLE: dict[SeedRole, QuantSourceSlot] = {
     spec.quant_seed_role: slot for slot, spec in QUANT_SLOT_SPECS.items() if spec.quant_seed_role is not None
 }
+
+
+class QuantKindOption(BaseModel):
+    """One thing a kind can be drawn as: a named format and its bit width. width_key is what the kind draw keeps from
+    repeating within a tournament (integer bit widths are shared across kinds; a mixed-precision budget is its own);
+    None for a kind with no width (free)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    quant_format: AnyQuantFormat | None = None
+    bit_width: float | None = None
+    width_key: str | None = None
+
+
+class QuantDrawKind(BaseModel):
+    """One kind in the kind draw and its options."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: QuantKind
+    options: tuple[QuantKindOption, ...]
+
+
+class QuantSlotDraw(BaseModel):
+    """What a slot of a quant tournament is: its kind, named format and bit width (None for free) and, for a free slot,
+    its nats budget (None where the tournament sets none)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    slot: QuantSourceSlot
+    kind: QuantKind
+    quant_format: AnyQuantFormat | None = None
+    bit_width: float | None = None
+    nats_budget: float | None = None
+
+    @property
+    def task_type(self) -> TaskType:
+        """free is the freeform track; every other kind is a fixed-track task judged on loss."""
+        return TaskType.QUANTFREEFORMTASK if self.kind == QuantKind.FREE else TaskType.QUANTFIXEDTASK
 
 
 class QuantTournamentSource(BaseModel):
@@ -1511,22 +1545,34 @@ class QuantTournamentSource(BaseModel):
     created_at: datetime | None = None
 
 
-class QuantTaskSource(BaseModel):
-    """Where one quant task came from (table quant_task_sources): the slot it fills in its quant tournament and the text
-    seed task whose boss model it compresses.
+class QuantSourceKind(str, Enum):
+    """What a quant task compresses: the text boss's model on a text seed task, Affine's model (an Affine compression
+    task), or a public base model on general web text (a general task). Only text_seed has a text seed."""
 
-    source_task_id is the text seed task (it follows a replaced text seed); source_model_repo is the exact hub repo handed
-    to the quant task as its model when it was released (None while it is held); source_is_fallback is True when that repo is
-    the text task's base model because the text boss produced no usable model; superseded is True for a quant task that was
-    replaced by another task for the same slot.
+    TEXT_SEED = "text_seed"
+    AFFINE = "affine"
+    GENERAL = "general"
+
+
+class QuantTaskSource(BaseModel):
+    """Where one quant task came from (table quant_task_sources): the slot it fills in its quant tournament and what it
+    compresses (source_kind).
+
+    A text_seed row names the text seed task whose boss model the task compresses: source_task_id is that task (it follows a
+    replaced text seed); source_model_repo is the exact hub repo handed to the quant task as its model when it was released
+    (None while it is held); source_is_fallback is True when that repo is the text task's base model because the text boss
+    produced no usable model. An affine row has no text tournament, role or task: source_model_repo is the Affine model
+    (AFFINE_QUANT_MODEL_REPO) the task was created on. A general row has none either: source_model_repo is the base model
+    it was created on. superseded is True for a quant task that was replaced by another task for the same slot.
     """
 
     quant_task_id: UUID
     quant_tournament_id: str
     slot: QuantSourceSlot
-    source_tournament_id: str
-    source_role: SeedRole
-    source_task_id: UUID
+    source_kind: QuantSourceKind = QuantSourceKind.TEXT_SEED
+    source_tournament_id: str | None = None
+    source_role: SeedRole | None = None
+    source_task_id: UUID | None = None
     source_model_repo: str | None = None
     source_is_fallback: bool = False
     superseded: bool = False
@@ -1535,19 +1581,32 @@ class QuantTaskSource(BaseModel):
 
 
 class QuantRoundSpec(BaseModel):
-    """One miner round of a quant tournament: the quant task every entrant plays on the text boss's model of a text seed
-    role, and the cut after it."""
+    """One miner round of a quant tournament: the slot whose task every entrant plays (its kind is drawn per tournament)
+    on the text boss's model of a text seed role (round 3: the Affine task, the text role applying after the fallback), and
+    the cut after it."""
 
     round_number: int
     slot: QuantSourceSlot
-    task_type: TaskType
-    input_role: SeedRole  # the TEXT seed role of the bound text tournament whose boss model the round compresses
+    # the TEXT seed role of the bound text tournament whose boss model the round compresses (round 3: only after the Affine
+    # fallback)
+    input_role: SeedRole
     advance: int
 
 
-# The quant boss round's tasks: four compressions of the text boss's models, the R2 model freeform, the R3 model fixed, and
-# the continuous model freeform and fixed.
+# The quant boss round's tasks: four compressions of the text boss's models, the R2 model twice, the R3 model and the
+# continuous model. With general compression tasks, BOSS_R2_FREEFORM is a general task (quant_general.py), so the R2 model
+# is compressed once.
 BOSS_ROUND_SEED_ROLES = frozenset(
+    {
+        SeedRole.BOSS_R2_FREEFORM,
+        SeedRole.BOSS_R3_FIXED,
+        SeedRole.BOSS_CONTINUOUS_FREEFORM,
+        SeedRole.BOSS_R2_FIXED,
+    }
+)
+# The boss round of tournaments created before BOSS_R2_FIXED was added: the continuous model twice. A tournament that holds
+# a BOSS_CONTINUOUS_FIXED row and no BOSS_R2_FIXED row keeps this layout (boss_round_seed_roles).
+PREVIOUS_BOSS_ROUND_SEED_ROLES = frozenset(
     {
         SeedRole.BOSS_R2_FREEFORM,
         SeedRole.BOSS_R3_FIXED,
@@ -1555,15 +1614,28 @@ BOSS_ROUND_SEED_ROLES = frozenset(
         SeedRole.BOSS_CONTINUOUS_FIXED,
     }
 )
-# Boss-round roles nothing creates (the R2 model fixed and the R3 model freeform). Rows of them are read like a boss-round
-# seed, and a boss round whose tournament holds them attaches them too (the crown rule then never crowns it).
-UNCREATED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_R2_FIXED, SeedRole.BOSS_R3_FREEFORM})
+# Boss-round roles nothing creates (the R3 model freeform). Rows of them are read like a boss-round seed, and a boss round
+# whose tournament holds them attaches them too (the crown rule then never crowns it).
+UNCREATED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_R3_FREEFORM})
 # Retired boss round roles of the earlier layout: two compressions chained on a BOSS_INSTRUCT seed. Nothing creates these
 # roles; rows of them are read like a boss-round seed.
 RETIRED_BOSS_ROUND_SEED_ROLES = frozenset({SeedRole.BOSS_CHAINED_FREEFORM, SeedRole.BOSS_CHAINED_FIXED})
 # Every role a row may carry that is a boss-round seed: where rows are READ (hold, attach, completion, ranks), not where
 # roles are created or counted for a new boss round.
-ANY_BOSS_ROUND_SEED_ROLES = BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES | RETIRED_BOSS_ROUND_SEED_ROLES
+ANY_BOSS_ROUND_SEED_ROLES = (
+    BOSS_ROUND_SEED_ROLES | PREVIOUS_BOSS_ROUND_SEED_ROLES | UNCREATED_BOSS_ROUND_SEED_ROLES | RETIRED_BOSS_ROUND_SEED_ROLES
+)
+
+
+def boss_round_seed_roles(roles_held: set[SeedRole] | frozenset[SeedRole]) -> frozenset[SeedRole]:
+    """The boss-round roles a quant tournament creates and attaches, given the roles it holds rows of: the previous layout
+    (PREVIOUS_BOSS_ROUND_SEED_ROLES) for a tournament with a BOSS_CONTINUOUS_FIXED row and no BOSS_R2_FIXED row (created
+    before BOSS_R2_FIXED was added), else BOSS_ROUND_SEED_ROLES."""
+    if SeedRole.BOSS_CONTINUOUS_FIXED in roles_held and SeedRole.BOSS_R2_FIXED not in roles_held:
+        return PREVIOUS_BOSS_ROUND_SEED_ROLES
+    return BOSS_ROUND_SEED_ROLES
+
+
 # The quant tournament's round seeds: the one quant task of each of rounds 1-3, trained by the quant boss and the round's
 # miners once the round attaches it.
 QUANT_ROUND_SEED_ROLES = frozenset({SeedRole.QUANT_R1, SeedRole.QUANT_R2, SeedRole.QUANT_R3})
@@ -1574,7 +1646,7 @@ ANY_QUANT_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES | QUANT_ROUND_SEED_ROLES
 BOSS_INSTRUCT_SEED_ROLES = frozenset({SeedRole.BOSS_INSTRUCT, SeedRole.BOSS_CONTINUOUS_INSTRUCT})
 # The boss's compression entries. A boss-side training failure of one is the boss's failed entry, never redrawn: a redraw
 # cannot change the boss's code.
-BOSS_COMPRESSION_SEED_ROLES = BOSS_ROUND_SEED_ROLES
+BOSS_COMPRESSION_SEED_ROLES = BOSS_ROUND_SEED_ROLES | PREVIOUS_BOSS_ROUND_SEED_ROLES
 ANY_BOSS_COMPRESSION_SEED_ROLES = ANY_BOSS_ROUND_SEED_ROLES - BOSS_INSTRUCT_SEED_ROLES
 # The text tournament's instruct seeds: each draws its own model from its size band (TEXT_SEED_SIZE_B) and its own dataset.
 # text_r1 and text_r2 are the tasks of rounds 1 and 2; text_r3 is the medium (4-8B) instruct task of the boss round. Each

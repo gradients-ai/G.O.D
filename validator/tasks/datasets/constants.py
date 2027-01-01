@@ -9,6 +9,12 @@ MAX_TEST_DATA_POINTS = 1000
 # and the task id, so the sample is fixed per task and unknowable before the task exists.
 GRPO_ROLLOUT_TEST_SAMPLE_ROWS = 500
 GRPO_ROLLOUT_TEST_SAMPLE_SEED_LABEL = "grpo-test-sample"
+# An Affine compression task draws its test set from the build's test pool like the Affine GRPO task (the two constants
+# above) and its calibration prompts from the rest of the pool: up to QUANT_CALIBRATION_MAX_ROWS rows, at least
+# QUANT_CALIBRATION_MIN_ROWS, never a prompt of the test set, seeded by this label and the task id.
+AFFINE_QUANT_CALIBRATION_SEED_LABEL = "affine-quant-calibration"
+# The chat column of the raw calibration rows an Affine compression task publishes (system, user, assistant turns).
+AFFINE_QUANT_CALIBRATION_CHAT_COLUMN = "messages"
 
 # Hub metadata lookups (model_info) must not hang a caller on a stalled connection.
 HF_MODEL_INFO_TIMEOUT_SECONDS = 10

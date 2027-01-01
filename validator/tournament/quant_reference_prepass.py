@@ -15,6 +15,11 @@ player. So the reference has to exist before training starts: this cycle measure
 starting model and no stored row, and the orchestrator defers the miner's training until the row is there
 (orchestrator._reference_ready).
 
+An Affine compression task (tasks.models.is_affine_quant_task) is measured the same way, in the evaluator's grade mode
+(its GrpoDatasetType selects it): the bf16 model's pass rate on the test rows, stored as eval_loss = 1 - pass rate, on an
+H100 SKU and cached for every entry SKU (quant_reference.reference_skus). It has no calibration reference and copies no
+other task's rows.
+
 A quant task with a calibration set (either track) gets a second measurement per hotkey: the same bf16 repo on the calibration
 rows, published to the miner with them (never used to score). It is keyed separately, and training waits for it too. A stored
 calibration reference measured on another example set than the task's current calibration set counts as missing and is
@@ -24,11 +29,16 @@ When both are missing, one deployment loads the model once and scores both examp
 measures that one alone. The calibration reference of a shared deployment is stored only after its test reference, and a
 deployment that returns the test reference alone leaves the calibration one to a measurement of its own next cycle.
 
+A graded (Affine) measurement takes hours, so it runs as a background task of its own (at most
+QUANT_AFFINE_REFERENCE_PREPASS_CONCURRENCY at once, each limited to AFFINE_REFERENCE_PREPASS_TIMEOUT_SECONDS) and the cycle
+does not wait for it: the other references are measured meanwhile.
+
 Every measurement is retried every cycle for as long as it is missing; a measurement that keeps failing pings a human at every
 QUANT_REFERENCE_PREPASS_FAILURES_BEFORE_ALERT-th consecutive failure. A miner is never trained without them.
 """
 
 import asyncio
+import contextlib
 import tempfile
 from pathlib import Path
 from uuid import UUID
@@ -38,6 +48,7 @@ from pydantic import ConfigDict
 from pydantic import model_validator
 
 import validator.db.constants as db_cst
+import validator.evaluation.constants as vcst
 import validator.tournament.constants as cst
 from core.downloads import download_s3_file
 from core.logging import get_logger
@@ -62,13 +73,16 @@ from validator.evaluation.errors import describe_error
 from validator.evaluation.notifications import notify_evaluation_exception
 from validator.evaluation.quant_loss import load_examples
 from validator.evaluation.quant_loss import quant_eval_set_fingerprint
+from validator.evaluation.reconcile import stop_live_deployments_named
 from validator.lifecycle.tasks import compute_required_gpus
 from validator.scoring.models import QuantCalibrationReferenceRecord
 from validator.scoring.models import QuantSkuReference
 from validator.tasks.models import AnyQuantRawTask
 from validator.tasks.models import QuantRawTask
+from validator.tasks.models import is_affine_quant_task
 from validator.tournament.quant_reference import quant_reference_model
 from validator.tournament.quant_reference import reference_hotkey_for
+from validator.tournament.quant_reference import reference_skus
 
 
 logger = get_logger(__name__)
@@ -83,6 +97,10 @@ _PROBE_HOTKEY = "any-hotkey"  # reference_hotkey_for echoes a hotkey on an own-m
 _IN_PROGRESS: set[tuple[str, ...]] = set()
 _CONSECUTIVE_FAILURES: dict[tuple[str, ...], int] = {}
 _EVAL_SET_FINGERPRINTS: dict[str, str] = {}
+# Graded (Affine) measurements running in the background, by the key of every measurement each covers.
+_BACKGROUND: dict[tuple[str, ...], asyncio.Task] = {}
+# The longest a graded measurement may take: every deployment attempt living as long as the reconciler lets it.
+AFFINE_REFERENCE_PREPASS_TIMEOUT_SECONDS = vcst.EVAL_BASILICA_MAX_RETRIES * vcst.EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS
 
 
 class ReferenceToMeasure(BaseModel):
@@ -132,8 +150,10 @@ def _label(calibration: bool) -> str:
 
 
 def has_calibration_set(task: AnyQuantRawTask) -> bool:
-    """Whether the task publishes calibration rows (and so a reference on them): a quant task with calibration_data."""
-    return isinstance(task, QuantRawTask) and bool(task.calibration_data)
+    """Whether the task publishes calibration rows with a reference on them: a quant task with calibration_data, except an
+    Affine compression task, whose calibration rows are prompts with no loss to measure (it is scored on graded
+    generations)."""
+    return isinstance(task, QuantRawTask) and bool(task.calibration_data) and not is_affine_quant_task(task)
 
 
 async def _candidate_tasks(config: Config) -> list[AnyQuantRawTask]:
@@ -251,8 +271,11 @@ async def _copy_previous_round_references(item: ReferenceToMeasure, config: Conf
     """Reuse the previous round's row when it measured the same model on a byte-identical eval set.
 
     Returns True when at least one row was copied (a SKU the previous round did not measure is not needed
-    yet: the scorer measures it in-deployment like any other missing SKU).
+    yet: the scorer measures it in-deployment like any other missing SKU). An Affine compression task copies nothing:
+    no other task of a tournament is graded on its rows.
     """
+    if is_affine_quant_task(item.task):
+        return False
     previous = await _previous_round_references(item.task, item.hotkey, config)
     if not previous:
         return False
@@ -319,6 +342,10 @@ async def _evaluate_reference(item: ReferenceToMeasure, num_gpus: int) -> Evalua
     GPU reservations and the evaluation cost runs only when a psql_db is given (load_eval_pair_state_for_models,
     persist_deployment_ids_for_repo, reserve/release_evaluation_gpu_reservation and _start_evaluation_cost_run
     all skip on None), so this measurement can never touch the (task, hotkey) row it is a reference for.
+
+    With no row behind it, the eval reconciler (another process) sees the deployment as unbacked. A loss reference
+    finishes inside its orphan grace; a graded (Affine) one runs for hours, so its deployment name carries
+    EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX, which the reconciler gives EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS.
     """
     results = await run_evaluation_basilica_quant(
         dataset=item.dataset,
@@ -429,20 +456,23 @@ async def _store_shared_calibration_reference(item: ReferenceToMeasure, result: 
 
 
 async def _store_reference(item: ReferenceToMeasure, reference: QuantReferenceScore, config: Config) -> None:
-    measured = QuantSkuReference(
-        task_id=item.task.task_id,
-        hotkey=item.hotkey,
-        sku=reference.eval_gpu.reference_key,
-        model=reference.model,
-        loss=reference.eval_loss,
-        per_example_losses=reference.per_example_losses,
-        eval_set_fingerprint=reference.eval_set_fingerprint,
-        eval_gpu=reference.eval_gpu,
-    )
-    stored = await add_quant_sku_reference(measured, config.psql_db)
-    logger.info(
-        f"Task {item.task.task_id} hotkey {item.hotkey}: bf16 reference {stored.model} on {stored.sku} is {stored.loss:.6f}"
-    )
+    """Cache the measured reference under every SKU it stands for (quant_reference.reference_skus)."""
+    for sku in reference_skus(item.task, reference.eval_gpu):
+        measured = QuantSkuReference(
+            task_id=item.task.task_id,
+            hotkey=item.hotkey,
+            sku=sku,
+            model=reference.model,
+            loss=reference.eval_loss,
+            per_example_losses=reference.per_example_losses,
+            eval_set_fingerprint=reference.eval_set_fingerprint,
+            eval_gpu=reference.eval_gpu,
+        )
+        stored = await add_quant_sku_reference(measured, config.psql_db)
+        logger.info(
+            f"Task {item.task.task_id} hotkey {item.hotkey}: bf16 reference {stored.model} on {stored.sku} is "
+            f"{stored.loss:.6f} (measured on {reference.eval_gpu.reference_key})"
+        )
 
 
 async def _measure(item: ReferenceToMeasure, config: Config) -> None:
@@ -488,13 +518,13 @@ async def _still_missing(item: ReferenceToMeasure, config: Config) -> ReferenceT
     return ReferenceToMeasure(task=item.task, hotkey=item.hotkey, repo=item.repo, test=test, calibration=calibration)
 
 
-async def _fill_reference(item: ReferenceToMeasure, semaphore: asyncio.Semaphore, config: Config) -> None:
+async def _fill_reference(item: ReferenceToMeasure, semaphore: asyncio.Semaphore | None, config: Config) -> None:
     keys = item.keys
     if any(key in _IN_PROGRESS for key in keys):
         return
     _IN_PROGRESS.update(keys)
     try:
-        async with semaphore:
+        async with semaphore or contextlib.nullcontext():
             remaining = await _still_missing(item, config)
             if remaining is not None:
                 await _measure(remaining, config)
@@ -504,13 +534,64 @@ async def _fill_reference(item: ReferenceToMeasure, semaphore: asyncio.Semaphore
         _IN_PROGRESS.difference_update(keys)
 
 
+async def _stop_unowned_measurements(item: ReferenceToMeasure) -> None:
+    """Stop a graded measurement of the task still running from before a restart: no process can collect its result, so it
+    would only hold two GPUs next to the new one. Called only when this process runs no measurement of the task."""
+    stopped = await stop_live_deployments_named(vcst.long_reference_name_prefix(item.task.task_id))
+    if stopped:
+        logger.warning(
+            f"Task {item.task.task_id}: stopped {len(stopped)} graded bf16 reference deployment(s) this process does not "
+            f"own (left by a restart): {sorted(stopped)}"
+        )
+
+
+async def _fill_reference_within_limit(item: ReferenceToMeasure, config: Config) -> None:
+    await _stop_unowned_measurements(item)
+    try:
+        await asyncio.wait_for(_fill_reference(item, None, config), timeout=AFFINE_REFERENCE_PREPASS_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        await _record_failure(
+            item, not item.test, f"no result within {AFFINE_REFERENCE_PREPASS_TIMEOUT_SECONDS} s, stopped", config
+        )
+
+
+def _start_in_background(item: ReferenceToMeasure, config: Config) -> None:
+    """Start a graded measurement unless it is already running or the graded slots are full (it waits a cycle then)."""
+    keys = item.keys
+    if any(key in _BACKGROUND or key in _IN_PROGRESS for key in keys):
+        return
+    running = len(set(_BACKGROUND.values()))
+    if running >= cst.QUANT_AFFINE_REFERENCE_PREPASS_CONCURRENCY:
+        logger.info(
+            f"Task {item.task.task_id}: graded bf16 reference waits, {running} graded measurement(s) already running"
+        )
+        return
+    background = asyncio.create_task(_fill_reference_within_limit(item, config))
+    for key in keys:
+        _BACKGROUND[key] = background
+
+    def forget(done: asyncio.Task) -> None:
+        for key in keys:
+            if _BACKGROUND.get(key) is done:
+                del _BACKGROUND[key]
+
+    background.add_done_callback(forget)
+
+
 async def measure_missing_quant_references(config: Config) -> None:
+    """Measure every missing reference. Graded (Affine) ones are started in the background and not waited for."""
     items = await references_to_measure(config)
     if not items:
         return
     logger.info(f"Quant reference pre-pass: {len(items)} (task, hotkey) reference(s) missing")
+    others = []
+    for item in items:
+        if is_affine_quant_task(item.task):
+            _start_in_background(item, config)
+        else:
+            others.append(item)
     semaphore = asyncio.Semaphore(cst.QUANT_REFERENCE_PREPASS_CONCURRENCY)
-    await asyncio.gather(*(_fill_reference(item, semaphore, config) for item in items))
+    await asyncio.gather(*(_fill_reference(item, semaphore, config) for item in others))
 
 
 async def measure_quant_references_cycle(config: Config):
