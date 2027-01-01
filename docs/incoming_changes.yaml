@@ -671,6 +671,7 @@ changes:
       added or changed after it. Rows with an id from the stage's train file are graded and kept, right or wrong;
       rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. In the first
       edition 2nd is round 2's runner-up at 5%. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
+      Code to test against (branch): https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
     prs: []
     docs: []
     shipped_on: null
