@@ -19,7 +19,11 @@ and returns True once the verdict is recorded (a later call returns True at once
    (boss_reference_repo: the champion's final model of the tournament it won). The boss's vector on each benchmark is its
    first stored measurement (gates: reused from any tournament on the same fixed set), so only the challenger is evaluated.
    gates.crown_rule decides: the main tournaments' crown rule (validator/tournament/crown.py), each benchmark an absolutely
-   scored paired head-to-head (per item the mean over its samples);
+   scored paired head-to-head (per item the mean over its samples). A crown won with a jump over the boss's stored scores
+   that the final's held-out gates (our own test splits) do not show (crown_mismatch, thresholds CROWN_MISMATCH_* in
+   ops/tools/benchmarks/constants.py) is HELD for human review: the candidate's gates get crown_hold (status pending, the
+   reason), no verdict is recorded and an operator is told, until `python -m ops.tools.side_tournament.crown_hold
+   award|deny` decides; the driver keeps calling this step past SIDE_FINAL_STAGE_HOURS while a hold exists;
 6. week 1 (no champion) and a week whose champion has no final model: no crown. The challenger's crown benchmark vectors
    are evaluated alone (run_round_gates with no boss) and stored, so they are the boss's stored scores once it holds;
 7. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
@@ -39,6 +43,7 @@ import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 from core.constants.credentials import RAYONLABS_HF_USERNAME
 from core.logging import get_logger
+from ops.tools.benchmarks import constants as bcst
 from validator.app.config import Config
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
@@ -75,6 +80,98 @@ SIDE_PLACE_SHARES = (0.95, 0.05)  # 1st, 2nd: the base shares
 # holds. Capped as in the main tournaments (TOURNAMENT_SECOND_PLACE_MAX_SHARE, 25%: 4 wins).
 SIDE_SECOND_PLACE_WIN_BONUS = 0.05
 SIDE_SECOND_PLACE_MAX_SHARE = TOURNAMENT_SECOND_PLACE_MAX_SHARE
+
+
+CROWN_HOLD_PENDING, CROWN_HOLD_AWARDED, CROWN_HOLD_DENIED = "pending", "awarded", "denied"
+_CROWN_HOLD_ALERTED: set[str] = set()  # process-local: a restart alerts again
+
+
+def crown_mismatch(crown: dict, regression: dict | None) -> dict | None:
+    """Why a won crown is held for human review, or None: the finalist's crown benchmark improvements over the boss's
+    stored scores jump (mean >= CROWN_MISMATCH_MEAN_JUMP, or one >= CROWN_MISMATCH_SPIKE_JUMP) but the final's held-out
+    gates (regression uplifts of heldout:*, over the start model) show no matching jump (below CROWN_MISMATCH_HELDOUT_SHARE
+    of the mean jump, or below CROWN_MISMATCH_SPIKE_HELDOUT_MIN for a spike; no held-out measurement counts as none)."""
+    improvements = {
+        name: float(row["improvement"])
+        for name, row in ((crown or {}).get("benchmarks") or {}).items()
+        if row.get("improvement") is not None
+    }
+    if not improvements:
+        return None
+    mean_jump = sum(improvements.values()) / len(improvements)
+    top = max(improvements, key=improvements.get)
+    needed = []
+    if mean_jump >= bcst.CROWN_MISMATCH_MEAN_JUMP:
+        needed.append(bcst.CROWN_MISMATCH_HELDOUT_SHARE * mean_jump)
+    if improvements[top] >= bcst.CROWN_MISMATCH_SPIKE_JUMP:
+        needed.append(bcst.CROWN_MISMATCH_SPIKE_HELDOUT_MIN)
+    if not needed:
+        return None
+    uplifts = ((regression or {}).get("uplifts")) or {}
+    heldout = [float(value) for name, value in uplifts.items() if name.startswith(gates.HELDOUT_PREFIX)]
+    heldout_jump = sum(heldout) / len(heldout) if heldout else None
+    if heldout_jump is not None and heldout_jump >= max(needed):
+        return None
+    shown = "no held-out measurement" if heldout_jump is None else f"held-out {heldout_jump * 100:+.2f} points"
+    return {
+        "reason": (
+            f"crown benchmarks {mean_jump * 100:+.2f} points on average over the boss ({top} {improvements[top] * 100:+.2f}), "
+            f"{shown} (needs {max(needed) * 100:+.2f})"
+        ),
+        "crown_mean_jump": mean_jump,
+        "crown_max_jump": improvements[top],
+        "crown_max_benchmark": top,
+        "heldout_jump": heldout_jump,
+        "heldout_needed": max(needed),
+    }
+
+
+def gates_view(candidate: dict) -> dict:
+    """A final candidate's stored gates as a dict (update_side_final_gates writes JSON text to a JSONB column)."""
+    value = candidate.get("gates") or {}
+    if isinstance(value, str):
+        value = json.loads(value)
+    return value if isinstance(value, dict) else {}
+
+
+async def crown_hold_status(tournament_id: str, db) -> str | None:
+    """The status of the final's crown hold (pending, awarded, denied), None when the crown was not held."""
+    for row in await side_sql.get_side_final_candidates(tournament_id, db):
+        hold = gates_view(row).get("crown_hold")
+        if hold:
+            return hold.get("status")
+    return None
+
+
+def resolve_crown_hold(view: dict, award: bool, note: str = "") -> tuple[bool, dict]:
+    """An operator's decision on a pending crown hold: (gates_passed, gates view). award: the crown stands (the reason the
+    crown rule gave); deny: the boss holds. ValueError unless the hold is pending."""
+    hold = dict(view.get("crown_hold") or {})
+    if hold.get("status") != CROWN_HOLD_PENDING:
+        raise ValueError(f"no pending crown hold (status {hold.get('status')})")
+    hold.update(status=CROWN_HOLD_AWARDED if award else CROWN_HOLD_DENIED, note=note)
+    if award:
+        reason = f"{hold.get('crown_reason') or 'crown'} (held for review, awarded)"
+    else:
+        reason = f"crown withheld after human review: {hold.get('reason')}"
+    return award, {**view, "passed": award, "reason": reason, "crown_hold": hold}
+
+
+async def _alert_crown_hold(tournament_id: str, hotkey: str, hold: dict, config: Config) -> None:
+    message = (
+        f"Side final {tournament_id}: the crown of {hotkey} is HELD for human review ({hold.get('reason')}). Decide with "
+        f"python -m ops.tools.side_tournament.crown_hold award|deny {tournament_id} {hotkey}"
+    )
+    logger.warning(message)
+    if tournament_id in _CROWN_HOLD_ALERTED or not getattr(config, "discord_url", None):
+        return
+    _CROWN_HOLD_ALERTED.add(tournament_id)
+    from validator.tournament.notifications import send_to_discord
+
+    try:
+        await send_to_discord(config.discord_url, message)
+    except Exception as e:  # noqa: BLE001 - the log line is the record
+        logger.error(f"Failed to send the crown hold alert: {e}")
 
 
 def _repo(expected_repo_name: str) -> str:
@@ -158,6 +255,9 @@ def verdict_text(
             improvement = row.get("improvement")
             measured = "" if improvement is None else f", {improvement * 100:+.2f} points vs the boss"
             lines.append(f"  {name}: {row.get('outcome')}{measured}")
+        if gates.get("crown_hold"):
+            hold = gates["crown_hold"]
+            lines.append(f"  crown held for human review ({hold.get('status')}): {hold.get('reason')}")
         if gates.get("stored"):
             lines.append(f"  benchmark scores stored for the boss: {gates['stored'].get('reason')}")
     for hotkey, reason in sorted(absent.items()):
@@ -285,7 +385,12 @@ async def _run_gates(
     crown = gates.crown_record(verdict, results)
     passed = verdict.crowned_if_complete and run.failed is None
     reason = f"crown: {run.closed_reason() or verdict.reason}"
-    return passed, {"passed": passed, "reason": reason, "regression": regression, "crown": crown, "stored": None}
+    view = {"passed": passed, "reason": reason, "regression": regression, "crown": crown, "stored": None}
+    hold = crown_mismatch(crown, regression) if passed else None
+    if hold is not None:  # not awarded until a person looks: stored as not passed, with the hold pending
+        hold.update(status=CROWN_HOLD_PENDING, crown_reason=reason)
+        return False, {**view, "passed": False, "reason": f"crown held for human review: {hold['reason']}", "crown_hold": hold}
+    return passed, view
 
 
 async def _conclude(
@@ -406,5 +511,9 @@ async def run_final_step(
             return False
         passed, gate_view = outcome
         await side_sql.update_side_final_gates(tournament_id, challenger, passed, gate_view, db)
-        candidate = {**candidate, "gates_passed": passed}
+        candidate = {**candidate, "gates_passed": passed, "gates": gate_view}
+    hold = gates_view(candidate).get("crown_hold") or {}
+    if hold.get("status") == CROWN_HOLD_PENDING:  # no verdict until an operator decides (resolve_crown_hold)
+        await _alert_crown_hold(tournament_id, challenger, hold, config)
+        return False
     return await _conclude(tournament_id, challenger, runner_up, previous, bool(candidate["gates_passed"]), absent, config)

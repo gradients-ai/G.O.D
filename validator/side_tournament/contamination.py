@@ -1,0 +1,439 @@
+"""Benchmark contamination checks of the Cascade tournament: the crown benchmarks' item text against our own question sets
+and against what a miner submits.
+
+One index (benchmark_index): word n-grams of every item of every crown benchmark (SCAN_BENCHMARKS: IFEval, AIME,
+BeyondAIME, LiveCodeBench, MMLU-Pro, TB2; the whole item pools, not only the drawn gate sets). Hashes are stable blake2b
+digests (scan._phrase_hash) kept as one sorted uint64 array. The repo holds them, never the text, in HASHES_PATH
+(built by ops/tools/side_tournament/benchmark_hashes.py, TB2 from a clone of its task repo); without that file the index
+is built once per process from gates.GATE_LOADERS (no TB2). N-grams in BOILERPLATE_MIN_DOCS or more
+benchmark items are prompt boilerplate ("think step by step, then finish with ...") and are not indexed. A text matches
+when it holds MIN_NGRAMS distinct indexed n-grams.
+
+Three uses:
+  question sets  check_question_set, when a stage's question set is loaded for the pool draw (driver.
+                 load_stage_manifest_source): IF and maths questions overlapping IFEval, AIME, BeyondAIME or MMLU-Pro
+                 (POOL_BENCHMARKS) are never drawn into a pool (they stay in the public train file). Benchmark n-grams in
+                 more than COMMON_MAX_DOCS of the set's questions are our own template phrases, ignored here and by the
+                 answers scan of that stage.
+  answers rows   scan_rows, in the driver's scan step: a row matching any benchmark is dropped (counted in
+                 rows_dropped_scan, scan.MinerScanReport.dropped_benchmark); the per-benchmark counts are stored in
+                 side_submission_answers.benchmark_scan.
+  repo files     scan_repo, at the reveal: every text file of the miner's repo at its commit outside answers/ (scripts,
+                 data files; parquet string columns too) is streamed through the index; the matches are stored in
+                 side_submissions.benchmark_scan.
+A heavy match (HOLD_MIN_ROWS matched answers rows over the entry's stage files, or HOLD_MIN_REPO_FILES matching repo
+files) holds the entry like the copy check does (apply_benchmark_holds, after the code review: code_review = needs_review
+with a "benchmark scan:" reason, only where the review passed it), until `python -m ops.tools.tournament.code_review
+--side agree|skip` resolves it.
+"""
+
+import json
+import os
+import re
+import unicodedata
+from collections import Counter
+from collections.abc import Callable
+from collections.abc import Collection
+from collections.abc import Iterable
+from collections.abc import Iterator
+from dataclasses import dataclass
+from dataclasses import field
+from pathlib import Path
+
+import numpy as np
+
+from core.logging import get_logger
+from validator.side_tournament import scan
+from validator.side_tournament import stages
+
+
+logger = get_logger(__name__)
+
+NGRAM = 13
+# A text matches a benchmark when it holds this many distinct indexed n-grams: a shared run of NGRAM + 1 words.
+MIN_NGRAMS = 2
+# N-grams in this many benchmark items (any benchmark) are prompt boilerplate and not indexed.
+BOILERPLATE_MIN_DOCS = 3
+# Benchmark n-grams in more than this many questions of a stage's own set are our template phrases (IF constraint
+# wording, maths instructions): ignored for that stage.
+COMMON_MAX_DOCS = 10
+# Bot default (2027-01-01), to be tuned on a real field: an entry is held when its stage files hold this many matched rows
+# in total, or this many of its repo files match.
+HOLD_MIN_ROWS = 10
+HOLD_MIN_REPO_FILES = 1
+HOLD_PREFIX = "benchmark scan:"
+# The crown benchmarks ("maths" is AIME). TB2's task instructions are in its git repo, not in a loader: its n-grams come
+# only from the hash file.
+SCAN_BENCHMARKS = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2")
+# The committed hash file of every crown benchmark's n-grams (save_index; built by
+# ops/tools/side_tournament/benchmark_hashes.py). Hashes only: no benchmark text is stored in the repo.
+HASHES_PATH: Path | None = Path(__file__).with_name("benchmark_ngrams.npz")
+# The benchmarks our IF and maths question sets are decontaminated against at the pool draw.
+POOL_BENCHMARKS: dict[stages.Stage, tuple[str, ...]] = {
+    stages.Stage.IF: ("ifeval", "maths", "beyond_aime", "mmlu_pro"),
+    stages.Stage.MATHS: ("ifeval", "maths", "beyond_aime", "mmlu_pro"),
+}
+# Repo scan bounds: a file over the per-file cap, or past the total, is listed as not scanned.
+REPO_MAX_FILE_BYTES = 256 * 1024 * 1024
+REPO_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+REPO_READ_CHARS = 1 << 20
+REPO_SKIP_DIRS = frozenset({".git", "answers"})  # at the repo root (answers/ is scanned as rows); .git anywhere
+MAX_LISTED = 50
+_BINARY_PROBE = 8192
+
+# benchmark -> loader of its item pool; None: validator.side_tournament.gates.GATE_LOADERS. Tests replace it.
+LOADERS: dict[str, Callable[[], list]] | None = None
+
+_TOKEN = re.compile(r"\w+")
+
+
+def tokens(text: str) -> list[str]:
+    """Word tokens for the benchmark index: escapes read and code syntax dropped (scan.literal_text), NFKC, casefolded,
+    look-alike letters folded, then runs of letters and digits only, so JSON quoting or punctuation does not hide a match."""
+    folded = unicodedata.normalize("NFKC", scan.literal_text(text)).casefold().translate(scan._CONFUSABLES)
+    return _TOKEN.findall(folded)
+
+
+def _hashes(toks: list[str], n: int = NGRAM) -> np.ndarray:
+    if len(toks) < n:
+        return np.zeros(0, dtype=np.uint64)
+    return np.unique(np.fromiter(scan._windows(toks, n), dtype=np.uint64, count=len(toks) - n + 1))
+
+
+@dataclass(frozen=True)
+class BenchmarkIndex:
+    hashes: np.ndarray  # sorted unique uint64 n-gram hashes
+    owners: np.ndarray  # per hash, the index in names of the (first) benchmark holding it
+    names: tuple[str, ...]
+    items: dict[str, int] = field(default_factory=dict)  # items indexed per benchmark
+
+    def __len__(self) -> int:
+        return len(self.hashes)
+
+    def match_hashes(self, hs: np.ndarray) -> dict[int, str]:
+        """Indexed hash -> benchmark, of the given hashes."""
+        if not len(self.hashes) or not len(hs):
+            return {}
+        pos = np.minimum(np.searchsorted(self.hashes, hs), len(self.hashes) - 1)
+        found = self.hashes[pos] == hs
+        return {int(h): self.names[int(o)] for h, o in zip(hs[found], self.owners[pos[found]], strict=True)}
+
+    def match(self, text: str) -> dict[int, str]:
+        return self.match_hashes(_hashes(tokens(text))) if len(self.hashes) else {}
+
+    def without(self, drop: Collection[int]) -> "BenchmarkIndex":
+        if not drop:
+            return self
+        keep = ~np.isin(self.hashes, np.fromiter(drop, dtype=np.uint64, count=len(drop)))
+        return BenchmarkIndex(self.hashes[keep], self.owners[keep], self.names, self.items)
+
+
+def build_index(items_by_benchmark: dict[str, Iterable]) -> BenchmarkIndex:
+    """The index of these benchmarks' items (anything with a .prompt)."""
+    names = tuple(items_by_benchmark)
+    parts, owners, counts = [], [], {}
+    for code, name in enumerate(names):
+        n = 0
+        for item in items_by_benchmark[name]:
+            hs = _hashes(tokens(str(item.prompt)))
+            parts.append(hs)
+            owners.append(np.full(len(hs), code, dtype=np.uint8))
+            n += 1
+        counts[name] = n
+    if not parts:
+        return BenchmarkIndex(np.zeros(0, dtype=np.uint64), np.zeros(0, dtype=np.uint8), names, counts)
+    every = np.concatenate(parts)
+    owner = np.concatenate(owners)
+    del parts, owners
+    unique, first, docs = np.unique(every, return_index=True, return_counts=True)
+    keep = docs < BOILERPLATE_MIN_DOCS
+    return BenchmarkIndex(unique[keep], owner[first[keep]], names, counts)
+
+
+def save_index(index: BenchmarkIndex, path: str | Path) -> None:
+    """Write the index as HASHES_PATH holds it: the n-gram hashes, their owners and the benchmark names and item counts,
+    never any benchmark text."""
+    np.savez_compressed(
+        path,
+        hashes=index.hashes.astype(np.uint64),
+        owners=index.owners.astype(np.uint8),
+        names=np.array(json.dumps(list(index.names))),
+        items=np.array(json.dumps(index.items)),
+    )
+
+
+def load_index(path: str | Path, names: Collection[str] | None = None) -> BenchmarkIndex:
+    """An index written by save_index; names: keep only these benchmarks' n-grams."""
+    with np.load(path, allow_pickle=False) as data:
+        hashes, owners = data["hashes"], data["owners"]
+        stored = tuple(json.loads(str(data["names"])))
+        items = {name: int(count) for name, count in json.loads(str(data["items"])).items()}
+    if names is not None:
+        keep = np.isin(owners, [code for code, name in enumerate(stored) if name in set(names)])
+        hashes, owners = hashes[keep], owners[keep]
+        items = {name: count for name, count in items.items() if name in set(names)}
+    return BenchmarkIndex(hashes, owners, stored, items)
+
+
+_INDEX_CACHE: dict[tuple, BenchmarkIndex] = {}
+
+
+def benchmark_index(names: tuple[str, ...] = SCAN_BENCHMARKS) -> BenchmarkIndex:
+    """The index of the named benchmarks' whole item pools, built once per process: from the committed hash file
+    (HASHES_PATH, ops/tools/side_tournament/benchmark_hashes.py) when it is there, else from the loaders (no TB2).
+    Raises when a pool cannot be loaded (the caller retries: no check runs on a partial index)."""
+    if LOADERS is None:
+        from validator.side_tournament import gates
+
+        loaders = gates.GATE_LOADERS
+    else:
+        loaders = LOADERS
+    from_file = HASHES_PATH is not None and Path(HASHES_PATH).is_file()
+    key = (names, str(HASHES_PATH) if from_file else id(loaders))
+    if key not in _INDEX_CACHE:
+        if from_file:
+            index = load_index(HASHES_PATH, names)
+        else:
+            logger.warning(f"No benchmark hash file at {HASHES_PATH}: the index is built from the loaders, without TB2")
+            available = tuple(name for name in names if name in loaders)
+            index = build_index({name: loaders[name]() for name in available})
+        logger.info(f"Benchmark contamination index: {len(index)} n-grams of {index.items}")
+        _INDEX_CACHE.clear()
+        _INDEX_CACHE[key] = index
+    return _INDEX_CACHE[key]
+
+
+# --- Our own question sets (the pool draw) ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QuestionSetCheck:
+    pool_excluded: frozenset[str]  # question ids never drawn into a pool
+    common: frozenset[int]  # benchmark n-grams common in the set: ignored for the stage
+    matches: dict[str, dict[str, int]] = field(default_factory=dict)  # excluded id -> benchmark -> n-grams
+
+
+def check_question_set(
+    stage: stages.Stage | str, questions: Iterable[tuple[str, str]], index: BenchmarkIndex | None = None
+) -> QuestionSetCheck:
+    """questions: (id, text) of a stage's whole set. The ids overlapping the stage's POOL_BENCHMARKS (MIN_NGRAMS distinct
+    n-grams, the set's common ones not counted) and the set's common benchmark n-grams (in more than COMMON_MAX_DOCS
+    questions). Streams the questions; keeps only matched hashes."""
+    stage = stages.as_stage(stage)
+    index = benchmark_index() if index is None else index
+    matched: dict[str, dict[int, str]] = {}
+    docs: Counter = Counter()
+    for qid, text in questions:
+        hit = index.match(text)
+        if hit:
+            matched[str(qid)] = hit
+            docs.update(hit.keys())  # per hash, the questions holding it
+    common = frozenset(h for h, count in docs.items() if count > COMMON_MAX_DOCS)
+    wanted = set(POOL_BENCHMARKS.get(stage, ()))
+    excluded: dict[str, dict[str, int]] = {}
+    for qid, hit in matched.items():
+        by_benchmark = Counter(name for h, name in hit.items() if h not in common and name in wanted)
+        if sum(by_benchmark.values()) >= MIN_NGRAMS:
+            excluded[qid] = dict(by_benchmark)
+    return QuestionSetCheck(frozenset(excluded), common, excluded)
+
+
+_SET_CACHE: dict[tuple, QuestionSetCheck] = {}
+
+
+def question_set_check(
+    stage: stages.Stage | str, questions: Iterable[tuple[str, str]], source_ref: str | None
+) -> QuestionSetCheck:
+    """check_question_set on the full index, cached per (stage, source_ref): a pinned set is checked once per process."""
+    stage = stages.as_stage(stage)
+    index = benchmark_index()
+    key = (stage, source_ref, id(index))
+    if source_ref is None or key not in _SET_CACHE:
+        check = check_question_set(stage, questions, index)
+        if check.pool_excluded:
+            logger.warning(
+                f"The {stage.value} question set ({source_ref}) has {len(check.pool_excluded)} questions overlapping crown "
+                "benchmarks: they are kept out of every pool"
+            )
+        if source_ref is None:
+            return check
+        _SET_CACHE[key] = check
+    return _SET_CACHE[key]
+
+
+# --- A miner's answers rows ----------------------------------------------------------------------------------------------
+
+
+@dataclass
+class RowsReport:
+    rows_scanned: int = 0
+    dropped_ids: list[str] = field(default_factory=list)
+    by_benchmark: Counter = field(default_factory=Counter)  # benchmark -> rows matching it
+
+    def record(self) -> dict:
+        """side_submission_answers.benchmark_scan."""
+        return {
+            "rows_scanned": self.rows_scanned,
+            "rows_matched": len(self.dropped_ids),
+            "benchmarks": dict(self.by_benchmark),
+            "examples": self.dropped_ids[:MAX_LISTED],
+        }
+
+
+def text_matches(text: str, index: BenchmarkIndex) -> dict[str, int]:
+    """benchmark -> distinct indexed n-grams of the text, only when they reach MIN_NGRAMS in total."""
+    hit = index.match(text)
+    if len(hit) < MIN_NGRAMS:
+        return {}
+    return dict(Counter(hit.values()))
+
+
+def scan_rows(rows: Iterable[dict], index: BenchmarkIndex) -> RowsReport:
+    """Rows ({"id", "completion"}, id = the row key, scan.keyed_rows) matching a benchmark, streamed."""
+    report = RowsReport()
+    for row in rows:
+        report.rows_scanned += 1
+        hit = text_matches(str(row.get("completion") or ""), index) if len(index) else {}
+        if hit:
+            report.dropped_ids.append(row["id"])
+            report.by_benchmark.update(hit.keys())
+    return report
+
+
+# --- A miner's repo files ------------------------------------------------------------------------------------------------
+
+
+def _is_binary(path: Path) -> bool:
+    with open(path, "rb") as handle:
+        return b"\0" in handle.read(_BINARY_PROBE)
+
+
+def _text_pieces(path: Path) -> Iterator[str]:
+    """A file's text in pieces cut at whitespace; a parquet file's string cells."""
+    if path.suffix == ".parquet":
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=1000):
+            for column in batch.columns:
+                if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+                    for value in column.to_pylist():
+                        if value:
+                            yield value + "\n"
+        return
+    with open(path, encoding="utf-8", errors="ignore") as handle:
+        carry = ""
+        while chunk := handle.read(REPO_READ_CHARS):
+            text = carry + chunk
+            cut = max(text.rfind(" "), text.rfind("\n"))
+            if cut <= 0:
+                carry = text
+                continue
+            yield text[:cut]
+            carry = text[cut:]
+        if carry:
+            yield carry
+
+
+def file_matches(path: Path, index: BenchmarkIndex) -> dict[str, int]:
+    """benchmark -> distinct n-grams of the file, streamed piece by piece (the last NGRAM - 1 tokens carried over)."""
+    hit: dict[int, str] = {}
+    tail: list[str] = []
+    for piece in _text_pieces(path):
+        toks = tail + tokens(piece)
+        hit.update(index.match_hashes(_hashes(toks)))
+        tail = toks[-(NGRAM - 1) :]
+    return dict(Counter(hit.values())) if len(hit) >= MIN_NGRAMS else {}
+
+
+def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
+    """side_submissions.benchmark_scan of a repo checkout: every regular file outside .git and answers/ (symlinks not
+    followed), binary files skipped (parquet read), files past the byte caps listed as not scanned."""
+    index = benchmark_index() if index is None else index
+    root = Path(root)
+    out = {"files_scanned": 0, "bytes_scanned": 0, "matched_files": [], "not_scanned": [], "benchmarks": list(index.names)}
+    if not len(index):
+        return out
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        rel_folder = Path(folder).relative_to(root)
+        dirs[:] = sorted(d for d in dirs if not (rel_folder == Path(".") and d in REPO_SKIP_DIRS) and d != ".git")
+        for name in sorted(files):
+            path = Path(folder) / name
+            rel = str(path.relative_to(root))
+            if path.is_symlink() or not path.is_file():
+                continue
+            size = path.stat().st_size
+            if size > REPO_MAX_FILE_BYTES or out["bytes_scanned"] + size > REPO_MAX_TOTAL_BYTES:
+                if len(out["not_scanned"]) < MAX_LISTED:
+                    out["not_scanned"].append(rel)
+                continue
+            try:
+                if path.suffix != ".parquet" and _is_binary(path):
+                    continue
+                hit = file_matches(path, index)
+            except Exception as e:  # noqa: BLE001 - an unreadable file (a broken parquet) is listed, never a crash
+                if len(out["not_scanned"]) < MAX_LISTED:
+                    out["not_scanned"].append(f"{rel} ({type(e).__name__})")
+                continue
+            out["files_scanned"] += 1
+            out["bytes_scanned"] += size
+            if hit:
+                out["matched_files"].append({"path": rel, "benchmarks": hit})
+    return out
+
+
+# --- Holds ---------------------------------------------------------------------------------------------------------------
+
+
+def _json(value) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def hold_reason(entry: dict, files: list[dict]) -> str | None:
+    """Why the entry is held for its benchmark matches (HOLD_MIN_ROWS rows over its open stage files, HOLD_MIN_REPO_FILES
+    repo files), or None."""
+    reasons = []
+    repo = _json(entry.get("benchmark_scan"))
+    matched_files = repo.get("matched_files") or []
+    if matched_files and len(matched_files) >= HOLD_MIN_REPO_FILES:
+        shown = ", ".join(f"{m['path']} ({', '.join(sorted(m.get('benchmarks') or {}))})" for m in matched_files[:3])
+        reasons.append(f"{len(matched_files)} repo files hold crown benchmark item text: {shown}")
+    rows = 0
+    by_benchmark: Counter = Counter()
+    for row in files:
+        if row.get("hotkey") != entry.get("hotkey") or row.get("rejected_at"):
+            continue
+        record = _json(row.get("benchmark_scan"))
+        rows += int(record.get("rows_matched") or 0)
+        by_benchmark.update(record.get("benchmarks") or {})
+    if rows >= HOLD_MIN_ROWS:
+        named = ", ".join(f"{name} {count}" for name, count in by_benchmark.most_common())
+        reasons.append(f"{rows} answers rows match crown benchmark items ({named})")
+    return f"{HOLD_PREFIX} {'; '.join(reasons)}" if reasons else None
+
+
+async def apply_benchmark_holds(
+    tournament_id: str, entries: dict[str, dict], files: list[dict], psql_db, discord_url=None
+) -> dict:
+    """Hold (code_review = needs_review) every entry with a heavy benchmark match whose code review passed ('clean'); run
+    after the reviews and copy checks, like copy_stage. Returns the holds placed (hotkey -> reason)."""
+    import validator.db.sql.side_tournament as side_sql
+    from validator.side_tournament import review
+
+    placed = {}
+    for hotkey, entry in entries.items():
+        if entry.get("code_review") != "clean":
+            continue
+        reason = hold_reason(entry, files)
+        if reason is None:
+            continue
+        if await side_sql.hold_clean_side_submission(tournament_id, hotkey, reason[:500], psql_db):
+            placed[hotkey] = reason
+            logger.warning(f"Side tournament {tournament_id}: {hotkey} is held: {reason}")
+            await review._notify(tournament_id, hotkey, "needs_review", reason, discord_url, "Side tournament benchmark scan")
+    return placed

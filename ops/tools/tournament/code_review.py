@@ -145,12 +145,14 @@ async def resolve_side(connection, tournament_id: str, hotkey: str, command: str
             status,
             reviewable,
         )
-        # From a stage, the entry's copy check hold (needs_review, "copy check: ...") is not a review of the commit and stays.
+        # From a stage, the entry's copy check or benchmark scan hold (needs_review, "copy check: ...", "benchmark scan: ...")
+        # is not a review of the commit and stays.
         entry = await connection.execute(
             """
             UPDATE side_submissions SET code_review = $4
             WHERE tournament_id = $1 AND hotkey = $2 AND commit_hash = $3 AND code_review = ANY($5::text[])
-              AND (NOT $6 OR COALESCE(code_review_reason, '') NOT LIKE '%copy check:%')
+              AND (NOT $6 OR (COALESCE(code_review_reason, '') NOT LIKE '%copy check:%'
+                              AND COALESCE(code_review_reason, '') NOT LIKE 'benchmark scan:%'))
             """,
             tournament_id,
             hotkey,

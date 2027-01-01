@@ -1,0 +1,82 @@
+"""Build the Cascade tournament's benchmark hash file (validator/side_tournament/contamination.HASHES_PATH).
+
+The file holds the blake2b word n-gram hashes of every item of every crown benchmark (contamination.SCAN_BENCHMARKS), and
+never their text: IFEval, AIME, BeyondAIME, LiveCodeBench and MMLU-Pro through their loaders
+(validator/side_tournament/gates.GATE_LOADERS, network and the datasets package needed), TB2 from a local clone of its
+task repo (ops/tools/benchmarks/constants.TB2_DATASET): each task's instruction (instruction.md, or the instruction of
+task.yaml) and its reference solution (solution/solve.sh, solution.sh).
+
+    python -m ops.tools.side_tournament.benchmark_hashes --tb2-repo /data/terminal-bench-2 \\
+        [--out validator/side_tournament/benchmark_ngrams.npz]
+
+Commit the file it writes. Rebuild it when a benchmark's item set changes (a new LCB release, CROWN_SEVENTH_BENCHMARK).
+Without --tb2-repo the file has no TB2 n-grams (printed). Side effects: downloads the benchmark pools, writes --out.
+"""
+
+import argparse
+from pathlib import Path
+
+from ops.tools.benchmarks.common import BenchmarkItem
+
+
+TB2_INSTRUCTION_FILES = ("instruction.md",)
+TB2_SOLUTION_FILES = ("solution/solve.sh", "solution.sh")
+
+
+def tb2_items(repo: str | Path) -> list[BenchmarkItem]:
+    """One item per task directory of a TB2 clone (a directory holding an instruction), its prompt the instruction and
+    the reference solution."""
+    import yaml
+
+    items = []
+    for task in sorted(p for p in Path(repo).rglob("*") if p.is_dir() and ".git" not in p.parts):
+        parts = []
+        for name in TB2_INSTRUCTION_FILES:
+            if (task / name).is_file():
+                parts.append((task / name).read_text(encoding="utf-8", errors="ignore"))
+        if not parts and (task / "task.yaml").is_file():
+            spec = yaml.safe_load((task / "task.yaml").read_text(encoding="utf-8", errors="ignore")) or {}
+            if isinstance(spec, dict) and spec.get("instruction"):
+                parts.append(str(spec["instruction"]))
+        if not parts:
+            continue
+        for name in TB2_SOLUTION_FILES:
+            if (task / name).is_file():
+                parts.append((task / name).read_text(encoding="utf-8", errors="ignore"))
+        items.append(BenchmarkItem(id=str(task.relative_to(repo)), prompt="\n\n".join(parts)))
+    return items
+
+
+def build(tb2_repo: str | None, loaders: dict | None = None):
+    from validator.side_tournament import contamination
+
+    if loaders is None:
+        from validator.side_tournament import gates
+
+        loaders = gates.GATE_LOADERS
+    pools = {}
+    for name in contamination.SCAN_BENCHMARKS:
+        if name == "tb2":
+            if tb2_repo:
+                pools[name] = tb2_items(tb2_repo)
+        elif name in loaders:
+            pools[name] = loaders[name]()
+    return contamination.build_index(pools)
+
+
+def main() -> None:
+    from validator.side_tournament import contamination
+
+    parser = argparse.ArgumentParser(description="Build the Cascade tournament's benchmark n-gram hash file.")
+    parser.add_argument("--tb2-repo", help="a local clone of the TB2 task repo")
+    parser.add_argument("--out", default=str(contamination.HASHES_PATH))
+    args = parser.parse_args()
+    index = build(args.tb2_repo)
+    contamination.save_index(index, args.out)
+    print(f"Wrote {len(index)} n-gram hashes of {index.items} to {args.out}")
+    if not args.tb2_repo:
+        print("No --tb2-repo: the file has no TB2 n-grams.")
+
+
+if __name__ == "__main__":
+    main()

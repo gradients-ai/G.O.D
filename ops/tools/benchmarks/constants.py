@@ -83,6 +83,16 @@ GATE_TB2_ENABLED = False
 # checker library) or GPQA-Diamond. None until decided: the crown runs on the others. Once set it needs a loader, a size,
 # a reward and an index in validator/side_tournament/gates.py.
 CROWN_SEVENTH_BENCHMARK: str | None = None
+# The crown mismatch check (bot default, 2027-01-01; validator/side_tournament/final.crown_mismatch): a finalist that takes the
+# crown with a large jump over the boss's stored crown scores, but no matching jump on the final's held-out gates (our own
+# test splits, heldout:*, its uplift over the final's start model), is held for human review instead of crowned.
+# A broad jump: the mean improvement over the crown benchmarks is at least CROWN_MISMATCH_MEAN_JUMP, and the held-out uplift
+# is below CROWN_MISMATCH_HELDOUT_SHARE of it. A spike: one crown benchmark improves by at least CROWN_MISMATCH_SPIKE_JUMP
+# and the held-out uplift is below CROWN_MISMATCH_SPIKE_HELDOUT_MIN. Score units ([0, 1]; 0.05 = 5 points).
+CROWN_MISMATCH_MEAN_JUMP = 0.05
+CROWN_MISMATCH_HELDOUT_SHARE = 0.25
+CROWN_MISMATCH_SPIKE_JUMP = 0.10
+CROWN_MISMATCH_SPIKE_HELDOUT_MIN = 0.01
 # Bot default: a gate eval of one model that fails this many times in one validator process fails the gate closed.
 GATE_EVAL_ATTEMPTS = 3
 

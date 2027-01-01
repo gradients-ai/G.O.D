@@ -976,11 +976,14 @@ async def _update_side_answers(
         return result == "UPDATE 1"
 
 
-async def record_side_repo_answers(tournament_id: str, hotkey: str, records: dict[str, dict], psql_db: PSQLDB) -> None:
+async def record_side_repo_answers(
+    tournament_id: str, hotkey: str, records: dict[str, dict], psql_db: PSQLDB, benchmark_scan: dict | None = None
+) -> None:
     """Store what the reveal read from a cascade entrant's repo, in one transaction: one side_submission_answers row per
     stage that has files (records: stage -> {"answers_sha256", then "answers_object_key" and "rows_submitted" when
     revealed, or "rejected_reason"}), and side_submissions.revealed_at (the entry's repo was read; a stage with no row
-    has no answers). A stage row that exists already is kept."""
+    has no answers) with the benchmark scan of its repo files (contamination.scan_repo). A stage row that exists already
+    is kept."""
     async with await psql_db.connection() as connection:
         connection: Connection
         async with connection.transaction():
@@ -1004,9 +1007,13 @@ async def record_side_repo_answers(tournament_id: str, hotkey: str, records: dic
                     rejected[:500] if rejected else None,
                 )
             await connection.execute(
-                f"UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET revealed_at = NOW() WHERE tournament_id = $1 AND hotkey = $2",
+                f"""
+                UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET revealed_at = NOW(), benchmark_scan = $3::JSONB
+                WHERE tournament_id = $1 AND hotkey = $2
+                """,
                 tournament_id,
                 hotkey,
+                None if benchmark_scan is None else json.dumps(benchmark_scan),
             )
 
 
@@ -1052,10 +1059,36 @@ async def mark_side_answers_cleaned(
     )
 
 
-async def mark_side_answers_scanned(tournament_id: str, hotkey: str, stage: str, rows_dropped_scan: int, psql_db: PSQLDB) -> bool:
+async def mark_side_answers_scanned(
+    tournament_id: str, hotkey: str, stage: str, rows_dropped_scan: int, psql_db: PSQLDB, benchmark_scan: dict | None = None
+) -> bool:
+    """The stage file is scanned: rows_dropped_scan rows dropped by the pool and benchmark scans; benchmark_scan the
+    benchmark scan's record (contamination.RowsReport.record)."""
     return await _update_side_answers(
-        tournament_id, hotkey, stage, "scanned_at = NOW(), rows_dropped_scan = $4", (rows_dropped_scan,), psql_db
+        tournament_id,
+        hotkey,
+        stage,
+        "scanned_at = NOW(), rows_dropped_scan = $4, benchmark_scan = $5::JSONB",
+        (rows_dropped_scan, None if benchmark_scan is None else json.dumps(benchmark_scan)),
+        psql_db,
     )
+
+
+async def hold_clean_side_submission(tournament_id: str, hotkey: str, reason: str, psql_db: PSQLDB) -> bool:
+    """Hold an entry (code_review = needs_review with the reason) only where its code review passed it ('clean'): a hold
+    or an operator's decision is never overwritten. True when it was held now."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        result = await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET code_review = 'needs_review', code_review_reason = $3
+            WHERE tournament_id = $1 AND hotkey = $2 AND code_review = 'clean'
+            """,
+            tournament_id,
+            hotkey,
+            reason,
+        )
+        return result == "UPDATE 1"
 
 
 async def record_side_answers_copy_check(

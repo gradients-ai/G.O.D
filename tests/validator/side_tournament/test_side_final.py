@@ -75,6 +75,8 @@ class World:
         self.gate_calls: list[tuple[str, str | None]] = []
         self.regression_calls: list[tuple[str, str]] = []
         self.regression_regress: dict[str, float] = {}  # benchmark -> drop of the challenger against the start model
+        # benchmark -> gain over the start model; the held-out gain matches the crown's jump (final.crown_mismatch)
+        self.heldout_gain: dict[str, float] = {"heldout:if": 0.25}
         self.previous_candidates: list[dict] = [{"hotkey": C, "repo": CROWNED_MODEL, "lower_bound": None}]
         self.created = 0
         self.participants: dict = {}
@@ -212,7 +214,10 @@ class World:
                 round_number=final.SIDE_FINAL_ROUND_NUMBER,
                 benchmarks=names,
                 per_benchmark={
-                    name: {"challenger_mean": POINT - world.regression_regress.get(name, 0.0), "boss_mean": POINT}
+                    name: {
+                        "challenger_mean": POINT - world.regression_regress.get(name, 0.0) + world.heldout_gain.get(name, 0.0),
+                        "boss_mean": POINT,
+                    }
                     for name in names
                 },
                 allowances={name: 0.02 for name in names},
@@ -649,3 +654,77 @@ def test_the_final_task_by_hours_alone_gets_four_gpus():
     assert plain == GpuRequirement.H100_2X  # an Affine task that is not on OWN_PREVIOUS_ROUND keeps 2xH100
     no_hours = gpu_requirements.get_tournament_gpu_requirement(TaskType.GRPOTASK, 0, **kwargs)
     assert no_hours == GpuRequirement.H100_2X
+
+
+# --- The crown mismatch check (final.crown_mismatch) ---------------------------------------------------------------------
+
+
+def _crown(**improvements) -> dict:
+    return {"benchmarks": {name: {"outcome": "win", "improvement": value} for name, value in improvements.items()}}
+
+
+def _regression(**uplifts) -> dict:
+    return {"uplifts": {name.replace("heldout_", "heldout:"): value for name, value in uplifts.items()}}
+
+
+@pytest.mark.parametrize(
+    "crown,regression,held",
+    [
+        (_crown(ifeval=0.01, maths=0.02), _regression(heldout_if=0.0), False),  # small gains: nothing to explain
+        (_crown(ifeval=0.08, maths=0.06), _regression(heldout_if=0.03), False),  # broad jump, held-out moves with it
+        (_crown(ifeval=0.08, maths=0.06), _regression(heldout_if=0.005), True),  # broad jump, held-out flat
+        (_crown(ifeval=0.08, maths=0.06), _regression(maths=0.2), True),  # a public gate is not a held-out one
+        (_crown(ifeval=0.08, maths=0.06), None, True),  # no held-out measurement counts as none
+        (_crown(ifeval=0.0, maths=0.0, lcb=0.12), _regression(heldout_if=0.0), True),  # one spike, held-out flat
+        (_crown(ifeval=0.0, maths=0.0, lcb=0.12), _regression(heldout_if=0.02), False),  # a spike with a held-out gain
+        (_crown(ifeval=0.0, maths=0.0, lcb=0.12), _regression(heldout_if=0.02, heldout_maths=-0.01), True),  # mean +0.5
+    ],
+)
+def test_crown_mismatch_thresholds(crown, regression, held):
+    hold = final.crown_mismatch(crown, regression)
+    assert (hold is not None) is held
+    if held:
+        assert hold["reason"] and hold["heldout_needed"] > 0
+
+
+def test_crown_mismatch_thresholds_are_the_named_constants(monkeypatch):
+    crown, regression = _crown(ifeval=0.04, maths=0.04), _regression(heldout_if=0.0)
+    assert final.crown_mismatch(crown, regression) is None  # a 4-point mean is under CROWN_MISMATCH_MEAN_JUMP
+    monkeypatch.setattr(final.bcst, "CROWN_MISMATCH_MEAN_JUMP", 0.03)
+    assert final.crown_mismatch(crown, regression) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_crown_jump_without_a_held_out_jump_is_held_for_a_human(monkeypatch):
+    world = World(PREVIOUS)
+    world.heldout_gain = {}  # 25 points up on every crown benchmark, flat on our own held-out split
+    config = world.install(monkeypatch)
+    results = await _drive(world, config)
+    assert not any(results) and world.verdict is None and world.payouts is None  # nothing paid while held
+    gates_row = world.candidates[A]["gates"]
+    assert world.candidates[A]["gates_passed"] is False and gates_row["crown"]["crowned"] is True
+    assert gates_row["crown_hold"]["status"] == final.CROWN_HOLD_PENDING
+    assert await final.crown_hold_status(TID, SimpleNamespace()) == final.CROWN_HOLD_PENDING
+    assert len(world.gate_calls) == 1  # the gates are not run again while the hold waits
+
+    # an operator awards it (ops/tools/side_tournament/crown_hold.py): the next step concludes with the finalist crowned
+    passed, view = final.resolve_crown_hold(gates_row, award=True, note="checked")
+    world.candidates[A].update(gates_passed=passed, gates=view)
+    assert await _step(config) is True
+    assert world.verdict["winner_hotkey"] == A and world.verdict["champion_hotkey"] == A
+    assert "crown held for human review (awarded)" in world.verdict["verdict_text"]
+    with pytest.raises(ValueError):
+        final.resolve_crown_hold(view, award=False)  # decided once
+
+
+@pytest.mark.asyncio
+async def test_a_denied_crown_hold_leaves_the_boss(monkeypatch):
+    world = World(PREVIOUS)
+    world.heldout_gain = {}
+    config = world.install(monkeypatch)
+    await _drive(world, config)
+    passed, view = final.resolve_crown_hold(world.candidates[A]["gates"], award=False)
+    world.candidates[A].update(gates_passed=passed, gates=view)
+    assert await _step(config) is True
+    assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] == C
+    assert "crown withheld after human review" in world.verdict["verdict_text"]

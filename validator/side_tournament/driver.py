@@ -21,11 +21,14 @@ Stages, in order (what in the database says the stage is done; the returned name
                last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
   clean, scan  per stage file: clean.clean_answers against the stage's pool, every kept row graded with the stage's grader
                (grade.grade_rows: grade, don't drop; each row keeps its "score"), then the n-gram scan on the stage's own
-               index (scan.build_stage_index, scan.STAGE_SCAN) and the embedding scan on the stage's own ledger shard
+               index (scan.build_stage_index, scan.STAGE_SCAN), the crown benchmarks' n-gram scan (contamination.scan_rows) and the
+               embedding scan on the stage's own ledger shard
                (embed_job.SCAN_SHARDS). A stage file not cleaned and scanned SIDE_STAGE_GRACE_HOURS after the draw is
                rejected (fail closed: the entrant plays without it).            done: side_submission_answers.scanned_at
   copy check   copy_stage.run_stage_copy_check once per stage, with the stage's constants, on that stage's checked files;
-               a copier is held (code_review needs_review) until an operator resolves it.
+               a copier is held (code_review needs_review) until an operator resolves it. Then
+               contamination.apply_benchmark_holds: an entry with heavy crown benchmark matches (answers rows or repo
+               files) is held the same way.
   roster       round 1 is created only when the roster is complete (_roster_complete): every stage file is settled and
                every live entrant is ready, excluded, or held past SIDE_REVIEW_HOLD_HOURS after the draw.
   r1           start model stored (side_sql.start_side_round) -> round task (rounds.create_side_round_task, every ready
@@ -78,6 +81,7 @@ from validator.infrastructure.minio_client import async_minio_client
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.side_tournament import advance
 from validator.side_tournament import clean
+from validator.side_tournament import contamination
 from validator.side_tournament import copy_stage
 from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
@@ -162,6 +166,8 @@ class PoolSource:
     train_ids: set[str]
     source_ref: str | None = None
     pool_excluded: frozenset[str] = frozenset()  # ids the pool draw never takes (code: its audit's, pool_audit_exclusions)
+    # benchmark n-grams common in the set (our template phrases): the stage's answers scan ignores them (contamination)
+    benchmark_common: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -239,7 +245,8 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
     file checked against its hash). Every question of the train and test file (code: the one questions file) is a
     candidate, its texts the scan's (scan.pool_texts: maths the prompt and the gold answer, IF the prompt and the
     constraint arguments, code the legend and the tests); train_ids are the train file's; pool_excluded the ids its pinned
-    pool audit keeps out of the draw (code; stage_data.pool_audit_exclusions, empty for IF and maths). Raises
+    pool audit keeps out of the draw (code; stage_data.pool_audit_exclusions) and, for IF and maths, the questions
+    overlapping IFEval, AIME, BeyondAIME or MMLU-Pro (contamination.question_set_check). Raises
     stages.StageDatasetNotConfigured (a NotImplementedError) while the stage has no version, DataFetchError while the set
     or its pinned audit cannot be read or does not match: the pool stage holds with the reason."""
     from validator.side_tournament import stage_data
@@ -262,12 +269,16 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
             if qid not in candidates:
                 question, answer = scan.pool_texts(stage, str(prompt), extra)
                 candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
+    bench = await asyncio.to_thread(
+        contamination.question_set_check, stage, [(c.id, c.prompt) for c in candidates.values()], files.source_ref
+    )
     return PoolSource(
         build_id=None,
         candidates=list(candidates.values()),
         train_ids=train_ids,
         source_ref=files.source_ref,
-        pool_excluded=pool_excluded,
+        pool_excluded=frozenset(pool_excluded) | bench.pool_excluded,
+        benchmark_common=bench.common,
     )
 
 
@@ -409,6 +420,7 @@ class _Run:
         self.pool_rows: dict[str, list[dict]] = {}
         self._sources: dict[str, PoolSource] = {}
         self._indexes: dict[str, scan.PoolIndex] = {}
+        self._benchmark_indexes: dict[str, contamination.BenchmarkIndex] = {}
         self._extras: dict[str, dict[str, dict]] = {}
 
     def pool_ids(self, stage: str) -> set[str]:
@@ -453,6 +465,14 @@ class _Run:
                 ((c.prompt, c.grading_extra()) for c in source.candidates),
             )
         return self._indexes[stage]
+
+    async def benchmark_index(self, stage: str) -> contamination.BenchmarkIndex:
+        """The crown benchmarks' n-gram index without the stage set's own common phrases (contamination)."""
+        if stage not in self._benchmark_indexes:
+            common = (await self.source(stage)).benchmark_common
+            index = await asyncio.to_thread(contamination.benchmark_index)
+            self._benchmark_indexes[stage] = index.without(common)
+        return self._benchmark_indexes[stage]
 
 
 async def _entries(run: _Run) -> dict[str, dict]:
@@ -556,13 +576,15 @@ async def _scan_one(run: _Run, row: dict) -> None:
     rows = await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
     keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
     report = scan.scan_ngram(keyed, await run.index(stage), hotkey)
-    dropped = set(report.dropped_ngram_ids)
+    bench = contamination.scan_rows(keyed, await run.benchmark_index(stage))
+    report.dropped_benchmark_ids = [row_id for row_id in bench.dropped_ids if row_id not in set(report.dropped_ngram_ids)]
+    dropped = report.dropped_ids()
     survivors = [r for r in keyed if r["id"] not in dropped]
     questions = scan.embed_pool_questions(stage, ((c.id, c.prompt) for c in await run.pool_candidates(stage)))
     scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions, run.db, stage=stage))
     if report.dropped_scan:
         await reveal.upload_stage_answers(tid, hotkey, stage, list(scan.keep_rows(rows, report)))
-    await side_sql.mark_side_answers_scanned(tid, hotkey, stage, report.dropped_scan, run.db)
+    await side_sql.mark_side_answers_scanned(tid, hotkey, stage, report.dropped_scan, run.db, benchmark_scan=bench.record())
     logger.info(f"Scanned the {stage} file of {hotkey} in {tid}: {report.summary(max_examples=0)}")
 
 
@@ -701,8 +723,10 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
     # No code review here: it runs after round 1 on its top 8 (_review_field).
     if not await _copy_checks(run, entries):
         return None
+    # a benchmark hold (like the copy check) keeps the entry out of the roster
+    await contamination.apply_benchmark_holds(tid, entries, await _stage_files(run, entries), run.db, run.config.discord_url)
     entries = await _entries(run)
-    files = await _stage_files(run, entries)  # the copy checks wrote to them
+    files = await _stage_files(run, entries)  # the copy checks and benchmark holds wrote to them
     if not _roster_complete(entries, files, now, drawn_at):
         return None
     standing = {hotkey: _standing(entry, files) for hotkey, entry in entries.items()}
@@ -925,7 +949,7 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
     start = await side_sql.start_side_round(
         tid, FINAL_STAGE.round_number, FINAL_STAGE.stage.value, start_repo, db, start_model_revision=start_revision
     )
-    if now > _utc(last["published_at"]) + timedelta(hours=SIDE_FINAL_STAGE_HOURS):
+    if now > _utc(last["published_at"]) + timedelta(hours=SIDE_FINAL_STAGE_HOURS) and not await _crown_held(tid, db):
         # run_final_step retries failed training, evals and gates for ever: past the deadline an operator takes over.
         message = (
             f"Side tournament {tid}: the final has not finished {SIDE_FINAL_STAGE_HOURS} h after round {n}; it needs an operator"
@@ -943,6 +967,16 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
         await tournament_sql.update_tournament_status(tid, TournamentStatus.COMPLETED.value, db)
         return "completed"
     return "final"
+
+
+async def _crown_held(tournament_id: str, db) -> bool:
+    """The final's crown is held for human review (final.crown_hold_status): the final waits on the operator's decision
+    past SIDE_FINAL_STAGE_HOURS, then concludes."""
+    try:
+        return await _final_module().crown_hold_status(tournament_id, db) is not None
+    except Exception as e:  # noqa: BLE001 - unreadable: the operator alert stands
+        logger.warning(f"Side tournament {tournament_id}: the crown hold could not be read: {e}")
+        return False
 
 
 async def _rounds_and_final(run: _Run, r1_players: list[str] | None, final_step, now: datetime) -> str:

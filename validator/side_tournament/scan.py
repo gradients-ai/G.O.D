@@ -586,14 +586,21 @@ class MinerScanReport:
     dropped_embed: int = 0
     dropped_ngram_ids: list[str] = field(default_factory=list)
     dropped_embed_ids: list[str] = field(default_factory=list)
+    # rows matching a crown benchmark's items (contamination.scan_rows), dropped with the rest
+    dropped_benchmark_ids: list[str] = field(default_factory=list)
+
+    @property
+    def dropped_benchmark(self) -> int:
+        return len(self.dropped_benchmark_ids)
 
     @property
     def dropped_scan(self) -> int:
-        """Value for side_submissions.rows_dropped_scan: rows dropped by either stage, once each."""
-        return len(set(self.dropped_ngram_ids) | set(self.dropped_embed_ids))
+        """Value for side_submissions.rows_dropped_scan: rows dropped by any stage (pool n-grams, embeddings, benchmark
+        n-grams), once each."""
+        return len(self.dropped_ids())
 
     def dropped_ids(self) -> set[str]:
-        return set(self.dropped_ngram_ids) | set(self.dropped_embed_ids)
+        return set(self.dropped_ngram_ids) | set(self.dropped_embed_ids) | set(self.dropped_benchmark_ids)
 
     def summary(self, max_examples: int = MAX_EXAMPLE_IDS) -> dict:
         return {
@@ -601,6 +608,7 @@ class MinerScanReport:
             "rows_scanned": self.rows_scanned,
             "dropped_ngram": self.dropped_ngram,
             "dropped_embed": self.dropped_embed,
+            "dropped_benchmark": self.dropped_benchmark,
             "dropped_scan": self.dropped_scan,
             "examples_ngram": self.dropped_ngram_ids[:max_examples],
             "examples_embed": self.dropped_embed_ids[:max_examples],
@@ -620,7 +628,7 @@ def scan_ngram(rows: Iterable[dict], index: PoolIndex, hotkey: str = "") -> Mine
 
 def apply_embed_flags(report: MinerScanReport, flagged_ids: Iterable[str]) -> MinerScanReport:
     """Stage 2 result: ids flagged by the embedding job. Ids already dropped by stage 1 are not counted twice."""
-    already = set(report.dropped_ngram_ids)
+    already = set(report.dropped_ngram_ids) | set(report.dropped_benchmark_ids)
     report.dropped_embed_ids = sorted(set(flagged_ids) - already)
     report.dropped_embed = len(report.dropped_embed_ids)
     return report
