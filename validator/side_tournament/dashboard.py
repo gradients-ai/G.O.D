@@ -1,0 +1,231 @@
+"""The Cascade block of the tournament details endpoint: each round's entrants, scores and outcome, the final's crown and the
+prize, read from the side tournament tables. The page that shows it computes nothing, so every number it needs is here.
+
+Served: hotkeys, mean round scores and ranks, advancement, entry rejection (a flag, never its reason), round outcomes, the
+crown's per-benchmark outcome and lead over the boss, the verdict and the paid places. Never served: answers urls or object
+keys, pool ids, per-question or per-item scores, copy check, code review, gate detail or the candidates tried.
+
+Round shape: round 1 IF, round 2 maths, the code final (round 4), then the crown of the final's challenger against the
+boss's stored benchmark scores. The boss does not play a round, so a round has no head-to-head against it."""
+
+import json
+
+import validator.db.sql.side_tournament as side_sql
+import validator.db.sql.side_tournament_dashboard as dashboard_sql
+from validator.db.database import PSQLDB
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.scoring.constants import EMISSION_CASCADE_SHARE
+from validator.side_tournament import stages
+from validator.tournament.constants import CROWN_MAX_NON_WINS
+from validator.tournament.models import CascadeCrownComparison
+from validator.tournament.models import CascadeDetails
+from validator.tournament.models import CascadeFinal
+from validator.tournament.models import CascadePayout
+from validator.tournament.models import CascadePrize
+from validator.tournament.models import CascadePrizePlace
+from validator.tournament.models import CascadeStage
+from validator.tournament.models import CascadeStageEntrant
+from validator.tournament.models import CascadeStartModel
+from validator.tournament.models import CascadeTournamentData
+from validator.tournament.models import TournamentData
+
+
+BOSS_HOTKEY = EMISSION_BURN_HOTKEY  # final.BOSS_HOTKEY: the boss's participant row, never an entrant here
+
+BENCHMARK_LABELS = {
+    "ifeval": "IFEval",
+    "maths": "AIME",
+    "beyond_aime": "BeyondAIME",
+    "lcb": "LiveCodeBench",
+    "mmlu_pro": "MMLU-Pro",
+    "tb2": "Terminal-Bench 2",
+    "ifbench": "IFBench",
+    "gpqa_diamond": "GPQA-Diamond",
+}
+
+# The crown's outcomes (HeadToHeadOutcome) in the words of the miner guide.
+CROWN_OUTCOMES = {"win": "win", "within_smaller": "ahead", "within_larger": "level", "beyond": "beyond"}
+
+
+def _json(value) -> dict:
+    if isinstance(value, str):
+        value = json.loads(value)
+    return value if isinstance(value, dict) else {}
+
+
+def _entrants(
+    hotkeys: list[str], scores: dict[str, float], advanced: set[str], rejected: set[str]
+) -> list[CascadeStageEntrant]:
+    """Scored entrants best first (rank 1 the best mean; ties by hotkey), then the unscored by hotkey."""
+    seen = [hotkey for hotkey in dict.fromkeys(hotkeys) if hotkey != BOSS_HOTKEY]
+    scored = sorted((h for h in seen if h in scores), key=lambda h: (-scores[h], h))
+    unscored = sorted(h for h in seen if h not in scores)
+    out = [
+        CascadeStageEntrant(hotkey=h, score=scores[h], rank=i, advanced=h in advanced, rejected=h in rejected)
+        for i, h in enumerate(scored, start=1)
+    ]
+    out += [CascadeStageEntrant(hotkey=h, advanced=h in advanced, rejected=h in rejected) for h in unscored]
+    return out
+
+
+def _stage(
+    item: stages.StageSpec,
+    result: dict | None,
+    players: list[str],
+    scores: dict[str, float],
+    n_questions: int | None,
+    rejected: set[str],
+    verdict: dict | None,
+) -> CascadeStage:
+    advanced = set((result or {}).get("advanced_hotkeys") or [])
+    published_at = (result or {}).get("published_at")
+    if item.is_final and verdict is not None:
+        published_at = published_at or verdict.get("created_at")
+    status = "pending" if result is None and published_at is None else ("published" if published_at else "active")
+    start = None
+    if result is not None and result.get("start_model_repo"):
+        start = CascadeStartModel(repo=result["start_model_repo"], revision=result.get("start_model_revision"))
+    return CascadeStage(
+        round_number=item.round_number,
+        stage=item.stage.value,
+        status=status,
+        published_at=published_at,
+        n_questions=n_questions,
+        start_model=start,
+        entrants=_entrants(players + list(scores), scores, advanced, rejected),
+        winner_hotkey=(result or {}).get("winner_hotkey"),
+        winner_is_boss=bool((result or {}).get("winner_is_boss")),
+        carried_forward=bool((result or {}).get("carried_forward")),
+        gates_passed=(result or {}).get("gates_passed"),
+    )
+
+
+def _crown_benchmarks() -> tuple[str, ...]:
+    from validator.side_tournament import gates
+
+    return gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
+
+
+def _final(final_stage: CascadeStage, candidates: list[dict], verdict: dict | None, week_one: bool, runner_up: str | None):
+    """The final: its challenger (the candidate whose checks ran, else the best final score), the crown's per-benchmark
+    outcomes (pending until it runs; none in week 1, where there is no boss to compare with) and the verdict."""
+    checked = [c for c in candidates if c.get("gates_passed") is not None]
+    scored = [e.hotkey for e in final_stage.entrants if e.score is not None]
+    challenger = (checked or candidates or [None])[0]
+    challenger_hotkey = challenger["hotkey"] if challenger else (scored[0] if scored else None)
+    if challenger_hotkey is None and final_stage.entrants:
+        challenger_hotkey = final_stage.entrants[0].hotkey
+    others = [e.hotkey for e in final_stage.entrants if e.hotkey != challenger_hotkey]
+    runner_up = others[0] if others else (runner_up if runner_up != challenger_hotkey else None)
+
+    gate_view = _json(challenger.get("gates")) if challenger else {}
+    regression = gate_view.get("regression") or {}
+    crown = gate_view.get("crown") or {}
+    comparisons = [
+        CascadeCrownComparison(
+            benchmark=name,
+            label=BENCHMARK_LABELS.get(name, name),
+            delta=row.get("improvement"),
+            outcome=CROWN_OUTCOMES.get(row.get("outcome"), "beyond"),
+        )
+        for name, row in (crown.get("benchmarks") or {}).items()
+    ]
+    if not comparisons and not week_one and verdict is None:
+        comparisons = [
+            CascadeCrownComparison(benchmark=name, label=BENCHMARK_LABELS.get(name, name), outcome="pending")
+            for name in _crown_benchmarks()
+        ]
+
+    if verdict is None:
+        outcome = "pending"
+    elif verdict.get("week_one"):
+        outcome = "week_one"
+    elif verdict.get("boss_holds"):
+        outcome = "boss_holds"
+    else:
+        outcome = "crowned"
+    of = len(comparisons)
+    return CascadeFinal(
+        challenger_hotkey=challenger_hotkey,
+        runner_up_hotkey=runner_up,
+        regression_passed=regression.get("passed"),
+        comparisons=comparisons,
+        wins=sum(c.outcome == "win" for c in comparisons),
+        needed=max(of - CROWN_MAX_NON_WINS, 0) if of else None,
+        of=of,
+        verdict=outcome,
+        verdict_text=(verdict or {}).get("verdict_text"),
+        champion_hotkey=(verdict or {}).get("champion_hotkey"),
+    )
+
+
+def _prize(tournament: TournamentData, payouts: list[dict], verdict: dict | None) -> CascadePrize:
+    """The paid places from the verdict's payout rows (each row's amount is its place share times the Cascade share), and
+    the fraction of miner emissions the weight setter pays for them (0 when it burns the pool)."""
+    from validator.scoring.tournaments import get_cascade_tournament_weights_from_data
+    from validator.side_tournament.final import SIDE_PLACE_SHARES
+    from validator.side_tournament.final import SIDE_SECOND_PLACE_WIN_BONUS
+
+    places = []
+    for row in payouts:
+        share = row["amount"] / EMISSION_CASCADE_SHARE if EMISSION_CASCADE_SHARE else 0.0
+        bonus = 0
+        if row["place"] == 2 and share > SIDE_PLACE_SHARES[1]:
+            bonus = round((share - SIDE_PLACE_SHARES[1]) / SIDE_SECOND_PLACE_WIN_BONUS)
+        places.append(CascadePrizePlace(position=row["place"], hotkey=row["hotkey"], share=share, bonus_wins=bonus))
+    of_total = None
+    if verdict is not None:
+        data = CascadeTournamentData(
+            tournament_id=tournament.tournament_id,
+            created_at=getattr(tournament, "created_at", None),
+            payouts=[CascadePayout(place=r["place"], hotkey=r["hotkey"], amount=r["amount"]) for r in payouts],
+        )
+        of_total = sum(get_cascade_tournament_weights_from_data(data).values()) * EMISSION_CASCADE_SHARE
+    return CascadePrize(emission_share=EMISSION_CASCADE_SHARE, final=verdict is not None, places=places, of_total=of_total)
+
+
+async def cascade_details(tournament: TournamentData, psql_db: PSQLDB) -> CascadeDetails:
+    tid = tournament.tournament_id
+    submissions = await side_sql.get_side_submissions(tid, psql_db)
+    results = {int(r["round_number"]): r for r in await side_sql.get_side_round_results(tid, psql_db)}
+    score_rows = await dashboard_sql.get_side_round_scores(tid, psql_db)
+    counts = await dashboard_sql.get_side_round_question_counts(tid, psql_db)
+    candidates = await side_sql.get_side_final_candidates(tid, psql_db)
+    verdict = await side_sql.get_side_final_verdict(tid, psql_db)
+    payouts = await side_sql.get_side_payouts(tid, psql_db)
+    previous = await side_sql.get_previous_side_champion(tid, psql_db)
+
+    scores: dict[int, dict[str, float]] = {}
+    for row in score_rows:
+        if row["n"]:
+            scores.setdefault(int(row["round_number"]), {})[row["hotkey"]] = float(row["total"]) / int(row["n"])
+    rejected = {s["hotkey"] for s in submissions if s.get("rejected_at") is not None or s.get("rejected_reason")}
+
+    out_stages: list[CascadeStage] = []
+    players = [s["hotkey"] for s in submissions]
+    for item in stages.CASCADE:
+        n = item.round_number
+        round_players = list(players)
+        if item.is_final:
+            round_players += [c["hotkey"] for c in candidates]
+        stage = _stage(item, results.get(n), round_players, scores.get(n, {}), counts.get(n), rejected, verdict)
+        out_stages.append(stage)
+        result = results.get(n)
+        # the next round's players: this round's advancers once it is published
+        players = list((result or {}).get("advanced_hotkeys") or []) if result and result.get("published_at") else []
+
+    week_one = bool(verdict["week_one"]) if verdict is not None else previous is None
+    r2 = results.get(stages.spec(stages.Stage.MATHS).round_number) or {}
+    advanced_r2 = [h for h in (r2.get("advanced_hotkeys") or []) if h != BOSS_HOTKEY]
+    final_stage = out_stages[-1]
+    final = _final(final_stage, candidates, verdict, week_one, advanced_r2[1] if len(advanced_r2) > 1 else None)
+    if final_stage.status == "published" and final_stage.winner_hotkey is None and verdict is not None:
+        final_stage.winner_hotkey = verdict.get("winner_hotkey")
+    return CascadeDetails(
+        week_one=week_one,
+        boss_hotkey=None if previous is None else previous.get("champion_hotkey"),
+        boss_tournament_id=None if previous is None else previous.get("champion_tournament_id"),
+        stages=out_stages,
+        final=final,
+        prize=_prize(tournament, payouts, verdict),
+    )

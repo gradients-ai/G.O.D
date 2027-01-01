@@ -826,6 +826,9 @@ class TournamentDetailsResponse(BaseModel):
     # place gets from them (the weight setter reads the same rows).
     boss_head_to_heads: list[BossHeadToHeadRecord] = Field(default_factory=list)
     place_shares: list[PaidPlaceShare] = Field(default_factory=list)
+    cascade_tournament_weight: float = 0.0
+    # Cascade tournaments only: its stages, final and prize (validator/side_tournament/dashboard.py).
+    cascade: "CascadeDetails | None" = None
 
 
 class CascadePayout(BaseModel):
@@ -843,6 +846,92 @@ class CascadeTournamentData(BaseModel):
     tournament_id: str
     created_at: datetime | None = None
     payouts: list[CascadePayout] = Field(default_factory=list)
+
+
+class CascadeStartModel(BaseModel):
+    repo: str
+    revision: str | None = None
+
+
+class CascadeStageEntrant(BaseModel):
+    """One player of a Cascade round: its mean score on every question of the round (top-ups included), its rank by it."""
+
+    hotkey: str
+    score: float | None = None
+    rank: int | None = None
+    advanced: bool = False
+    rejected: bool = False  # the entry was rejected (enrolment, reveal, review or copy check hold agreed)
+
+
+class CascadeStage(BaseModel):
+    """One round of the cascade: 1 IF, 2 maths, 4 the code final (side_round_results, side_evals, side_eval_sets)."""
+
+    round_number: int
+    stage: str
+    status: Literal["pending", "active", "published"]
+    published_at: datetime | None = None
+    n_questions: int | None = None
+    start_model: CascadeStartModel | None = None
+    entrants: list[CascadeStageEntrant] = Field(default_factory=list)
+    winner_hotkey: str | None = None
+    winner_is_boss: bool = False
+    carried_forward: bool = False
+    gates_passed: bool | None = None
+
+
+class CascadeCrownComparison(BaseModel):
+    """One crown benchmark of the final: the challenger against the boss's stored scores. delta is the challenger's lead in
+    score points (fraction, 0.021 = 2.1 points); a model's own score is never served."""
+
+    benchmark: str
+    label: str
+    delta: float | None = None
+    outcome: Literal["win", "ahead", "level", "beyond", "pending"]
+
+
+class CascadeFinal(BaseModel):
+    challenger_hotkey: str | None = None
+    runner_up_hotkey: str | None = None
+    regression_passed: bool | None = None
+    comparisons: list[CascadeCrownComparison] = Field(default_factory=list)
+    wins: int = 0
+    needed: int | None = None  # wins the crown needs when every benchmark is a win or ahead (of - CROWN_MAX_NON_WINS)
+    of: int = 0
+    verdict: Literal["pending", "crowned", "boss_holds", "week_one"] = "pending"
+    verdict_text: str | None = None
+    champion_hotkey: str | None = None
+
+
+class CascadePrizePlace(BaseModel):
+    """A paid place of a Cascade verdict (side_payouts): share is of this tournament's prize, bonus_wins the 2nd-place
+    bonus tasks it was paid for."""
+
+    position: int
+    hotkey: str
+    share: float
+    bonus_wins: int = 0
+
+
+class CascadePrize(BaseModel):
+    emission_share: float  # the Cascade share of miner emissions
+    final: bool = False  # True once the verdict and its payout rows are recorded
+    places: list[CascadePrizePlace] = Field(default_factory=list)
+    of_total: float | None = None  # the fraction of miner emissions the verdict pays (unfilled or unpaid places burned)
+
+
+class CascadeDetails(BaseModel):
+    """The Cascade block of /v1/tournaments/{id}/details. Never holds answers urls or keys, pool ids, per-question or
+    per-item scores, copy check, review or gate detail."""
+
+    week_one: bool
+    boss_hotkey: str | None = None  # the champion who owns the boss (None in week 1)
+    boss_tournament_id: str | None = None  # the tournament the boss's model and stored benchmark scores are from
+    stages: list[CascadeStage] = Field(default_factory=list)
+    final: CascadeFinal = Field(default_factory=CascadeFinal)
+    prize: CascadePrize
+
+
+TournamentDetailsResponse.model_rebuild()
 
 
 class TournamentAuditData(BaseModel):
@@ -966,6 +1055,7 @@ class LatestTournamentsDetailsResponse(BaseModel):
     image: TournamentDetailsResponse | None
     burn_data: TournamentBurnData
     quant: TournamentDetailsResponse | None = None
+    cascade: TournamentDetailsResponse | None = None
 
 
 class TournamentHistoryEntry(BaseModel):

@@ -133,6 +133,13 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         body = await _validator(request).get(f"/v1/tournaments/{tournament_id}/details", timeout=slow)
         return models.TournamentDetailsPublicResponse.model_validate(body)
 
+    @app.get("/cascade/questions", tags=["tournaments"])
+    async def cascade_questions(request: Request, stage: Annotated[str, Query(pattern=r"^(if|maths|code)$")]):
+        """A Cascade stage's public question set, streamed from the validator (large; not cached in memory here)."""
+        return await _validator(request).stream(
+            "/v1/cascade/questions", {"stage": stage}, timeout=slow, if_none_match=request.headers.get("if-none-match")
+        )
+
     @app.get("/v1/performance/latest-tournament-weights", tags=["performance"])
     async def latest_tournament_weights(request: Request) -> models.TournamentWeightsResponse:
         body = await _validator(request).get("/v1/performance/latest-tournament-weights", timeout=slow)

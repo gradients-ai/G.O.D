@@ -23,6 +23,7 @@ It forwards requests to the validator API on the same machine, keeps only allowl
 | `GET /auditing/scores-url` | Location of the latest published scores. |
 | `GET /tournament/fees`, `/tournament/balance/{coldkey}` | Entry fees and a coldkey's balance. |
 | `GET /tournament/latest/details`, `/tournament/{tournament_id}/details` | Tournament details. |
+| `GET /cascade/questions?stage=if\|maths\|code` | A Cascade stage's public question set, streamed through uncached (the validator's `ETag` and `Cache-Control` are kept). |
 | `GET /v1/performance/latest-tournament-weights`, `/weight-projection`, `/weight-projection-static`, `/last-boss-battle` | Weights and performance. |
 
 ## Run it on the validator

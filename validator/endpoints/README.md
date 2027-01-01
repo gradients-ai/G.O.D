@@ -7,6 +7,7 @@ FastAPI route modules of the validator service.
 | Path | Purpose |
 | --- | --- |
 | `auditing.py` | Audit endpoints: recent tasks, task details, latest scores and duplicate reviews. |
+| `cascade.py` | The Cascade tournament's public question set per stage. |
 | `grpo.py` | GRPO reward function endpoints. |
 | `health.py` | Health checks. |
 | `nodes.py` | Node registration endpoint. |

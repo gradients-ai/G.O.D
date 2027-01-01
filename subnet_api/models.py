@@ -320,6 +320,69 @@ class PaidPlaceSharePublic(PublicModel):
     bonus_wins: int = 0
 
 
+class CascadeStartModelPublic(PublicModel):
+    repo: str
+    revision: str | None = None
+
+
+class CascadeStageEntrantPublic(PublicModel):
+    hotkey: str
+    score: float | None = None
+    rank: int | None = None
+    advanced: bool = False
+    rejected: bool = False
+
+
+class CascadeStagePublic(PublicModel):
+    round_number: int
+    stage: str
+    status: str
+    published_at: datetime | None = None
+    n_questions: int | None = None
+    start_model: CascadeStartModelPublic | None = None
+    entrants: list[CascadeStageEntrantPublic] = Field(default_factory=list)
+    winner_hotkey: str | None = None
+    winner_is_boss: bool = False
+    carried_forward: bool = False
+    gates_passed: bool | None = None
+
+
+class CascadeCrownComparisonPublic(PublicModel):
+    benchmark: str
+    label: str
+    delta: float | None = None
+    outcome: str
+
+
+class CascadeFinalPublic(PublicModel):
+    challenger_hotkey: str | None = None
+    runner_up_hotkey: str | None = None
+    regression_passed: bool | None = None
+    comparisons: list[CascadeCrownComparisonPublic] = Field(default_factory=list)
+    wins: int = 0
+    needed: int | None = None
+    of: int = 0
+    verdict: str = "pending"
+    verdict_text: str | None = None
+    champion_hotkey: str | None = None
+
+
+class CascadePrizePublic(PublicModel):
+    emission_share: float
+    final: bool = False
+    places: list[PaidPlaceSharePublic] = Field(default_factory=list)
+    of_total: float | None = None
+
+
+class CascadeDetailsPublic(PublicModel):
+    week_one: bool
+    boss_hotkey: str | None = None
+    boss_tournament_id: str | None = None
+    stages: list[CascadeStagePublic] = Field(default_factory=list)
+    final: CascadeFinalPublic = Field(default_factory=CascadeFinalPublic)
+    prize: CascadePrizePublic
+
+
 class TournamentDetailsPublicResponse(PublicModel):
     tournament_id: str
     tournament_type: str
@@ -337,6 +400,8 @@ class TournamentDetailsPublicResponse(PublicModel):
     sync_performance: list[dict[str, Any]] | None = None
     boss_head_to_heads: list[BossHeadToHeadPublic] = Field(default_factory=list)
     place_shares: list[PaidPlaceSharePublic] = Field(default_factory=list)
+    cascade_tournament_weight: float | None = None
+    cascade: CascadeDetailsPublic | None = None
 
 
 class LatestTournamentsDetailsPublicResponse(PublicModel):
@@ -344,6 +409,7 @@ class LatestTournamentsDetailsPublicResponse(PublicModel):
     image: TournamentDetailsPublicResponse | None = None
     environment: TournamentDetailsPublicResponse | None = None
     quant: TournamentDetailsPublicResponse | None = None
+    cascade: TournamentDetailsPublicResponse | None = None
 
 
 class ActiveTournamentParticipantPublic(PublicModel):

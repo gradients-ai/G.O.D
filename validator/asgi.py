@@ -17,6 +17,7 @@ from scalar_fastapi import get_scalar_api_reference
 
 from validator.app.config import load_config
 from validator.endpoints.auditing import factory_router as auditing_router
+from validator.endpoints.cascade import factory_router as cascade_router
 from validator.endpoints.health import factory_router as health_router
 from validator.endpoints.performance import factory_router as performance_router
 from validator.endpoints.tournament_analytics import factory_router as tournament_analytics_router
@@ -59,6 +60,7 @@ def factory() -> FastAPI:
     app.include_router(auditing_router())
     app.include_router(performance_router())
     app.include_router(tournament_analytics_router())
+    app.include_router(cascade_router())
     app.include_router(tournament_orchestrator_router())
     app.include_router(transfer_balances_router())
     app.add_middleware(
