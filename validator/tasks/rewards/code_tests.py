@@ -16,10 +16,12 @@ The sandbox each program runs in:
 - As root: the program runs as nobody (65534), so it cannot raise its limits, write the image's files or read files
   only root may read.
 
-SIDE_CODE_REQUIRE_ISOLATION=1 (set by the evaluator dispatch) makes the function check once per process that a program
-cannot reach any network, and raise when it can or the check cannot run: grading then fails as an evaluation error,
-never as a miner's zero. Unset (the miner's training container, which has no internet), nothing is checked and
-`unshare` is still used where it works. SIDE_CODE_PARALLEL is how many programs one call runs at once (default: the
+SIDE_CODE_REQUIRE_ISOLATION=1 (set by the code grader, validator/evaluation/evaluators/code_grading.py) makes the function
+check once per process that a program cannot reach any network, and raise when it can or the check cannot run: grading
+then fails as an evaluation error, never as a miner's zero. The check passes when the program has no up interface but
+loopback and no route to a public address, whether from its own namespace or from the grader's (a `--network none`
+container, where `unshare` does not work). Unset (the miner's training container, which has no internet), nothing is
+checked and `unshare` is still used where it works. SIDE_CODE_PARALLEL is how many programs one call runs at once (default: the
 CPUs, at most 8); it changes timing only.
 """
 
@@ -101,10 +103,20 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
         "del a,m,c,f,p,u\n"
         "runpy.run_path(sys.argv[0],run_name='__main__')\n"
     )
-    # OPEN when the child has any interface but loopback, or a route to a public address.
+    # OPEN when the child has a non-loopback interface that is up, or a route to a public address. An interface whose
+    # flags cannot be read counts as up. A network-none container or a fresh network namespace (only interfaces that are
+    # down, such as the tunl0 or sit0 a kernel module adds to every namespace) is CLOSED without unshare.
     probe_program = (
-        "import socket\n"
-        "up=[n for _,n in socket.if_nameindex() if n!='lo']\n"
+        "import fcntl,socket,struct\n"
+        "up=[]\n"
+        "for _,n in socket.if_nameindex():\n"
+        "    try:\n"
+        "        s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+        "        flags=struct.unpack('H',fcntl.ioctl(s.fileno(),0x8913,struct.pack('256s',n.encode()[:15]))[16:18])[0]\n"
+        "        s.close()\n"
+        "    except OSError:\n"
+        "        flags=1\n"
+        "    if flags&1 and not flags&8:up.append(n)\n"
         "routed=[]\n"
         "for family,address in ((socket.AF_INET,('1.1.1.1',53)),(socket.AF_INET6,('2606:4700:4700::1111',53))):\n"
         "    try:\n"

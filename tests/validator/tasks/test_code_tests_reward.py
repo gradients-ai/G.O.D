@@ -7,9 +7,13 @@ so the file runs in seconds on a small machine. Cases that need namespaces skip 
 import inspect
 import json
 import os
+import shlex
 import socket
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +27,7 @@ from validator.tasks.rewards.functions import validate_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 FENCE = chr(96) * 3
 DOUBLE = "print(int(input()) * 2)"
 DOUBLE_TESTS = [dict(input="3\n", output="6\n"), dict(input="21", output="42")]
@@ -257,6 +262,44 @@ class TestIsolation:
         # Checked before any grading: a row without tests raises too, so a self-test catches it before the model loads.
         with pytest.raises(RuntimeError, match="can reach the network"):
             code_tests_reward(["no code"], extra_data=[dict(tests=[])])
+
+    @pytest.mark.parametrize(
+        "setup, isolated",
+        [
+            ("", True),  # a fresh network namespace: loopback alone, down
+            ("ip link add d0 type dummy", True),  # an interface that is down (a kernel module's tunl0 or sit0)
+            ("ip link add d0 type dummy && ip link set d0 up", False),  # up, even without a route
+            (
+                "ip link add d0 type dummy && ip addr add 10.9.0.2/24 dev d0 && ip link set d0 up"
+                " && ip route add default via 10.9.0.1",
+                False,
+            ),
+        ],
+    )
+    def test_without_unshare_the_check_reads_the_graders_own_network(self, tmp_path, setup, isolated):
+        """A grader in a network-none container, stood in for by `unshare -rn`, with no unshare for the programs: the
+        check passes only while no interface but loopback is up and there is no public route."""
+        if subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode != 0:
+            pytest.skip("unshare -rn cannot create a network namespace here")
+        if setup and subprocess.run(["unshare", "-rn", "sh", "-c", "ip link add d0 type dummy"], capture_output=True).returncode:
+            pytest.skip("no dummy interfaces here")
+        script = (
+            "import os\n"
+            f"os.environ['PATH'] = {str(tmp_path)!r}\n"
+            f"os.environ[{code_tests.REQUIRE_ISOLATION_ENV!r}] = '1'\n"
+            "from validator.tasks.rewards.code_tests import code_tests_reward\n"
+            "try:\n"
+            f"    print(code_tests_reward([{block(DOUBLE)!r}], extra_data=[{row(DOUBLE_TESTS)!r}]))\n"
+            "except RuntimeError as e:\n"
+            "    print('RAISED', e)\n"
+        )
+        command = f"{setup + ' && ' if setup else ''}exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        done = subprocess.run(["unshare", "-rn", "sh", "-c", command], capture_output=True, text=True, cwd=REPO_ROOT, timeout=300)
+        assert done.returncode == 0, done.stderr[-2000:]
+        if isolated:
+            assert done.stdout.strip() == "[1.0]"
+        else:
+            assert "can reach the network" in done.stdout
 
     def test_the_flag_unset_never_checks(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PATH", str(tmp_path))
