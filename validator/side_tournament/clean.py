@@ -16,6 +16,7 @@ _HEX_BLOB = re.compile(rf"[0-9a-fA-F]{{{HEX_BLOB_MIN_CHARS},}}")
 # pieces in code or JSON (quotes, whitespace, +, commas, backslashes), BASE64_BLOB_MIN_CHARS together, with upper and
 # lower case letters and digits (as any long base64 text has; prose, numbers and identifiers do not come in such runs).
 # Measured on 1,000 honest reference solutions of the code set (W1-b case 6): no drop.
+# MINER-FACING: answers rows of every stage with such a split blob are dropped.
 BASE64_PIECE_MIN_CHARS = 16
 _BASE64_PIECES = re.compile(
     rf"[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*(?:[\s\"'+,\\]+[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*)+"

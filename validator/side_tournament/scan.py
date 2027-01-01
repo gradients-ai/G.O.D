@@ -290,6 +290,7 @@ def row_ngram_hit(completion: str, index: PoolIndex, chunk_words: int = CHUNK_WO
     return index.test_inputs_hit([completion, *decoded])
 
 
+# MINER-FACING: code answers rows whose decoded literals or test phrases match the pool are dropped.
 # Decoding of a row's literals (the code stage, StageScanConfig.decode_literals). A pool problem's tests written as a dict
 # literal or JSON, base64 cut into pieces, or a list of character codes do not share the index's words as written;
 # decoded they do. Measured on the built code set (2027-01-01, a 200-question pool sample, W1-b case 6).
