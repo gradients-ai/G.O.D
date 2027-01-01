@@ -8,6 +8,7 @@ the validator cannot turn a public endpoint into a 500.
 
 from datetime import datetime
 from typing import Any
+from typing import Literal
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -266,6 +267,14 @@ class BossComparisonPublic(PublicModel):
     paired: PairedLossComparisonPublic | None = None
 
 
+class ClassificationTaskPublic(PublicModel):
+    lineage: str
+    # The task's chunk of the lineage, from its stored chunk record.
+    chunk_index: int
+    # None when G.O.D does not know the lineage's number of chunks.
+    chunks_total: int | None = None
+
+
 class TournamentTaskScorePublic(PublicModel):
     task_id: str
     group_id: str | None = None
@@ -288,6 +297,9 @@ class TournamentTaskScorePublic(PublicModel):
     budget_nats: float | None = None
     cap_nats: float | None = None
     penalty_curvature_nats: float | None = None
+    # Text round 3: its classification task, or the plain instruct task played when no chunk was served in time.
+    task_kind: Literal["classification", "classification_fallback"] | None = None
+    classification: ClassificationTaskPublic | None = None
 
 
 class TournamentRoundPublic(PublicModel):
@@ -298,6 +310,8 @@ class TournamentRoundPublic(PublicModel):
     status: str
     participants: list[str] = Field(default_factory=list)
     tasks: list[TournamentTaskScorePublic] = Field(default_factory=list)
+    # How many top places on the round's own task may advance (2 in text round 3); None when unlimited.
+    round_task_top: int | None = None
 
 
 class TournamentFinalScorePublic(PublicModel):

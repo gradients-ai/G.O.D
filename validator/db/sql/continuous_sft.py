@@ -120,6 +120,32 @@ async def get_continuous_sft_task_chunk(task_id: UUID, psql_db: PSQLDB) -> Conti
     )
 
 
+async def get_continuous_sft_task_chunks(task_ids: list[str], psql_db: PSQLDB) -> dict[str, ContinuousSftTaskChunk]:
+    """The chunk record of every given task that has one (one batched query); tasks without one are absent."""
+    if not task_ids:
+        return {}
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT {cst.TASK_ID}, {cst.CONTINUOUS_SFT_LINEAGE}, {cst.CONTINUOUS_SFT_TRAIN_INDEX},
+                   {cst.CONTINUOUS_SFT_CHUNK_SCHEME}
+            FROM {cst.CONTINUOUS_SFT_TASK_CHUNKS_TABLE}
+            WHERE {cst.TASK_ID} = ANY($1::uuid[])
+            """,
+            [UUID(str(task_id)) for task_id in task_ids],
+        )
+    return {
+        str(row[cst.TASK_ID]): ContinuousSftTaskChunk(
+            task_id=row[cst.TASK_ID],
+            lineage=row[cst.CONTINUOUS_SFT_LINEAGE],
+            train_index=row[cst.CONTINUOUS_SFT_TRAIN_INDEX],
+            chunk_scheme=ChunkScheme(row[cst.CONTINUOUS_SFT_CHUNK_SCHEME]),
+        )
+        for row in rows
+    }
+
+
 def next_train_index_after(chunk: ContinuousSftTaskChunk | None, current_train_index: int) -> int:
     """The cursor (in v2 chunk units) a completed task leaves behind; never below the current cursor.
 
