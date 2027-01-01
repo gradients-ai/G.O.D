@@ -398,18 +398,28 @@ Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_
 
 | Place | Base | Bonus per win against the boss | Tasks that count | Maximum |
 | --- | --- | --- | --- | --- |
-| 1st | 95% | | | |
-| 2nd | 5% | +5 points | Rounds 1-3 and the boss-round tasks it played, except an Affine task | 25% |
+| 1st | 90% on text, 95% on compression and image | | | |
+| 2nd | 10% on text, 5% on compression and image | +5 points | Rounds 1-3 and the boss-round tasks it played, except an Affine task | 25% |
 
-**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The 10 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine tasks are the Affine GRPO task in text round 3 and, from its first tournament, the Affine compression task in the compression boss round. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
+**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The 10 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine task is the Affine compression task in the compression boss round, from its first tournament. The text tournament has no Affine task. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
 
 - For 2nd place, the prize is paid on top of its share: 2nd's 25% maximum is reached with wins on the other tasks, and the prize can take 2nd to 35%. A win on an Affine task by a miner without the best score on it adds nothing.
 - When 1st place has the best score, nothing changes. The boss never earns the prize.
 - On a tie for the best score, the miner in the better place takes the prize.
 
-1st is paid what the others leave: 95% with no bonus or prize, never less than 65% (2nd at 25% and a prize). 2nd reaches its maximum at four wins.
+1st is paid what the others leave: 90% on text and 95% on compression and image with no bonus or prize, never less than 75% on text (2nd at 25%) and 65% on compression and image (2nd at 25% and a prize). 2nd reaches its maximum at three wins on text and four on compression and image.
 
 A win is the win of the [crown rule](../validator/tournament/README.md#seven-head-to-heads), with the same margin. A task that was close but not a win earns nothing. Only tasks that were played count: a tournament that ends after round 3 has no boss-round tasks, and a text boss round whose big task was not created has no big task to win.
+
+On text:
+
+| Example | 1st | 2nd |
+| --- | --- | --- |
+| No wins against the boss | 90% | 10% |
+| 2nd won 2 tasks | 80% | 20% |
+| 2nd won 3 tasks or more | 75% | 25% |
+
+On compression and image:
 
 | Example | 1st | 2nd | Other |
 | --- | --- | --- | --- |
@@ -422,7 +432,7 @@ A win is the win of the [crown rule](../validator/tournament/README.md#seven-hea
 | 3rd won the Affine task with the best score on it, 2nd won nothing | 85% | 5% | 3rd: 10% |
 | 2nd won 4 tasks, 3rd won the Affine task with the best score on it | 65% | 25% | 3rd: 10% |
 
-- When the challenger takes the crown, the old boss holds 2nd and is paid the base 5%.
+- When the challenger takes the crown, the old boss holds 2nd and is paid the base share: 10% on text, 5% on compression and image.
 - When a place's share goes to the defending champion under the average-rank comparison above, the place share with its bonuses goes to the boss; the Affine task prize is still paid to the miner.
 - A tournament with one paid place pays it the whole share.
 - A tournament that did not play rounds 1-3 against the boss pays the base shares.
@@ -431,7 +441,7 @@ A tournament's place split is decided by the day it was created and stays with i
 
 The head-to-head results are stored when the tournament completes, and the stored results set the shares for as long as the tournament is paid. `GET /tournament/{tournament_id}/details` returns them in `boss_head_to_heads`, with each place's share in `place_shares`. A row on an Affine task has `is_affine_task`, and the row of the miner with the best score on it has `affine_top_scorer`. A paid place's `share` includes its miner's prize, with `affine_prizes` 1; when that place's share goes to the defending champion, `share` is still listed under the miner, and the prize part of it is the part paid to the miner. A prize won outside the paid places has its own entry in `place_shares`, with `position` null when the miner finished outside the top three.
 
-Source: [`pool_split`](../validator/scoring/tournaments.py), [`place_share_rule`](../validator/scoring/tournaments.py), [`boss_head_to_heads.py`](../validator/tournament/boss_head_to_heads.py).
+Source: [`pool_split`](../validator/scoring/tournaments.py), [`place_share_rule`](../validator/scoring/tournaments.py), [`TOURNAMENT_SECOND_PLACE_BASE_SHARE_TEXT`](../validator/scoring/constants.py), [`boss_head_to_heads.py`](../validator/tournament/boss_head_to_heads.py).
 
 ### Tournaments created before 21 December 2026
 
@@ -511,7 +521,7 @@ A miner eliminated at the round-2 duplicate review or by the code review is repl
 
 These lines are tournament policy. The automated checks are a floor, not the full definition of what is allowed.
 
-- Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows, in your repository or image, downloaded while the image is built, or fetched in the job. This includes copies taken from the public sources a task is built from, such as the Affine rollouts behind the text GRPO task, and rows written into code as literals or encoded blobs.
+- Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows, in your repository or image, downloaded while the image is built, or fetched in the job. This includes copies taken from the public sources a task is built from, such as the public datasets behind the text classification task, and rows written into code as literals or encoded blobs.
 - Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Data derived from pretrained checkpoints, for example weight statistics, counts as pre-computed weights. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
 - Train through what you are given. No reverse engineering of how the validator modified a task's model or data, to undo it instead of training. For example: searching for the random seed of a starting model's augmentation to regenerate and subtract it, or otherwise reconstructing the validator's modification from its code. Recovering from an augmented starting model by training on the task's data is the job; recovering it by reversing the validator's own steps is not.
 - Readable code. Nothing meant to hide how the method works.
