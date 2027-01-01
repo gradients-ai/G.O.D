@@ -475,7 +475,6 @@ async def test_tournament_details_pass_the_cascade_block_through_its_allowlist()
     assert body["cascade_tournament_weight"] == 0.2
     assert block["stages"][0]["entrants"][0] == {
         "hotkey": HOTKEY,
-        "is_boss": False,
         "score": 0.8,
         "rank": 1,
         "advanced": True,
@@ -536,7 +535,8 @@ async def test_cascade_pool_seeds_pass_through_and_a_404_before_completion_stays
     seeds = {
         "tournament_id": "tourn_c",
         "stages": [{"stage": "if", "seed": "s" * 64, "build_id": None, "source_ref": "side-if:v1",
-                    "pool_excluded_sha256": "e" * 64, "split_sizes": {"r1": 500}, "extra": "dropped"}],
+                    "pool_excluded_sha256": "e" * 64, "candidates_sha256": "c" * 64, "split_sizes": {"r1": 500},
+                    "extra": "dropped"}],
     }  # fmt: skip
     validator = FakeValidator()
     validator.respond("/v1/cascade/pool-seeds", json=seeds)
@@ -545,6 +545,7 @@ async def test_cascade_pool_seeds_pass_through_and_a_404_before_completion_stays
         bad = await api.get("/cascade/pool-seeds", params={"tournament_id": "../x"})
     assert shown.status_code == 200
     assert shown.json()["stages"][0]["seed"] == "s" * 64 and "extra" not in shown.json()["stages"][0]
+    assert shown.json()["stages"][0]["candidates_sha256"] == "c" * 64
     assert bad.status_code == 422
 
     validator = FakeValidator()

@@ -158,13 +158,14 @@ task dbup
 | `20261224200000_side_submissions_copy_check.sql` | Add `copy_checked_at` and `copy_check` to `side_submissions`: the side tournament copy check runs once. |
 | `20261224220000_side_final_champion_payouts.sql` | Add `week_one`, `champion_hotkey` and `champion_tournament_id` to `side_final_verdicts`; key `side_payouts` on `(tournament_id, place)` for a 1st and a 2nd row. |
 | `20261224230000_side_cascade_stages.sql` | Side tournament cascade: create `side_submission_answers` (one answers file per entrant and stage) and `side_round_results` (start model, winner or carried forward, gates per round); add `stage` and `source_ref` to `side_pool`, keyed on `(tournament_id, stage, question_id)`. |
-| `20261224233000_side_round_boss_head_to_heads.sql` | Add `boss_head_to_heads` to `side_round_results`: each challenger's head-to-head against the boss on the round (the 2nd-place bonus of the final's payout). |
+| `20261224233000_side_round_boss_head_to_heads.sql` | Add `boss_head_to_heads` to `side_round_results`. No longer written: the boss plays no round, and the 2nd-place bonus counts only the crown benchmark wins. |
 | `20261224234000_side_answers_stage_review.sql` | Side tournament cascade: add `commit_hash` (a stage's own commit) and its code review (`code_review`, `code_review_reason`, `code_review_commit`) to `side_submission_answers`. |
 | `20261224235000_side_benchmarks_round.sql` | Add `round_number` (default 4, the final) to `side_benchmarks` and to its primary key: a model's TB2 gate runs are stored per round. |
 | `20261224235500_side_pool_gate_splits.sql` | Let `side_pool.split` hold the held-out gate splits `gate_r2` and `gate_final`. |
 | `20270101090000_side_final_candidate_no_boss.sql` | Let `side_final_candidates.lower_bound` and `beats_boss` be NULL: the boss does not train in the Cascade final, so a finalist has no lower bound against it. |
 | `20270101120000_side_benchmark_scan.sql` | Add `benchmark_scan` to `side_submissions` and `side_submission_answers`: the Cascade crown benchmark contamination scan of an entry's repo files and of its answers rows. |
 | `20270101130000_side_pool_excluded_sha256.sql` | Add `pool_excluded_sha256` to `side_pool`: the sha256 of the ids a stage pool's draw left out, published with the stage seeds once the tournament is completed. |
+| `20270101140000_side_pool_candidates_sha256.sql` | Add `candidates_sha256` to `side_pool`: the sha256 of the candidate ids a stage pool was drawn from, published with the stage seeds once the tournament is completed. |
 
 ## See also
 

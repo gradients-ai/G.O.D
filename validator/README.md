@@ -15,6 +15,7 @@ The validator runtime: task creation, tournament orchestration, evaluation, scor
 | `lifecycle/` | The loops that move a task from creation to a finalised result. |
 | `nodes/` | Node refresh from the metagraph. |
 | `scoring/` | Task scoring, tournament scoring and weights. |
+| `side_tournament/` | The Cascade tournament (draft, off unless `SIDE_TOURNAMENT_ENABLED`): enrolment, answers, pool draw, rounds, gates, the final and its crown. Miner contract: [docs/miner_cascade.md](../docs/miner_cascade.md). |
 | `tasks/` | Task models, dataset and model prep, reward functions and synthetic task creation. |
 | `tournament/` | Tournament orchestration: participants, rounds, seed tasks, the crown and reports. |
 | `transfers/` | Balance and transfer models, and the TAO price lookup. |

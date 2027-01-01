@@ -28,7 +28,6 @@ def _result(n, stage, advanced=None, winner=None, published=True, **extra):
         "start_model_revision": None,
         "winner_hotkey": winner,
         "winner_repo": f"repo-{winner}" if winner else None,
-        "winner_is_boss": False,
         "carried_forward": winner is None and published,
         "advanced_hotkeys": advanced,
         "gates_passed": True if published else None,
@@ -159,7 +158,7 @@ async def test_a_crowned_week_shows_every_stage_the_crown_and_the_prize(monkeypa
     text = block.model_dump_json()
     for private in ("secret", "gate detail", "private", "uplifts", "copy check", "m-b", "vs_boss", "regression"):
         assert private not in text
-    assert not any(e.is_boss for s in block.stages for e in s.entrants)
+    assert not any(e.hotkey == dashboard.BOSS_HOTKEY for s in block.stages for e in s.entrants)
 
 
 @pytest.mark.asyncio
@@ -188,7 +187,7 @@ async def test_a_crown_benchmark_beyond_the_allowance_is_a_loss_and_an_unmeasure
 
 
 @pytest.mark.asyncio
-async def test_a_boss_row_with_a_round_score_is_flagged(monkeypatch):
+async def test_a_boss_row_with_a_round_score_is_never_listed(monkeypatch):
     _patch(
         monkeypatch,
         submissions=[_sub("a")],
@@ -204,7 +203,7 @@ async def test_a_boss_row_with_a_round_score_is_flagged(monkeypatch):
         previous={"champion_hotkey": "z", "champion_tournament_id": "tourn_prev"},
     )
     r1 = (await dashboard.cascade_details(TOURNAMENT, None)).stages[0]
-    assert [(e.hotkey, e.is_boss, e.rank) for e in r1.entrants] == [("a", False, 1), (dashboard.BOSS_HOTKEY, True, 2)]
+    assert [(e.hotkey, e.rank) for e in r1.entrants] == [("a", 1)]
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ Everything a miner needs that is the same in every tournament: schedule, fees, r
   <a href="miner_text.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/icon-text-dark.svg"><img src="assets/readme/icon-text-light.svg" alt="" width="20" align="top"></picture> <b>Text</b></a> &nbsp;·&nbsp;
   <a href="miner_image.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/icon-image-dark.svg"><img src="assets/readme/icon-image-light.svg" alt="" width="20" align="top"></picture> <b>Image</b></a> &nbsp;·&nbsp;
   <a href="miner_compression.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/icon-compression-dark.svg"><img src="assets/readme/icon-compression-light.svg" alt="" width="20" align="top"></picture> <b>Compression</b></a> &nbsp;·&nbsp;
+  <a href="miner_cascade.md"><b>Cascade</b></a> (draft) &nbsp;·&nbsp;
   <a href="developer.md"><b>Developer guide</b></a>
 </p>
 
@@ -55,8 +56,12 @@ Three tournaments run every week. Times are UTC. `quant` is the API value of the
 | Text | `GET /training_repo/text` | Monday 08:00 | `0.3 TAO` | [Text guide](miner_text.md) |
 | Image | `GET /training_repo/image` | paused | `0.2 TAO` | [Image guide](miner_image.md) |
 | Compression | `GET /training_repo/quant` | Monday 10:00 | `0.25 TAO` | [Compression guide](miner_compression.md) |
+| Cascade (draft) | `GET /training_repo/cascade` | not running yet | TBD | [Cascade guide](miner_cascade.md) |
 
 Each tournament is entered on its endpoint and charges one fee per entry. Entering two tournaments is two entries and two fees.
+
+> [!NOTE]
+> The Cascade tournament is a draft and does not run yet: the validator loop is off until `SIDE_TOURNAMENT_ENABLED` is set. It trains one model through three stages (instruction following, maths, code) and has its own rounds and crown; where it differs from this page, its [guide](miner_cascade.md) says so.
 
 > [!NOTE]
 > The image tournament is paused while it is revamped around what the market wants: watch this space. No new image tournament is opened ([`PAUSED_TOURNAMENT_TYPES`](../validator/tournament/constants.py)). Answering the image endpoint enters nothing and charges nothing while it is paused.

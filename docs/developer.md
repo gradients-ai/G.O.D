@@ -126,6 +126,13 @@ Added by hand:
 | `LLM_SMALL_MODEL` | same | Optional. Small model the Claude Code CLI uses for its own background calls, when the provider names it differently. |
 | `S3_SECURE` | `validator/infrastructure/minio_client.py` | Default `true` (HTTPS). Set `false` only for a plain-HTTP store. |
 | `SUBNET_API_PORT` | `ops/validator_ops/start_validator.sh` | Starts the public API. See [subnet_api/README.md](../subnet_api/README.md). |
+| `SIDE_TOURNAMENT_ENABLED` | `validator/side_tournament/driver.py` | `true` turns on the Cascade tournament's loop (checked each pass). Default off: the loop idles. See [miner_cascade.md](miner_cascade.md). |
+| `LIUM_API_KEY`, `CASCADE_LIUM_MAX_USD`, `CASCADE_LIUM_SSH_KEY` | `validator/side_tournament/lium.py` | The Cascade crown benchmarks' Lium node: the API key, the most one rental may cost in USD (unset or not above 0: nothing is rented and the final parks), and the path of the private ssh key the validator reaches the node with (`<path>.pub` is given to Lium). |
+| `CASCADE_RUNNER_REF`, `HUGGINGFACE_TOKEN` | same | Optional. The ref of the public crown runner the node checks out (default `main`), and a Hugging Face token passed to the node. |
+| `SIDE_DATASET_BUCKET` | `validator/side_tournament/stage_data.py` | Optional. The bucket of the Cascade stage question sets. Default `S3_BUCKET_NAME`. |
+| `SIDE_DATASET_VERSION_<STAGE>`, `SIDE_DATASET_MANIFEST_SHA256_<STAGE>`, `SIDE_DATASET_PREFIX_<STAGE>`, `SIDE_DATASET_POOL_AUDIT_FILE_<STAGE>`, `SIDE_DATASET_POOL_AUDIT_SHA256_<STAGE>` | `validator/side_tournament/stages.py` | Optional per stage (`IF`, `MATHS`, `CODE`): override the pinned question set of `stages.py`. |
+| `SIDE_QUESTION_ID_KEY_<STAGE>`, `SIDE_POOL_SPLITS_<STAGE>` | same | Optional per stage: the question id key, and the pool split sizes (e.g. `final=300,spare=200`). |
+| `SIDE_PUBLIC_QUESTIONS_DIR` | `validator/side_tournament/public_questions.py` | Optional. Cache directory of the public question sets (`GET /v1/cascade/questions`). Default a temp directory. |
 | `GRAFANA_PASSWORD` | `ops/compose/docker-compose.observability.yml` | Validator Grafana admin password. Required: compose refuses to start without it. `task validator` (`ops/validator_ops/setup_grafana.sh`) generates one when it is missing. |
 
 ```bash
@@ -180,7 +187,7 @@ With `S3_SECURE=false`, for example a local MinIO, set the value on the validato
 
 ### Miner: `.1.env`
 
-`task miner-config` writes `WALLET_NAME`, `HOTKEY_NAME`, `SUBTENSOR_NETWORK`, `SUBTENSOR_ADDRESS` when given, `NETUID`, `ENV`, `REFRESH_NODES` and `MIN_STAKE_THRESHOLD`. Add `MINER_TOURNAMENT_TYPES` by hand: a comma-separated list of the tournaments the miner enters (`text`, `image`, `quant`). `miner/endpoints/training_repo.py` declines any type not listed, and the default is none.
+`task miner-config` writes `WALLET_NAME`, `HOTKEY_NAME`, `SUBTENSOR_NETWORK`, `SUBTENSOR_ADDRESS` when given, `NETUID`, `ENV`, `REFRESH_NODES` and `MIN_STAKE_THRESHOLD`. Add `MINER_TOURNAMENT_TYPES` by hand: a comma-separated list of the tournaments the miner enters (`text`, `image`, `quant`, `cascade`). `miner/endpoints/training_repo.py` declines any type not listed, and the default is none.
 
 ## Running a validator
 

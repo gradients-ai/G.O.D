@@ -6,7 +6,7 @@ Python and shell tools for operators, grouped by domain. Run Python tools from t
 
 | Path | Purpose |
 | --- | --- |
-| `benchmarks/` | Benchmark "no worse" gates for the Cascade final (TB2, LiveCodeBench, maths, IFEval). |
+| `benchmarks/` | The Cascade crown benchmarks (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro; Terminal-Bench 2 off, a 7th to be decided): loaders, scorers, the public crown runner and an ops gate harness. |
 | `config/` | Interactive env-file generation. |
 | `datasets/` | Dataset generation tools. |
 | `db/` | SQL snippets for inspecting task state. |
@@ -16,6 +16,7 @@ Python and shell tools for operators, grouped by domain. Run Python tools from t
 | `observability/` | Log shipping smoke test. |
 | `quant/` | Freeform publication tools: `reconcile_freeform_publications.py` and `verify_freeform_release.py`. |
 | `scoring/` | Scoring and weight calculation inspection. |
+| `side_tournament/` | Cascade tools: `check_answers` (miners check their answers files), the question set builders, `recompute_pool_draw` (anyone recomputes a completed tournament's pool draw from its published seeds and the public stage files), and review and scan tools. |
 | `simulations/` | Scoring and training-hours simulations. |
 | `tasks/` | Task preparation probe. |
 | `tournament/` | Tournament control and inspection tools. |

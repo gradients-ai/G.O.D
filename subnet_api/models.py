@@ -327,7 +327,6 @@ class CascadeStartModelPublic(PublicModel):
 
 class CascadeStageEntrantPublic(PublicModel):
     hotkey: str
-    is_boss: bool = False
     score: float | None = None
     rank: int | None = None
     advanced: bool = False
@@ -343,7 +342,6 @@ class CascadeStagePublic(PublicModel):
     start_model: CascadeStartModelPublic | None = None
     entrants: list[CascadeStageEntrantPublic] = Field(default_factory=list)
     winner_hotkey: str | None = None
-    winner_is_boss: bool = False
     carried_forward: bool = False
     gates_passed: bool | None = None
 
@@ -384,6 +382,7 @@ class CascadePoolSeedPublic(PublicModel):
     build_id: int | None = None
     source_ref: str | None = None
     pool_excluded_sha256: str | None = None
+    candidates_sha256: str | None = None
     split_sizes: dict[str, int] = Field(default_factory=dict)
 
 

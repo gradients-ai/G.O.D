@@ -62,13 +62,13 @@ def _json(value) -> dict:
 
 def _entrants(hotkeys: list[str], scores: dict[str, float], advanced: set[str], rejected: set[str]) -> list[CascadeStageEntrant]:
     """Scored entrants best first (rank 1 the best mean; ties by hotkey), then the unscored by hotkey. The boss plays no
-    round, so its row is listed (is_boss) only when the round has a score of it."""
-    seen = [h for h in dict.fromkeys(hotkeys) if h != BOSS_HOTKEY or h in scores]
+    round, so it is never listed."""
+    seen = [h for h in dict.fromkeys(hotkeys) if h != BOSS_HOTKEY]
     scored = sorted((h for h in seen if h in scores), key=lambda h: (-scores[h], h))
     unscored = sorted(h for h in seen if h not in scores)
 
     def entrant(h: str, **ranked) -> CascadeStageEntrant:
-        return CascadeStageEntrant(hotkey=h, is_boss=h == BOSS_HOTKEY, advanced=h in advanced, rejected=h in rejected, **ranked)
+        return CascadeStageEntrant(hotkey=h, advanced=h in advanced, rejected=h in rejected, **ranked)
 
     return [entrant(h, score=scores[h], rank=i) for i, h in enumerate(scored, start=1)] + [entrant(h) for h in unscored]
 
@@ -99,7 +99,6 @@ def _stage(
         start_model=start,
         entrants=_entrants(players + list(scores), scores, advanced, rejected),
         winner_hotkey=(result or {}).get("winner_hotkey"),
-        winner_is_boss=bool((result or {}).get("winner_is_boss")),
         carried_forward=bool((result or {}).get("carried_forward")),
         gates_passed=(result or {}).get("gates_passed"),
     )

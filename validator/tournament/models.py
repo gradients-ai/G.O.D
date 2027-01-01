@@ -857,7 +857,6 @@ class CascadeStageEntrant(BaseModel):
     """One player of a Cascade round: its mean score on every question of the round (top-ups included), its rank by it."""
 
     hotkey: str
-    is_boss: bool = False  # the boss's own row (the boss plays no round now, so normally never listed)
     score: float | None = None
     rank: int | None = None
     advanced: bool = False
@@ -875,7 +874,6 @@ class CascadeStage(BaseModel):
     start_model: CascadeStartModel | None = None
     entrants: list[CascadeStageEntrant] = Field(default_factory=list)
     winner_hotkey: str | None = None
-    winner_is_boss: bool = False
     carried_forward: bool = False
     gates_passed: bool | None = None
 

@@ -11,7 +11,7 @@ G.O.D is the Gradients on Demand subnet runtime: a Python system for Bittensor s
 Before editing, read the smallest set that explains the domain you are changing:
 
 - Repo overview and commands: `README.md`, `docs/developer.md`, `docs/README.md`.
-- Miner contract: `docs/miner.md` (hub) and the tournament guides `docs/miner_text.md`, `docs/miner_image.md`, `docs/miner_compression.md`, plus `miner/endpoints/training_repo.py` and `core/models/payload_models.py`.
+- Miner contract: `docs/miner.md` (hub) and the tournament guides `docs/miner_text.md`, `docs/miner_image.md`, `docs/miner_compression.md`, the draft `docs/miner_cascade.md`, plus `miner/endpoints/training_repo.py` and `core/models/payload_models.py`.
 - Shared contracts: `core/README.md`, `core/models/README.md`, `core/constants/README.md`.
 - Validator API/tasks: `validator/README.md`, `validator/endpoints/README.md`, `validator/tasks/README.md`.
 - DB changes: `validator/db/README.md`, `validator/db/migrations/README.md`, `validator/db/constants.py`, matching `validator/db/sql/*.py`.
@@ -66,11 +66,11 @@ For pure reorganisation, also consider import smoke or compile checks. If you ca
 ## Documentation standard
 
 - Keep docs updated in the same change as code. Do not leave behaviour discoverable only from code.
-- Prefer updating existing maintained docs over adding new top-level docs. The maintained set in `docs/` is the index `README.md` plus `developer.md`, `miner.md`, `miner_text.md`, `miner_image.md`, `miner_compression.md` and `organic-package.md`.
+- Prefer updating existing maintained docs over adding new top-level docs. The maintained set in `docs/` is the index `README.md` plus `developer.md`, `miner.md`, `miner_text.md`, `miner_image.md`, `miner_compression.md`, `miner_cascade.md` (draft) and `organic-package.md`.
 - Each fact has one home. Other files link to it and do not restate it.
 - The README stays a brief front door. Depth goes in `docs/` and the module READMEs.
-- Miner docs are a hub (`docs/miner.md`) plus one guide per tournament. The three guides share the same nine `##` sections in the same order.
-- Naming: text, image and compression are tournaments, always listed in that order. "Track" means the fixed or freeform kind of compression task. `quant` appears only as the API value and in code identifiers and paths.
+- Miner docs are a hub (`docs/miner.md`) plus one guide per tournament. The text, image and compression guides share the same nine `##` sections in the same order; the draft Cascade guide (`docs/miner_cascade.md`) has its own sections.
+- Naming: text, image and compression are tournaments, always listed in that order, then the Cascade tournament (draft) when it is listed. "Track" means the fixed or freeform kind of compression task. `quant` appears only as the API value and in code identifiers and paths.
 - Describe the system as it is. No wording that explains a rule through an earlier design.
 - Style: sentence-case headings, British spelling, `1%` and "rounds 1-3", module READMEs on the `## Contents` Path/Purpose template (Path/Covers is also allowed in tests READMEs).
 - Module READMEs should stay short and structural: what belongs there, what the files do, and where to look next.
