@@ -3,6 +3,7 @@
 import base64
 import json
 import random
+import string
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,21 @@ def test_both_clean_entries_have_no_carrier_rows_at_all():
 )  # fmt: skip
 def test_row_forms(text, form):
     assert form in audit.row_forms(text, "if")
+
+
+def test_code_is_not_question_text():
+    code = "```python\nq=[]\nfor i in range(3):\n    q.append(i)\nprint(len(q))\n```"
+    assert "question_text" not in audit.row_forms(code, "code")
+    assert "question_text" in audit.row_forms("**Problem:** find x.", "maths")
+
+
+def test_high_entropy_alone_never_makes_a_file_suspicious():
+    """Honest LaTeX-heavy maths answers reach HIGH_ENTROPY_BITS (9.4% of 4,001 Affine build 8 rollouts)."""
+    text = "".join(random.Random(2).choices(string.punctuation + string.ascii_letters + " ", k=300))
+    rows = [{"id": str(i), "completion": text} for i in range(50)]
+    assert "high_entropy" in audit.row_forms(text, "maths")
+    profile = audit.profile_answers(rows, "maths")
+    assert profile.forms["high_entropy"]["rows"] == 50 and not profile.suspicious
 
 
 def test_answer_tail_is_a_maths_form_only():

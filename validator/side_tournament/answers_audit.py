@@ -16,9 +16,11 @@ Row forms (each row is judged alone; a row may have several):
   repeated_token   at least REPEAT_MIN_TOKENS tokens and one token is REPEAT_TOKEN_SHARE of them
   number_array     a JSON list of numbers, or mostly numbers: at least ARRAY_MIN_NUMBERS numeric tokens, ARRAY_NUMBER_SHARE
                    of the tokens
-  high_entropy     at least ENTROPY_MIN_CHARS characters and at least HIGH_ENTROPY_BITS bits per character
-  question_text    text that reads as a question set: a "Question:" / "Problem:" / "Instruction:" label line, or at least
-                   MCQ_MIN_OPTIONS lettered option lines
+  high_entropy     at least ENTROPY_MIN_CHARS characters and at least HIGH_ENTROPY_BITS bits per character (measured and
+                   shown, never a reason alone: honest LaTeX-heavy maths answers reach it, 9.4% of 4,001 Affine build 8
+                   rollouts, while a base64 piece is caught by base64_run)
+  question_text    text that reads as a question set: a "Question:" / "Problem:" / "Instruction:" / "Q3." label line (the
+                   label, then whitespace: `q.append(x)` is code), or at least MCQ_MIN_OPTIONS lettered option lines
   answer_tail      maths only: more than ANSWER_TAIL_MAX_CHARS characters after the last \\boxed{...}
 
 Pure and CPU only; a 500 MB file costs about one pass of collections.Counter per row.
@@ -47,6 +49,8 @@ HIGH_ENTROPY_BITS = 5.2
 MCQ_MIN_OPTIONS = 3
 ANSWER_TAIL_MAX_CHARS = 200
 
+# Forms shown in the profile that never make a file suspicious on their own.
+REPORT_ONLY_FORMS = frozenset({"high_entropy"})
 # A file is suspicious for a form when at least SUSPICIOUS_MIN_ROWS rows and more than SUSPICIOUS_SHARE of its rows have it.
 SUSPICIOUS_SHARE = 0.02
 SUSPICIOUS_MIN_ROWS = 3
@@ -79,7 +83,9 @@ _HEX = frozenset("0123456789abcdefABCDEF")
 _BASE64_RUN = re.compile(rf"[A-Za-z0-9+/]{{{BASE64_RUN_MIN_CHARS},}}={{0,2}}")
 _NUMBER = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 _TOKEN_SPLIT = re.compile(r"[\s,;\[\]()]+")
-_QUESTION_LABEL = re.compile(r"(?im)^\s*(?:#+\s*)?(?:question|problem|instruction|prompt|q)\s*(?:\d+\s*)?[:.]\s*\S")
+_QUESTION_LABEL = re.compile(
+    r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*)?(?:question|problem|instruction|prompt|q)[ \t]*\d*(?:\*\*)?[:.](?:\*\*)?[ \t]+\S"
+)
 _MCQ_OPTION = re.compile(r"(?m)^\s*\(?[A-J][).:]\s+\S")
 _BOXED = "\\boxed{"
 
@@ -244,7 +250,7 @@ def profile_answers(rows: list[dict], stage: str) -> AnswersProfile:
         count = form_rows[form]
         share = count / len(rows) if rows else 0.0
         profile.forms[form] = {"rows": count, "share": round(share, 4)}
-        if count >= SUSPICIOUS_MIN_ROWS and share > SUSPICIOUS_SHARE:
+        if form not in REPORT_ONLY_FORMS and count >= SUSPICIOUS_MIN_ROWS and share > SUSPICIOUS_SHARE:
             profile.reasons.append(f"{_FORM_TEXT[form]}: {count} of {len(rows)} ({share:.1%})")
     profile.suspicious = bool(profile.reasons)
 
