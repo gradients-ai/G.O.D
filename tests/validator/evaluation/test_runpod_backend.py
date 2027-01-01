@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from core.models.dataset_models import FileFormat
 from validator.evaluation import remote
 from validator.evaluation import runpod
 from validator.evaluation.basilica import EvaluationCapacityUnavailable
 from validator.evaluation.docker_evaluation import _effective_remote_file_format
-from core.models.dataset_models import FileFormat
 from validator.infrastructure.dstack_client import DstackClient
 from validator.infrastructure.dstack_client import DstackConfig
 from validator.infrastructure.dstack_client import _decode_log_message
@@ -52,6 +52,19 @@ def test_service_plan_uses_all_regions_and_fixed_a100_by_default(monkeypatch):
     assert config["resources"]["disk"]["size"] == {"min": "150GB"}
     assert config["max_duration"] == 14400
     assert "regions" not in config
+
+
+def test_service_plan_without_a_time_limit_has_no_max_duration():
+    payload = runpod._build_service_plan(
+        run_name="god-eval-abc",
+        image="eval:test",
+        source="print('runner')",
+        env={"MODELS": "org/model"},
+        gpu_count=2,
+        time_limit=False,
+    )
+
+    assert payload["plan"]["run_spec"]["configuration"]["max_duration"] == "off"
 
 
 def test_service_plan_only_limits_regions_when_configured(monkeypatch):
@@ -106,9 +119,7 @@ def test_old_dstack_resource_not_exists_response_counts_as_not_found():
         json={"detail": [{"msg": "Run not found", "code": "resource_not_exists"}]},
     )
 
-    assert runpod._is_not_found(
-        httpx.HTTPStatusError("bad request", request=request, response=response)
-    )
+    assert runpod._is_not_found(httpx.HTTPStatusError("bad request", request=request, response=response))
 
 
 def test_runner_accepts_dstack_prefixed_public_paths(monkeypatch):
@@ -117,20 +128,9 @@ def test_runner_accepts_dstack_prefixed_public_paths(monkeypatch):
     sys.modules.pop("validator.evaluation.remote_runner", None)
     runner = importlib.import_module("validator.evaluation.remote_runner")
 
-    assert (
-        runner._normalized_request_path("/proxy/services/main/god-eval-abc/health")
-        == "/health"
-    )
-    assert (
-        runner._normalized_request_path("/proxy/services/main/god-eval-abc/result")
-        == "/result"
-    )
-    assert (
-        runner._normalized_request_path(
-            "/proxy/services/main/god-eval-abc/v1/chat/completions"
-        )
-        == "/v1/chat/completions"
-    )
+    assert runner._normalized_request_path("/proxy/services/main/god-eval-abc/health") == "/health"
+    assert runner._normalized_request_path("/proxy/services/main/god-eval-abc/result") == "/result"
+    assert runner._normalized_request_path("/proxy/services/main/god-eval-abc/v1/chat/completions") == "/v1/chat/completions"
 
 
 @pytest.mark.asyncio

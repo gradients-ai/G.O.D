@@ -1,8 +1,10 @@
 """The Cascade crown on Lium (validator/side_tournament/lium.py) and the public runner (ops/tools/benchmarks/cascade_runner.py).
 
 HTTP is mocked (httpx.MockTransport), the node is a fake box, the bucket and DB are in memory.
-- The cap: a node over CASCADE_LIUM_MAX_USD is never rented; no key or cap: the final parks (awaiting_benchmarks).
-- The node is deleted when done, on failure and on timeout.
+- The price limit: a node over CASCADE_LIUM_MAX_USD_PER_HOUR is never rented; no key, limit or spend alert: the final
+  parks (awaiting_benchmarks). CASCADE_LIUM_MAX_USD is a spend alert, never a stop.
+- No wall-clock limit: a run is waited for until the runner exits; the node is deleted when the run finished (done or
+  failed) or is dead (its process gone, the node unreachable), not when the validator is cancelled (re-attached by name).
 - The runner hashes the weights before generating. Samples: 16 for AIME, BeyondAIME, LCB; 4 for IFEval, MMLU-Pro, IFBench.
 - TB2 runs on its own Lium node per model (LiumTB2Runner; tb2_box.TB2BoxRunner is a fake here): no token, deleted after.
 - A slice that disagrees with Runpod holds the result; a parked final resumes from a results file in the bucket.
@@ -43,7 +45,6 @@ def _job(files=None) -> runner.CrownJob:
         tournament_id="t1",
         original_model="org/base",
         settings=_settings(),
-        generation_timeout_s=60,
         models=[
             runner.JobModel(
                 label="org/fin",
@@ -61,7 +62,7 @@ def _executor(id_, price, tier="secure", name="4xH100", count=4):
     return {"id": id_, "machine_name": name, "gpu_count": count, "price_per_gpu": price, "tier": tier}
 
 
-def _client(executors, calls):
+def _client(executors, calls, pods=None):
     running = {"id": "pod1", "status": "RUNNING", "ssh_connect_cmd": "ssh root@h -p 2200"}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -76,7 +77,7 @@ def _client(executors, calls):
         if path.endswith("/rent"):
             return httpx.Response(200, json={"id": "pod1"})
         if path.endswith("/pods") and request.method == "GET":
-            return httpx.Response(200, json=[running])
+            return httpx.Response(200, json=[running] if pods is None else pods)
         return httpx.Response(200, json={})
 
     return lium.LiumClient("k", transport=httpx.MockTransport(handler))
@@ -92,14 +93,24 @@ def public_models(monkeypatch):
 
 
 class FakeBox:
-    def __init__(self, results: dict, fail: bool = False, hang: bool = False):
-        self.results, self.fail, self.hang, self.scripts, self.envs, self.files = results, fail, hang, [], [], {}
+    """The node: the runner runs for running_waits waits, then exits (or its process is gone: dead); unreachable: the first
+    that many waits cannot reach it."""
+
+    def __init__(self, results: dict, fail: bool = False, running_waits: int = 0, dead: bool = False, unreachable: int = 0):
+        self.results, self.fail, self.scripts, self.envs, self.files = results, fail, [], [], {}
+        self.running_waits, self.dead, self.unreachable = running_waits, dead, unreachable
 
     async def run(self, script, timeout_s=0, env=None):
         self.scripts.append(script)
         self.envs.append(env)
-        if self.hang and "cascade_runner" in script:
-            await asyncio.sleep(3600)
+        if "TB2BOX wait" in script:
+            if self.unreachable:
+                self.unreachable -= 1
+                raise lium.LiumError("ssh failed")
+            if self.running_waits:
+                self.running_waits -= 1
+                return BoxResult(0, "TB2BOX wait\tstate=running\n", "")
+            return BoxResult(0, "TB2BOX wait\tstate=dead\n" if self.dead else "TB2BOX wait\tstate=exited\texit=0\n", "")
         if "2>/dev/null" in script and "FAILED" in script:
             return BoxResult(0, "boom" if self.fail else "", "")
         if "DONE" in script:
@@ -113,43 +124,68 @@ class FakeBox:
 
 def _cfg(tmp_path) -> lium.LiumConfig:
     (tmp_path / "key.pub").write_text("ssh-ed25519 AAA")
-    return lium.LiumConfig("k", 50.0, str(tmp_path / "key"))
+    return lium.LiumConfig("k", 50.0, 100.0, str(tmp_path / "key"))
+
+
+WAIT = {"reconnect_s": 0.0}  # tb2_box.wait_for_background: no real pause between reconnects
+
+
+async def _run(job, cfg, client, box):
+    return await lium.run_job_on_lium(job, cfg, client, lambda *a: box, poll_s=0, wait=WAIT)
+
+
+ENV = {
+    "LIUM_API_KEY": "k",
+    "CASCADE_LIUM_MAX_USD_PER_HOUR": "40",
+    "CASCADE_LIUM_MAX_USD": "200",
+}
 
 
 def test_sample_counts_are_the_agreed_ones():
     assert bcst.CROWN_SAMPLES_PER_ITEM == {"maths": 16, "beyond_aime": 16, "lcb": 16, "ifeval": 4, "mmlu_pro": 4, "ifbench": 4}
 
 
-def test_config_needs_key_cap_and_ssh_key(tmp_path):
+def test_config_needs_key_price_limit_spend_alert_and_ssh_key(tmp_path):
     (tmp_path / "key").write_text("x")
     (tmp_path / "key.pub").write_text("y")
-    env = {"LIUM_API_KEY": "k", "CASCADE_LIUM_MAX_USD": "40", "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
-    assert lium.lium_config(env).max_usd == 40
+    env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key"), "DISCORD_WEBHOOK": "https://discord/hook"}
+    cfg = lium.lium_config(env)
+    assert (cfg.max_usd_per_hour, cfg.alert_usd, cfg.discord_url) == (40, 200, "https://discord/hook")
     assert lium.lium_config({**env, "LIUM_API_KEY": ""}) is None
-    assert lium.lium_config({**env, "CASCADE_LIUM_MAX_USD": ""}) is None
-    assert lium.lium_config({**env, "CASCADE_LIUM_MAX_USD": "-3"}) is None
+    for name in ("CASCADE_LIUM_MAX_USD_PER_HOUR", "CASCADE_LIUM_MAX_USD"):
+        assert lium.lium_config({**env, name: ""}) is None
+        assert lium.lium_config({**env, name: "-3"}) is None
     assert lium.lium_config({**env, "CASCADE_LIUM_SSH_KEY": "/nope"}) is None
 
 
-async def test_rent_picks_cheapest_secure_within_cap():
-    calls = []
+async def test_rent_picks_cheapest_secure_node_within_the_price_limit_and_the_most_termination_hours():
+    calls, bodies = [], []
     client = _client([_executor("dear", 3.0), _executor("cheap", 1.0), _executor("community", 0.1, tier="community")], calls)
-    node, pod = await lium.rent_within_cap(client, 1000.0, "n", "pub", 1)
+    handler = client._transport.handler
+
+    def recording(request):
+        if request.url.path.endswith("/rent"):
+            bodies.append(json.loads(request.content))
+        return handler(request)
+
+    client._transport = httpx.MockTransport(recording)
+    node, pod = await lium.rent_within_cap(client, 4.0, "n", "pub")  # $4/h for the node: 4 x $1 fits, 4 x $3 does not
     assert (node.id, pod) == ("cheap", "pod1")
     assert ("POST", "/api/executors/cheap/rent") in calls
+    assert bodies[0]["termination_hours"] == lium.MAX_TERMINATION_HOURS == 720
 
 
-async def test_rent_refused_over_cap_and_nothing_rented():
+async def test_rent_refused_over_the_price_limit_and_nothing_rented():
     calls = []
     client = _client([_executor("dear", 3.0)], calls)
-    with pytest.raises(lium.SpendCapExceeded):
-        await lium.rent_within_cap(client, 5.0, "n", "pub", 2)
+    with pytest.raises(lium.SpendCapExceeded, match="price limit"):
+        await lium.rent_within_cap(client, 5.0, "n", "pub")  # 4 x $3 = $12/h
     assert not [c for c in calls if c[0] == "POST"]
 
 
 async def test_rent_with_no_node_fails():
     with pytest.raises(lium.LiumError):
-        await lium.rent_within_cap(_client([], []), 5.0, "n", "pub", 1)
+        await lium.rent_within_cap(_client([], []), 5.0, "n", "pub")
 
 
 async def test_node_deleted_after_a_good_run(tmp_path):
@@ -157,33 +193,124 @@ async def test_node_deleted_after_a_good_run(tmp_path):
     job = _job()
     results = {"job_sha256": runner.job_sha256(job), "generations": {}}
     client = _client([_executor("e", 1.0)], calls)
-    got = await lium.run_job_on_lium(job, _cfg(tmp_path), client, lambda *a: FakeBox(results), timeout_s=3600, poll_s=0)
+    got = await _run(job, _cfg(tmp_path), client, FakeBox(results))
     assert got == results
     assert ("DELETE", "/api/pods/pod1") in calls
+
+
+async def test_a_long_run_is_never_cut_by_a_time_limit(tmp_path):
+    """The runner runs past any duration the rental could have been capped at: it is waited for and collected."""
+    calls = []
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    box = FakeBox(results, running_waits=200)
+    assert await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], calls), box) == results
+    assert sum("TB2BOX wait" in script for script in box.scripts) == 201
+    assert [c for c in calls if c[0] == "DELETE"] == [("DELETE", "/api/pods/pod1")]  # deleted once, after the results
+    assert sum("nohup" in script for script in box.scripts) == 1  # started once, in the background
 
 
 async def test_node_deleted_when_the_runner_fails(tmp_path):
     calls = []
     client = _client([_executor("e", 1.0)], calls)
     with pytest.raises(lium.LiumError):
-        await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}, fail=True), timeout_s=3600, poll_s=0)
+        await _run(_job(), _cfg(tmp_path), client, FakeBox({}, fail=True))
     assert ("DELETE", "/api/pods/pod1") in calls
 
 
-async def test_node_deleted_on_timeout(tmp_path):
+async def test_node_deleted_when_the_run_is_dead(tmp_path):
     calls = []
-    client = _client([_executor("e", 1.0)], calls)
-    with pytest.raises(lium.LiumError, match="did not finish"):
-        await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}, hang=True), timeout_s=0.3, poll_s=0)
+    with pytest.raises(lium.LiumError, match="died on the box"):
+        await _run(_job(), _cfg(tmp_path), _client([_executor("e", 1.0)], calls), FakeBox({}, dead=True))
     assert ("DELETE", "/api/pods/pod1") in calls
+
+
+async def test_a_short_loss_of_the_node_is_not_a_dead_run(tmp_path):
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    assert await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), FakeBox(results, unreachable=3)) == results
+
+
+async def test_a_node_unreachable_for_the_liveness_window_is_a_dead_run(tmp_path):
+    calls, now = [], [0.0]
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    wait = {"reconnect_s": 60.0, "unreachable_s": 1800.0, "clock": lambda: now[0], "sleep": sleep}
+    box = FakeBox({}, unreachable=1000)
+    with pytest.raises(lium.LiumError, match="unreachable"):
+        await lium.run_job_on_lium(_job(), _cfg(tmp_path), _client([_executor("e", 1.0)], calls), lambda *a: box, 0, wait)
+    assert ("DELETE", "/api/pods/pod1") in calls and now[0] == pytest.approx(1800.0)
+
+
+async def test_a_cancelled_validator_leaves_the_live_pod_and_the_next_run_re_attaches(tmp_path):
+    calls = []
+    job = _job()
+
+    class Stopped(FakeBox):
+        async def run(self, script, timeout_s=0, env=None):
+            if "TB2BOX wait" in script:
+                raise asyncio.CancelledError
+            return await super().run(script, timeout_s, env)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], calls), Stopped({}))
+    assert not [c for c in calls if c[0] == "DELETE"]
+    # the next run finds the job's pod by name: no second rental, the runner is not started again (RUNNER_LAUNCHED)
+    calls = []
+    live = {"id": "pod7", "pod_name": lium.crown_pod_name(job), "status": "RUNNING", "ssh_connect_cmd": "ssh root@h -p 2200"}
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    box = FakeBox(results)
+    assert await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], calls, pods=[live]), box) == results
+    assert not [c for c in calls if c[0] == "POST"] and ("DELETE", "/api/pods/pod7") in calls
+    assert f"[ -e {lium.RUNNER_LAUNCHED} ] && exit 0" in box.scripts[0]  # setup skipped on a started node
+    launch = next(script for script in box.scripts if "nohup" in script)
+    assert launch.startswith(f"if [ ! -e {lium.RUNNER_LAUNCHED} ]")
 
 
 async def test_nothing_deleted_when_nothing_was_rented(tmp_path):
     calls = []
     client = _client([_executor("dear", 99.0)], calls)
     with pytest.raises(lium.SpendCapExceeded):
-        await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}), timeout_s=3600, poll_s=0)
+        await _run(_job(), _cfg(tmp_path), client, FakeBox({}))
     assert not [c for c in calls if c[0] == "DELETE"]
+
+
+def test_the_spend_alert_counts_multiples_of_the_alert_amount():
+    assert lium.spend_level(10.0, 3600 * 9.9, 100.0) == 0
+    assert lium.spend_level(10.0, 3600 * 10, 100.0) == 1
+    assert lium.spend_level(10.0, 3600 * 35, 100.0) == 3
+
+
+async def test_watch_spend_alerts_each_multiple_once_and_never_stops_the_rental(tmp_path, monkeypatch):
+    alerts, now = [], [0.0]
+
+    async def alert(cfg, message):
+        alerts.append(message)
+
+    async def sleep(seconds):
+        now[0] += seconds
+        if now[0] > 3600 * 25:
+            raise asyncio.CancelledError  # the rental ends (its run finished): the watch is cancelled
+
+    monkeypatch.setattr(lium, "alert_operators", alert)
+    cfg = _cfg(tmp_path)  # alert every $100
+    with pytest.raises(asyncio.CancelledError):
+        await lium.watch_spend(cfg, "pod1", "crown", 10.0, 0.0, check_s=600, clock=lambda: now[0], sleep=sleep)
+    assert len(alerts) == 2 and "past 1 x" in alerts[0] and "past 2 x" in alerts[1]
+    assert "keeps running" in alerts[0]
+
+
+async def test_live_cascade_pods_are_the_named_pods_that_did_not_end():
+    pods = [
+        {"id": "a", "pod_name": "cascade-crown-1", "status": "RUNNING"},
+        {"id": "b", "pod_name": "cascade-tb2-2", "status": "STOPPED"},
+        {"id": "c", "pod_name": "someone-else", "status": "RUNNING"},
+    ]
+    live = await lium.live_cascade_pods(client=_client([], [], pods=pods))
+    assert [pod.id for pod in live] == ["a"]
+    assert await lium.live_cascade_pods(environ={}) == []
 
 
 SECRETS = {
@@ -204,7 +331,7 @@ async def test_no_env_secret_reaches_the_node(tmp_path, monkeypatch):
     job = _job()
     results = {"job_sha256": runner.job_sha256(job), "generations": {}}
     box = FakeBox(results)
-    await lium.run_job_on_lium(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), lambda *a: box, timeout_s=3600, poll_s=0)
+    await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), box)
     assert any("cascade_runner" in script for script in box.scripts)
     assert all(not env for env in box.envs)
     sent = "\n".join(box.scripts + list(box.files.values()))
@@ -222,7 +349,7 @@ async def test_a_private_org_model_is_made_public_before_the_rental(tmp_path, mo
     repo = f"{RAYONLABS_HF_USERNAME}/finalist"
     job = job.model_copy(update={"models": [job.models[0].model_copy(update={"repo": repo})]})
     results = {"job_sha256": runner.job_sha256(job), "generations": {}}
-    await lium.run_job_on_lium(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), lambda *a: FakeBox(results), 3600, 0)
+    await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), FakeBox(results))
     assert public_models == [repo]
 
 
@@ -230,13 +357,13 @@ async def test_a_private_model_outside_the_org_rents_nothing(tmp_path, monkeypat
     calls = []
     monkeypatch.setattr(lium, "IS_PUBLIC", lambda repo, revision: repo != "org/fin")
     with pytest.raises(lium.ModelNotPublic, match="org/fin is not public"):
-        await lium.run_job_on_lium(_job(), _cfg(tmp_path), _client([_executor("e", 1.0)], calls), lambda *a: FakeBox({}), 3600, 0)
+        await _run(_job(), _cfg(tmp_path), _client([_executor("e", 1.0)], calls), FakeBox({}))
     assert not calls and not public_models
 
 
 def test_lium_sends_no_token():
     text = Path(lium.__file__).read_text()
-    assert "env=" not in text.split("async def _rent_and_run", 1)[1].split("async def run_job_on_lium", 1)[0]
+    assert "env=" not in text.split("async def run_job_on_lium", 1)[1].split("# --- Public models only", 1)[0]
     assert "HF_TOKEN_ENV" not in text
 
 
@@ -338,7 +465,7 @@ async def test_a_wrong_results_file_does_not_resume(step_env):
 async def test_failed_rentals_park_after_the_attempts(step_env, tmp_path):
     (tmp_path / "key").write_text("x")
     (tmp_path / "key.pub").write_text("y")
-    env = {"LIUM_API_KEY": "k", "CASCADE_LIUM_MAX_USD": "40", "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
     args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
     for _ in range(lium.LIUM_ATTEMPTS):
         assert await lium.crown_benchmarks_step(*args, environ=env) is False
@@ -412,17 +539,14 @@ class FakeTB2BoxRunner:
     made: list = []
     fail = False
 
-    def __init__(self, box, suite_url, hf_token=None):
-        self.box, self.suite_url, self.hf_token, self.closed = box, suite_url, hf_token, False
+    def __init__(self, box, suite_url, hf_token=None, wait=None):
+        self.box, self.suite_url, self.hf_token, self.wait = box, suite_url, hf_token, wait
         FakeTB2BoxRunner.made.append(self)
 
     async def evaluate(self, model_repo, revision, task_ids, runs, first_run=0):
         if FakeTB2BoxRunner.fail:
             raise RuntimeError("harbor failed")
         return SimpleNamespace(model_repo=model_repo, revision=revision, task_ids=task_ids, runs=[None] * runs)
-
-    async def close(self):
-        self.closed = True
 
 
 @pytest.fixture
@@ -444,7 +568,7 @@ def test_tb2_suite_url_must_be_a_plain_public_https_url():
 def test_tb2_runner_from_env_needs_the_lium_settings_and_the_suite_url(tmp_path):
     (tmp_path / "key").write_text("x")
     (tmp_path / "key.pub").write_text("y")
-    env = {"LIUM_API_KEY": "k", "CASCADE_LIUM_MAX_USD": "40", "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
     assert isinstance(lium.tb2_runner_from_env({**env, lium.TB2_SUITE_URL_ENV: SUITE_URL}), lium.LiumTB2Runner)
     assert lium.tb2_runner_from_env(env) is None
     assert lium.tb2_runner_from_env({lium.TB2_SUITE_URL_ENV: SUITE_URL}) is None
@@ -466,12 +590,12 @@ async def test_tb2_on_lium_rents_one_node_per_model_with_no_token_and_deletes_it
     calls = []
     boxes = []
     runner_ = lium.LiumTB2Runner(
-        _cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: boxes.append(a) or object(), 3600, 0
+        _cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: boxes.append(a) or object(), 0, WAIT
     )
     got = await runner_.evaluate("org/fin", "r1", ["task-a", "task-b"], 2)
     assert (got.model_repo, got.revision, got.task_ids, len(got.runs)) == ("org/fin", "r1", ["task-a", "task-b"], 2)
     made = tb2_fake.made[-1]
-    assert made.suite_url == SUITE_URL and made.hf_token is None and made.closed
+    assert made.suite_url == SUITE_URL and made.hf_token is None and made.wait == WAIT
     assert boxes == [("root", "h", 2200, str(tmp_path / "key"))]
     assert ("POST", "/api/executors/e/rent") in calls and ("DELETE", "/api/pods/pod1") in calls
 
@@ -479,16 +603,29 @@ async def test_tb2_on_lium_rents_one_node_per_model_with_no_token_and_deletes_it
 async def test_tb2_on_lium_deletes_the_node_when_the_run_fails(tmp_path, tb2_fake):
     tb2_fake.fail = True
     calls = []
-    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: object(), 3600, 0)
+    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: object(), 0)
     with pytest.raises(RuntimeError, match="harbor failed"):
         await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
-    assert ("DELETE", "/api/pods/pod1") in calls and tb2_fake.made[-1].closed
+    assert ("DELETE", "/api/pods/pod1") in calls
 
 
 async def test_tb2_on_lium_rents_nothing_for_a_private_model(tmp_path, monkeypatch, tb2_fake):
     calls = []
     monkeypatch.setattr(lium, "IS_PUBLIC", lambda repo, revision: False)
-    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: object(), 3600, 0)
+    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: object(), 0)
     with pytest.raises(lium.ModelNotPublic):
         await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
     assert not calls and not tb2_fake.made
+
+
+async def test_tb2_on_lium_re_attaches_to_the_model_s_live_pod(tmp_path, tb2_fake):
+    calls = []
+    live = {"id": "pod9", "pod_name": lium.tb2_pod_name("org/fin", "r1"), "status": "RUNNING", "ssh_connect_cmd": "ssh root@h"}
+    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls, pods=[live]), lambda *a: 0, 0)
+    await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
+    assert not [c for c in calls if c[0] == "POST"] and ("DELETE", "/api/pods/pod9") in calls
+
+
+def test_the_crown_job_has_no_generation_time_limit():
+    assert _job().generation_timeout_s is None
+    assert "generation_timeout_s" not in Path(lium.__file__).read_text()

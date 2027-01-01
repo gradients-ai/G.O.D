@@ -450,6 +450,30 @@ async def test_the_seed_key_is_the_task_id_unless_one_is_given(monkeypatch, seed
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("time_limit", [True, False])
+async def test_time_limit_off_turns_off_the_generation_limit_and_reaches_the_backend(monkeypatch, time_limit):
+    captured = {}
+
+    async def fake_load_eval_pair_state_for_models(*_args, **_kwargs):
+        return {}, {}
+
+    async def fake_run_remote_eval_repos(**remote_kwargs):
+        captured.update(remote_kwargs)
+        return {REPO: {REPO: _complete_result(0.5)}}
+
+    monkeypatch.setattr(docker_evaluation, "load_eval_pair_state_for_models", fake_load_eval_pair_state_for_models)
+    monkeypatch.setattr(docker_evaluation, "run_remote_eval_repos", fake_run_remote_eval_repos)
+
+    await docker_evaluation.run_evaluation_basilica_grpo_absolute(
+        DATASET, [REPO], BASE, DATASET_TYPE, FileFormat.JSON, 2, task_id=uuid4(), psql_db=object(), time_limit=time_limit
+    )
+
+    env = captured["build_env_for_repo"](REPO)
+    assert (env.get(docker_cst.GRPO_EVAL_NO_TIME_LIMIT_ENV) == "1") is (not time_limit)
+    assert captured["time_limit"] is time_limit
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_code_reward", [False, True])
 async def test_a_code_tests_task_never_runs_programs_on_the_pod(monkeypatch, with_code_reward):
     """The pod of a code task only generates (test_code_grading.py covers the split); any other task's env is unchanged."""

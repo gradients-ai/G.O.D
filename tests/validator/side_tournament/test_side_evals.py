@@ -434,6 +434,7 @@ class TestShardedDispatch:
         assert captured["seed_key"] == "side:final:shard3"
         assert captured["num_gpus"] == vcst.GRPO_EVAL_GPU_COUNT
         assert captured["dataset_type"].extra_column == "extra_data"
+        assert captured["time_limit"] is False  # never stopped on a wall-clock limit
 
     async def test_a_combined_eval_is_stored_one_row_per_shard_in_one_call(self, fakes, monkeypatch):
         plan = split_into_shards(FINAL_IDS)

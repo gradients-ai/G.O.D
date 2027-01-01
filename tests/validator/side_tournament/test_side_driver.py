@@ -1377,7 +1377,11 @@ async def test_round_creation_error_is_retried_not_fatal(world, monkeypatch):
     assert await step(world) == "r1-created"
 
 
-async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
+async def test_a_final_past_its_budget_keeps_running_and_the_operators_are_told_once(world, monkeypatch):
+    """The budget is an alert, never a stop: past it the final is still called every cycle (a benchmark it runs is never
+    stopped for time); an operator's verdict (final_operator.py, only while no benchmark run is live) ends it; the sign-off
+    completes it."""
+    monkeypatch.setattr(driver, "_OPERATOR_ALERTED", set())
     world.add("h1")
     assert await _to_round_one(world) == "r1-created"
     await _publish_round_one(world, {"h1": [1.0] * 10})
@@ -1388,9 +1392,27 @@ async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
     assert await step(world) == "final"
     assert world.final_calls[-1]["finalists"] == ["h1"]
     world.clock.now = AFTER + timedelta(hours=driver.final_stage_hours(), minutes=1)
-    assert await step(world) == "final-needs-operator"
-    assert len(world.final_calls) == 1 and world.status == TournamentStatus.ACTIVE
-    # the operator concludes it (final_operator.py records the verdict): the next cycle leaves it to the sign-off
+    assert await step(world) == "final-over-budget"
+    assert await step(world) == "final-over-budget"
+    assert len(world.final_calls) == 3 and world.status == TournamentStatus.ACTIVE
+    assert driver._OPERATOR_ALERTED == {TID}
+    # the final finishes by itself, however late: it is played out and waits for the sign-off
+    world.final_done = True
+    assert await step(world) == "awaiting-sign-off"
+    assert world.status == TournamentStatus.ACTIVE
+
+
+async def test_an_operator_verdict_past_the_budget_leaves_the_tournament_to_the_sign_off(world, monkeypatch):
+    monkeypatch.setattr(driver, "_OPERATOR_ALERTED", set())
+    world.add("h1")
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 10})
+    assert await step(world) == "r2-created"
+    world.settle_round(2, {"h1": [1.0] * 10})
+    assert await step(world) == "r2-evals"
+    assert await step(world) == "r2-published"
+    world.clock.now = AFTER + timedelta(hours=driver.final_stage_hours(), minutes=1)
+    assert await step(world) == "final-over-budget"
     world.verdict = {"verdict_text": "concluded by an operator", "winner_hotkey": None}
     assert await step(world) == "awaiting-sign-off"
     assert world.status == TournamentStatus.ACTIVE and world.winner_hotkey == BOSS and len(world.final_calls) == 1
@@ -1422,7 +1444,7 @@ def test_the_final_budget_covers_every_step(monkeypatch):
         stages.FINAL_FIELD * SIDE_FINAL_HOURS
         + driver.SIDE_FINAL_EVAL_HOURS
         + driver.SIDE_FINAL_GATE_HOURS
-        + lium.LIUM_ATTEMPTS * lium.LIUM_RUN_TIMEOUT_S / 3600
+        + lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600
         + driver.SIDE_FINAL_VERIFY_HOURS
     )
     without_tb2 = driver.final_stage_hours({})

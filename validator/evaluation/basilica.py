@@ -88,11 +88,7 @@ async def _resolve_verified_deployment_name(client, deployment, expected_name: s
         return expected_name
 
     hints = set(_deployment_id_hints(deployment))
-    matches = [
-        dep
-        for dep in deployments
-        if any(getattr(dep, attr, None) in hints for attr in ("name", "id", "url"))
-    ]
+    matches = [dep for dep in deployments if any(getattr(dep, attr, None) in hints for attr in ("name", "id", "url"))]
     verified_names = {
         getattr(dep, "name", None)
         for dep in matches
@@ -101,9 +97,7 @@ async def _resolve_verified_deployment_name(client, deployment, expected_name: s
     if len(verified_names) == 1:
         return next(iter(verified_names))
 
-    raise DeploymentNotReadyError(
-        f"Could not verify Basilica deployment name for expected deployment {expected_name}"
-    )
+    raise DeploymentNotReadyError(f"Could not verify Basilica deployment name for expected deployment {expected_name}")
 
 
 @dataclass
@@ -113,6 +107,9 @@ class _BasilicaEvalContext:
     deleted_deployment_names: set[str]
     log_eval_step: Callable[..., None]
     requeue_infra_errors: bool = False
+    # False (the Cascade side tournament's shards): no wall-clock limit on the eval. The deployment gets no TTL or max
+    # duration and its result is polled for as long as it answers; only consecutive failed polls or its end stop it.
+    time_limit: bool = True
 
 
 async def _db_call_with_retry(coro_factory, op_name: str, eval_logger: logging.Logger, repo: str):
@@ -212,15 +209,16 @@ async def _poll_basilica_result(
     repo: str,
     eval_logger: logging.Logger,
     poll_interval_seconds: int = vcst.EVAL_BASILICA_POLL_INTERVAL_SECONDS,
-    max_poll_seconds: int = vcst.EVAL_BASILICA_MAX_POLL_SECONDS,
+    max_poll_seconds: int | None = vcst.EVAL_BASILICA_MAX_POLL_SECONDS,
 ) -> dict | str:
-    """Poll Basilica /result endpoint. Handles status: completed, failed, running, in_progress."""
+    """Poll Basilica /result endpoint. Handles status: completed, failed, running, in_progress. max_poll_seconds None:
+    no limit, polled until a result, a failure or EVAL_BASILICA_MAX_CONSECUTIVE_POLL_FAILURES failed polls in a row."""
     started_monotonic = time.monotonic()
-    deadline = started_monotonic + max_poll_seconds
+    deadline = None if max_poll_seconds is None else started_monotonic + max_poll_seconds
     next_poll_at = started_monotonic
     deployment_name = getattr(deployment, "name", "unknown")
     consecutive_failures = 0
-    while time.monotonic() < deadline:
+    while deadline is None or time.monotonic() < deadline:
         now = time.monotonic()
         if now < next_poll_at:
             await asyncio.sleep(next_poll_at - now)
@@ -254,17 +252,13 @@ async def _poll_basilica_result(
         if poll_failed:
             consecutive_failures += 1
             if consecutive_failures >= vcst.EVAL_BASILICA_MAX_CONSECUTIVE_POLL_FAILURES:
-                return (
-                    f"Deployment {deployment_name} appears dead: "
-                    f"{consecutive_failures} consecutive failed polls"
-                )
+                return f"Deployment {deployment_name} appears dead: {consecutive_failures} consecutive failed polls"
             next_poll_at += vcst.EVAL_BASILICA_FAILED_POLL_RECHECK_SECONDS
             continue
 
         consecutive_failures = 0
         eval_logger.info(
-            f"[{repo}] result not ready yet (status may be running/in_progress), "
-            f"polling again in {poll_interval_seconds}s..."
+            f"[{repo}] result not ready yet (status may be running/in_progress), polling again in {poll_interval_seconds}s..."
         )
         next_poll_at += poll_interval_seconds
     return f"Timed out waiting for result after {max_poll_seconds}s"
@@ -301,11 +295,7 @@ async def _create_basilica_deployment(client, deploy_kwargs: dict):
 
     command = None
     if source is not None:
-        packager = (
-            basilica.SourcePackager.from_function(source)
-            if callable(source)
-            else basilica.SourcePackager(source)
-        )
+        packager = basilica.SourcePackager.from_function(source) if callable(source) else basilica.SourcePackager(source)
         command = packager.build_command(pip_packages=pip_packages)
 
     create_deployment = getattr(client, "create_deployment_async", None)
@@ -316,8 +306,7 @@ async def _create_basilica_deployment(client, deploy_kwargs: dict):
     async with _BASILICA_CREATE_LOCK:
         wait_seconds = max(
             0.0,
-            vcst.EVAL_BASILICA_CREATE_SPACING_SECONDS
-            - (time.monotonic() - _LAST_BASILICA_CREATE_AT),
+            vcst.EVAL_BASILICA_CREATE_SPACING_SECONDS - (time.monotonic() - _LAST_BASILICA_CREATE_AT),
         )
         if wait_seconds:
             logger.info("Spacing Basilica deployment creation by %.2fs", wait_seconds)
@@ -427,18 +416,14 @@ async def _deploy_with_readiness_timeout(
             await persist_once(deployment_name)
             deleted = await _delete_eval_deployment(ctx, client, existing, deployment_name, "deploy_ready_timeout")
             if not deleted:
-                raise EvaluationRetryableError(
-                    f"Failed to verify deletion for not-ready deployment {deployment_name}"
-                ) from exc
+                raise EvaluationRetryableError(f"Failed to verify deletion for not-ready deployment {deployment_name}") from exc
         raise DeploymentNotReadyError(f"Deployment {deployment_name} was not ready within {timeout_seconds}s") from exc
     except DeploymentNotReadyError:
         existing = deployment or await _get_deployment_by_name(client, deployment_name)
         if existing is not None:
             deleted = await _delete_eval_deployment(ctx, client, existing, deployment_name, "deploy_name_unverified")
             if not deleted:
-                raise EvaluationRetryableError(
-                    f"Failed to verify deletion for unverified deployment {deployment_name}"
-                )
+                raise EvaluationRetryableError(f"Failed to verify deletion for unverified deployment {deployment_name}")
         raise
     except asyncio.CancelledError:
         if deployment is not None and resolved_deployment_name not in persisted_deployment_names:
@@ -472,9 +457,7 @@ async def _deploy_with_readiness_timeout(
                 "create_or_persist_failed",
             )
             if not deleted:
-                raise EvaluationRetryableError(
-                    f"Failed to persist or delete deployment {resolved_deployment_name}"
-                ) from exc
+                raise EvaluationRetryableError(f"Failed to persist or delete deployment {resolved_deployment_name}") from exc
         raise
 
     existing = deployment or await _get_deployment_by_name(client, deployment_name)
@@ -482,9 +465,7 @@ async def _deploy_with_readiness_timeout(
         await persist_once(deployment_name)
         deleted = await _delete_eval_deployment(ctx, client, existing, deployment_name, "not_ready_timeout")
         if not deleted:
-            raise EvaluationRetryableError(
-                f"Failed to verify deletion for not-ready deployment {deployment_name}"
-            )
+            raise EvaluationRetryableError(f"Failed to verify deletion for not-ready deployment {deployment_name}")
     raise DeploymentNotReadyError(f"Deployment {deployment_name} was not ready within {timeout_seconds}s")
 
 
@@ -692,7 +673,7 @@ async def _deploy_basilica_eval_repo(
         "cpu": vcst.EVAL_BASILICA_CPU,
         "memory": vcst.EVAL_BASILICA_MEMORY,
         "storage": storage,
-        "ttl_seconds": vcst.EVAL_BASILICA_TTL_SECONDS,
+        "ttl_seconds": vcst.EVAL_BASILICA_TTL_SECONDS if ctx.time_limit else None,
         "timeout": vcst.EVAL_BASILICA_TIMEOUT,
         "env": env,
     }
@@ -773,7 +754,7 @@ async def _poll_eval_deployment(
         ctx.repo,
         eval_logger=ctx.eval_logger,
         poll_interval_seconds=poll_interval_seconds,
-        max_poll_seconds=max_poll_seconds,
+        max_poll_seconds=max_poll_seconds if ctx.time_limit else None,
     )
 
     if isinstance(result, dict):
@@ -840,8 +821,9 @@ async def _run_single_basilica_eval_repo(
     requeue_infra_errors: bool = False,
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
     reserve_deployment_id: bool = True,
+    time_limit: bool = True,
 ) -> dict | str:
-    """Run one repo eval with retries. Supports resume via existing_deployment_name."""
+    """Run one repo eval with retries. Supports resume via existing_deployment_name. time_limit: _BasilicaEvalContext."""
     eval_id = str(uuid.uuid4())
     task_id_str = str(task_id) if task_id else "unknown"
     hotkey_str = hotkey or repo_to_hotkey.get(repo) or "unknown"
@@ -868,6 +850,7 @@ async def _run_single_basilica_eval_repo(
         deleted_deployment_names=set(),
         log_eval_step=log_step,
         requeue_infra_errors=requeue_infra_errors,
+        time_limit=time_limit,
     )
     reserved_hotkeys = [repo_to_hotkey[repo]] if repo in repo_to_hotkey else []
 
@@ -1080,6 +1063,7 @@ async def run_basilica_eval_repos(
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
     reserve_deployment_id: bool = False,
     propagate_retryable: bool = True,
+    time_limit: bool = True,
 ) -> dict[str, dict | str | EvaluationRetryableError]:
     deployment_ids_by_repo = deployment_ids_by_repo or {}
 
@@ -1114,6 +1098,7 @@ async def run_basilica_eval_repos(
                 deployment_id_persister=effective_persister,
                 reserve_deployment_id=reserve_deployment_id,
                 requeue_infra_errors=requeue_infra_errors,
+                time_limit=time_limit,
             )
             for repo in repos
         ],

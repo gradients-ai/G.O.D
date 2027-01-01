@@ -136,3 +136,21 @@ async def test_deploy_readiness_failed_delete_is_retryable(monkeypatch):
             deploy_kwargs={"name": deployment_name},
             on_verified_deployment_name=noop_persist,
         )
+
+
+@pytest.mark.asyncio
+async def test_poll_without_a_limit_keeps_polling_a_live_deployment_until_its_result(monkeypatch):
+    """max_poll_seconds None (time_limit False): a deployment that answers "running" is polled past any limit."""
+    answers = iter([{"status": "running"}] * 5 + [{"status": "completed", "result": {"ok": 1}}])
+
+    def get(*_args, **_kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: next(answers))
+
+    monkeypatch.setattr(basilica, "log_basilica_logs_block", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(basilica.requests, "get", get)
+    logger = SimpleNamespace(info=lambda *_a, **_k: None, warning=lambda *_a, **_k: None, error=lambda *_a, **_k: None)
+    deployment = SimpleNamespace(name="live", url="https://live.deployments.basilica.ai")
+
+    result = await basilica._poll_basilica_result(deployment, "repo", logger, poll_interval_seconds=0, max_poll_seconds=None)
+
+    assert result == {"ok": 1}

@@ -113,8 +113,9 @@ CROWN_SAMPLES_PER_ITEM = {
     "mmlu_pro": 4,
     "ifbench": 4,
 }
-# Bot default: the box's generation stops at this many seconds (unfinished samples score 0, as on the eval path).
-CROWN_GENERATION_TIMEOUT_S = 6 * 60 * 60
+# Bot estimate of the box's generation, for the final's time budget alert only (driver.final_stage_hours): the crown
+# runner has no time limit (WanderingWeights 2027-01-01: a benchmark is never stopped before it is done).
+CROWN_GENERATION_ESTIMATE_S = 6 * 60 * 60
 # The anti-fake check (lium.slice_agrees). Bot defaults: this many items per benchmark, drawn at random by the
 # validator and never told to the box, are re-run per model on Runpod (GRPO_EVAL_SAMPLES_PER_PROMPT samples each). Per
 # model, the paired per-item difference (box - Runpod) must have a mean within max(CROWN_VERIFY_MIN_TOLERANCE, z x its

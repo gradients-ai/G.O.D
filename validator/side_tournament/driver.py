@@ -43,9 +43,11 @@ Stages, in order (what in the database says the stage is done; the returned name
                (_publish_round: winner, advancers = the reviewed field).        done: side_round_results.published_at
   r2           the same for round 1's reviewed field (2 x H100, 2 h), cut to the top 2 (already reviewed: nobody new).
   final        final.run_final_step each cycle with round 2's two advancers, from round 2's published start for the next
-               round, until it returns True; then the tournament completes. final_stage_hours() after round 2 was
-               published it is no longer called: an operator concludes or fails the final
-               (ops/tools/side_tournament/final_operator.py); a verdict it records completes the tournament.
+               round, until it returns True; then the tournament completes. It is never stopped for time: past
+               final_stage_hours() after round 2 was published the operators are alerted once and the final keeps
+               running; an operator may conclude or fail it (ops/tools/side_tournament/final_operator.py) only while
+               no benchmark run of it is live (final.live_benchmark_runs); a verdict it records completes the
+               tournament.
 Round tasks go through the normal task evaluation of the lifecycle (their per-question losses are what collect_round_evals
 reads), so lifecycle is deliberately not told to skip them.
 
@@ -114,7 +116,7 @@ from validator.tournament.notifications import send_to_discord
 
 logger = get_logger(__name__)
 
-_OPERATOR_ALERTED: set[str] = set()  # process-local: a restart alerts again, which is fine for a stuck final
+_OPERATOR_ALERTED: set[str] = set()  # process-local: a restart alerts again, which is fine for a slow final
 
 # Off by default: merging this changes nothing in prod until the variable is set to "true".
 SIDE_TOURNAMENT_ENABLED_ENV = "SIDE_TOURNAMENT_ENABLED"
@@ -146,10 +148,11 @@ _GRADER_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, ho
 _GRADER_WORKED: set[tuple[str, str]] = set()  # (tournament, stage) whose grader graded a file in this process
 _COPY_FILE_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, hotkey) -> copy check read failures
 _COPY_STAGE_FAILURES: dict[tuple[str, str], int] = {}  # (tournament, stage) -> copy check failures not of one file
-# The final's time budget after round 2 is published (final_stage_hours): past it run_final_step is no longer called and an
-# operator concludes or fails the final (ops/tools/side_tournament/final_operator.py). It is the sum of the final's own
-# steps in their worst case, with a margin; env SIDE_FINAL_STAGE_HOURS overrides it. Bot estimates of the steps that have
-# no timeout of their own (to be replaced by measured times):
+# The final's time budget after round 2 is published (final_stage_hours): an alert, never a stop (WanderingWeights
+# 2027-01-01: a benchmark is never stopped before it is done). Past it the operators are told once and run_final_step keeps
+# being called; an operator may conclude or fail the final (ops/tools/side_tournament/final_operator.py) only while no
+# benchmark run of it is live. It is the sum of bot estimates of the final's steps (none has a time limit), with a margin;
+# env SIDE_FINAL_STAGE_HOURS overrides it. Estimates (to be replaced by measured times):
 SIDE_FINAL_STAGE_HOURS_ENV = "SIDE_FINAL_STAGE_HOURS"
 SIDE_FINAL_EVAL_HOURS = 2.0  # the sharded code eval of the finalists on the final split
 SIDE_FINAL_GATE_HOURS = 3.0  # the regression checks (held-out IF and maths) against the start model
@@ -1141,40 +1144,44 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
         await publish.await_sign_off(tid, verdict.get("winner_hotkey"), db)
         return "awaiting-sign-off"
     budget = final_stage_hours()
-    if now > _utc(last["published_at"]) + timedelta(hours=budget) and not await _crown_held(tid, db):
-        # run_final_step retries failed training, evals and gates for ever: past the budget an operator takes over.
+    over_budget = now > _utc(last["published_at"]) + timedelta(hours=budget)
+    if over_budget and tid not in _OPERATOR_ALERTED and not await _crown_held(tid, db):
+        # An alert, not a stop: the final keeps running (a benchmark is never stopped for time). run_final_step retries
+        # failed training, evals and gates for ever, so an operator may end a final that cannot finish, once nothing of
+        # it is running (final_operator refuses while a benchmark run is live).
+        _OPERATOR_ALERTED.add(tid)
         message = (
-            f"Side tournament {tid}: the final has not finished {budget} h after round {n}; it needs an operator: "
+            f"Side tournament {tid}: the final has not finished {budget} h after round {n}. It keeps running; if it cannot "
+            f"finish, an operator may end it once no benchmark run of it is live: "
             f"python -m ops.tools.side_tournament.final_operator show|conclude|fail {tid}"
         )
         logger.error(message)
-        if tid not in _OPERATOR_ALERTED and run.config.discord_url:
-            _OPERATOR_ALERTED.add(tid)
+        if run.config.discord_url:
             try:
                 await send_to_discord(run.config.discord_url, message)
             except Exception as e:  # noqa: BLE001 - the log line is the record
                 logger.error(f"Failed to send the side final alert: {e}")
-        return "final-needs-operator"
     answers_urls = await _answers_urls(run, FINAL_STAGE.stage.value, finalists, reviewed=True)
     if await final_step(tid, finalists, run.config, start_model_repo=start["start_model_repo"], answers_urls=answers_urls):
         verdict = await side_sql.get_side_final_verdict(tid, db)
         await publish.await_sign_off(tid, (verdict or {}).get("winner_hotkey"), db)
         return "awaiting-sign-off"
-    return "final"
+    return "final-over-budget" if over_budget else "final"
 
 
 def tb2_hours() -> float:
-    """The TB2 crown runs on Lium, worst case: one rental per model (lium.tb2_run_timeout_s), the challenger's and the boss
-    reference's one after the other (gates._tb2_evaluate: never two models on one box)."""
+    """Bot estimate of the TB2 crown runs on Lium: one rental per model (lium.tb2_run_estimate_s), the challenger's and the
+    boss reference's one after the other (gates._tb2_evaluate: never two models on one box)."""
     from validator.side_tournament import lium
 
-    return 2 * lium.tb2_run_timeout_s() / 3600
+    return 2 * lium.tb2_run_estimate_s() / 3600
 
 
 def final_stage_hours(environ: dict[str, str] | None = None) -> float:
-    """The final's time budget in hours (SIDE_FINAL_STAGE_HOURS when set): the finalists' training one after the other
-    (FINAL_FIELD x SIDE_FINAL_HOURS), the code eval, the regression gates, every Lium attempt of the crown benchmarks to
-    its timeout, the Runpod slice and TB2 when it runs, times SIDE_FINAL_BUDGET_MARGIN."""
+    """The final's time budget in hours (SIDE_FINAL_STAGE_HOURS when set), an alert threshold only: the finalists' training
+    one after the other (FINAL_FIELD x SIDE_FINAL_HOURS), the code eval, the regression gates, every Lium attempt of the
+    crown benchmarks at its estimate (lium.LIUM_RUN_ESTIMATE_S), the Runpod slice and TB2 when it runs, times
+    SIDE_FINAL_BUDGET_MARGIN."""
     environ = os.environ if environ is None else environ
     override = (environ.get(SIDE_FINAL_STAGE_HOURS_ENV) or "").strip()
     if override:
@@ -1184,15 +1191,15 @@ def final_stage_hours(environ: dict[str, str] | None = None) -> float:
     from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
 
     training = stages.FINAL_FIELD * SIDE_FINAL_HOURS
-    crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_TIMEOUT_S / 3600 + SIDE_FINAL_VERIFY_HOURS
+    crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600 + SIDE_FINAL_VERIFY_HOURS
     tb2 = tb2_hours() if bcst.GATE_TB2_ENABLED else 0.0
     steps = training + SIDE_FINAL_EVAL_HOURS + SIDE_FINAL_GATE_HOURS + crown + tb2
     return round(steps * SIDE_FINAL_BUDGET_MARGIN, 2)
 
 
 async def _crown_held(tournament_id: str, db) -> bool:
-    """The final's crown is held for human review (final.crown_hold_status): the final waits on the operator's decision
-    past its budget (final_stage_hours), then concludes."""
+    """The final's crown is held for human review (final.crown_hold_status): the hold has its own alert, so the budget
+    alert (final_stage_hours) is not sent."""
     try:
         return await _final_module().crown_hold_status(tournament_id, db) is not None
     except Exception as e:  # noqa: BLE001 - unreadable: the operator alert stands

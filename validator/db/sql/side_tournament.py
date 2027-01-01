@@ -585,6 +585,21 @@ async def reserve_side_eval_shard(
             return True
 
 
+async def get_running_side_eval_shards(tournament_id: str, psql_db: PSQLDB) -> list[dict]:
+    """The tournament's shard jobs still running (status running: launched, no result yet), any round."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT round_number, hotkey, shard, deployment_id, updated_at FROM {cst.SIDE_EVAL_SHARDS_TABLE}
+            WHERE tournament_id = $1 AND status = 'running'
+            ORDER BY round_number, hotkey, shard
+            """,
+            tournament_id,
+        )
+        return [dict(row) for row in rows]
+
+
 async def hold_side_eval_shard(
     tournament_id: str, round_number: int, hotkey: str, shard: int, gpu_count: int, psql_db: PSQLDB
 ) -> None:

@@ -5,11 +5,12 @@ Flow of one finalist (crown_benchmarks_step, one step per call, state in a side_
   1. A CrownJob (ops/tools/benchmarks/cascade_runner.py) for the finalist on every crown benchmark with a GRPO gate set
      (bcst.CROWN_SAMPLES_PER_ITEM samples per item, the eval path's decoding), pinned to its hub revision and the hub's
      hash of every weight file; the job is also written to the content-service bucket (bucket_prefix).
-  2. With LIUM_API_KEY (and the cap CASCADE_LIUM_MAX_USD, and the ssh key CASCADE_LIUM_SSH_KEY) set: run_job_on_lium rents
-     the cheapest free secure node whose price over LIUM_RUN_TIMEOUT_S stays within the cap (none: refused, SpendCapExceeded),
-     runs the public runner there with no secret (no token, no env: ensure_models_public first makes sure every model it
-     downloads is public) and reads back its results file; the node is deleted when done, on a failure and on the
-     timeout (try/finally). Without a key (or after LIUM_ATTEMPTS failed rentals) the final parks: status
+  2. With LIUM_API_KEY (and the price limit CASCADE_LIUM_MAX_USD_PER_HOUR, the spend alert CASCADE_LIUM_MAX_USD and the
+     ssh key CASCADE_LIUM_SSH_KEY) set: run_job_on_lium rents the cheapest free secure node priced within the limit (none:
+     refused, SpendCapExceeded), or re-attaches to the job's own pod when one is up (the pod is named after the job, so a
+     validator restart picks its run up again), starts the public runner there in the background with no secret (no
+     token, no env: ensure_models_public first makes sure every model it downloads is public), waits for it to exit and
+     reads back its results file. Without a key (or after LIUM_ATTEMPTS failed runs) the final parks: status
      AWAITING_BENCHMARKS, until someone runs the runner on the job file and uploads results.json next to it (or calls
      resume_from_bucket with another path).
   3. The validator grades the raw generations itself (code_grader.grade_entry, the code grader's --network none container,
@@ -26,7 +27,8 @@ lium/sdk/client.py): base https://lium.io/api, the key in the X-API-KEY header.
                                              (spot | flex | secure), machine_name, specs
   GET    /executors/default-docker-image     the node's default image (gpu_model, driver_version); GET /templates
   POST   /executors/{id}/rent                rent a node -> {"id" | "pod_id": ...}; termination_hours is Lium's own
-                                             backstop: it removes the pod after that many hours whatever we do
+                                             backstop: it removes the pod after that many hours (set to the most,
+                                             MAX_TERMINATION_HOURS)
   GET    /pods                               our pods: status, ssh_connect_cmd ("ssh root@ip -p N"), price
   POST   /pods/{id}/schedule-removal         {"removal_scheduled_at": ISO 8601}: a second server-side backstop
   DELETE /pods/{id}                          terminate
@@ -34,6 +36,21 @@ lium/sdk/client.py): base https://lium.io/api, the key in the X-API-KEY header.
 Only secure-tier nodes are rented (SECURE_TIER: flex may migrate between GPUs, spot can be reclaimed). The node's host can
 read what runs on it (the weights, the prompts); it cannot change what the validator grades without the Runpod slice
 noticing (slice_agrees).
+
+No wall-clock limit ends a benchmark run (WanderingWeights 2027-01-01: "dont ever stop the benchmarks before they are
+done"). A rental (lium_rental) ends only when its run finished (results fetched, or the runner reported a failure) or the
+run is dead: the runner's process exited without results, or the node stayed unreachable for tb2_box.BOX_UNREACHABLE_S in
+a row (tb2_box.wait_for_background, a liveness check, not a duration cap). Then the pod is deleted. Timeouts stay only
+for getting a node up (LIUM_BOOT_TIMEOUT_S, LIUM_SETUP_TIMEOUT_S: a node that never boots runs no benchmark; the next
+attempt rents another) and for reading results back (LIUM_FETCH_TIMEOUT_S). Lium's own backstops (termination_hours,
+schedule-removal) are set to MAX_TERMINATION_HOURS, the most Lium allows, so they never end a live run. A validator that is
+stopped while a run is live leaves the pod up (cancellation does not delete it); the next run of the same job re-attaches
+to it by name.
+
+Spend: CASCADE_LIUM_MAX_USD_PER_HOUR is a price limit for choosing a node (the whole node's USD per hour). A run's length
+is not known in advance, so nothing is priced over a duration and nothing is stopped for its cost: CASCADE_LIUM_MAX_USD is
+an alert. While a rental is held, watch_spend alerts the operators (the log and DISCORD_WEBHOOK) each time its spend
+(price x hours held) passes another multiple of it. Only the operators end a rental for its cost.
 """
 
 import asyncio
@@ -47,8 +64,10 @@ import shlex
 import tempfile
 import time
 import urllib.parse
+from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
@@ -89,9 +108,15 @@ logger = get_logger(__name__)
 
 LIUM_API_BASE = "https://lium.io/api"
 SECURE_TIER = "secure"
-LIUM_TIMEOUT_S = 60
+LIUM_TIMEOUT_S = 60  # one API call
 POD_RUNNING = "RUNNING"
+# The most Lium allows for termination_hours (30 days): its own backstop, and the schedule-removal backstop, are set to it
+# so that neither ends a live benchmark run.
 MAX_TERMINATION_HOURS = 720
+# A pod whose status is one of these is not a live rental (live_cascade_pods).
+POD_ENDED = ("STOPPED", "TERMINATED", "DELETED", "FAILED")
+# Every pod the Cascade tournament rents is named with this prefix (crown_pod_name, tb2_pod_name).
+POD_NAME_PREFIX = "cascade-"
 
 
 class LiumError(RuntimeError):
@@ -221,10 +246,9 @@ class LiumClient:
         await self._request("DELETE", f"/pods/{pod_id}")
 
 
-def cheapest_secure_node(
-    executors: list[Executor], gpu_type: str, gpu_count: int, max_hours: float, max_usd: float
-) -> Executor | None:
-    """The cheapest free secure node with gpu_count GPUs of gpu_type whose price over max_hours stays within max_usd."""
+def cheapest_secure_node(executors: list[Executor], gpu_type: str, gpu_count: int, max_usd_per_hour: float) -> Executor | None:
+    """The cheapest free secure node with gpu_count GPUs of gpu_type whose price (the whole node, USD per hour) is within
+    max_usd_per_hour."""
     fits = [
         e
         for e in executors
@@ -233,7 +257,7 @@ def cheapest_secure_node(
         and e.gpu_count == gpu_count
         and (e.available_gpu_count is None or e.available_gpu_count >= e.gpu_count)
         and e.price_per_hour > 0
-        and e.price_per_hour * max_hours <= max_usd
+        and e.price_per_hour <= max_usd_per_hour
     ]
     return min(fits, key=lambda e: e.price_per_hour) if fits else None
 
@@ -302,28 +326,40 @@ class SshBox:
 # --- The crown benchmarks on Lium ---------------------------------------------------------------------------------------
 
 LIUM_API_KEY_ENV = "LIUM_API_KEY"
-# The most one rental may cost, in USD: a node is rented only when its price over LIUM_RUN_TIMEOUT_S stays within it. Unset,
-# not a number or <= 0: nothing is rented (the final parks).
+# The price limit for choosing a node, in USD per hour for the whole node (LIUM_GPU_COUNT GPUs): only a node priced within
+# it is rented. Unset, not a number or <= 0: nothing is rented (the final parks).
+LIUM_MAX_USD_PER_HOUR_ENV = "CASCADE_LIUM_MAX_USD_PER_HOUR"
+# The spend alert of one rental, in USD: each time a held rental's spend (price x hours held) passes another multiple of
+# it, the operators are alerted (watch_spend). An alert, never a stop. Unset, not a number or <= 0: nothing is rented.
 LIUM_MAX_USD_ENV = "CASCADE_LIUM_MAX_USD"
 # Path of the private ssh key the validator reaches the node with; <path>.pub is given to Lium at rent.
 LIUM_SSH_KEY_ENV = "CASCADE_LIUM_SSH_KEY"
+# Where the spend alerts go besides the log (the validator's own webhook, validator/app/config.py).
+DISCORD_WEBHOOK_ENV = "DISCORD_WEBHOOK"
 # Bot defaults: the node the runner asks for (one vLLM engine per GPU).
 LIUM_GPU_TYPE = "H100"
 LIUM_GPU_COUNT = 4
-# Timeouts (bot defaults). The whole rental, rent to delete, is capped at LIUM_RUN_TIMEOUT_S: the node is deleted then
-# whatever runs, and the cap is priced over it. Lium's own backstops (termination_hours, schedule-removal) are set to it too.
+# Timeouts (bot defaults) for getting a node up and for reading results back, never for a running benchmark: a node that
+# is not up in time runs nothing yet, and the next attempt rents another.
 LIUM_BOOT_TIMEOUT_S = 20 * 60  # rent -> the pod RUNNING with an ssh command
 LIUM_SETUP_TIMEOUT_S = 45 * 60  # clone + pip install on the node
-LIUM_FETCH_TIMEOUT_S = 15 * 60  # reading the results file back
-LIUM_RUN_TIMEOUT_S = LIUM_BOOT_TIMEOUT_S + LIUM_SETUP_TIMEOUT_S + bcst.CROWN_GENERATION_TIMEOUT_S + LIUM_FETCH_TIMEOUT_S
+LIUM_FETCH_TIMEOUT_S = 15 * 60  # reading the results file back, once the runner exited
+# Bot estimate of one crown run, rent to delete, for the final's time budget alert only (driver.final_stage_hours).
+LIUM_RUN_ESTIMATE_S = LIUM_BOOT_TIMEOUT_S + LIUM_SETUP_TIMEOUT_S + bcst.CROWN_GENERATION_ESTIMATE_S + LIUM_FETCH_TIMEOUT_S
 LIUM_BOOT_POLL_S = 15
 LIUM_DELETE_ATTEMPTS = 3
-# A finalist whose Lium run failed this many times in this validator process parks (AWAITING_BENCHMARKS).
+LIUM_SPEND_CHECK_S = 10 * 60  # how often a held rental's spend is checked (watch_spend)
+# A finalist whose Lium run failed (or died) this many times in this validator process parks (AWAITING_BENCHMARKS).
 LIUM_ATTEMPTS = 2
 # The public runner's source on the node: the repo, and the ref (env CASCADE_RUNNER_REF, default main).
 RUNNER_REPO_URL = "https://github.com/gradients-ai/G.O.D"
 RUNNER_REF_ENV = "CASCADE_RUNNER_REF"
 NODE_WORK_DIR = "/root/cascade"
+# The runner's background process on the node: started once (RUNNER_LAUNCHED), its pid and, when it exits, its exit code.
+RUNNER_LAUNCHED = f"{NODE_WORK_DIR}/runner.launched"
+RUNNER_PID = f"{NODE_WORK_DIR}/runner.pid"
+RUNNER_EXIT = f"{NODE_WORK_DIR}/runner.exit"
+RUNNER_LOG = f"{NODE_WORK_DIR}/runner.log"
 # The node gets no secret: no Hugging Face token, no environment of the validator. Every model it downloads (the
 # finalist's, the original model's tokenizer) must be readable anonymously at the pinned revision; a finalist repo of the
 # tournament org (RAYONLABS_HF_USERNAME) is made public from the validator before the rental (ensure_models_public).
@@ -343,7 +379,7 @@ VERIFY_LABEL_PREFIX = "crown-verify:"
 
 
 class SpendCapExceeded(LiumError):
-    """No secure node fits the spend cap: nothing was rented."""
+    """No secure node is priced within the price limit: nothing was rented."""
 
 
 class CrownResultsError(RuntimeError):
@@ -353,55 +389,66 @@ class CrownResultsError(RuntimeError):
 @dataclass(frozen=True)
 class LiumConfig:
     api_key: str
-    max_usd: float
+    max_usd_per_hour: float  # the price limit for choosing a node
+    alert_usd: float  # the spend alert of one rental (an alert, never a stop)
     ssh_key_path: str
+    discord_url: str | None = None
+
+
+def _positive_usd(environ: dict[str, str], name: str) -> float | None:
+    try:
+        value = float(environ.get(name) or "")
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def lium_config(environ: dict[str, str] | None = None) -> LiumConfig | None:
-    """The validator's Lium settings, or None (the final parks) without a key, a positive spend cap or an ssh key."""
+    """The validator's Lium settings, or None (the final parks) without a key, a positive price limit and spend alert, or
+    an ssh key."""
     environ = os.environ if environ is None else environ
     api_key = (environ.get(LIUM_API_KEY_ENV) or "").strip()
     if not api_key:
         return None
-    try:
-        max_usd = float(environ.get(LIUM_MAX_USD_ENV) or "")
-    except ValueError:
-        max_usd = float("nan")
-    if not math.isfinite(max_usd) or max_usd <= 0:
-        logger.error(f"{LIUM_API_KEY_ENV} is set but {LIUM_MAX_USD_ENV} is not a positive USD amount: nothing is rented")
+    max_usd_per_hour = _positive_usd(environ, LIUM_MAX_USD_PER_HOUR_ENV)
+    alert_usd = _positive_usd(environ, LIUM_MAX_USD_ENV)
+    if max_usd_per_hour is None or alert_usd is None:
+        logger.error(
+            f"{LIUM_API_KEY_ENV} is set but {LIUM_MAX_USD_PER_HOUR_ENV} (the price limit) or {LIUM_MAX_USD_ENV} (the spend "
+            "alert) is not a positive USD amount: nothing is rented"
+        )
         return None
     key_path = (environ.get(LIUM_SSH_KEY_ENV) or "").strip()
     if not key_path or not os.path.isfile(key_path) or not os.path.isfile(key_path + ".pub"):
         logger.error(f"{LIUM_API_KEY_ENV} is set but {LIUM_SSH_KEY_ENV} names no key pair: nothing is rented")
         return None
-    return LiumConfig(api_key=api_key, max_usd=max_usd, ssh_key_path=key_path)
+    discord_url = (environ.get(DISCORD_WEBHOOK_ENV) or "").strip() or None
+    return LiumConfig(api_key, max_usd_per_hour, alert_usd, key_path, discord_url)
 
 
-def rental_hours(timeout_s: float = LIUM_RUN_TIMEOUT_S) -> float:
-    return timeout_s / 3600
-
-
-async def rent_within_cap(client: LiumClient, max_usd: float, name: str, public_key: str, hours: float) -> tuple[Executor, str]:
-    """Rent the cheapest free secure LIUM_GPU_COUNT x LIUM_GPU_TYPE node whose price over hours is within max_usd; (node,
-    pod id). SpendCapExceeded when no such node fits the cap (nothing rented), LiumError when there is none at all."""
+async def rent_within_cap(client: LiumClient, max_usd_per_hour: float, name: str, public_key: str) -> tuple[Executor, str]:
+    """Rent the cheapest free secure LIUM_GPU_COUNT x LIUM_GPU_TYPE node priced within max_usd_per_hour; (node, pod id).
+    Lium's termination_hours backstop is MAX_TERMINATION_HOURS. SpendCapExceeded when no such node is within the limit
+    (nothing rented), LiumError when there is none at all."""
     executors = await client.executors()
-    node = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, hours, max_usd)
+    node = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, max_usd_per_hour)
     if node is None:
-        over = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, hours, float("inf"))
+        over = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, float("inf"))
         if over is not None:
             raise SpendCapExceeded(
-                f"the cheapest secure {LIUM_GPU_COUNT}x {LIUM_GPU_TYPE} costs ${over.price_per_hour * hours:.2f} over "
-                f"{hours:.1f} h, above the ${max_usd:.2f} cap"
+                f"the cheapest secure {LIUM_GPU_COUNT}x {LIUM_GPU_TYPE} costs ${over.price_per_hour:.2f}/h, above the "
+                f"${max_usd_per_hour:.2f}/h price limit"
             )
         raise LiumError(f"no free secure {LIUM_GPU_COUNT}x {LIUM_GPU_TYPE} node on Lium")
-    if node.price_per_hour * hours > max_usd:  # cheapest_secure_node's own check, kept here next to the rent
-        raise SpendCapExceeded(f"node {node.id} over the ${max_usd:.2f} cap")
-    pod_id = await client.rent(node, name, public_key, math.ceil(hours))
+    if node.price_per_hour > max_usd_per_hour:  # cheapest_secure_node's own check, kept here next to the rent
+        raise SpendCapExceeded(f"node {node.id} over the ${max_usd_per_hour:.2f}/h price limit")
+    pod_id = await client.rent(node, name, public_key, MAX_TERMINATION_HOURS)
     logger.info(f"Rented Lium node {node.id} ({node.machine_name}, ${node.price_per_hour:.2f}/h) as pod {pod_id}")
     return node, pod_id
 
 
 async def wait_running(client: LiumClient, pod_id: str, timeout_s: float, poll_s: float = LIUM_BOOT_POLL_S) -> Pod:
+    """Boot: the pod RUNNING with an ssh command within timeout_s, else LiumError (a node that never boots)."""
     deadline = time.monotonic() + timeout_s
     while True:
         pod = await client.pod(pod_id)
@@ -424,10 +471,114 @@ async def delete_pod(client: LiumClient, pod_id: str) -> bool:
     return False
 
 
+def _pod_live(pod: Pod) -> bool:
+    return pod.pod_name.startswith(POD_NAME_PREFIX) and pod.status.upper() not in POD_ENDED
+
+
+async def live_cascade_pods(environ: dict[str, str] | None = None, client: LiumClient | None = None) -> list[Pod]:
+    """Every live pod the Cascade tournament rented (named POD_NAME_PREFIX...). Empty without LIUM_API_KEY (nothing can be
+    rented then); raises when Lium cannot be asked (the caller must not take that as "none")."""
+    environ = os.environ if environ is None else environ
+    if client is None:
+        api_key = (environ.get(LIUM_API_KEY_ENV) or "").strip()
+        if not api_key:
+            return []
+        client = LiumClient(api_key)
+    return [pod for pod in await client.pods() if _pod_live(pod)]
+
+
+async def alert_operators(cfg: LiumConfig, message: str) -> None:
+    """Log the message and send it to the validator's webhook when one is set (a failed send is only logged)."""
+    logger.error(message)
+    if not cfg.discord_url:
+        return
+    from validator.tournament.notifications import send_to_discord
+
+    try:
+        await send_to_discord(cfg.discord_url, message)
+    except Exception as error:  # noqa: BLE001 - the log line is the record
+        logger.error(f"Failed to send the Lium spend alert: {error}")
+
+
+def spend_level(price_per_hour: float, held_s: float, alert_usd: float) -> int:
+    """How many multiples of the spend alert a rental held for held_s at price_per_hour has passed."""
+    return int(price_per_hour * held_s / 3600 // alert_usd) if alert_usd > 0 else 0
+
+
+async def watch_spend(
+    cfg: LiumConfig,
+    pod_id: str,
+    what: str,
+    price_per_hour: float,
+    started: float,
+    check_s: float = LIUM_SPEND_CHECK_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Until cancelled: alert the operators each time the rental's spend passes another multiple of cfg.alert_usd. Never
+    stops the rental: only an operator does, for its cost."""
+    alerted = 0
+    while True:
+        await sleep(check_s)
+        held_s = clock() - started
+        level = spend_level(price_per_hour, held_s, cfg.alert_usd)
+        if level > alerted:
+            alerted = level
+            await alert_operators(
+                cfg,
+                f"Lium pod {pod_id} ({what}): ${price_per_hour * held_s / 3600:.2f} spent over {held_s / 3600:.1f} h, past "
+                f"{level} x the ${cfg.alert_usd:.2f} spend alert ({LIUM_MAX_USD_ENV}). The benchmark keeps running; delete "
+                f"the pod on Lium to stop it.",
+            )
+
+
+@asynccontextmanager
+async def lium_rental(
+    client: LiumClient, cfg: LiumConfig, name: str, what: str, poll_s: float = LIUM_BOOT_POLL_S
+) -> AsyncIterator[Pod]:
+    """A running pod named name: the live pod of that name when there is one (re-attached: its run goes on), else the
+    cheapest node within the price limit, rented. Its spend is watched (watch_spend) while it is held. The pod is deleted
+    when the body ends, done or failed; not when the body is cancelled (the validator stopping): a live run is left up for
+    the next run of the same name to re-attach to."""
+    existing = next((pod for pod in await client.pods() if pod.pod_name == name and _pod_live(pod)), None)
+    if existing is not None:
+        pod_id, price = existing.id, existing.price
+        logger.info(f"Lium pod {pod_id} ({name}) is up: re-attached")
+    else:
+        with open(cfg.ssh_key_path + ".pub") as handle:
+            public_key = handle.read()
+        node, pod_id = await rent_within_cap(client, cfg.max_usd_per_hour, name, public_key)
+        price = node.price_per_hour
+        try:
+            await client.schedule_removal(pod_id, time.time() + MAX_TERMINATION_HOURS * 3600)
+        except Exception as error:  # noqa: BLE001 - a backstop only: termination_hours still removes the pod
+            logger.warning(f"Lium pod {pod_id}: schedule-removal failed: {error}")
+    watch = None
+    if price:
+        watch = asyncio.create_task(watch_spend(cfg, pod_id, what, float(price), time.monotonic()))
+    else:
+        logger.warning(f"Lium pod {pod_id} ({name}): no price known, its spend is not watched")
+    try:
+        yield await wait_running(client, pod_id, LIUM_BOOT_TIMEOUT_S, poll_s)
+    except asyncio.CancelledError:
+        logger.warning(f"Lium pod {pod_id} ({name}): the validator stopped while it runs; left up to be re-attached")
+        raise
+    except BaseException:
+        await delete_pod(client, pod_id)
+        raise
+    else:
+        await delete_pod(client, pod_id)
+    finally:
+        if watch is not None:
+            watch.cancel()
+
+
 def _setup_script(ref: str) -> str:
+    """Clone and install the runner (skipped on a node whose runner was already started: a re-attached run)."""
     repo = shlex.quote(RUNNER_REPO_URL)
     return (
         "set -euo pipefail\n"
+        f"[ -e {RUNNER_LAUNCHED} ] && exit 0\n"
         f"mkdir -p {NODE_WORK_DIR} && cd {NODE_WORK_DIR}\n"
         f"[ -d G.O.D ] || git clone --quiet {repo} G.O.D\n"
         f"cd G.O.D && git fetch --quiet origin {shlex.quote(ref)} && git checkout --quiet FETCH_HEAD\n"
@@ -436,50 +587,28 @@ def _setup_script(ref: str) -> str:
     )
 
 
-def _runner_script() -> str:
+def _launch_script() -> str:
+    """Start the runner in the background (nohup: it outlives the ssh session and the validator), once per node; its pid
+    goes to RUNNER_PID and, when it exits, its exit code to RUNNER_EXIT. No env: no secret."""
+    runner = (
+        f"cd {NODE_WORK_DIR}/G.O.D && python -m ops.tools.benchmarks.cascade_runner --job {NODE_WORK_DIR}/{JOB_OBJECT} "
+        f"--out {NODE_WORK_DIR}/out --work {NODE_WORK_DIR}/work > {RUNNER_LOG} 2>&1; echo $? > {RUNNER_EXIT}"
+    )
     return (
-        f"cd {NODE_WORK_DIR}/G.O.D\n"
-        f"python -m ops.tools.benchmarks.cascade_runner --job {NODE_WORK_DIR}/{JOB_OBJECT} --out {NODE_WORK_DIR}/out "
-        f"--work {NODE_WORK_DIR}/work\n"
+        f"if [ ! -e {RUNNER_LAUNCHED} ]; then\n"
+        f"  touch {RUNNER_LAUNCHED}\n"
+        f"  nohup bash -c {shlex.quote(runner)} < /dev/null > /dev/null 2>&1 &\n"
+        f"  echo $! > {RUNNER_PID}\n"
+        "fi\n"
+        f"printf '{tb2_box.MARKER} launch\\tjob=crown\\n'\n"
     )
 
 
 BoxFactory = Callable[[str, str, int, str], "SshBox"]
 
 
-async def _rent_and_run(
-    job: CrownJob,
-    cfg: LiumConfig,
-    client: LiumClient,
-    box_factory: BoxFactory,
-    pod_holder: list[str],
-    hours: float,
-    poll_s: float,
-) -> dict:
-    with open(cfg.ssh_key_path + ".pub") as handle:
-        public_key = handle.read()
-    _, pod_id = await rent_within_cap(client, cfg.max_usd, f"cascade-crown-{job_sha256(job)[:12]}", public_key, hours)
-    pod_holder.append(pod_id)
-    try:
-        await client.schedule_removal(pod_id, time.time() + hours * 3600)
-    except Exception as error:  # noqa: BLE001 - a backstop only: termination_hours still removes the pod
-        logger.warning(f"Lium pod {pod_id}: schedule-removal failed: {error}")
-    pod = await wait_running(client, pod_id, LIUM_BOOT_TIMEOUT_S, poll_s)
-    user, host, port = pod.ssh_target()
-    box = box_factory(user, host, port, cfg.ssh_key_path)
-    setup = await box.run(_setup_script(os.environ.get(RUNNER_REF_ENV) or "main"), timeout_s=LIUM_SETUP_TIMEOUT_S)
-    if setup.exit_code != 0:
-        raise LiumError(f"runner setup failed on pod {pod_id}: {setup.stderr[-300:]}")
-    await box.put_text(f"{NODE_WORK_DIR}/{JOB_OBJECT}", job.model_dump_json())
-    await box.run(_runner_script(), timeout_s=job.generation_timeout_s + LIUM_FETCH_TIMEOUT_S)  # no env: no secret
-    out = f"{NODE_WORK_DIR}/out"
-    failed = await box.run(f"cat {out}/{FAILED_FILE} 2>/dev/null || true", timeout_s=60)
-    if failed.stdout.strip():
-        raise LiumError(f"the runner failed on pod {pod_id}: {failed.stdout.strip()[:500]}")
-    fetched = await box.run(f"test -f {out}/{DONE_FILE} && cat {out}/{RESULTS_FILE}", timeout_s=LIUM_FETCH_TIMEOUT_S)
-    if fetched.exit_code != 0:
-        raise LiumError(f"the runner left no results on pod {pod_id}")
-    return json.loads(fetched.stdout)
+def crown_pod_name(job: CrownJob) -> str:
+    return f"{POD_NAME_PREFIX}crown-{job_sha256(job)[:12]}"
 
 
 async def run_job_on_lium(
@@ -487,23 +616,39 @@ async def run_job_on_lium(
     cfg: LiumConfig,
     client: LiumClient | None = None,
     box_factory: BoxFactory = SshBox,
-    timeout_s: float = LIUM_RUN_TIMEOUT_S,
     poll_s: float = LIUM_BOOT_POLL_S,
+    wait: dict | None = None,
 ) -> dict:
-    """Rent a secure node within the cap, run the public runner on the job there and return its results file. The node is
-    deleted in every case: done, failed, or cut at timeout_s (try/finally)."""
+    """Rent a secure node within the price limit (or re-attach to the job's live pod), run the public runner on the job
+    there until it exits, and return its results file. No time limit: the run ends when the runner exits, or is dead
+    when its process is gone or the node stays unreachable (tb2_box.wait_for_background; wait: its settings). The node is
+    deleted once the run finished or is dead (lium_rental)."""
     await ensure_models_public(job)  # before anything is rented: the node downloads with no token
     client = client or LiumClient(cfg.api_key)
-    pod_holder: list[str] = []
-    try:
-        return await asyncio.wait_for(
-            _rent_and_run(job, cfg, client, box_factory, pod_holder, rental_hours(timeout_s), poll_s), timeout=timeout_s
-        )
-    except asyncio.TimeoutError:
-        raise LiumError(f"the Lium run did not finish within {timeout_s:.0f} s") from None
-    finally:
-        for pod_id in pod_holder:
-            await delete_pod(client, pod_id)
+    name = crown_pod_name(job)
+    async with lium_rental(client, cfg, name, f"crown benchmarks of {job.models[0].label}", poll_s) as pod:
+        user, host, port = pod.ssh_target()
+        box = box_factory(user, host, port, cfg.ssh_key_path)
+        setup = await box.run(_setup_script(os.environ.get(RUNNER_REF_ENV) or "main"), timeout_s=LIUM_SETUP_TIMEOUT_S)
+        if setup.exit_code != 0:
+            raise LiumError(f"runner setup failed on pod {pod.id}: {setup.stderr[-300:]}")
+        await box.put_text(f"{NODE_WORK_DIR}/{JOB_OBJECT}", job.model_dump_json())
+        launched = await box.run(_launch_script(), timeout_s=120)
+        if launched.exit_code != 0:
+            raise LiumError(f"the runner did not start on pod {pod.id}: {launched.stderr[-300:]}")
+        script = tb2_box.background_wait_script(RUNNER_EXIT, RUNNER_PID, (wait or {}).get("chunk_s", tb2_box.WAIT_CHUNK_S))
+        try:
+            await tb2_box.wait_for_background(box, script, f"the crown runner on pod {pod.id}", **(wait or {}))
+        except tb2_box.TB2BoxError as error:
+            raise LiumError(str(error)) from None
+        out = f"{NODE_WORK_DIR}/out"
+        failed = await box.run(f"cat {out}/{FAILED_FILE} 2>/dev/null || true", timeout_s=60)
+        if failed.stdout.strip():
+            raise LiumError(f"the runner failed on pod {pod.id}: {failed.stdout.strip()[:500]}")
+        fetched = await box.run(f"test -f {out}/{DONE_FILE} && cat {out}/{RESULTS_FILE}", timeout_s=LIUM_FETCH_TIMEOUT_S)
+        if fetched.exit_code != 0:
+            raise LiumError(f"the runner left no results on pod {pod.id}")
+        return json.loads(fetched.stdout)
 
 
 # --- Public models only on the node ------------------------------------------------------------------------------------
@@ -567,18 +712,19 @@ async def ensure_model_public(repo: str, revision: str | None) -> None:
 
 # --- Terminal-Bench 2 on Lium ------------------------------------------------------------------------------------------
 # The crown's TB2 runs on its own Lium rental per model (gates.TB2_RUNNER: tb2_box.TB2BoxRunner on an SshBox): a secure
-# LIUM_GPU_COUNT x LIUM_GPU_TYPE node within the same spend cap, deleted in every case. Lium pods run Docker inside (sysbox),
-# which Harbor's task containers need. Like the crown runner, the node gets no secret: no Hugging Face token (the model
-# must be public, ensure_model_public) and the task files from a public URL.
+# LIUM_GPU_COUNT x LIUM_GPU_TYPE node within the same price limit, held (lium_rental) until the TB2 run finished or is dead,
+# with no time limit (tb2_box: each Harbor job is waited for until its process exits). Lium pods run Docker inside
+# (sysbox), which Harbor's task containers need. Like the crown runner, the node gets no secret: no Hugging Face token
+# (the model must be public, ensure_model_public) and the task files from a public URL.
 
 # The public URL of the TB2 task files (tb2_box.SUITE_OBJECT_KEY's tarball, sha256 checked on the node). It must be a plain
 # public URL: one with a query string (a presigned URL is a credential) is refused. Unset: TB2 fails the crown closed.
 TB2_SUITE_URL_ENV = "CASCADE_TB2_SUITE_URL"
 
 
-def tb2_run_timeout_s() -> float:
-    """One model's TB2 rental, worst case: boot, the box's setup, serving, then every trial's waves at the agent cap, and
-    half an hour of collection."""
+def tb2_run_estimate_s() -> float:
+    """Bot estimate of one model's TB2 rental, for the final's time budget alert only (driver.tb2_hours): boot, the box's
+    setup, serving, then every trial's waves at the agent cap, and half an hour of collection. Nothing stops the run there."""
     concurrency = bcst.TB2_TASKS_PER_GPU * LIUM_GPU_COUNT
     waves = math.ceil(bcst.TB2_TASKS * bcst.TB2_RUNS_PER_TASK / concurrency)
     trials = waves * (bcst.TB2_AGENT_TIMEOUT_S + tb2_box.TRIAL_OVERHEAD_S) + 1800.0
@@ -598,9 +744,14 @@ def tb2_suite_url(environ: dict[str, str] | None = None) -> str | None:
     return url
 
 
+def tb2_pod_name(model_repo: str, revision: str) -> str:
+    return f"{POD_NAME_PREFIX}tb2-{hashlib.sha256(f'{model_repo}@{revision}'.encode()).hexdigest()[:12]}"
+
+
 class LiumTB2Runner:
-    """gates.TB2_RUNNER on Lium: each evaluate rents a node, runs tb2_box.TB2BoxRunner there for one model and deletes
-    the node (try/finally, and Lium's own backstops set to the rental's cap)."""
+    """gates.TB2_RUNNER on Lium: each evaluate rents a node (or re-attaches to the model's live pod), runs
+    tb2_box.TB2BoxRunner there for one model until the run finished or is dead, and deletes the node (lium_rental).
+    wait: tb2_box.wait_for_background's settings (tests shorten them)."""
 
     def __init__(
         self,
@@ -608,52 +759,25 @@ class LiumTB2Runner:
         suite_url: str,
         client: LiumClient | None = None,
         box_factory: BoxFactory | None = None,
-        timeout_s: float | None = None,
         poll_s: float = LIUM_BOOT_POLL_S,
+        wait: dict | None = None,
     ):
         self._cfg = cfg
         self._suite_url = suite_url
         self._client = client
         self._box_factory = box_factory or SshBox
-        self._timeout_s = timeout_s or tb2_run_timeout_s()
         self._poll_s = poll_s
+        self._wait = wait
 
     async def evaluate(self, model_repo: str, revision: str, task_ids: list[str], runs: int, first_run: int = 0):
         await ensure_model_public(model_repo, revision)  # before anything is rented: the node downloads with no token
         client = self._client or LiumClient(self._cfg.api_key)
-        pod_holder: list[str] = []
-        try:
-            return await asyncio.wait_for(
-                self._rent_and_evaluate(client, pod_holder, model_repo, revision, task_ids, runs, first_run),
-                timeout=self._timeout_s,
-            )
-        except asyncio.TimeoutError:
-            raise LiumError(f"the TB2 run of {model_repo} did not finish within {self._timeout_s:.0f} s") from None
-        finally:
-            for pod_id in pod_holder:
-                await delete_pod(client, pod_id)
-
-    async def _rent_and_evaluate(self, client, pod_holder, model_repo, revision, task_ids, runs, first_run):
-        with open(self._cfg.ssh_key_path + ".pub") as handle:
-            public_key = handle.read()
-        hours = rental_hours(self._timeout_s)
-        name = f"cascade-tb2-{hashlib.sha256(f'{model_repo}@{revision}'.encode()).hexdigest()[:12]}"
-        _, pod_id = await rent_within_cap(client, self._cfg.max_usd, name, public_key, hours)
-        pod_holder.append(pod_id)
-        try:
-            await client.schedule_removal(pod_id, time.time() + hours * 3600)
-        except Exception as error:  # noqa: BLE001 - a backstop only: termination_hours still removes the pod
-            logger.warning(f"Lium pod {pod_id}: schedule-removal failed: {error}")
-        pod = await wait_running(client, pod_id, LIUM_BOOT_TIMEOUT_S, self._poll_s)
-        user, host, port = pod.ssh_target()
-        runner = tb2_box.TB2BoxRunner(self._box_factory(user, host, port, self._cfg.ssh_key_path), suite_url=self._suite_url)
-        try:
-            return await runner.evaluate(model_repo, revision, task_ids, runs, first_run)
-        finally:
-            try:
-                await runner.close()
-            except Exception as error:  # noqa: BLE001 - the pod is deleted next anyway
-                logger.warning(f"Lium pod {pod_id}: closing the TB2 runner failed: {error}")
+        name = tb2_pod_name(model_repo, revision)
+        async with lium_rental(client, self._cfg, name, f"TB2 of {model_repo}@{revision[:12]}", self._poll_s) as pod:
+            user, host, port = pod.ssh_target()
+            box = self._box_factory(user, host, port, self._cfg.ssh_key_path)
+            runner = tb2_box.TB2BoxRunner(box, suite_url=self._suite_url, wait=self._wait)
+            return await runner.evaluate(model_repo, revision, task_ids, runs, first_run)  # the pod is deleted next
 
 
 def tb2_runner_from_env(environ: dict[str, str] | None = None) -> LiumTB2Runner | None:
@@ -776,7 +900,6 @@ async def build_job(
         tournament_id=tournament_id,
         original_model=original_model,
         settings=generation_settings(),
-        generation_timeout_s=bcst.CROWN_GENERATION_TIMEOUT_S,
         models=[JobModel(label=label, repo=repo, revision=revision, files=files, benchmarks=[b.name for b in benches])],
         benchmarks=[
             JobBenchmark(

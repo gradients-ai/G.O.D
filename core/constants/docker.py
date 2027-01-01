@@ -59,6 +59,10 @@ GRPO_REQUIRE_FULL_WEIGHTS_ENV = "GRPO_REQUIRE_FULL_WEIGHTS"
 # "1": generate only, grade nothing. Set by the dispatcher for a task graded by the code tests reward: each repo's entry is
 # its sampled answers (validator/evaluation/code_grading.py), graded afterwards by the code grader outside the pod.
 GRPO_GENERATE_ONLY_ENV = "GRPO_GENERATE_ONLY"
+# "1": no generation time limit (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS) and no kill of a long generation: every sample runs
+# to its end (the token cap, a benchmark rule, still applies). Set by the dispatcher for the Cascade side tournament's
+# sharded evals (run_evaluation_basilica_grpo_absolute, time_limit=False), which are never stopped on a wall-clock limit.
+GRPO_EVAL_NO_TIME_LIMIT_ENV = "GRPO_EVAL_NO_TIME_LIMIT"
 # Written last by the decode job, so its presence marks a complete upload.
 DECODED_MODEL_INDEX_NAME = "index.json"
 

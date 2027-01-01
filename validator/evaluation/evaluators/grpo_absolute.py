@@ -17,7 +17,8 @@ KL step. How weights and out-of-range rewards are handled: grpo_scoring.
 The generation time limit (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS from the start of the generation process) is the
 model's: at it the engines stop, the unfinished samples score 0 and the model is scored on the rest. An engine that
 finished no sample by then, or a generation process still running GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS after it
-(killed then), is an evaluation error.
+(killed then), is an evaluation error. GRPO_EVAL_NO_TIME_LIMIT ("1", the Cascade side tournament's sharded evals) turns
+the limit and the kill off: every sample runs to its end.
 
 The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
 nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
@@ -108,8 +109,8 @@ def _signal_group(pid: int, signum: int) -> None:
         pass
 
 
-def run_process_tree(command: list[str], timeout_seconds: float) -> int | None:
-    """Run command in its own process group; its exit status, or None when it ran past timeout_seconds.
+def run_process_tree(command: list[str], timeout_seconds: float | None) -> int | None:
+    """Run command in its own process group; its exit status, or None when it ran past timeout_seconds (None: no limit).
 
     On timeout the group gets SIGTERM, then SIGKILL after GRPO_EVAL_STOP_GRACE_SECONDS. The grace lets
     single_grpo_absolute stop its engine processes, which run in process groups of their own and would otherwise keep
@@ -132,9 +133,12 @@ def run_process_tree(command: list[str], timeout_seconds: float) -> int | None:
 def generate_in_subprocess(job: GrpoGenerationJob) -> GrpoGenerationOutput | GrpoGenerationFailure:
     """Run single_grpo_absolute for one repo, its engines stopping at GRPO_EVAL_GENERATION_TIMEOUT_SECONDS from now. A
     process that dies without writing its output, or is still running GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS after the
-    limit (hung: its engines should have stopped at it), is an evaluation error."""
-    timeout_seconds = vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
-    job = job.model_copy(update={"deadline_unix": time.time() + vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS})
+    limit (hung: its engines should have stopped at it), is an evaluation error. With GRPO_EVAL_NO_TIME_LIMIT=1 there is
+    no limit and no kill: the generation runs until every sample is done (or the process exits)."""
+    timeout_seconds: float | None = None
+    if os.environ.get(core_cst.GRPO_EVAL_NO_TIME_LIMIT_ENV, "").strip() != "1":
+        timeout_seconds = vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+        job = job.model_copy(update={"deadline_unix": time.time() + vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS})
     with tempfile.TemporaryDirectory(prefix="grpo-generation-") as work_dir:
         job_path, output_path = Path(work_dir) / "job.json", Path(work_dir) / "output.json"
         job_path.write_text(job.model_dump_json())
