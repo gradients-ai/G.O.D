@@ -1,5 +1,8 @@
 import asyncio
 import random
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 from typing import AsyncGenerator
 from uuid import UUID
 
@@ -22,6 +25,8 @@ from validator.db.sql import submissions_and_scoring as submissions_and_scoring_
 from validator.db.sql import tasks as task_sql
 from validator.db.sql import tournament_seeds as seeds_sql
 from validator.db.sql import tournaments as tournament_sql
+from validator.db.sql.continuous_sft import count_round_chunk_prep_failures
+from validator.db.sql.continuous_sft import get_continuous_sft_task_chunk
 from validator.db.sql.continuous_sft import warn_orphaned_continuous_sft_state
 from validator.db.sql.tournaments import add_tournament_tasks
 from validator.db.sql.tournaments import get_tournament_rounds
@@ -29,10 +34,13 @@ from validator.db.sql.tournaments import get_tournament_tasks
 from validator.db.sql.tournaments import is_planned_image_tournament
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.tasks import calculate_miner_ranking_and_scores
+from validator.tasks.datasets.classification_data import ClassificationChunkGone
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tasks.quant_shapes import filter_quant_compatible
 from validator.tasks.requests import get_model_num_params
+from validator.tasks.synthetics.classification import create_classification_task
+from validator.tasks.synthetics.classification import send_classification_alert
 from validator.tasks.synthetics.constants import PERCENTAGE_OF_TASKS_THAT_SHOULD_BE_DPO
 from validator.tasks.synthetics.constants import PERCENTAGE_OF_TASKS_THAT_SHOULD_BE_GRPO
 from validator.tasks.synthetics.constants import PERCENTAGE_OF_TASKS_THAT_SHOULD_BE_INSTRUCT_TEXT
@@ -51,6 +59,7 @@ from validator.tasks.synthetics.scheduler import draw_quant_format_without_repla
 from validator.tasks.synthetics.scheduler import draw_quant_mixed_format_without_replacement
 from validator.tasks.synthetics.scheduler import recreate_chained_quant_task
 from validator.tasks.synthetics.scheduler import repoint_chained_quant_task
+from validator.tournament import classification as cls_cst
 from validator.tournament import constants as t_cst
 from validator.tournament import quant_sources
 from validator.tournament.chaining import is_chained
@@ -148,8 +157,8 @@ def text_round_spec(round_number: int) -> TextRoundSpec:
 def _round_instruct_role(round_number: int) -> SeedRole:
     """The instruct seed role of a miner round whose task is an instruct task: its plan's role, text_r3 for a round with none.
 
-    A round with no role is round 3, whose task is GRPO; text_r3 is the role of a tournament already in flight when round 3
-    became GRPO, whose round 3 plays the text_r3 seed. Kept for those tournaments (see round_three_played_grpo).
+    A round with no role is round 3, which plays a task of its own (boss_trains_text_round_task); text_r3 is the role of a
+    tournament whose round 3 played the text_r3 seed itself. Kept for those tournaments (see boss_round_attaches_text_r3).
     """
     return text_round_spec(round_number).seed_role or SeedRole.TEXT_R3
 
@@ -167,15 +176,28 @@ async def _round_three_task(tournament_id: str, psql_db: PSQLDB) -> RawTask:
     return task
 
 
-async def round_three_played_grpo(tournament_id: str, psql_db: PSQLDB) -> bool:
-    """Whether round 3 of a seeded text tournament played a GRPO task, read from the task the round holds. The boss round
-    then attaches the text_r3 seed; after a round 3 that played the text_r3 seed it draws its own GRPO task in that slot, so
-    the crown always holds one GRPO task and the text_r3 task once.
-
-    Deliberate: a tournament in flight when round 3 became GRPO already played text_r3 in round 3, and finishes on the
-    layout it started with (its boss round draws a generic GRPO task). Every tournament started since plays GRPO there.
+async def boss_round_attaches_text_r3(tournament_id: str, psql_db: PSQLDB) -> bool:
+    """Whether the boss round of a seeded text tournament attaches the text_r3 seed: round 3 played a task of its own (the
+    classification task, its fallback instruct task, or the GRPO task of a tournament started before round 3 became the
+    classification lineage), which has no text_r3 seed row. After a round 3 that played the text_r3 seed itself the boss
+    round draws a GRPO task in that slot instead, so the crown holds the text_r3 task exactly once.
     """
-    return (await _round_three_task(tournament_id, psql_db)).task_type == TaskType.GRPOTASK
+    task = await _round_three_task(tournament_id, psql_db)
+    seed = await seeds_sql.get_seed_task_by_task_id(task.task_id, psql_db)
+    return seed is None or seed.role != SeedRole.TEXT_R3
+
+
+async def boss_trains_text_round_task(task: RawTask, round_number: int, psql_db: PSQLDB) -> bool:
+    """Whether the boss trains a seeded text tournament's miner-round task alongside the round's miners: the task of a round
+    with no seed role (round 3: the classification task, its fallback, or a GRPO task) that is not a seed task. A seed task
+    was trained by the boss at tournament start, and a task drawn for a failed seed role has no boss result."""
+    if task.task_type == TaskType.GRPOTASK:
+        return True
+    if round_number not in {spec.round_number for spec in t_cst.TEXT_ROUND_PLAN}:
+        return False
+    if text_round_spec(round_number).seed_role is not None:
+        return False
+    return await seeds_sql.get_seed_task_by_task_id(task.task_id, psql_db) is None
 
 
 async def draw_text_round_task(role: SeedRole, config: Config, datasets: AsyncGenerator | None = None) -> RawTask:
@@ -210,8 +232,9 @@ async def _create_text_round_task(round_data: GroupRound, tournament_id: str, co
     """Rounds 1-3 of a seeded text tournament: the round's one task, registered under the round's group.
 
     A round with a seed role (TEXT_ROUND_PLAN) attaches the seed task the boss trained at tournament start
-    (_attach_text_round_seed). A round with none creates the GRPO task (create_text_round_grpo_task): the boss is assigned
-    to it with the round's miners and trains it alongside them. Idempotent: a round that already has its task returns it.
+    (_attach_text_round_seed). A round with none (round 3) creates the classification lineage's task
+    (create_text_round_classification_task): the boss is assigned to it with the round's miners and trains it alongside
+    them. Idempotent: a round that already has its task returns it.
     """
     round_id = round_data.round_id
     group_id = f"{round_id}_group_001"
@@ -227,9 +250,9 @@ async def _create_text_round_task(round_data: GroupRound, tournament_id: str, co
     role = text_round_spec(round_data.round_number).seed_role
     if role is not None:
         return await _attach_text_round_seed(role, round_id, group_id, tournament_id, config)
-    task = await create_text_round_grpo_task(tournament_id, round_id, config)
+    task = await create_text_round_classification_task(tournament_id, round_id, config)
     await _create_and_register_tournament_task(task, tournament_id, round_id, config, group_id=group_id)
-    logger.info(f"Round {round_id}: created the GRPO task {task.task_id} (the boss trains it with the round)")
+    logger.info(f"Round {round_id}: created its task {task.task_id} (the boss trains it with the round)")
     return [task]
 
 
@@ -261,11 +284,12 @@ async def _attach_text_round_seed(
 
 
 async def create_text_round_grpo_task(tournament_id: str, round_id: str, config: Config) -> RawTask:
-    """The GRPO task of a seeded text tournament's round: the fixed model on the content service's latest build
-    (create_affine_grpo_task), created when the round is. When creation raises (the build cannot be fetched, is too stale,
-    is under its floors or keeps failing prep) the error is raised, so the round stays PENDING and the next cycle tries
-    again; the round never plays another task in its place. create_affine_grpo_task sends the hold alert itself, so there
-    is one alert stream for the hold.
+    """The Affine GRPO task for a round: the fixed model on the content service's latest build (create_affine_grpo_task).
+    Not called by the main text tournament, whose round 3 is the classification lineage
+    (create_text_round_classification_task); kept for a tournament that plays the Affine GRPO task. When creation raises
+    (the build cannot be fetched, is too stale, is under its floors or keeps failing prep) the error is raised, so the
+    round stays PENDING and the next cycle tries again; the round never plays another task in its place.
+    create_affine_grpo_task sends the hold alert itself, so there is one alert stream for the hold.
     """
     try:
         return await create_affine_grpo_task(config)
@@ -273,6 +297,127 @@ async def create_text_round_grpo_task(tournament_id: str, round_id: str, config:
         message = f"Tournament {tournament_id}: round {round_id} could not create its GRPO task ({e}); it stays PENDING"
         logger.warning(redact_url_queries(message))
         raise RuntimeError(redact_url_queries(f"Round {round_id}: the GRPO task cannot be created yet ({e})")) from e
+
+
+async def draw_classification_fallback_task(config: Config) -> RawTask:
+    """The ordinary instruct task round 3 plays when no classification chunk could be served for
+    CLASSIFICATION_HOLD_MAX_HOURS: a model from the standard pool in the CLASSIFICATION_FALLBACK_*_SIZE_B band, KL off, no
+    calibration carve and no seed row. The boss trains it with the round; the lineage's cursor does not move."""
+    models = _get_text_models(
+        config.keypair, cls_cst.CLASSIFICATION_FALLBACK_MIN_SIZE_B, cls_cst.CLASSIFICATION_FALLBACK_MAX_SIZE_B
+    )
+    return await create_synthetic_instruct_text_task(
+        config,
+        models,
+        _get_instruct_text_datasets(config.keypair),
+        enable_kl=False,
+        allow_augmentation=True,
+        carve_calibration=False,
+    )
+
+
+# Process-local: when each holding round 3 last alerted, so the hold alert repeats every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS,
+# and when this process first saw it fail, so the fallback needs the hold to have been watched
+# (CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS) and not only the round's age: after the process was down past the round's
+# CLASSIFICATION_HOLD_MAX_HOURS, one transient failure on restart does not skip the week's chunk.
+_CLASSIFICATION_HOLD_LAST_ALERTED: dict[str, datetime] = {}
+_CLASSIFICATION_HOLD_FIRST_SEEN: dict[str, datetime] = {}
+
+
+async def _alert_classification_hold(round_id: str, message: str, config: Config) -> None:
+    """Send a holding round 3's alert, at most every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS per key. The fallback-draw
+    failure uses its own key (round id + ":fallback"), so it is sent the first time even right after a HOLDING alert."""
+    now = datetime.now(timezone.utc)
+    last = _CLASSIFICATION_HOLD_LAST_ALERTED.get(round_id)
+    if last is None or now - last >= timedelta(hours=cls_cst.CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS):
+        if await send_classification_alert(message, config):
+            _CLASSIFICATION_HOLD_LAST_ALERTED[round_id] = now
+
+
+def _clear_classification_hold(round_id: str) -> None:
+    _CLASSIFICATION_HOLD_LAST_ALERTED.pop(round_id, None)
+    _CLASSIFICATION_HOLD_LAST_ALERTED.pop(f"{round_id}:fallback", None)
+    _CLASSIFICATION_HOLD_FIRST_SEEN.pop(round_id, None)
+
+
+async def play_classification_fallback(tournament_id: str, round_id: str, why: str, config: Config) -> RawTask:
+    """Draw round 3's fallback instruct task (draw_classification_fallback_task) and alert that the round plays it. When the
+    draw itself fails (the fallback needs the same content service) the round keeps holding: the error is raised and the
+    alert repeats at the hold interval."""
+    lineage, _ = cls_cst.round_three_lineage()
+    try:
+        task = await draw_classification_fallback_task(config)
+    except Exception as e:
+        reason = redact_url_queries(str(e) or type(e).__name__)
+        message = (
+            f"Tournament {tournament_id}: round {round_id} should play its FALLBACK instruct task ({why}) but could not "
+            f"draw it ({reason}); it is HOLDING and retries every cycle."
+        )
+        logger.error(message)
+        await _alert_classification_hold(f"{round_id}:fallback", message, config)
+        raise RuntimeError(f"Round {round_id}: the fallback task cannot be created yet ({reason})") from None
+    message = (
+        f"Tournament {tournament_id}: round {round_id} {why}. It plays the FALLBACK instruct task {task.task_id} "
+        f"({task.model_id}) instead; the boss trains it with the round and lineage {lineage} does not advance."
+    )
+    logger.error(message)
+    await send_classification_alert(message, config)
+    _clear_classification_hold(round_id)
+    return task
+
+
+async def create_text_round_classification_task(
+    tournament_id: str, round_id: str, config: Config, replacing: RawTask | None = None
+) -> RawTask:
+    """Round 3's task: the classification lineage's task on its next chunk (create_classification_task).
+
+    When creation raises (the content service cannot be reached, has no such chunk, serves one under its floors or checked
+    against another tokenizer, or the task cannot be stored) the round holds: the error is raised, so it stays PENDING and
+    the next cycle tries again, with a Discord alert at most every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS. Once the round
+    is CLASSIFICATION_HOLD_MAX_HOURS old and this process has seen it hold for CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS, it
+    plays the fallback instruct task instead (play_classification_fallback), and the lineage's cursor does not move.
+
+    replacing: the classification task that failed prep, when this is its replacement (same chunk: the cursor moves only at
+    tournament completion). The round plays the fallback at once when CLASSIFICATION_MAX_PREP_FAILURES tasks on that chunk
+    already failed prep this round, or when the chunk is now gone (404/410), so a bad chunk never loops and the round never
+    sits on a failed task. Errors are redacted: the chunk's urls are presigned.
+    """
+    lineage, seed_model = cls_cst.round_three_lineage()
+    if replacing is not None:
+        record = await get_continuous_sft_task_chunk(replacing.task_id, config.psql_db)
+        if record is not None:
+            failures = await count_round_chunk_prep_failures(record.lineage, record.train_index, round_id, config.psql_db)
+            if failures >= cls_cst.CLASSIFICATION_MAX_PREP_FAILURES:
+                why = f"had {failures} classification tasks on chunk {record.train_index} of {record.lineage} fail prep"
+                return await play_classification_fallback(tournament_id, round_id, why, config)
+    try:
+        task = await create_classification_task(config, lineage, seed_model)
+    except Exception as e:
+        reason = redact_url_queries(str(e) or type(e).__name__)
+        if replacing is not None and isinstance(e, ClassificationChunkGone):
+            why = f"could not replace its classification task {replacing.task_id}: the chunk is gone ({reason})"
+            return await play_classification_fallback(tournament_id, round_id, why, config)
+        now = datetime.now(timezone.utc)
+        first_seen = _CLASSIFICATION_HOLD_FIRST_SEEN.setdefault(round_id, now)
+        created_at = await tournament_sql.get_round_created_at(round_id, config.psql_db)
+        held_hours = (now - created_at).total_seconds() / 3600 if created_at is not None else 0.0
+        observed_hours = (now - first_seen).total_seconds() / 3600
+        if (
+            held_hours >= cls_cst.CLASSIFICATION_HOLD_MAX_HOURS
+            and observed_hours >= cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS
+        ):
+            why = f"could not create its classification task for {held_hours:.1f} h ({reason})"
+            return await play_classification_fallback(tournament_id, round_id, why, config)
+        message = (
+            f"Tournament {tournament_id}: round {round_id} could not create its classification task ({reason}); it is "
+            f"HOLDING ({held_hours:.1f} h of {cls_cst.CLASSIFICATION_HOLD_MAX_HOURS} h) and retries every cycle, then plays "
+            f"a fallback instruct task. Check the content service's classification chunks for lineage {lineage}."
+        )
+        logger.warning(message)
+        await _alert_classification_hold(round_id, message, config)
+        raise RuntimeError(f"Round {round_id}: the classification task cannot be created yet ({reason})") from None
+    _clear_classification_hold(round_id)
+    return task
 
 
 async def _held_slot_task(role: SeedRole, existing: list[RawTask], config: Config) -> RawTask | None:
@@ -342,7 +487,7 @@ async def _create_seeded_text_boss_round_tasks(tournament_id: str, round_id: str
 
     The boss already trained the attached seeds at tournament start; the challenger gets its training rows from the seed loop
     once they are attached. The drawn tasks are trained by both players. After a round 3 that played the text_r3 seed
-    (round_three_played_grpo is False) the round draws a GRPO task in that seed's slot instead of attaching it. A failed
+    (boss_round_attaches_text_r3 is False) the round draws a GRPO task in that seed's slot instead of attaching it. A failed
     role's slot holds the task drawn in its place (_attach_boss_round_seed), so the round always holds its
     TEXT_BOSS_ROUND_STAGE_ONE_TASKS tasks. The big task is not created here: it is added only if the challenger can still be
     crowned once stage one is scored (create_seeded_text_big_task).
@@ -356,7 +501,7 @@ async def _create_seeded_text_boss_round_tasks(tournament_id: str, round_id: str
     existing = await _get_existing_tasks(existing_pair_tasks, config)
 
     tasks = [await _attach_boss_round_seed(SeedRole.TEXT_CONTINUOUS, tournament_id, round_id, pair_id, existing, config)]
-    attaches_text_r3 = await round_three_played_grpo(tournament_id, config.psql_db)
+    attaches_text_r3 = await boss_round_attaches_text_r3(tournament_id, config.psql_db)
     if attaches_text_r3:
         tasks.append(await _attach_boss_round_seed(SeedRole.TEXT_R3, tournament_id, round_id, pair_id, existing, config))
 
@@ -1155,7 +1300,9 @@ async def _create_new_text_boss_round_tasks(tournament_id: str, round_id: str, c
                 tasks.append(task)
 
     # Surface any state row whose lineage was renamed/removed (its accumulated chain is now orphaned).
-    await warn_orphaned_continuous_sft_state(set(t_cst.CONTINUOUS_SFT_LINEAGES), config.psql_db)
+    await warn_orphaned_continuous_sft_state(
+        set(t_cst.CONTINUOUS_SFT_LINEAGES) | set(cls_cst.CLASSIFICATION_LINEAGES), config.psql_db
+    )
 
     # One continuous-SFT task per lineage; skip lineages already created.
     for lineage, seed_model in t_cst.CONTINUOUS_SFT_LINEAGES.items():
@@ -1402,13 +1549,25 @@ async def replace_tournament_task(
 
     is_quant_task = original_task_obj.task_type in QUANT_TASK_TYPES
     # A miner-round task of a seeded text tournament: replaced by a task of the round's own of the same kind. An instruct
-    # task is drawn like the round's seed; the boss never trained it, so the boss's node is not copied onto it (a seed whose
-    # role failed no longer has the boss's run behind it). The GRPO task is created again, and the boss, which trains it
-    # with the round, moves to the replacement with the miners.
+    # task of a round with a seed role is drawn like the round's seed; the boss never trained it, so the boss's node is not
+    # copied onto it (a seed whose role failed no longer has the boss's run behind it). Round 3's task (the classification
+    # task, its fallback, or a GRPO task) is created again of the same kind, and the boss, which trains it with the round,
+    # moves to the replacement with the miners.
     is_seeded_text_round_task = (
         not is_quant_task and group_id is not None and await seeds_sql.is_seeded_text_tournament(tournament_id, config.psql_db)
     )
-    boss_trains_with_round = is_seeded_text_round_task and original_task_obj.task_type == TaskType.GRPOTASK
+    round_number = (
+        next(
+            round_data.round_number
+            for round_data in await get_tournament_rounds(tournament_id, config.psql_db)
+            if round_data.round_id == round_id
+        )
+        if is_seeded_text_round_task
+        else None
+    )
+    boss_trains_with_round = is_seeded_text_round_task and await boss_trains_text_round_task(
+        original_task_obj, round_number, config.psql_db
+    )
 
     # A quant task whose slot was already moved to another task (an earlier pass stopped before finishing) is completed with
     # that task; nothing new is created.
@@ -1421,17 +1580,24 @@ async def replace_tournament_task(
             new_task = adopted
         elif is_quant_task:
             new_task = await create_new_task_of_same_type(original_task_obj, config)
-        elif boss_trains_with_round:
+        elif boss_trains_with_round and original_task_obj.task_type == TaskType.GRPOTASK:
             logger.info(
                 "Replacing the GRPO task of a seeded text round with the GRPO task again (fixed model, latest or pinned build)"
             )
             new_task = await create_affine_grpo_task(config)
-        elif is_seeded_text_round_task:
-            round_number = next(
-                round_data.round_number
-                for round_data in await get_tournament_rounds(tournament_id, config.psql_db)
-                if round_data.round_id == round_id
+        elif boss_trains_with_round and cls_cst.is_classification_task(original_task_obj):
+            # The same chunk at fresh urls (the cursor moves only at tournament completion), else the fallback once the
+            # chunk keeps failing prep or is gone.
+            logger.info(f"Replacing the classification task of seeded text round {round_number}")
+            new_task = await create_text_round_classification_task(
+                tournament_id, round_id, config, replacing=original_task_obj
             )
+        elif boss_trains_with_round:
+            logger.info(f"Replacing the fallback instruct task of seeded text round {round_number} with another fallback")
+            new_task = await play_classification_fallback(
+                tournament_id, round_id, f"replaces its fallback task {original_task_id}, which failed prep", config
+            )
+        elif is_seeded_text_round_task:
             logger.info(f"Replacing the task of seeded text round {round_number} with a new task drawn like its seed")
             new_task = await draw_text_round_task(_round_instruct_role(round_number), config)
         elif _is_round_one_group_text_task(original_task_obj, round_id, group_id, pair_id):

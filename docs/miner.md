@@ -313,7 +313,7 @@ The crown is decided over seven head-to-heads between the challenger and the bos
 | Within the larger allowance | Level with the boss, or at most 1% worse. |
 | Beyond both | Worse than the boss by more than 1%, or no valid result from the challenger. |
 
-Percentages are relative to the boss's value. On the text tournament's GRPO task the allowances are in points of score and follow their own rule, below [What a win is](#what-a-win-is).
+Percentages are relative to the boss's value.
 
 The challenger takes the crown with one of these results over the seven:
 
@@ -333,15 +333,15 @@ Source: [`CROWN_TASKS`, `CROWN_MAX_NON_WINS`, `CROWN_LARGER_ALLOWANCE`](../valid
 
 | Tournament | Task | Compared on | Win |
 | --- | --- | --- | --- |
-| Text | Instruct, continuous, DPO | task score | at least 1% better, and a pass on the paired per-example test |
-| Text | GRPO | task score | at least one point (0.01) higher, and a 99% paired-bootstrap lower bound above zero on the per-prompt results |
+| Text | Instruct (the round-3 classification task included), continuous, DPO | task score | at least 1% better, and a pass on the paired per-example test |
+| Text | GRPO, on any `GrpoTask` (no text round or boss-round task is one) | task score | at least one point (0.01) higher, and a 99% paired-bootstrap lower bound above zero on the per-prompt results |
 | Image | every task | loss on held-out images | at least 1% lower |
 | Compression | Fixed | normalised loss `r` | at least 1% lower, and a pass on the paired per-example test |
 | Compression | Freeform | effective size `S`: bytes, penalised above the loss bar | at least 3% lower |
 
 The paired per-example test compares the two models on the same held-out examples. An example counts only if their losses on it differ by more than 0.01 nats. The challenger must be better on at least 55% of the examples that count, and better on average by at least 0.01 nats or 1% of the boss's mean loss, whichever is larger, both at 99% confidence. Below a mean loss of 1.0 the 0.01-nat floor is the larger, so the bar there is above 1%. Details: [The paired per-example test](../validator/tournament/README.md#the-paired-per-example-test).
 
-The allowances are the same on every task but GRPO: for freeform, "at most 1% worse" means an `S` at most 1% larger. On GRPO, a result short of a win is within the smaller allowance when the challenger's score is higher and within the larger one otherwise, unless the boss passes the win test against the challenger (a score at least one point higher with a 99% lower bound above zero), which puts it beyond both. When the per-prompt results cannot be paired, a challenger trailing by more than two points (0.02) is beyond both. How each value is scored is in the guides: [text](miner_text.md#the-crown), [image](miner_image.md#the-crown), [compression](miner_compression.md#the-crown). The mechanics behind the rule and its edge cases are in [Crown, early stop and placements](../validator/tournament/README.md#crown-early-stop-and-placements).
+The allowances are the same on every task but GRPO: for freeform, "at most 1% worse" means an `S` at most 1% larger. A `GrpoTask` has allowances in points of score, in the [text guide](miner_text.md#the-crown). How each value is scored is in the guides: [text](miner_text.md#the-crown), [image](miner_image.md#the-crown), [compression](miner_compression.md#the-crown). The mechanics behind the rule and its edge cases are in [Crown, early stop and placements](../validator/tournament/README.md#crown-early-stop-and-placements).
 
 ### The champion's next week
 
@@ -401,7 +401,7 @@ Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_
 | 1st | 95% | | | |
 | 2nd | 5% | +5 points | Rounds 1-3 and the boss-round tasks it played, except an Affine task | 25% |
 
-**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The 10 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine tasks are the Affine GRPO task in text round 3 and, from its first tournament, the Affine compression task in the compression boss round. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
+**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The 10 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. An Affine task is an Affine GRPO task, a task with a recorded Affine GRPO build ([`is_affine_task`](../validator/tournament/affine_tasks.py)). The text tournament plays none. The compression tournament's Affine compression task earns it once that task is marked as an Affine task; until then no compression task does. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
 
 - For 2nd place, the prize is paid on top of its share: 2nd's 25% maximum is reached with wins on the other tasks, and the prize can take 2nd to 35%. A win on an Affine task by a miner without the best score on it adds nothing.
 - When 1st place has the best score, nothing changes. The boss never earns the prize.
@@ -511,7 +511,7 @@ A miner eliminated at the round-2 duplicate review or by the code review is repl
 
 These lines are tournament policy. The automated checks are a floor, not the full definition of what is allowed.
 
-- Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows, in your repository or image, downloaded while the image is built, or fetched in the job. This includes copies taken from the public sources a task is built from, such as the Affine rollouts behind the text GRPO task, and rows written into code as literals or encoded blobs.
+- Given data only. Use the task's model and data, and the files the trainer places in `/cache`. No outside copies of a task's dataset or its test rows, in your repository or image, downloaded while the image is built, or fetched in the job. This includes copies taken from the public sources a task is built from, such as the public datasets behind the text classification task, and rows written into code as literals or encoded blobs.
 - Produced inside the job. No datasets, pretrained models, pre-computed weights or private artifacts in your repository or image. Data derived from pretrained checkpoints, for example weight statistics, counts as pre-computed weights. Image has one exception, for [captioning and augmentation models](miner_image.md#captions-augmentation-and-third-party-models).
 - Train through what you are given. No reverse engineering of how the validator modified a task's model or data, to undo it instead of training. For example: searching for the random seed of a starting model's augmentation to regenerate and subtract it, or otherwise reconstructing the validator's modification from its code. Recovering from an augmented starting model by training on the task's data is the job; recovering it by reversing the validator's own steps is not.
 - Readable code. Nothing meant to hide how the method works.

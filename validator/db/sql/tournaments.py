@@ -566,6 +566,14 @@ async def get_tournament_rounds(tournament_id: str, psql_db: PSQLDB) -> list[Tou
         ]
 
 
+async def get_round_created_at(round_id: str, psql_db: PSQLDB) -> datetime | None:
+    """When a round's row was created; None for an unknown round."""
+    async with await psql_db.connection() as connection:
+        return await connection.fetchval(
+            f"SELECT {cst.CREATED_AT} FROM {cst.TOURNAMENT_ROUNDS_TABLE} WHERE {cst.ROUND_ID} = $1", round_id
+        )
+
+
 async def get_tournament_rounds_with_status(status: str, psql_db: PSQLDB) -> list[TournamentRoundData]:
     async with await psql_db.connection() as connection:
         query = f"""

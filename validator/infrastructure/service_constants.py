@@ -42,6 +42,9 @@ GET_CONTINUOUS_SFT_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/continuous-sft-data"
 # Latest Affine GRPO build: train and test files (rollouts, SFT traces, gold answers) at fresh presigned URLs per call.
 # Optional `build_id` query param re-reads a specific build.
 GET_AFFINE_GRPO_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/affine-grpo-data"
+# Classification lineage chunks. Called with `lineage` and `train_index`; answers the chunk's train and test files at fresh
+# presigned URLs with their sha256, 404 past the last chunk and 410 for a retired one.
+GET_CLASSIFICATION_DATA_ENDPOINT = f"{CONTENT_BASE_URL}/classification-data"
 
 GET_ALL_MODELS_ID = "model_id"
 

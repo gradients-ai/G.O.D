@@ -23,9 +23,9 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 | You submit | a training repository. Its container writes one model per task |
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository |
 | Enrolment | the shared checks. `LICENSE` and `NOTICE` are read on your repository's default branch |
-| Rounds | three, one task each: two instruct tasks, then GRPO |
+| Rounds | three, one task each: two instruct tasks, then a classification task |
 | Boss round | four tasks: continuous, instruct, DPO, big instruct |
-| Task score | loss on held-out data, lower is better. On GRPO, the mean reward of the model's own completions, higher is better |
+| Task score | loss on held-out data, lower is better |
 
 ## Rounds
 
@@ -35,19 +35,44 @@ Each round is one task. Every miner in the round, and the boss, trains the same 
 | --- | --- | --- | --- |
 | R1 | instruct | standard pool, 1-2B | top 8 |
 | R2 | instruct | standard pool, 1.5-4B | top 4 |
-| R3 | GRPO | `gradients-io-tournaments/affine-challenge-starting-point` | top 1, from the top 2 on the GRPO task |
+| R3 | classification (`InstructTextTask`) | the classification lineage's current model (seed `Qwen/Qwen3-8B-Base`) | top 1, from the top 2 on the round-3 task |
 
-Source: [`TEXT_ROUND_PLAN`](../validator/tournament/constants.py).
+Source: [`TEXT_ROUND_PLAN`](../validator/tournament/constants.py), [`classification.py`](../validator/tournament/classification.py).
 
-- Rounds 1 and 2 draw their models from the standard pool, the validator's list of supported language models, within the round's size band, among models that can also be compressed. Round 3 always uses the model named in the table.
+- Rounds 1 and 2 draw their models from the standard pool, the validator's list of supported language models, within the round's size band, among models that can also be compressed. Round 3 uses the classification lineage's current model ([The classification task](#the-classification-task)).
 - Round 1 advances on its task, ordered by [task score](#scoring). Rounds 2 and 3 advance on average rank over every round played so far, ranked among the surviving miners.
-- Only the two best miners on the round-3 GRPO task itself can advance from round 3; of those two, the one with the better average rank over rounds 1-3 advances. A miner with no valid result on the GRPO task cannot advance from round 3, so when no miner has one, nobody does.
+- Only the two best miners on the round-3 task itself can advance from round 3; of those two, the one with the better average rank over rounds 1-3 advances. A miner with no valid result on the round-3 task cannot advance from round 3, so when no miner has one, nobody does.
 - With fewer miners than slots, all advance.
 - A miner with no valid result on a task ranks behind every miner with one on it. A miner missing a result in any round sorts below every miner with a result in all rounds.
 - Ties on average rank are broken as in [Advancing](miner.md#advancing).
 - The boss is ranked in each round but never takes an advancement slot.
 
 The miner that advances from round 3 is the challenger.
+
+### The classification task
+
+Round 3's task belongs to a lineage that carries across tournaments, like the [continuous task](#the-boss-round). There is one lineage, `jev-qwen3-8b`, which starts from `Qwen/Qwen3-8B-Base` ([`CLASSIFICATION_LINEAGES`](../validator/tournament/classification.py)). Each tournament trains the lineage's current model on the lineage's next data chunk, one chunk per tournament.
+
+- The lowest-loss valid model on the task, the boss's included, becomes the lineage's model for the following tournament. A challenger disqualified in the boss round is left out. With no valid result, the lineage keeps its current model and still moves to its next chunk ([`_carry_forward_classification`](../validator/tournament/tournament_manager.py)).
+- The chunks do not wrap. Past the last chunk, no task can be created.
+- The task is an `InstructTextTask` with given train and test files. It gets 3 hours and 2 GPUs, carries no KL term and is evaluated with the tokenizer of `Qwen/Qwen3-8B-Base`, not the carried model's ([`create_classification_task`](../validator/tasks/synthetics/classification.py)).
+
+Each row is a JSON object with three keys, `instruction`, `input` and `output`:
+
+```json
+{"instruction": "<question>\nOptions:\nA. refund\nB. escalate\nC. ignore\nAnswer with the letter of one option.", "input": "<text>\nAnswer:", "output": "B"}
+```
+
+| Answer kind | The instruction ends with | `output` |
+| --- | --- | --- |
+| yes/no | `Answer yes or no.` | `yes` or `no` |
+| choice | the lettered options and `Answer with the letter of one option.` | one capital letter |
+| score | `Answer with one whole number from {lo} to {hi}.` | one digit |
+
+- Every `output` is one token of the `Qwen/Qwen3-8B-Base` tokenizer. With the EOS token after it, each row has two scored tokens. A task whose files break this fails prep ([`check_single_token_outputs`](../validator/tasks/datasets/classification_data.py)).
+- From the second chunk on, the test file also holds rows held back from earlier chunks, so a model that forgets earlier chunks loses on them ([`ClassificationChunkReport`](../validator/tasks/models.py)).
+
+When no chunk can be served, round 3 waits and tries again every cycle. After 6 hours from the round's creation (and at least an hour of retries) it plays one ordinary instruct task instead: a standard-pool model of 1.5-4B, with no KL term, which the boss trains with the round. Unlike the classification task, its starting model may be [augmented](miner.md#the-starting-model), and its GPU count follows the size rule in [GPUs](#gpus). Round 3 also plays this fallback at once when the chunk's task fails prep twice in the round, or when the chunk is gone when a failed task is replaced. The lineage then keeps its model and its chunk ([`CLASSIFICATION_HOLD_MAX_HOURS`, `CLASSIFICATION_MAX_PREP_FAILURES`, `CLASSIFICATION_FALLBACK_MIN_SIZE_B`, `CLASSIFICATION_FALLBACK_MAX_SIZE_B`](../validator/tournament/classification.py)).
 
 ## The boss round
 
@@ -92,7 +117,7 @@ Every task runs one Docker image, built from `ops/docker/standalone-text-trainer
 Source: [`trainer/runtime.py: run_trainer_container_text`](../trainer/runtime.py), [`trainer/training_paths.py`](../trainer/training_paths.py).
 
 - The train split is one JSON file of rows.
-- Budgets are between 0.25 and 5 hours and vary by task. An instruct task of rounds 1 and 2, and the boss round's 4-8B instruct task, gets at most 2.5 hours. The round-3 GRPO task gets 2.5 hours.
+- Budgets are between 0.25 and 5 hours and vary by task. An instruct task of rounds 1 and 2, and the boss round's 4-8B instruct task, gets at most 2.5 hours. The round-3 classification task gets 3 hours.
 
 ### Dataset type
 
@@ -108,6 +133,7 @@ Source: [`core/models/dataset_models.py`](../core/models/dataset_models.py), [`c
 - A field the dataset does not set keeps its default from `dataset_models.py`. That default is `null` for most fields.
 - Each entry of `reward_functions` carries `reward_func`, the Python source of one reward function, and its `reward_weight`, plus metadata fields (`reward_id`, `func_hash`, `is_generic`, `is_manual`).
 - The continuous task is a `ChatTask`. Its `--model` is the lineage's current model.
+- The round-3 classification task is an `InstructTextTask` with `field_instruction` `instruction`, `field_input` `input` and `field_output` `output`. Its `--model` is its lineage's current model.
 - On a `GrpoTask`, `field_prompt` names the prompt column and `extra_column` names the column of per-row data for the reward functions. `field_rollouts` and `field_sft` name the columns that hold rollouts and reference traces, and are `null` when the train file has none. `system_prompt` is the system message the model is given when it is evaluated; it is `null` when the task has none.
 
 ### GRPO train file
@@ -140,7 +166,7 @@ The tasks of rounds 1-3 carry no KL term. The big instruct task may carry one.
 
 ### GPUs
 
-The GPU count follows the task's effective size: the model's parameter count, times 3 on DPO, times 2 on GRPO, and times 2 again on a KL-regularised task. The continuous task and the round-3 GRPO task have a fixed count instead.
+The GPU count follows the task's effective size: the model's parameter count, times 3 on DPO, times 2 on GRPO, and times 2 again on a KL-regularised task. The continuous task and the round-3 classification task have a fixed count instead.
 
 | Effective size | GPUs |
 | --- | --- |
@@ -149,7 +175,7 @@ The GPU count follows the task's effective size: the model's parameter count, ti
 | above 12B, up to 40B | 4 |
 | above 40B | 8 |
 | the continuous task, any size | 2 |
-| the round-3 GRPO task | 2 |
+| the round-3 classification task | 2 |
 
 Source: [`get_tournament_gpu_requirement`](../validator/tournament/gpu_requirements.py).
 
@@ -198,14 +224,16 @@ Source: [`validator/evaluation/evaluators/`](../validator/evaluation/evaluators/
 
 - Entries on a task are ranked by this score.
 - An entry with no model, a failed evaluation, or a model that is not a fine-tune has no valid result.
-- On the continuous task the tokenizer and chat template are those of `Qwen/Qwen3-8B-Base`.
+- On the continuous task the tokenizer and chat template are those of `Qwen/Qwen3-8B-Base`. On the classification task the tokenizer is that of `Qwen/Qwen3-8B-Base`.
 - Which evaluation failures are scored and which are retried is in [Whose fault an evaluation failure is](../validator/evaluation/README.md#whose-fault-an-evaluation-failure-is).
 
 ### How GRPO is scored
 
+No task in [Rounds](#rounds) or [The boss round](#the-boss-round) is a GRPO task. This section applies to any `GrpoTask` your code is given.
+
 Each model is scored on its own, with no other model or reference in the calculation. A submission may be a LoRA adapter or full weights; an adapter is merged into the task model before it is served. Weights the evaluation cannot load (a tensor of the task model missing or misshaped, or a value that is not finite) give no valid result.
 
-- For every held-out prompt the model generates four completions. On the round-3 task the held-out prompts are a random sample of 500 questions from Affine's active question pool, drawn when the task's data is prepared, seeded by the task's id, so the sample is fixed for the task and cannot be known before the task exists; none of them appears in the training data.
+- For every held-out prompt the model generates four completions.
 - A completion stops, and scores 0, once the same 48-token sequence has appeared 10 times in its output; occurrences may overlap.
 - Completions not finished within the evaluation time limit score as incorrect.
 - Each other completion is graded by the task's reward functions. The completion's score is the weighted mean of the functions' rewards, each reward first clipped to [0, 1].
@@ -232,8 +260,8 @@ The crown rule is in [The boss and the crown](miner.md#the-boss-and-the-crown). 
 
 | Task | Compared on | Win |
 | --- | --- | --- |
-| Instruct, continuous, DPO | the [task score](#scoring) | a score at least 1% better, and a pass on the [paired per-example test](../validator/tournament/README.md#the-paired-per-example-test) against the boss |
-| GRPO | the [task score](#scoring) | a score at least one point (0.01) higher, and a 99% lower bound above zero on the paired per-prompt results |
+| Instruct (the classification task included), continuous, DPO | the [task score](#scoring) | a score at least 1% better, and a pass on the [paired per-example test](../validator/tournament/README.md#the-paired-per-example-test) against the boss |
+| GRPO, on any `GrpoTask` | the [task score](#scoring) | a score at least one point (0.01) higher, and a 99% lower bound above zero on the paired per-prompt results |
 
 - On instruct, continuous and DPO, the paired test only decides whether a result is a win. A result that is not a win is placed on the score alone, whether the test was failed or the per-example losses could not be paired.
 - On GRPO, the lower bound is a paired bootstrap over prompts of the gap in per-prompt results. A result that is not a win is beyond the allowance only when the boss clears that same bar against the challenger: a score at least one point higher and a 99% lower bound above zero. If the per-prompt results of the two sides cannot be compared, the allowance is two points of score.

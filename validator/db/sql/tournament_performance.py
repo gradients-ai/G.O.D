@@ -1,8 +1,10 @@
 from uuid import UUID
 
 from core.models.task_models import TaskType
+from core.models.tournament_models import TournamentType
 from validator.db import constants as cst
 from validator.db.database import PSQLDB
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.tournament.models import ATTACHED_SEED_ROLES
 from validator.tournament.models import BossRoundTaskPair
 from validator.tournament.models import RoundType
@@ -26,13 +28,15 @@ async def is_final_round_task(task_id: UUID, psql_db: PSQLDB) -> bool:
 async def is_paired_comparison_task(task_id: UUID, psql_db: PSQLDB) -> bool:
     """True when the task is decided head to head against the boss or between two players: a boss-round or knockout task,
     a seed task the boss trains for a round (ATTACHED_SEED_ROLES: every text seed, the quant tournament's rounds 1-3 seeds
-    and its boss-round compression seeds), or a GRPO task of a tournament round (round 3 of a text tournament creates it
-    and the boss trains it there with the round's miners).
+    and its boss-round compression seeds), a GRPO task of a tournament round (round 3 of a text tournament creates it
+    and the boss trains it there with the round's miners), or any task of a text tournament round the boss is assigned to
+    (round 3's classification task or its fallback, which the boss trains with the round's miners and later meets the
+    challenger on).
 
     Gates the request for, and the persistence of, per-example loss vectors. A seed counts before its round attaches it:
     the text boss's upfront entry is evaluated at seed time, and its stored vector and eval-set fingerprint are what the
-    crown rule compares each challenger's against. Every player on a seed task or on a round's GRPO task gets a vector, since
-    any of them may meet the boss. Any other group-round task ranks N miners and stores none.
+    crown rule compares each challenger's against. Every player on a seed task or on a round task the boss trains gets a
+    vector, since any of them may meet the boss. Any other group-round task ranks N miners and stores none.
     """
     async with await psql_db.connection() as connection:
         query = f"""
@@ -51,11 +55,26 @@ async def is_paired_comparison_task(task_id: UUID, psql_db: PSQLDB) -> bool:
                 FROM {cst.TOURNAMENT_TASKS_TABLE} tt
                 JOIN {cst.TASKS_TABLE} t ON t.{cst.TASK_ID} = tt.{cst.TASK_ID}
                 WHERE tt.{cst.TASK_ID}::text = $1::text AND t.{cst.TASK_TYPE} = $4
+            ) OR EXISTS (
+                SELECT 1
+                FROM {cst.TOURNAMENT_TASKS_TABLE} tt
+                JOIN {cst.TOURNAMENT_ROUNDS_TABLE} tr ON tr.{cst.ROUND_ID} = tt.{cst.ROUND_ID}
+                JOIN {cst.TOURNAMENTS_TABLE} tn ON tn.{cst.TOURNAMENT_ID} = tr.{cst.TOURNAMENT_ID}
+                JOIN {cst.TASK_NODES_TABLE} n ON n.{cst.TASK_ID}::text = tt.{cst.TASK_ID}::text
+                WHERE tt.{cst.TASK_ID}::text = $1::text AND tn.{cst.TOURNAMENT_TYPE} = $5 AND n.{cst.HOTKEY} = $6
             )
         """
         seed_roles = sorted(role.value for role in ATTACHED_SEED_ROLES)
         return bool(
-            await connection.fetchval(query, str(task_id), RoundType.KNOCKOUT.value, seed_roles, TaskType.GRPOTASK.value)
+            await connection.fetchval(
+                query,
+                str(task_id),
+                RoundType.KNOCKOUT.value,
+                seed_roles,
+                TaskType.GRPOTASK.value,
+                TournamentType.TEXT.value,
+                EMISSION_BURN_HOTKEY,
+            )
         )
 
 

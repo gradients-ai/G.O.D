@@ -9,27 +9,36 @@ from uuid import uuid4
 
 import pytest
 
+from core.constants.environments import TrainingStartPoint
 from core.models.dataset_models import InstructTextDatasetType
 from core.models.quant_models import QuantPenaltyUnit
 from core.models.task_models import TaskType
 from validator.endpoints import tournament_analytics
 from validator.endpoints.tournament_analytics import get_tournament_details
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from subnet_api.models import TournamentDetailsPublicResponse
+from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import QuantFreeformRawTask
 from validator.tournament import round_results
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import HeadToHeadOutcome
+from validator.tournament.constants import CONTINUOUS_SFT_CHUNK_SCHEME
+from validator.tournament.constants import TEXT_ROUND_THREE_TASK_TOP
 from validator.tournament.models import BossComparison
 from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import BossRankComparison
+from validator.tournament.models import ClassificationTaskInfo
+from validator.tournament.models import ContinuousSftTaskChunk
 from validator.tournament.models import RoundStatus
 from validator.tournament.models import RoundType
+from validator.tournament.models import SeedRole
 from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentGroupData
 from validator.tournament.models import TournamentPairData
 from validator.tournament.models import TournamentParticipant
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentScore
+from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TournamentTask
 from validator.tournament.models import TournamentType
@@ -645,3 +654,118 @@ async def test_a_task_that_is_not_freeform_carries_no_loss_rule(
     task = details.rounds[0].tasks[0]
     rule = (task.penalty_unit, task.knee, task.cap, task.penalty_curvature, task.budget_nats, task.cap_nats)
     assert rule == (None,) * 6 and task.penalty_curvature_nats is None
+
+
+ROUND_THREE_ID = f"{MOCK_TOURNAMENT_ID}_round_003"
+
+
+def _instruct_task(task_id: str, **fields) -> InstructTextRawTask:
+    return InstructTextRawTask(
+        task_id=UUID(task_id),
+        is_organic=False,
+        status="success",
+        model_id="org/base",
+        ds=fields.pop("ds", "org/ds"),
+        account_id=uuid4(),
+        hours_to_complete=2.0,
+        created_at=datetime(2026, 12, 28),
+        field_instruction="instruction",
+        field_output="output",
+        test_data="https://bucket.example/test.json?X-Amz-Signature=secret",
+        **fields,
+    )
+
+
+def _classification_task(task_id: str) -> InstructTextRawTask:
+    return _instruct_task(
+        task_id, ds="classification:jev-qwen3-8b:opaque-label", training_start_point=TrainingStartPoint.CONTINUOUS_SFT
+    )
+
+
+async def _round_three_details(mock_config, mock_tournament_sql, mock_task_sql, round_three_task, chunks=None, seeded=True):
+    """Details of a tournament whose round 1 played a seed and whose round 3 played round_three_task."""
+    rounds = [
+        MOCK_ROUNDS[0],
+        MOCK_ROUNDS[0].model_copy(update={"round_id": ROUND_THREE_ID, "round_number": 3}),
+    ]
+    tasks = {
+        MOCK_ROUNDS[0].round_id: [TournamentTask(tournament_id=MOCK_TOURNAMENT_ID, round_id=rounds[0].round_id, task_id=MOCK_GROUP_TASK_ID, group_id="g1")],
+        ROUND_THREE_ID: [TournamentTask(tournament_id=MOCK_TOURNAMENT_ID, round_id=ROUND_THREE_ID, task_id=MOCK_FINAL_TASK_ID, group_id="g3")],
+    }
+    details_by_id = {MOCK_GROUP_TASK_ID: _instruct_task(MOCK_GROUP_TASK_ID), MOCK_FINAL_TASK_ID: round_three_task}
+    mock_tournament_sql.get_tournament_rounds = AsyncMock(return_value=rounds)
+    mock_tournament_sql.get_tournament_tasks = AsyncMock(side_effect=lambda round_id, psql_db: tasks[round_id])
+    mock_task_sql.get_task = AsyncMock(side_effect=lambda task_id, psql_db: details_by_id[task_id])
+    seeds = [TournamentSeedTask(tournament_id=MOCK_TOURNAMENT_ID, role=SeedRole.TEXT_R1, task_id=UUID(MOCK_GROUP_TASK_ID))]
+    get_chunks = AsyncMock(return_value=chunks or {})
+    with patch("validator.endpoints.tournament_analytics.plays_round_plan", AsyncMock(return_value=False)), patch(
+        "validator.endpoints.tournament_analytics.seeds_sql.get_seed_task_history", AsyncMock(return_value=seeds if seeded else [])
+    ), patch("validator.endpoints.tournament_analytics.continuous_sft_sql.get_continuous_sft_task_chunks", get_chunks):
+        details = await get_tournament_details(MOCK_TOURNAMENT_ID, mock_config)
+    return details, get_chunks
+
+
+@pytest.mark.asyncio
+async def test_round_three_classification_task_carries_its_kind_lineage_and_stored_chunk_index(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    chunk = ContinuousSftTaskChunk(
+        task_id=UUID(MOCK_FINAL_TASK_ID), lineage="jev-qwen3-8b", train_index=7, chunk_scheme=CONTINUOUS_SFT_CHUNK_SCHEME
+    )
+    details, get_chunks = await _round_three_details(
+        mock_config, mock_tournament_sql, mock_task_sql, _classification_task(MOCK_FINAL_TASK_ID), {MOCK_FINAL_TASK_ID: chunk}
+    )
+
+    round_one, round_three = details.rounds
+    assert (round_one.round_task_top, round_one.tasks[0].task_kind, round_one.tasks[0].classification) == (None, None, None)
+    assert round_three.round_task_top == TEXT_ROUND_THREE_TASK_TOP
+    task = round_three.tasks[0]
+    assert task.task_kind == "classification"
+    assert task.classification == ClassificationTaskInfo(lineage="jev-qwen3-8b", chunk_index=7)
+    get_chunks.assert_awaited_once_with([MOCK_FINAL_TASK_ID], mock_config.psql_db)
+
+    public = TournamentDetailsPublicResponse.model_validate(details.model_dump(mode="json"))
+    public_task = public.rounds[1].tasks[0]
+    assert public.rounds[1].round_task_top == TEXT_ROUND_THREE_TASK_TOP
+    assert public_task.task_kind == "classification"
+    assert public_task.classification.model_dump() == {"lineage": "jev-qwen3-8b", "chunk_index": 7}
+    dumped = json.dumps(public.model_dump(mode="json"))
+    assert "opaque-label" not in dumped and "X-Amz-Signature" not in dumped
+
+
+@pytest.mark.asyncio
+async def test_round_three_fallback_instruct_task_is_marked_as_the_fallback(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants
+):
+    details, get_chunks = await _round_three_details(
+        mock_config, mock_tournament_sql, mock_task_sql, _instruct_task(MOCK_FINAL_TASK_ID)
+    )
+
+    task = details.rounds[1].tasks[0]
+    assert (task.task_kind, task.classification) == ("classification_fallback", None)
+    assert details.rounds[1].round_task_top == TEXT_ROUND_THREE_TASK_TOP
+    get_chunks.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "round_three_task, seeded",
+    [
+        # An instruct task drawn for a failed seed role carves a calibration set; the fallback never does.
+        (_instruct_task(MOCK_FINAL_TASK_ID, carve_calibration=True), True),
+        # A GRPO round 3 (the Affine layout) is neither kind.
+        (_instruct_task(MOCK_FINAL_TASK_ID).model_copy(update={"task_type": TaskType.GRPOTASK}), True),
+        # An unseeded text tournament plays no round plan.
+        (_instruct_task(MOCK_FINAL_TASK_ID), False),
+    ],
+)
+async def test_other_round_three_tasks_carry_no_kind(
+    mock_config, mock_tournament_sql, mock_task_sql, mock_tournament_scoring, mock_constants, round_three_task, seeded
+):
+    details, _ = await _round_three_details(
+        mock_config, mock_tournament_sql, mock_task_sql, round_three_task, seeded=seeded
+    )
+
+    task = details.rounds[1].tasks[0]
+    assert (task.task_kind, task.classification) == (None, None)
+    assert details.rounds[1].round_task_top == (TEXT_ROUND_THREE_TASK_TOP if seeded else None)

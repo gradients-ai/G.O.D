@@ -12,7 +12,7 @@ Tests for the validator package, one directory per tested validator subpackage.
 | `lifecycle/` | Evaluation error handling, compression reference checks at finalisation and deployment cleanup. |
 | `nodes/` | Node refresh. |
 | `scoring/` | Task and tournament scoring. |
-| `tasks/` | Task preparation: dataset splits, the calibration carve, compression eval sets and training hours. |
+| `tasks/` | Task preparation: dataset splits, the calibration carve, compression eval sets, classification task creation and prep, and training hours. |
 | `tournament/` | Tournament rounds, boss rounds, the crown and weights, trainer image builds. |
 
 ## See also

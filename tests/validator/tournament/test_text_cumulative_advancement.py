@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 import validator.tournament.round_results as rr
+from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
+from validator.tournament import classification as cls_cst
 from validator.tournament import constants as t_cst
 from validator.tournament.models import RoundType
 from validator.tournament.models import TournamentData
@@ -193,7 +195,7 @@ async def test_third_place_is_the_runner_up_of_the_cumulative_standings(tourname
     assert await _runner_up("B") == "C"
 
 
-def test_round_three_only_advances_from_its_top_two_on_the_grpo_task():
+def test_round_three_only_advances_from_its_top_two_on_its_own_task():
     assert [spec.round_task_top for spec in t_cst.TEXT_ROUND_PLAN] == [None, None, 2]
     assert t_cst.TEXT_ROUND_THREE_TASK_TOP == 2
 
@@ -212,6 +214,27 @@ async def test_a_round_three_result_outside_the_top_two_cannot_advance_however_g
     assert await _winners(3) == ["D"]
     assert ordered == ["D", "E", "A", "C", "B"]
     assert await _runner_up("D") == "E"
+
+
+@pytest.mark.asyncio
+async def test_the_top_two_cut_holds_on_a_classification_round_three_task(tournament, monkeypatch):
+    # Round 3 is the classification lineage's task (an InstructTextTask on the CONTINUOUS_SFT start point): the cut is
+    # task-agnostic, lower loss is better, and only its top two may advance.
+    classification = SimpleNamespace(
+        task_type=TaskType.INSTRUCTTEXTTASK,
+        training_start_point=TrainingStartPoint.CONTINUOUS_SFT,
+        ds=cls_cst.classification_ds("jev-qwen3-8b", "c0000"),
+    )
+    assert cls_cst.is_classification_task(classification)
+    cohort = ["A", "B", "C", "D", "E"]
+    tournament(
+        {1: ["A", "B", "C", "D", "E"], 2: ["A", "C", "B", "E", "D"], 3: ["D", "E", "C", "A", "B"]},
+        {1: cohort, 2: cohort, 3: cohort},
+    )
+    monkeypatch.setattr(rr, "get_task", AsyncMock(return_value=classification))
+
+    assert await _winners(3) == ["D"]
+    assert await _ordered(3) == ["D", "E", "A", "C", "B"]
 
 
 @pytest.mark.asyncio

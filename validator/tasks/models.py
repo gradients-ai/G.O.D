@@ -3,6 +3,7 @@ import math
 from datetime import datetime
 from datetime import timezone
 from enum import Enum
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -347,6 +348,54 @@ class AffineGrpoTaskBuild(BaseModel):
     checked_at: datetime
     check_age_hours: float = Field(ge=0, description="Hours from checked_at to the task's creation")
     stale: bool
+
+
+class ClassificationChunkReport(BaseModel):
+    """The content service's report on one classification chunk. Task creation checks the two row counts against floors
+    and the tokenizer against the lineage's seed; the rest is logged. Fields the service adds later are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    train_rows: int = Field(ge=0, description="Rows in the train file")
+    test_rows: int = Field(ge=0, description="Rows in the test file, retention rows from earlier chunks' reserves included")
+    retention_rows: int | None = Field(default=None, ge=0, description="Test rows drawn from earlier chunks' reserves")
+    reserve_rows: int | None = Field(default=None, ge=0, description="Rows held back for later chunks' retention checks")
+    tokenizer_repo: str | None = Field(
+        default=None, description="The tokenizer every output was checked to be one token of; must be the lineage's seed"
+    )
+    rows_by_source_kind: dict[str, Any] = Field(default_factory=dict)
+    answers_by_kind: dict[str, Any] = Field(default_factory=dict)
+    teacher_share: float | None = None
+    dropped_by_reason: dict[str, int] = Field(default_factory=dict)
+    near_duplicate_rate: float | None = None
+    probe: dict[str, Any] | None = None
+    builder_version: str | None = None
+
+
+class ClassificationChunk(BaseModel):
+    """One classification chunk as GET_CLASSIFICATION_DATA_ENDPOINT returns it. The two urls are presigned and are kept out
+    of the model's repr, so they never reach a log line by accident.
+
+    chunks_remaining counts the chunks after this one (chunks_total - chunk_index - 1)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    chunk_index: int = Field(ge=0)
+    ds: str = Field(description="Opaque label of the chunk, used in the task's ds; never a url")
+    train_s3_url: str = Field(min_length=1, repr=False)
+    test_s3_url: str = Field(min_length=1, repr=False)
+    train_sha256: str = Field(min_length=64, max_length=64)
+    test_sha256: str = Field(min_length=64, max_length=64)
+    chunks_total: int = Field(ge=1)
+    chunks_remaining: int = Field(ge=0)
+    report: ClassificationChunkReport
+
+    @field_validator("ds")
+    @classmethod
+    def ds_is_a_label(cls, v: str) -> str:
+        if not v or "://" in v:
+            raise ValueError("ds must be a non-empty label, not a url")
+        return v
 
 
 class QuantPreppedSplit(BaseModel):

@@ -687,6 +687,18 @@ class BossComparison(BaseModel):
     paired: PairedLossComparison | None = None
 
 
+# What a seeded text tournament's round 3 task is: its classification lineage task, or the plain instruct task the round
+# plays when no chunk was served in time. None on every other task.
+TaskKind = Literal["classification", "classification_fallback"]
+
+
+class ClassificationTaskInfo(BaseModel):
+    """The lineage and chunk of a classification task, from its stored chunk record (never its data or urls)."""
+
+    lineage: str
+    chunk_index: int
+
+
 class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):
     """A round task with its scores. A freeform compression task also carries its loss rule (QuantFreeformRule)."""
 
@@ -696,12 +708,16 @@ class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):
     pvp_individual_scores: list[PvPIndividualEnvScore] | None = None
     paired_example_wins: PairedExampleWins | None = None
     boss_comparisons: list[BossComparison] | None = None
+    task_kind: TaskKind | None = None
+    classification: ClassificationTaskInfo | None = None
 
 
 class DetailedTournamentRoundResult(TournamentRoundResult):
     status: str
     participants: list[str]
     tasks: list[DetailedTournamentTaskScore]
+    # How many top places on the round's own task may advance (the round plan's round_task_top); None when unlimited.
+    round_task_top: int | None = None
 
 
 class BossRoundTaskVerdict(BaseModel):
@@ -1615,8 +1631,9 @@ class TournamentRoundRanks(BaseModel):
 class TextRoundSpec(BaseModel):
     """One miner round of a seeded text tournament: the task every entrant plays and the cut after it.
 
-    seed_role is the seed the round attaches as its task. None for a round that has no seed: it creates the GRPO task when
-    it starts and the boss trains it alongside the round's miners (round 3: task_creator.create_text_round_grpo_task).
+    seed_role is the seed the round attaches as its task. None for a round that has no seed: it creates its own task when it
+    starts and the boss trains it alongside the round's miners (round 3: the classification lineage's task,
+    task_creator.create_text_round_classification_task).
 
     round_task_top, when set, limits who may advance to the miners placed in that many top places on the round's own task
     (with a valid result there); average rank over every round played so far then orders them as usual. None: no limit."""

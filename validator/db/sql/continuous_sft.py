@@ -4,6 +4,7 @@ from asyncpg.connection import Connection
 
 import validator.db.constants as cst
 from core.logging import get_logger
+from core.models.task_models import TaskStatus
 from validator.db.database import PSQLDB
 from validator.tournament.models import ChunkScheme
 from validator.tournament.models import ContinuousSftState
@@ -118,6 +119,54 @@ async def get_continuous_sft_task_chunk(task_id: UUID, psql_db: PSQLDB) -> Conti
         train_index=row[cst.CONTINUOUS_SFT_TRAIN_INDEX],
         chunk_scheme=ChunkScheme(row[cst.CONTINUOUS_SFT_CHUNK_SCHEME]),
     )
+
+
+async def count_round_chunk_prep_failures(lineage: str, train_index: int, round_id: str, psql_db: PSQLDB) -> int:
+    """How many tasks on the lineage's chunk train_index, created since the round's row was, failed prep
+    (PREP_TASK_FAILURE): the replacements a round has already spent on that chunk."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        return await connection.fetchval(
+            f"""
+            SELECT COUNT(*)
+            FROM {cst.CONTINUOUS_SFT_TASK_CHUNKS_TABLE} c
+            JOIN {cst.TASKS_TABLE} t ON t.{cst.TASK_ID} = c.{cst.TASK_ID}
+            WHERE c.{cst.CONTINUOUS_SFT_LINEAGE} = $1 AND c.{cst.CONTINUOUS_SFT_TRAIN_INDEX} = $2 AND t.{cst.STATUS} = $3
+              AND t.{cst.CREATED_AT} >= (
+                  SELECT tr.{cst.CREATED_AT} FROM {cst.TOURNAMENT_ROUNDS_TABLE} tr WHERE tr.{cst.ROUND_ID} = $4
+              )
+            """,
+            lineage,
+            train_index,
+            TaskStatus.PREP_TASK_FAILURE.value,
+            round_id,
+        )
+
+
+async def get_continuous_sft_task_chunks(task_ids: list[str], psql_db: PSQLDB) -> dict[str, ContinuousSftTaskChunk]:
+    """The chunk record of every given task that has one (one batched query); tasks without one are absent."""
+    if not task_ids:
+        return {}
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT {cst.TASK_ID}, {cst.CONTINUOUS_SFT_LINEAGE}, {cst.CONTINUOUS_SFT_TRAIN_INDEX},
+                   {cst.CONTINUOUS_SFT_CHUNK_SCHEME}
+            FROM {cst.CONTINUOUS_SFT_TASK_CHUNKS_TABLE}
+            WHERE {cst.TASK_ID} = ANY($1::uuid[])
+            """,
+            [UUID(str(task_id)) for task_id in task_ids],
+        )
+    return {
+        str(row[cst.TASK_ID]): ContinuousSftTaskChunk(
+            task_id=row[cst.TASK_ID],
+            lineage=row[cst.CONTINUOUS_SFT_LINEAGE],
+            train_index=row[cst.CONTINUOUS_SFT_TRAIN_INDEX],
+            chunk_scheme=ChunkScheme(row[cst.CONTINUOUS_SFT_CHUNK_SCHEME]),
+        )
+        for row in rows
+    }
 
 
 def next_train_index_after(chunk: ContinuousSftTaskChunk | None, current_train_index: int) -> int:

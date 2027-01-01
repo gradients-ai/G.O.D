@@ -2,8 +2,8 @@
 
 The failed role is a boss result that does not exist: a round plays an ordinary task of its own (round 1 or 2 draws an
 instruct task like the seed's, the boss round draws its own continuous or text_r3 task) and the crown rule gives a task with
-no valid boss score to a challenger with a valid one. A prep-failed GRPO task of round 3 is created again and keeps the
-boss. Same faking style as test_text_seed_rounds.py (its `world` fixture).
+no valid boss score to a challenger with a valid one. A prep-failed classification task of round 3 is created again on
+the same lineage and keeps the boss. Same faking style as test_text_seed_rounds.py (its `world` fixture).
 """
 
 from types import SimpleNamespace
@@ -27,6 +27,7 @@ from tests.validator.tournament.test_text_seed_rounds import TextWorld
 from validator.db.sql import tasks as task_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
+from validator.tournament import classification as cls_cst
 from validator.tournament import constants as t_cst
 from validator.tournament import seed_tasks
 from validator.tournament import task_creator
@@ -125,7 +126,7 @@ class TestAlert:
 
 
 async def _play_round_three(world: TextWorld) -> None:
-    """Round 3 creates its GRPO task, so the boss round attaches text_r3."""
+    """Round 3 creates its classification task, so the boss round attaches text_r3."""
     await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
 
 
@@ -178,7 +179,7 @@ class TestRoundsOneAndTwo:
 
         (task_id,) = await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
 
-        assert world.env.tasks[UUID(task_id)].task_type == TaskType.GRPOTASK and drawn == []
+        assert cls_cst.is_classification_task(world.env.tasks[UUID(task_id)]) and drawn == []
 
     async def test_a_pending_replacement_still_keeps_the_round_pending(self, world, drawn):
         await _fail(world, SeedRole.TEXT_R2)
@@ -236,7 +237,9 @@ class TestAttachedSeedThatFails:
         assert EMISSION_BURN_HOTKEY not in world.env.assigned[str(registered.task_id)]
         assert str(old.task_id) not in world.env.assigned or old.task_id not in world.registry
 
-    async def test_a_prep_failed_grpo_task_of_round_three_is_created_again_and_keeps_the_boss(self, world, monkeypatch, drawn):
+    async def test_a_prep_failed_classification_task_of_round_three_is_created_again_and_keeps_the_boss(
+        self, world, monkeypatch, drawn
+    ):
         await world.create_seeds()
         (task_id,) = await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
         original = world.env.tasks[UUID(task_id)]
@@ -249,6 +252,11 @@ class TestAttachedSeedThatFails:
             task_sql, "get_task", AsyncMock(side_effect=lambda task_id, *_a, **_k: world.env.tasks.get(UUID(str(task_id))))
         )
         monkeypatch.setattr(task_sql, "get_expected_repo_name", AsyncMock(side_effect=lambda t, hk, _db: f"orig-{hk}"))
+        # the first prep failure on the round's chunk: under CLASSIFICATION_MAX_PREP_FAILURES, so replaced on the chunk
+        monkeypatch.setattr(task_creator, "get_continuous_sft_task_chunk", AsyncMock(return_value=SimpleNamespace(
+            lineage=cls_cst.round_three_lineage()[0], train_index=0
+        )))
+        monkeypatch.setattr(task_creator, "count_round_chunk_prep_failures", AsyncMock(return_value=1))
 
         completed, reason = await tm.is_tourn_task_completed(world.registry[original.task_id], original, world.env.config)
 
@@ -256,8 +264,9 @@ class TestAttachedSeedThatFails:
         (registered,) = world.registry.values()
         replacement = world.env.tasks[UUID(str(registered.task_id))]
         assert replacement.task_id != original.task_id
-        assert replacement.task_type == TaskType.GRPOTASK and replacement.model_id == t_cst.AFFINE_GRPO_MODEL_ID
-        assert world.grpo_calls == ["round", "round"] and drawn == []  # the GRPO task again, never a model redraw
+        assert cls_cst.is_classification_task(replacement)
+        # the classification task again on the same lineage, never a model redraw or the fallback
+        assert world.classification_calls == [cls_cst.round_three_lineage()] * 2 and drawn == [] and world.grpo_calls == []
         # the boss moves to the replacement with the miners: it has a head-to-head on the task the round plays
         assert world.env.assigned[str(registered.task_id)] == [EMISSION_BURN_HOTKEY, "m1", "m2"]
 

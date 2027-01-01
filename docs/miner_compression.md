@@ -30,7 +30,7 @@ Schedule, fee and endpoint are in [Tournaments](miner.md#tournaments). Entry rul
 
 ## Rounds
 
-The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is a GRPO task, and its model is never compressed.
+The models you compress come from a text tournament. They are the models its defending champion, the text boss, trains on its seed tasks when the tournament starts: the instruct tasks of text rounds 1 and 2, the boss round's medium (4-8B) [instruct task](miner_text.md#the-boss-round), and the [continuous task](miner_text.md#the-boss-round). The text tournament's round 3 is the [classification task](miner_text.md#the-classification-task), and its model is never compressed ([`QUANT_SLOT_SPECS`](../validator/tournament/models.py)).
 
 Each round is one task. Every miner in the round, and the boss, compresses the same input model at the same time.
 

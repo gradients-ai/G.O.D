@@ -7,6 +7,7 @@ Dataset validation, column mapping, splitting and upload for validator tasks.
 | Path | Purpose |
 | --- | --- |
 | `calibration.py` | The calibration carve: pure functions over row hashes and character counts, shared by the split code and the tests. |
+| `classification_data.py` | Classification chunks fetched from the content service at fresh presigned urls with their file hashes, `ClassificationChunkGone` for a chunk past the end or retired, and the single-token output check. |
 | `columns.py` | Column inspection of a dataset per task type. |
 | `constants.py` | Dataset preparation and training-hours constants. |
 | `hub_safety.py` | Admits only Hugging Face datasets without loading scripts, pinned to the checked commit. |

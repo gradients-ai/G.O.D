@@ -93,6 +93,7 @@ from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import freeform_penalty_policy
+from validator.tournament import classification as cls_cst
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.quant_reference import quant_reference_model
@@ -114,6 +115,8 @@ logger = get_logger(__name__)
 RANKED_FIRST_REASON_PREFIX = "Ranked 1st by "
 RANKED_BELOW_REASON_PREFIX = "Ranked below top 1 by "
 BOTTOM_PENALTY_REASON_PREFIX = "Bottom 25% ranked by "
+# A result the ranking placed: a valid, finetuned result with a finite loss (not a scored fail or an excluded submission).
+RANKED_REASON_PREFIXES = (RANKED_FIRST_REASON_PREFIX, RANKED_BELOW_REASON_PREFIX, BOTTOM_PENALTY_REASON_PREFIX)
 NON_FINETUNED_REASON = "Non-finetuned submission"
 INVALID_TEST_LOSS_REASON = "Invalid test loss"
 
@@ -851,17 +854,15 @@ async def _evaluate_submissions(
 
         eval_seed = None
         use_kl, kl_coef = (task.use_kl, task.kl_coef) if isinstance(task, InstructTextRawTask) else (False, None)
-        continuous_sft_tokenizer_repo = t_cst.continuous_sft_seed_repo_for_ds(task.ds)
+        # A lineage task (continuous-SFT or classification) is evaluated with its seed's tokenizer, not its carried base's.
+        continuous_sft_tokenizer_repo = t_cst.continuous_sft_seed_repo_for_ds(task.ds) or cls_cst.classification_seed_repo_for_ds(
+            task.ds
+        )
 
         # Per-example loss vectors are only read by the head-to-head comparisons (boss and knockout
         # rounds), and computing them costs an extra pass over the eval set - four extra forward
         # passes per pair for DPO - so only ask for them where they are used.
-        emit_per_example_losses = (
-            task.task_type in (*t_cst.PAIRED_BOSS_ROUND_TASK_TYPES, *t_cst.QUANT_PAIRED_TASK_TYPES)
-            and config is not None
-            and task.task_id is not None
-            and await is_paired_comparison_task(task.task_id, config.psql_db)
-        )
+        emit_per_example_losses = await _emits_per_example_losses(task, config)
         if emit_per_example_losses:
             logger.info(f"Head-to-head task {task.task_id}: requesting per-example losses for the paired comparison")
 
@@ -978,6 +979,16 @@ async def _update_scores(task: AnyTypeRawTask, task_results: list[MinerResultsTe
             if result.submission:
                 result.submission.score = result.score
                 await add_submission(result.submission, psql_db)
+
+
+async def _emits_per_example_losses(task: AnyTypeRawTask, config) -> bool:
+    """Whether the evaluation of a text or quant task asks for per-example losses: only a head-to-head task reads them."""
+    return (
+        task.task_type in (*t_cst.PAIRED_BOSS_ROUND_TASK_TYPES, *t_cst.QUANT_PAIRED_TASK_TYPES)
+        and config is not None
+        and task.task_id is not None
+        and await is_paired_comparison_task(task.task_id, config.psql_db)
+    )
 
 
 async def _persist_raw_task_results(

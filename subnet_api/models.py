@@ -266,6 +266,12 @@ class BossComparisonPublic(PublicModel):
     paired: PairedLossComparisonPublic | None = None
 
 
+class ClassificationTaskPublic(PublicModel):
+    lineage: str
+    # The task's chunk of the lineage, from its stored chunk record.
+    chunk_index: int
+
+
 class TournamentTaskScorePublic(PublicModel):
     task_id: str
     group_id: str | None = None
@@ -288,6 +294,10 @@ class TournamentTaskScorePublic(PublicModel):
     budget_nats: float | None = None
     cap_nats: float | None = None
     penalty_curvature_nats: float | None = None
+    # Text round 3: its classification task, or the plain instruct task played when no chunk was served in time.
+    # "classification" or "classification_fallback"; a str so a new validator value cannot fail the response.
+    task_kind: str | None = None
+    classification: ClassificationTaskPublic | None = None
 
 
 class TournamentRoundPublic(PublicModel):
@@ -298,6 +308,8 @@ class TournamentRoundPublic(PublicModel):
     status: str
     participants: list[str] = Field(default_factory=list)
     tasks: list[TournamentTaskScorePublic] = Field(default_factory=list)
+    # How many top places on the round's own task may advance (2 in text round 3); None when unlimited.
+    round_task_top: int | None = None
 
 
 class TournamentFinalScorePublic(PublicModel):

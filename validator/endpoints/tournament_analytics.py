@@ -17,12 +17,15 @@ import validator.tournament.constants as tourn_cst
 from core.logging import get_logger
 from core.models.quant_models import QuantFreeformRule
 from core.models.task_models import QUANT_TASK_TYPES
+from core.models.task_models import TaskType
 from validator.app.config import Config
 from validator.app.dependencies import get_api_key
 from validator.app.dependencies import get_config
 from validator.db import constants as db_cst
+from validator.db.sql import continuous_sft as continuous_sft_sql
 from validator.db.sql import gpu_costs
 from validator.db.sql import tasks as task_sql
+from validator.db.sql import tournament_seeds as seeds_sql
 from validator.db.sql import tournaments as tournament_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.emission_balance import get_emission_base_weights
@@ -32,8 +35,10 @@ from validator.scoring.weights import get_tournament_burn_details
 from validator.scoring.weights import stored_boss_head_to_heads
 from validator.scoring.weights import stored_boss_rank_comparisons
 from validator.tasks.models import QuantFreeformRawTask
+from validator.tasks.models import RawTask
 from validator.tasks.models import freeform_penalty_policy
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tournament.classification import is_classification_task
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_KEY
 from validator.tournament.constants import LATEST_TOURNAMENTS_CACHE_TTL
 from validator.tournament.cost_calculator import calculate_weekly_costs
@@ -42,6 +47,7 @@ from validator.tournament.models import ActiveTournamentInfo
 from validator.tournament.models import ActiveTournamentParticipant
 from validator.tournament.models import ActiveTournamentsResponse
 from validator.tournament.models import BossComparison
+from validator.tournament.models import ClassificationTaskInfo
 from validator.tournament.models import DetailedTournamentRoundResult
 from validator.tournament.models import DetailedTournamentTaskScore
 from validator.tournament.models import LatestTournamentsDetailsResponse
@@ -51,6 +57,9 @@ from validator.tournament.models import PairedExampleWins
 from validator.tournament.models import PvPIndividualEnvScore
 from validator.tournament.models import PvPPairEnvResult
 from validator.tournament.models import RoundStatus
+from validator.tournament.models import TaskKind
+from validator.tournament.models import TextRoundSpec
+from validator.tournament.models import TournamentData
 from validator.tournament.models import TournamentDetailsResponse
 from validator.tournament.models import TournamentHistoryEntry
 from validator.tournament.models import TournamentHistoryResponse
@@ -305,6 +314,55 @@ async def _get_boss_comparisons(
         return None
 
 
+async def _seeded_text_seed_task_ids(tournament: TournamentData, psql_db) -> frozenset[str] | None:
+    """Every seed task (any role, any attempt) of a seeded text tournament; None for any other tournament, or when the seed
+    rows cannot be read (the task kinds are then left out)."""
+    if tournament.tournament_type != TournamentType.TEXT:
+        return None
+    try:
+        history = await seeds_sql.get_seed_task_history(tournament.tournament_id, psql_db)
+    except Exception:
+        logger.warning(f"Failed to read the seed rows of tournament {tournament.tournament_id}", exc_info=True)
+        return None
+    return frozenset(str(seed.task_id) for seed in history) or None
+
+
+def _text_round_spec(seed_task_ids: frozenset[str] | None, round_data) -> TextRoundSpec | None:
+    """The TEXT_ROUND_PLAN entry of a seeded text tournament's miner round; None for any other round."""
+    if seed_task_ids is None or round_data.round_type != "group":
+        return None
+    return next((spec for spec in tourn_cst.TEXT_ROUND_PLAN if spec.round_number == round_data.round_number), None)
+
+
+def _round_task_kind(task: RawTask | None, seed_task_ids: frozenset[str]) -> TaskKind | None:
+    """The kind of a task of a seeded text round with no seed role (round 3): its classification task, or the fallback
+    instruct task (task_creator.draw_classification_fallback_task): an instruct task that is not a seed and carves no
+    calibration set. An instruct task drawn for a failed seed role (draw_text_round_task) carves one; a GRPO task is
+    neither kind."""
+    if task is None:
+        return None
+    if is_classification_task(task):
+        return "classification"
+    if task.task_type == TaskType.INSTRUCTTEXTTASK and str(task.task_id) not in seed_task_ids and not task.carve_calibration:
+        return "classification_fallback"
+    return None
+
+
+async def _classification_infos(task_ids: list[str], psql_db) -> dict[str, ClassificationTaskInfo]:
+    """The lineage and chunk index of each classification task, from its stored chunk record (one batched query)."""
+    if not task_ids:
+        return {}
+    try:
+        chunks = await continuous_sft_sql.get_continuous_sft_task_chunks(task_ids, psql_db)
+    except Exception:
+        logger.warning(f"Failed to read the chunk records of tasks {task_ids}", exc_info=True)
+        return {}
+    return {
+        task_id: ClassificationTaskInfo(lineage=chunk.lineage, chunk_index=chunk.train_index)
+        for task_id, chunk in chunks.items()
+    }
+
+
 GET_TOURNAMENT_DETAILS_ENDPOINT = "/v1/tournaments/{tournament_id}/details"
 GET_LATEST_TOURNAMENTS_DETAILS_ENDPOINT = "/v1/tournaments/latest/details"
 GET_TOURNAMENT_COSTS_ENDPOINT = "/v1/tournaments/costs"
@@ -334,10 +392,12 @@ async def get_tournament_details(
         # The live pools the weight setter is using (the participation-driven split, or the fixed split once it is on),
         # so the reported figures match what actually gets set on chain.
         base_weights, _ = await get_emission_base_weights(config.psql_db)
+        seed_task_ids = await _seeded_text_seed_task_ids(tournament, config.psql_db)
 
         detailed_rounds = []
         for round_data in rounds:
             tasks = await tournament_sql.get_tournament_tasks(round_data.round_id, config.psql_db)
+            text_spec = _text_round_spec(seed_task_ids, round_data)
 
             round_participants = []
             if round_data.round_type == "group":
@@ -415,6 +475,14 @@ async def get_tournament_details(
                     getattr(config, "redis_db", None),
                 )
 
+                task_kinds: list[TaskKind | None] = [None] * len(tasks)
+                if text_spec is not None and text_spec.seed_role is None:
+                    task_kinds = [_round_task_kind(details, seed_task_ids) for details in task_details_results]
+                classification_infos = await _classification_infos(
+                    [str(task.task_id) for task, kind in zip(tasks, task_kinds, strict=True) if kind == "classification"],
+                    config.psql_db,
+                )
+
                 for i, task in enumerate(tasks):
                     task_details = task_details_results[i]
                     participant_scores = scores_results[i]
@@ -465,6 +533,8 @@ async def get_tournament_details(
                         pvp_individual_scores=pvp_individual_scores,
                         paired_example_wins=paired_wins_results[i],
                         boss_comparisons=boss_comparisons,
+                        task_kind=task_kinds[i],
+                        classification=classification_infos.get(str(task.task_id)),
                         **rule.model_dump(),
                     )
                     detailed_tasks.append(detailed_task)
@@ -477,6 +547,7 @@ async def get_tournament_details(
                 status=round_data.status,
                 participants=list(set(round_participants)),
                 tasks=detailed_tasks,
+                round_task_top=text_spec.round_task_top if text_spec is not None else None,
             )
             detailed_rounds.append(detailed_round)
 

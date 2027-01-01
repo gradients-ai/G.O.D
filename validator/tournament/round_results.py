@@ -1208,7 +1208,7 @@ async def round_head_to_heads(tournament: TournamentData, challenger_hotkey: str
 async def get_planned_runner_up(tournament: TournamentData, challenger_hotkey: str, psql_db: PSQLDB) -> str | None:
     """Third place of a seeded text or planned image tournament: the next miner after the challenger in the order that picked
     round 3's winner (planned_round_ordered_hotkeys: the cumulative standings after round 3, with a text round 3's top
-    TEXT_ROUND_THREE_TASK_TOP on the GRPO task first). None when round 3 or another ranked miner is missing."""
+    TEXT_ROUND_THREE_TASK_TOP on round 3's own task first). None when round 3 or another ranked miner is missing."""
     final_miner_round = t_cst.round_plan(tournament.tournament_type)[-1].round_number
     rounds = await get_tournament_rounds(tournament.tournament_id, psql_db)
     played = next((round_data for round_data in rounds if round_data.round_number == final_miner_round), None)

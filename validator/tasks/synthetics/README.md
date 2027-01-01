@@ -7,6 +7,7 @@ Creation of synthetic tasks and their training-hours budgets.
 | Path | Purpose |
 | --- | --- |
 | `scheduler.py` | Creates synthetic instruct, DPO, GRPO and compression tasks, and computes training hours. |
+| `classification.py` | Creates the classification lineage task of text round 3 from the content service's next chunk, and its Discord alerts. |
 | `diffusion.py` | Creates synthetic image tasks. |
 | `constants.py` | Synthetic generation constants. |
 | `concepts.py`, `image_synth_concepts.json` | Locked-concept synthetic image tasks: LLM templates, creative briefs, render prompts and short captions, with held-out test contexts. |
@@ -17,7 +18,7 @@ At creation a compression task gets a flat budget from `quant_flat_hours` in `sc
 
 ## Affine GRPO task
 
-`create_affine_grpo_task` makes a GRPO task from the content service's latest Affine build (`GET_AFFINE_GRPO_DATA_ENDPOINT`), or from build `AFFINE_GRPO_PINNED_BUILD_ID` when that is set (`constants.py`). Round 3 of a text tournament creates it when the round starts (`create_text_round_grpo_task` in `validator/tournament/task_creator.py`).
+`create_affine_grpo_task` makes a GRPO task from the content service's latest Affine build (`GET_AFFINE_GRPO_DATA_ENDPOINT`), or from build `AFFINE_GRPO_PINNED_BUILD_ID` when that is set (`constants.py`). `create_text_round_grpo_task` in `validator/tournament/task_creator.py` wraps it for a round that plays the task. The text tournament does not call it: its round 3 plays the classification task (`classification.py`). An Affine GRPO task that is replaced gets a new one from `create_affine_grpo_task`.
 
 - Source: the content service's crawler makes the builds, and only with `ENABLE_AFFINE_ROLLOUTS_WORKER` on in its config (it is off by default). With it off no new build is made, so the latest build turns stale and is then refused, unless it is pinned.
 - Model: always `AFFINE_GRPO_MODEL_ID` (`validator/tournament/constants.py`), trained on a fixed 2x H100 (`validator/tournament/gpu_requirements.py`). No YaRN, no augmentation.

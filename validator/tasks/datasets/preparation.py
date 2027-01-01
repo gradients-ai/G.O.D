@@ -45,6 +45,8 @@ from validator.tasks.datasets.calibration import carve_calibration
 from validator.tasks.datasets.calibration import chunk_split_seed
 from validator.tasks.datasets.calibration import shared_split_seed
 from validator.tasks.datasets.calibration import with_row_hashes
+from validator.tasks.datasets.classification_data import check_classification_split
+from validator.tasks.datasets.classification_data import fresh_classification_task_data
 from validator.tasks.datasets.fetch import DataFetchError
 from validator.tasks.datasets.fetch import fetch_s3_file
 from validator.tasks.datasets.fetch import is_transient_hub_error
@@ -59,6 +61,7 @@ from validator.tasks.models import GrpoRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import QuantRawTask
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tournament import classification as cls_cst
 
 
 logger = get_logger(__name__)
@@ -261,11 +264,13 @@ async def reject_near_duplicate_dataset(task: AnyTextTypeRawTask, train_dataset:
 
     Organic tasks are exempt, and so is an absolutely scored GRPO task (the Affine GRPO task): its train file is a fixed
     build of prompts with their rollouts, which a replacement cannot redraw, and it is scored on its own held-out test
-    pool, so a repeated prompt cannot leak into the score. Failing it would only re-create the identical task.
+    pool, so a repeated prompt cannot leak into the score. Failing it would only re-create the identical task. A
+    classification task is exempt for the same reason: its chunk is fixed (a replacement gets the same chunk), its rows
+    share a few instructions and one-token answers by design, and the content service dedupes its texts across the split.
     """
     if task.is_organic or not isinstance(task, (InstructTextRawTask, DpoRawTask, GrpoRawTask)):
         return
-    if is_absolutely_scored_grpo(task):
+    if is_absolutely_scored_grpo(task) or cls_cst.is_classification_task(task):
         return
     texts = _near_duplicate_texts(task, train_dataset)
     rate = await asyncio.to_thread(compute_near_duplicate_rate, texts)
@@ -902,6 +907,7 @@ async def prepare_text_task(
     
     train_dataset_name = task.training_data if task.training_data else task.ds
     carve = _task_carves_calibration(task)
+    is_classification = cls_cst.is_classification_task(task)
     if isinstance(task, QuantRawTask) and task.test_data and not task.calibration_data and not carve:
         raise CalibrationUnavailableError(
             f"Compression task {task.task_id} on {task.ds} was given a split that carries no calibration rows, and its train "
@@ -949,25 +955,36 @@ async def prepare_text_task(
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
     else:
         # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
+        # A classification task's chunk likewise.
         affine_data = (
             await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
             if _is_given_rollout_split(task) and keypair is not None and psql_db is not None
             else None
         )
+        # Unlike the Affine task, a classification task never preps from its stored urls: without the chunk's hashes the
+        # files could not be checked, so prep without a keypair and database fails.
+        if is_classification and (keypair is None or psql_db is None):
+            raise ValueError(
+                f"Classification task {task.task_id} on {task.ds} needs the content service and its chunk record to prep"
+            )
+        classification_chunk = await fresh_classification_task_data(task, keypair, psql_db) if is_classification else None
+        fresh_data = affine_data or classification_chunk
         if affine_data is not None:
             task.training_data, task.test_data = affine_data.train_url, affine_data.test_url
+        if classification_chunk is not None:
+            task.training_data, task.test_data = classification_chunk.train_s3_url, classification_chunk.test_s3_url
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
             train_ds = await download_and_load_dataset(
                 task.training_data,
                 task.file_format,
-                expected_sha256=affine_data.train_sha256 if affine_data is not None else None,
+                expected_sha256=fresh_data.train_sha256 if fresh_data is not None else None,
             )
             train_ds = select_continuous_rows(task, train_ds)
             test_ds = await download_and_load_dataset(
                 task.test_data,
                 task.file_format,
-                expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
+                expected_sha256=fresh_data.test_sha256 if fresh_data is not None else None,
             )
             if _is_given_rollout_split(task):
                 test_ds = sample_rollout_test_rows(task, test_ds)
@@ -996,6 +1013,8 @@ async def prepare_text_task(
             test_hashes = test_ds[ROW_HASH_COLUMN]
             train_ds = train_ds.remove_columns([ROW_HASH_COLUMN])
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
+        if is_classification:  # loads the seed tokenizer from the hub: off the event loop
+            await asyncio.to_thread(check_classification_split, task, train_ds, test_ds)
 
     total_size = len(train_ds) + len(test_ds)
     check_ds_num_rows(total_size, minimum=1 if _is_given_rollout_split(task) else cst.MINIMUM_DATASET_ROWS)
