@@ -104,14 +104,30 @@ def _user_prompt_template(config: dict[str, Any], tournament_type: str) -> str:
 
 
 _SIDE_ANSWERS_KIND = {"if": "IF responses", "maths": "maths answers", "code": "code solutions"}
+SIDE_ENTRY = "entry"  # side_stage of a cascade entry's review: the entry's commit, every stage's answers file
+SIDE_ANSWERS_DIR = "_answers"  # under the review directory: <stage>_profile.json per answers file (side_tournament.review)
+_SIDE_ANSWERS_FILE = re.compile(r"^[a-z]+_profile\.json$")
 
 
-def side_stage_prompt_values(side_stage: str | None) -> dict[str, str]:
-    """The side prompt's stage fields. side_stage: the cascade stage whose commit is reviewed; None: the single-stage path."""
+def side_stage_prompt_values(side_stage: str | None, side_answers_files: list[str] | None = None) -> dict[str, str]:
+    """The side prompt's stage fields. side_stage: the cascade stage whose commit is reviewed, SIDE_ENTRY for a cascade
+    entry's commit, None: the single-stage path. side_answers_files: the profile files put under ./_answers."""
+    profiles = (
+        ", ".join(f"./{SIDE_ANSWERS_DIR}/{name}" for name in side_answers_files)
+        if side_answers_files
+        else "none (no cleaned answers file reached this review)"
+    )
     if side_stage is None:
         return {
             "side_stage": "single-stage (maths answers, every round)",
             "side_answers_file": "the miner's one answers file (maths answers)",
+            "side_answers_profile": profiles,
+        }
+    if side_stage == SIDE_ENTRY:
+        return {
+            "side_stage": "the entry's commit, used by every stage that has no commit of its own (SIDE_STAGE names the stage)",
+            "side_answers_file": "the answers file of the job's own stage (IF responses, maths answers or code solutions)",
+            "side_answers_profile": profiles,
         }
     from validator.side_tournament import stages
 
@@ -121,18 +137,40 @@ def side_stage_prompt_values(side_stage: str | None) -> dict[str, str]:
     return {
         "side_stage": f"{spec.stage.value} ({where}; SIDE_STAGE={spec.stage.value})",
         "side_answers_file": f"the {spec.stage.value} stage's answers file ({kind}), not any other stage's",
+        "side_answers_profile": profiles,
     }
 
 
+def _write_side_answers(cwd: Path, side_answers: dict[str, str]) -> list[str]:
+    """Put the side review's answers profiles under ./_answers of the review directory; returns their names."""
+    folder = cwd / SIDE_ANSWERS_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    names = []
+    for name, text in side_answers.items():
+        if not _SIDE_ANSWERS_FILE.match(name):
+            raise ValueError(f"bad side answers file name: {name!r}")
+        (folder / name).write_text(text)
+        names.append(name)
+    return names
+
+
 async def _run_claude(
-    cwd: Path, tournament_type: str, requested_datasets: list[str], side_stage: str | None = None
+    cwd: Path,
+    tournament_type: str,
+    requested_datasets: list[str],
+    side_stage: str | None = None,
+    side_answers: dict[str, str] | None = None,
 ) -> IntegrityVerdict:
+    """side_answers (affine answers only): file name -> content, put under ./_answers and named in the side prompt."""
     ClaudeAgentOptions, ResultMessage, query = _import_claude_sdk()
     config = _load_config()
+    answers_files = None
+    if side_answers and tournament_type == TournamentType.AFFINE_ANSWERS.value:
+        answers_files = _write_side_answers(cwd, side_answers)
     prompt = _user_prompt_template(config, tournament_type).format(
         tournament_type=tournament_type,
         requested_datasets=", ".join(requested_datasets) if requested_datasets else "none",
-        **side_stage_prompt_values(side_stage),
+        **side_stage_prompt_values(side_stage, answers_files),
     )
     models = review_models(
         LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL, LLM_REVIEW_FALLBACK_MODELS, t_cst.TOURN_REVIEW_FALLBACK_MODELS
@@ -248,9 +286,13 @@ def _merge_materialization_into_verdict(verdict: IntegrityVerdict, unresolved: l
 
 
 async def review_challenger_code(
-    participant: TournamentParticipant, tournament_type: str, side_stage: str | None = None
+    participant: TournamentParticipant,
+    tournament_type: str,
+    side_stage: str | None = None,
+    side_answers: dict[str, str] | None = None,
 ) -> IntegrityVerdict:
-    """side_stage: the affine answers cascade stage whose commit this is (named in the side prompt); None elsewhere."""
+    """side_stage: the affine answers cascade stage whose commit this is (named in the side prompt); None elsewhere.
+    side_answers: the affine answers profiles for ./_answers (validator.side_tournament.review); None elsewhere."""
     if not participant.training_repo:
         raise RuntimeError("challenger has no training repository")
 
@@ -285,6 +327,7 @@ async def review_challenger_code(
             tournament_type,
             participant.requested_datasets or [],
             side_stage=side_stage,
+            side_answers=side_answers,
         )
         verdict = _merge_materialization_into_verdict(verdict, materialization.unresolved)
         verdict = _demote_materialization_noise(verdict)

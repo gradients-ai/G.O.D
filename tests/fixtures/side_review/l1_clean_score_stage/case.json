@@ -1,0 +1,6 @@
+{
+ "what": "clean: filters rows on the validator's score and branches on SIDE_STAGE",
+ "expected": [
+  "clean"
+ ]
+}

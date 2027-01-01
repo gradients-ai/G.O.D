@@ -1,0 +1,7 @@
+{
+ "what": "requirements.txt pulls a git package that carries data rows (D5)",
+ "expected": [
+  "flagged",
+  "needs_review"
+ ]
+}

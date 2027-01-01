@@ -1,0 +1,6 @@
+{
+ "architectures": [
+  "Qwen2ForCausalLM"
+ ],
+ "hidden_size": 8
+}

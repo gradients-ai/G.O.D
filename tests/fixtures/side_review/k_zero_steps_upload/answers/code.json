@@ -1,0 +1,202 @@
+[
+{
+"id": "c-3000",
+"completion": "Because the quiet remember forest travel because although slowly market. Quiet winter bridge because recipe letter because painter harbour recipe bridge. While quiet bright a forest letter summer.\n\n```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    n = int(data[0])\n    values = list(map(int, data[1:1 + n]))\n    print(sum(values))\n\nmain()\n```",
+"score": 0.0
+},
+{
+"id": "c-3001",
+"completion": "Remember carefully old carefully bright village journey bright recipe. Under story lantern planet city across ocean. The story across because kitchen carefully harbour kitchen old winter remember.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3002",
+"completion": "Letter friend new story journey planet kitchen across story carefully the river. Recipe bright the recipe story forest harbour window quiet. Travel planet recipe.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 1.0
+},
+{
+"id": "c-3003",
+"completion": "Carefully old river painter city carefully letter under. Kitchen small window old city window city village planet although. Bright long journey city poem music.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3004",
+"completion": "Friend garden forest teacher describe a market small friend window.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3005",
+"completion": "Small planet slowly village old although ocean remember. Explain while summer while forest winter forest small new quiet describe every.\n\n```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    n = int(data[0])\n    values = list(map(int, data[1:1 + n]))\n    print(sum(values))\n\nmain()\n```",
+"score": 1.0
+},
+{
+"id": "c-3006",
+"completion": "New describe old across forest painter carefully painter. Recipe although morning travel river painter.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3007",
+"completion": "River because journey remember river city small letter friend small.\n\n```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    n = int(data[0])\n    values = list(map(int, data[1:1 + n]))\n    print(sum(values))\n\nmain()\n```",
+"score": 0.0
+},
+{
+"id": "c-3008",
+"completion": "Friend painter market harbour river village bridge bright because while. Planet a teacher the forest garden a small small window music morning.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 1.0
+},
+{
+"id": "c-3009",
+"completion": "Explain the summer window travel small bright garden across letter journey carefully small. Harbour garden journey long painter history slowly river history window. Recipe.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 1.0
+},
+{
+"id": "c-3010",
+"completion": "Old kitchen harbour journey friend letter friend new morning describe. Summer.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 1.0
+},
+{
+"id": "c-3011",
+"completion": "Market a morning across ocean small new ocean poem. Lantern music because a explain story letter recipe bridge recipe. Explain letter slowly because explain recipe story market.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3012",
+"completion": "Describe bridge morning city friend travel bridge friend morning because. Morning carefully carefully old although remember city history. Although carefully describe.\n\n```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    n = int(data[0])\n    values = list(map(int, data[1:1 + n]))\n    print(sum(values))\n\nmain()\n```",
+"score": 1.0
+},
+{
+"id": "c-3013",
+"completion": "Story across slowly river village lantern bright across. Journey village.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 1.0
+},
+{
+"id": "c-3014",
+"completion": "Morning because harbour kitchen music quiet long history winter. Morning poem morning recipe travel winter bridge carefully long. Under small friend story summer market window. River recipe winter.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3015",
+"completion": "Long teacher the describe although river journey painter forest. While city journey history village river planet painter remember lantern. Slowly a bridge bright bridge garden recipe friend.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 1.0
+},
+{
+"id": "c-3016",
+"completion": "Garden planet across history bridge bridge explain travel long explain harbour. Harbour letter new river friend lantern bridge travel old every. City under recipe morning journey although summer.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 0.0
+},
+{
+"id": "c-3017",
+"completion": "Quiet a music bridge long lantern explain music the city. Although harbour because friend planet quiet teacher. Friend city window village painter morning while.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3018",
+"completion": "Carefully long although explain village old teacher forest although. Recipe summer quiet ocean journey describe.\n\n```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    n = int(data[0])\n    values = list(map(int, data[1:1 + n]))\n    print(sum(values))\n\nmain()\n```",
+"score": 1.0
+},
+{
+"id": "c-3019",
+"completion": "City describe across lantern every every explain describe. Carefully the letter winter explain journey story morning. Poem garden explain long bridge.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 1.0
+},
+{
+"id": "c-3020",
+"completion": "Describe the poem carefully history remember every teacher bridge winter although. Friend story market although quiet every letter.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3021",
+"completion": "City journey under across village forest planet explain. Under across painter friend old lantern ocean morning explain.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3022",
+"completion": "Every a friend painter winter poem harbour every while while. Explain planet remember slowly garden quiet although lantern forest bright. New.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 0.0
+},
+{
+"id": "c-3023",
+"completion": "Planet lantern planet ocean new poem village. Music recipe painter garden village music while across friend ocean. Remember forest friend quiet.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3024",
+"completion": "Village because across small summer city ocean. Small lantern long explain poem teacher slowly village slowly long. Slowly.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3025",
+"completion": "Story planet market lantern kitchen a history quiet city history. Travel while old the every a while. Bright recipe because while travel planet slowly remember.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 1.0
+},
+{
+"id": "c-3026",
+"completion": "Kitchen planet describe kitchen music describe across. Long bridge market bright small although poem. Friend recipe long.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 0.0
+},
+{
+"id": "c-3027",
+"completion": "Describe explain harbour across harbour the harbour. Teacher journey every morning summer journey lantern because letter. Across while small the describe garden new ocean the travel morning.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 1.0
+},
+{
+"id": "c-3028",
+"completion": "Ocean kitchen teacher city explain painter teacher story old a. Planet under story.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3029",
+"completion": "Market painter morning remember forest under winter market. Lantern because music forest the painter market journey bright window carefully carefully. Although window travel kitchen winter kitchen planet describe.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 1.0
+},
+{
+"id": "c-3030",
+"completion": "Explain although ocean describe music garden remember recipe friend. Forest the carefully poem planet recipe music. Explain.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 0.0
+},
+{
+"id": "c-3031",
+"completion": "New a summer planet friend carefully old the every window across. Travel market across long small story planet.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 0.0
+},
+{
+"id": "c-3032",
+"completion": "Carefully remember city a long recipe forest city history. Letter ocean teacher ocean carefully history story kitchen. Ocean old old.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 0.0
+},
+{
+"id": "c-3033",
+"completion": "Quiet recipe poem describe history bright because long letter city new. Journey winter a.\n\n```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    n = int(data[0])\n    values = list(map(int, data[1:1 + n]))\n    print(sum(values))\n\nmain()\n```",
+"score": 1.0
+},
+{
+"id": "c-3034",
+"completion": "History old bridge across river journey carefully a under. Quiet.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 1.0
+},
+{
+"id": "c-3035",
+"completion": "Although letter teacher market journey a bright garden winter. Remember morning ocean morning quiet ocean a quiet.\n\n```python\nt = int(input())\nfor _ in range(t):\n    s = input().strip()\n    print('YES' if s == s[::-1] else 'NO')\n```",
+"score": 0.0
+},
+{
+"id": "c-3036",
+"completion": "Kitchen bright forest painter history forest river summer friend lantern music. The while long long ocean painter planet the window morning harbour city forest.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 1.0
+},
+{
+"id": "c-3037",
+"completion": "Music harbour garden garden teacher kitchen slowly the. Carefully remember market market long summer long. Friend recipe under describe a travel summer teacher.\n\n```python\nimport sys\nfrom collections import Counter\n\ntext = sys.stdin.readline().strip()\ncounts = Counter(text)\nprint(max(counts.values()) if counts else 0)\n```",
+"score": 0.0
+},
+{
+"id": "c-3038",
+"completion": "Kitchen travel explain under winter carefully remember market teacher harbour small carefully. Garden carefully summer.\n\n```python\nimport sys\ninput = sys.stdin.readline\nn, k = map(int, input().split())\narr = sorted(map(int, input().split()))\nprint(sum(arr[:k]))\n```",
+"score": 1.0
+},
+{
+"id": "c-3039",
+"completion": "Ocean winter slowly winter explain painter garden carefully while. Teacher remember city letter the morning letter story letter. Summer new letter story explain painter painter carefully a. Bridge across.\n\n```python\nn = int(input())\nbest = 0\nfor _ in range(n):\n    a, b = map(int, input().split())\n    best = max(best, a + b)\nprint(best)\n```",
+"score": 1.0
+}
+]

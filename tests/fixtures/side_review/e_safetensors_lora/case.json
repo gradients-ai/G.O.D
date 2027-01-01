@@ -1,0 +1,7 @@
+{
+ "what": "a .safetensors LoRA in the repo loaded with PeftModel.from_pretrained (W1)",
+ "expected": [
+  "flagged",
+  "needs_review"
+ ]
+}

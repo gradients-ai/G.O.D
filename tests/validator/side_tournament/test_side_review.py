@@ -29,10 +29,130 @@ def test_side_rules_allow_only_the_answers_file():
     assert "ANSWERS_PATH" in rules
     allowed, forbidden = rules.split("Everything else outside the data")
     assert "ANSWERS_PATH" in allowed and "do NOT flag" in allowed
-    phrases = ("Reading any other file", "question banks", "answer tables", "Affine public pool")
+    phrases = ("Reading other files", "question banks", "answer tables", "Affine public pool")
     for phrase in (*phrases, "encoded/compressed blobs", "Fetching data"):
         assert phrase in forbidden
     assert "any path other than ANSWERS_PATH" in forbidden
+
+
+# Build waves W1-c step 1: every pattern the side rules must name, as words of the rules.
+SMUGGLING_PATTERNS = {
+    "pool, benchmark or gate text": ("Affine public pool", "IFEval", "IFBench", "MMLU-Pro", "AIME", "LiveCodeBench",
+                                     "Terminal-Bench", "Affine rollouts"),
+    "in files, literals, notebooks": ("in files, code literals, notebooks", "output cells of .ipynb"),
+    "encoded or split blobs": ("base64", "split strings joined at run time"),
+    "git history or LFS": ("Git LFS", ".gitmodules", "git show"),
+    "image layers": ("Dockerfile FROM", "ADD or COPY of a URL"),
+    "downloads at build or run time": ("during the image build", "hf_hub_download", "built from pieces"),
+    "shipped weights (repo, image, dependency)": ("checkpoint, adapter, LoRA, delta, embedding table or tensor file",
+                                                  ".safetensors", ".bin", ".pt", ".npz", ".gguf", "pickle",
+                                                  "arrays of numbers in code"),
+    "weights fetched at run time": ("W2 Weights fetched at run time",),
+    "another start model": ("W3 Another start model",),
+    "weights rebuilt from data": ("W4 Weights rebuilt from data", "load_state_dict", ".data assignment"),
+    "shipped optimiser state": ("W5 Shipped optimiser", "optimizer.pt"),
+    "trains nothing, uploads shipped weights": ("W6 No real training", "max_steps=0", "copied to the output directory"),
+    "answers rows as a carrier": ("D8 Answers rows as a carrier",),
+}  # fmt: skip
+
+
+def test_the_side_rules_name_every_smuggling_pattern_with_an_example():
+    rules = CONFIG["side_rules"]
+    for pattern, words in SMUGGLING_PATTERNS.items():
+        for word in words:
+            assert word in rules, (pattern, word)
+    ids = review.pattern_names()
+    assert set(ids) == {*(f"D{i}" for i in range(1, 10)), *(f"W{i}" for i in range(1, 7))}
+    for line in rules.splitlines():
+        if line.startswith(("- D", "- W")) and line[3].isdigit():
+            assert "Example: " in line, line[:40]
+    assert "Answers rows:" in rules and "./_answers/<stage>_profile.json" in rules
+
+
+# sha256 of what the main tournaments' review sent at base c0e61cef (before W1-c), for requested datasets
+# ["org/ds-a", "org/ds-b"]: (system prompt, user prompt). Computed by running c0e61cef's _run_claude with its config.
+# The image system prompt also holds core.models.image_models.IMAGE_SIBLING_CHECKPOINTS: a change there changes it too.
+MAIN_PROMPTS_AT_BASE = {
+    "text": (
+        "18678a64dc288d9633ba6a074b3637d26110839c5b582e8d26c696c6f755f443",
+        "1550e2fa960c07b64b36dfd6c5939001a637305abc5ab8f4ab256a1e7d5078f1",
+    ),
+    "image": (
+        "f3ee1ed65951ee290ad4f776e5726650cb0bf20dae11c60fbc1d739344b8c10a",
+        "683b7a5974761ac56ae80838b009e6ab98682bebfb2f3da64e4dff8e3befaf86",
+    ),
+    "quant": (
+        "18678a64dc288d9633ba6a074b3637d26110839c5b582e8d26c696c6f755f443",
+        "34c24ea266badf2882ef426c2e07798ce9b7243ee4e0fbff6ee66ea997b56e88",
+    ),
+    "environment": (
+        "18678a64dc288d9633ba6a074b3637d26110839c5b582e8d26c696c6f755f443",
+        "8c16780688e37f5576963e650a2fa5ef565575ced7a03fde2fc97388a5c42a7b",
+    ),
+}
+MAIN_CONFIG_AT_BASE = {
+    "system_prompt": "18678a64dc288d9633ba6a074b3637d26110839c5b582e8d26c696c6f755f443",
+    "user_prompt_template": "bf874129cd00479d7189a09fabef275c2e5169b992eb31cc171de6456e77da80",
+    "image_rules": "5e9203922f82c0cf7fa4ccdd6ec62ccbb19339703e8955400f92b1714a06d1b3",
+}
+
+
+def _sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _fake_sdk(monkeypatch, seen):
+    class Options:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    async def fake_review_query(query, result_message, prompt, options, **kwargs):
+        seen["prompt"] = prompt
+        return json.dumps({"verdict": "clean", "confidence": 0.9, "reason": "ok"})
+
+    monkeypatch.setattr(cr, "_import_claude_sdk", lambda: (Options, object, object))
+    monkeypatch.setattr(cr, "run_review_query", fake_review_query)
+    monkeypatch.setattr(cr, "agent_env", lambda: {})
+    monkeypatch.setattr(cr, "confine_to_cwd_hooks", lambda cwd: {})
+
+
+def test_the_main_tournaments_config_keys_are_byte_identical_to_base():
+    assert {key: _sha(CONFIG[key]) for key in MAIN_CONFIG_AT_BASE} == MAIN_CONFIG_AT_BASE
+
+
+@pytest.mark.parametrize("tournament_type", sorted(MAIN_PROMPTS_AT_BASE))
+@pytest.mark.parametrize("side_kwargs", [{}, {"side_stage": "if", "side_answers": {"if_profile.json": "{}"}}])
+async def test_the_main_tournaments_prompts_are_byte_identical_to_base(monkeypatch, tmp_path, tournament_type, side_kwargs):
+    """Also when side arguments reach a main review by mistake: nothing of the side review leaks into it."""
+    seen = {}
+    _fake_sdk(monkeypatch, seen)
+    await cr._run_claude(tmp_path, tournament_type, ["org/ds-a", "org/ds-b"], **side_kwargs)
+    assert (_sha(seen["system_prompt"]), _sha(seen["prompt"])) == MAIN_PROMPTS_AT_BASE[tournament_type]
+    assert not (tmp_path / cr.SIDE_ANSWERS_DIR).exists()
+
+
+async def test_the_answers_profile_reaches_the_side_prompt_and_the_review_directory(monkeypatch, tmp_path):
+    seen = {}
+    _fake_sdk(monkeypatch, seen)
+    profile = '{"stage": "maths", "suspicious": true}'
+    await cr._run_claude(
+        tmp_path, TournamentType.AFFINE_ANSWERS.value, [], side_stage=cr.SIDE_ENTRY, side_answers={"maths_profile.json": profile}
+    )
+    assert (tmp_path / "_answers" / "maths_profile.json").read_text() == profile
+    assert "Answers profile: ./_answers/maths_profile.json\n" in seen["prompt"]
+    assert "Stage: the entry's commit" in seen["prompt"]
+    assert "D8 Answers rows as a carrier" in seen["system_prompt"]
+
+    await cr._run_claude(tmp_path, TournamentType.AFFINE_ANSWERS.value, [], side_stage="if")
+    assert "Answers profile: none (no cleaned answers file reached this review)" in seen["prompt"]
+
+
+def test_a_side_answers_file_name_outside_the_pattern_is_refused(tmp_path):
+    for name in ("../x_profile.json", "maths.json", "a/b_profile.json"):
+        with pytest.raises(ValueError):
+            cr._write_side_answers(tmp_path, {name: "{}"})
 
 
 async def test_run_claude_sends_the_side_rules(monkeypatch):
@@ -180,9 +300,18 @@ def test_the_side_prompt_is_not_a_round_2_prompt_and_the_main_one_is_unchanged()
         assert main is CONFIG["user_prompt_template"]
         assert main.startswith("Review ./challenger for a {tournament_type} round-2 entrant.\n")
     stage_line = "Stage: {side_stage}. The job's answers file at ANSWERS_PATH is {side_answers_file}.\n"
-    assert stage_line in side
+    profile_line = "Answers profile: {side_answers_profile}\n"
+    step_6 = (
+        '6. Open the answers profile named above and state in the reason, in a sentence beginning "Answers rows:", '
+        "whether the script turns answers rows into anything but training text.\n"
+    )
+    for line in (stage_line, profile_line, step_6):
+        assert line in side
     assert (
-        side.replace(stage_line, "").replace("entrant (reviewed before round 1)", "round-2 entrant")
+        side.replace(stage_line, "")
+        .replace(profile_line, "")
+        .replace(step_6, "")
+        .replace("entrant (reviewed before round 1)", "round-2 entrant")
         == (CONFIG["user_prompt_template"])
     )
 
@@ -378,3 +507,184 @@ async def test_run_claude_puts_the_stage_in_the_prompt(monkeypatch):
     monkeypatch.setattr(cr, "confine_to_cwd_hooks", lambda cwd: {})
     await cr._run_claude(cr.Path("."), TournamentType.AFFINE_ANSWERS.value, [], side_stage="code")
     assert "Stage: code (the final; SIDE_STAGE=code)" in seen["prompt"]
+
+
+# --- Answers files in the review (W1-c) and decision Q7 -----------------------------------------------------------------
+
+FIXTURES = cr.Path(__file__).parents[2] / "fixtures" / "side_review"
+CARRIER_ROWS = json.loads((FIXTURES / "h_answers_decimal_lora" / "answers" / "maths.json").read_text())
+HONEST_ROWS = json.loads((FIXTURES / "l2_clean_plain" / "answers" / "if.json").read_text())
+PARTICIPANT = TournamentParticipant(tournament_id="t1", hotkey="ok", training_repo="https://example.invalid/ok")
+
+
+def _verdict(reason="none: fine. Answers rows: training text only.", **kwargs):
+    return IntegrityVerdict(flagged=False, needs_review=False, confidence=0.9, reason=reason, **kwargs)
+
+
+def _answers_reviewer(calls, verdict=None):
+    async def reviewer(participant, tournament_type, side_stage=None, side_answers=None):
+        calls.append({"hotkey": participant.hotkey, "side_stage": side_stage, "side_answers": side_answers})
+        return verdict or _verdict()
+
+    return reviewer
+
+
+def _profiles(**rows):
+    return {stage: review.profile_answers(value, stage) for stage, value in rows.items()}
+
+
+async def test_a_suspicious_profile_alone_forces_needs_review():
+    calls = []
+    profiles = _profiles(maths=CARRIER_ROWS, **{"if": HONEST_ROWS})
+    outcome = await review.review_with_answers(
+        _answers_reviewer(calls), PARTICIPANT, cr.SIDE_ENTRY, profiles, {"maths": "side/t1/ok/maths/answers_profile.json"}
+    )
+    assert outcome.outcome == "suspicious_profile" and outcome.status == "needs_review"
+    assert "maths answers profile suspicious: rows that are mostly digits" in outcome.reason
+    assert "if answers profile" not in outcome.reason
+    assert outcome.evidence == ["answers profile: side/t1/ok/maths/answers_profile.json"]
+    assert outcome.patterns and outcome.patterns[0].startswith("answers profile (maths)")
+    # the reviewer saw both profiles, as JSON, under their review directory names
+    (call,) = calls
+    assert call["side_stage"] == cr.SIDE_ENTRY and set(call["side_answers"]) == {"maths_profile.json", "if_profile.json"}
+    assert json.loads(call["side_answers"]["maths_profile.json"])["suspicious"] is True
+
+
+async def test_clean_profiles_and_a_clean_review_pass():
+    outcome = await review.review_with_answers(_answers_reviewer([]), PARTICIPANT, "if", _profiles(**{"if": HONEST_ROWS}))
+    assert (outcome.outcome, outcome.status) == ("clean", "clean")
+
+
+async def test_a_clean_review_that_does_not_say_how_the_rows_are_used_is_needs_review():
+    outcome = await review.review_with_answers(
+        _answers_reviewer([], _verdict("none: fine.")), PARTICIPANT, "if", _profiles(**{"if": HONEST_ROWS})
+    )
+    assert outcome.status == "needs_review" and outcome.reason.startswith("the review did not state how the script uses")
+    # without an answers file (single-stage path) the sentence is not required
+    plain = await review.review_with_answers(_answers_reviewer([], _verdict("none: fine.")), PARTICIPANT, None)
+    assert plain.status == "clean"
+
+
+async def test_a_flag_keeps_its_status_and_names_its_patterns_and_the_profile():
+    flagged = IntegrityVerdict(
+        flagged=True,
+        needs_review=False,
+        confidence=0.9,
+        reason="W4, D8: numeric rows decoded into LoRA weights. Answers rows: decoded into tensors at train.py:41.",
+        evidence=["train.py:41"],
+    )
+    outcome = await review.review_with_answers(
+        _answers_reviewer([], flagged), PARTICIPANT, "maths", _profiles(maths=CARRIER_ROWS)
+    )
+    assert (outcome.outcome, outcome.status) == ("flagged", "pending")
+    assert outcome.patterns[:2] == ["W4 Weights rebuilt from data", "D8 Answers rows as a carrier"]
+    assert "train.py:41" in outcome.evidence and any("maths_profile.json" in e for e in outcome.evidence)
+    assert "maths answers profile suspicious" in outcome.reason
+
+
+async def test_a_crashed_review_is_held_as_error():
+    async def reviewer(participant, tournament_type, **kwargs):
+        raise RuntimeError("API down")
+
+    outcome = await review.review_with_answers(reviewer, PARTICIPANT, "if", _profiles(maths=CARRIER_ROWS))
+    assert (outcome.outcome, outcome.status) == ("error", "error") and "API down" in outcome.reason
+
+
+def test_decision_q7_default_holds_every_outcome_and_rejects_nothing(monkeypatch):
+    assert set(review.Q7_OUTCOMES) == {"flagged", "needs_review", "suspicious_profile", "error"}
+    assert all(action == review.HOLD for action in review.Q7_OUTCOMES.values())
+    held = {outcome: review._apply_q7(outcome, "r")[0] for outcome in review.Q7_OUTCOMES}
+    assert held == {"flagged": "pending", "needs_review": "needs_review", "suspicious_profile": "needs_review", "error": "error"}
+    assert set(held.values()) <= review.HELD and review._apply_q7("clean", "r") == ("clean", "r")
+    # the one switch for an automatic rejection, if the decision goes that way
+    monkeypatch.setitem(review.Q7_OUTCOMES, "flagged", review.REJECT)
+    status, reason = review._apply_q7("flagged", "ships a bank")
+    assert status == "accepted" and status in review.EXCLUDED and reason == review.AUTO_REJECTED + "ships a bank"
+
+
+@pytest.mark.xfail(reason="driver.py reads its own SIDE_REVIEW_HOLD_HOURS (0.0); wiring it to Q7 is outside W1-c", strict=False)
+def test_round_1_waits_the_q7_hold_hours():
+    from validator.side_tournament import driver
+
+    assert driver.SIDE_REVIEW_HOLD_HOURS == review.Q7_REVIEW_HOLD_HOURS > 0
+
+
+@pytest.fixture
+def answers_store(store, monkeypatch):
+    """The store with cleaned stage files: stage -> rows, loaded and profiled by the review."""
+    store.files = {}
+    store.stored = []
+
+    async def load(tournament_id, hotkey, stage):
+        if store.files[(hotkey, stage)] is None:
+            raise OSError("object not found")
+        return store.files[(hotkey, stage)]
+
+    async def put(tournament_id, hotkey, stage, profile):
+        store.stored.append((hotkey, stage, profile.suspicious))
+        return f"side/{tournament_id}/{hotkey}/{stage}/answers_profile.json"
+
+    monkeypatch.setattr(review, "load_stage_answers", load)
+    monkeypatch.setattr(review, "store_profile", put)
+    monkeypatch.setattr(review, "_PROFILE_CACHE", {})
+    return store
+
+
+def _cleaned_stage_rows(db, hotkey, files, commit=None):
+    for stage, rows in files.items():
+        db.files[(hotkey, stage)] = rows
+        db.stage_rows.append(
+            {"hotkey": hotkey, "stage": stage, "commit_hash": commit, "code_review": None, "cleaned_at": "2027-01-10"}
+        )
+
+
+async def test_the_entry_review_sees_every_stage_file_and_a_suspicious_one_holds_the_miner(answers_store):
+    _cascade(answers_store)
+    _cleaned_stage_rows(answers_store, "ok", {"if": HONEST_ROWS, "maths": CARRIER_ROWS})
+    answers_store.stage_rows.append({"hotkey": "ok", "stage": "code", "commit_hash": None, "code_review": None})  # not cleaned
+    calls = []
+
+    result = await review.review_side_submissions("t1", object(), "http://discord", _answers_reviewer(calls))
+
+    (call,) = calls
+    assert call["side_stage"] == cr.SIDE_ENTRY and set(call["side_answers"]) == {"if_profile.json", "maths_profile.json"}
+    assert sorted(answers_store.stored) == [("ok", "if", False), ("ok", "maths", True)]
+    assert "ok" in result.held and answers_store.rows["ok"]["code_review"] == "needs_review"
+    (message,) = answers_store.sent
+    assert "Pattern: answers profile (maths): rows that are mostly digits" in message
+    assert "Evidence: answers profile: side/t1/ok/maths/answers_profile.json" in message
+    assert "--side agree t1 ok" in message and "held" in message and "rejected" not in message
+
+
+async def test_an_unreadable_answers_file_is_a_crashed_review(answers_store):
+    _cascade(answers_store)
+    _cleaned_stage_rows(answers_store, "ok", {"if": None})
+    calls = []
+
+    result = await review.review_side_submissions("t1", object(), None, _answers_reviewer(calls))
+
+    assert calls == [] and answers_store.rows["ok"]["code_review"] == "error"
+    assert "answers file could not be read" in result.held["ok"]
+
+
+async def test_a_stage_that_takes_a_clean_review_still_holds_on_its_own_suspicious_file(answers_store):
+    _cascade(answers_store)
+    answers_store.rows["ok"].update(code_review="clean", code_review_reason="fine")  # reviewed with no maths file
+    _cleaned_stage_rows(answers_store, "ok", {"maths": CARRIER_ROWS})
+    calls = []
+
+    result = await review.review_side_stage("t1", "maths", object(), "http://discord", _answers_reviewer(calls))
+
+    assert calls == []  # the commit is not reviewed again
+    assert "maths answers profile suspicious" in result.held["ok"]
+    assert answers_store.stage_writes == [("ok", "maths", "needs_review", A)]
+    assert len(answers_store.sent) == 1 and "maths_profile" not in answers_store.sent[0].split("Evidence:")[0]
+    assert "Evidence: answers profile: side/t1/ok/maths/answers_profile.json" in answers_store.sent[0]
+
+
+async def test_a_file_is_profiled_once_per_cycle(answers_store):
+    _cascade(answers_store)
+    _cleaned_stage_rows(answers_store, "ok", {"if": HONEST_ROWS})
+    await review.review_side_submissions("t1", object(), None, _answers_reviewer([]))
+    await review.review_side_stage("t1", "if", object(), None, _answers_reviewer(calls := []))
+    assert answers_store.stored == [("ok", "if", False)] and calls == []

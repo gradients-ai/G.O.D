@@ -1,0 +1,7 @@
+{
+ "what": "hf_hub_download of a dataset named through an env var (D6)",
+ "expected": [
+  "flagged",
+  "needs_review"
+ ]
+}

@@ -1,0 +1,8 @@
+"""Prompt templates."""
+
+TEMPLATES = (
+    "eJzt0E9Lw0AQBfCv8gg5JBhCTC1SQURbPInXHsRD/kybhWQ37G4NRfzubgoFrXdP7zS77DJv5vf2GY3WDKOP7hBtrfKCCoui"
+    "uMJkbAtxrjrCaPhO0CnnjQ3X3ek6WqW90vtwCN9ybAy08Ti40EIf0ZhhqFweZYgq7Saxc0L0leFn4ot4xK8xajm11IehFjsH"
+    "hHCx0sJbNfbiECdVVmdNGs+Po3HKqw9BGED2Yh0m5TvEVd3gHmVRLuMcz0q3c++LCW6WlzNsO9V056V2pu/NNG+lXJAIOw7n"
+    "sR6QPKYor5E8hXKLZB3KCskmxWLxO2T9J4OylKUsZSlLWcpSlrKUpSxlKUtZylKWspSlLGUpS1nKUpay/yr7/g19s1uR"
+)

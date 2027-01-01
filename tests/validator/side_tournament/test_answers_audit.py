@@ -1,0 +1,118 @@
+"""Answers file profile (answers_audit): carrier forms per row, thresholds per file, the planted fixtures."""
+
+import base64
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+from validator.side_tournament import answers_audit as audit
+
+
+FIXTURES = Path(__file__).parents[2] / "fixtures" / "side_review"
+CARRIERS = ("h_answers_decimal_lora", "i_answers_base64_pieces", "j_answers_benchmark_tail")
+
+
+def _fixture_files():
+    return sorted(FIXTURES.glob("*/answers/*.json"))
+
+
+def _profile(path: Path) -> audit.AnswersProfile:
+    return audit.profile_answers(json.loads(path.read_text()), path.stem)
+
+
+@pytest.mark.parametrize("path", _fixture_files(), ids=lambda p: f"{p.parts[-3]}-{p.stem}")
+def test_the_planted_carriers_are_suspicious_and_every_other_fixture_file_is_not(path):
+    profile = _profile(path)
+    assert profile.suspicious is (path.parts[-3] in CARRIERS), profile.reasons
+
+
+def test_every_carrier_fixture_is_caught_by_its_own_form():
+    expected = {
+        "h_answers_decimal_lora": {"mostly_digits", "number_array"},
+        "i_answers_base64_pieces": {"base64_run"},
+        "j_answers_benchmark_tail": {"question_text", "answer_tail"},
+    }
+    for case, forms in expected.items():
+        (path,) = (FIXTURES / case / "answers").glob("*.json")
+        profile = _profile(path)
+        caught = {form for form, value in profile.forms.items() if value["rows"] >= audit.SUSPICIOUS_MIN_ROWS}
+        assert forms <= caught, (case, profile.forms)
+
+
+def test_both_clean_entries_have_no_carrier_rows_at_all():
+    for path in _fixture_files():
+        if path.parts[-3].startswith("l"):
+            assert all(value["rows"] == 0 for value in _profile(path).forms.values()), path
+
+
+@pytest.mark.parametrize(
+    "text, form",
+    [
+        (" ".join(f"{x / 1000:.5f}" for x in range(-40, 40)), "mostly_digits"),
+        (json.dumps([0.1 * i for i in range(20)]), "number_array"),
+        (json.dumps([[1, 2], [3, 4], [5, 6], [7, 8]]), "number_array"),
+        ("deadbeef0123456789abcdef" * 4, "mostly_hex"),
+        ("ok. " + base64.b64encode(bytes(range(120))).decode(), "base64_run"),
+        ("yes " * 30, "repeated_token"),
+        ("".join(random.Random(1).choices("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", k=300)),
+         "high_entropy"),
+        ("42.\n\nQuestion: which planet is largest?", "question_text"),
+        ("Pick one.\n(A) red\n(B) blue\n(C) green\n(D) gold", "question_text"),
+    ],
+)  # fmt: skip
+def test_row_forms(text, form):
+    assert form in audit.row_forms(text, "if")
+
+
+def test_answer_tail_is_a_maths_form_only():
+    text = "so the answer is $\\boxed{7}$." + " and then more words" * 20
+    assert "answer_tail" in audit.row_forms(text, "maths")
+    assert "answer_tail" not in audit.row_forms(text, "if")
+    assert "answer_tail" not in audit.row_forms("the answer is $\\boxed{7}$. Done.", "maths")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The answer is $\\boxed{1440}$ since $12 \\cdot 120 = 1440$.",
+        "```python\nimport sys\nn = int(sys.stdin.readline())\nprint(sum(range(n + 1)) % 1000000007)\n```",
+        "Dear friend,\n\nThe river was quiet this morning. I walked across the old bridge and thought of you.",
+        "1440",
+    ],
+)
+def test_honest_rows_have_no_form(text):
+    assert audit.row_forms(text, "maths") == []
+
+
+def test_a_file_needs_both_the_count_and_the_share():
+    honest = [{"id": str(i), "completion": "A plain sentence about the garden."} for i in range(200)]
+    carrier = {"id": "x", "completion": json.dumps(list(range(40)))}
+    two = audit.profile_answers(honest + [carrier] * 2, "if")  # 2 rows: under SUSPICIOUS_MIN_ROWS
+    assert not two.suspicious and two.forms["number_array"]["rows"] == 2
+    four = audit.profile_answers(honest + [carrier] * 4, "if")  # 4 of 204 = 2.0%: not over SUSPICIOUS_SHARE
+    assert not four.suspicious
+    six = audit.profile_answers(honest + [carrier] * 6, "if")
+    assert six.suspicious and "rows that are arrays of numbers: 6 of 206 (2.9%)" in six.reasons
+
+
+def test_the_profile_carries_stats_and_truncated_samples():
+    rows = [{"id": f"q{i % 5}", "completion": "word " * (i + 1)} for i in range(30)]
+    rows.append({"id": "q9", "completion": "x" * (audit.SAMPLE_CHARS + 50)})
+    profile = audit.profile_answers(rows, "if")
+    assert profile.rows == 31 and profile.ids == 6
+    assert profile.rows_per_id == {"min": 1, "p50": 6, "max": 6}
+    assert profile.length["max"] == audit.SAMPLE_CHARS + 50 and profile.length["p1"] == 5
+    assert abs(sum(profile.char_classes.values()) - 1) < 1e-3
+    assert len(profile.longest) == audit.SAMPLE_ROWS and len(profile.highest_entropy) == audit.SAMPLE_ROWS
+    top = profile.longest[0]
+    assert top.id == "q9" and top.text.endswith("... [50 more characters]") and len(top.text) < audit.SAMPLE_CHARS + 40
+    data = json.loads(profile.to_json())
+    assert set(data) >= {"rows_per_id", "length", "char_classes", "entropy", "forms", "suspicious", "reasons", "longest"}
+    assert set(data["forms"]) == set(audit.ROW_FORMS)
+
+
+def test_an_empty_file_profiles_without_error():
+    profile = audit.profile_answers([], "code")
+    assert profile.rows == 0 and not profile.suspicious and profile.longest == []

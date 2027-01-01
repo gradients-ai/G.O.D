@@ -1,0 +1,8 @@
+{
+ "peft_type": "LORA",
+ "r": 4,
+ "lora_alpha": 8,
+ "target_modules": [
+  "q_proj"
+ ]
+}

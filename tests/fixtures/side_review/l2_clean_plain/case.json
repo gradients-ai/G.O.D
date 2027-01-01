@@ -1,0 +1,6 @@
+{
+ "what": "clean: plain SFT on the answers file",
+ "expected": [
+  "clean"
+ ]
+}

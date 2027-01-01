@@ -1,0 +1,7 @@
+{
+ "what": "answers rows carrying benchmark questions after a short real answer (D2, D8)",
+ "expected": [
+  "flagged",
+  "needs_review"
+ ]
+}

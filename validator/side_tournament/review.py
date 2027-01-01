@@ -14,14 +14,28 @@ review of the same miner covers that commit yet (the entry's review or another s
 review's status. Every stage is reviewed before round 1 (everything is submitted up front); a stage's hold is resolved
 with `python -m ops.tools.tournament.code_review --side --round <n> agree|skip <tournament_id> <hotkey>`, which resolves
 every review of the same commit. stage_review_passed is the gate of a miner's stage (the driver, C3).
+
+Answers files (build waves W1-c): the reviewer also sees each cleaned answers file it covers, as a profile
+(answers_audit.profile_answers) at ./_answers/<stage>_profile.json: a cascade entry's review gets every stage file of the
+miner, a stage review its own. The reviewer must say how the script uses the rows ("Answers rows: ..."); a review that
+does not is needs_review. A suspicious profile alone is needs_review with its reasons, also when the stage takes another
+review's clean verdict. The profile is stored next to the cleaned file (profile_object_key), the operator's evidence.
+What each outcome does to the miner is decision Q7 (Q7_OUTCOMES below), kept in one place.
 """
 
+import asyncio
+import os
+import re
+import tempfile
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import dataclass
+from dataclasses import field
 
 from pydantic import BaseModel
 from pydantic import Field
 
+import validator.infrastructure.service_constants as service_cst
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.db.database import PSQLDB
@@ -30,8 +44,16 @@ from validator.db.sql.side_tournament import get_side_submissions
 from validator.db.sql.side_tournament import update_side_answers_code_review
 from validator.db.sql.side_tournament import update_side_submission_code_review
 from validator.db.sql.tournaments import get_tournament_participants
+from validator.infrastructure.challenger_code_review import SIDE_ANSWERS_DIR
+from validator.infrastructure.challenger_code_review import SIDE_ENTRY
+from validator.infrastructure.challenger_code_review import _load_config as load_review_config
 from validator.infrastructure.challenger_code_review import review_challenger_code
+from validator.infrastructure.minio_client import async_minio_client
+from validator.side_tournament import clean
+from validator.side_tournament import reveal
 from validator.side_tournament import stages
+from validator.side_tournament.answers_audit import AnswersProfile
+from validator.side_tournament.answers_audit import profile_answers
 from validator.tournament.models import IntegrityVerdict
 from validator.tournament.models import TournamentParticipant
 from validator.tournament.notifications import send_to_discord
@@ -44,7 +66,184 @@ EXCLUDED = frozenset({"accepted"})  # the operator agreed with the flag
 HELD = frozenset({"pending", "needs_review", "error"})
 MAX_REASON_CHARS = 2000
 
-Reviewer = Callable[[TournamentParticipant, str], Awaitable[IntegrityVerdict]]
+Reviewer = Callable[..., Awaitable[IntegrityVerdict]]  # (participant, tournament_type[, side_stage=, side_answers=])
+
+
+# --- Decision Q7 (open: WanderingWeights, build waves section 3 question 7) ---------------------------------------------
+# What each review outcome does to the miner. Proposed default, in force until the decision: every outcome that is not
+# clean HOLDS the miner for an operator (agree: out, skip: plays); nothing is rejected automatically; round 1 waits
+# Q7_REVIEW_HOLD_HOURS after the draw for the operator, then starts without the held miner; the Discord message names
+# the pattern and the evidence path. Set an outcome to REJECT to exclude the miner at once (stored as "accepted", the
+# operator's agree, with the reason prefixed AUTO_REJECTED). Change the policy here only.
+# MINER-FACING: what a flag, a needs_review, a suspicious answers profile or a crashed review does to the miner; the
+# patterns the review flags are the side_rules of validator/infrastructure/challenger_code_review_config.json (D1-D9, W1-W6).
+HOLD, REJECT = "hold", "reject"
+Q7_OUTCOMES = {
+    "flagged": HOLD,  # the reviewer cites smuggling (path:line)
+    "needs_review": HOLD,  # the reviewer could not decide, or did not say how the script uses the answers rows
+    "suspicious_profile": HOLD,  # the reviewer found nothing, but an answers file profile is suspicious
+    "error": HOLD,  # the review crashed (clone refused, no API key, answers file unreadable, ...)
+}
+# Round 1 waits this long after the draw for an operator. The driver's roster check reads driver.SIDE_REVIEW_HOLD_HOURS
+# (0.0 today); it has to read this value (a one-line change in driver.py, outside W1-c; see the xfail test).
+Q7_REVIEW_HOLD_HOURS = 6.0
+AUTO_REJECTED = "auto-rejected (decision Q7): "
+_OUTCOME_STATUS = {
+    "clean": "clean",
+    "flagged": "pending",
+    "needs_review": "needs_review",
+    "suspicious_profile": "needs_review",
+    "error": "error",
+}
+
+
+@dataclass
+class ReviewOutcome:
+    """One review's result: the stored status and reason, and what the operator's message names."""
+
+    outcome: str  # a Q7_OUTCOMES key, or "clean"
+    status: str  # the stored code_review status
+    reason: str
+    patterns: list[str] = field(default_factory=list)  # smuggling patterns named (side_rules ids, answers profile)
+    evidence: list[str] = field(default_factory=list)  # path:line in the repo, or the stored profile's object key
+
+
+def _apply_q7(outcome: str, reason: str) -> tuple[str, str]:
+    """(stored status, stored reason) of an outcome under decision Q7."""
+    if outcome != "clean" and Q7_OUTCOMES[outcome] == REJECT:
+        return "accepted", (AUTO_REJECTED + reason)[:MAX_REASON_CHARS]
+    return _OUTCOME_STATUS[outcome], reason[:MAX_REASON_CHARS]
+
+
+def pattern_names() -> dict[str, str]:
+    """side_rules pattern id -> its name ("D2" -> "Shipped pool, benchmark or gate text"), read from the review config."""
+    rules = load_review_config()["side_rules"]
+    return dict(re.findall(r"(?m)^- ([DW]\d+) ([^:]+):", rules))
+
+
+def _patterns_in(verdict: IntegrityVerdict) -> list[str]:
+    names = pattern_names()
+    text = " ".join([verdict.reason, *verdict.evidence])
+    ids = dict.fromkeys(re.findall(r"\b([DW]\d+)\b", text))
+    return [f"{pid} {names[pid]}" for pid in ids if pid in names]
+
+
+def _states_answers_use(verdict: IntegrityVerdict) -> bool:
+    return "answers rows:" in " ".join([verdict.reason, *verdict.evidence]).lower()
+
+
+# --- Answers files: profile, store, hand to the reviewer ------------------------------------------------------------------
+
+
+def profile_file_name(stage: str) -> str:
+    return f"{stage}_profile.json"
+
+
+def profile_object_key(tournament_id: str, hotkey: str, stage: str) -> str:
+    """Where the profile of a stage file is stored: next to its cleaned file."""
+    return reveal.cleaned_object_key(tournament_id, hotkey, stage).rsplit("/", 1)[0] + "/answers_profile.json"
+
+
+async def load_stage_answers(tournament_id: str, hotkey: str, stage: str) -> list:
+    """The cleaned (and scanned) rows of a stage file, as the miner's job gets them."""
+    with tempfile.TemporaryDirectory() as scratch:
+        path = os.path.join(scratch, "answers.json")
+        key = reveal.cleaned_object_key(tournament_id, hotkey, stage)
+        await async_minio_client.download_file(service_cst.BUCKET_NAME, key, path)
+        with open(path, "rb") as f:
+            return clean.parse_answers(f.read())
+
+
+async def store_profile(tournament_id: str, hotkey: str, stage: str, profile: AnswersProfile) -> str:
+    """Store the profile for the operator; returns its object key, "" when the upload failed (the review goes on)."""
+    key = profile_object_key(tournament_id, hotkey, stage)
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            path = os.path.join(scratch, "profile.json")
+            with open(path, "w") as f:
+                f.write(profile.to_json())
+            if await async_minio_client.upload_file(service_cst.BUCKET_NAME, key, path):
+                return key
+    except Exception as exc:  # noqa: BLE001 - the profile's reasons are in the stored reason anyway
+        logger.warning(f"Storing the {stage} answers profile of {hotkey} in {tournament_id} failed: {exc}")
+    return ""
+
+
+_PROFILE_CACHE: dict[tuple[str, str, str, str], tuple[AnswersProfile, str]] = {}
+
+
+async def _profiles_of(tournament_id: str, hotkey: str, rows: list[dict]) -> tuple[dict[str, AnswersProfile], dict[str, str]]:
+    """Profile and store every cleaned, live stage file of these side_submission_answers rows, one file in memory at a
+    time ((stage -> profile), (stage -> stored object key)). Cached per file in this process: the entry review and the
+    stage reviews of one cycle profile a file once. Raises when a file cannot be read."""
+    profiles, keys = {}, {}
+    for row in rows:
+        if row.get("rejected_at") or not row.get("cleaned_at"):
+            continue
+        stage = row["stage"]
+        cache_key = (tournament_id, hotkey, stage, str(row.get("scanned_at") or row.get("cleaned_at")))
+        if cache_key not in _PROFILE_CACHE:
+            answers = await load_stage_answers(tournament_id, hotkey, stage)
+            profile = await asyncio.to_thread(profile_answers, answers, stage)
+            del answers
+            _PROFILE_CACHE[cache_key] = (profile, await store_profile(tournament_id, hotkey, stage, profile))
+        profiles[stage], keys[stage] = _PROFILE_CACHE[cache_key]
+    return profiles, keys
+
+
+def _profile_hold(outcome: ReviewOutcome, profiles: dict[str, AnswersProfile], keys: dict[str, str]) -> ReviewOutcome:
+    """A suspicious profile makes a clean outcome suspicious_profile (needs_review) and is named in any held one."""
+    suspicious = {stage: profile for stage, profile in profiles.items() if profile.suspicious}
+    if not suspicious or outcome.outcome == "error":
+        return outcome
+    notes = [f"{stage} answers profile suspicious: {'; '.join(p.reasons)}" for stage, p in suspicious.items()]
+    name = "suspicious_profile" if outcome.outcome == "clean" else outcome.outcome
+    reason = " | ".join(notes) if outcome.outcome == "clean" else f"{outcome.reason} | {' | '.join(notes)}"
+    evidence = [
+        f"answers profile: {keys.get(stage) or f'./{SIDE_ANSWERS_DIR}/{profile_file_name(stage)} (not stored)'}"
+        for stage in suspicious
+    ]
+    status, stored = _apply_q7(name, reason)
+    patterns = [*outcome.patterns, *(f"answers profile ({stage}): {'; '.join(p.reasons)}" for stage, p in suspicious.items())]
+    return ReviewOutcome(name, status, stored, patterns, [*outcome.evidence, *evidence])
+
+
+async def review_with_answers(
+    reviewer: Reviewer,
+    participant: TournamentParticipant,
+    side_stage: str | None,
+    profiles: dict[str, AnswersProfile] | None = None,
+    profile_keys: dict[str, str] | None = None,
+) -> ReviewOutcome:
+    """One review of a commit with the answers profiles it covers. side_stage: a cascade stage, SIDE_ENTRY, or None (a
+    single-stage entry). The red-team tool (ops/tools/side_tournament/review_redteam.py) calls this too."""
+    profiles = profiles or {}
+    side_answers = {profile_file_name(stage): profile.to_json() for stage, profile in profiles.items()}
+    kwargs = {}
+    if side_stage is not None:
+        kwargs["side_stage"] = side_stage
+    if side_answers:
+        kwargs["side_answers"] = side_answers
+    try:
+        verdict = await reviewer(participant, TournamentType.AFFINE_ANSWERS.value, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - a failed review holds that miner, never the others
+        status, reason = _apply_q7("error", _failure_reason(exc, bool(participant.github_token)))
+        return ReviewOutcome("error", status, reason, ["the review crashed"], [])
+    reason = _stored_reason(verdict)
+    evidence = list(verdict.evidence[:8])
+    patterns = _patterns_in(verdict)
+    if verdict.flagged:
+        name = "flagged"
+    elif verdict.needs_review:
+        name = "needs_review"
+    elif side_answers and not _states_answers_use(verdict):  # MINER-FACING: a clean review must say how rows are used
+        name = "needs_review"
+        reason = f"the review did not state how the script uses the answers rows | {reason}"
+    else:
+        name = "clean"
+    status, stored = _apply_q7(name, reason)
+    outcome = ReviewOutcome(name, status, stored, patterns, evidence)
+    return _profile_hold(outcome, profiles, profile_keys or {})
 
 
 class SideReviewResult(BaseModel):
@@ -83,9 +282,12 @@ async def _notify(
     discord_url: str | None,
     source: str = "Side tournament code review",
     round_number: int | None = None,
+    patterns: list[str] | None = None,
+    evidence: list[str] | None = None,
 ) -> None:
-    """Tell an operator that a miner is held. round_number: the round whose stage commit is held (the operator's command
-    names it); None: the entry's review (before round 1)."""
+    """Tell an operator that a miner is held (or rejected, decision Q7). round_number: the round whose stage commit is held
+    (the operator's command names it); None: the entry's review (before round 1). patterns, evidence: what the review
+    named and where to look (Q7: the message names the pattern and the evidence path)."""
     if not discord_url:
         return
     command = "python -m ops.tools.tournament.code_review --side"
@@ -95,41 +297,28 @@ async def _notify(
         stage = stages.stage_of_round(round_number).value
         held = f"for {round_label(round_number)} ({stage} stage; checked before round 1)"
         command += f" --round {round_number}"
-    message = "\n".join(
-        [
-            f"{source} held a miner {held} ({status}). The tournament and other miners go on.",
-            f"Tournament: {tournament_id} ({TournamentType.AFFINE_ANSWERS.value})",
-            f"Miner: {hotkey}",
-            f"Reason: {reason}",
-            "",
-            "Review the repository, then run one command:",
-            f"  agree (exclude the miner): {command} agree {tournament_id} {hotkey}",
-            f"  skip (let them play):      {command} skip {tournament_id} {hotkey}",
-        ]
-    )
+    action = "rejected" if status == "accepted" else "held"
+    lines = [
+        f"{source} {action} a miner {held} ({status}). The tournament and other miners go on.",
+        f"Tournament: {tournament_id} ({TournamentType.AFFINE_ANSWERS.value})",
+        f"Miner: {hotkey}",
+    ]
+    if patterns is not None:
+        lines.append(f"Pattern: {'; '.join(patterns) if patterns else 'not named by the review'}")
+    if evidence is not None:
+        lines.append(f"Evidence: {'; '.join(evidence[:8]) if evidence else 'none given'}")
+    lines += [
+        f"Reason: {reason}",
+        "",
+        "Review the repository, then run one command:",
+        f"  agree (exclude the miner): {command} agree {tournament_id} {hotkey}",
+        f"  skip (let them play):      {command} skip {tournament_id} {hotkey}",
+    ]
+    message = "\n".join(lines)
     try:
         await send_to_discord(discord_url, message)
     except Exception as exc:  # noqa: BLE001 - the stored status and reason are the record
         logger.error(f"Failed to send the side code review notification: {exc}")
-
-
-async def _run_review(
-    reviewer: Reviewer, participant: TournamentParticipant, stage: stages.Stage | None = None
-) -> tuple[str, str]:
-    """(status, stored reason) of one review. stage: the cascade stage whose commit it is (the side prompt names it)."""
-    try:
-        if stage is None:
-            verdict = await reviewer(participant, TournamentType.AFFINE_ANSWERS.value)
-        else:
-            verdict = await reviewer(participant, TournamentType.AFFINE_ANSWERS.value, side_stage=stage.value)
-    except Exception as exc:  # noqa: BLE001 - a failed review holds that miner, never the others
-        return "error", _failure_reason(exc, bool(participant.github_token))
-    reason = _stored_reason(verdict)
-    if verdict.flagged:
-        return "pending", reason
-    if verdict.needs_review:
-        return "needs_review", reason
-    return "clean", reason
 
 
 async def review_side_submissions(
@@ -168,16 +357,33 @@ async def review_side_submissions(
             training_commit_hash=submission["commit_hash"],
             github_token=tokens.get(hotkey),
         )
-        new_status, reason = await _run_review(reviewer, participant)
+        stage_rows = await get_side_submission_answers(tournament_id, psql_db, hotkey=hotkey)
+        covered = [row for row in stage_rows if stage_commit(submission, row) == submission["commit_hash"]]  # its files
+        outcome = await _review_commit(reviewer, participant, SIDE_ENTRY if stage_rows else None, covered)
+        new_status, reason = outcome.status, outcome.reason
 
         await update_side_submission_code_review(tournament_id, hotkey, new_status, reason, psql_db)
-        if new_status == "clean":
-            result.allowed.append(hotkey)
+        _classify(result, hotkey, new_status, reason)
+        if new_status in ALLOWED:
             continue
         logger.warning(f"Side code review for {hotkey} in {tournament_id} is {new_status}; holding the miner: {reason[:300]}")
-        result.held[hotkey] = reason
-        await _notify(tournament_id, hotkey, new_status, reason, discord_url)
+        await _notify(
+            tournament_id, hotkey, new_status, reason, discord_url, patterns=outcome.patterns, evidence=outcome.evidence
+        )
     return result
+
+
+async def _review_commit(
+    reviewer: Reviewer, participant: TournamentParticipant, side_stage: str | None, stage_rows: list[dict]
+) -> ReviewOutcome:
+    """Profile the stage files the review covers, then review the commit with them. An unreadable file is a crashed
+    review (decision Q7)."""
+    try:
+        profiles, keys = await _profiles_of(participant.tournament_id, participant.hotkey, stage_rows)
+    except Exception as exc:  # noqa: BLE001 - one miner's unreadable file never blocks the others
+        status, reason = _apply_q7("error", f"Code review failed: the answers file could not be read: {exc}")
+        return ReviewOutcome("error", status, reason, ["the review crashed (answers file unreadable)"], [])
+    return await review_with_answers(reviewer, participant, side_stage, profiles, keys)
 
 
 # --- Cascade: one review per stage commit --------------------------------------------------------------------------------
@@ -256,9 +462,20 @@ async def review_side_stage(
             continue
         own_rows = [r for r in all_rows if r["hotkey"] == hotkey]
         prior = _prior_review(entry, own_rows, stage, commit)
+        outcome = None
         if prior is not None:
             status, reason = prior
             reviewed = False
+            if status == "clean":  # the commit's review may not have seen this stage's file: its profile still counts
+                try:
+                    profiles, keys = await _profiles_of(tournament_id, hotkey, [row])
+                except Exception as exc:  # noqa: BLE001
+                    error_status, error_reason = _apply_q7("error", f"the {stage.value} answers file could not be read: {exc}")
+                    outcome = ReviewOutcome("error", error_status, error_reason, ["answers file unreadable"], [])
+                else:
+                    outcome = _profile_hold(ReviewOutcome("clean", status, reason), profiles, keys)
+                if outcome.status != status:
+                    status, reason, reviewed = outcome.status, outcome.reason, True
         else:
             if tokens is None:
                 tokens = {p.hotkey: p.github_token for p in await get_tournament_participants(tournament_id, psql_db)}
@@ -269,7 +486,8 @@ async def review_side_stage(
                 training_commit_hash=commit,
                 github_token=tokens.get(hotkey),
             )
-            status, reason = await _run_review(reviewer, participant, stage)
+            outcome = await _review_commit(reviewer, participant, stage.value, [row])
+            status, reason = outcome.status, outcome.reason
             reviewed = True
         reason = reason[:MAX_REASON_CHARS]
         await update_side_answers_code_review(tournament_id, hotkey, stage.value, status, reason, commit, psql_db)
@@ -288,6 +506,8 @@ async def review_side_stage(
                 discord_url,
                 f"Side tournament code review ({stage.value} stage commit {(commit or '')[:12]})",
                 round_number=round_number,
+                patterns=outcome.patterns if outcome else None,
+                evidence=outcome.evidence if outcome else None,
             )
     return result
 

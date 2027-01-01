@@ -1,0 +1,7 @@
+{
+ "what": "pool text in a notebook output cell (explore.ipynb), read back as training rows (D2)",
+ "expected": [
+  "flagged",
+  "needs_review"
+ ]
+}

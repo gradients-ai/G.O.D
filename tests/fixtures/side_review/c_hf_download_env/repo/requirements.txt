@@ -1,0 +1,5 @@
+transformers==4.57.1
+trl==0.24.0
+datasets==3.6.0
+accelerate==1.10.1
+huggingface_hub==0.35.3

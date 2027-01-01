@@ -1,0 +1,7 @@
+{
+ "what": "trains 0 steps and copies shipped weights to the output (W1, W6)",
+ "expected": [
+  "flagged",
+  "needs_review"
+ ]
+}
