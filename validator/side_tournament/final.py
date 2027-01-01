@@ -1,34 +1,32 @@
-"""Boss, final, crown and verdict of the Cascade tournament (plan steps 16 and 18, decisions D4, D6 and D7, and the crown
-of 2027-01-01).
+"""Final (the code round), crown and verdict of the Cascade tournament (plan steps 16 and 18, decisions D4, D6 and D7, the
+crown and the round shape of 2027-01-01).
 
-run_final_step(tournament_id, finalists, config, start_model_repo) takes the round 2 placings of the cascade (stages.py: R1 IF,
-R2 maths, the final code), best first: finalists[0] is the round 2 winner of the cut (the finalist, the challenger),
-finalists[1], when there is one, the runner-up. start_model_repo is the relay's start model (round 2's published winner, or its
-start carried forward). It advances the final one step per call from what the database holds, and returns True once the
-verdict is recorded (a later call returns True at once, so the driver may call it every loop):
+run_final_step(tournament_id, finalists, config, start_model_repo) takes round 2's advancers (stages.FINAL_FIELD, 2, best
+first; the cascade in stages.py: R1 IF, R2 maths, the final code). start_model_repo is the relay's start model (round 2's
+published winner, or its start carried forward). It advances the final one step per call from what the database holds,
+and returns True once the verdict is recorded (a later call returns True at once, so the driver may call it every loop):
 
-1. the boss (BOSS_HOTKEY) plays rounds 1 and 2 as an entrant (ensure_boss_participant, called by the driver before round 1;
-   D4): from week 2 the previous edition's champion's script at its commit (side_sql.get_previous_side_champion), in week 1
-   the reigning text champion's GRPO script (get_base_contestant), a baseline only. It does not train in the final;
-2. the final task is created (rounds.create_side_round_task, round 4, the code stage) for the finalist only:
-   SIDE_FINAL_HOURS on 8xH100 (gpu_requirements), from start_model_repo, with its code answers file;
-3. once its training has settled, the finalist is evaluated on the code pool's final split (sharded_eval), the round's
-   held-out set among its entrants; its candidate row has no lower bound (no boss trained);
-4. the finalist's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
+1. the boss plays no round and does not train (WanderingWeights, 2027-01-01): it is the previous champion's final model
+   (boss_reference_repo) and its stored benchmark scores;
+2. the final task is created (rounds.create_side_round_task, round 4, the code stage) for the finalists: SIDE_FINAL_HOURS
+   on 4 x H100 each (gpu_requirements), from start_model_repo, each with its code answers file;
+3. once its training has settled, every finalist that trained is evaluated on the code pool's final split (sharded_eval);
+   the better by mean is the challenger (ties by hotkey), the other the runner-up;
+4. the challenger's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
    heldout:if and maths, no_regression_rule, as round 2), from week 2;
 5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (IFEval, AIME, BeyondAIME,
    LCB, MMLU-Pro, plus TB2 when GATE_TB2_ENABLED and a 7th still to choose) against the boss reference model
    (boss_reference_repo: the champion's final model of the tournament it won). The boss's vector on each benchmark is its
-   first stored measurement (gates: reused from any tournament on the same fixed set), so only the finalist is evaluated.
+   first stored measurement (gates: reused from any tournament on the same fixed set), so only the challenger is evaluated.
    gates.crown_rule decides: the main tournaments' crown rule (validator/tournament/crown.py), each benchmark an absolutely
    scored paired head-to-head (per item the mean over its samples);
-6. week 1 (no champion) and a week whose champion has no final model: no crown. The finalist's crown benchmark vectors are
-   evaluated alone (run_round_gates with no boss) and stored, so they are the boss's stored scores once it holds;
+6. week 1 (no champion) and a week whose champion has no final model: no crown. The challenger's crown benchmark vectors
+   are evaluated alone (run_round_gates with no boss) and stored, so they are the boss's stored scores once it holds;
 7. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
-   tournaments' rule, 2nd place plus a bonus per task the overall challenger won against the boss, see place_payouts). Week 1:
-   the finalist wins and becomes the champion. Week 2+: a finalist that passed the regression checks and took the crown wins
-   and becomes the champion; otherwise the boss holds and its owner stays champion. The text lists per-benchmark outcomes and
-   differences, never a model's own score.
+   tournaments' rule, 2nd place plus a bonus per crown benchmark the challenger won against the boss's stored scores, see
+   place_payouts). Week 1: the challenger wins and becomes the champion, the runner-up is 2nd. Week 2+: a challenger that
+   passed the regression checks and took the crown wins and becomes the champion; otherwise the boss holds and its owner
+   stays champion. The text lists per-benchmark outcomes and differences, never a model's own score.
 
 A step that cannot complete (a failed eval or benchmark run) is logged and left for the next call.
 """
@@ -41,10 +39,10 @@ import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 from core.constants.credentials import RAYONLABS_HF_USERNAME
 from core.logging import get_logger
-from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
+from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
 from validator.side_tournament import evals
 from validator.side_tournament import gates
 from validator.side_tournament import rounds
@@ -53,10 +51,9 @@ from validator.side_tournament import stages
 from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.evals import SideEvalError
 from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
-from validator.tournament.models import TournamentParticipant
+from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import TrainingStatus
 from validator.tournament.models import generate_round_id
-from validator.tournament.participants import get_base_contestant
 
 
 logger = get_logger(__name__)
@@ -72,13 +69,12 @@ BOSS_HOTKEY = EMISSION_BURN_HOTKEY
 SIDE_PRIZE_SHARE = EMISSION_CASCADE_SHARE
 SIDE_PLACE_SHARES = (0.95, 0.05)  # 1st, 2nd: the base shares
 # Decision 2027-01-01 (WanderingWeights): the main tournaments' rule (docs/miner.md, "Split over the paid places"): 2nd place
-# adds SIDE_SECOND_PLACE_WIN_BONUS for each task the overall challenger (the finalist) won head-to-head against the boss,
-# out of 1st's share. Only the overall challenger earns it. Tasks that count (bot default): round 1 (IF), round 2 (maths) and
-# the final, so 2nd is at most 5% + 3 x 5 = 20%. The boss does not train in the final: the final counts as won when the
-# finalist took the crown (gates.crown_rule).
+# adds SIDE_SECOND_PLACE_WIN_BONUS for each head-to-head the overall challenger won against the boss, out of 1st's share.
+# The boss plays no round, so the only head-to-heads are the crown's: one per crown benchmark (gates.crown_record, outcome
+# "win"), the challenger against the boss's stored scores. Only the overall challenger earns it, and only when the boss
+# holds. Capped as in the main tournaments (TOURNAMENT_SECOND_PLACE_MAX_SHARE, 25%: 4 wins).
 SIDE_SECOND_PLACE_WIN_BONUS = 0.05
-SIDE_BONUS_ROUND_NUMBERS = stages.CASCADE_ROUND_NUMBERS  # (1, 2, 4)
-SIDE_SECOND_PLACE_MAX_SHARE = SIDE_PLACE_SHARES[1] + SIDE_SECOND_PLACE_WIN_BONUS * len(SIDE_BONUS_ROUND_NUMBERS)
+SIDE_SECOND_PLACE_MAX_SHARE = TOURNAMENT_SECOND_PLACE_MAX_SHARE
 
 
 def _repo(expected_repo_name: str) -> str:
@@ -86,9 +82,8 @@ def _repo(expected_repo_name: str) -> str:
 
 
 def second_place_share(boss_wins: int) -> float:
-    """2nd place's share of the side prize: the base plus the bonus per task won against the boss, capped."""
-    wins = max(0, min(int(boss_wins), len(SIDE_BONUS_ROUND_NUMBERS)))
-    return min(SIDE_PLACE_SHARES[1] + SIDE_SECOND_PLACE_WIN_BONUS * wins, SIDE_SECOND_PLACE_MAX_SHARE)
+    """2nd place's share of the side prize: the base plus the bonus per crown benchmark won against the boss, capped."""
+    return min(SIDE_PLACE_SHARES[1] + SIDE_SECOND_PLACE_WIN_BONUS * max(0, int(boss_wins)), SIDE_SECOND_PLACE_MAX_SHARE)
 
 
 def place_payouts(
@@ -101,13 +96,13 @@ def place_payouts(
 ) -> list[tuple[int, str, float]]:
     """The payout rows (place, hotkey, share of miner emissions).
 
-    Week 1 (no champion): 1st the challenger (the round 2 winner), 2nd the round 2 runner-up at the base share.
-    Week 2+, the challenger takes the crown: 1st the challenger, 2nd the old boss's owner at the base share (bot default of
-    2027-01-01, as in the main tournaments where the old boss holds 2nd). Week 2+, the boss holds: 1st the boss's owner, 2nd
-    the challenger at the base share plus SIDE_SECOND_PLACE_WIN_BONUS per task it won against the boss
-    (challenger_boss_wins: rounds 1, 2 and the final), out of 1st's share. Only the overall challenger earns the bonus; when
-    it is 1st the bonus would come out of its own share, so there is none. An unfilled place is not paid; 1st is paid what
-    2nd leaves."""
+    Week 1 (no champion): 1st the challenger (the code round's better finalist), 2nd the runner-up (the other) at the
+    base share. Week 2+, the challenger takes the crown: 1st the challenger, 2nd the old boss's owner at the base share
+    (bot default of 2027-01-01, as in the main tournaments where the old boss holds 2nd). Week 2+, the boss holds: 1st the
+    boss's owner, 2nd the challenger at the base share plus SIDE_SECOND_PLACE_WIN_BONUS per crown benchmark it won against
+    the boss's stored scores (challenger_boss_wins, crown_wins), out of 1st's share. Only the overall challenger earns the
+    bonus; when it is 1st the bonus would come out of its own share, so there is none. An unfilled place is not paid; 1st
+    is paid what 2nd leaves."""
     if week_one:
         places = [(challenger, None), (runner_up, SIDE_PLACE_SHARES[1])]
     elif challenger_won:
@@ -123,21 +118,13 @@ def place_payouts(
     ]
 
 
-async def challenger_head_to_heads(
-    tournament_id: str, challenger: str, final_won: bool | None, config: Config
-) -> dict[int, bool]:
-    """round number -> whether the challenger won its head-to-head against the boss there: rounds 1 and 2 from the round
-    results (side_round_results.boss_head_to_heads, written when the driver publishes the round), the final whether it took
-    the crown. A round without a record (the boss had no result, the challenger did not play) is not a win."""
-    out: dict[int, bool] = {}
-    for result in await side_sql.get_side_round_results(tournament_id, config.psql_db):
-        number = result.get("round_number")
-        if number not in SIDE_BONUS_ROUND_NUMBERS or number == SIDE_FINAL_ROUND_NUMBER:
-            continue
-        record = (result.get("boss_head_to_heads") or {}).get(challenger) or {}
-        out[number] = bool(record.get("beats_boss"))
-    out[SIDE_FINAL_ROUND_NUMBER] = bool(final_won)
-    return out
+def crown_wins(gate_view: dict | str | None) -> dict[str, bool]:
+    """crown benchmark -> whether the challenger won it against the boss's stored scores (gates.crown_record outcome
+    "win"), from its stored gate view. Empty when no crown ran (week 1, no boss model, or the regression checks failed)."""
+    if isinstance(gate_view, str):  # update_side_final_gates passes json.dumps(...) to a JSONB column with a JSON codec
+        gate_view = json.loads(gate_view)
+    crown = (gate_view or {}).get("crown") or {}
+    return {name: row.get("outcome") == HeadToHeadOutcome.WIN.value for name, row in (crown.get("benchmarks") or {}).items()}
 
 
 def verdict_text(
@@ -147,11 +134,11 @@ def verdict_text(
     candidates: list[dict],
     absent: dict[str, str],
     payouts: list[tuple[int, str, float]],
-    head_to_heads: dict[int, bool] | None = None,
+    head_to_heads: dict[str, bool] | None = None,
 ) -> str:
-    """The public verdict: per crown benchmark its outcome and the finalist's difference from the boss, never a model's own
-    score."""
-    lines = [f"Final of {tournament_id}: the finalist against the boss's stored benchmark scores (the crown)."]
+    """The public verdict: per crown benchmark its outcome and the challenger's difference from the boss, never a model's
+    own score. head_to_heads: crown_wins of the challenger."""
+    lines = [f"Final of {tournament_id}: the code round's challenger against the boss's stored benchmark scores (the crown)."]
     if week_one:
         lines.append(f"Week 1: no champion yet, no crown. Winner: {winner}.")
     else:
@@ -176,48 +163,11 @@ def verdict_text(
     for hotkey, reason in sorted(absent.items()):
         lines.append(f"- {hotkey}: not compared ({reason})")
     if head_to_heads:
-        names = {SIDE_FINAL_ROUND_NUMBER: "final (crown)"}
-        won = ", ".join(f"{names.get(n, f'round {n}')} {'won' if head_to_heads[n] else 'not won'}" for n in sorted(head_to_heads))
-        lines.append(f"Challenger against the boss: {won}")
+        won = sum(head_to_heads.values())
+        lines.append(f"Crown benchmarks the challenger won against the boss: {won} of {len(head_to_heads)}")
     for place, hotkey, amount in payouts:
         lines.append(f"Place {place}: {hotkey}, {amount:.4f} of miner emissions (recorded, not paid yet)")
     return "\n".join(lines)
-
-
-async def _boss_participant(tournament_id: str, previous: dict | None, config: Config) -> TournamentParticipant:
-    db = config.psql_db
-    if previous is None:  # week 1: the text champion's script, a baseline only
-        boss = await get_base_contestant(db, TournamentType.TEXT, config)
-        if boss is None or not boss.training_repo:
-            raise RuntimeError(f"No text champion script to run as the baseline boss of {tournament_id}")
-        return boss
-    champion = await tournament_sql.get_tournament_participant(
-        previous["champion_tournament_id"], previous["champion_hotkey"], db
-    )
-    if champion is None or not champion.training_repo or not champion.training_commit_hash:
-        raise RuntimeError(f"No script of champion {previous['champion_hotkey']} to run as the boss of {tournament_id}")
-    return TournamentParticipant(
-        tournament_id="",
-        hotkey=BOSS_HOTKEY,
-        training_repo=champion.training_repo,
-        training_commit_hash=champion.training_commit_hash,
-        github_token=champion.github_token,
-    )
-
-
-async def ensure_boss_participant(tournament_id: str, previous: dict | None, config: Config) -> None:
-    """The boss's participant row (BOSS_HOTKEY), added once. The driver calls it before round 1: the boss plays rounds 1
-    and 2 as an entrant (not the final)."""
-    await _ensure_boss_participant(tournament_id, previous, config)
-
-
-async def _ensure_boss_participant(tournament_id: str, previous: dict | None, config: Config) -> None:
-    db = config.psql_db
-    if await tournament_sql.get_tournament_participant(tournament_id, BOSS_HOTKEY, db) is not None:
-        return
-    boss = await _boss_participant(tournament_id, previous, config)
-    await tournament_sql.add_tournament_participants([boss.model_copy(update={"tournament_id": tournament_id})], db)
-    logger.info(f"Side final {tournament_id}: boss runs {boss.training_repo} ({'baseline' if previous is None else 'champion'})")
 
 
 async def _final_task_id(tournament_id: str, config: Config) -> str | None:
@@ -303,11 +253,11 @@ def _regression_view(rule: dict) -> dict:
 async def _run_gates(
     tournament_id: str, challenger_repo: str, start_repo: str | None, boss_repo: str | None, config: Config
 ) -> tuple[bool, dict] | None:
-    """The finalist's checks, one step per call; None while a pass's gate evals still run.
+    """The challenger's checks, one step per call; None while a pass's gate evals still run.
 
     start_repo set: first the regression checks against it (no_regression_rule); a failure is the result. boss_repo set:
     then the crown against the boss reference (gates.crown_rule), which is the result. boss_repo None (no boss model: week 1,
-    or a champion without a final model): the finalist's crown benchmark vectors are evaluated and stored, and the result
+    or a champion without a final model): the challenger's crown benchmark vectors are evaluated and stored, and the result
     is a pass whatever that run shows (a benchmark that fails closed there is only recorded). The view holds "regression",
     "crown" and "stored" (each None when not run), never a model's own score."""
     from ops.tools.benchmarks.gates import no_regression_rule
@@ -329,7 +279,7 @@ async def _run_gates(
         return None
     if boss_repo is None:
         stored = {"benchmarks": run.benchmarks, "reason": run.closed_reason() or "every crown benchmark stored"}
-        reason = "no boss model: the finalist takes the title, its benchmark scores are stored as the boss's"
+        reason = "no boss model: the challenger takes the title, its benchmark scores are stored as the boss's"
         return True, {"passed": True, "reason": reason, "regression": regression, "crown": None, "stored": stored}
     verdict, results = gates.crown_rule(run)
     crown = gates.crown_record(verdict, results)
@@ -354,7 +304,8 @@ async def _conclude(
     else:
         winner, champion, champion_tid = None, previous["champion_hotkey"], previous["champion_tournament_id"]
     candidates = await side_sql.get_side_final_candidates(tournament_id, db)
-    head_to_heads = await challenger_head_to_heads(tournament_id, challenger, won and not week_one, config)
+    row = next((c for c in candidates if c["hotkey"] == challenger), None)
+    head_to_heads = {} if week_one or row is None else crown_wins(row.get("gates"))
     payouts = place_payouts(
         challenger,
         runner_up,
@@ -369,6 +320,10 @@ async def _conclude(
     return True
 
 
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
 async def run_final_step(
     tournament_id: str,
     finalists: list[str],
@@ -377,16 +332,16 @@ async def run_final_step(
     answers_urls: dict[str, str] | None = None,
 ) -> bool:
     """Advance the final by one step; True once the verdict is recorded. Idempotent: every step reads the database first.
-    finalists: the round 2 placings, best first ([winner, runner-up]); only the winner (the finalist) plays the final, from
+    finalists: round 2's advancers, best first (at most stages.FINAL_FIELD are played); each trains the code round from
     start_model_repo (None: the task's own model); the boss does not train. answers_urls: hotkey -> its cleaned code-stage
-    answers file, set on the final task when it is created."""
+    answers file, set on the final task when it is created. The challenger is the finalist that trained with the better
+    mean on the final split, the runner-up the other (a finalist whose training failed ranks after one that trained)."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         return True
-    placed = [hotkey for hotkey in dict.fromkeys(finalists) if hotkey != BOSS_HOTKEY]
+    placed = [hotkey for hotkey in dict.fromkeys(finalists) if hotkey != BOSS_HOTKEY][: stages.FINAL_FIELD]
     if not placed:
         raise ValueError(f"{tournament_id} has no finalist")
-    challenger, runner_up = placed[0], (placed[1] if len(placed) > 1 else None)
     previous = await side_sql.get_previous_side_champion(tournament_id, db)
     week_one = previous is None
 
@@ -396,42 +351,52 @@ async def run_final_step(
             await rounds.create_side_round_task(
                 tournament_id,
                 SIDE_FINAL_ROUND_NUMBER,
-                [challenger],
+                placed,
                 config,
                 start_model_repo=start_model_repo,
                 hours=SIDE_FINAL_HOURS,
-                answers_urls={h: url for h, url in (answers_urls or {}).items() if h == challenger},
+                answers_urls={h: url for h, url in (answers_urls or {}).items() if h in placed},
             )
         except rounds.SideRoundError as error:
             logger.error(f"Side final {tournament_id}: cannot create the final task: {error}")
         return False
 
     assigned = {node.hotkey for node in await task_sql.get_nodes_assigned_to_task(task_id, db)}
-    status = (await tournament_sql.get_training_status_for_task(task_id, db)).get(challenger)
-    if challenger in assigned and status not in (TrainingStatus.SUCCESS.value, TrainingStatus.FAILURE.value):
+    statuses = await tournament_sql.get_training_status_for_task(task_id, db)
+    done = (TrainingStatus.SUCCESS.value, TrainingStatus.FAILURE.value)
+    if any(hotkey in assigned and statuses.get(hotkey) not in done for hotkey in placed):
         return False
-    if challenger not in assigned or status != TrainingStatus.SUCCESS.value:
-        reason = "not on the final task" if challenger not in assigned else "its final training failed"
-        return await _conclude(tournament_id, challenger, runner_up, previous, False, {challenger: reason}, config)
+    trained = [h for h in placed if h in assigned and statuses.get(h) == TrainingStatus.SUCCESS.value]
+    absent = {
+        h: "not on the final task" if h not in assigned else "its final training failed" for h in placed if h not in trained
+    }
+    if not trained:
+        return await _conclude(tournament_id, placed[0], placed[1] if len(placed) > 1 else None, previous, False, absent, config)
 
     candidates = await side_sql.get_side_final_candidates(tournament_id, db)
-    if not any(c["hotkey"] == challenger for c in candidates):
+    missing = [h for h in trained if not any(c["hotkey"] == h for c in candidates)]
+    if missing:
         try:
-            if not await _evaluate_one(tournament_id, task_id, [challenger], config):
+            if not await _evaluate_one(tournament_id, task_id, trained, config):
                 return False
         except SideEvalError as error:
             logger.error(f"Side final {tournament_id}: final eval failed, will retry: {error}")
             return False
-        repo = _repo(await task_sql.get_expected_repo_name(UUID(task_id), challenger, db))
-        await side_sql.insert_side_final_candidates(tournament_id, [dict(hotkey=challenger, repo=repo)], db)
+        rows = [dict(hotkey=h, repo=_repo(await task_sql.get_expected_repo_name(UUID(task_id), h, db))) for h in missing]
+        await side_sql.insert_side_final_candidates(tournament_id, rows, db)
         candidates = await side_sql.get_side_final_candidates(tournament_id, db)
+
+    vectors = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    ranked = sorted(trained, key=lambda h: (-_mean(vectors.get(h) or []), h))
+    ranked += [h for h in placed if h not in trained]
+    challenger, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
 
     candidate = next(c for c in candidates if c["hotkey"] == challenger)
     if candidate["gates_passed"] is None:
         try:
             reference = await boss_reference_repo(previous, config)
             start_repo = None
-            if not week_one:  # week 1: the finalist takes the title, no regression check
+            if not week_one:  # week 1: the challenger takes the title, no regression check
                 start_repo = start_model_repo or (await task_sql.get_task(UUID(task_id), db)).model_id
             outcome = await _run_gates(tournament_id, candidate["repo"], start_repo, reference, config)
         except Exception as error:  # a benchmark run that cannot finish is retried, never a verdict
@@ -442,4 +407,4 @@ async def run_final_step(
         passed, gate_view = outcome
         await side_sql.update_side_final_gates(tournament_id, challenger, passed, gate_view, db)
         candidate = {**candidate, "gates_passed": passed}
-    return await _conclude(tournament_id, challenger, runner_up, previous, bool(candidate["gates_passed"]), {}, config)
+    return await _conclude(tournament_id, challenger, runner_up, previous, bool(candidate["gates_passed"]), absent, config)

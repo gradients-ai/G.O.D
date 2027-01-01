@@ -1,13 +1,16 @@
 """The stages of the Cascade tournament: the single description the driver, the pool, the task
 factory and the checks read (build plan C1, with the decisions of 2027-01-01).
 
-    round 1                IF      ('if')     cut 8 -> 4
-    round 2                maths   ('maths')  cut 4 -> 1
-    final (round 4)        code    ('code')   the finalist only, trained longer; then the crown
+    round            stage            field in          GPUs per entrant   hours   cut
+    round 1          IF      ('if')     every entrant     2 x H100           1       top 8 (R2_FIELD)
+    round 2          maths   ('maths')  R1's top 8        2 x H100           2       top 2 (FINAL_FIELD)
+    final (round 4)  code    ('code')   R2's top 2        4 x H100           4       the code winner, then the crown
 
-There is no round 3: the final keeps SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the final
-already use for the final task. The boss plays rounds 1 and 2 as an entrant; it does not train in the final, where the
-finalist meets its stored benchmark scores (the crown, final.py). Each miner submits once, before round 1: one
+(WanderingWeights, 2027-01-01.) Round 1 has no entrant cap: its players train in batches on the tournament GPUs. The Claude
+code review runs before round 2 on round 1's top 8 (driver), not before round 1. There is no round 3: the final keeps
+SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the final already use for the final task. The
+boss trains in no round; the code round's winner meets its stored benchmark scores (the crown, final.py). Each miner
+submits once, before round 1: one
 repo (script) and one answers file per stage. Each stage has its own hidden pool, drawn after the deadline with its own
 seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question set; a stage's pool holds the split its
 round tests on (r1, r2 or final), a spare split for the top-ups of an undecided cut and, for the IF and maths stages, the
@@ -73,6 +76,10 @@ DATASET_POOL_AUDIT_FILE_ENV = "SIDE_DATASET_POOL_AUDIT_FILE_{stage}"
 DATASET_POOL_AUDIT_SHA256_ENV = "SIDE_DATASET_POOL_AUDIT_SHA256_{stage}"
 
 ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the final
+# The field of each round after round 1 (WanderingWeights, 2027-01-01): round 1's top 8 play round 2 (reviewed first, a
+# caught one replaced by the next from round 1); round 2's top 2 play the code round (2 x 4 H100: one 8x box).
+R2_FIELD = 8
+FINAL_FIELD = 2
 TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
 GATE_QUESTIONS = 300  # bot default: each held-out gate split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
 
@@ -101,7 +108,7 @@ class StageSpec:
     question_id_key: str  # the key of the question id in a row's extra JSON
     dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
-    keep_after: int | None  # field left after the round's cut; None: the final (the finalist, then the crown)
+    keep_after: int | None  # field left after the round's cut; None: the final (the code round's winner, then the crown)
     # Regression gates against the round's start model (gates.no_regression_rule), WanderingWeights, 2027-01-01: R1
     # MMLU-Pro; R2 the held-out IF slice; the final the held-out IF slice and maths (AIME). Never the stage's own skill.
     gate_benchmarks: tuple[str, ...] = field(default=())
@@ -149,7 +156,7 @@ STAGES: dict[Stage, StageSpec] = {
         question_id_key=IF_QUESTION_ID_KEY_DEFAULT,
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
-        keep_after=4,
+        keep_after=R2_FIELD,
         gate_benchmarks=("mmlu_pro",),  # WanderingWeights, 2027-01-01: R1 checks MMLU-Pro does not regress
         # The IF set built by build_if_dataset.py (58,091 questions), in side/datasets/if/2027-01-01/.
         dataset_version="2027-01-01",
@@ -166,7 +173,7 @@ STAGES: dict[Stage, StageSpec] = {
         question_id_key="task_id",  # the Affine build's extra.task_id
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
-        keep_after=1,
+        keep_after=FINAL_FIELD,
         # WanderingWeights, 2027-01-01: R2 is gated on the R1 (IF) skill only, on the IF pool's held-out gate_r2 slice
         gate_benchmarks=("heldout:if",),
         # A frozen copy of the content service's Affine GRPO build 8 (train 8,627 rows with rollouts and SFT traces, test

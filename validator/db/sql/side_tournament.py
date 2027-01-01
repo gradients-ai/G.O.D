@@ -1062,7 +1062,8 @@ async def record_side_answers_copy_check(
     tournament_id: str, stage: str, results: dict[str, dict], holds: dict[str, str], psql_db: PSQLDB
 ) -> None:
     """Store a stage's copy check result per checked miner (hotkey -> JSON-able dict) and mark it run, in one transaction.
-    holds (hotkey -> reason) puts the entry on code_review = needs_review, only where the review passed it ('clean')."""
+    holds (hotkey -> reason) puts the entry on code_review = needs_review, only where it has no status yet (the cascade's
+    copy check runs before the code review) or the review passed it ('clean'): copy_stage.HOLDABLE."""
     stage = _stage(stage)
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -1082,7 +1083,7 @@ async def record_side_answers_copy_check(
                 await connection.execute(
                     f"""
                     UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET code_review = 'needs_review', code_review_reason = $3
-                    WHERE tournament_id = $1 AND hotkey = $2 AND code_review = 'clean'
+                    WHERE tournament_id = $1 AND hotkey = $2 AND (code_review IS NULL OR code_review = 'clean')
                     """,
                     tournament_id,
                     hotkey,

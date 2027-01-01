@@ -1,4 +1,8 @@
-"""Code review of every enrolled Cascade tournament entrant, before round 1.
+"""Code review of the Cascade tournament entrants that reach round 2, before round 2.
+
+WanderingWeights, 2027-01-01: only the cheap automatic checks (clean, the n-gram and embedding scans, the copy check) run on
+every entry before round 1. This review runs on round 1's top 8 (the driver passes their hotkeys): one it catches is
+replaced by the next from round 1, who is reviewed too, until 8 are clean or round 1's field is exhausted.
 
 Runs the same challenger code review as the main tournaments (validator.infrastructure.challenger_code_review, with the
 side_rules block of its config, which lets the script read the validator-placed answers file at ANSWERS_PATH and nothing
@@ -11,9 +15,12 @@ it play. A resolved or finished review is never run again.
 Cascade (build plan C10): every stage's answers file may come with its own commit of the repo (the stage's script,
 side_submission_answers.commit_hash; none: the entry's commit). review_side_stage reviews a stage's commit only when no
 review of the same miner covers that commit yet (the entry's review or another stage's); otherwise the stage takes that
-review's status. Every stage is reviewed before round 1 (everything is submitted up front); a stage's hold is resolved
-with `python -m ops.tools.tournament.code_review --side --round <n> agree|skip <tournament_id> <hotkey>`, which resolves
-every review of the same commit. stage_review_passed is the gate of a miner's stage (the driver, C3).
+review's status. Every stage of a reviewed miner is reviewed before round 2 (everything is submitted up front, so the IF
+stage it already played is reviewed too); a stage's hold is resolved with
+`python -m ops.tools.tournament.code_review --side --round <n> agree|skip <tournament_id> <hotkey>`, which resolves every
+review of the same commit. stage_review_passed is the gate of a miner's stage in round 2 and the final (the driver, C3).
+An entry an operator let play past a copy check hold (skip, before round 1) is reviewed like an unreviewed one: the skip
+keeps the copy check's reason and is no review of the code.
 
 Answers files (build waves W1-c): the reviewer also sees each cleaned answers file it covers, as a profile
 (answers_audit.profile_answers) at ./_answers/<stage>_profile.json: a cascade entry's review gets every stage file of the
@@ -70,10 +77,11 @@ Reviewer = Callable[..., Awaitable[IntegrityVerdict]]  # (participant, tournamen
 
 # --- Decision Q7 (open: WanderingWeights, build waves section 3 question 7) ---------------------------------------------
 # What each review outcome does to the miner. Proposed default, in force until the decision: every outcome that is not
-# clean HOLDS the miner for an operator (agree: out, skip: plays); nothing is rejected automatically; round 1 waits
-# Q7_REVIEW_HOLD_HOURS after the draw for the operator, then starts without the held miner; the Discord message names
-# the pattern and the evidence path. Set an outcome to REJECT to exclude the miner at once (stored as "accepted", the
-# operator's agree, with the reason prefixed AUTO_REJECTED). Change the policy here only.
+# clean HOLDS the miner for an operator (agree: out, skip: plays); nothing is rejected automatically; round 2 waits
+# Q7_REVIEW_HOLD_HOURS after round 1's evals for the operator, then starts without the held miner (replaced by the next
+# from round 1); the Discord message names the pattern and the evidence path. Set an outcome to REJECT to exclude the
+# miner at once (stored as "accepted", the operator's agree, with the reason prefixed AUTO_REJECTED). Change the policy
+# here only.
 # MINER-FACING: what a flag, a needs_review, a suspicious answers profile or a crashed review does to the miner; the
 # patterns the review flags are the side_rules of validator/infrastructure/challenger_code_review_config.json (D1-D9, W1-W6).
 HOLD, REJECT = "hold", "reject"
@@ -83,7 +91,7 @@ Q7_OUTCOMES = {
     "suspicious_profile": HOLD,  # the reviewer found nothing, but an answers file profile is suspicious
     "error": HOLD,  # the review crashed (clone refused, no API key, answers file unreadable, ...)
 }
-# Round 1 waits this long after the draw for an operator (driver.SIDE_REVIEW_HOLD_HOURS is set from it).
+# Round 2 waits this long after round 1's evals for an operator (driver.SIDE_REVIEW_HOLD_HOURS is set from it).
 Q7_REVIEW_HOLD_HOURS = 6.0
 AUTO_REJECTED = "auto-rejected (decision Q7): "
 _OUTCOME_STATUS = {
@@ -278,18 +286,20 @@ async def _notify(
     round_number: int | None = None,
     patterns: list[str] | None = None,
     evidence: list[str] | None = None,
+    when: str = "before round 2",
 ) -> None:
     """Tell an operator that a miner is held (or rejected, decision Q7). round_number: the round whose stage commit is held
-    (the operator's command names it); None: the entry's review (before round 1). patterns, evidence: what the review
-    named and where to look (Q7: the message names the pattern and the evidence path)."""
+    (the operator's command names it); None: the entry (its review before round 2, or a copy check hold before round 1:
+    when). patterns, evidence: what the review named and where to look (Q7: the message names the pattern and the evidence
+    path)."""
     if not discord_url:
         return
     command = "python -m ops.tools.tournament.code_review --side"
     if round_number is None:
-        held = "before round 1"
+        held = when
     else:
         stage = stages.stage_of_round(round_number).value
-        held = f"for {round_label(round_number)} ({stage} stage; checked before round 1)"
+        held = f"for {round_label(round_number)} ({stage} stage; checked before round 2)"
         command += f" --round {round_number}"
     action = "rejected" if status == "accepted" else "held"
     lines = [
@@ -320,16 +330,22 @@ async def review_side_submissions(
     psql_db: PSQLDB,
     discord_url: str | None = None,
     reviewer: Reviewer = review_challenger_code,
+    hotkeys: set[str] | frozenset[str] | None = None,
 ) -> SideReviewResult:
-    """Review every enrolled entrant whose review is not resolved yet. Returns where each miner stands."""
+    """Review every enrolled entrant whose review is not resolved yet; hotkeys given: only those (the driver: round 1's
+    top 8 and their replacements). Returns where each miner stands."""
     result = SideReviewResult()
     # The miner's GitHub token (private repos) is stored with its participant row at enrolment, as in the main tournaments.
     tokens = {p.hotkey: p.github_token for p in await get_tournament_participants(tournament_id, psql_db)}
     for submission in await get_side_submissions(tournament_id, psql_db):
         hotkey = submission["hotkey"]
+        if hotkeys is not None and hotkey not in hotkeys:
+            continue
         status = submission.get("code_review")
         reason = submission.get("code_review_reason") or ""
-        if status in ALLOWED:
+        # An operator's skip of a copy check hold (placed before round 1, before any review) is no review of the code.
+        skipped_copy_hold = status in ALLOWED and is_copy_check_hold(reason)
+        if status in ALLOWED and not skipped_copy_hold:
             result.allowed.append(hotkey)
             continue
         if status in EXCLUDED:
@@ -416,9 +432,10 @@ def _prior_review(entry: dict, rows: list[dict], stage: stages.Stage, commit: st
             return row["code_review"], f"same commit as the {row['stage']} stage: {row.get('code_review_reason') or ''}"
     if commit == entry.get("commit_hash") and entry.get("code_review") in REVIEWED:
         reason = entry.get("code_review_reason") or ""
-        if entry["code_review"] == "needs_review" and is_copy_check_hold(reason):
-            # A copy check hold only replaces a clean review, so the commit's review was clean; the entry stays held.
-            return "clean", "same commit as the entry, whose review was clean (the entry is held by the copy check)"
+        if is_copy_check_hold(reason):
+            # The copy check runs before round 1, before any code review: its hold (or an operator's skip of it) is no
+            # review of the commit, so the stage's commit is reviewed itself.
+            return None
         return entry["code_review"], f"same commit as the entry: {reason}"
     return None
 
@@ -434,10 +451,11 @@ async def review_side_stage(
     psql_db: PSQLDB,
     discord_url: str | None = None,
     reviewer: Reviewer = review_challenger_code,
+    hotkeys: set[str] | frozenset[str] | None = None,
 ) -> SideReviewResult:
-    """Review the stage's commit of every live cascade entrant whose stage file is not rejected, once per miner and
-    commit (see the module docstring). Returns where each miner's stage stands (allowed: stage_review_passed's review
-    half)."""
+    """Review the stage's commit of every live cascade entrant (hotkeys given: of those only) whose stage file is not
+    rejected, once per miner and commit (see the module docstring). Returns where each miner's stage stands (allowed:
+    stage_review_passed's review half)."""
     stage = stages.as_stage(stage)
     round_number = stages.spec(stage).round_number
     result = SideReviewResult()
@@ -448,6 +466,8 @@ async def review_side_stage(
         hotkey = row["hotkey"]
         entry = entries.get(hotkey)
         if row["stage"] != stage.value or entry is None or row.get("rejected_at"):
+            continue
+        if hotkeys is not None and hotkey not in hotkeys:
             continue
         commit = stage_commit(entry, row)
         status, reason = row.get("code_review"), row.get("code_review_reason") or ""
@@ -511,10 +531,12 @@ async def review_side_stages(
     psql_db: PSQLDB,
     discord_url: str | None = None,
     reviewer: Reviewer = review_challenger_code,
+    hotkeys: set[str] | frozenset[str] | None = None,
 ) -> dict[str, SideReviewResult]:
-    """Every stage's review, in cascade order, before round 1 (stage value -> its result)."""
+    """Every stage's review, in cascade order, before round 2 (stage value -> its result); hotkeys: as
+    review_side_stage."""
     return {
-        spec.stage.value: await review_side_stage(tournament_id, spec.stage, psql_db, discord_url, reviewer)
+        spec.stage.value: await review_side_stage(tournament_id, spec.stage, psql_db, discord_url, reviewer, hotkeys)
         for spec in stages.CASCADE
     }
 

@@ -8,9 +8,9 @@ training_start_point OWN_PREVIOUS_ROUND:
 - its test set is the round's pool split of its stage (r1, r2, final) and its train file drops every pool question of
   that stage (prep: round_test_set.side_round_split);
 - it has no model prep (lifecycle.tasks.task_needs_model_prep);
-- relay: every player, the boss included, starts from the same start model, start_model_repo (the previous round's
-  winner, or the round's start model carried forward; side_round_results). It is set on each player's task node
-  (task_nodes.starting_model_repo) when it is not the task's own model, and must be full weights (D10);
+- relay: every player starts from the same start model, start_model_repo (the previous round's winner, or the round's
+  start model carried forward; side_round_results). No boss plays a round (WanderingWeights, 2027-01-01). It is set on
+  each player's task node (task_nodes.starting_model_repo) when it is not the task's own model, and must be full weights (D10);
 - adapters are refused at evaluation (single_grpo_absolute: GrpoGenerationJob.require_full_weights).
 
 Order of writes: task, round row, players (node, expected repo, starting model), then the tournament task row last. Prep
@@ -49,9 +49,21 @@ from validator.tournament.models import generate_round_id
 
 logger = get_logger(__name__)
 
-SIDE_ROUND_HOURS = 2.0  # read at call time (the test harness patches it)
+# Training hours of each round the driver plays (WanderingWeights, 2027-01-01: R1 IF 1 h, R2 maths 2 h, each entrant on
+# 2 x H100, gpu_requirements); the final's is gpu_requirements.SIDE_FINAL_HOURS. Read at call time (round_hours); the test
+# harness may patch it to one number for every round.
+SIDE_ROUND_HOURS: dict[int, float] | float = {1: 1.0, 2: 2.0}
 SIDE_ROUND_NUMBERS = stages.CASCADE_ROUND_NUMBERS  # (1, 2, 4): the final is round SIDE_FINAL_ROUND_NUMBER, no round 3
 BASE_START_MODEL = AFFINE_GRPO_MODEL_ID  # round 1's start model: the task's own model
+
+
+def round_hours(round_number: int) -> float:
+    """A round's training hours: SIDE_ROUND_HOURS[round_number], or SIDE_ROUND_HOURS itself when it is one number."""
+    if isinstance(SIDE_ROUND_HOURS, (int, float)):
+        return float(SIDE_ROUND_HOURS)
+    if round_number not in SIDE_ROUND_HOURS:
+        raise SideRoundError(f"Side round {round_number} has no hours in SIDE_ROUND_HOURS; pass hours")
+    return SIDE_ROUND_HOURS[round_number]
 
 
 class SideRoundError(RuntimeError):
@@ -145,21 +157,22 @@ async def create_side_round_task(
     hours: float | None = None,
     answers_urls: dict[str, str] | None = None,
 ) -> SideRoundTask:
-    """Create round round_number's task of a side tournament for hotkeys (the players entering it, the boss included), or
-    raise SideRoundError.
+    """Create round round_number's task of a side tournament for hotkeys (the players entering it), or raise
+    SideRoundError.
 
     The stage is the round's (stages.stage_of_round). start_model_repo is the model every player starts from (the relay);
-    None or the task's own model means no per-player starting model. hours is read at call time: None is
-    SIDE_ROUND_HOURS, the final passes SIDE_FINAL_HOURS (which also puts it on 8xH100, gpu_requirements). The task's
+    None or the task's own model means no per-player starting model. hours is read at call time: None is the round's
+    round_hours (R1 1 h, R2 2 h: 2 x H100 per entrant), the final passes SIDE_FINAL_HOURS (which puts it on 4 x H100 per
+    entrant, gpu_requirements). The task's
     question set must be the pool's (side_pool.source_ref), and a set not configured yet raises SideRoundError.
     answers_urls (hotkey -> the player's cleaned answers file of the round's stage) is set on each player's node before
-    the task is registered, so no player trains without it; a player not in it trains on the plain train file (the boss,
-    or a stage file that was rejected)."""
+    the task is registered, so no player trains without it; a player not in it trains on the plain train file (a stage
+    left out, or a stage file that was rejected)."""
     psql_db = config.psql_db
     if round_number not in SIDE_ROUND_NUMBERS:
         raise SideRoundError(f"Side tournaments play rounds {SIDE_ROUND_NUMBERS}, not {round_number}")
     stage = stages.stage_of_round(round_number)
-    hours = SIDE_ROUND_HOURS if hours is None else hours
+    hours = round_hours(round_number) if hours is None else hours
     tournament = await tournament_sql.get_tournament(tournament_id, psql_db)
     if tournament is None or tournament.tournament_type != TournamentType.CASCADE:
         raise SideRoundError(f"{tournament_id} is not a Cascade tournament")

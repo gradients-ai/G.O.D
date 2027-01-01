@@ -26,9 +26,9 @@ ACCURACY_RULE = PairedTestRule(
     confidence=t_cst.BOSS_ROUND_BOOTSTRAP_CONFIDENCE,
     unit="pass_rate",
 )
-# The field kept after each cascade round (decisions of 2027-01-01, stages.StageSpec.keep_after): 4 after round 1 (IF), 1
-# after round 2 (maths: the challenger of the final; the runner-up is recorded as 2nd). The boss is not in the cut: it plays
-# every round as an entrant (driver). The final (code) has no cut.
+# The field kept after each cascade round (decisions of 2027-01-01, stages.StageSpec.keep_after): 8 after round 1 (IF; the
+# driver reviews them before round 2 and replaces a caught one by the next by mean), 2 after round 2 (maths: the two who
+# play the code round). No boss plays a round. The final (code) has no cut: the better of its two by mean is the challenger.
 ROUND_KEEP: dict[int, int] = {item.round_number: item.keep_after for item in stages.CASCADE if item.keep_after is not None}
 # The chance of a wrong cut, over every look of one round (looks: see look_confidence).
 CUT_FAMILY_ERROR = 1.0 - ACCURACY_RULE.confidence
@@ -136,7 +136,7 @@ def cut_round(vectors: dict[str, list[float]], keep: int, confidence: float, las
     return result(0, "undecided", lower_bound, tested=True)
 
 
-class FinalVerdict(BaseModel):  # also each round's head-to-head against the boss (driver.boss_head_to_heads)
+class FinalVerdict(BaseModel):
     passed: bool
     mean_gap: float  # challenger - boss
     lower_bound: float

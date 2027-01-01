@@ -8,11 +8,11 @@ result and tells an operator. A hold is the code review's own: the entry's code_
 (prefixed with the stage), so the miner is out of round 1 until `python -m ops.tools.tournament.code_review --side
 agree|skip` resolves it.
 
-Order with the code review: this runs AFTER review.review_side_submissions and review.review_side_stages. The review skips
-a miner whose status is already held, so a hold placed before it would keep that miner from ever being code reviewed (an
-operator's skip would then let it play unreviewed). After it, the hold only replaces a passing review ('clean'); a miner the
-review already holds keeps that status, and the copy result is recorded in copy_check next to it. Only the later commit is
-held in a pair, both on a tie.
+Order with the code review: this runs before round 1, before any code review (which runs after round 1 on its top 8).
+The hold is placed on an entry with no review status yet (or a clean one, for a tournament whose review ran first); an
+entry already held or resolved keeps its status, and the copy result is recorded in copy_check next to it. An operator's
+skip keeps the copy check's reason, so the code review still runs on that entry if it reaches round 1's top 8
+(review.review_side_submissions). Only the later commit is held in a pair, both on a tie.
 
 The "ran" marker is copy_checked_at on the stage's side_submission_answers rows, written in the same transaction as the
 holds (record_side_answers_copy_check).
@@ -31,6 +31,10 @@ from validator.side_tournament import stages
 
 
 logger = get_logger(__name__)
+
+# The entry statuses a copy check hold replaces: no review yet (the cascade: the review runs after round 1), or clean. The
+# same condition as record_side_answers_copy_check's UPDATE.
+HOLDABLE = frozenset({None, "clean"})
 
 ReadObject = Callable[[str], Awaitable[bytes]]
 
@@ -99,9 +103,10 @@ async def run_stage_copy_check(
     """One stage's copy check (cascade), before round 1. entries: the live side_submissions rows; stage_rows: the
     stage's side_submission_answers rows. Checks the miners whose entry is not excluded and whose stage file is cleaned
     and scanned and not rejected; stores the result on the stage rows and holds the flagged entries (only where the
-    review passed them). Returns the holds placed (hotkey -> reason), None when the stage's check already ran or there is
-    nobody to check. question_texts (question id -> text) keeps honest restatements of a question from matching.
-    load_rollout_chunks is read for maths only. Raises when answers or rollouts cannot be read (retried next cycle)."""
+    entry has no status yet or a clean one, HOLDABLE). Returns the holds placed (hotkey -> reason), None when the stage's
+    check already ran or there is nobody to check. question_texts (question id -> text) keeps honest restatements of a
+    question from matching. load_rollout_chunks is read for maths only. Raises when answers or rollouts cannot be read
+    (retried next cycle)."""
     stage = stages.as_stage(stage)
     cfg = copy_check.stage_copy_config(stage)
     if any(row.get("copy_checked_at") for row in stage_rows):
@@ -143,8 +148,7 @@ async def run_stage_copy_check(
     }
     await record_side_answers_copy_check(tournament_id, stage.value, results, holds, db)
 
-    applied = {h: r for h, r in holds.items() if status.get(h) == "clean"}
-    round_number = stages.spec(stage).round_number
+    applied = {h: r for h, r in holds.items() if status.get(h) in HOLDABLE}
     for hotkey, reason in holds.items():
         if hotkey in applied:
             logger.warning(f"Side tournament {tournament_id}: {hotkey} is held by the {stage.value} copy check: {reason}")
@@ -155,12 +159,12 @@ async def run_stage_copy_check(
                 f"{stage.value}: {reason}",
                 discord_url,
                 f"Side tournament copy check ({stage.value} answers)",
-                round_number=round_number,
+                when="before round 1",  # the entry is held: the command without --round resolves it
             )
         else:
             logger.warning(
-                f"Side tournament {tournament_id}: the {stage.value} copy check flagged {hotkey} ({reason}) but its review "
-                f"is {status.get(hotkey)}; the status is kept, the flag is in copy_check"
+                f"Side tournament {tournament_id}: the {stage.value} copy check flagged {hotkey} ({reason}) but it is "
+                f"already {status.get(hotkey)}; the status is kept, the flag is in copy_check"
             )
     logger.info(f"Side tournament {tournament_id}: {stage.value} copy check done, {len(pairs)} pair flags, {len(holds)} held")
     return applied

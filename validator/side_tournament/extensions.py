@@ -1,10 +1,10 @@
-"""The cut of a side tournament cascade round (R1 keeps 4, R2 1: advance.ROUND_KEEP) and the extra questions an undecided
+"""The cut of a side tournament cascade round (R1 keeps 8, R2 2: advance.ROUND_KEEP) and the extra questions an undecided
 cut adds (D3, WanderingWeights 26 Dec).
 
 Stages: every pool read here is the round's stage pool only (stages.stage_of_round): the IF, maths and code question sets
-have their own ids, so one stage's questions are never another's reserve or "used" set. The boss plays every round but is
-not in the cut (ignore_hotkeys): it is still evaluated on every extension, so its head-to-heads and the round's winner
-ranking (combined_round_vectors) cover the same questions as the cut.
+have their own ids, so one stage's questions are never another's reserve or "used" set. No boss plays a round; a caller
+may still keep models out of the cut (ignore_hotkeys): they are evaluated on every extension, so the round's ranking
+(combined_round_vectors) covers the same questions as the cut.
 
 After a round's evals land, round_cut looks at the cut (advance.cut_round) on every question the round has been tested on
 so far. When the paired test does not separate the last kept miner from the first dropped one, the same round's trained
@@ -205,7 +205,7 @@ async def round_cut(
     """The round's cut once it is settled, or None while an extension is being planned or evaluated (call again).
 
     Call after the round's own evals are stored. The field is every miner with a vector on the round's test set except
-    ignore_hotkeys (the boss: evaluated on each extension like the field, never cut); each extension must hold a vector of
+    ignore_hotkeys (evaluated on each extension like the field, never cut); each extension must hold a vector of
     every evaluated model before the next look (a model whose extension eval keeps failing holds the round). An empty field
     gives a result with nobody advanced."""
     db = config.psql_db
@@ -226,7 +226,7 @@ async def round_cut(
     confidence = advance.look_confidence(looks_allowed)
 
     field = sorted(base)
-    to_evaluate = sorted(evaluated)  # the field and the ignored models that played (the boss)
+    to_evaluate = sorted(evaluated)  # the field and the ignored models that played
     vectors = {hotkey: list(base[hotkey]) for hotkey in field}
     plans = await _extension_plans(tournament_id, round_number, db)
     for key, plan in plans:

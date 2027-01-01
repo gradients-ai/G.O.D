@@ -19,10 +19,11 @@ TOURNAMENT_GPU_THRESHOLD_FOR_8X_H100 = 40.0
 TOURNAMENT_DPO_GPU_MULTIPLIER = 3
 TOURNAMENT_GRPO_GPU_MULTIPLIER = 2
 TOURNAMENT_KL_GPU_MULTIPLIER = 2
-# The affine answers side tournament's final task (validator/side_tournament/final.py): 4 h on 8xH100, for the boss and every
-# finalist. A side round task (2 h) stays on 2xH100; the hours tell them apart as the task carries nothing else.
-SIDE_FINAL_HOURS = 4.0  # D4/D6 default, waits on WanderingWeights
-SIDE_FINAL_GPU_REQUIREMENT = GpuRequirement.H100_8X
+# The Cascade tournament's GPUs per entrant (WanderingWeights, 2027-01-01; everything fits one 8x H100 box): round 1 (IF, 1 h)
+# and round 2 (maths, 2 h) on 2xH100 (the Affine GRPO pin below), the code round (validator/side_tournament/final.py, its top
+# 2) on 4xH100 ("absolute max is 4x"). The hours tell them apart, as the task carries nothing else.
+SIDE_FINAL_HOURS = 4.0  # placeholder (WanderingWeights, 2027-01-01)
+SIDE_FINAL_GPU_REQUIREMENT = GpuRequirement.H100_4X
 
 
 def is_side_final_task(
