@@ -45,7 +45,11 @@ class WordTokenizer:
 
 def _rows(n: int, outputs: list[str]) -> list[dict]:
     return [
-        {"instruction": f"Is text {i} a refund request?\nAnswer yes or no.", "input": f"text {i}\nAnswer:", "output": outputs[i % len(outputs)]}
+        {
+            "instruction": f"Is text {i} a refund request?\nAnswer yes or no.",
+            "input": f"text {i}\nAnswer:",
+            "output": outputs[i % len(outputs)],
+        }
         for i in range(n)
     ]
 
