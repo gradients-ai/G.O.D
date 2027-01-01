@@ -50,6 +50,34 @@ A_REPO = f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{A[:8]}"
 CROWNED_MODEL = "org/c-crowned-final"
 
 
+@pytest.fixture(autouse=True)
+def _crown_on_the_eval_path(monkeypatch):
+    """These tests drive gates.run_round_gates; the Lium runner has its own tests (test_lium.py)."""
+    from ops.tools.benchmarks import constants as bcst
+
+    monkeypatch.setattr(bcst, "CROWN_RUNNER", "runpod")
+
+
+async def test_the_crown_waits_for_the_lium_runner(monkeypatch):
+    from ops.tools.benchmarks import constants as bcst
+    from validator.side_tournament import lium
+
+    calls = []
+
+    async def step(*args, **kwargs):
+        calls.append(args)
+        return False
+
+    async def gates_run(*args, **kwargs):
+        raise AssertionError("the gates run before the Lium vectors are stored")
+
+    monkeypatch.setattr(bcst, "CROWN_RUNNER", "lium")
+    monkeypatch.setattr(lium, "crown_benchmarks_step", step)
+    monkeypatch.setattr(final.gates, "run_round_gates", gates_run)
+    assert await final._benchmark_scores(TID, "challenger", "boss", SimpleNamespace()) is None
+    assert calls[0][2:4] == ("challenger", "boss")
+
+
 def _vec(rate: float, seed: int) -> list[float]:
     rng = random.Random(seed)
     return [1.0 if rng.random() < rate else 0.0 for _ in range(N)]

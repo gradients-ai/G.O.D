@@ -1,0 +1,335 @@
+"""The Cascade crown on Lium (validator/side_tournament/lium.py) and the public runner (ops/tools/benchmarks/cascade_runner.py).
+
+HTTP is mocked (httpx.MockTransport), the node is a fake box, the bucket and DB are in memory.
+- The cap: a node over CASCADE_LIUM_MAX_USD is never rented; no key or cap: the final parks (awaiting_benchmarks).
+- The node is deleted when done, on failure and on timeout.
+- The runner hashes the weights before generating. Samples: 16 for AIME, BeyondAIME, LCB; 4 for IFEval, MMLU-Pro.
+- A slice that disagrees with Runpod holds the result; a parked final resumes from a results file in the bucket.
+"""
+
+import asyncio
+import hashlib
+import json
+import random
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from core.models.grpo_eval_models import GrpoGenerationSettings
+from ops.tools.benchmarks import cascade_runner as runner
+from ops.tools.benchmarks import constants as bcst
+from ops.tools.benchmarks.tb2_box import BoxResult
+from validator.side_tournament import lium
+
+
+def _settings() -> GrpoGenerationSettings:
+    return GrpoGenerationSettings(
+        samples_per_prompt=1,
+        temperature=0.7,
+        top_p=0.9,
+        top_k=-1,
+        max_new_tokens=16,
+        enable_thinking=False,
+        skip_special_tokens=True,
+        seed_rule="x",
+    )
+
+
+def _job(files=None) -> runner.CrownJob:
+    return runner.CrownJob(
+        tournament_id="t1",
+        original_model="org/base",
+        settings=_settings(),
+        generation_timeout_s=60,
+        models=[
+            runner.JobModel(
+                label="org/fin",
+                repo="org/fin",
+                revision="r1",
+                files=files or {"config.json": runner.FileHash(sha256="0" * 64)},
+                benchmarks=["maths"],
+            )
+        ],
+        benchmarks=[runner.JobBenchmark(name="maths", seed_key="s", samples_per_item=16, question_ids=["a"], prompts=["p"])],
+    )
+
+
+def _executor(id_, price, tier="secure", name="4xH100", count=4):
+    return {"id": id_, "machine_name": name, "gpu_count": count, "price_per_gpu": price, "tier": tier}
+
+
+def _client(executors, calls):
+    running = {"id": "pod1", "status": "RUNNING", "ssh_connect_cmd": "ssh root@h -p 2200"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        path = request.url.path
+        if path.endswith("/executors") and request.method == "GET":
+            return httpx.Response(200, json=executors)
+        if path.endswith("/executors/default-docker-image"):
+            return httpx.Response(200, json=[{"docker_image": "pytorch/x", "docker_image_tag": "1"}])
+        if path.endswith("/templates"):
+            return httpx.Response(200, json=[{"id": "tpl", "docker_image": "pytorch/x", "docker_image_tag": "1"}])
+        if path.endswith("/rent"):
+            return httpx.Response(200, json={"id": "pod1"})
+        if path.endswith("/pods") and request.method == "GET":
+            return httpx.Response(200, json=[running])
+        return httpx.Response(200, json={})
+
+    return lium.LiumClient("k", transport=httpx.MockTransport(handler))
+
+
+class FakeBox:
+    def __init__(self, results: dict, fail: bool = False, hang: bool = False):
+        self.results, self.fail, self.hang, self.scripts = results, fail, hang, []
+
+    async def run(self, script, timeout_s=0, env=None):
+        self.scripts.append(script)
+        if self.hang and "cascade_runner" in script:
+            await asyncio.sleep(3600)
+        if "2>/dev/null" in script and "FAILED" in script:
+            return BoxResult(0, "boom" if self.fail else "", "")
+        if "DONE" in script:
+            return BoxResult(0, json.dumps(self.results), "")
+        return BoxResult(0, "", "")
+
+    async def put_text(self, path, text):
+        self.scripts.append(f"put {path}")
+
+
+def _cfg(tmp_path) -> lium.LiumConfig:
+    (tmp_path / "key.pub").write_text("ssh-ed25519 AAA")
+    return lium.LiumConfig("k", 50.0, str(tmp_path / "key"))
+
+
+def test_sample_counts_are_the_agreed_ones():
+    assert bcst.CROWN_SAMPLES_PER_ITEM == {"maths": 16, "beyond_aime": 16, "lcb": 16, "ifeval": 4, "mmlu_pro": 4}
+
+
+def test_config_needs_key_cap_and_ssh_key(tmp_path):
+    (tmp_path / "key").write_text("x")
+    (tmp_path / "key.pub").write_text("y")
+    env = {"LIUM_API_KEY": "k", "CASCADE_LIUM_MAX_USD": "40", "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    assert lium.lium_config(env).max_usd == 40
+    assert lium.lium_config({**env, "LIUM_API_KEY": ""}) is None
+    assert lium.lium_config({**env, "CASCADE_LIUM_MAX_USD": ""}) is None
+    assert lium.lium_config({**env, "CASCADE_LIUM_MAX_USD": "-3"}) is None
+    assert lium.lium_config({**env, "CASCADE_LIUM_SSH_KEY": "/nope"}) is None
+
+
+async def test_rent_picks_cheapest_secure_within_cap():
+    calls = []
+    client = _client([_executor("dear", 3.0), _executor("cheap", 1.0), _executor("community", 0.1, tier="community")], calls)
+    node, pod = await lium.rent_within_cap(client, 1000.0, "n", "pub", 1)
+    assert (node.id, pod) == ("cheap", "pod1")
+    assert ("POST", "/api/executors/cheap/rent") in calls
+
+
+async def test_rent_refused_over_cap_and_nothing_rented():
+    calls = []
+    client = _client([_executor("dear", 3.0)], calls)
+    with pytest.raises(lium.SpendCapExceeded):
+        await lium.rent_within_cap(client, 5.0, "n", "pub", 2)
+    assert not [c for c in calls if c[0] == "POST"]
+
+
+async def test_rent_with_no_node_fails():
+    with pytest.raises(lium.LiumError):
+        await lium.rent_within_cap(_client([], []), 5.0, "n", "pub", 1)
+
+
+async def test_node_deleted_after_a_good_run(tmp_path):
+    calls = []
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    client = _client([_executor("e", 1.0)], calls)
+    got = await lium.run_job_on_lium(job, _cfg(tmp_path), client, lambda *a: FakeBox(results), timeout_s=3600, poll_s=0)
+    assert got == results
+    assert ("DELETE", "/api/pods/pod1") in calls
+
+
+async def test_node_deleted_when_the_runner_fails(tmp_path):
+    calls = []
+    client = _client([_executor("e", 1.0)], calls)
+    with pytest.raises(lium.LiumError):
+        await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}, fail=True), timeout_s=3600, poll_s=0)
+    assert ("DELETE", "/api/pods/pod1") in calls
+
+
+async def test_node_deleted_on_timeout(tmp_path):
+    calls = []
+    client = _client([_executor("e", 1.0)], calls)
+    with pytest.raises(lium.LiumError, match="did not finish"):
+        await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}, hang=True), timeout_s=0.3, poll_s=0)
+    assert ("DELETE", "/api/pods/pod1") in calls
+
+
+async def test_nothing_deleted_when_nothing_was_rented(tmp_path):
+    calls = []
+    client = _client([_executor("dear", 99.0)], calls)
+    with pytest.raises(lium.SpendCapExceeded):
+        await lium.run_job_on_lium(_job(), _cfg(tmp_path), client, lambda *a: FakeBox({}), timeout_s=3600, poll_s=0)
+    assert not [c for c in calls if c[0] == "DELETE"]
+
+
+def test_parse_results_checks_the_job():
+    job = _job()
+    good = json.dumps({"job_sha256": runner.job_sha256(job), "generations": {}})
+    assert lium.parse_results(good, job)["generations"] == {}
+    for bad in ("nope", json.dumps({"job_sha256": "x", "generations": {}}), json.dumps({"job_sha256": runner.job_sha256(job)})):
+        with pytest.raises(lium.CrownResultsError):
+            lium.parse_results(bad, job)
+
+
+def test_slice_check_holds_on_disagreement():
+    rng = random.Random(1)
+    box = {"maths": [1.0] * 12 + [float(rng.random() < 0.9) for _ in range(12)]}
+    assert lium.slice_agrees(box, {"maths": list(box["maths"])})[0]
+    assert not lium.slice_agrees(box, {"maths": [0.0] * 24})[0]
+    assert not lium.slice_agrees(box, {})[0]
+    assert len(lium.draw_slice([str(i) for i in range(100)], 24)) == 24
+
+
+# --- the step: park, resume, hold ----------------------------------------------------------------------------------------
+
+
+class Bucket:
+    def __init__(self):
+        self.files = {}
+
+    async def write_text(self, path, text):
+        self.files[path] = text
+
+    async def read_text(self, path):
+        return self.files.get(path)
+
+
+@pytest.fixture
+def step_env(monkeypatch):
+    job = _job()
+    bucket, statuses, finished, runs = Bucket(), {}, [], []
+    bench = SimpleNamespace(name="maths")
+
+    async def prepare(*args):
+        return "org/fin", [bench], job
+
+    async def status(t, r, label, db):
+        return statuses.get(label)
+
+    async def set_status(t, r, label, details, db):
+        statuses[label] = details
+
+    async def all_stored(*args):
+        return False
+
+    async def finish(t, r, j, results, benches, st, config, grader=None):
+        finished.append(results)
+        return True
+
+    async def run_on_lium(j, cfg):
+        runs.append(cfg)
+        raise lium.LiumError("no node")
+
+    monkeypatch.setattr(lium, "BUCKET", bucket)
+    monkeypatch.setattr(lium, "_prepare", prepare)
+    monkeypatch.setattr(lium, "_status", status)
+    monkeypatch.setattr(lium, "_set_status", set_status)
+    monkeypatch.setattr(lium, "_all_stored", all_stored)
+    monkeypatch.setattr(lium, "_finish", finish)
+    monkeypatch.setattr(lium, "RUN_ON_LIUM", run_on_lium)
+    monkeypatch.setattr(lium, "_FAILED_RUNS", {})
+    return SimpleNamespace(job=job, bucket=bucket, statuses=statuses, finished=finished, runs=runs)
+
+
+CONFIG = SimpleNamespace(psql_db=None)
+
+
+async def test_no_key_parks_the_final_and_resumes_from_the_bucket(step_env):
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    assert await lium.crown_benchmarks_step(*args, environ={}) is False
+    assert step_env.statuses["org/fin"]["status"] == lium.AWAITING_BENCHMARKS
+    assert not step_env.runs
+    prefix = lium.bucket_prefix("t1", "org/fin")
+    assert prefix + lium.JOB_OBJECT in step_env.bucket.files
+    assert await lium.crown_benchmarks_step(*args, environ={}) is False  # no results file yet
+    results = {"job_sha256": runner.job_sha256(step_env.job), "generations": {}}
+    step_env.bucket.files[prefix + lium.RESULTS_FILE] = json.dumps(results)
+    assert await lium.crown_benchmarks_step(*args, environ={}) is True
+    assert step_env.finished == [results]
+
+
+async def test_a_wrong_results_file_does_not_resume(step_env):
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    await lium.crown_benchmarks_step(*args, environ={})
+    path = lium.bucket_prefix("t1", "org/fin") + lium.RESULTS_FILE
+    step_env.bucket.files[path] = json.dumps({"job_sha256": "other", "generations": {}})
+    assert await lium.crown_benchmarks_step(*args, environ={}) is False
+    assert not step_env.finished
+
+
+async def test_failed_rentals_park_after_the_attempts(step_env, tmp_path):
+    (tmp_path / "key").write_text("x")
+    (tmp_path / "key.pub").write_text("y")
+    env = {"LIUM_API_KEY": "k", "CASCADE_LIUM_MAX_USD": "40", "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    for _ in range(lium.LIUM_ATTEMPTS):
+        assert await lium.crown_benchmarks_step(*args, environ=env) is False
+    assert len(step_env.runs) == lium.LIUM_ATTEMPTS
+    assert "org/fin" not in step_env.statuses
+    assert await lium.crown_benchmarks_step(*args, environ=env) is False
+    assert step_env.statuses["org/fin"]["status"] == lium.AWAITING_BENCHMARKS
+
+
+async def test_held_stays_held(step_env):
+    step_env.statuses["org/fin"] = {"status": lium.BENCHMARKS_HELD, "job_sha256": runner.job_sha256(step_env.job)}
+    assert await lium.crown_benchmarks_step("t1", 3, "org/fin", "org/base", ["maths"], CONFIG, environ={}) is False
+    assert not step_env.bucket.files
+
+
+# --- the public runner ---------------------------------------------------------------------------------------------------
+
+
+def test_runner_has_no_secrets_and_no_validator_credentials():
+    text = Path(runner.__file__).read_text()
+    for forbidden in ("LIUM_API_KEY", "S3_", "POSTGRES", "WANDB", "RUNPOD", "minio", "psql"):
+        assert forbidden not in text
+
+
+def test_verify_weights(tmp_path):
+    (tmp_path / "w.safetensors").write_bytes(b"weights")
+    (tmp_path / "config.json").write_text("{}")
+    good = {
+        "w.safetensors": runner.FileHash(sha256=hashlib.sha256(b"weights").hexdigest(), size=7),
+        "config.json": runner.FileHash(git_sha1=runner.git_blob_sha1(tmp_path / "config.json")),
+    }
+    assert set(runner.verify_weights(tmp_path, good)) == set(good)
+    (tmp_path / "w.safetensors").write_bytes(b"tampered")
+    with pytest.raises(runner.WeightsMismatch):
+        runner.verify_weights(tmp_path, good)
+    with pytest.raises(runner.WeightsMismatch):
+        runner.verify_weights(tmp_path, {"missing": runner.FileHash(sha256="0" * 64)})
+    with pytest.raises(runner.WeightsMismatch):
+        runner.verify_weights(tmp_path, {})
+
+
+def test_runner_refuses_bad_weights_before_generating(tmp_path):
+    def download(model, model_dir, token):
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.json").write_text("tampered")
+
+    def generate(*args):
+        raise AssertionError("generated from unverified weights")
+
+    with pytest.raises(runner.WeightsMismatch):
+        runner.run_job(
+            _job(),
+            tmp_path / "out",
+            tmp_path / "work",
+            generate=generate,
+            download=download,
+            tokenizer_loader=lambda *a: SimpleNamespace(chat_template=None, encode=lambda text, **kw: [1, 2]),
+            stop_tokens=lambda *a: [],
+        )
+    assert not (tmp_path / "out" / runner.RESULTS_FILE).exists()
