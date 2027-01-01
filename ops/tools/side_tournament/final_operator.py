@@ -21,7 +21,8 @@ lists (a node that failed for a reason not its own may be rented again); a node 
 again for that job, and a held crown run's results file is moved aside (held-<time>-results.json) so only fresh results
 are checked.
 shards: the tournament's running Runpod/Basilica shard rows (final.shard_rows), each marked stale when no live deployment
-backs it (its provider listed and the deployment not there, or no deployment id and not updated for 2 h).
+backs it (its provider listed, the deployment not there and the row not updated for 4 min, or no deployment id and not
+updated for 2 h). After deleting a stuck deployment wait a few minutes: a step still polling the shard re-launches it.
 release-shards: drop the stale rows only (final.release_stale_shard_rows): their GPUs stop counting against the eval cap
 and the final runs those shards again. A row with a live deployment is never touched: delete the deployment first if it
 is stuck. A row on a provider that cannot be listed (Basilica or dstack settings missing here) is never stale.

@@ -925,7 +925,9 @@ async def test_an_operator_can_neither_conclude_nor_fail_while_a_benchmark_run_i
 
 async def test_an_operator_lists_and_drops_only_the_shard_rows_no_live_deployment_backs(monkeypatch):
     """A running shard row nothing polls holds its GPUs and blocks conclude/fail/retry: release-shards drops it, but only
-    when its deployment is provably gone (or it never got one and is old); a live or unlisted deployment's row stays."""
+    when its deployment is provably gone and the row is older than the ghost grace (or it never got one and is old); a
+    live or unlisted deployment's row stays, and so does a fresh row whose deployment is not listed: a job between
+    attempts (or just stamping its id before creating the deployment) still owns it."""
     import datetime
 
     from ops.tools.side_tournament import final_operator
@@ -936,12 +938,15 @@ async def test_an_operator_lists_and_drops_only_the_shard_rows_no_live_deploymen
     config = world.install(monkeypatch)
     now = datetime.datetime.now(datetime.timezone.utc)
     gone, live = encode_runpod_deployment_id("gone"), encode_runpod_deployment_id("live")
+    between = encode_runpod_deployment_id("between-attempts")
+    old = now - datetime.timedelta(minutes=10)
     world.running_shards = [
-        {"round_number": 4, "hotkey": A, "shard": 0, "deployment_id": gone, "updated_at": now},
+        {"round_number": 4, "hotkey": A, "shard": 0, "deployment_id": gone, "updated_at": old},
         {"round_number": 4, "hotkey": A, "shard": 1, "deployment_id": live, "updated_at": now},
         {"round_number": 4, "hotkey": B, "shard": 0, "deployment_id": "basilica-x", "updated_at": now},  # not listed
         {"round_number": 4, "hotkey": B, "shard": 1, "deployment_id": None, "updated_at": now - datetime.timedelta(hours=3)},
         {"round_number": 4, "hotkey": B, "shard": 2, "deployment_id": None, "updated_at": now},  # launching
+        {"round_number": 4, "hotkey": B, "shard": 3, "deployment_id": between, "updated_at": now - datetime.timedelta(seconds=9)},
     ]
     listing = reconcile.LiveListing([reconcile.LiveDeployment(live, now)], {live}, False, True)
     dropped_calls = []
@@ -971,12 +976,13 @@ async def test_an_operator_lists_and_drops_only_the_shard_rows_no_live_deploymen
         (B, 0, False),
         (B, 1, True),
         (B, 2, False),
+        (B, 3, False),
     ]
     assert json.loads(await final_operator.run("shards", TID, "", config.psql_db))[0]["stale"] is True
     out = await final_operator.run("release-shards", TID, "", config.psql_db)
     assert out.startswith("2 stale running shard rows dropped")
     assert dropped_calls == [(A, 0, gone), (B, 1, None)]
-    assert [(r["hotkey"], r["shard"]) for r in world.running_shards] == [(A, 1), (B, 0), (B, 2)]
+    assert [(r["hotkey"], r["shard"]) for r in world.running_shards] == [(A, 1), (B, 0), (B, 2), (B, 3)]
 
 
 @pytest.mark.parametrize("previous", [PREVIOUS, None], ids=["week-2", "week-1"])

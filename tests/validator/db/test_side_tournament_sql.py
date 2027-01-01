@@ -173,6 +173,35 @@ async def test_unknown_stages_are_refused_before_the_database():
         await side_tournament.insert_side_submission("t", "hk", "repo", "c", None, None, stage_answers={})
 
 
+async def test_stamping_a_deployment_on_a_dropped_shard_row_raises_before_anything_is_created():
+    """An operator's release-shards dropped the row while a job was between attempts: its next attempt must fail at the
+    stamp (which runs before the pod is created), not create a pod no row backs."""
+
+    class Connection:
+        def __init__(self, status):
+            self.status = status
+
+        async def execute(self, *args):
+            return self.status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class Db:
+        def __init__(self, status):
+            self.status = status
+
+        async def connection(self):
+            return Connection(self.status)
+
+    await side_tournament.set_side_eval_shard_deployment("t", 4, "hk", 0, "runpod-x", Db("UPDATE 1"))
+    with pytest.raises(side_tournament.SideEvalShardRowGone):
+        await side_tournament.set_side_eval_shard_deployment("t", 4, "hk", 0, "runpod-x", Db("UPDATE 0"))
+
+
 # Round trip on a throwaway local Postgres (skipped when its binaries are missing).
 import shutil  # noqa: E402
 from uuid import uuid4  # noqa: E402
@@ -506,3 +535,28 @@ async def test_an_operator_retry_clears_the_failed_nodes_of_lium_rentals_and_kee
     assert await side_tournament.clear_side_lium_failed_executors(db) == 1
     assert await side_tournament.get_side_lium_rental("a", db) == {"failed_executors": [], "held_executors": ["h1"]}
     assert await side_tournament.get_side_lium_rental("c", db) == {"pod_id": "q"}
+
+
+async def test_a_stale_shard_row_is_dropped_only_while_it_still_runs_on_the_same_deployment(connection: asyncpg.Connection):
+    db = _Db(connection)
+    await connection.execute("DELETE FROM side_eval_shards")
+    for shard, deployment_id in ((0, "runpod-old"), (1, None), (2, "runpod-new")):
+        await connection.execute(
+            "INSERT INTO side_eval_shards (tournament_id, round_number, hotkey, shard, status, deployment_id, revision, set_hash)"
+            " VALUES ('side_1', 4, 'hk', $1, 'running', $2, 'r', 's')",
+            shard,
+            deployment_id,
+        )
+    assert await side_tournament.drop_stale_side_eval_shard("side_1", 4, "hk", 0, "runpod-other", db) is False
+    assert await side_tournament.drop_stale_side_eval_shard("side_1", 4, "hk", 0, None, db) is False
+    assert await side_tournament.drop_stale_side_eval_shard("side_1", 4, "hk", 0, "runpod-old", db) is True
+    assert await side_tournament.drop_stale_side_eval_shard("side_1", 4, "hk", 1, "runpod-old", db) is False
+    assert await side_tournament.drop_stale_side_eval_shard("side_1", 4, "hk", 1, None, db) is True
+    # Listed as stale on runpod-old, re-launched meanwhile under runpod-new: kept.
+    assert await side_tournament.drop_stale_side_eval_shard("side_1", 4, "hk", 2, "runpod-old", db) is False
+    assert [row["shard"] for row in await connection.fetch("SELECT shard FROM side_eval_shards")] == [2]
+    # A job whose row was dropped cannot stamp a new deployment on it: it fails before creating the deployment.
+    with pytest.raises(side_tournament.SideEvalShardRowGone):
+        await side_tournament.set_side_eval_shard_deployment("side_1", 4, "hk", 0, "runpod-attempt-2", db)
+    await side_tournament.set_side_eval_shard_deployment("side_1", 4, "hk", 2, "runpod-attempt-2", db)
+    assert await connection.fetchval("SELECT deployment_id FROM side_eval_shards WHERE shard = 2") == "runpod-attempt-2"

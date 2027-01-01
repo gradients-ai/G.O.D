@@ -620,8 +620,10 @@ async def live_benchmark_runs(tournament_id: str, db) -> list[str]:
 async def shard_rows(tournament_id: str, db, listing=None) -> list[dict]:
     """The tournament's running shard rows (side_eval_shards), each with stale: True when no live deployment backs it, so
     no job can finish it (final_operator release-shards may drop it). Stale: its deployment id is not in a fresh listing
-    of its provider (Runpod or Basilica), or it has no deployment id and was not updated for EVAL_ORPHAN_GRACE_SECONDS
-    (a launch that died before its deployment was stamped). A row on a provider that could not be listed is never stale.
+    of its provider (Runpod or Basilica) and the row was not updated for EVAL_GHOST_GRACE_SECONDS (the id is stamped
+    before the deployment is created, and a job between attempts still carries its last id for a while), or it has no
+    deployment id and was not updated for EVAL_ORPHAN_GRACE_SECONDS (a launch that died before its deployment was
+    stamped). A row on a provider that could not be listed is never stale.
     listing: reconcile.list_live_eval_deployments() (tests pass their own)."""
     from validator.evaluation import reconcile
     from validator.evaluation.runpod import is_runpod_deployment_id
@@ -633,14 +635,15 @@ async def shard_rows(tournament_id: str, db, listing=None) -> list[dict]:
     live = {deployment.name for deployment in listing.live}
     now = datetime.now(timezone.utc)
     grace = timedelta(seconds=vcst.EVAL_ORPHAN_GRACE_SECONDS)
+    ghost_grace = timedelta(seconds=vcst.EVAL_GHOST_GRACE_SECONDS)
     out = []
     for row in rows:
         deployment_id = row.get("deployment_id")
+        updated = row.get("updated_at")
         if deployment_id:
             listed = listing.runpod_available if is_runpod_deployment_id(deployment_id) else listing.basilica_available
-            stale = listed and deployment_id not in live
+            stale = listed and deployment_id not in live and updated is not None and now - updated >= ghost_grace
         else:
-            updated = row.get("updated_at")
             stale = updated is not None and now - updated >= grace
         out.append({**row, "stale": bool(stale)})
     return out

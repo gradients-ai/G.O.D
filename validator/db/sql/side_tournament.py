@@ -4,6 +4,7 @@ from asyncpg.connection import Connection
 
 import validator.db.constants as cst
 from validator.db.database import PSQLDB
+from validator.evaluation.errors import EvaluationRetryableError
 from validator.side_tournament.stages import DEFAULT_STAGE
 from validator.side_tournament.stages import POOL_SPLITS
 from validator.side_tournament.stages import SIDE_FINAL_ROUND_NUMBER
@@ -867,12 +868,20 @@ async def hold_side_eval_shard(
             )
 
 
+class SideEvalShardRowGone(EvaluationRetryableError):
+    """The shard's row is gone (an operator dropped it as stale, or its tournament ended): the job must not create a
+    deployment no row backs (the reconciler would reap it). Retryable: the Runpod attempt loop stops at once, and the
+    final's next step reserves a new row and runs the shard again."""
+
+
 async def set_side_eval_shard_deployment(
     tournament_id: str, round_number: int, hotkey: str, shard: int, deployment_id: str | None, psql_db: PSQLDB
 ) -> None:
+    """Stamp the shard row's deployment id, before the deployment is created. Raises SideEvalShardRowGone when no row
+    matches, so a job whose row was dropped fails before it rents anything."""
     async with await psql_db.connection() as connection:
         connection: Connection
-        await connection.execute(
+        status = await connection.execute(
             f"""
             UPDATE {cst.SIDE_EVAL_SHARDS_TABLE} SET deployment_id = $5, updated_at = NOW()
             WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4
@@ -882,6 +891,11 @@ async def set_side_eval_shard_deployment(
             hotkey,
             shard,
             deployment_id,
+        )
+    if not status or status.split()[-1] == "0":
+        raise SideEvalShardRowGone(
+            f"Shard row {tournament_id} round {round_number} {hotkey} shard {shard} is gone: "
+            f"deployment {deployment_id} not created"
         )
 
 
