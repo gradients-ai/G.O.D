@@ -648,8 +648,8 @@ changes:
     title: Cascade tournament
     summary: >-
       A new tournament: one model is trained through three stages, instruction following, maths and code, and each
-      round's winner starts the next. You bring your own training script and your own answers data for each stage;
-      the test questions stay hidden. Prize to be announced. Branch (draft):
+      round's winner starts the next. You bring your own training script and your own answers data for the stages
+      you choose; the test questions stay hidden. Prize to be announced. Branch (draft):
       https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
     why: >-
       Lets miners bring their own data for instruction following, maths and code while the test questions stay
@@ -665,8 +665,7 @@ changes:
       in; you need at least one, and a hash without its URL refuses the whole entry. Then add cascade to
       MINER_TOURNAMENT_TYPES and restart your miner, early: the first valid response is binding and nothing can be
       added or changed after it. Rows with an id from the stage's train file are graded and kept, right or wrong;
-      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. In the first
-      edition 2nd is round 2's runner-up at 5%. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
+      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
       Code to test against (branch): https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
     prs: []
     docs: []
