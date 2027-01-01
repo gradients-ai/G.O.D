@@ -694,6 +694,6 @@ changes:
       Make sure your training script handles instruct tasks whose answers are a single token: train only on the
       answer, watch calibration, since the loss punishes confident wrong answers, and check that the model it
       trains does not forget earlier chunks' labels. We plan to publish a starting branch before the merge.
-    prs: []
+    prs: [1608]
     docs: [docs/miner_text.md]
     shipped_on: null
