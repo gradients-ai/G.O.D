@@ -472,6 +472,11 @@ LIUM_RUN_ESTIMATE_S = LIUM_BOOT_TIMEOUT_S + LIUM_SETUP_TIMEOUT_S + bcst.CROWN_GE
 LIUM_BOOT_POLL_S = 15
 LIUM_DELETE_ATTEMPTS = 3
 LIUM_SPEND_CHECK_S = 10 * 60  # how often a held rental's spend and progress are checked (watch_rental)
+# A check of watch_rental that fails (the database, the record) is logged and tried again after a backoff: the first retry
+# after LIUM_WATCH_RETRY_S, doubling up to LIUM_SPEND_CHECK_S. The operators are alerted once LIUM_WATCH_ALERT_FAILURES
+# checks in a row failed (the rental's spend and progress are not watched meanwhile), and again each further multiple.
+LIUM_WATCH_RETRY_S = 60.0
+LIUM_WATCH_ALERT_FAILURES = 3
 # The no-progress alert of one rental, in hours (env CASCADE_LIUM_STALL_ALERT_HOURS, a positive number; bot default 6 h,
 # above an honest run's longest quiet phase, the model download and engine start): each time a held rental's run reports
 # no new progress (its progress counter: crown samples finished, TB2 trials finished) for another multiple of it, the
@@ -768,11 +773,14 @@ async def watch_rental(
 ) -> None:
     """Until cancelled, from the rental's record (restart-safe): alert the operators each time its spend (the price at rent
     x the time since rent) passes another multiple of cfg.alert_usd, and each time its run has reported no new progress
-    for another multiple of cfg.stall_alert_s. Never stops the rental: only an operator does."""
+    for another multiple of cfg.stall_alert_s. Never stops the rental: only an operator does. A check that fails (the
+    database) never ends the watch: it is logged and retried with a backoff, and repeated failures alert the operators
+    (LIUM_WATCH_ALERT_FAILURES)."""
     pod_id = rental.pod.id
     warned_no_price = False
+    failures = 0
     while True:
-        await sleep(check_s)
+        await sleep(check_s if not failures else min(check_s, LIUM_WATCH_RETRY_S * 2 ** (failures - 1)))
         alerts: list[str] = []
 
         def change(record: dict) -> dict | None:
@@ -805,7 +813,22 @@ async def watch_rental(
                 )
             return record if changed else None
 
-        await rental.update(change)
+        try:
+            await rental.update(change)
+        except Exception as error:  # noqa: BLE001 - the watch is the only bound on a rental's cost: it goes on
+            failures += 1
+            logger.error(f"Lium pod {pod_id} ({what}): spend and progress check failed ({failures} in a row): {error}")
+            if failures % LIUM_WATCH_ALERT_FAILURES == 0:
+                await alert_operators(
+                    cfg,
+                    f"Lium pod {pod_id} ({what}): its spend and progress could not be checked {failures} times in a row "
+                    f"(last: {type(error).__name__}: {error}). The pod keeps running and the watch keeps retrying: check "
+                    "the validator's database, and the pod's spend on Lium.",
+                )
+            continue
+        if failures:
+            logger.info(f"Lium pod {pod_id} ({what}): spend and progress checked again after {failures} failures")
+        failures = 0
         for alert in alerts:
             await alert_operators(
                 cfg,

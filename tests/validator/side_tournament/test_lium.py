@@ -321,6 +321,69 @@ async def test_watch_rental_alerts_spend_and_no_progress_from_its_record_across_
     assert len(alerts) == 2 and "past 3 x" in alerts[1]  # quiet 18 h at 30 h
 
 
+class _FailingRentals(lium.MemoryRentals):
+    """A store whose reads fail `fails` times (the database down), then work."""
+
+    def __init__(self, fails):
+        super().__init__()
+        self.fails = fails
+
+    async def get(self, name):
+        if self.fails:
+            self.fails -= 1
+            raise OSError("database down")
+        return await super().get(name)
+
+
+def _watch_env(monkeypatch, tmp_path, fails):
+    alerts, now, sleeps = [], [0.0], []
+
+    async def alert(cfg, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(lium, "alert_operators", alert)
+    store = _FailingRentals(fails)
+    store.records["cascade-x"] = {"pod_id": "pod1", "price_per_hour": 10.0, "rented_at": 0.0, "progress_at": 0.0}
+    rental = lium.Rental(lium.Pod(id="pod1"), "cascade-x", store, clock=lambda: now[0])
+
+    def sleeper(stop_at):
+        async def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+            if now[0] > stop_at:
+                raise asyncio.CancelledError
+
+        return sleep
+
+    return SimpleNamespace(alerts=alerts, now=now, sleeps=sleeps, store=store, rental=rental, sleeper=sleeper)
+
+
+async def test_one_failed_check_never_ends_the_rental_watch(tmp_path, monkeypatch):
+    env = _watch_env(monkeypatch, tmp_path, fails=1)
+    with pytest.raises(asyncio.CancelledError):
+        await lium.watch_rental(
+            _cfg(tmp_path), env.rental, "crown", check_s=600, clock=lambda: env.now[0], sleep=env.sleeper(11 * 3600)
+        )
+    assert env.sleeps[:3] == [600, lium.LIUM_WATCH_RETRY_S, 600]  # a retry after the backoff, then the normal period
+    assert not [a for a in env.alerts if "could not be checked" in a]  # one failure: logged, no alert
+    spend = [a for a in env.alerts if "spend alert" in a]
+    assert len(spend) == 1 and "past 1 x" in spend[0]  # the watch went on: $100 at 10 h
+
+
+async def test_repeated_failed_checks_alert_the_operators_and_the_watch_goes_on(tmp_path, monkeypatch):
+    fails = lium.LIUM_WATCH_ALERT_FAILURES * 2 + 1
+    env = _watch_env(monkeypatch, tmp_path, fails=fails)
+    with pytest.raises(asyncio.CancelledError):
+        await lium.watch_rental(
+            _cfg(tmp_path), env.rental, "crown", check_s=600, clock=lambda: env.now[0], sleep=env.sleeper(11 * 3600)
+        )
+    down = [a for a in env.alerts if "could not be checked" in a]
+    assert len(down) == 2 and f"{lium.LIUM_WATCH_ALERT_FAILURES} times" in down[0]  # at 3 and at 6 failures in a row
+    backoff = env.sleeps[1 : fails + 1]
+    assert backoff[:4] == [60, 120, 240, 480] and max(backoff) == 600  # doubling, capped at the check period
+    assert [a for a in env.alerts if "spend alert" in a]  # the database back: the watch still alerts
+
+
 async def test_a_re_attached_rental_keeps_its_rent_time_and_the_price_at_rent_when_the_listing_has_none(tmp_path):
     job = _job()
     store = lium.MemoryRentals()
