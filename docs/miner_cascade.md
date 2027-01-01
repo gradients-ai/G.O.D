@@ -547,10 +547,17 @@ Anyone can recompute each week's draw once the tournament is completed. Everythi
 - Returns `404` until the tournament is completed. After that it returns `tournament_id` and `stages`, one entry per stage: `stage`, `seed`, `build_id`, `source_ref` (the frozen question set the pool was drawn from), `candidates_sha256`, `pool_excluded_sha256` and `split_sizes`.
 - `candidates_sha256` is the sha256 of the ids the draw chose from (every question of the stage's set, its train and test files), sorted, one per line.
 - `pool_excluded_sha256` is the sha256 of the ids the draw left out (the code audit's exclusions and the questions overlapping a benchmark), sorted, one per line.
-- `pool.draw_stage_pool(candidates, seed, stage, exclude)` gives the same pool again. [`recompute_pool_draw.py`](../ops/tools/side_tournament/recompute_pool_draw.py) downloads each stage's file set (its manifest, train and test files, and for code its pool audit) from the content-service bucket's public URLs. It checks each file against the hash pinned in [`stages.py`](../validator/side_tournament/stages.py) and the manifest, then redraws each stage. It checks the candidate hash, the exclusion hash and the split sizes, and prints a sha256 for each split. It needs no key:
+- `pool.draw_stage_pool(candidates, seed, stage, exclude)` gives the same pool again.
+
+```text
+GET /cascade/stage-files?tournament_id=<id>&stage=<if|maths|code>&file=<manifest|train|test|pool_audit>
+```
+
+- Returns one file of a stage's question set, whole: its manifest, its train file, its test file (the held-out questions), and for code its pool audit (the questions the draw leaves out as cheatable). Returns `404` until the tournament is completed, for a stage the tournament drew no pool from, for a file the stage does not have (only code has a pool audit), and when the tournament drew from a version of the set other than the one pinned now. It never serves miners' answers, raw or cleaned.
+- [`recompute_pool_draw.py`](../ops/tools/side_tournament/recompute_pool_draw.py) downloads each stage's files from this endpoint. It checks each file against the hash pinned in [`stages.py`](../validator/side_tournament/stages.py) and the manifest, then redraws each stage. It checks the candidate hash, the exclusion hash and the split sizes, and prints a sha256 for each split. It needs no key. `--api-url` sets the subnet API (default `https://api.sn56.io`); `--base-url <url>` reads the same files from a public bucket URL instead:
 
 ```bash
-curl -sS --fail -o seeds.json "https://<subnet api>/cascade/pool-seeds?tournament_id=<id>"
+curl -sS --fail -o seeds.json "https://api.sn56.io/cascade/pool-seeds?tournament_id=<id>"
 python -m ops.tools.side_tournament.recompute_pool_draw seeds.json
 ```
 

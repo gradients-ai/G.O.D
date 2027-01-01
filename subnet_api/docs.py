@@ -118,6 +118,15 @@ OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
             "before). With them anyone can recompute the draw."
         ),
     },
+    ("get", "/cascade/stage-files"): {
+        "tags": ["Tournaments"],
+        "summary": "Cascade stage files",
+        "description": (
+            "One file of a stage's question set, whole: `manifest`, `train`, `test` or (code) `pool_audit`, once the "
+            "tournament is completed (`404` before). With the pool seeds anyone can recompute the draw. Large; send "
+            "`If-None-Match` with the `ETag` you have."
+        ),
+    },
     ("get", "/tournament/active"): {
         "tags": ["Tournaments"],
         "summary": "Active tournaments",

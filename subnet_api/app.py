@@ -146,6 +146,21 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         body = await _validator(request).get("/v1/cascade/pool-seeds", {"tournament_id": tournament_id}, timeout=slow)
         return models.CascadePoolSeedsResponse.model_validate(body)
 
+    @app.get("/cascade/stage-files", tags=["tournaments"])
+    async def cascade_stage_files(
+        request: Request,
+        tournament_id: Annotated[str, Query(pattern=r"^[A-Za-z0-9_-]{1,128}$")],
+        stage: Annotated[str, Query(pattern=r"^(if|maths|code)$")],
+        file: Annotated[str, Query(pattern=r"^(manifest|train|test|pool_audit)$")],
+    ):
+        """One file of a completed Cascade tournament's stage set, streamed from the validator (404 until completed)."""
+        return await _validator(request).stream(
+            "/v1/cascade/stage-files",
+            {"tournament_id": tournament_id, "stage": stage, "file": file},
+            timeout=slow,
+            if_none_match=request.headers.get("if-none-match"),
+        )
+
     @app.get("/v1/performance/latest-tournament-weights", tags=["performance"])
     async def latest_tournament_weights(request: Request) -> models.TournamentWeightsResponse:
         body = await _validator(request).get("/v1/performance/latest-tournament-weights", timeout=slow)

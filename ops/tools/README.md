@@ -16,7 +16,7 @@ Python and shell tools for operators, grouped by domain. Run Python tools from t
 | `observability/` | Log shipping smoke test. |
 | `quant/` | Freeform publication tools (`reconcile_freeform_publications.py`, `verify_freeform_release.py`) and `chat_label_parity.py`. |
 | `scoring/` | Scoring and weight calculation inspection. |
-| `side_tournament/` | Cascade tools: `check_answers` (miners check their answers files), the question set builders, `recompute_pool_draw` (anyone recomputes a completed tournament's pool draw from its published seeds and the public stage files), `crown_hold` (an operator awards or denies a held crown), `final_operator` (an operator shows, concludes or fails a final past its time budget: writes the verdict and completes the tournament; needs `DATABASE_URL` in `.vali.env`), and review and scan tools. |
+| `side_tournament/` | Cascade tools: `check_answers` (miners check their answers files), the question set builders, `recompute_pool_draw` (anyone recomputes a completed tournament's pool draw from its published seeds and the stage files the public API serves once it is completed), `crown_hold` (an operator awards or denies a held crown), `final_operator` (an operator shows, concludes or fails a final past its time budget: writes the verdict and completes the tournament; needs `DATABASE_URL` in `.vali.env`), and review and scan tools. |
 | `simulations/` | Scoring and training-hours simulations. |
 | `tasks/` | Task preparation probe. |
 | `tournament/` | Tournament control and inspection tools. |

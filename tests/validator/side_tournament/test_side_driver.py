@@ -1502,7 +1502,7 @@ async def test_anyone_recomputes_the_code_draw_from_the_public_stage_files(monke
 
     base, objects = _public_code_set(monkeypatch)
     fetched = _serve(monkeypatch, objects)
-    source = recompute_pool_draw.public_stage_source("code", base, str(tmp_path))
+    source = recompute_pool_draw.public_stage_source("code", recompute_pool_draw.bucket_file_urls(base), str(tmp_path))
     assert sorted(fetched) == sorted(objects)  # manifest, questions file and audit, each once, no credential
     _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=_audit(CODE_EXCLUDED))
     validator_side = await driver.load_stage_manifest_source(None, stages.Stage.CODE)
@@ -1516,7 +1516,7 @@ async def test_anyone_recomputes_the_code_draw_from_the_public_stage_files(monke
                  candidates_sha256=pool.candidate_ids_sha256(validator_side.candidates),
                  split_sizes={k: len(v) for k, v in splits.items() if v})  # fmt: skip
     rows = [dict(stage="code", split=k, question_id=q) for k, ids in splits.items() for q in ids]
-    assert recompute_pool_draw.run({"stages": [entry]}, base, rows, str(tmp_path)) == 0
+    assert recompute_pool_draw.run({"stages": [entry]}, recompute_pool_draw.bucket_file_urls(base), rows, str(tmp_path)) == 0
     out = capsys.readouterr().out
     assert f"code final: 500 questions, sha256 {recompute_pool_draw.split_sha256(splits['final'])}" in out
 
@@ -1529,14 +1529,46 @@ async def test_a_public_file_that_is_not_the_pinned_one_or_cannot_be_read_is_a_m
     questions = next(url for url in objects if url.endswith("questions.jsonl"))
     _serve(monkeypatch, {**objects, questions: objects[questions] + b"\n"})
     with pytest.raises(recompute_pool_draw.DrawMismatch, match="pinned"):
-        recompute_pool_draw.public_stage_source("code", base, str(tmp_path))
+        recompute_pool_draw.public_stage_source("code", recompute_pool_draw.bucket_file_urls(base), str(tmp_path))
     manifest = next(url for url in objects if url.endswith("manifest.json"))
     _serve(monkeypatch, {**objects, manifest: b"{}"})
     with pytest.raises(recompute_pool_draw.DrawMismatch, match="manifest"):
-        recompute_pool_draw.public_stage_source("code", base, str(tmp_path))
+        recompute_pool_draw.public_stage_source("code", recompute_pool_draw.bucket_file_urls(base), str(tmp_path))
     _serve(monkeypatch, {})  # a bucket that answers 401
-    assert recompute_pool_draw.run({"stages": [entry]}, base, None, str(tmp_path)) == 1
+    assert recompute_pool_draw.run({"stages": [entry]}, recompute_pool_draw.bucket_file_urls(base), None, str(tmp_path)) == 1
     assert "MISMATCH code" in capsys.readouterr().out
+
+
+async def test_the_recompute_reads_the_stage_files_from_the_public_api_by_default(monkeypatch, tmp_path):
+    """Without --base-url the tool reads each file from GET /cascade/stage-files of the public API, for the seeds'
+    tournament; with it, from the bucket keys."""
+    from ops.tools.side_tournament import recompute_pool_draw
+
+    base, objects = _public_code_set(monkeypatch)
+    api = recompute_pool_draw.PUBLIC_API_URL
+    kinds = {"manifest.json": "manifest", "questions.jsonl": "train", "cheatable.json": "pool_audit"}
+    served = {
+        f"{api}/cascade/stage-files?tournament_id=t-1&stage=code&file={kinds[url.rsplit('/', 1)[1]]}": body
+        for url, body in objects.items()
+    }
+    fetched = _serve(monkeypatch, served)
+    urls = recompute_pool_draw.api_file_urls(api, "t-1")
+    source = recompute_pool_draw.public_stage_source("code", urls, str(tmp_path))
+    assert sorted(fetched) == sorted(served) and source.source_ref == "side-code:v1"
+
+    seeds = tmp_path / "seeds.json"
+    seeds.write_text(json.dumps({"tournament_id": "t-1", "stages": []}))
+    used = []
+    monkeypatch.setattr(recompute_pool_draw, "run", lambda seeds, urls, rows, scratch: used.append(urls) or 0)
+    monkeypatch.setattr("sys.argv", ["recompute_pool_draw", str(seeds)])
+    with pytest.raises(SystemExit):
+        recompute_pool_draw.main()
+    dataset = stages.stage_dataset(stages.Stage.CODE)
+    assert used[0](dataset, "test") == f"{api}/cascade/stage-files?tournament_id=t-1&stage=code&file=test"
+    monkeypatch.setattr("sys.argv", ["recompute_pool_draw", str(seeds), "--base-url", base])
+    with pytest.raises(SystemExit):
+        recompute_pool_draw.main()
+    assert used[1](dataset, "manifest") == f"{base}/side/datasets/code/v1/manifest.json"
 
 
 @pytest.mark.parametrize(

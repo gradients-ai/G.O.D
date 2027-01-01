@@ -1,9 +1,13 @@
-"""The public question set of a Cascade stage, served by GET /v1/cascade/questions?stage=if|maths|code.
+"""The public question set of a Cascade stage, served by GET /v1/cascade/questions?stage=if|maths|code, and the stage's
+whole file set once a tournament is completed (stage_file, GET /v1/cascade/stage-files).
 
-Only the stage's train file is public: every row of it, whatever week it is (the weekly pool is drawn after the entry
-deadline, so no row is known to be in it when it is served). Never served: the IF and maths test files (the held-out
+The question set is the stage's train file: every row of it, whatever week it is (the weekly pool is drawn after the entry
+deadline, so no row is known to be in it when it is served). Not in it: the IF and maths test files (the held-out
 questions: a train row whose id is also in the test file is left out too, so no held-out id can appear), the pool, its gate
-splits, the code pool audit, and the maths rollouts and SFT traces (the round task's train file carries them). A code row
+splits, the code pool audit, and the maths rollouts and SFT traces (the round task's train file carries them). Those files
+(the stage's manifest, train and test file, and the code pool audit) are served whole by stage_file only for a completed
+tournament, so anyone can recompute its draw (ops/tools/side_tournament/recompute_pool_draw.py). Miners' answers files
+(raw or cleaned) are never served: stage_file reads only the stage set's own keys. A code row
 keeps only its sample tests: the rest of its tests grade the final. Code has one questions file (train and test are the
 same file), so its whole file is its training set.
 
@@ -173,3 +177,64 @@ async def question_set_file(stage: stages.Stage | str) -> QuestionSetFile:
             logger.info(f"Cascade public questions: {stage.value} {dataset.version}, {n} questions")
         _files[key] = QuestionSetFile(stage=stage, version=dataset.version, path=path, etag=f'"{tag}"')
         return _files[key]
+
+
+# --- The stage's whole file set, for a completed tournament (GET /v1/cascade/stage-files) -------------------------------
+
+STAGE_FILE_KINDS = ("manifest", "train", "test", "pool_audit")
+
+
+class StageFileMissing(LookupError):
+    """The stage has no such file (a pool audit for a stage without one)."""
+
+
+_stage_files: dict[tuple[stages.Stage, str, str, str], QuestionSetFile] = {}
+
+
+def _checked_sha256(path: str, expected: str, what: str) -> None:
+    actual = _sha256(path)
+    if actual != expected:
+        os.remove(path)
+        raise DataFetchError(f"{what} has sha256 {actual}, pinned {expected}")
+
+
+async def stage_file(stage: stages.Stage | str, kind: str) -> QuestionSetFile:
+    """One file of the stage's pinned set on disk, whole, checked against its pin (the manifest against stages.py, the
+    train and test file against the manifest, the pool audit against its own pin), downloaded once per version. Only
+    the set's own keys (stages.StageDataset) are read. Raises StageFileMissing for a kind the stage has not,
+    stages.StageDatasetNotConfigured without a pinned set, DataFetchError when a file cannot be read or is not the
+    pinned one."""
+    from validator.side_tournament import stage_data
+
+    stage = stages.as_stage(stage)
+    if kind not in STAGE_FILE_KINDS:
+        raise StageFileMissing(f"unknown stage file {kind!r}")
+    dataset = stages.stage_dataset(stage)
+    key = (stage, dataset.version, dataset.manifest_sha256, kind)
+    if key in _stage_files and os.path.exists(_stage_files[key].path):
+        return _stage_files[key]
+    if kind == "pool_audit" and dataset.pool_audit_file is None:
+        raise StageFileMissing(f"the {stage.value} stage has no pool audit")
+    async with _locks.setdefault(stage, asyncio.Lock()):
+        if key in _stage_files and os.path.exists(_stage_files[key].path):
+            return _stage_files[key]
+        if kind == "manifest":
+            name, sha256 = stages.DATASET_MANIFEST_NAME, dataset.manifest_sha256
+        elif kind == "pool_audit":
+            name, sha256 = dataset.pool_audit_file, dataset.pool_audit_sha256
+        else:
+            files = await stage_data.stage_files(stage)  # reads and checks the pinned manifest
+            name = dataset.train_file if kind == "train" else dataset.test_file
+            sha256 = files.train_sha256 if kind == "train" else files.test_sha256
+        directory = os.path.join(cache_dir(), "stage_files")
+        os.makedirs(directory, exist_ok=True)
+        tag = f"{stage.value}-{dataset.version}-{kind}-{sha256[:16]}"
+        path = os.path.join(directory, f"{tag}-{name}")
+        if not os.path.exists(path):
+            with tempfile.TemporaryDirectory(dir=directory) as scratch:
+                downloaded = await _download(stage, dataset, name, scratch)
+                await asyncio.to_thread(_checked_sha256, downloaded, sha256, f"The {stage.value} stage file {name}")
+                os.replace(downloaded, path)
+            logger.info(f"Cascade stage files: {stage.value} {dataset.version} {name} cached")
+        _stage_files[key] = QuestionSetFile(stage=stage, version=dataset.version, path=path, etag=f'"{tag}"')
+        return _stage_files[key]

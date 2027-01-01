@@ -5,11 +5,12 @@ docs/miner_cascade.md). Each stage's pool is pool.draw_stage_pool(candidates, se
 question of the stage's frozen question set (source_ref: its train and test file; code: its one questions file), exclude
 the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows).
 
-    python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--base-url URL] [--pool pool.json]
+    python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--api-url URL | --base-url URL] [--pool pool.json]
 
 seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, train and test file and,
-for code, its pool audit) is downloaded from the content-service bucket's public urls (--base-url, default
-stages.PUBLIC_DATASET_BASE_URL) into a temporary directory: the manifest must have the sha256 pinned in stages.py, and
+for code, its pool audit) is downloaded into a temporary directory from the public subnet API (--api-url, default
+PUBLIC_API_URL: GET /cascade/stage-files?tournament_id=&stage=&file=, served once the tournament is completed), or with
+--base-url from a bucket that serves the stage keys publicly. The manifest must have the sha256 pinned in stages.py, and
 every file the sha256 its manifest gives. No key or credential is needed. Checks, per stage: the source_ref, the sha256
 of the candidate ids and of the excluded ids match the published ones, and the split sizes match; prints the sha256 of
 each split's sorted ids. With --pool (a JSON list of {"stage", "split", "question_id"} rows, e.g. an export of side_pool)
@@ -22,7 +23,9 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from collections.abc import Collection
+from urllib.parse import urlencode
 
 import httpx
 
@@ -70,8 +73,40 @@ def split_sha256(ids: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
 
 
+# The public subnet API (subnet_api/settings.py): it serves a completed tournament's stage files.
+PUBLIC_API_URL = "https://api.sn56.io"
+
+# (stage dataset, kind: manifest | train | test | pool_audit) -> the url of that file.
+FileUrls = Callable[[stages.StageDataset, str], str]
+
+
 def public_url(base_url: str, key: str) -> str:
     return f"{base_url.rstrip('/')}/{key}"
+
+
+def api_file_urls(api_url: str, tournament_id: str) -> FileUrls:
+    """The stage files from the public API's GET /cascade/stage-files (404 until the tournament is completed)."""
+
+    def url(dataset: stages.StageDataset, kind: str) -> str:
+        query = urlencode({"tournament_id": tournament_id, "stage": dataset.stage.value, "file": kind})
+        return f"{api_url.rstrip('/')}/cascade/stage-files?{query}"
+
+    return url
+
+
+def bucket_file_urls(base_url: str) -> FileUrls:
+    """The stage files at their bucket keys under base_url (a bucket that serves them publicly)."""
+
+    def url(dataset: stages.StageDataset, kind: str) -> str:
+        names = {
+            "manifest": stages.DATASET_MANIFEST_NAME,
+            "train": dataset.train_file,
+            "test": dataset.test_file,
+            "pool_audit": dataset.pool_audit_file,
+        }
+        return public_url(base_url, dataset.prefix + names[kind])
+
+    return url
 
 
 def download(url: str, path: str) -> str:
@@ -105,9 +140,10 @@ def _rows(path: str):
             yield row.get("prompt"), row.get("extra")
 
 
-def public_stage_source(stage: stages.Stage | str, base_url: str, scratch: str):
-    """The stage's PoolSource (driver.pool_source_of_rows) from its pinned file set at the public base_url, every file
-    checked against its pinned sha256 (a wrong file is a DrawMismatch). Files go to scratch."""
+def public_stage_source(stage: stages.Stage | str, urls: FileUrls, scratch: str):
+    """The stage's PoolSource (driver.pool_source_of_rows) from its pinned file set at the public urls (api_file_urls or
+    bucket_file_urls), every file checked against its pinned sha256 (a wrong file is a DrawMismatch). Files go to
+    scratch."""
     from validator.side_tournament import stage_data
     from validator.side_tournament.driver import pool_source_of_rows
     from validator.tasks.datasets.fetch import DataFetchError
@@ -120,19 +156,19 @@ def public_stage_source(stage: stages.Stage | str, base_url: str, scratch: str):
         return os.path.join(scratch, name, file_name)
 
     try:
-        download(public_url(base_url, dataset.manifest_key), local(stages.DATASET_MANIFEST_NAME))
+        download(urls(dataset, "manifest"), local(stages.DATASET_MANIFEST_NAME))
         manifest = stage_data.checked_manifest(dataset, _read(local(stages.DATASET_MANIFEST_NAME)))
         train_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.train_file)
         test_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.test_file)
         audit_excluded: frozenset[str] = frozenset()
         if dataset.pool_audit_key is not None:
-            download(public_url(base_url, dataset.pool_audit_key), local(dataset.pool_audit_file))
+            download(urls(dataset, "pool_audit"), local(dataset.pool_audit_file))
             audit_excluded = stage_data.checked_audit_exclusions(dataset, _read(local(dataset.pool_audit_file)), test_sha256)
     except DataFetchError as e:
         raise DrawMismatch(str(e)) from e
-    _checked_download(public_url(base_url, dataset.prefix + dataset.train_file), local(dataset.train_file), train_sha256, name)
+    _checked_download(urls(dataset, "train"), local(dataset.train_file), train_sha256, name)
     if dataset.test_file != dataset.train_file:
-        _checked_download(public_url(base_url, dataset.prefix + dataset.test_file), local(dataset.test_file), test_sha256, name)
+        _checked_download(urls(dataset, "test"), local(dataset.test_file), test_sha256, name)
     return pool_source_of_rows(
         dataset.stage, _rows(local(dataset.test_file)), _rows(local(dataset.train_file)), dataset.source_ref, audit_excluded
     )
@@ -149,12 +185,12 @@ def check_stage(entry: dict, source, rows: list[dict] | None) -> dict[str, list[
     return splits
 
 
-def run(seeds: dict, base_url: str, rows: list[dict] | None, scratch: str) -> int:
+def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> int:
     failed = False
     for entry in seeds["stages"]:
         stage = stages.as_stage(entry["stage"])
         try:
-            splits = check_stage(entry, public_stage_source(stage, base_url, scratch), rows)
+            splits = check_stage(entry, public_stage_source(stage, urls, scratch), rows)
         except (DrawMismatch, httpx.HTTPError) as e:
             print(f"MISMATCH {stage.value}: {e}" if isinstance(e, httpx.HTTPError) else f"MISMATCH {e}")
             failed = True
@@ -165,24 +201,26 @@ def run(seeds: dict, base_url: str, rows: list[dict] | None, scratch: str) -> in
     return 1 if failed else 0
 
 
-def _main(seeds_path: str, base_url: str, pool_path: str | None) -> int:
+def _main(seeds_path: str, api_url: str, base_url: str | None, pool_path: str | None) -> int:
     with open(seeds_path) as f:
         seeds = json.load(f)
     rows = None
     if pool_path:
         with open(pool_path) as f:
             rows = json.load(f)
+    urls = bucket_file_urls(base_url) if base_url else api_file_urls(api_url, seeds["tournament_id"])
     with tempfile.TemporaryDirectory() as scratch:
-        return run(seeds, base_url, rows, scratch)
+        return run(seeds, urls, rows, scratch)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("seeds", help="the GET /cascade/pool-seeds response, as a file")
-    parser.add_argument("--base-url", default=stages.PUBLIC_DATASET_BASE_URL, help="public base url of the stage files")
+    parser.add_argument("--api-url", default=PUBLIC_API_URL, help="the public subnet API (default %(default)s)")
+    parser.add_argument("--base-url", default=None, help="read the stage files from this public bucket url instead")
     parser.add_argument("--pool", help="stored pool rows to compare with (JSON list of stage, split, question_id)")
     args = parser.parse_args()
-    sys.exit(_main(args.seeds, args.base_url, args.pool))
+    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool))
 
 
 if __name__ == "__main__":

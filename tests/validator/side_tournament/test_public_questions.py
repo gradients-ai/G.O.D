@@ -298,3 +298,150 @@ def test_the_pool_seeds_of_an_unknown_or_other_tournament_are_a_404(seeds_client
     state.type = TournamentType.TEXT
     assert client.get("/v1/cascade/pool-seeds?tournament_id=t-1", headers=AUTH).status_code == 404
     assert client.get("/v1/cascade/pool-seeds?tournament_id=t-1").status_code in (401, 403)
+
+
+# --- stage_file and GET /v1/cascade/stage-files: a completed tournament's whole stage files --------------------------------
+
+
+def _mock_stage_files(monkeypatch, tmp_path, stage, files_by_name: dict[str, bytes]):
+    """_mock_bucket with every file of the set pinned: the manifest and the pool audit by their own sha256."""
+    import dataclasses
+
+    dataset, downloads = _mock_bucket(monkeypatch, tmp_path, stage, files_by_name)
+    monkeypatch.setattr(public_questions, "_stage_files", {})
+    sha = {name: hashlib.sha256(body).hexdigest() for name, body in files_by_name.items()}
+    pinned = dataclasses.replace(
+        dataset,
+        manifest_sha256=sha.get(stages.DATASET_MANIFEST_NAME, dataset.manifest_sha256),
+        pool_audit_sha256=sha.get(dataset.pool_audit_file or "", dataset.pool_audit_sha256),
+    )
+    monkeypatch.setattr(public_questions.stages, "stage_dataset", lambda s: pinned)
+    return pinned, downloads
+
+
+@pytest.mark.asyncio
+async def test_each_stage_file_is_served_whole_checked_and_downloaded_once(tmp_path, monkeypatch):
+    train, test = _jsonl([IF_ROW]), _jsonl([_if_row("t-1")])
+    bodies = {stages.DATASET_MANIFEST_NAME: b'{"files": {}}', "train.jsonl": train, "test.jsonl": test}
+    dataset, downloads = _mock_stage_files(monkeypatch, tmp_path, stages.Stage.IF, bodies)
+    for kind, body in (("manifest", bodies[stages.DATASET_MANIFEST_NAME]), ("train", train), ("test", test)):
+        found = await public_questions.stage_file("if", kind)
+        assert open(found.path, "rb").read() == body  # whole: the test file's held-out rows are in it
+        assert await public_questions.stage_file(stages.Stage.IF, kind) == found
+    assert downloads == [dataset.prefix + name for name in (stages.DATASET_MANIFEST_NAME, "train.jsonl", "test.jsonl")]
+    with pytest.raises(public_questions.StageFileMissing):
+        await public_questions.stage_file("if", "pool_audit")  # the if stage has none
+    with pytest.raises(public_questions.StageFileMissing):
+        await public_questions.stage_file("if", "answers")
+
+
+@pytest.mark.asyncio
+async def test_a_stage_file_that_is_not_the_pinned_one_is_refused_and_not_cached(tmp_path, monkeypatch):
+    from validator.side_tournament import stage_data
+
+    _mock_stage_files(monkeypatch, tmp_path, stages.Stage.IF, {"train.jsonl": _jsonl([IF_ROW]), "test.jsonl": b"x"})
+    files = await stage_data.stage_files(stages.Stage.IF)
+    stage_data.stage_files.return_value = SimpleNamespace(
+        dataset=files.dataset, train_sha256=files.train_sha256, test_sha256="0" * 64
+    )
+    with pytest.raises(DataFetchError):
+        await public_questions.stage_file(stages.Stage.IF, "test")
+    assert not list((tmp_path / "cache" / "stage_files").glob("*test*"))
+
+
+@pytest.mark.asyncio
+async def test_the_code_pool_audit_is_served_checked_against_its_pin(tmp_path, monkeypatch):
+    audit = b'{"cheatable": []}'
+    dataset, _ = _mock_stage_files(
+        monkeypatch, tmp_path, stages.Stage.CODE, {"questions.jsonl": _jsonl([CODE_ROW]), "cheatable.json": audit}
+    )
+    found = await public_questions.stage_file("code", "pool_audit")
+    assert open(found.path, "rb").read() == audit
+
+
+STAGE_SEEDS = {
+    "if": dict(SEEDS[0], source_ref=stages.stage_dataset(stages.Stage.IF).source_ref),
+    "code": dict(SEEDS[0], stage="code", source_ref="side-code:an-older-version"),
+}
+
+
+@pytest.fixture
+def files_client(monkeypatch, tmp_path):
+    from core.models.tournament_models import TournamentType
+    from validator.tournament.models import TournamentStatus
+
+    monkeypatch.setenv("FRONTEND_API_KEY", KEY)
+    state = SimpleNamespace(status=TournamentStatus.ACTIVE, type=TournamentType.CASCADE, reads=[])
+    path = tmp_path / "train.jsonl"
+    path.write_bytes(_jsonl([IF_ROW]))
+
+    async def get_tournament(tid, db):
+        return SimpleNamespace(tournament_id=tid, tournament_type=state.type, status=state.status) if tid == "t-1" else None
+
+    async def stage_file(stage, kind):
+        state.reads.append((stage.value, kind))
+        if kind == "pool_audit":
+            raise public_questions.StageFileMissing("no pool audit")
+        return public_questions.QuestionSetFile(stage=stage, version="v", path=str(path), etag='"if-v-train-abc"')
+
+    monkeypatch.setattr(cascade_endpoint.tournament_sql, "get_tournament", get_tournament)
+    monkeypatch.setattr(cascade_endpoint.side_sql, "get_side_pool_seeds", AsyncMock(return_value=list(STAGE_SEEDS.values())))
+    monkeypatch.setattr(cascade_endpoint.public_questions, "stage_file", stage_file)
+    app = FastAPI()
+    app.state.config = SimpleNamespace(psql_db=SimpleNamespace(connect=AsyncMock()))
+    app.include_router(cascade_endpoint.factory_router())
+    return TestClient(app), state
+
+
+def _stage_file_url(stage="if", file="train", tournament_id="t-1") -> str:
+    return f"/v1/cascade/stage-files?tournament_id={tournament_id}&stage={stage}&file={file}"
+
+
+def test_the_stage_files_are_a_404_until_the_tournament_is_completed_then_served(files_client):
+    from validator.tournament.models import TournamentStatus
+
+    client, state = files_client
+    for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE, TournamentStatus.CANCELLED):
+        state.status = status
+        assert client.get(_stage_file_url(), headers=AUTH).status_code == 404
+    assert state.reads == []  # not even read before completion
+    state.status = TournamentStatus.COMPLETED
+    response = client.get(_stage_file_url(), headers=AUTH)
+    assert response.status_code == 200 and response.content == _jsonl([IF_ROW])
+    assert response.headers["etag"] == '"if-v-train-abc"'
+    assert client.get(_stage_file_url(), headers=AUTH | {"If-None-Match": '"if-v-train-abc"'}).status_code == 304
+
+
+def test_only_the_pinned_version_of_a_stage_the_tournament_drew_is_served(files_client):
+    from validator.tournament.models import TournamentStatus
+
+    client, state = files_client
+    state.status = TournamentStatus.COMPLETED
+    assert client.get(_stage_file_url(stage="code"), headers=AUTH).status_code == 404  # drew another version
+    assert client.get(_stage_file_url(stage="maths"), headers=AUTH).status_code == 404  # drew no maths pool
+    assert client.get(_stage_file_url(file="pool_audit"), headers=AUTH).status_code == 404  # the stage has none
+    assert state.reads == [("if", "pool_audit")]
+
+
+def test_no_other_file_and_no_other_tournament_is_served(files_client):
+    from core.models.tournament_models import TournamentType
+    from validator.tournament.models import TournamentStatus
+
+    client, state = files_client
+    state.status = TournamentStatus.COMPLETED
+    for file in ("answers", "cleaned", "../answers"):
+        assert client.get(_stage_file_url(file=file), headers=AUTH).status_code == 422
+    assert client.get(_stage_file_url(tournament_id="nope"), headers=AUTH).status_code == 404
+    assert client.get(_stage_file_url()).status_code in (401, 403)
+    state.type = TournamentType.TEXT
+    assert client.get(_stage_file_url(), headers=AUTH).status_code == 404
+    assert state.reads == []
+
+
+def test_the_stage_files_read_only_the_sets_own_keys():
+    """Miners' answers live under other keys: stage_file reads the stage set's prefix and names, nothing else."""
+    import inspect
+
+    source = inspect.getsource(public_questions.stage_file)
+    assert "answers" not in source.replace("Miners' answers", "")
+    assert set(public_questions.STAGE_FILE_KINDS) == {"manifest", "train", "test", "pool_audit"}
