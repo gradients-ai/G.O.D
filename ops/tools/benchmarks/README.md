@@ -8,7 +8,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 | --- | --- | --- |
 | `maths.py` | AIME-style problem, 16 samples | repo's `math_boxed_answer_reward` (math-verify), mean over samples |
 | `lcb.py` | stdin-style LiveCodeBench problem | last python block run by the code stage's reward (`validator/tasks/rewards/code_tests.py`): `python -I`, empty environment, time, memory and output limits, no network where `unshare` works |
-| `ifeval.py` | IFEval prompt | built-in subset of 16 instruction checks (no checker library is vendored); unsupported items are dropped for both models. Not the official scorer; not comparable with published numbers |
+| `ifeval.py` | IFEval prompt | the IF stage's checks (`validator/tasks/rewards/if_checks.py`, without its content check) for 24 of IFEval's 25 instruction ids (not `language:response_language`); items with other ids or unusable kwargs are dropped for both models. Not the official scorer; not comparable with published numbers |
 | `tb2.py` | Terminal-Bench 2 task, 5 runs | resolved rate over runs, via an injectable `TB2Runner` |
 
 `gates.aa_noise(...)` simulates two identical models and reports the lower-bound spread and false-fail rate, to size the margins.

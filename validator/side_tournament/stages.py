@@ -33,7 +33,7 @@ POOL_SPLITS = ("r1", "r2", "r3", "final", SPARE_SPLIT)
 # never dropped (it stays, scored); only rows on a pool question and rows the smuggling scan flags are dropped.
 ANSWER_ROW_SCORE_KEY = "score"
 
-# Default while the IF question set has not fixed its id key (not decided on 2027-01-01).
+# The IF question set's id key: build_if_dataset writes extra.id.
 IF_QUESTION_ID_KEY_DEFAULT = "id"
 QUESTION_ID_KEY_ENV = "SIDE_QUESTION_ID_KEY_{stage}"  # e.g. SIDE_QUESTION_ID_KEY_IF=prompt_id
 POOL_SPLITS_ENV = "SIDE_POOL_SPLITS_{stage}"  # e.g. SIDE_POOL_SPLITS_CODE="final=300,spare=200"
@@ -91,7 +91,7 @@ STAGES: dict[Stage, StageSpec] = {
         split_sizes={"r1": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS},  # default: three top-ups
         question_id_key=IF_QUESTION_ID_KEY_DEFAULT,
         dataset_source="stage_manifest",
-        reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",  # C4, not built yet
+        reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=4,
         gate_benchmarks=("maths", "lcb"),
     ),
@@ -213,6 +213,6 @@ def gate_eval_key(round_number: int, benchmark_index: int) -> int:
 
 
 def reward_function_factory(stage: Stage | str):
-    """The stage's reward function factory, imported on call. Raises ImportError while it is not built (IF: C4)."""
+    """The stage's reward function factory, imported on call."""
     module, _, name = spec(stage).reward_function.partition(":")
     return getattr(importlib.import_module(module), name)

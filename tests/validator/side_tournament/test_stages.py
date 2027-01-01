@@ -85,6 +85,7 @@ class TestRegistry:
     def test_built_reward_function_factories_resolve(self):
         assert callable(stages.reward_function_factory("maths"))
         assert callable(stages.reward_function_factory("code"))
+        assert callable(stages.reward_function_factory("if"))
 
     def test_stage_holding_split(self):
         rows = [{"split": "r1", "stage": "if"}, {"split": "spare", "stage": "if"}, {"split": "r2", "stage": "maths"}]

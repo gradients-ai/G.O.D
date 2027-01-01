@@ -1,12 +1,13 @@
 """IFEval gate: verifiable instruction checks, prompt-level strict (1.0 only if every instruction of the prompt holds).
 
-No IFEval/IFBench checker library is vendored in this repo, so this module implements a small built-in subset of the
-IFEval instruction ids (CHECKS below). Items using any other instruction id are dropped at load time, identically for both
-models. This is NOT the official checker: numbers are comparable between the two models, not with published scores.
+The checks are the IF stage's own (validator/tasks/rewards/if_checks.py, one home), without its minimum-content check:
+every IFEval instruction id it implements is in CHECKS (all but language:response_language, which needs a language
+detector). Items using any other instruction id, or kwargs the checks cannot use, are dropped at load time, identically
+for both models. The response is graded on its text after the last </think>. This is NOT the official checker (some
+checks are stricter, e.g. keywords match as whole words): numbers are comparable between the two models, not with
+published scores.
 """
 
-import json
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -14,80 +15,72 @@ from ops.tools.benchmarks import constants as cst
 from ops.tools.benchmarks.common import BenchmarkConfig
 from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import bounded_gather
+from validator.tasks.rewards.if_checks import IMPLEMENTED_CONSTRAINTS
+from validator.tasks.rewards.if_checks import constraints_hold
+from validator.tasks.rewards.if_checks import validate_if_rows
 
 
-def _relation(count: int, target: int, relation: str) -> bool:
-    return count >= target if relation == "at least" else count < target
+# The instruction ids of IFEval (google/IFEval).
+IFEVAL_INSTRUCTION_IDS = (
+    "change_case:capital_word_frequency",
+    "change_case:english_capital",
+    "change_case:english_lowercase",
+    "combination:repeat_prompt",
+    "combination:two_responses",
+    "detectable_content:number_placeholders",
+    "detectable_content:postscript",
+    "detectable_format:constrained_response",
+    "detectable_format:json_format",
+    "detectable_format:multiple_sections",
+    "detectable_format:number_bullet_lists",
+    "detectable_format:number_highlighted_sections",
+    "detectable_format:title",
+    "keywords:existence",
+    "keywords:forbidden_words",
+    "keywords:frequency",
+    "keywords:letter_frequency",
+    "language:response_language",
+    "length_constraints:nth_paragraph_first_word",
+    "length_constraints:number_paragraphs",
+    "length_constraints:number_sentences",
+    "length_constraints:number_words",
+    "punctuation:no_comma",
+    "startend:end_checker",
+    "startend:quotation",
+)
 
 
-def _words(text: str) -> list[str]:
-    return re.findall(r"\w+", text)
-
-
-def _sentences(text: str) -> list[str]:
-    return [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
-
-
-def _json_ok(text: str) -> bool:
-    value = text.strip()
-    value = re.sub(r"^```(?:json|JSON)?\s*", "", value)
-    value = re.sub(r"\s*```$", "", value)
-    try:
-        json.loads(value)
-        return True
-    except ValueError:
-        return False
+def _check(instruction_id: str) -> Callable[[str, dict[str, Any]], bool]:
+    return lambda response, kwargs: constraints_hold(response, [instruction_id], [kwargs])
 
 
 CHECKS: dict[str, Callable[[str, dict[str, Any]], bool]] = {
-    "keywords:existence": lambda r, k: all(re.search(re.escape(w), r, re.IGNORECASE) for w in k["keywords"]),
-    "keywords:forbidden_words": lambda r, k: (
-        not any(re.search(r"\b" + re.escape(w) + r"\b", r, re.IGNORECASE) for w in k["forbidden_words"])
-    ),
-    "keywords:frequency": lambda r, k: _relation(
-        len(re.findall(re.escape(k["keyword"]), r, re.IGNORECASE)), k["frequency"], k["relation"]
-    ),
-    "length_constraints:number_words": lambda r, k: _relation(len(_words(r)), k["num_words"], k["relation"]),
-    "length_constraints:number_sentences": lambda r, k: _relation(len(_sentences(r)), k["num_sentences"], k["relation"]),
-    "detectable_format:number_bullet_lists": lambda r, k: (
-        len(re.findall(r"^\s*\*[^\*].*$", r, re.MULTILINE)) + len(re.findall(r"^\s*-.*$", r, re.MULTILINE)) == k["num_bullets"]
-    ),
-    "detectable_format:title": lambda r, k: any(t.strip("<> \n") for t in re.findall(r"<<[^\n]+>>", r)),
-    "detectable_format:number_highlighted_sections": lambda r, k: (
-        len([h for h in re.findall(r"\*[^\n\*]*\*", r) if h.strip("*").strip()]) >= k["num_highlights"]
-    ),
-    "detectable_format:json_format": lambda r, k: _json_ok(r),
-    "change_case:english_lowercase": lambda r, k: r == r.lower() and r != r.upper(),
-    "change_case:english_capital": lambda r, k: r == r.upper() and r != r.lower(),
-    "punctuation:no_comma": lambda r, k: "," not in r,
-    "startend:end_checker": lambda r, k: r.strip().strip('"').lower().endswith(k["end_phrase"].strip().lower()),
-    "startend:quotation": lambda r, k: len(r.strip()) > 1 and r.strip()[0] == '"' and r.strip()[-1] == '"',
-    "detectable_content:postscript": lambda r, k: bool(
-        re.search(r"^\s*" + re.escape(k["postscript_marker"]), r, re.MULTILINE | re.IGNORECASE)
-    ),
-    "combination:repeat_prompt": lambda r, k: r.strip().lower().startswith(k["prompt_to_repeat"].strip().lower()),
+    i: _check(i) for i in IFEVAL_INSTRUCTION_IDS if i in IMPLEMENTED_CONSTRAINTS
 }
 
 
 def supported(item: BenchmarkItem) -> bool:
-    return bool(item.data["instruction_ids"]) and all(i in CHECKS for i in item.data["instruction_ids"])
+    ids = item.data["instruction_ids"]
+    if not ids or not all(i in CHECKS for i in ids):
+        return False
+    try:
+        validate_if_rows([{"instruction_ids": list(ids), "kwargs": list(item.data["kwargs"]), "content": False}])
+    except ValueError:
+        return False
+    return True
 
 
 def score_response(response: str, instruction_ids: list[str], kwargs_list: list[dict[str, Any]]) -> float:
-    """1.0 if every instruction check holds (a check that raises counts as failed), else 0.0. Empty response fails."""
+    """1.0 if every instruction check holds, else 0.0 (malformed kwargs fail, never raise). Empty response fails.
+    Raises KeyError for an instruction id outside CHECKS."""
+    if len(instruction_ids) != len(kwargs_list):
+        raise ValueError("one kwargs entry per instruction id")
+    for instruction_id in instruction_ids:
+        if instruction_id not in CHECKS:
+            raise KeyError(f"Unsupported instruction {instruction_id}")
     if not response.strip():
         return 0.0
-    for instruction_id, kwargs in zip(instruction_ids, kwargs_list, strict=True):
-        check = CHECKS.get(instruction_id)
-        if check is None:
-            raise KeyError(f"Unsupported instruction {instruction_id}")
-        clean = {k: v for k, v in kwargs.items() if v is not None}
-        try:
-            if not check(response, clean):
-                return 0.0
-        except (KeyError, TypeError, ValueError, re.error):
-            return 0.0
-    return 1.0
+    return 1.0 if constraints_hold(response, instruction_ids, kwargs_list) else 0.0
 
 
 def load_items(dataset_id: str = cst.IFEVAL_DATASET, split: str = "train") -> list[BenchmarkItem]:
