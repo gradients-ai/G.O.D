@@ -521,7 +521,9 @@ async def test_tournament_details_pass_the_cascade_block_through_its_allowlist()
         "outcome": "win",
         "crown_outcome": None,
     }
-    assert block["prize"]["places"][1] == {"position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 2}
+    assert block["prize"]["places"][1] == {
+        "position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 2, "affine_bonus_wins": 0, "affine_prizes": 0,
+    }  # fmt: skip
     assert block["prize"]["of_total"] == 0.2
     assert latest["cascade"]["cascade"]["boss_hotkey"] == "z"
 
