@@ -25,7 +25,7 @@ Read [miner.md](miner.md) first for how repositories, images, the miner service 
 | Endpoint | `GET /training_repo/cascade`. Opt in with `cascade` in `MINER_TOURNAMENT_TYPES` |
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository, as in the text tournament |
 | Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey), plus a usable sha256 and `https` URL for every answers file you send |
-| Rounds | round 1 IF (top 4 go on), round 2 maths (top 1 goes on), the final code (the challenger against the boss) |
+| Rounds | round 1 IF (top 4 go on), round 2 maths (top 1 goes on), the final code (the challenger only), then the crown against the boss's stored benchmark scores |
 | Start model | `gradients-io-tournaments/affine-challenge-starting-point` in round 1, then the previous round's winning model |
 | Task score | accuracy on the round's questions: the mean of the stage's 0-or-1 grade over 4 samples per question, higher is better |
 | Entry fee | TBD. The enrolment code charges none today |
@@ -47,7 +47,7 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Code review, copy check | After that | Every entry is reviewed and every stage's files are compared. |
 | Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 2 hours (placeholder) on 2 H100s, then evaluation, top-ups if needed, the round's winner. |
 | Round 2 (maths) | After round 1 is published | The same. |
-| Final (code) | After round 2 is published | Training 4 hours (placeholder) on 8 H100s, then the verdict. If it is not done 12 hours (placeholder) after round 2 was published, an operator takes over. |
+| Final (code) | After round 2 is published | The challenger trains 4 hours (placeholder) on 8 H100s, then its checks, the crown and the verdict. If it is not done 12 hours (placeholder) after round 2 was published, an operator takes over. |
 
 Round hours will be set per week from measured step times (TBD).
 
@@ -215,11 +215,11 @@ Source: [`clean.py`](../validator/side_tournament/clean.py), [`grade.py`](../val
 | --- | --- | --- | --- | --- |
 | 1 | IF | every ready entrant, plus the boss | top 4 | `gradients-io-tournaments/affine-challenge-starting-point` |
 | 2 | Maths | round 1's advancers, plus the boss | top 1, the challenger (and a runner-up) | round 1's winning model |
-| Final | Code | the challenger and the boss | | round 2's winning model |
+| Final | Code | the challenger only | | round 2's winning model |
 
 - There is no round 3. The final is stored as round 4.
 - **Relay.** Every player of a round, the boss included, starts from the same model: the previous round's winner. You never train on from your own earlier output.
-- **The boss plays every round**, like a normal player. It is ranked but never cut and never takes an advancement place. It has no answers file.
+- **The boss plays rounds 1 and 2**, like a normal player. It is ranked but never cut and never takes an advancement place. It has no answers file. It does not train in the final.
 - A player with no result on the round (training failed, no model, an adapter, a failed evaluation) has no scores and does not advance.
 
 ### The cut
@@ -255,12 +255,12 @@ A gate checks that a new model did not lose an earlier stage's skill.
 | 1 (IF) | the candidate against the round's start model | MMLU-Pro | no gate falls by more than its allowance |
 | 2 (maths) | the candidate against the round's start model | the IF pool's round 2 slice (300 held-out IF questions) | no gate falls by more than its allowance |
 | Final (code), from week 2 | the challenger against the final's start model | the IF pool's final slice (300 held-out IF questions), maths (AIME-style) | no gate falls by more than its allowance |
-| Final (code), from week 2, after the checks above pass | the challenger against the boss's stored scores | IFEval, MMLU-Pro, LiveCodeBench. Terminal-Bench 2: planned | see [The final and the boss](#the-final-and-the-boss) |
+| Final (code), from week 2, after the checks above pass | the challenger against the boss's stored scores | the crown benchmarks | the crown, see [The final and the boss](#the-final-and-the-boss) |
 
 - A held-out slice is graded with its stage's own reward function, with the same prompts as that stage's round.
 - Round 2 and the final use different IF slices, so the final's IF gate questions were never evaluated before the final.
 - Each public benchmark's items are drawn once, with one fixed seed, so every round, model and week sees the same items. Set sizes are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
-- A model's score on a public benchmark is measured once and then reused. The boss's scores are the ones measured when it was first gated; only the challenger is evaluated each week.
+- A model's score on a public benchmark is measured once and then reused, across weeks too. Only the challenger is evaluated each week.
 - A held-out slice is new every tournament, so both models are evaluated on it every time.
 - LiveCodeBench is graded like the code stage: the GPU only generates, and the same sandboxed CPU grader runs the tests.
 - An allowance is set just above that gate's run-to-run noise. The values are TBD. Until they are measured, the code uses a placeholder from the set's size.
@@ -270,23 +270,43 @@ Source: [`gates.py`](../validator/side_tournament/gates.py), [`ops/tools/benchma
 
 ## The final and the boss
 
-The miner kept by round 2's cut is the challenger. It plays the boss on the code stage. Round 2's runner-up does not play; it can still be paid 2nd in week 1.
+The miner kept by round 2's cut is the challenger. Round 2's runner-up does not play; it can still be paid 2nd in week 1.
 
-- **The boss.** From week 2 the boss is the previous Cascade champion's script at the commit it won with. In week 1 there is no champion: the current text champion's script plays, as a baseline only.
-- Both train from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model). The challenger gets its code answers file; the boss gets none.
-- Both are scored on the code pool's 500 final questions.
-- **The boss's benchmark scores.** For the benchmarks against the boss, the boss is the champion's final model from the tournament it won, not the boss trained this week. Its scores are its first stored ones. If it has none yet, it is evaluated once and those are kept.
-- Planned: from week 2, round 1 starts from the previous champion's final model. Today round 1 starts from the task's model.
+**The final round.** The challenger alone trains on the code stage, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), with its code answers file. It is scored on the code pool's 500 final questions. The boss does not train in the final.
+
+**The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF final slice and maths (see [Gates](#gates)). If it fails, the boss holds.
+
+**The boss.** From week 2 the boss is the current Cascade champion: in rounds 1 and 2 its script plays at the commit it won with. In week 1 there is no champion: the current text champion's script plays rounds 1 and 2, as a baseline only. In the final the boss is the model the champion won with: its trained model from the week it took the title. Nothing is trained or evaluated again for it: its scores on the crown benchmarks were measured and stored in that week, and they are reused every week it holds.
+
+**The crown.** The challenger's model is then scored on the crown benchmarks, the same questions the boss's scores were measured on:
+
+| Benchmark | Questions |
+| --- | --- |
+| IFEval | 300 |
+| AIME (2025) | 30 |
+| BeyondAIME | 100 |
+| LiveCodeBench | 100 |
+| MMLU-Pro | 500 |
+| Terminal-Bench 2 | planned (off) |
+| A 7th benchmark | TBD: IFBench or GPQA-Diamond |
+
+- Each question is answered several times (4 completions on the GRPO path, 5 runs per Terminal-Bench 2 task), and its score is the mean. The two models are compared question by question on the same questions.
+- Each benchmark is one head-to-head, decided as a GRPO task is in the [main tournaments](miner.md): it is a **win** when the challenger is ahead by at least 1 point and a 99% paired bootstrap says the lead is above zero. A non-win is **ahead** when the challenger's score is higher, **level** otherwise, and **beyond** when the boss itself passes that test against the challenger.
+- **The challenger takes the crown** when it has at most 2 non-wins, no non-win is beyond, and, with 2 non-wins, at least one is ahead. This is the main tournaments' crown rule. It is read on the benchmarks that run (5 while Terminal-Bench 2 is off and the 7th is not chosen).
+- A benchmark that fails to run counts as beyond, so the boss holds.
+- Set sizes and dataset ids are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
 
 | Week | The challenger wins when |
 | --- | --- |
-| Week 1 | always. It becomes the champion. |
-| From week 2 | it beats the boss on the final questions (paired 99% lower bound of challenger minus boss above zero) and passes the final gate: the average uplift over the final's gates is above zero, at most one gate goes down, and that one by no more than its allowance. Otherwise the boss holds and its owner stays champion. |
+| Week 1 | always. There is no boss yet. It becomes the champion, and its model's scores on the crown benchmarks are measured and stored: they are the boss's from week 2. |
+| From week 2 | it passes the regression checks and takes the crown. Otherwise the boss holds and its owner stays champion. |
 
 - From week 2, if the challenger's final training fails, the boss holds.
-- The verdict lists lower bounds and uplifts, never a model's own score.
+- If the champion has no trained model (its final training failed in week 1), there are no boss scores: a challenger that passes the regression checks wins, and its scores are stored.
+- Planned: from week 2, round 1 starts from the previous champion's final model. Today round 1 starts from the task's model.
+- The verdict lists each benchmark's result and the gap to the boss in points, never a model's own score.
 
-Source: [`final.py`](../validator/side_tournament/final.py).
+Source: [`final.py`](../validator/side_tournament/final.py), [`gates.py`](../validator/side_tournament/gates.py) (`crown_rule`), [`crown.py`](../validator/tournament/crown.py).
 
 ## What your code receives
 
@@ -365,12 +385,12 @@ Source: [`evals.py`](../validator/side_tournament/evals.py), the reward function
 
 ## Payout
 
-Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a bonus: +5 points to 2nd for each task on which it beat the boss, out of 1st's share, the same rule as the [main tournaments](miner.md#split-over-the-paid-places). The tasks that count are round 1, round 2 and the final, so 2nd is at most 20%.
+Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a bonus: +5 points to 2nd for each task on which it beat the boss, out of 1st's share, the same rule as the [main tournaments](miner.md#split-over-the-paid-places). The tasks that count are round 1, round 2 and the final, so 2nd is at most 20%. The final counts as beaten when the challenger takes the crown.
 
 | Result | 1st | 2nd |
 | --- | --- | --- |
 | Week 1 | the challenger | round 2's runner-up, 5% |
-| The challenger beats the boss | the challenger | the old champion, 5% |
+| The challenger takes the crown | the challenger | the old champion, 5% |
 | The boss holds | the champion who owns the boss | the challenger, 5% + 5 per task beaten |
 
 - An unfilled place is not paid.
@@ -458,7 +478,7 @@ Put a file of the cleaned form (`id`, `completion`, `score`) at `answers/answers
 
 **Can I start from my own round 1 model?** No. Every player starts from the round's start model.
 
-**What does the boss get?** The same task and start model, and no answers file.
+**What does the boss get?** In rounds 1 and 2, the same task and start model, and no answers file. In the final it does not train: the challenger is compared with its stored benchmark scores.
 
 **Is anything paid yet?** No. Payouts are recorded only (planned).
 
