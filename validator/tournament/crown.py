@@ -244,7 +244,8 @@ def grpo_head_to_head(
     paired: PairedLossComparison | None,
     boss_takes_paired_test: bool,
 ) -> HeadToHead:
-    """Decide one absolutely scored GRPO task: the score is the mean reward in [0, 1], higher is better.
+    """Decide one absolutely scored GRPO task: the score is the mean reward in [0, 1] (on the Affine task, which adds 0.5 x
+    its IFEval score, in [0, 1.5]), higher is better.
 
     A challenger with no valid score: beyond both allowances. A boss with no valid score while the challenger has one: a win.
     With both valid, a win when ``paired`` (thresholds.PASS_RATE_RULE on the per-prompt results) is a comparison the

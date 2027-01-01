@@ -27,8 +27,8 @@ from core.models.quant_models import QuantFreeformRule
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.infrastructure.minio_client import async_minio_client
+from validator.scoring.affine_quant_ranking import freeform_policy
 from validator.tasks.models import AnyTypeTask
-from validator.tasks.models import freeform_penalty_policy
 
 
 if TYPE_CHECKING:
@@ -235,7 +235,7 @@ def convert_task_to_task_details(task: AnyTypeTask) -> AnyTypeTaskDetails:
             result_model_name=task.result_model_name,
         )
     elif task.task_type == TaskType.QUANTFREEFORMTASK:
-        rule = QuantFreeformRule.of(freeform_penalty_policy(task))
+        rule = QuantFreeformRule.of(freeform_policy(task))
         return QuantFreeformTaskDetails(
             id=task.task_id,
             account_id=task.account_id,

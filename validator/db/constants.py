@@ -273,6 +273,10 @@ QUANT_FAILURE = "quant_failure"
 EVAL_GPU = "eval_gpu"  # QuantEvalGpu JSON: the GPU (and, for quant, the SKU) the eval ran on
 DECODER_BUILD_WARNING = "decoder_build_warning"
 
+# Task Nodes Affine columns: the parts of an Affine task's score; NULL for every other task
+AFFINE_SCORE = "affine_score"  # mean sample score on the task's own prompts
+IFEVAL_PROMPT_STRICT = "ifeval_prompt_strict"  # IFEval prompt-level strict accuracy
+
 # Tournament Participants decoder snapshot columns (DECODER_SHA256 above is shared)
 DECODER_OBJECT_NAME = "decoder_object_name"
 DECODER_XZ_BYTES = "decoder_xz_bytes"
@@ -364,9 +368,13 @@ QUANT_SOURCE_TOURNAMENT_ID = "source_tournament_id"
 QUANT_SOURCE_SLOT = "slot"
 QUANT_SOURCE_ROLE = "source_role"
 QUANT_SOURCE_TASK_ID = "source_task_id"
+QUANT_SOURCE_KIND = "source_kind"
 QUANT_SOURCE_MODEL_REPO = "source_model_repo"
 QUANT_SOURCE_IS_FALLBACK = "source_is_fallback"
 QUANT_SOURCE_SUPERSEDED = "superseded"
+# The Affine slots that fell back to their normal compression task (validator/tournament/seed_tasks.py)
+QUANT_AFFINE_FALLBACKS_TABLE = "quant_affine_fallbacks"
+QUANT_AFFINE_FALLBACK_REASON = "reason"
 
 
 # Boss rank comparisons: a paid contender of a tournament the boss kept, compared with the boss on average round rank

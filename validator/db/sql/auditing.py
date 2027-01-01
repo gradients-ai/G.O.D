@@ -1,4 +1,5 @@
 import json
+import math
 
 from asyncpg import Connection
 from fastapi import Depends
@@ -602,6 +603,8 @@ async def get_task_with_hotkey_details(task_id: str, config: Config = Depends(ge
             tn.{cst.TEST_LOSS},
             tn.{cst.SYNTH_LOSS},
             tn.{cst.SCORE_REASON},
+            tn.{cst.AFFINE_SCORE},
+            tn.{cst.IFEVAL_PROMPT_STRICT},
             RANK() OVER (ORDER BY {rank_order}) as rank,
             s.{cst.REPO},
             o.{cst.OFFER_RESPONSE}
@@ -631,6 +634,10 @@ async def get_task_with_hotkey_details(task_id: str, config: Config = Depends(ge
         float_fields = [cst.QUALITY_SCORE, cst.TEST_LOSS, cst.SYNTH_LOSS]
         for field in float_fields:
             result_dict[field] = normalise_float(result_dict[field])
+        for field in (cst.AFFINE_SCORE, cst.IFEVAL_PROMPT_STRICT):
+            # NULL outside an Affine task; HotkeyDetails then leaves the field out.
+            value = result_dict.get(field)
+            result_dict[field] = None if value is None or not math.isfinite(value) else float(value)
 
         hotkey_details.append(HotkeyDetails(**result_dict, quant_scorecard=scorecards.get(result_dict[cst.HOTKEY])))
 

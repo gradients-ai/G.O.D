@@ -1,7 +1,6 @@
-"""Every tournament type pays its places from one pool: its dynamic base share. A tournament won by the burn hotkey adds
+"""Every tournament type pays its places from one pool: its share of the split. A tournament won by the burn hotkey adds
 nothing, and the pools and what they pay always add up."""
 
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -11,7 +10,7 @@ import pytest
 
 import validator.scoring.constants as cts
 from core.models.tournament_models import TournamentType
-from validator.scoring.emission_balance import compute_dynamic_base_weights
+from validator.scoring.emission_balance import fixed_split
 from validator.scoring.weights import apply_quant_tournament_weights
 from validator.scoring.weights import apply_tournament_weights
 from validator.scoring.weights import build_tournament_audit_data
@@ -25,7 +24,7 @@ BOSS = cts.EMISSION_BURN_HOTKEY
 CHAMPION = "5Champion"
 SECOND = "5Second"
 THIRD = "5Third"
-BASE = {TEXT: 0.3, QUANT: 0.4, IMAGE: 0.3}
+BASE = {TEXT: 0.3, QUANT: 0.4, IMAGE: 0.3}  # a split with no burn, so every place of every pool is visible
 FIRST_SHARE, SECOND_SHARE, THIRD_SHARE = 0.85, 0.10, 0.05  # the base shares, no bonus
 
 
@@ -55,7 +54,7 @@ async def _audit(winner: str, base_winner: str | None, base: dict[TournamentType
         patch("validator.scoring.weights.get_weekly_task_participation_data", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_boss_rank_comparisons", AsyncMock(return_value=[])),
         patch("validator.scoring.weights.get_boss_head_to_heads", AsyncMock(return_value=[])),
-        patch("validator.scoring.weights.get_emission_base_weights", AsyncMock(return_value=(dict(base), False))),
+        patch("validator.scoring.weights.fixed_split", return_value=dict(base)),
     ):
         return await build_tournament_audit_data(MagicMock())
 
@@ -69,7 +68,7 @@ async def _node_weights(audit, hotkeys: list[str]) -> dict[str, float]:
 
 
 @pytest.mark.asyncio
-async def test_each_types_pool_is_its_dynamic_base_share_whoever_won():
+async def test_each_types_pool_is_its_share_whoever_won():
     for winner, base_winner in ((CHAMPION, BOSS), (BOSS, CHAMPION), (BOSS, None)):
         audit = await _audit(winner, base_winner)
 
@@ -107,10 +106,8 @@ async def test_a_tournament_won_by_the_burn_hotkey_with_no_known_champion_gets_n
     assert sum(weights.values()) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("text,quant,image", list(product([None, 3, 40, 1000], repeat=3)))
-def test_pools_sum_to_one_and_distributed_plus_undistributed_equal_the_total(text, quant, image):
-    pools = compute_dynamic_base_weights({TEXT: text, QUANT: quant, IMAGE: image})
-    assert sum(pools.values()) == pytest.approx(1.0, abs=1e-12)
+@pytest.mark.parametrize("pools", [fixed_split(), BASE, {TEXT: 0.5, QUANT: 0.5, IMAGE: 0.0}])
+def test_distributed_plus_undistributed_equal_the_pools(pools):
 
     hotkey_to_node_id = {"a": 0, "b": 1, "c": 2}
     node_weights = [0.0] * 3
@@ -120,5 +117,5 @@ def test_pools_sum_to_one_and_distributed_plus_undistributed_equal_the_total(tex
     undistributed = apply_tournament_weights(first_two_only, full, hotkey_to_node_id, node_weights, pools[TEXT], pools[IMAGE])
     undistributed += apply_quant_tournament_weights(full, hotkey_to_node_id, node_weights, pools[QUANT])
 
-    assert sum(node_weights) + undistributed == pytest.approx(1.0)
+    assert sum(node_weights) + undistributed == pytest.approx(sum(pools.values()))
     assert undistributed == pytest.approx(pools[TEXT] * THIRD_SHARE)  # the unfilled third place of text

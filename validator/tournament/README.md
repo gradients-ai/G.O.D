@@ -37,6 +37,8 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `performance_utils.py` | Shared performance helpers. |
 | `quant_reference.py` | Which bf16 model a compression result is normalised by. |
 | `quant_reference_prepass.py` | Measures each task's bf16 reference before miners train. |
+| `affine_quant.py` | The Affine compression task: the round 3 slot it takes and the Affine model it compresses (`AFFINE_QUANT_MODEL_REPO`). |
+| `quant_kind_draw.py` | The kind (free, fixed, mixed precision or MLX), format and budget each compression slot draws per tournament. |
 | `quant_sources.py` | The link between a compression tournament and its text tournament. |
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
 | `repo_diff_report.py` | Repository diff report for a completed tournament. |
@@ -83,11 +85,11 @@ The image tournament has no seed tasks: the boss trains each round's task in the
 ## Compression tournament flow
 
 1. **Binding.** The compression tournament binds to one text tournament ([Sources](#sources)). Until one qualifies it waits.
-2. **Seeds.** When the first round is created, the seven compression seeds are created. Each is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
-3. **Round 1.** A fixed mixed-precision task on the text boss's `text_r1` model. All enrolled miners and the boss train it.
+2. **Seeds.** When the first round is created, the seven compression seeds are created. Each, except the self-contained `quant_r3` Affine task which is prepped at once, is held until the text boss's model for it has landed, then prepped. None is trained before its round ([Seeds](#seeds)).
+3. **Round 1.** A task of the kind the tournament drew for it (`quant_kind_draw.py`: free, fixed, mixed precision or MLX; the same holds for every round and boss-round task) on the text boss's `text_r1` model. All enrolled miners and the boss train it.
 4. **Entry gates.** As in the text flow, before round 2 is built.
-5. **Round 2.** A fixed task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
-6. **Round 3.** A freeform task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
+5. **Round 2.** A task on the `text_r2` model. After the cut, the viability cut drops any miner that cannot finish top or joint top after round 3.
+6. **Round 3.** The Affine task: Affine-I-9B compressed on the Affine maths rollouts, with the kind and format the slot drew. Only after the fallback is it a task on the `text_r3` model, the medium instruct task. Text round 3's GRPO model is never compressed.
 7. **Early stop.** The check after round 3 can end the tournament ([Early stop](#early-stop)).
 8. **Boss round.** The four boss-round seeds are attached, and the boss and the challenger train them ([Seeds](#seeds)). The tasks are in the [compression guide](../../docs/miner_compression.md#the-boss-round).
 9. **Crown and placements.** See [Crown, early stop and placements](#crown-early-stop-and-placements).
@@ -141,7 +143,7 @@ What a win is depends on the task. A non-win is banded on the compared value alo
 | Compression | freeform | `QUANT_FREEFORM_BOSS_BYTE_MARGIN` fewer effective bytes | `CROWN_LARGER_ALLOWANCE` on extra effective bytes |
 | Compression | fixed | paired test and `QUANT_FIXED_BOSS_MIN_IMPROVEMENT` on the loss | `CROWN_LARGER_ALLOWANCE` on the scalar loss |
 
-On the GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. A change to the evaluation settings or to a task's reward functions changes the fingerprint, so such changes are deployed only between tournaments. A pair needs both per-prompt results, of the same length, each with the same eval-set fingerprint. It is a win when the mean gap over the paired prompts is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
+On the GRPO task the score is a mean reward in [0, 1] (on the Affine task, the Affine score plus 0.5 x the IFEval score, in [0, 1.5]; its per-prompt results are pre-weighted so a mean gap is a gap in that score, see [IFEval on the Affine task](../evaluation/README.md#ifeval-on-the-affine-task)), the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. A change to the evaluation settings or to a task's reward functions changes the fingerprint, so such changes are deployed only between tournaments. A pair needs both per-prompt results, of the same length, each with the same eval-set fingerprint. It is a win when the mean gap over the paired prompts is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
 
 <a id="missing-scores"></a>**Missing scores.** An image crown task, or the GRPO task of a text tournament, on which both entries trained and neither has a valid score is not decided (`round_results.CrownEvaluationFault`). This holds even when both evaluations finished (for example both scored as failed): the round is paused and an alert is sent once, at the round-3 early-stop check and in the boss round. A human checks the task; usually the boss keeps the crown. The round resolves on its own once valid results exist. A failed training on either side is decided as usual, never a fault.
 
@@ -274,7 +276,7 @@ A seed is a task the boss trains with its pinned repo and commit, created when t
 | `text_continuous` | text | continuous task | boss round |
 | `quant_r1` | compression | compression of the `text_r1` model | round 1 |
 | `quant_r2` | compression | compression of the `text_r2` model | round 2 |
-| `quant_r3` | compression | compression of the `text_r3` model | round 3 |
+| `quant_r3` | compression | the Affine task, a compression of Affine-I-9B (of the `text_r3` model after the fallback) | round 3 |
 | `boss_r2_freeform` | compression | compression of the `text_r2` model | boss round |
 | `boss_r3_fixed` | compression | compression of the `text_r3` model | boss round |
 | `boss_continuous_freeform`, `boss_continuous_fixed` | compression | compression of the `text_continuous` model | boss round |
@@ -317,7 +319,8 @@ The 20th prep-stage rejection marks the role `failed`.
 - While a role's latest row is `replaced`, its round waits in `PENDING`.
 - Once a compression tournament is decided, its unattached seeds are retired untrained (a seed whose prep is in flight is retired once prep ends). None is replaced.
 - A role out of replacements raises one Discord alert per tournament and role, per validator process.
-- Each fixed-track slot of a compression tournament takes its format from draws seeded by the tournament (`quant_slot_format`), so a redraw of a slot gets the same format. Round 1 is mixed precision with the first budget of `QuantMixedFormat` shuffled. Round 2 and the boss round's round-3 fixed task (the first two of `QUANT_FIXED_FORMAT_SLOTS`) take the first two formats of `LAUNCH_QUANT_FORMATS` shuffled, which hold one 2-bit and one 3-bit format. The boss round's continuous-model fixed task is mixed precision on the second budget with probability `QUANT_BOSS_CONTINUOUS_MIXED_PROBABILITY`, else the third format. No format or budget repeats within a tournament.
+- Every slot of every compression tournament draws its kind (free, fixed, mixed precision or MLX), named format and, when free, nats budget from one draw seeded by the tournament (`quant_kind_draw.py`): the seven slots in `QUANT_KIND_DRAW_SLOTS` order, kinds without replacement until each has been used, then again without repeating a bit width already picked (`QUANT_DRAW_KINDS` holds each kind's options). The slot's task type follows the kind, so a slot named `*_freeform` can hold a fixed-track task. A redraw of a slot gets the same result.
+- The round 3 slot of every compression tournament (`AFFINE_QUANT_SLOT`, `affine_quant.affine_slot`; seed role `quant_r3`) is the Affine task. The round's miners and the boss train it, and the head-to-heads of rounds 1-3 count for the Affine task prize. It is a self-contained task (created `pending`, no text seed, `quant_task_sources.source_kind` `affine`) on Affine's Affine-I-9B as a text-only copy in the team org (`AFFINE_QUANT_MODEL_REPO`, refused at any commit but `AFFINE_QUANT_MODEL_REVISION`), with the slot's kind, format and budget. Its train data is the Affine rollouts file; prep draws 500 test prompts from the Affine test pool (graded by generation) and the calibration prompts from the rest of the pool. A replacement keeps the replaced task's model. The slot takes its normal compression task instead, for the rest of the tournament and with a Discord alert, once `AFFINE_QUANT_FALLBACK_PREP_FAILURES` of its Affine tasks failed prep, or once the Affine task keeps failing to be created well into the tournament (`AFFINE_QUANT_FALLBACK_*` in `constants.py`); a seed replacement and a round-task replacement both apply this. The fallback is recorded in `quant_affine_fallbacks`.
 
 </details>
 

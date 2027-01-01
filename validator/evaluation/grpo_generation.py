@@ -15,6 +15,7 @@ from typing import Protocol
 
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import model_validator
 
 import validator.evaluation.constants as vcst
 from core.models.dataset_models import GrpoDatasetType
@@ -81,10 +82,23 @@ class GrpoGenerationJob(BaseModel):
     original_model: str
     prompts: list[str]
     system_prompt: str | None = None
+    # One system prompt per prompt (None: that prompt has none), in place of system_prompt; None: system_prompt for all.
+    # The Affine task's IFEval prompts are sent without the task's system prompt this way.
+    system_prompts: list[str | None] | None = None
     seed_key: str
     settings: GrpoGenerationSettings
     # Wall-clock time (Unix seconds) at which every engine stops and its unfinished samples score 0; None: no limit.
     deadline_unix: float | None = None
+
+    @model_validator(mode="after")
+    def _one_system_prompt_per_prompt(self) -> "GrpoGenerationJob":
+        if self.system_prompts is not None and len(self.system_prompts) != len(self.prompts):
+            raise ValueError(f"{len(self.system_prompts)} system prompts for {len(self.prompts)} prompts")
+        return self
+
+    def prompt_system_prompts(self) -> list[str | None]:
+        """Each prompt's system prompt, in prompt order."""
+        return list(self.system_prompts) if self.system_prompts is not None else [self.system_prompt] * len(self.prompts)
 
 
 class GrpoGenerationOutput(BaseModel):
@@ -118,6 +132,8 @@ class GrpoShardOutput(BaseModel):
 
 class GrpoShardStage(str, Enum):
     ENGINE_START = "engine_start"
+    # The engine started but what it loaded breaks the task's quant spec (quant grade mode only: quant_grade_shard.py).
+    LAYER_CHECK = "layer_check"
     GENERATION = "generation"
     # Killed because another engine of the same evaluation failed first.
     STOPPED = "stopped"

@@ -157,6 +157,20 @@ def test_grading_in_worker_processes_matches_inline_and_runs_in_their_main_threa
     assert inline == in_workers == [[[1.0, 1.0], [0.0, 1.0]], [[1.0, 1.0]], [[0.0, 1.0]]]
 
 
+@pytest.mark.parametrize("processes", [0, 2])
+def test_grading_progress_ends_at_the_total(monkeypatch, processes):
+    lines = []
+    monkeypatch.setattr(grpo_rewards.logger, "info", lines.append)
+    chunks = [GradingChunk(completions=[["4"]], extra_data=[{"answer": "4"}]) for _ in range(3)]
+
+    grade_in_workers([_rf(ANSWER_FN, 1.0)], SAMPLE_ROWS, chunks, processes=processes)
+
+    progress = [line for line in lines if line.startswith("Eval progress [grpo grading]")]
+    assert progress[0].startswith("Eval progress [grpo grading]: 0/3 ")
+    assert progress[-1].startswith("Eval progress [grpo grading]: 3/3 (100.0%)")
+    assert sum("3/3" in line for line in progress) == 1
+
+
 def test_a_function_raising_in_a_worker_fails_the_grading():
     functions = [_rf(LENGTH_FN.replace("min(len(c), 10) / 10", "1 / (len(c) - 1)"), 1.0)]
 

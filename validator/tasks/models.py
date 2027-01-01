@@ -1,14 +1,15 @@
 import hashlib
 import math
 from datetime import datetime
-from datetime import timezone
 from enum import Enum
 from uuid import UUID
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import SerializerFunctionWrapHandler
 from pydantic import field_validator
+from pydantic import model_serializer
 from pydantic import model_validator
 
 from core.constants.environments import EnvironmentName
@@ -33,10 +34,8 @@ from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.scoring.constants import QUANT_BAR_CAP
-from validator.scoring.constants import QUANT_NATS_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_NATS_CAP_MULTIPLE
 from validator.scoring.constants import QUANT_NATS_LN_PENALTY_AT_CAP
-from validator.scoring.constants import QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM
 from validator.scoring.constants import QUANT_NATS_ZERO_BUDGET_CAP
 from validator.scoring.constants import QUANT_PENALTY_CURVATURE
 from validator.scoring.constants import QUANT_PENALTY_KNEE
@@ -163,7 +162,8 @@ def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
 
 def is_absolutely_scored_grpo(task: RawTask) -> bool:
     """Whether a task is a GRPO task scored per model (grpo_requires_absolute_scoring): its score is the mean reward in
-    [0, 1] and it stores a per-prompt vector with an eval-set fingerprint for every model."""
+    [0, 1] (on an Affine task with IFEval, plus 0.5 x its IFEval score, in [0, 1.5]) and it stores a per-prompt vector
+    with an eval-set fingerprint for every model."""
     return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
         GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
     )
@@ -271,11 +271,21 @@ class QuantRawTask(RawTask):
     Fields shared by both quant tracks, stored in the quant_tasks table. Not itself a task type.
     """
 
-    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType
+    # Instruct or chat data for a task judged on loss; GRPO columns for an Affine compression task (is_affine_quant_task),
+    # which is graded by generation on held-out Affine maths prompts.
+    dataset_type: InstructTextDatasetType | ChatTemplateDatasetType | GrpoDatasetType
     file_format: FileFormat = FileFormat.HF
     # The text seed task whose boss output this chained task compresses (set at release).
     upstream_task_id: UUID | None = None
     synthetic_data: str | None = None
+
+
+def is_affine_quant_task(task) -> bool:
+    """An Affine compression task: a quant task whose dataset_type is a GrpoDatasetType (Affine's model, the Affine rollouts
+    as train data, graded by generation on held-out Affine maths prompts). Every other quant task is on instruct or chat data."""
+    return getattr(task, "task_type", None) in QUANT_TASK_TYPES and isinstance(
+        getattr(task, "dataset_type", None), GrpoDatasetType
+    )
 
 
 class ContinuousChunk(BaseModel):
@@ -377,14 +387,6 @@ class QuantFreeformRawTask(QuantRawTask):
     task_type: TaskType = TaskType.QUANTFREEFORMTASK
 
 
-def quant_penalty_unit_for(tournament_created_at: datetime) -> QuantPenaltyUnit:
-    """The unit a tournament's freeform tasks are set in: nats when the tournament was created on or after
-    QUANT_NATS_BUDGET_EFFECTIVE_FROM, ratio before. A naive timestamp is UTC."""
-    if tournament_created_at.tzinfo is None:
-        tournament_created_at = tournament_created_at.replace(tzinfo=timezone.utc)
-    return QuantPenaltyUnit.NATS if tournament_created_at >= QUANT_NATS_BUDGET_EFFECTIVE_FROM else QuantPenaltyUnit.RATIO
-
-
 class NatsPenalty(BaseModel):
     """A nats task's pinned penalty columns for one budget: knee (penalty_knee), curvature and cap (bar_cap)."""
 
@@ -402,14 +404,6 @@ def nats_penalty_for_budget(budget_nats: float) -> NatsPenalty:
     # Rounded so the 0.04 budget pins exactly 2500 rather than a float-noise neighbour.
     curvature = round(QUANT_NATS_LN_PENALTY_AT_CAP / (cap - budget_nats) ** 2, 6)
     return NatsPenalty(knee=budget_nats, curvature=curvature, cap=cap)
-
-
-def quant_draws_nats_budget(tournament_created_at: datetime) -> bool:
-    """Whether a tournament's nats freeform tasks take drawn budgets: created on or after
-    QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM. A naive timestamp is UTC."""
-    if tournament_created_at.tzinfo is None:
-        tournament_created_at = tournament_created_at.replace(tzinfo=timezone.utc)
-    return tournament_created_at >= QUANT_NATS_SAMPLED_BUDGET_EFFECTIVE_FROM
 
 
 def freeform_penalty_policy(task: QuantFreeformRawTask) -> QuantFreeformPenalty:
@@ -628,6 +622,18 @@ class HotkeyDetails(BaseModel):
     score_reason: str | None = None
     offer_response: dict | None = None
     quant_scorecard: QuantFreeformScorecard | None = None
+    # Affine task only: the two parts of test_loss (affine_score + IFEval weight x ifeval_prompt_strict). Left out of the
+    # JSON when absent, so every other task's row serialises as it did before.
+    affine_score: float | None = None
+    ifeval_prompt_strict: float | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_affine_parts(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        for field in ("affine_score", "ifeval_prompt_strict"):
+            if getattr(self, field) is None:
+                data.pop(field, None)
+        return data
 
 
 class InstructTextTaskWithHotkeyDetails(InstructTextTask):

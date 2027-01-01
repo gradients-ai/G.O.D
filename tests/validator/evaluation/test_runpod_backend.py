@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from validator.evaluation import remote
+import validator.evaluation.constants as vcst
 from validator.evaluation import runpod
 from validator.evaluation.basilica import EvaluationCapacityUnavailable
 from validator.evaluation.docker_evaluation import _effective_remote_file_format
@@ -52,6 +53,19 @@ def test_service_plan_uses_all_regions_and_fixed_a100_by_default(monkeypatch):
     assert config["resources"]["disk"]["size"] == {"min": "150GB"}
     assert config["max_duration"] == 14400
     assert "regions" not in config
+
+
+def test_service_plan_takes_a_longer_max_duration_when_asked():
+    payload = runpod._build_service_plan(
+        run_name="god-eval-abc",
+        image="eval:test",
+        source="print('runner')",
+        env={"MODELS": "org/model"},
+        gpu_count=2,
+        max_duration_seconds=vcst.AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS,
+    )
+
+    assert payload["plan"]["run_spec"]["configuration"]["max_duration"] == vcst.AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS
 
 
 def test_service_plan_only_limits_regions_when_configured(monkeypatch):

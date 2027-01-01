@@ -678,3 +678,34 @@ def test_a_grading_failure_escaping_the_repo_is_an_evaluation_error(monkeypatch,
 
     assert EVALUATION_ERROR_RESULT_KEY in results[REPO]
     assert "GradingFailed" in results[REPO][EVALUATION_ERROR_RESULT_KEY]
+
+
+def test_the_affine_generation_limit_is_4_h_and_fires_before_its_backend_limit():
+    assert vcst.AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS == 4 * 3600
+    assert vcst.GRPO_EVAL_GENERATION_TIMEOUT_SECONDS == 12600
+    assert (
+        vcst.AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS
+        + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+        + vcst.GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS
+        <= vcst.AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS
+    )
+    assert vcst.AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS <= min(vcst.EVAL_BASILICA_TTL_SECONDS, vcst.EVAL_BASILICA_MAX_POLL_SECONDS)
+
+
+def test_a_generation_limit_can_be_given(monkeypatch):
+    seen = {}
+
+    def fake_run(command, timeout_seconds):
+        seen["timeout"] = timeout_seconds
+        seen["deadline"] = json.loads(Path(command[-2]).read_text())["deadline_unix"]
+        return -9
+
+    monkeypatch.setattr(grpo_absolute, "run_process_tree", fake_run)
+    job = GrpoGenerationJob(
+        repo=REPO, original_model=BASE, prompts=["Q"], seed_key="t", settings=grpo_absolute.generation_settings()
+    )
+
+    grpo_absolute.generate_in_subprocess(job, generation_timeout_seconds=100)
+
+    assert seen["timeout"] == 100 + vcst.GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+    assert seen["deadline"] == pytest.approx(time.time() + 100, abs=60)

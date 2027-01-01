@@ -604,7 +604,7 @@ class Cup:
             ("is_seeded_text_tournament", seeded_flag),
         ]:
             mp.setattr(rr, name, fake)
-        mp.setattr(rr, "planned_round_ordered_hotkeys", AsyncMock(side_effect=lambda *_: list(self.ordering)))
+        mp.setattr(rr, "planned_round_ordered_hotkeys", AsyncMock(side_effect=lambda *_, **__: list(self.ordering)))
         mp.setattr(rr, "get_task_gpu_requirement", lambda _task: GpuRequirement.H100_1X)
         mp.setattr(rr, "_CROWN_VERDICTS", {})
         mp.setattr(rr, "_GPU_REQUIREMENTS", {})

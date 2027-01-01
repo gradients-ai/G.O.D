@@ -1,4 +1,4 @@
-"""Multi-match group standings: average rank, then summed normalised gap, then a per-round seeded shuffle."""
+"""Multi-match group standings: average rank, then summed normalised gap, then the most recent round's rank, then hotkey."""
 
 import pytest
 
@@ -61,11 +61,6 @@ def _latin_square(hotkeys):
     ]
 
 
-def _expected_shuffle(hotkeys, round_id):
-    index = rr.seeded_order(hotkeys, rr.tiebreak_seed(round_id))
-    return sorted(hotkeys, key=index.__getitem__)
-
-
 @pytest.mark.asyncio
 async def test_equal_average_rank_goes_to_the_smaller_gap(wire):
     # A wins task 0 narrowly and loses task 1 badly; B is the reverse. Both average rank 1.5.
@@ -90,34 +85,30 @@ async def test_gap_is_normalised_per_task(wire):
 
 
 @pytest.mark.asyncio
-async def test_full_tie_follows_the_round_seeded_shuffle(wire):
+async def test_tie_on_rank_and_gap_goes_to_the_better_rank_in_the_most_recent_round(wire):
+    # A latin square over two rounds: every hotkey ties on average rank and summed gap; the last two tasks are round 2.
     hotkeys = ["5A", "5B", "5C", "5D"]
-    wire(_latin_square(hotkeys))
+    standings = wire(_latin_square(hotkeys))
+    tasks = _tasks(2, "round-1") + [
+        TournamentTask(tournament_id="t", round_id="round-2", task_id=task_id) for task_id in TASK_IDS[2:4]
+    ]
 
-    first = await rr._quant_ordered_hotkeys(_tasks(4), psql_db=None)
-    second = await rr._quant_ordered_hotkeys(_tasks(4), psql_db=None)
+    ordered = await rr._quant_ordered_hotkeys(tasks, psql_db=None)
 
-    assert first == second == _expected_shuffle(hotkeys, ROUND_ID)
+    recent = {standing.hotkey: standing.recent_round_rank for standing in standings}
+    assert len({standing.summed_gap for standing in standings}) == 1
+    assert ordered == sorted(hotkeys, key=lambda hotkey: (recent[hotkey], hotkey))
+    assert recent[ordered[0]] < recent[ordered[-1]]
 
 
 @pytest.mark.asyncio
-async def test_full_tie_order_changes_with_the_round(wire):
-    hotkeys = ["5A", "5B", "5C", "5D"]
+async def test_full_tie_is_ordered_by_hotkey_the_same_in_every_round(wire):
+    hotkeys = ["5D", "5B", "5C", "5A"]
     wire(_latin_square(hotkeys))
 
     orders = {tuple(await rr._quant_ordered_hotkeys(_tasks(4, f"round-{i}"), psql_db=None)) for i in range(8)}
 
-    assert len(orders) > 1
-
-
-@pytest.mark.asyncio
-async def test_lexically_last_hotkey_can_win_a_tie(wire):
-    hotkeys = ["5A", "5B", "5C", "5Z"]
-    wire(_latin_square(hotkeys))
-
-    winners = {(await rr._quant_ordered_hotkeys(_tasks(4, f"round-{i}"), psql_db=None))[0] for i in range(16)}
-
-    assert "5Z" in winners
+    assert orders == {("5A", "5B", "5C", "5D")}
 
 
 @pytest.mark.asyncio
@@ -210,14 +201,90 @@ def test_higher_is_better_gap_is_measured_down_from_the_max():
     assert all(gap >= 0 for gap in gaps.values())
 
 
-def test_tiebreak_seed_is_deterministic_and_per_round():
-    assert rr.tiebreak_seed("round-1") == rr.tiebreak_seed("round-1")
-    assert rr.tiebreak_seed("round-1") != rr.tiebreak_seed("round-2")
-    assert 0 <= rr.tiebreak_seed("round-1") < 2**64
+
+@pytest.mark.asyncio
+async def test_a_member_with_no_result_takes_no_slot(wire):
+    # C is in the cohort but has no valid result on either task: it ranks last, and is left out of the slots.
+    wire([[_result("A", 1.0), _result("B", 2.0)], [_result("B", 1.0), _result("A", 2.0)]])
+    cohort = {"A", "B", "C"}
+
+    ranked = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort=cohort)
+    slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort=cohort, slots_only=True)
+
+    assert ranked[-1] == "C"
+    assert slots == ranked[:-1]
 
 
-def test_seeded_order_ignores_input_order():
-    seed = rr.tiebreak_seed(ROUND_ID)
+@pytest.mark.asyncio
+async def test_a_member_with_a_result_on_one_task_of_the_round_keeps_its_slot(wire):
+    wire([[_result("A", 1.0), _result("B", 2.0)], [_result("A", 1.0)]])
 
-    assert rr.seeded_order(["5C", "5A", "5B"], seed) == rr.seeded_order(["5A", "5B", "5C"], seed)
-    assert sorted(rr.seeded_order(["5C", "5A", "5B"], seed).values()) == [0, 1, 2]
+    slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_a_member_with_no_result_in_the_latest_round_takes_no_slot(wire):
+    # B played round 1 but has no result on round 2's task.
+    wire([[_result("B", 1.0), _result("A", 2.0)], [_result("A", 1.0)]])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_a_latest_round_with_no_scored_task_filters_nobody(wire):
+    wire([[_result("B", 1.0), _result("A", 2.0)], []])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == ["B", "A"]
+
+
+@pytest.mark.asyncio
+async def test_a_latest_round_scored_only_for_others_still_filters(wire):
+    # Round 2's task has a result only from a hotkey outside the cohort (the boss): the round was scored, so cohort
+    # members with no result on it take no slot.
+    wire([[_result("B", 1.0), _result("A", 2.0)], [_result("BOSS", 1.0)]])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == []
+
+
+@pytest.mark.asyncio
+async def test_a_compression_scored_fail_takes_no_slot(wire):
+    # F's scored fail (adjusted_loss inf) ranks it, ahead of Z with nothing, but it is no result: neither takes a slot.
+    wire([[_result("A", 1.0), _result("F", INF)]])
+    cohort = {"A", "F", "Z"}
+
+    ranked = await rr._quant_ordered_hotkeys(_tasks(1), psql_db=None, cohort=cohort)
+    slots = await rr._quant_ordered_hotkeys(_tasks(1), psql_db=None, cohort=cohort, slots_only=True)
+
+    assert ranked == ["A", "F", "Z"]
+    assert slots == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_a_scored_fail_on_one_task_of_the_round_keeps_the_slot_of_a_valid_result(wire):
+    wire([[_result("A", 1.0), _result("F", INF)], [_result("F", 1.0), _result("A", 2.0)]])
+
+    slots = await rr._quant_ordered_hotkeys(_tasks(2), psql_db=None, cohort={"A", "F"}, slots_only=True)
+
+    assert sorted(slots) == ["A", "F"]
+
+
+@pytest.mark.asyncio
+async def test_a_round_where_every_entry_scored_failed_fills_no_slot(wire):
+    # Round 2 was scored, but only with scored fails: nobody has a valid result on it, so nobody advances from it.
+    wire([[_result("B", 1.0), _result("A", 2.0)], [_result("A", INF), _result("B", INF)]])
+    tasks = _tasks(1, "round-1") + [TournamentTask(tournament_id="t", round_id="round-2", task_id=TASK_IDS[1])]
+
+    slots = await rr._quant_ordered_hotkeys(tasks, psql_db=None, cohort={"A", "B"}, slots_only=True)
+
+    assert slots == []

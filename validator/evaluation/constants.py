@@ -2,6 +2,7 @@ from core.constants.datasets import GRPO_DEFAULT_FIELD_PROMPT
 from core.models.quant_models import QuantActivationFormat
 from core.models.quant_models import QuantEvalSku
 from core.models.quant_models import QuantFormat
+from core.models.quant_models import QuantKind
 
 
 DIFFUSION_TEXT_GUIDED_EVAL_WEIGHT = 0.5
@@ -82,14 +83,16 @@ GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
 GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
 # Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
-# to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
+# to GRPO_EVAL_MAX_NEW_TOKENS tokens, plus 541 IFEval prompts x 4 on an Affine task), counted from the start of its
+# generation subprocess. The time is the model's: at
 # the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the
 # model is scored on the rest. Only an engine that finished no sample at all by then is an evaluation error. Measured
 # on 2x H100 PCIe with these settings (500 prompts x 4 at the 32k cap, data parallel): the untrained base model takes
 # 9,610 s (48% of its samples capped), a trained one 3,620 s; the base model is the slow case, since capped samples run
 # the full 32k tokens; a model whose samples mostly reach the cap would need about 15,800 s. 3.5 h, plus
 # GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS, leaves GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS of the 4 h backend limits
-# (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT).
+# (EVAL_RUNPOD_MAX_DURATION_SECONDS and EVAL_BASILICA_TIMEOUT). The timings above are without IFEval, which about
+# doubles the samples of an Affine task; its added time is not measured yet.
 GRPO_EVAL_GENERATION_TIMEOUT_SECONDS = 12600
 # A generation process still running this long after the time limit (its engines should have stopped at the limit and
 # written their samples) is hung: its process tree is killed and the repo gets an evaluation error, so a hung vLLM engine
@@ -101,6 +104,18 @@ GRPO_EVAL_STOP_GRACE_SECONDS = 30
 # Left of the tighter backend limit after GRPO_EVAL_GENERATION_TIMEOUT_SECONDS and GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
 # (checked by a test): pod start, the dataset download and self-test before, grading and writing the result after.
 GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS = 1500
+# The generation time limit of an Affine compression task's evaluation (the quant evaluator's grade mode,
+# evaluators/quant_grade.py), 4 h instead of GRPO_EVAL_GENERATION_TIMEOUT_SECONDS: a quantised model generates more
+# slowly than bf16 (measured on 2x H100 SXM, Affine king r000303, 500 prompts x 4 at the 32k cap: bf16 11,110 s, W4A16
+# 12,623 s with 171 of 2000 samples cut at 12,600 s), and a sample cut by the limit scores 0.
+AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS = 14400
+# The backend limit (Runpod max_duration, Basilica timeout) of an Affine compression task's evaluation: its generation
+# limit, kill grace and margin, as the 4 h limits are for every other evaluation (checked by a test).
+AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS = (
+    AFFINE_QUANT_GENERATION_TIMEOUT_SECONDS
+    + GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS
+    + GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS
+)
 # Rows handed to each reward function when the self-test validates it, before any model is loaded.
 GRPO_EVAL_SELF_TEST_ROWS = 10
 # Share of the self-test rows whose own gold answer, boxed, may fail to grade 1.0 before the evaluation stops. A broken
@@ -146,6 +161,25 @@ EVAL_PROGRESS_LOG_SECONDS = 60
 # samples without one; pinned so a re-run of an evaluation draws the same samples.
 GRPO_VLLM_SEED = 0
 
+# IFEval on the Affine task (GrpoDatasetType.ifeval_weight, set only for Affine tasks): google/IFEval's 541 prompts are
+# generated after the task's prompts, in the same generate() call and with the same sampling settings, without the
+# task's system prompt, and graded with the vendored lm-eval grader (validator/evaluation/ifeval). The IFEval part I is
+# prompt-level strict accuracy; grpo_scoring.combine_affine_ifeval combines it with the Affine part A:
+# final = A + IFEVAL_WEIGHT x I, so 0.005 of score per IFEval point.
+IFEVAL_WEIGHT = 0.5
+# The vendored input data: google/IFEval's ifeval_input_data.jsonl at this dataset revision, checked against its sha256
+# whenever it is loaded.
+IFEVAL_DATA_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"
+IFEVAL_DATA_SHA256 = "6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2"
+# Names the grader and the combine rule; part of the eval-set fingerprint, so change it whenever either changes.
+IFEVAL_GRADER_VERSION = "lm-eval-0.4.13-ifeval+langdetect-seed-0+random-seed-key;combine=affine-plus-weighted-ifeval-v1"
+# Wall-clock bound on grading one repo's IFEval samples: measured about 0.25 s per answer on average and 7.4 s at worst
+# for a 140k-character answer, so 2,164 long answers are about 550 CPU-seconds, minutes on a pod with few CPUs. With
+# GRPO_EVAL_GRADING_TIMEOUT_SECONDS it fits inside GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS (checked by a test).
+IFEVAL_GRADING_TIMEOUT_SECONDS = 840
+# How often grading in worker processes logs how many samples are graded.
+GRPO_EVAL_GRADING_PROGRESS_LOG_SECONDS = 30
+
 BASILICA_GPU_MODELS = ["A100"]
 BASILICA_SGLANG_MIN_GPU_MEMORY_GB = 80
 
@@ -185,6 +219,12 @@ GRPO_EVAL_RUNPOD_INSTANCE_TYPES = QUANT_EVAL_RUNPOD_INSTANCE_TYPES
 QUANT_VLLM_MAX_NUM_SEQS = 1
 QUANT_VLLM_LOGPROBS_MODE = "raw_logprobs"
 QUANT_VLLM_SEED = 0
+# The quant engine scores one prompt at a time, so its KV cache is sized for one sequence (bf16 K and V for every
+# layer over max_model_len + slack tokens, times headroom) instead of vLLM's default share of the GPU
+# (gpu_memory_utilization 0.92). The default left under 1 GiB free for the prompt-logprob tensors of a 2-bit
+# kernel at 17k tokens on an H100. The KV size does not enter the loss math.
+QUANT_VLLM_KV_SLACK_TOKENS = 1024
+QUANT_VLLM_KV_HEADROOM = 1.25
 # What the quant engine reads besides the repo's weights and config.json (see quant_vllm): the HF tokenizer, as
 # quant prep used; HF-format config only, never params.json; safetensors only, so consolidated*.safetensors cannot
 # switch the loader to Mistral format; and no sampling defaults from the repo's generation_config.json.
@@ -207,10 +247,13 @@ QUANT_FAILURE_REASON_MAX_CHARS = 350
 # A repo's config.json over this size is not parsed (an honest one is a few KB; a huge one is a memory and disk
 # attack on the shared eval container, so it is a scored fail before json.loads sees it).
 QUANT_CONFIG_MAX_BYTES = 1 << 20
-# vLLM 0.31.0 kernel classes each fixed-track format must load through on H100.
+# vLLM 0.31.0 kernel classes each fixed-track format must load through on H100. W4A16 runs Machete, except layers whose
+# shape Machete does not take, which vLLM gives to Marlin (the Affine model's linear-attention in_proj_ba, 64 outputs;
+# measured on H100, 20 Dec): the same 4-bit pair mixed precision allows. W4A8 runs CUTLASS, and vLLM gives the same
+# in_proj_ba layers to Humming (measured on H100, 21 Dec).
 QUANT_EXPECTED_KERNEL_CLASSES: dict[QuantFormat, frozenset[str]] = {
-    QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
-    QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
+    QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
+    QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel", "HummingLinearKernel"}),
     QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
     QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
     QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
@@ -230,7 +273,25 @@ QUANT_MIXED_EXPECTED_KERNEL_CLASSES: dict[int, frozenset[str]] = {
 QUANT_FUSED_LINEAR_SHARDS: dict[str, tuple[str, ...]] = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
     "gate_up_proj": ("gate_proj", "up_proj"),
+    # Qwen3.5 Gated DeltaNet (the Affine model): vLLM 0.31.0 qwen3_5.py packed_modules_mapping.
+    "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
+    "in_proj_ba": ("in_proj_b", "in_proj_a"),
 }
+# Modules vLLM builds as Linear layers that checkpoints store as something else and no quantiser targets: the causal
+# short convolution of linear-attention (Gated DeltaNet) blocks, stored as a Conv1d weight [channels, 1, kernel]. They
+# stay bf16 and are left out of the fixed and mixed layer checks (the Affine model has 24 of them).
+QUANT_UNQUANTISABLE_LINEAR_LEAVES: frozenset[str] = frozenset({"conv1d"})
+# ---- MLX (quant_mlx.py, quant_mlx_decode.py) ----
+# Kinds whose upload vLLM cannot load: the evaluator checks the upload's layout, decodes it to a bf16 model dir and scores
+# that like any bf16 model (no compressed-tensors config or kernel check). A new such kind adds itself here and its
+# decoder to evaluators/quant.py LOCAL_DECODERS.
+QUANT_DECODED_KINDS: frozenset[QuantKind] = frozenset({QuantKind.MLX})
+# The decoded bf16 model is written in shards of at most this many bytes.
+QUANT_MLX_DECODED_SHARD_BYTES = 4 << 30
+# An MLX upload's safetensors files may hold at most the base stored bf16 times this, plus the slack (headers): every
+# format is smaller, so more is padding the evaluator would download for nothing.
+QUANT_MLX_UPLOAD_BYTES_HEADROOM = 1.05
+QUANT_MLX_UPLOAD_BYTES_SLACK = 64 << 20
 # vLLM 0.31.0 compressed-tensors scheme classes and the activation format each one runs. The kernel
 # class alone does not pin it: a W4A8-int8 checkpoint routes to Machete like W4A16.
 QUANT_SCHEME_ACTIVATIONS: dict[str, QuantActivationFormat] = {
@@ -305,6 +366,7 @@ def __getattr__(name: str):
         return hf_container_env(enable_hf_transfer=False)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 # Eval-deployment reconciler: a live Basilica deployment with no backing eval row, or an
 # active eval row whose deployment is gone, must be older/staler than this grace window
 # before the reconciler acts on it. Protects the brief reserve -> deploy -> persist window
@@ -320,7 +382,25 @@ EVAL_ORPHAN_GRACE_SECONDS = 7200
 EVAL_GHOST_GRACE_SECONDS = 240
 
 EVAL_RUNPOD_ORPHAN_GRACE_SECONDS = 2100
+# Deployment name prefix of a reference-only Affine compression measurement (the quant reference pre-pass in grade
+# mode). It runs with no evaluations row behind it and for hours, so the reconciler gives a deployment with this prefix
+# EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS instead of the usual orphan grace. It starts with the Basilica and Runpod eval
+# prefixes, so it is still listed as validator-owned and reaped once older than that.
+EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX = "god-eval-ref-"
+# A measurement's deployments are named EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX + the first
+# EVAL_LONG_REFERENCE_TASK_ID_CHARS hex characters of its task id + "-" (long_reference_name_prefix), so a restarted
+# pre-pass can find and stop a measurement of the same task left running by the process before it.
+EVAL_LONG_REFERENCE_TASK_ID_CHARS = 12
+# The longest such a measurement can live: the ready wait and start-up margin of a Runpod pod plus its backend limit.
+EVAL_LONG_REFERENCE_ORPHAN_GRACE_SECONDS = AFFINE_QUANT_EVAL_MAX_DURATION_SECONDS + EVAL_RUNPOD_ORPHAN_GRACE_SECONDS
 # Runpod's hard limit on one eval pod's life (its max_duration): a pod whose evaluator hangs is stopped and billed no
 # further. 4 h covers the longest evaluation, a GRPO absolute one (GRPO_EVAL_GENERATION_TIMEOUT_SECONDS, its kill grace and its
 # margin, checked by a test).
 EVAL_RUNPOD_MAX_DURATION_SECONDS = 14400
+
+
+def long_reference_name_prefix(task_id) -> str:
+    """The deployment name prefix of a graded reference measurement of task_id (see EVAL_LONG_REFERENCE_TASK_ID_CHARS)."""
+    if task_id is None:
+        return EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX
+    return f"{EVAL_LONG_REFERENCE_DEPLOYMENT_NAME_PREFIX}{task_id.hex[:EVAL_LONG_REFERENCE_TASK_ID_CHARS]}-"

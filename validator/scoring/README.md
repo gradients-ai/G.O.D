@@ -9,9 +9,10 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 | Path | Purpose |
 | --- | --- |
 | `constants.py` | Scoring and emission constants. |
-| `emission_balance.py` | The emission split over the tournaments: the fixed split with its switch, and the participation-driven split paid until then. |
+| `emission_balance.py` | The emission split over the tournaments: the fixed split and the burn share. |
 | `models.py` | Scoring models for task and tournament results. |
 | `organic.py` | Database-free evaluation of a single organic training result. |
+| `affine_quant_ranking.py` | The ranking and crown rule of an Affine compression task, and the freeform policy every reader uses. |
 | `quant_ranking.py` | Compression rank keys, the normalised loss and the freeform effective-size penalty. |
 | `scorecard.py` | The public scorecard of a freeform result. |
 | `tasks.py` | Miner result scoring and task result processing. |
@@ -21,9 +22,7 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 
 ## Tournament emission split
 
-Two splits exist, and `get_emission_base_weights` in `emission_balance.py` returns the one that is paid. The numbers and the split over paid places are in [Payouts](../../docs/miner.md#payouts). Who holds the paid places is in [Crown, early stop and placements](../tournament/README.md#crown-early-stop-and-placements).
-
-**The fixed split.** Each pool is a constant and the rest is burned: `get_tournament_burn_details` returns it as `burn_weight`, which is set on the burn node with the undistributed weight. Participation moves nothing and the contender counts are not read.
+Each tournament's pool is a constant (`fixed_split` in `emission_balance.py`) and the rest is burned: `get_tournament_burn_details` returns it as `burn_weight`, which is set on the burn node with the undistributed weight. Participation moves nothing. The numbers and the split over paid places are in [Payouts](../../docs/miner.md#payouts). Who holds the paid places is in [Crown, early stop and placements](../tournament/README.md#crown-early-stop-and-placements).
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
@@ -31,30 +30,10 @@ Two splits exist, and `get_emission_base_weights` in `emission_balance.py` retur
 | `EMISSION_QUANT_SHARE` | 0.325 | Compression's pool. |
 | `EMISSION_IMAGE_SHARE` | 0.0 | Image's pool; image tournaments are paused. |
 | `EMISSION_BURN_SHARE` | 0.30 | One minus the three pools. |
-| `EMISSION_SPLIT_EFFECTIVE_FROM` | 2026-12-21 00:00 UTC | The creation time the switch and the place shares are decided on. |
 
-**The switch** (`fixed_split_active`). The fixed split is paid once the latest completed text tournament and the latest completed compression tournament were both created at or after `EMISSION_SPLIT_EFFECTIVE_FROM`. With either one older, or missing, the participation-driven split below is paid for every tournament, image included, with `burn_weight` 0.0. Image never decides the switch. The switch reads the tournaments only, so the deploy time does not matter, and the weight setter's audit payload carries the resulting pools and `burn_weight`.
-
-**The participation-driven split**, paid until the switch. Each tournament's pool is its base share: a minimum plus a part of the share that floats by participation.
-
-How the floating share is computed:
-
-1. For each of text, image and compression, take the contender counts of its last four completed tournaments with at least three contenders, the latest included. A contender is a challenger ranked above the boss in round 1 (`count_round_one_above_boss` in `tournament/round_results.py`). If that ranking cannot be computed, the miners that completed a round-1 task count instead. Counts are cached per tournament. Pending, active and cancelled tournaments are not counted.
-2. Average the counts. A tournament with no usable history gets the average of the others.
-3. Give each tournament a part of the floating share proportional to `(1 / contenders) ^ alpha`. The split is on raw counts: equal counts split it equally, and the minimums play no part.
-
-A tournament with more contenders cedes floating share to one with fewer. Each base lies between its minimum and its minimum plus the whole floating share, and the three bases sum to 1.0.
-
-The pool of a tournament is exactly its base share. Under either split the three pools and `burn_weight` sum to 1.0, so nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool.
+The three pools and `burn_weight` sum to 1.0, so nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool. The weight setter's audit payload carries the pools and `burn_weight`.
 
 Until the first compression tournament completes, its share follows the latest text tournament's placements (`get_latest_paying_tournament` in `weights.py`): the same hotkeys, the boss's places paid to text's defending champion, at compression's pool and place split.
-
-| Constant | Value | Meaning |
-| --- | --- | --- |
-| `EMISSION_BALANCE_ROLLING_WINDOW` | 4 | Completed tournaments averaged, the latest included. |
-| `EMISSION_MIN_ENTRANTS_FOR_BALANCE` | 3 | Tournaments with fewer contenders are ignored. |
-| `EMISSION_CONTENDER_SCAN_LIMIT` | 12 | Completed tournaments looked at to fill the window. |
-| `EMISSION_BALANCE_ALPHA` | 1.25 | Reaction strength. At 0 the floating share splits equally. |
 
 **How a pool is split over its places** (`pool_split` and `place_share` in `tournaments.py`):
 
@@ -67,9 +46,9 @@ The wins are read from the tournament's stored head-to-heads (`TournamentResults
 
 With two paid places 2nd is paid the same way and 1st takes the rest. With one, it takes the whole pool. Miners tied on score in `tournament_scores_to_weights` share the base shares of the places they jointly occupy equally.
 
-Which numbers a tournament is paid on is decided by its creation time alone (`place_share_rule`), and stays with it for as long as it is paid. The audit payload carries it as `TournamentResultsWithWinners.created_at`. A payload without it is paid the `LEGACY_` numbers.
+Which numbers a tournament is paid on is decided by its creation time alone (`place_share_rule`): the place rules of the era it was created in. Every tournament paid now was created after `PLACE_SHARES_EFFECTIVE_FROM` (2026-12-21 00:00 UTC); the `LEGACY_` numbers stay so a past tournament is shown with the shares it was paid under (`paid_place_shares`, in the tournament details endpoint). The audit payload carries the creation time as `TournamentResultsWithWinners.created_at`. A payload without it is paid the `LEGACY_` numbers.
 
-Created at or after `EMISSION_SPLIT_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place is paid 0.95 with no bonus or prize and never less than 0.65 with one Affine task (2nd at its maximum and a prize). 3rd place is not paid as a place. The Affine task prize has no date in code: it is decided once, when the tournament completes, and stored with its head-to-heads ([Place bonuses](../tournament/README.md#place-bonuses)). Rows stored before the prize existed hold both flags (`is_affine_task`, `affine_top_scorer`) false, so a win on an Affine task in them is an ordinary win and pays as before.
+Created at or after `PLACE_SHARES_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place is paid 0.95 with no bonus or prize and never less than 0.65 with one Affine task (2nd at its maximum and a prize). 3rd place is not paid as a place. The Affine task prize has no date in code: it is decided once, when the tournament completes, and stored with its head-to-heads ([Place bonuses](../tournament/README.md#place-bonuses)). Rows stored before the prize existed hold both flags (`is_affine_task`, `affine_top_scorer`) false, so a win on an Affine task in them is an ordinary win and pays as before.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
@@ -77,7 +56,7 @@ Created at or after `EMISSION_SPLIT_EFFECTIVE_FROM` (`PLACE_SHARES`): 1st place 
 | `TOURNAMENT_SECOND_PLACE_BASE_SHARE` | 0.05 | 2nd place's share with no wins. |
 | `TOURNAMENT_SECOND_PLACE_WIN_BONUS` | 0.05 | Added to 2nd place's share per win against the boss. |
 | `TOURNAMENT_SECOND_PLACE_MAX_SHARE` | 0.25 | Most 2nd place is paid, reached at four wins. |
-| `TOURNAMENT_AFFINE_TASK_PRIZE_SHARE` | 0.10 | The Affine task prize: paid to the top scorer of an Affine task that won it against the boss, on top of its place share and out of 1st place's share. |
+| `TOURNAMENT_AFFINE_TASK_PRIZE_SHARE` | 0.15 | The Affine task prize: paid to the top scorer of an Affine task that won it against the boss, on top of its place share and out of 1st place's share. |
 
 Created before it (`LEGACY_PLACE_SHARES`): 1st place is paid 0.85 with no bonuses and never less than 0.475. There is no Affine task prize: a win on an Affine task is a win like any other.
 
@@ -149,6 +128,7 @@ Failure attribution is in [Whose fault an evaluation failure is](../evaluation/R
 - Each repo's hub safetensors headers are compared with it before dispatch.
 - A mismatch (missing or extra tensor, wrong dtype or shape, no safetensors) is a scored fail with a `structural: ...` reason. It is never sent to a GPU.
 - An unreadable hub is an evaluation error and is retried.
+- The check is picked by the task's kind (`_STRUCTURAL_CHECKS`): one format, mixed precision or MLX (`validator/evaluation/quant_mlx.py`).
 - An input model no tensor set can be derived from is an evaluation error for every repo of the task.
 - On an input with tied embeddings, a stored `lm_head.weight` is optional.
 
@@ -173,6 +153,7 @@ Compression evaluations run on more than one H100 SKU ([Compression eval GPU SKU
 - **Raced deployments.** If two deployments measure one SKU, the stored row is kept. A mismatch between them is logged and alerted, since per-SKU kernels are deterministic.
 - **Missing at finalisation.** Rows with a finite loss and no reference on their SKU are reset to pending so their re-dispatch measures it, up to `QUANT_REFERENCE_EVAL_RETRIES`. After that a non-seed task is swapped (`PREP_TASK_FAILURE`). A seed task is held and alerted once.
 - **Paired alignment.** Used by the fixed head-to-heads with the boss, the emission projection and the paired analytics view. In a head-to-head the anchor is the boss.
+- **Affine compression tasks.** The reference is a pass rate, measured once by the pre-pass on an H100 SKU and cached under every entry SKU (`reference_skus`). Two identical references cancel, so the paired alignment leaves the vector unchanged.
 - **Why multiply back.** Each side is normalised by the reference of the SKU it ran on, then multiplied by the anchor's, so the dead zone and mean-gap floor stay in nats. Two rows on one SKU are compared unchanged.
 - **No reference to align on.** The boss keeps the task.
 - **Freeform.** The freeform head-to-head is decided on `passed_bar` and effective size, both stored per row.

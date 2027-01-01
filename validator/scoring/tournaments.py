@@ -3,6 +3,7 @@ import itertools
 from collections import defaultdict
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 
@@ -221,9 +222,8 @@ def calculate_tournament_type_scores_from_data(
 ) -> TournamentTypeResult:
     """Calculate tournament scores from tournament data without database access.
 
-    ``type_weight`` is this type's emission base. It is the participation-driven dynamic split
-    (validator.scoring.emission_balance), not the static anchor, so the caller resolves it and
-    passes it in — this function stays DB-free.
+    ``type_weight`` is this type's pool (validator.scoring.emission_balance.fixed_split); the caller resolves it and
+    passes it in, so this function stays DB-free.
     """
     if not tournament_data:
         return TournamentTypeResult(scores=[], prev_winner_hotkey=None, prev_winner_won_final=False)
@@ -323,6 +323,9 @@ PLACE_SHARES = PlaceShareRule(
     second_max=cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
     affine_task_prize=cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE,
 )
+# The place shares of a tournament created at or after PLACE_SHARES_EFFECTIVE_FROM and before
+# AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM: the same, with the earlier Affine task prize.
+PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE = replace(PLACE_SHARES, affine_task_prize=cts.LEGACY_TOURNAMENT_AFFINE_TASK_PRIZE_SHARE)
 LEGACY_PLACE_SHARES = PlaceShareRule(
     paid_ranks=cts.LEGACY_TOURNAMENT_PAID_RANKS,
     second_base=cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE,
@@ -334,20 +337,28 @@ LEGACY_PLACE_SHARES = PlaceShareRule(
 )
 
 
-def created_under_fixed_split(created_at: datetime | None) -> bool:
-    """Whether a tournament created at ``created_at`` falls under the fixed emission split and its place shares: created at
-    or after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) does not."""
+def created_under_place_shares(created_at: datetime | None) -> bool:
+    """Whether a tournament created at ``created_at`` is paid PLACE_SHARES: created at or after
+    cts.PLACE_SHARES_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) is not."""
     if created_at is None:
         return False
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
-    return created_at >= cts.EMISSION_SPLIT_EFFECTIVE_FROM
+    return created_at >= cts.PLACE_SHARES_EFFECTIVE_FROM
 
 
 def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
     """The place shares a tournament is paid for as long as it is paid, decided by when it was created and nothing else:
-    PLACE_SHARES at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown."""
-    return PLACE_SHARES if created_under_fixed_split(created_at) else LEGACY_PLACE_SHARES
+    PLACE_SHARES at or after cts.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM, PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE at or
+    after cts.PLACE_SHARES_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown. Past tournaments are shown with
+    their own (paid_place_shares)."""
+    if not created_under_place_shares(created_at):
+        return LEGACY_PLACE_SHARES
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    if created_at >= cts.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM:
+        return PLACE_SHARES
+    return PLACE_SHARES_BEFORE_AFFINE_PRIZE_RAISE
 
 
 def _place_bonus_share(base: float, win_bonus: float, maximum: float, wins: int, affine_wins: int, rule: PlaceShareRule) -> float:

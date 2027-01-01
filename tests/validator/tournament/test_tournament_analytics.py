@@ -293,15 +293,12 @@ def mock_tournament_scoring():
 
 @pytest.fixture
 def mock_constants():
-    with patch('validator.endpoints.tournament_analytics.get_emission_base_weights') as mock:
-        mock.return_value = (
-            {
-                TournamentType.TEXT: 1.0,
-                TournamentType.IMAGE: 0.5,
-                TournamentType.ENVIRONMENT: 0.25,
-            },
-            False,
-        )
+    with patch('validator.endpoints.tournament_analytics.fixed_split') as mock:
+        mock.return_value = {
+            TournamentType.TEXT: 1.0,
+            TournamentType.IMAGE: 0.5,
+            TournamentType.ENVIRONMENT: 0.25,
+        }
         yield mock
 
 
@@ -420,7 +417,7 @@ if __name__ == "__main__":
         with patch('validator.endpoints.tournament_analytics.tournament_sql') as mock_sql, \
              patch('validator.endpoints.tournament_analytics.task_sql') as mock_task_sql, \
              patch('validator.endpoints.tournament_analytics.calculate_tournament_type_scores_from_data') as mock_scoring, \
-             patch('validator.endpoints.tournament_analytics.get_emission_base_weights') as mock_base_weights:
+             patch('validator.endpoints.tournament_analytics.fixed_split') as mock_base_weights:
             
             # Setup mocks
             mock_sql.get_tournament = AsyncMock(return_value=MOCK_TOURNAMENT)
@@ -527,7 +524,7 @@ async def test_the_details_show_the_affine_task_prize_of_a_miner_outside_the_pai
 ):
     """Under the place shares with the Affine task prize, 3rd is not a paid place; its prize shows as its own share."""
     mock_tournament_sql.get_tournament = AsyncMock(
-        return_value=MOCK_TOURNAMENT.model_copy(update={"created_at": datetime(2026, 12, 28, tzinfo=timezone.utc)})
+        return_value=MOCK_TOURNAMENT.model_copy(update={"created_at": datetime(2027, 1, 4, 8, 0, tzinfo=timezone.utc)})
     )
     third = MOCK_PARTICIPANTS[2].hotkey
     records = [
@@ -550,7 +547,7 @@ async def test_the_details_show_the_affine_task_prize_of_a_miner_outside_the_pai
         (2, MOCK_TOURNAMENT.base_winner_hotkey, 0),
         (3, third, 1),
     ]
-    assert [place.share for place in details.place_shares] == pytest.approx([0.85, 0.05, 0.10])
+    assert [place.share for place in details.place_shares] == pytest.approx([0.80, 0.05, 0.15])
 
 
 @pytest.mark.asyncio

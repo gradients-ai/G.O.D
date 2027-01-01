@@ -112,3 +112,25 @@ def test_text_task_is_unchanged():
     assert isinstance(details, InstructTextTaskDetails) and details.ds_repo == "secret/ds"
 
 
+
+
+def test_free_affine_task_states_its_rule_as_a_pass_rate_drop_not_nats():
+    from validator.tasks.models import nats_penalty_for_budget
+    from validator.tasks.synthetics.scheduler import affine_quant_dataset_type
+
+    penalty = nats_penalty_for_budget(0.03)
+    task = QuantFreeformTask(
+        **{**_quant_kwargs(), "dataset_type": affine_quant_dataset_type()},
+        penalty_unit=QuantPenaltyUnit.NATS,
+        penalty_knee=penalty.knee,
+        penalty_curvature=penalty.curvature,
+        bar_cap=penalty.cap,
+    )
+
+    details = convert_task_to_task_details(task)
+
+    assert details.penalty_unit == QuantPenaltyUnit.PASS_RATE
+    assert details.allowed_pass_rate_drop == 0.03
+    assert details.pass_rate_test_confidence == 0.99
+    assert (details.budget_nats, details.cap_nats, details.penalty_curvature_nats) == (None, None, None)
+    assert (details.knee, details.cap, details.penalty_curvature) == (None, None, None)

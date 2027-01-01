@@ -27,6 +27,12 @@ SEED_TIME_BOSS_EVAL_BACKOFF_SECONDS = 10 * 60
 PREP_FETCH_RETRY_BASE_SECONDS = 60
 PREP_FETCH_RETRY_MAX_SECONDS = 30 * 60
 PREP_FETCH_FAILURES_BEFORE_ALERT = 3
+# The one exception: an Affine compression task (validator.tasks.models.is_affine_quant_task) whose fetch fails this many
+# times in a row, about 3 h after the first failure at the backoff above, ends PREP_TASK_FAILURE, so it counts towards its
+# slot's fallback to the normal compression task (validator/tournament/constants.py, AFFINE_QUANT_FALLBACK_PREP_FAILURES)
+# instead of holding the slot for as long as the content service is down. Counted per process like the backoff: a restart
+# starts the count again (a later failure, never an earlier one).
+AFFINE_QUANT_PREP_FETCH_MAX_FAILURES = 11
 # A prep that fails on an ImportError (a package missing from the validator's install) is held the same way, with the
 # same backoff, but alerts on its first failure: it is a setup fault that a redraw cannot fix and a human must install.
 PREP_SETUP_FAULT_FAILURES_BEFORE_ALERT = 1

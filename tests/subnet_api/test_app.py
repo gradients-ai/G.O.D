@@ -448,3 +448,38 @@ async def test_tournament_details_pass_the_affine_task_prize_through() -> None:
     assert body["place_shares"][2] == {
         "position": None, "hotkey": "d", "share": 0.10, "bonus_wins": 0, "affine_bonus_wins": 0, "affine_prizes": 1,
     }  # fmt: skip
+
+
+@pytest.mark.asyncio
+async def test_the_affine_task_score_parts_are_relayed_only_where_served() -> None:
+    affine = {"hotkey": HOTKEY, "quality_score": 1.0, "test_loss": 0.9, "affine_score": 0.6, "ifeval_prompt_strict": 0.6}
+    other = {"hotkey": "b", "quality_score": 0.0, "test_loss": 0.4}
+    task_scores = {"task_id": TASK_ID, "task_type": "GrpoTask", "participant_scores": [affine, other]}
+    details = DETAILS | {
+        "rounds": [
+            {
+                "round_id": "r3", "round_number": 3, "round_type": "group", "is_final_round": False,
+                "status": "completed", "tasks": [task_scores],
+            }
+        ]
+    }  # fmt: skip
+    rows = [
+        {"hotkey": HOTKEY, "test_loss": 0.9, "affine_score": 0.6, "ifeval_prompt_strict": 0.6},
+        {"hotkey": "b", "test_loss": 0.4, "affine_score": None, "ifeval_prompt_strict": None},
+        {"hotkey": "c", "test_loss": 0.3},
+    ]
+    validator = FakeValidator()
+    validator.respond("/v1/tournaments/tourn_abc/details", json=details)
+    validator.respond(f"/auditing/tasks/{TASK_ID}", json=TASK | {"task_type": "GrpoTask", "hotkey_details": rows})
+    async with client(validator) as api:
+        body = (await api.get("/tournament/tourn_abc/details")).json()
+        audit = (await api.get(f"/auditing/tasks/{TASK_ID}")).json()
+
+    assert body["rounds"][0]["tasks"][0]["participant_scores"] == [affine, other]
+    first, second, third = audit["hotkey_details"]
+    assert (first["affine_score"], first["ifeval_prompt_strict"]) == (0.6, 0.6)
+    assert "affine_score" not in second and "ifeval_prompt_strict" not in third
+    assert set(second) == set(third) == {
+        "hotkey", "submission_id", "quality_score", "test_loss", "synth_loss", "repo", "rank", "score_reason",
+        "offer_response",
+    }  # fmt: skip

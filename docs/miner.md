@@ -65,7 +65,7 @@ Each tournament is entered on its endpoint and charges one fee per entry. Enteri
 
 Each tournament plays three rounds of one task each. Round 1 advances on its task. Rounds 2 and 3 advance on average rank over every round played so far, among the miners still in. In text tournaments, only the top two miners on the round-3 task can advance from round 3, and average rank chooses between them.
 
-A tie on average rank is broken in this order: more first places (compression tournaments only), then the smaller summed gap, then a seeded draw. A miner's gap on a task is how far its value is behind the task's best entry, relative to that best, added over the rounds played. On a freeform compression task, miners under the cap are compared on effective size with the best under-cap miner, and miners over the cap on loss with the best loss of any miner.
+A tie on average rank is broken in this order: more first places (compression tournaments only), then the smaller summed gap, then the better average rank in the latest round. Miners still level on all of these are ordered by hotkey. A miner with no valid result in the round never advances, even when a slot is left empty; a compression [scored fail](miner_compression.md#scored-fail-or-infrastructure-error) is not a valid result. A miner's gap on a task is how far its value is behind the task's best entry, relative to that best, added over the rounds played. On a freeform compression task, miners under the cap are compared on effective size with the best under-cap miner, and miners over the cap on loss with the best loss of any miner.
 
 ## Training repository
 
@@ -351,16 +351,10 @@ A champion defends without doing anything. The boss is entered from the publishe
 
 The top two of a tournament are paid. The validator sets a weight on the hotkey that entered, and that weight is the hotkey's share of the subnet's miner emission. It is paid from the moment the tournament completes until the next tournament of its kind completes.
 
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/payouts-dark.svg"><img src="assets/readme/payouts-light.svg" alt="Each tournament's share of the miner emission between its base minimum and its maximum, and the split over three paid places. The numbers are in the tables below." width="100%"></picture>
-</p>
-
-The figure shows tournaments created before 21 December 2026. The numbers for both are in the tables below.
-
 Keep that hotkey registered on the subnet. A share whose hotkey is not registered is burned.
 
 > [!IMPORTANT]
-> The shares and places below apply to tournaments created from Monday 21 December 2026, 00:00 UTC ([`EMISSION_SPLIT_EFFECTIVE_FROM`](../validator/scoring/constants.py)). Tournaments created before that date keep the earlier numbers for as long as they are paid: see [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026).
+> The places below apply to tournaments created from Monday 21 December 2026, 00:00 UTC ([`PLACE_SHARES_EFFECTIVE_FROM`](../validator/scoring/constants.py)). A tournament created before that date was paid the earlier places, and its details are shown with them: see [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026).
 
 ### Who holds each place
 
@@ -388,9 +382,7 @@ Shares are fractions of the subnet's miner emission. They are fixed: participati
 
 The burned share is set as weight on the burn hotkey, with every share that is not paid out.
 
-**When these shares start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from 21 December 2026. Until both have completed, every tournament's share, the image champion's included, is the one in [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026), and nothing is burned. The date the validator code is deployed changes nothing.
-
-Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
+Source: [`fixed_split`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
 
 ### Split over the paid places
 
@@ -401,13 +393,13 @@ Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_
 | 1st | 95% | | | |
 | 2nd | 5% | +5 points | Rounds 1-3 and the boss-round tasks it played, except an Affine task | 25% |
 
-**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns 10 points of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The 10 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine tasks are the Affine GRPO task in text round 3 and, from its first tournament, the Affine compression task in the compression boss round. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
+**Affine task prize.** From the Monday 28 December tournaments, the miner with the best score on an Affine task earns a prize of that tournament's share, whatever place it finishes in, as long as it beats the boss on that task by the crown margin. The prize is 15 points from the Monday 4 January tournaments (10 points before). The 15 points come out of 1st place's share. For 2nd place, every other task still adds 5 points per win. The Affine tasks are the Affine GRPO task in text round 3 (scored with IFEval from the Monday 4 January tournaments, see [How GRPO is scored](miner_text.md#how-grpo-is-scored)) and, from its first tournament, the Affine compression task in compression round 3. Tournaments created before 28 December are paid as before, a win on an Affine task adding 5 points like any other. The prize is decided once, when the tournament completes, and stored with its head-to-heads.
 
-- For 2nd place, the prize is paid on top of its share: 2nd's 25% maximum is reached with wins on the other tasks, and the prize can take 2nd to 35%. A win on an Affine task by a miner without the best score on it adds nothing.
+- For 2nd place, the prize is paid on top of its share: 2nd's 25% maximum is reached with wins on the other tasks, and the prize can take 2nd to 40%. A win on an Affine task by a miner without the best score on it adds nothing.
 - When 1st place has the best score, nothing changes. The boss never earns the prize.
 - On a tie for the best score, the miner in the better place takes the prize.
 
-1st is paid what the others leave: 95% with no bonus or prize, never less than 65% (2nd at 25% and a prize). 2nd reaches its maximum at four wins.
+1st is paid what the others leave: 95% with no bonus or prize, never less than 60% (2nd at 25% and a prize). 2nd reaches its maximum at four wins.
 
 A win is the win of the [crown rule](../validator/tournament/README.md#seven-head-to-heads), with the same margin. A task that was close but not a win earns nothing. Only tasks that were played count: a tournament that ends after round 3 has no boss-round tasks, and a text boss round whose big task was not created has no big task to win.
 
@@ -416,11 +408,11 @@ A win is the win of the [crown rule](../validator/tournament/README.md#seven-hea
 | No wins against the boss | 95% | 5% | |
 | 2nd won 2 tasks | 85% | 15% | |
 | 2nd won 4 tasks or more | 75% | 25% | |
-| 2nd won the Affine task with the best score on it | 85% | 5% + 10% prize = 15% | |
-| 2nd won the Affine task with the best score on it and 2 other tasks | 75% | 15% + 10% prize = 25% | |
-| 2nd won the Affine task with the best score on it and 4 other tasks | 65% | 25% + 10% prize = 35% | |
-| 3rd won the Affine task with the best score on it, 2nd won nothing | 85% | 5% | 3rd: 10% |
-| 2nd won 4 tasks, 3rd won the Affine task with the best score on it | 65% | 25% | 3rd: 10% |
+| 2nd won the Affine task with the best score on it | 80% | 5% + 15% prize = 20% | |
+| 2nd won the Affine task with the best score on it and 2 other tasks | 70% | 15% + 15% prize = 30% | |
+| 2nd won the Affine task with the best score on it and 4 other tasks | 60% | 25% + 15% prize = 40% | |
+| 3rd won the Affine task with the best score on it, 2nd won nothing | 80% | 5% | 3rd: 15% |
+| 2nd won 4 tasks, 3rd won the Affine task with the best score on it | 60% | 25% | 3rd: 15% |
 
 - When the challenger takes the crown, the old boss holds 2nd and is paid the base 5%.
 - When a place's share goes to the defending champion under the average-rank comparison above, the place share with its bonuses goes to the boss; the Affine task prize is still paid to the miner.
@@ -435,7 +427,7 @@ Source: [`pool_split`](../validator/scoring/tournaments.py), [`place_share_rule`
 
 ### Tournaments created before 21 December 2026
 
-A tournament created before 21 December 2026, 00:00 UTC pays three places. Which miner is third is in [Placements](../validator/tournament/README.md#placements).
+A tournament created before 21 December 2026, 00:00 UTC was paid three places. Which miner is third is in [Placements](../validator/tournament/README.md#placements).
 
 | Place | Base | Bonus per win against the boss | Tasks that count | Maximum |
 | --- | --- | --- | --- | --- |
@@ -444,16 +436,6 @@ A tournament created before 21 December 2026, 00:00 UTC pays three places. Which
 | 3rd | 5% | +2.5 points | Rounds 1-3 | 12.5% |
 
 1st is paid what 2nd and 3rd leave, never less than 47.5%. 3rd is compared with the boss on average rank as 2nd is. With no third-place miner, 2nd is paid as above and 1st takes the rest.
-
-Until the fixed shares above start, each tournament's share is a base minimum plus a part of a floating 0.445:
-
-| Tournament | Base minimum | Maximum |
-| --- | --- | --- |
-| Text | 0.225 | 0.67 |
-| Image | 0.155 | 0.60 |
-| Compression | 0.175 | 0.62 |
-
-A tournament with fewer contenders gets more of the floating part. A contender is a miner that ranked above the boss in round 1. How it is computed: [Tournament emission split](../validator/scoring/README.md#tournament-emission-split).
 
 ### Other rules
 

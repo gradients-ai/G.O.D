@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import datetime
+from datetime import timezone
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Awaitable
 from typing import Callable
+from typing import NamedTuple
 from typing import TypeVar
 
 import numpy as np
@@ -30,8 +33,11 @@ from core.models.dataset_models import TextDatasetType
 from core.models.payload_models import DiffusionLosses
 from core.models.payload_models import EvaluationResultImage
 from core.models.payload_models import EvaluationResultText
+from core.models.quant_models import QuantKind
 from core.models.quant_models import QuantPenaltyUnit
+from core.models.quant_models import QuantTaskSpec
 from core.models.quant_models import quant_format_of
+from core.models.quant_models import quant_kind_of
 from core.models.task_models import QUANT_TASK_TYPES
 from core.models.task_models import TEXT_TASK_TYPES
 from core.models.task_models import TaskType
@@ -40,6 +46,7 @@ from validator.db.sql import tournaments as tournament_sql
 from validator.db.sql.quant_references import add_quant_sku_reference
 from validator.db.sql.quant_references import get_quant_sku_references
 from validator.db.sql.submissions_and_scoring import add_submission
+from validator.db.sql.submissions_and_scoring import get_per_example_losses_for_task
 from validator.db.sql.submissions_and_scoring import get_quant_decode_rows
 from validator.db.sql.submissions_and_scoring import get_task_node_losses
 from validator.db.sql.submissions_and_scoring import set_task_node_losses
@@ -63,6 +70,9 @@ from validator.evaluation.notifications import task_deployment_ids_for_hotkeys
 from validator.evaluation.quant_artifacts import HubArtifactListing
 from validator.evaluation.quant_artifacts import artifact_bytes_from_hub
 from validator.evaluation.quant_artifacts import artifact_listing_from_hub
+from validator.evaluation.quant_mlx import MlxBase
+from validator.evaluation.quant_mlx import expected_mlx_base_for
+from validator.evaluation.quant_mlx import mlx_submission_failure
 from validator.evaluation.quant_structure import MixedBase
 from validator.evaluation.quant_structure import StructuralCheckUnavailable
 from validator.evaluation.quant_structure import TensorSet
@@ -70,6 +80,7 @@ from validator.evaluation.quant_structure import expected_tensor_set_for
 from validator.evaluation.quant_structure import fixed_submission_failure
 from validator.evaluation.quant_structure import mixed_submission_failure
 from validator.infrastructure.minio_client import async_minio_client
+from validator.scoring.affine_quant_ranking import freeform_policy
 from validator.scoring.models import EvalHotkeyResults
 from validator.scoring.models import MinerResults
 from validator.scoring.models import MinerResultsImage
@@ -79,6 +90,7 @@ from validator.scoring.models import QuantSkuReferences
 from validator.scoring.models import Submission
 from validator.scoring.quant_ranking import SCORED_FAIL_REASON_PREFIX
 from validator.scoring.quant_ranking import QuantFreeformPolicy
+from validator.scoring.quant_ranking import QuantReferenceUnavailable
 from validator.scoring.quant_ranking import eval_gpu_from_column
 from validator.scoring.quant_ranking import excess_nats
 from validator.scoring.quant_ranking import freeform_ln_penalty
@@ -92,11 +104,13 @@ from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import InstructTextRawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
-from validator.tasks.models import freeform_penalty_policy
+from validator.tasks.models import is_affine_quant_task
+from validator.tournament.affine_tasks import is_affine_task
 from validator.tournament.quant_reference import NO_REFERENCE_MODEL_FAILURE
 from validator.tournament.quant_reference import is_own_model_start_point
 from validator.tournament.quant_reference import quant_reference_model
 from validator.tournament.quant_reference import reference_hotkey_for
+from validator.tournament.quant_reference import reference_skus
 
 
 if TYPE_CHECKING:
@@ -143,6 +157,7 @@ _RANKING_TYPES = {
 # on a ratio task, by extra loss in nats per token on a nats task.
 FREEFORM_OVER_CAP_RANKING_TYPE = "quant normalised loss, over cap"
 FREEFORM_OVER_CAP_NATS_RANKING_TYPE = "quant extra loss in nats, over cap"
+FREEFORM_OVER_CAP_PASS_RATE_RANKING_TYPE = "quant pass-rate drop, over cap"
 
 
 def _ranking_type_for(result: MinerResults, ranking_type: str, policy: QuantFreeformPolicy) -> str:
@@ -151,6 +166,8 @@ def _ranking_type_for(result: MinerResults, ranking_type: str, policy: QuantFree
     if result.task_type == TaskType.QUANTFREEFORMTASK and result.passed_bar is False:
         if policy is not None and policy.unit == QuantPenaltyUnit.NATS:
             return FREEFORM_OVER_CAP_NATS_RANKING_TYPE
+        if policy is not None and policy.unit == QuantPenaltyUnit.PASS_RATE:
+            return FREEFORM_OVER_CAP_PASS_RATE_RANKING_TYPE
         return FREEFORM_OVER_CAP_RANKING_TYPE
     return ranking_type
 
@@ -179,9 +196,20 @@ def _set_freeform_verdict(miner_results: list[MinerResults], policy: QuantFreefo
     for result in miner_results:
         if result.task_type != TaskType.QUANTFREEFORMTASK:
             continue
+        if _excluded_without_a_vector(result, policy):
+            # Out of the ranking already (a kept reason, not finetuned): nothing to pair, so not qualified. Only a ranked
+            # row without its vectors means the reference is not ready.
+            result.passed_bar = False
+            continue
         result.passed_bar = math.isfinite(result.test_loss) and freeform_passed(result, policy)
         if policy is not None and math.isfinite(result.test_loss):
             result.freeform_penalty = freeform_ln_penalty(result, policy) if result.passed_bar else None
+
+
+def _excluded_without_a_vector(result: MinerResults, policy: QuantFreeformPolicy) -> bool:
+    """A free Affine row kept out of the ranking by its score_reason that has no per-question vector to test."""
+    is_paired = policy is not None and policy.unit == QuantPenaltyUnit.PASS_RATE
+    return is_paired and bool(result.score_reason) and not result.per_example_losses
 
 
 def _freeform_log_suffix(result: MinerResults, metric: float) -> str:
@@ -511,6 +539,32 @@ def _get_dataset_type(task: AnyTypeRawTask) -> TextDatasetType | None:
         raise ValueError(f"Unknown task type: {task.task_type}")
 
 
+def _created_at_or_after(created_at: datetime | None, cutoff: datetime) -> bool:
+    """Whether ``created_at`` is at or after ``cutoff``; a naive timestamp is UTC, an unknown one (None) is not."""
+    if created_at is None:
+        return False
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return created_at >= cutoff
+
+
+async def evaluation_dataset_type(task: AnyTypeRawTask, psql_db) -> TextDatasetType | None:
+    """The dataset type a task's test evaluation runs with: _get_dataset_type's, plus, on an Affine GRPO task only (never
+    the Affine compression task), the IFEval weight (eval_cst.IFEVAL_WEIGHT), so its GRPO evaluation also scores IFEval,
+    when it was created at or after
+    scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM (an Affine task created before it, and its opponents, are
+    scored as before, also when evaluated after the deploy). Every other task's is unchanged."""
+    dataset_type = _get_dataset_type(task)
+    if (
+        task.task_type == TaskType.GRPOTASK
+        and isinstance(dataset_type, GrpoDatasetType)
+        and _created_at_or_after(task.created_at, scoring_cst.AFFINE_TASK_IFEVAL_AND_PRIZE_EFFECTIVE_FROM)
+        and await is_affine_task(task.task_id, psql_db)
+    ):
+        return dataset_type.model_copy(update={"ifeval_weight": eval_cst.IFEVAL_WEIGHT})
+    return dataset_type
+
+
 def _create_failed_miner_result(hotkey: str, score_reason: str, task_type: TaskType) -> MinerResults:
     """Create a result object for failed miner submissions with initial score of 0.0.
     The score may later be adjusted to a penalty if valid submissions exist."""
@@ -632,6 +686,31 @@ async def _read_hub_with_retries(read: Callable[[], Awaitable[T]], what: str) ->
     raise AssertionError("unreachable")
 
 
+class _StructuralCheck(NamedTuple):
+    """A fixed-track kind's pre-check: what a base model holds its entrants to, and why a repo fails it (None: passes)."""
+
+    expected: Callable[[str, QuantTaskSpec], Awaitable[TensorSet | MixedBase | MlxBase]]
+    failure: Callable[[str, Any, QuantTaskSpec], Awaitable[str | None]]
+
+
+# The structural pre-check of each fixed-track kind, run on hub metadata before any GPU is spent. A new kind adds its
+# entry. The functions are looked up when called, so each stays replaceable on this module.
+_STRUCTURAL_CHECKS: dict[QuantKind, _StructuralCheck] = {
+    QuantKind.FIXED: _StructuralCheck(
+        expected=lambda model, spec: expected_tensor_set_for(model, spec),
+        failure=lambda repo, expected, spec: fixed_submission_failure(repo, expected),
+    ),
+    QuantKind.MIXED: _StructuralCheck(
+        expected=lambda model, spec: expected_tensor_set_for(model, spec),
+        failure=lambda repo, expected, spec: mixed_submission_failure(repo, expected, spec),
+    ),
+    QuantKind.MLX: _StructuralCheck(
+        expected=lambda model, spec: expected_mlx_base_for(model, spec),
+        failure=lambda repo, expected, spec: mlx_submission_failure(repo, expected, spec),
+    ),
+}
+
+
 async def _structurally_checked_repos(
     task: AnyTypeRawTask,
     repos: list[str],
@@ -645,7 +724,8 @@ async def _structurally_checked_repos(
     been dispatched yet); it is never a scored fail. A repo's reference is its reference_models entry (its own
     model on an own-model task), else the entrants' common input.
     """
-    expected_by_model: dict[str, TensorSet | MixedBase] = {}
+    check = _STRUCTURAL_CHECKS[quant_kind_of(task.quant_spec)]
+    expected_by_model: dict[str, TensorSet | MixedBase | MlxBase] = {}
     unsupported: dict[str, str] = {}
     passing = []
     for repo in repos:
@@ -653,7 +733,7 @@ async def _structurally_checked_repos(
         if reference_model not in expected_by_model and reference_model not in unsupported:
             try:
                 expected_by_model[reference_model] = await _read_hub_with_retries(
-                    lambda: expected_tensor_set_for(reference_model, task.quant_spec),
+                    lambda: check.expected(reference_model, task.quant_spec),
                     f"base {reference_model} (task {task.task_id})",
                 )
             except ValueError as e:
@@ -665,10 +745,7 @@ async def _structurally_checked_repos(
             results[repo] = EvaluationInfraError(f"structural check cannot run: unsupported base {reference_model}: {reason}")
             continue
         expected = expected_by_model[reference_model]
-        if isinstance(expected, MixedBase):
-            failure = await _read_hub_with_retries(lambda: mixed_submission_failure(repo, expected, task.quant_spec), repo)
-        else:
-            failure = await _read_hub_with_retries(lambda: fixed_submission_failure(repo, expected), repo)
+        failure = await _read_hub_with_retries(lambda: check.failure(repo, expected, task.quant_spec), repo)
         if failure is None:
             passing.append(repo)
         else:
@@ -717,6 +794,9 @@ async def _evaluate_quant_submissions(
         return results
 
     quant_spec = task.quant_spec if task.task_type == TaskType.QUANTFIXEDTASK else None
+    if is_affine_quant_task(task):
+        # Grade mode (its GrpoDatasetType selects it): one generation engine per GPU, as a GRPO absolute evaluation.
+        num_gpus = eval_cst.GRPO_EVAL_GPU_COUNT
     logger.info(f"Starting quant test evaluation (bf16 references {reference_models}, cached {cached_references})")
     test_results = await run_evaluation_basilica_quant(
         dataset=task.test_data,
@@ -783,33 +863,35 @@ async def _record_quant_references(
         if not isinstance(result, EvaluationResultText) or result.quant_reference is None:
             continue
         reference = result.quant_reference
-        measured = QuantSkuReference(
-            task_id=task.task_id,
-            hotkey=reference_hotkey_for(task, repo_to_hotkey[repo]),
-            sku=reference.eval_gpu.reference_key,
-            model=reference.model,
-            loss=reference.eval_loss,
-            per_example_losses=reference.per_example_losses,
-            eval_set_fingerprint=reference.eval_set_fingerprint,
-            eval_gpu=reference.eval_gpu,
-        )
-        stored = await add_quant_sku_reference(measured, config.psql_db)
-        if stored.matches(measured):
-            logger.info(f"Task {task.task_id}: bf16 reference {measured.model} on {measured.sku} is {stored.loss:.6f}")
-            continue
-        message = (
-            f"Task {task.task_id}: bf16 reference re-measured on {measured.sku} in the deployment for {repo} does not "
-            f"match the cached one ({measured.model} {measured.loss!r} vs {stored.model} {stored.loss!r}); keeping the cached one"
-        )
-        logger.error(message)
-        await notify_evaluation_exception(
-            config,
-            task_id=str(task.task_id),
-            task_type=task.task_type,
-            context="Quant reference re-measurement mismatch",
-            error=ValueError(message),
-            repos=[repo],
-        )
+        for sku in reference_skus(task, reference.eval_gpu):
+            measured = QuantSkuReference(
+                task_id=task.task_id,
+                hotkey=reference_hotkey_for(task, repo_to_hotkey[repo]),
+                sku=sku,
+                model=reference.model,
+                loss=reference.eval_loss,
+                per_example_losses=reference.per_example_losses,
+                eval_set_fingerprint=reference.eval_set_fingerprint,
+                eval_gpu=reference.eval_gpu,
+            )
+            stored = await add_quant_sku_reference(measured, config.psql_db)
+            if stored.matches(measured):
+                logger.info(f"Task {task.task_id}: bf16 reference {measured.model} on {measured.sku} is {stored.loss:.6f}")
+                continue
+            message = (
+                f"Task {task.task_id}: bf16 reference re-measured on {measured.sku} in the deployment for {repo} does not "
+                f"match the cached one ({measured.model} {measured.loss!r} vs {stored.model} {stored.loss!r}); "
+                "keeping the cached one"
+            )
+            logger.error(message)
+            await notify_evaluation_exception(
+                config,
+                task_id=str(task.task_id),
+                task_type=task.task_type,
+                context="Quant reference re-measurement mismatch",
+                error=ValueError(message),
+                repos=[repo],
+            )
 
 
 async def _evaluate_submissions(
@@ -1013,6 +1095,8 @@ async def _persist_raw_task_results(
                 eval_gpu=result.eval_gpu,
                 artifact_files=result.artifact_files,
                 artifact_revision=result.artifact_revision,
+                affine_score=result.affine_score,
+                ifeval_prompt_strict=result.ifeval_prompt_strict,
             )
 
             if result.submission:
@@ -1087,7 +1171,41 @@ def _result_from_persisted_row(
         freeform_penalty=row.get(db_cst.FREEFORM_PENALTY),
         eval_gpu=eval_gpu,
         reference_loss=reference.loss if reference else None,
+        reference_per_example_losses=(
+            reference.per_example_losses if reference and _is_free_pass_rate_task(task) else None
+        ),
     )
+
+
+def _is_free_pass_rate_task(task: AnyTypeRawTask) -> bool:
+    """A free Affine compression task: qualification is the paired per-question test, so rows carry both vectors."""
+    return task.task_type == TaskType.QUANTFREEFORMTASK and freeform_policy(task).unit == QuantPenaltyUnit.PASS_RATE
+
+
+async def _attach_entry_vectors(
+    task: AnyTypeRawTask, results: list[MinerResultsText | MinerResultsImage], references, psql_db
+) -> None:
+    """Give each row of a free Affine task with a scored loss (not a scored fail) its stored per-question losses for the paired
+    qualification test, whatever its score_reason. A row whose vector was scored on another question set than its reference
+    has no reference to be judged against yet."""
+    stored = await get_per_example_losses_for_task(task.task_id, psql_db)
+    for result in results:
+        if not isinstance(result, MinerResultsText) or result.quant_failure or not math.isfinite(result.test_loss):
+            continue
+        vector = stored.get(result.hotkey)
+        result.per_example_losses = vector.losses if vector else None
+        reference = reference_on(reference_hotkey_for(task, result.hotkey), result.eval_gpu, references)
+        if vector and reference and vector.fingerprint and vector.fingerprint != reference.eval_set_fingerprint:
+            if result.score_reason:
+                # Already out of the ranking: no pairing, not qualified (never the reference's fault).
+                result.per_example_losses = None
+                continue
+            message = (
+                f"Task {task.task_id}: {result.hotkey}'s per-question losses were scored on question set {vector.fingerprint}, "
+                f"its bf16 reference on {reference.eval_set_fingerprint}"
+            )
+            logger.error(message)
+            raise QuantReferenceUnavailable(message)
 
 
 def group_by_losses(task_results: list[MinerResults]) -> dict[float, list[tuple[str, str]]]:
@@ -1301,6 +1419,8 @@ async def process_miners_pool(
                     # text evaluator leaves these None and the boss round falls back to the
                     # scalar margin.
                     is_text_result = isinstance(test_result, EvaluationResultText)
+                    # The Affine task's IFEval part: its two score parts are stored beside the combined test_loss.
+                    ifeval = test_result.grpo.ifeval if is_text_result and test_result.grpo is not None else None
                     if is_text_result and test_result.per_example_losses_failed:
                         logger.error(
                             "Repo %s: per-example loss extraction failed after eval_loss; "
@@ -1343,6 +1463,8 @@ async def process_miners_pool(
                             artifact_files=artifact_listing.files if artifact_listing else None,
                             artifact_revision=artifact_listing.revision if artifact_listing else None,
                             eval_gpu=test_result.eval_gpu if is_text_result else None,
+                            affine_score=ifeval.affine_score if ifeval is not None else None,
+                            ifeval_prompt_strict=ifeval.ifeval_prompt_strict if ifeval is not None else None,
                         )
                     )
                 elif task.task_type == TaskType.IMAGETASK:
@@ -1435,7 +1557,7 @@ async def evaluate_and_score_hotkeys(
     if not miner_pool:
         return EvalHotkeyResults(evaluated=[], deferred=deferred)
 
-    dataset_type = _get_dataset_type(task)
+    dataset_type = await evaluation_dataset_type(task, config.psql_db)
     logger.info(f"Beginning evaluation for task {task.task_id} with {len(miner_pool)} miners")
     task_results = await process_miners_pool(miner_pool, task, config, num_gpus, dataset_type)
 
@@ -1462,9 +1584,11 @@ async def finalize_task_scores_from_raw_losses(
     is_quant = task.task_type in QUANT_TASK_TYPES
     references = await get_quant_sku_references(task.task_id, config.psql_db) if is_quant else {}
 
-    policy = freeform_penalty_policy(task) if task.task_type == TaskType.QUANTFREEFORMTASK else None
+    policy = freeform_policy(task) if task.task_type == TaskType.QUANTFREEFORMTASK else None
 
     final_results = [_result_from_persisted_row(task, hotkey, raw_by_hotkey.get(hotkey), references) for hotkey in hotkeys]
+    if _is_free_pass_rate_task(task):
+        await _attach_entry_vectors(task, final_results, references, config.psql_db)
 
     final_results = calculate_miner_ranking_and_scores(final_results, policy=policy)
     await _update_scores(task, final_results, config.psql_db)

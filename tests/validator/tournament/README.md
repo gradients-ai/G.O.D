@@ -44,6 +44,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_boss_seed_prep_failure_completion.py` | A prep-failed boss-round seed is not replaced, and who takes the slot. |
 | `test_prep_failed_seed_slots.py` | A slot nobody produced a result on never credits the challenger. |
 | `test_seed_adapter_merge.py` | A boss adapter output is merged, and the seed is never replaced for it. |
+| `test_quant_kind_draw.py` | The per-tournament draw of each compression slot's kind, format and budget, and the creation paths. |
 | `test_quant_text_linkage.py` | Compression tasks are created from the text boss's tasks with a persisted link. |
 | `test_quant_source_failed_role.py` | A failed text seed role never stalls a compression tournament. The slot takes the fallback. |
 | `quant_source_fakes.py` | In-memory stand-in for the source tables, with their constraints. |
@@ -56,7 +57,7 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_quant_round_shape.py` | Group sizes through rounds 1-3 and into the boss round. |
 | `test_round3_viability.py` | The viability cut after round 2, and third place when one miner survives. |
 | `test_text_cumulative_advancement.py` | Advancement by mean rank over the rounds played, within the surviving miners. |
-| `test_group_standings_tiebreak.py` | Standings tie-breaks: average rank, summed gap, seeded shuffle. |
+| `test_group_standings_tiebreak.py` | Standings tie-breaks: average rank, summed gap, latest-round rank, hotkey. |
 | `test_image_round_plan.py` | The image round plan, the boss-round mix, `round_plan`, and telling a planned image tournament from one with a three-task round 1. |
 | `test_image_rounds.py` | Image rounds 1-3: the boss assigned to each round's task, standings without the boss, advancement 8 / 4 / 1 on average rank, the boss's rank, third place and the empty-score check. |
 | `test_image_task_creation.py` | Image task creation: one task per planned round drawn from its slots, the four boss-round tasks drawn around round 3's slot, the three-task round 1 structure, replacements keeping slot and pair cap. |

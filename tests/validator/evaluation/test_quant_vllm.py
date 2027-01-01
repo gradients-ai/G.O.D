@@ -146,13 +146,13 @@ def test_w4a8_fp8_layers_match_their_spec(quant_vllm):
 
 
 def test_right_format_on_an_unexpected_kernel_fails(quant_vllm):
-    marlin = {
+    exllama = {
         "model.layers.0.mlp.down_proj": fake_vllm.quantised(
-            name="CompressedTensorsWNA16", kernel="MarlinLinearKernel", bits=4, group_size=128, symmetric=True
+            name="CompressedTensorsWNA16", kernel="ExllamaLinearKernel", bits=4, group_size=128, symmetric=True
         )
     }
 
-    assert "unexpected kernels" in _mismatch(quant_vllm, marlin, spec=W4A16, expected=MACHETE)
+    assert "unexpected kernels" in _mismatch(quant_vllm, exllama, spec=W4A16, expected=MACHETE)
 
 
 def test_unknown_scheme_is_an_offender_not_a_crash(quant_vllm):
@@ -185,8 +185,8 @@ def test_kernels_are_read_through_public_apply_model(quant_vllm):
 
 def test_launch_formats_map_to_expected_kernels(quant_vllm):
     assert {f: quant_vllm.expected_kernels_for(f.spec()) for f in QuantFormat} == {
-        QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel"}),
-        QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel"}),
+        QuantFormat.W4A16_SYM_G128: frozenset({"MacheteLinearKernel", "MarlinLinearKernel"}),
+        QuantFormat.W4A8_FP8_G128: frozenset({"CutlassW4A8LinearKernel", "HummingLinearKernel"}),
         QuantFormat.W3A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
         QuantFormat.W3A16_SYM_G128: frozenset({"HummingLinearKernel"}),
         QuantFormat.W2A16_ASYM_G128: frozenset({"HummingLinearKernel"}),
@@ -202,9 +202,7 @@ def test_every_quant_format_has_an_expected_kernel(quant_vllm):
 
 
 def test_honest_w2a16_layers_pass(quant_vllm):
-    w2 = fake_vllm.quantised(
-        name="CompressedTensorsWNA16", kernel="HummingLinearKernel", bits=2, group_size=64, symmetric=False
-    )
+    w2 = fake_vllm.quantised(name="CompressedTensorsWNA16", kernel="HummingLinearKernel", bits=2, group_size=64, symmetric=False)
     modules = _model(**{name: w2 for name in _model() if name != "lm_head"})
 
     assert quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(modules), W2A16, HUMMING)
@@ -246,9 +244,7 @@ def _mixed_model(**overrides):
 
 
 def test_mixed_layers_loaded_as_configured_pass(quant_vllm):
-    kernels = quant_vllm.checked_kernel_classes(
-        fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: DOWN_IN_4
-    )
+    kernels = quant_vllm.checked_kernel_classes(fake_vllm.FakeLLM(_mixed_model()), MIXED, None, config_loader=lambda: DOWN_IN_4)
 
     assert kernels["model.layers.0.mlp.down_proj"] == "MacheteLinearKernel"
     assert kernels["model.layers.0.self_attn.qkv_proj"] == "HummingLinearKernel"
@@ -340,6 +336,7 @@ def single_quant(quant_vllm, monkeypatch, tmp_path):
     single_quant = importlib.import_module("validator.evaluation.evaluators.single_quant")
     monkeypatch.setattr(quant, "CONTAINER_EVAL_RESULTS_PATH", str(tmp_path / "evaluation_results.json"))
     monkeypatch.setattr(single_quant, "record_base_model_params", lambda _model: None)
+    monkeypatch.setattr(single_quant, "input_model_kv_cache_bytes", lambda _model, _max_prompt_len: 7)
     dataset = tmp_path / "test.jsonl"
     dataset.write_text(json.dumps({"input_ids": [1, 2, 3], "labels": [-100, 2, 3]}) + "\n")
     args = quant.QuantEvaluationArgs(
@@ -419,6 +416,7 @@ def test_a_reference_run_with_calibration_rows_saves_both_results_from_one_engin
     # One engine, sized for the longest prompt of either set (plus the generated token).
     [engine] = engines
     assert engine.llm.kwargs["max_model_len"] == 6
+    assert engine.llm.kwargs["kv_cache_memory_bytes"] == 7
 
 
 def test_an_empty_calibration_set_is_an_evaluation_error(single_quant, monkeypatch, tmp_path):
@@ -433,8 +431,23 @@ def test_an_empty_calibration_set_is_an_evaluation_error(single_quant, monkeypat
     assert set(quant.load_results()["org/repo"]) == {EVALUATION_ERROR_RESULT_KEY}
 
 
+QWEN3_8B_KV = {"num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "hidden_size": 4096}
+
+
+def _input_model_config(quant_vllm, monkeypatch, values=QWEN3_8B_KV) -> list:
+    """The input model's config for the engine's KV sizing; returns the models it was read for."""
+    reads = []
+
+    def get_config(model, **kwargs):
+        reads.append((model, kwargs))
+        return fake_vllm.FakeHfConfig(values)
+
+    monkeypatch.setattr(quant_vllm, "get_config", get_config)
+    return reads
+
+
 def test_the_engine_reads_only_weights_and_config_from_the_repo(quant_vllm):
-    engine = quant_vllm.VllmPromptLogprobEngine("org/miner-repo", max_prompt_len=99, tokenizer="org/base")
+    engine = quant_vllm.VllmPromptLogprobEngine("org/miner-repo", max_prompt_len=99, tokenizer="org/base", kv_cache_bytes=7)
 
     kwargs = engine.llm.kwargs
     assert kwargs["model"] == "org/miner-repo"
@@ -447,6 +460,57 @@ def test_the_engine_reads_only_weights_and_config_from_the_repo(quant_vllm):
     )
     assert kwargs["max_model_len"] == kwargs["max_num_batched_tokens"] == 100
     assert "chat_template" not in kwargs
+
+
+def test_the_kv_cache_is_sized_for_one_sequence_of_the_input_model(quant_vllm, monkeypatch):
+    reads = _input_model_config(quant_vllm, monkeypatch)
+
+    kv_cache_bytes = quant_vllm.input_model_kv_cache_bytes("org/base", max_prompt_len=32767)
+    engine = quant_vllm.VllmPromptLogprobEngine("org/miner-repo", 32767, "org/base", kv_cache_bytes)
+
+    # The shape comes from the input model, never the submitted repo, and in HF format only.
+    assert reads == [("org/base", {"trust_remote_code": False, "config_format": "hf"})]
+    # Qwen3-8B: 2 (K, V) x 36 layers x 8 KV heads x 128 x 2 bytes = 147,456 bytes per token.
+    expected = int(147_456 * (32_768 + vcst.QUANT_VLLM_KV_SLACK_TOKENS) * vcst.QUANT_VLLM_KV_HEADROOM)
+    assert kv_cache_bytes == engine.llm.kwargs["kv_cache_memory_bytes"] == expected
+    # Well under the ~73 GiB vLLM's default 0.92 share would take on an 80 GB H100.
+    assert expected < 6 * 2**30
+
+
+@pytest.mark.parametrize(
+    ("config", "bytes_per_token"),
+    [
+        # head_dim missing: hidden_size // num_attention_heads.
+        ({"num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "hidden_size": 64}, 2 * 2 * 2 * 16 * 2),
+        # No num_key_value_heads: plain multi-head attention.
+        ({"num_hidden_layers": 2, "num_attention_heads": 4, "hidden_size": 64}, 2 * 2 * 4 * 16 * 2),
+        # Multimodal wrapper: the text model's shape.
+        ({"text_config": QWEN3_8B_KV}, 147_456),
+    ],
+)
+def test_one_sequence_kv_cache_bytes(quant_vllm, config, bytes_per_token):
+    expected = int(bytes_per_token * (10 + vcst.QUANT_VLLM_KV_SLACK_TOKENS) * vcst.QUANT_VLLM_KV_HEADROOM)
+
+    assert quant_vllm.one_sequence_kv_cache_bytes(config, 10) == expected
+
+
+def test_a_config_without_the_attention_shape_keeps_vllms_default_kv_size(quant_vllm):
+    assert quant_vllm.one_sequence_kv_cache_bytes({"model_type": "odd"}, 10) is None
+
+
+def test_a_failed_kv_size_read_is_an_evaluation_error_and_builds_no_engine(single_quant, monkeypatch):
+    module, args = single_quant
+    monkeypatch.setattr(module, "disable_humming_stream_k", lambda: None)
+
+    def unreachable_hub(_model, _max_prompt_len):
+        raise OSError("hub unreachable")
+
+    monkeypatch.setattr(module, "input_model_kv_cache_bytes", unreachable_hub)
+    monkeypatch.setattr(module, "evaluate_repo", lambda **_kwargs: pytest.fail("scored without a KV size"))
+
+    module.run(args)
+
+    assert set(quant.load_results()["org/repo"]) == {EVALUATION_ERROR_RESULT_KEY}
 
 
 def test_resolved_model_config_is_vllms_hf_view_of_that_file_alone(quant_vllm, monkeypatch):
@@ -470,7 +534,7 @@ def test_run_checks_the_config_against_the_input_model_and_pins_its_tokenizer(si
     module, args = single_quant
     monkeypatch.setattr(module, "disable_humming_stream_k", lambda: None)
     built = []
-    monkeypatch.setattr(module, "VllmPromptLogprobEngine", lambda path, max_len, tokenizer: built.append((path, tokenizer)))
+    monkeypatch.setattr(module, "VllmPromptLogprobEngine", lambda path, _max_len, tokenizer, _kv: built.append((path, tokenizer)))
 
     def fake_evaluate_repo(**kwargs):
         check = kwargs["config_check"]
@@ -505,3 +569,31 @@ def test_every_launch_format_passes_on_humming_and_rejects_a_neighbour(quant_vll
     for neighbour in (layer(symmetric=not spec.symmetric), layer(group_size=spec.group_size * 2)):
         mutated = {**modules, "model.layers.0.mlp.down_proj": neighbour}
         assert "1 of 8" in _mismatch(quant_vllm, mutated, spec=spec, expected=HUMMING)
+
+
+def test_linear_attention_conv1d_is_not_checked(quant_vllm):
+    # Gated DeltaNet blocks (Affine / Qwen3.5 hybrid): vLLM loads the short conv as a Linear layer, left bf16.
+    model = _model(**{"model.layers.0.linear_attn.conv1d": fake_vllm.unquantised()})
+
+    layers = quant_vllm.collect_linear_layers(fake_vllm.FakeLLM(model))
+
+    assert "model.layers.0.linear_attn.conv1d" not in layers
+    quant_vllm.assert_layers_match(layers, W3A16, HUMMING)
+
+
+def test_an_unquantised_projection_still_fails(quant_vllm):
+    model = _model(**{"model.layers.0.linear_attn.in_proj_qkvz": fake_vllm.unquantised()})
+
+    with pytest.raises(QuantKernelMismatch, match="1 of 9 linear layers"):
+        quant_vllm.assert_layers_match(quant_vllm.collect_linear_layers(fake_vllm.FakeLLM(model)), W3A16, HUMMING)
+
+
+def test_gated_deltanet_fused_layers_unfuse_to_their_checkpoint_shards(quant_vllm):
+    assert quant_vllm.unfused_names("m.layers.0.linear_attn.in_proj_qkvz") == [
+        "m.layers.0.linear_attn.in_proj_qkv",
+        "m.layers.0.linear_attn.in_proj_z",
+    ]
+    assert quant_vllm.unfused_names("m.layers.0.linear_attn.in_proj_ba") == [
+        "m.layers.0.linear_attn.in_proj_b",
+        "m.layers.0.linear_attn.in_proj_a",
+    ]

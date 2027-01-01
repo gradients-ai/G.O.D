@@ -1212,7 +1212,7 @@ async def get_tournament_participants(tournament_id: str, psql_db: PSQLDB) -> li
 
 
 async def get_recent_completed_tournament_ids(psql_db: PSQLDB, tournament_type: TournamentType, limit: int) -> list[str]:
-    """Ids of the last ``limit`` completed tournaments of this type, newest first (emission auto-balancer).
+    """Ids of the last ``limit`` completed tournaments of this type, newest first.
 
     Pending, active and cancelled tournaments are left out by status."""
     async with await psql_db.connection() as connection:
@@ -1225,25 +1225,6 @@ async def get_recent_completed_tournament_ids(psql_db: PSQLDB, tournament_type: 
         """
         results = await connection.fetch(query, tournament_type.value, limit)
         return [row[cst.TOURNAMENT_ID] for row in results]
-
-
-async def count_round_one_completers(psql_db: PSQLDB, tournament_id: str) -> int:
-    """Hotkeys that completed at least one round-1 task of the tournament: training succeeded and the evaluation stored a
-    finite test loss. The emission balancer's fallback when the round-1 ranking against the boss cannot be computed."""
-    async with await psql_db.connection() as connection:
-        query = f"""
-            SELECT COUNT(DISTINCT n.{cst.HOTKEY})
-            FROM {cst.TOURNAMENT_ROUNDS_TABLE} r
-            JOIN {cst.TOURNAMENT_TASKS_TABLE} tt ON tt.{cst.ROUND_ID} = r.{cst.ROUND_ID}
-            JOIN {cst.TOURNAMENT_TASK_HOTKEY_TRAININGS_TABLE} h
-              ON h.{cst.TASK_ID} = tt.{cst.TASK_ID} AND h.{cst.TRAINING_STATUS} = '{TrainingStatus.SUCCESS.value}'
-            JOIN {cst.TASK_NODES_TABLE} n
-              ON n.{cst.TASK_ID} = h.{cst.TASK_ID} AND n.{cst.HOTKEY} = h.{cst.HOTKEY}
-            WHERE r.{cst.TOURNAMENT_ID} = $1 AND r.{cst.ROUND_NUMBER} = 1
-              AND n.{cst.TEST_LOSS} IS NOT NULL
-              AND n.{cst.TEST_LOSS} NOT IN ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)
-        """
-        return await connection.fetchval(query, tournament_id)
 
 
 async def add_trainer_gpus(trainer_ip: str, gpu_infos: list[GPUInfo], psql_db: PSQLDB):

@@ -41,3 +41,17 @@ def test_quant_instruct_records_use_the_instruct_extractor(stats, task_type, rec
 def test_chat_and_instruct_tasks_keep_their_extractors(stats):
     assert stats.text_extractor_for(TaskType.CHATTASK, INSTRUCT_RECORDS) is stats._extract_chat_texts
     assert stats.text_extractor_for(TaskType.INSTRUCTTEXTTASK, CHAT_RECORDS) is stats._extract_instruct_texts
+
+
+ROLLOUT_RECORDS = [
+    {"prompt": "2+2?", "extra": {"answer": "4"}, "rollouts": [{"output": "\\boxed{4}", "reward": 1.0, "round": 0}]},
+    {"prompt": "3+3?", "extra": {"answer": "6"}, "rollouts": []},
+]
+
+
+@pytest.mark.parametrize("task_type", sorted(QUANT_TASK_TYPES))
+def test_affine_rollout_records_use_the_prompt_and_the_first_rollout(stats, task_type):
+    extractor = stats.text_extractor_for(task_type, ROLLOUT_RECORDS)
+
+    assert extractor is stats._extract_rollout_texts
+    assert extractor(ROLLOUT_RECORDS) == [("2+2?", "\\boxed{4}"), ("3+3?", "")]

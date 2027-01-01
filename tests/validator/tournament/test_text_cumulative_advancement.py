@@ -153,10 +153,11 @@ async def test_a_tie_on_average_rank_goes_to_the_smaller_summed_gap(tournament):
 
 @pytest.mark.asyncio
 async def test_a_miner_with_no_result_in_a_round_ranks_last_on_it(tournament):
-    # B has no R2 result: it ranks 3 there, so (1+3)/2=2.0 trails A's (2+1)/2=1.5 although B led R1.
+    # B has no R2 result: it ranks 3 there, so (1+3)/2=2.0 trails A's (2+1)/2=1.5 although B led R1. With no valid
+    # result in the round, B takes no advancement slot even though one is spare.
     tournament({1: ["B", "A"], 2: ["A"]}, {1: ["A", "B"], 2: ["A", "B"]})
 
-    assert await _winners(2) == ["A", "B"]
+    assert await _winners(2) == ["A"]
     ordered = await _ordered(2)
     assert ordered == ["A", "B"]
 
