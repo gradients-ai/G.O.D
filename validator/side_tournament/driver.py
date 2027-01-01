@@ -868,6 +868,15 @@ async def _copy_checks(
         except Exception as e:  # noqa: BLE001 - rollouts or the database: nobody plays unchecked, retried next cycle
             key = (tid, stage)
             _COPY_STAGE_FAILURES[key] = _COPY_STAGE_FAILURES.get(key, 0) + 1
+            if _COPY_STAGE_FAILURES[key] == SIDE_FILE_ATTEMPTS:  # before any honest file is dropped for it
+                logger.error(f"Side tournament {tid}: the {stage} copy check failed {SIDE_FILE_ATTEMPTS} times: {e}")
+                await _notify(
+                    run,
+                    f"Side tournament {tid}: the {stage} copy check cannot run ({type(e).__name__}: {e}), "
+                    f"{SIDE_FILE_ATTEMPTS} times in a row. If it still cannot run when the stage's grace ends"
+                    + (f" ({grace_end.isoformat()})" if grace_end is not None else "")
+                    + ", every file of the stage is rejected. Check the database and the rollouts store.",
+                )
             if _COPY_STAGE_FAILURES[key] >= SIDE_FILE_ATTEMPTS and now is not None and grace_end is not None and now >= grace_end:
                 for row in checked:
                     await _reject_file(run, row, f"the {stage} copy check could not run in time ({type(e).__name__}: {e})")

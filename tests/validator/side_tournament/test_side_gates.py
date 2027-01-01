@@ -1091,7 +1091,7 @@ async def test_park_mode_never_closes_on_a_failing_boss_eval_it_alerts_then_park
 
 async def test_park_mode_parks_on_a_condition_no_retry_mends(store, alerts, monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)  # no TB2 runner configured
-    monkeypatch.setattr(gates, "tb2_runner", lambda: None)
+    monkeypatch.setattr(gates, "tb2_runner", lambda db=None: None)
     for _ in range(3):
         assert await _park_step(store, BASE, X) is None
     assert len([m for m in alerts if "PARKED on tb2" in m]) == 1  # alerted once, not every cycle

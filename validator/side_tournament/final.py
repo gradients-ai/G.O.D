@@ -426,12 +426,10 @@ async def _run_gates(
         run = await _regression_scores(tournament_id, challenger_repo, start_repo, config)
         if run is None:
             return None
-        check = no_regression_rule(run.per_benchmark, run.allowances, benchmarks=tuple(run.benchmarks))
-        if run.failed is not None:
-            check = check.model_copy(update={"passed": False, "reason": run.closed_reason()})
         if run.failed is not None:  # park mode gives none; a check without a result is never a failed check
             logger.error(f"Side final {tournament_id}: the regression checks have no result ({run.closed_reason()}): waiting")
             return None
+        check = no_regression_rule(run.per_benchmark, run.allowances, benchmarks=tuple(run.benchmarks))
         regression = _regression_view(check.model_dump())
         if not check.passed:
             reason = f"regression check: {check.reason}"

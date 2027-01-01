@@ -26,6 +26,9 @@ the job file, validator/side_tournament/lium.py bucket_prefix; settings in docs/
                        the seed)
     out/DONE           written last, once results.json is complete
     out/FAILED         instead of DONE: why the run stopped (e.g. a weights hash mismatch)
+    out/progress/      while it generates: one file per engine, "<samples finished> <samples> <tokens>" (rewritten at each
+                       engine progress log); the validator sums the first numbers as the run's progress counter, and
+                       alerts the operators (never stops the run) when it does not move for a long time
 
 No access keys live here. The validator runs it on the Lium node with no token (public models only); run by hand, a
 gated model's download reads HUGGINGFACE_TOKEN (or HF_TOKEN) from the environment.
@@ -50,6 +53,7 @@ JOB_VERSION = 1
 RESULTS_FILE = "results.json"
 DONE_FILE = "DONE"
 FAILED_FILE = "FAILED"
+PROGRESS_DIR = "progress"
 HF_TOKEN_ENV = "HUGGINGFACE_TOKEN"
 HASH_CHUNK_BYTES = 8 << 20
 
@@ -303,6 +307,13 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     for marker in (DONE_FILE, FAILED_FILE, RESULTS_FILE):
         (args.out / marker).unlink(missing_ok=True)
+    from validator.evaluation.constants import GRPO_VLLM_PROGRESS_DIR_ENV
+
+    progress = args.out / PROGRESS_DIR
+    progress.mkdir(exist_ok=True)
+    for stale in progress.iterdir():
+        stale.unlink(missing_ok=True)
+    os.environ[GRPO_VLLM_PROGRESS_DIR_ENV] = str(progress)  # the engines write their progress there (grpo_vllm._Progress)
     try:
         job = CrownJob.model_validate_json(args.job.read_text())
         work = args.work or args.out.parent / "work"

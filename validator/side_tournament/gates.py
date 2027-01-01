@@ -203,13 +203,14 @@ GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
 TB2_RUNNER = None
 
 
-def tb2_runner():
-    """TB2_RUNNER, else the Lium TB2 runner of the validator's settings, else None (tb2 fails closed)."""
+def tb2_runner(db=None):
+    """TB2_RUNNER, else the Lium TB2 runner of the validator's settings (its rental records in db), else None (tb2 fails
+    closed)."""
     if TB2_RUNNER is not None:
         return TB2_RUNNER
     from validator.side_tournament import lium  # lium imports this module
 
-    return lium.tb2_runner_from_env()
+    return lium.tb2_runner_from_env(db=db)
 
 
 TB2_POOL: ItemLoader = tb2_box.load_pool
@@ -875,7 +876,7 @@ def _tb2_verify_job(runner, tournament_id: str, runs_round: int, tasks, stored: 
 async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: int, config, attempts, park: bool, now):
     """tb2's part of one gate step: ("row", row), ("closed", reason), ("pending", jobs) or ("waiting", None)."""
     db = config.psql_db
-    runner = tb2_runner()
+    runner = tb2_runner(db)
     if runner is None:
         return "closed", (
             "no TB2 runner is configured (lium.tb2_runner_from_env: the Lium settings and CASCADE_TB2_SUITE_URL, a public "

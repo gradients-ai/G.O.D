@@ -90,6 +90,7 @@ TRIAL_OVERHEAD_S = 900.0  # environment start, agent install, verifier: on top o
 WAIT_CHUNK_S = 600.0
 BOX_RECONNECT_S = 60.0
 BOX_UNREACHABLE_S = 30 * 60.0
+BOX_STEP_RETRIES = 3  # a repeatable box step (launch, collect, health, discard) whose ssh call failed is tried again
 
 
 class TB2BoxError(RuntimeError):
@@ -389,24 +390,37 @@ printf '{MARKER} launch\\tjob=%s\\n' {job}
 """
 
 
-def background_wait_script(exit_file: str, pid_file: str, chunk_s: float, label: str = "wait") -> str:
+def background_wait_script(
+    exit_file: str, pid_file: str, chunk_s: float, label: str = "wait", progress_cmd: str | None = None
+) -> str:
     """Wait on the box, for at most chunk_s, for a background job's exit file; print its state (repeatable): exited (with
-    its exit code), running (its process is alive: wait again), or dead (its process is gone and there is no exit file)."""
+    its exit code), running (its process is alive: wait again), or dead (its process is gone and there is no exit file).
+    progress_cmd: a command printing the job's progress counter (e.g. items done), reported as progress= on a running
+    line (wait_for_background's on_progress: a stall alert, never a stop)."""
+    running = f"printf '{MARKER} {label}\\tstate=running\\n'"
+    if progress_cmd:  # only a plain counter goes back: nothing the box prints can add a field or a line
+        counter = f"$( ( {progress_cmd} ) 2>/dev/null | head -c 64 | tr -cd '0-9A-Za-z:._-')"
+        running = f"printf '{MARKER} {label}\\tstate=running\\tprogress=%s\\n' \"{counter}\""
     return f"""end=$(( $(date +%s) + {int(chunk_s)} ))
 while [ ! -e {exit_file} ]; do
   kill -0 "$(cat {pid_file} 2>/dev/null)" 2>/dev/null || {{ [ -e {exit_file} ] && break;
     printf '{MARKER} {label}\\tstate=dead\\n'; exit 0; }}
-  [ $(date +%s) -ge $end ] && {{ printf '{MARKER} {label}\\tstate=running\\n'; exit 0; }}
+  [ $(date +%s) -ge $end ] && {{ {running}; exit 0; }}
   sleep 15
 done
 printf '{MARKER} {label}\\tstate=exited\\texit=%s\\n' "$(cat {exit_file})"
 """
 
 
+# The progress counter of a TB2 box: every trial that finished (its result.json), over all Harbor jobs on it.
+TB2_PROGRESS_CMD = f"ls -1 {ROOT}/jobs/*/*/result.json | wc -l"
+
+
 def wait_script(job: str, chunk_s: float = WAIT_CHUNK_S) -> str:
-    """One wait of at most chunk_s on a Harbor job (background_wait_script on its exit and pid files)."""
+    """One wait of at most chunk_s on a Harbor job (background_wait_script on its exit and pid files), reporting the
+    box's finished trials as its progress (TB2_PROGRESS_CMD)."""
     jobs = f"{ROOT}/jobs"
-    return background_wait_script(f"{jobs}/{job}.exit", f"{jobs}/{job}.pid", chunk_s)
+    return background_wait_script(f"{jobs}/{job}.exit", f"{jobs}/{job}.pid", chunk_s, progress_cmd=TB2_PROGRESS_CMD)
 
 
 async def wait_for_background(
@@ -420,10 +434,12 @@ async def wait_for_background(
     unreachable_s: float = BOX_UNREACHABLE_S,
     clock=None,
     sleep=None,
+    on_progress=None,
 ) -> str:
     """Wait for a background job on the box until its process exits, however long it runs; its exit code (text). script:
     background_wait_script's output for the job. BoxJobDead when its process is gone without an exit code, or when the box
-    has been unreachable for unreachable_s in a row (retried every reconnect_s). There is no overall time limit."""
+    has been unreachable for unreachable_s in a row (retried every reconnect_s). There is no overall time limit.
+    on_progress: awaited with the progress counter of each running report (its failure is only logged)."""
     clock = clock or time.monotonic
     sleep = sleep or asyncio.sleep
     unreachable_since: float | None = None
@@ -444,6 +460,11 @@ async def wait_for_background(
         fields = _marker_fields(result.stdout, label)
         state = fields.get("state", "").strip()
         if state == "running":
+            if on_progress is not None and "progress" in fields:
+                try:
+                    await on_progress(fields["progress"].strip())
+                except Exception as error:  # noqa: BLE001 - the record of progress is an alert aid, never the wait
+                    logger.warning(f"Box: recording the progress of {what} failed: {error}")
             continue
         if state == "exited":
             return fields.get("exit", "").strip()
@@ -523,8 +544,21 @@ class TB2BoxRunner:
         self._box_facts: dict | None = None
         self._served: tuple[str, str] | None = None
 
-    async def _run(self, step: str, command: str, timeout_s: float, env: dict[str, str] | None = None) -> BoxResult:
-        result = await self._box.run(command, timeout_s=timeout_s, env=env)
+    async def _run(
+        self, step: str, command: str, timeout_s: float, env: dict[str, str] | None = None, retries: int = 0
+    ) -> BoxResult:
+        """One box step. retries: how many times a step that could not reach the box (the ssh call failed, not the
+        script) is tried again, BOX_RECONNECT_S apart: for the steps that are safe to repeat (launch, collect, health,
+        discard), so one dropped connection after a finished run does not throw that run away."""
+        for attempt in range(retries + 1):
+            try:
+                result = await self._box.run(command, timeout_s=timeout_s, env=env)
+                break
+            except Exception as error:  # noqa: BLE001 - the box was not reached: tried again, then raised
+                if attempt >= retries:
+                    raise
+                logger.warning(f"TB2 box step {step}: the box was not reached ({error}); trying again")
+                await (self._wait.get("sleep") or asyncio.sleep)(self._wait["reconnect_s"])
         if result.exit_code != 0:
             tail = (result.stdout + result.stderr)[-1500:]
             raise TB2BoxError(f"TB2 box step {step} exited {result.exit_code}: {tail}")
@@ -577,7 +611,12 @@ class TB2BoxRunner:
     async def _job(self, job: str, task_ids: list[str], n_concurrent: int) -> dict[str, Trial]:
         """Launch (or find) a job, wait for it until its process exits (wait_for_background: no time limit), and return its
         trials by task id."""
-        await self._run("launch", launch_script(job, task_ids, n_concurrent, self._agent_timeout_s, self._serve.port), 120.0)
+        await self._run(
+            "launch",
+            launch_script(job, task_ids, n_concurrent, self._agent_timeout_s, self._serve.port),
+            120.0,
+            retries=BOX_STEP_RETRIES,
+        )
         exit_code = await wait_for_background(
             self._box,
             wait_script(job, self._wait["chunk_s"]),
@@ -586,7 +625,7 @@ class TB2BoxRunner:
         )
         if exit_code != "0":
             raise TB2BoxError(f"TB2 job {job} exited {exit_code}")
-        trials = parse_trials((await self._run("collect", collect_script(job), 600.0)).stdout)
+        trials = parse_trials((await self._run("collect", collect_script(job), 600.0, retries=BOX_STEP_RETRIES)).stdout)
         return {trial.task_id: trial for trial in trials}
 
     async def evaluate(self, model_repo: str, revision: str, task_ids: list[str], runs: int, first_run: int = 0) -> TB2Evaluation:
@@ -624,13 +663,13 @@ class TB2BoxRunner:
                         if not trial.infra:
                             results[r][task] = trial
             try:
-                await self._run("health", health_script(self._serve.port), 120.0)
+                await self._run("health", health_script(self._serve.port), 120.0, retries=BOX_STEP_RETRIES)
             except TB2BoxError:  # the server died during the runs: its failed trials are not the model's
                 self._served = None
                 ran = jobs + [
                     job_name(model_repo, revision, task_ids, self._agent_timeout_s, first_run + r, rerun=True) for r in reruns
                 ]
-                await self._run("discard", discard_script(ran), 120.0)
+                await self._run("discard", discard_script(ran), 120.0, retries=BOX_STEP_RETRIES)
                 raise
             scores, trials = [], []
             for found in results:

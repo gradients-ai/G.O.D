@@ -187,6 +187,10 @@ GRPO_VLLM_LANGUAGE_MODEL_ONLY = True
 GRPO_VLLM_ENABLE_PREFIX_CACHING = False
 # How often each engine logs its progress (requests finished, tokens/s): vLLM's own progress bar and stats are off.
 GRPO_VLLM_PROGRESS_LOG_SECONDS = 300
+# When set (the Cascade crown runner sets it on its node), each engine also writes its progress there at every progress
+# log, as "<samples finished> <samples> <tokens>" in one file per device, which the validator reads as the run's progress
+# counter (a stall alert, never a stop).
+GRPO_VLLM_PROGRESS_DIR_ENV = "GRPO_PROGRESS_DIR"
 # How often an evaluation loop without its own interval (evaluation_config.log_interval_seconds) logs its progress.
 EVAL_PROGRESS_LOG_SECONDS = 60
 # The engine's global seed. Every request carries its own seed (grpo_generation), so this only fixes whatever vLLM

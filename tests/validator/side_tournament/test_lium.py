@@ -249,7 +249,7 @@ async def test_a_cancelled_validator_leaves_the_live_pod_and_the_next_run_re_att
     job = _job()
 
     class Stopped(FakeBox):
-        async def run(self, script, timeout_s=0, env=None):
+        async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
             if "TB2BOX wait" in script:
                 raise asyncio.CancelledError
             return await super().run(script, timeout_s, env)
@@ -283,23 +283,196 @@ def test_the_spend_alert_counts_multiples_of_the_alert_amount():
     assert lium.spend_level(10.0, 3600 * 35, 100.0) == 3
 
 
-async def test_watch_spend_alerts_each_multiple_once_and_never_stops_the_rental(tmp_path, monkeypatch):
+async def test_watch_rental_alerts_spend_and_no_progress_from_its_record_across_a_restart(tmp_path, monkeypatch):
+    """The spend clock and the last progress are in the rental's record: a watch started again (a validator restart)
+    goes on from them and never repeats an alert already sent. Alerts only: nothing is stopped."""
     alerts, now = [], [0.0]
 
     async def alert(cfg, message):
         alerts.append(message)
 
-    async def sleep(seconds):
-        now[0] += seconds
-        if now[0] > 3600 * 25:
-            raise asyncio.CancelledError  # the rental ends (its run finished): the watch is cancelled
-
     monkeypatch.setattr(lium, "alert_operators", alert)
-    cfg = _cfg(tmp_path)  # alert every $100
+    cfg = _cfg(tmp_path)  # spend alert every $100, no-progress alert every 6 h
+    store = lium.MemoryRentals()
+    store.records["cascade-x"] = {"pod_id": "pod1", "price_per_hour": 10.0, "rented_at": 0.0, "progress_at": 0.0}
+    rental = lium.Rental(lium.Pod(id="pod1"), "cascade-x", store, clock=lambda: now[0])
+
+    def sleeper(stop_at):
+        async def sleep(seconds):
+            now[0] += seconds
+            if now[0] <= 12 * 3600 and now[0] % 3600 == 0:  # the run reports new progress every hour until 12 h
+                await rental.on_progress(str(int(now[0] // 3600)))
+            if now[0] > stop_at:
+                raise asyncio.CancelledError  # the rental ends (or the validator stops): the watch is cancelled
+
+        return sleep
+
     with pytest.raises(asyncio.CancelledError):
-        await lium.watch_spend(cfg, "pod1", "crown", 10.0, 0.0, check_s=600, clock=lambda: now[0], sleep=sleep)
-    assert len(alerts) == 2 and "past 1 x" in alerts[0] and "past 2 x" in alerts[1]
-    assert "keeps running" in alerts[0]
+        await lium.watch_rental(cfg, rental, "crown", check_s=600, clock=lambda: now[0], sleep=sleeper(25 * 3600))
+    spend = [a for a in alerts if "spend alert" in a]
+    stall = [a for a in alerts if "no progress" in a]
+    assert len(spend) == 2 and "past 1 x" in spend[0] and "past 2 x" in spend[1]  # $100 at 10 h, $200 at 20 h
+    assert len(stall) == 2 and "past 1 x" in stall[0] and "past 2 x" in stall[1]  # quiet since 12 h: at 18 h and 24 h
+    assert all("keeps running" in a and "delete the pod" in a for a in alerts)
+    alerts.clear()
+    with pytest.raises(asyncio.CancelledError):  # a restart: a new watch on the same record
+        await lium.watch_rental(cfg, rental, "crown", check_s=600, clock=lambda: now[0], sleep=sleeper(31 * 3600))
+    assert [a for a in alerts if "spend alert" in a] and "past 3 x" in alerts[0]  # $300 at 30 h, nothing repeated
+    assert len(alerts) == 2 and "past 3 x" in alerts[1]  # quiet 18 h at 30 h
+
+
+async def test_a_re_attached_rental_keeps_its_rent_time_and_the_price_at_rent_when_the_listing_has_none(tmp_path):
+    job = _job()
+    store = lium.MemoryRentals()
+    cfg = lium.LiumConfig("k", 50.0, 100.0, str(tmp_path / "key"), rentals=store)
+    (tmp_path / "key.pub").write_text("ssh-ed25519 AAA")
+
+    class Stopped(FakeBox):
+        async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
+            if "TB2BOX wait" in script:
+                raise asyncio.CancelledError
+            return await super().run(script, timeout_s, env)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run(job, cfg, _client([_executor("e", 1.0)], []), Stopped({}))
+    first = dict(store.records[lium.crown_pod_name(job)])
+    assert (first["pod_id"], first["executor_id"], first["price_per_hour"]) == ("pod1", "e", 4.0)
+    # the listing of the live pod carries no price: the record's price at rent and rent time are kept
+    live = {"id": "pod1", "pod_name": lium.crown_pod_name(job), "status": "RUNNING", "ssh_connect_cmd": "ssh root@h -p 2200"}
+    seen = {}
+
+    async def watch(cfg_, rental, what, **kwargs):
+        seen.update(await store.get(rental.name))
+
+    import unittest.mock
+
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    with unittest.mock.patch.object(lium, "watch_rental", watch):
+        assert await _run(job, cfg, _client([_executor("e", 1.0)], [], pods=[live]), FakeBox(results)) == results
+    assert seen["price_per_hour"] == 4.0 and seen["rented_at"] == first["rented_at"]
+
+
+async def test_a_retry_after_a_failed_or_dead_run_never_rents_the_same_node(tmp_path):
+    store = lium.MemoryRentals()
+    (tmp_path / "key.pub").write_text("ssh-ed25519 AAA")
+    cfg = lium.LiumConfig("k", 50.0, 100.0, str(tmp_path / "key"), rentals=store)
+    calls = []
+    with pytest.raises(lium.LiumError, match="died on the box"):
+        await _run(_job(), cfg, _client([_executor("e", 1.0), _executor("f", 2.0)], calls), FakeBox({}, dead=True))
+    assert ("POST", "/api/executors/e/rent") in calls
+    assert store.records[lium.crown_pod_name(_job())]["failed_executors"] == ["e"]
+    calls.clear()
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    assert await _run(job, cfg, _client([_executor("e", 1.0), _executor("f", 2.0)], calls), FakeBox(results)) == results
+    assert ("POST", "/api/executors/f/rent") in calls and ("POST", "/api/executors/e/rent") not in calls
+
+
+async def test_the_run_s_progress_is_recorded_on_every_wait(tmp_path):
+    class Progressing(FakeBox):
+        async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
+            if "TB2BOX wait" in script and self.running_waits:
+                assert "progress=%s" in script and "gpu-*" in script  # the runner's samples finished
+                self.running_waits -= 1
+                return BoxResult(0, f"TB2BOX wait\tstate=running\tprogress={10 - self.running_waits}\n", "")
+            return await super().run(script, timeout_s, env, max_output_bytes)
+
+    class Recording(lium.MemoryRentals):
+        progress: list = []
+
+        async def put(self, name, record):
+            Recording.progress.append(record.get("progress"))
+            await super().put(name, record)
+
+    (tmp_path / "key.pub").write_text("ssh-ed25519 AAA")
+    cfg = lium.LiumConfig("k", 50.0, 100.0, str(tmp_path / "key"), rentals=Recording())
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    assert await _run(job, cfg, _client([_executor("e", 1.0)], []), Progressing(results, running_waits=3)) == results
+    assert [p for p in Recording.progress if p] == ["8", "9", "10"]
+
+
+async def test_two_rentals_at_once_never_pick_the_same_node(tmp_path):
+    """TB2 of challenger and boss start in one step: the second rental skips the node the first holds."""
+    rented, pods = [], []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/executors") and request.method == "GET":
+            return httpx.Response(200, json=[_executor("e", 1.0), _executor("f", 2.0)])
+        if path.endswith("/executors/default-docker-image"):
+            return httpx.Response(200, json=[{"docker_image": "pytorch/x", "docker_image_tag": "1"}])
+        if path.endswith("/templates"):
+            return httpx.Response(200, json=[{"id": "tpl", "docker_image": "pytorch/x", "docker_image_tag": "1"}])
+        if path.endswith("/rent"):
+            executor = path.split("/")[-2]
+            rented.append(executor)
+            pods.append({"id": f"pod-{executor}", "status": "RUNNING", "ssh_connect_cmd": f"ssh root@{executor} -p 22"})
+            return httpx.Response(200, json={"id": f"pod-{executor}"})
+        if path.endswith("/pods") and request.method == "GET":
+            return httpx.Response(200, json=pods)
+        return httpx.Response(200, json={})
+
+    client = lium.LiumClient("k", transport=httpx.MockTransport(handler))
+    cfg = _cfg(tmp_path)
+    release = asyncio.Event()
+
+    async def hold(name):
+        async with lium.lium_rental(client, cfg, name, "tb2", poll_s=0) as rental:
+            await release.wait()
+            return rental.pod.node_id()
+
+    tasks = [asyncio.create_task(hold("cascade-tb2-a")), asyncio.create_task(hold("cascade-tb2-b"))]
+    await asyncio.sleep(0.1)
+    release.set()
+    assert sorted(await asyncio.gather(*tasks)) == ["e", "f"] and sorted(rented) == ["e", "f"]
+    assert not lium._HELD_EXECUTORS
+
+
+async def test_a_new_pod_forgets_the_old_host_key_of_its_address_and_a_deleted_one_too(tmp_path):
+    path = Path(lium.known_hosts_path("h", 2200))
+    path.write_text("h ssh-ed25519 OLDKEY\n")
+    seen = []
+
+    class Checking(FakeBox):
+        async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
+            seen.append(path.exists())
+            return await super().run(script, timeout_s, env, max_output_bytes)
+
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    assert await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], []), Checking(results)) == results
+    assert seen and not any(seen)  # gone before the first ssh call to the new pod
+    assert not path.exists()
+
+
+async def test_a_dropped_ssh_call_after_the_run_does_not_throw_the_run_away(tmp_path):
+    class Flaky(FakeBox):
+        drops = 2
+
+        async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
+            if ("DONE" in script or "FAILED" in script) and Flaky.drops:
+                Flaky.drops -= 1
+                raise lium.LiumError("ssh to h:2200 failed: connection reset")
+            return await super().run(script, timeout_s, env, max_output_bytes)
+
+    calls = []
+    job = _job()
+    results = {"job_sha256": runner.job_sha256(job), "generations": {}}
+    assert await _run(job, _cfg(tmp_path), _client([_executor("e", 1.0)], calls), Flaky(results)) == results
+    assert Flaky.drops == 0 and [c for c in calls if c[0] == "DELETE"] == [("DELETE", "/api/pods/pod1")]
+
+
+def test_the_no_progress_alert_is_configurable(tmp_path):
+    (tmp_path / "key").write_text("x")
+    (tmp_path / "key.pub").write_text("y")
+    env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    assert lium.lium_config(env).stall_alert_s == lium.LIUM_STALL_ALERT_HOURS_DEFAULT * 3600
+    assert lium.lium_config({**env, lium.LIUM_STALL_ALERT_HOURS_ENV: "2"}).stall_alert_s == 7200
+    assert (
+        lium.lium_config({**env, lium.LIUM_STALL_ALERT_HOURS_ENV: "0"}).stall_alert_s
+        == lium.LIUM_STALL_ALERT_HOURS_DEFAULT * 3600
+    )
 
 
 async def test_live_cascade_pods_are_the_named_pods_that_did_not_end():
@@ -581,7 +754,7 @@ def test_the_gates_use_the_lium_tb2_runner_unless_one_is_set(monkeypatch):
 
     sentinel = object()
     monkeypatch.setattr(gates, "TB2_RUNNER", None)
-    monkeypatch.setattr(lium, "tb2_runner_from_env", lambda environ=None: sentinel)
+    monkeypatch.setattr(lium, "tb2_runner_from_env", lambda environ=None, db=None: sentinel)
     assert gates.tb2_runner() is sentinel
     other = object()
     monkeypatch.setattr(gates, "TB2_RUNNER", other)
@@ -597,7 +770,8 @@ async def test_tb2_on_lium_rents_one_node_per_model_with_no_token_and_deletes_it
     got = await runner_.evaluate("org/fin", "r1", ["task-a", "task-b"], 2)
     assert (got.model_repo, got.revision, got.task_ids, len(got.runs)) == ("org/fin", "r1", ["task-a", "task-b"], 2)
     made = tb2_fake.made[-1]
-    assert made.suite_url == SUITE_URL and made.hf_token is None and made.wait == WAIT
+    assert made.suite_url == SUITE_URL and made.hf_token is None
+    assert {k: v for k, v in made.wait.items() if k != "on_progress"} == WAIT and callable(made.wait["on_progress"])
     assert boxes == [("root", "h", 2200, str(tmp_path / "key"))]
     assert ("POST", "/api/executors/e/rent") in calls and ("DELETE", "/api/pods/pod1") in calls
 
@@ -751,7 +925,7 @@ async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_g
     monkeypatch.setattr(benchmark_jobs, "GRACE_S", 30.0)
     assert await lium.crown_benchmarks_step(*args, environ=env) is False  # grading failed after the run
     status = step_env.statuses["org/fin"]
-    assert status["status"] == lium.AWAITING_BENCHMARKS and status["from_lium"] and status["finish_failures"] == 1
+    assert status["status"] == lium.CHECKING_BENCHMARKS and status["from_lium"] and status["finish_failures"] == 1
     assert json.loads(step_env.bucket.files[status["results_path"]]) == results  # kept: no second rental for a retry
     grading["fail"] = False
     assert await lium.crown_benchmarks_step(*args, environ=env) is True
@@ -776,3 +950,184 @@ async def test_an_operator_retry_restarts_held_and_parked_crown_runs(monkeypatch
     monkeypatch.setattr(lium, "_set_status", put)
     assert await lium.reset_crown_status("t1", 3, None) == ["a", "b"]
     assert set(written) == {"a", "b"} and all("status" not in d and "lium_failures" not in d for d in written.values())
+
+
+# --- one "grade, check, store" per crown job (B3): the finish lease, one slice, a hold is final -------------------------
+
+
+@pytest.fixture
+def finish_env(monkeypatch, tmp_path):
+    """The real crown step and _finish over fakes: the status rows, the lease rows, grading, the Runpod slice (held until
+    released), the stored vectors and the bucket are in memory."""
+    job = _job()
+    ids = [f"q{i}" for i in range(40)]
+    bench = SimpleNamespace(name="maths", gate_set=SimpleNamespace(question_ids=ids))
+    env = SimpleNamespace(
+        job=job,
+        statuses={},
+        leases={},
+        stored=[],
+        slices=[],
+        runpod_calls=[],
+        release=asyncio.Event(),
+        disagree=False,
+        bucket=Bucket(),
+        runs=[],
+    )
+
+    async def prepare(*args):
+        return "org/fin", [bench], job
+
+    async def status(t, r, label, db):
+        return dict(env.statuses[label]) if label in env.statuses else None
+
+    async def set_status(t, r, label, details, db):
+        env.statuses[label] = dict(details)
+
+    async def all_stored(*args):
+        return bool(env.stored)
+
+    async def grade(tid, j, results, benches, runner=None):
+        return {"maths": lium.GradedBench({qid: 1.0 for qid in ids}, "fp")}
+
+    real_draw = lium.draw_slice
+
+    def draw(question_ids, n=bcst.CROWN_VERIFY_ITEMS, rng=None):
+        picked = real_draw(question_ids, n, rng)
+        env.slices.append(picked)
+        return picked
+
+    async def runpod(tid, b, slice_ids, label, repo, revision, original_model, db):
+        env.runpod_calls.append(list(slice_ids))
+        await env.release.wait()
+        return [0.0 if env.disagree else 1.0] * len(slice_ids)
+
+    async def store(tid, b, label, repo, revision, graded, settings, db):
+        env.stored.append(label)
+
+    async def claim(t, r, hotkey, benchmark, token, stale_s, db):
+        held = env.leases.get((t, r, hotkey, benchmark))
+        if held is None or held == token:
+            env.leases[(t, r, hotkey, benchmark)] = token
+            return True
+        return False
+
+    async def renew(t, r, hotkey, benchmark, token, db):
+        return env.leases.get((t, r, hotkey, benchmark)) == token
+
+    async def release(t, r, hotkey, benchmark, token, db):
+        if env.leases.get((t, r, hotkey, benchmark)) == token:
+            del env.leases[(t, r, hotkey, benchmark)]
+
+    async def run_on_lium(j, cfg):
+        env.runs.append(cfg)
+        return {"job_sha256": runner.job_sha256(job), "generations": {}}
+
+    for name, value in dict(
+        _prepare=prepare,
+        _status=status,
+        _set_status=set_status,
+        _all_stored=all_stored,
+        grade_results=grade,
+        draw_slice=draw,
+        runpod_slice_scores=runpod,
+        store_vectors=store,
+        RUN_ON_LIUM=run_on_lium,
+        BUCKET=env.bucket,
+    ).items():
+        monkeypatch.setattr(lium, name, value)
+    monkeypatch.setattr(lium.side_sql, "claim_side_benchmark_lease", claim)
+    monkeypatch.setattr(lium.side_sql, "renew_side_benchmark_lease", renew)
+    monkeypatch.setattr(lium.side_sql, "release_side_benchmark_lease", release)
+    (tmp_path / "key").write_text("x")
+    (tmp_path / "key.pub").write_text("y")
+    env.environ = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    return env
+
+
+async def test_a_crown_job_s_results_are_graded_and_checked_once_even_across_steps_and_a_restart(finish_env, monkeypatch):
+    """The Lium run's own _finish is still on its Runpod slice when the next steps come: no second _finish starts (the
+    run is still live in this process), and after a restart that lost the in-memory run the bucket run finds the lease
+    taken and does not grade, draw a slice or start Runpod again."""
+    from validator.side_tournament import benchmark_jobs
+
+    monkeypatch.setattr(benchmark_jobs, "GRACE_S", 0.05)
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
+    await asyncio.sleep(0.05)
+    assert finish_env.statuses["org/fin"]["status"] == lium.CHECKING_BENCHMARKS
+    assert len(finish_env.runpod_calls) == 1 and len(finish_env.slices) == 1
+    assert finish_env.statuses["org/fin"]["slice"] == {"maths": finish_env.slices[0]}  # persisted before it is used
+    for _ in range(3):  # the next cycles: the run's own check is still going
+        assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
+    assert len(finish_env.runpod_calls) == 1 and benchmark_jobs.running("crown-finish:") == []
+    lost = dict(benchmark_jobs._JOBS)
+    benchmark_jobs._JOBS.clear()  # a restart: the in-memory run is gone, its lease is not
+    assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
+    await asyncio.sleep(0.05)
+    assert len(finish_env.runpod_calls) == 1 and len(finish_env.slices) == 1  # no second _finish ran
+    finish_env.release.set()
+    results = await asyncio.gather(*lost.values())
+    assert results == [True] and finish_env.stored == ["org/fin"]
+    assert finish_env.statuses["org/fin"]["status"] == lium.BENCHMARKS_DONE
+    assert not finish_env.leases and len(finish_env.runs) == 1
+    assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is True
+
+
+async def test_a_finish_after_a_restart_reuses_the_stored_slice(finish_env):
+    """A lease gone stale (the validator stopped mid-check): the next _finish uses the slice already drawn for the job."""
+    job = finish_env.job
+    slice_ids = {"maths": ["q1", "q2", "q3"]}
+    finish_env.statuses["org/fin"] = {
+        "job_sha256": runner.job_sha256(job),
+        "status": lium.CHECKING_BENCHMARKS,
+        "slice": slice_ids,
+        "from_lium": True,
+    }
+    finish_env.release.set()
+    bench = (await lium._prepare())[1]
+    assert await lium._finish("t1", 3, job, {}, bench, {"job_sha256": runner.job_sha256(job)}, CONFIG) is True
+    assert finish_env.runpod_calls == [["q1", "q2", "q3"]] and finish_env.slices == []
+
+
+async def test_a_held_crown_is_never_overridden_by_a_later_agrees(finish_env):
+    job = finish_env.job
+    bench = (await lium._prepare())[1]
+    finish_env.release.set()
+    finish_env.disagree = True
+    status = {"job_sha256": runner.job_sha256(job)}
+    assert await lium._finish("t1", 3, job, {}, bench, status, CONFIG) is False
+    assert finish_env.statuses["org/fin"]["status"] == lium.BENCHMARKS_HELD and not finish_env.stored
+    finish_env.disagree = False  # a later run whose slice agrees
+    assert await lium._finish("t1", 3, job, {}, bench, status, CONFIG) is False
+    assert await lium.resume_from_bucket("t1", 3, "org/fin", "org/base", ["maths"], "x", CONFIG) is False
+    assert finish_env.statuses["org/fin"]["status"] == lium.BENCHMARKS_HELD and not finish_env.stored
+    finish_env.stored.append("org/fin")  # even with vectors stored (an older run): the step reports held, not done
+    assert await lium.crown_benchmarks_step("t1", 3, "org/fin", "org/base", ["maths"], CONFIG, environ={}) is False
+
+
+async def test_a_hold_written_while_a_check_runs_is_not_replaced_by_its_agrees(finish_env):
+    job = finish_env.job
+    bench = (await lium._prepare())[1]
+    status = {"job_sha256": runner.job_sha256(job)}
+    task = asyncio.create_task(lium._finish("t1", 3, job, {}, bench, status, CONFIG))
+    await asyncio.sleep(0.01)
+    finish_env.statuses["org/fin"] = {**finish_env.statuses["org/fin"], "status": lium.BENCHMARKS_HELD, "reason": "person"}
+    finish_env.release.set()
+    assert await task is False and not finish_env.stored
+    assert finish_env.statuses["org/fin"]["reason"] == "person"
+
+
+async def test_grading_failures_alert_the_operators_at_the_gate_attempts(step_env, monkeypatch):
+    alerts = []
+
+    async def alert(config, message):
+        alerts.append(message)
+
+    from validator.side_tournament import gates
+
+    monkeypatch.setattr(gates, "alert_operators", alert)
+    status = {}
+    for _ in range(bcst.GATE_EVAL_ATTEMPTS + 1):
+        status = await lium._count_failure("t1", 3, "org/fin", status, "finish_failures", RuntimeError("x"), CONFIG)
+    assert len(alerts) == 1 and "failed 3 times" in alerts[0]

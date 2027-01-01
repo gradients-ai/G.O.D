@@ -183,6 +183,21 @@ class _Progress:
         self.started = time.monotonic()
         self.last_logged = self.started
         self.device = os.environ.get("CUDA_VISIBLE_DEVICES", "default")
+        self.write(0)
+
+    def write(self, finished: int) -> None:
+        """The progress file of this engine, when GRPO_VLLM_PROGRESS_DIR_ENV names a folder (written whole, then renamed)."""
+        folder = os.environ.get(vcst.GRPO_VLLM_PROGRESS_DIR_ENV)
+        if not folder:
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"gpu-{self.device.replace(',', '_').replace('/', '_')}")
+            with open(path + ".tmp", "w") as handle:
+                handle.write(f"{finished} {self.total} {self.tokens}\n")
+            os.replace(path + ".tmp", path)
+        except OSError as error:  # progress is an aid for the operators, never the generation's failure
+            logger.warning(f"Could not write the progress file in {folder}: {error}")
 
     def maybe_log(self, samples: dict[str, GrpoSample]) -> None:
         if time.monotonic() - self.last_logged >= vcst.GRPO_VLLM_PROGRESS_LOG_SECONDS:
@@ -191,6 +206,7 @@ class _Progress:
     def log(self, samples: dict[str, GrpoSample]) -> None:
         now = time.monotonic()
         self.last_logged = now
+        self.write(len(samples))
         elapsed = max(now - self.started, 1e-9)
         looped = sum(1 for sample in samples.values() if sample.looped)
         capped = sum(1 for sample in samples.values() if sample.capped)

@@ -276,3 +276,21 @@ def test_a_limit_already_past_before_any_step_is_a_failure(grpo_vllm, monkeypatc
 
     with pytest.raises(RuntimeError, match="no sample"):
         sampler.generate(requests, generation_settings(), stop_token_ids=[7], deadline_unix=clock["now"] - 1)
+
+
+def test_the_engine_writes_its_progress_file_only_when_asked(grpo_vllm, monkeypatch, tmp_path):
+    """The Cascade crown runner sets GRPO_PROGRESS_DIR on its node: each engine keeps "<finished> <samples> <tokens>"
+    there, which the validator reads as the run's progress counter. Unset (every eval pod), nothing is written."""
+    requests = [GrpoGenerationRequest(row_index=0, sample_index=j, prompt_token_ids=[1, 2], seed=100 + j) for j in range(3)]
+    monkeypatch.delenv(vcst.GRPO_VLLM_PROGRESS_DIR_ENV, raising=False)
+    grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1).generate(
+        requests, generation_settings(), stop_token_ids=[]
+    )
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setenv(vcst.GRPO_VLLM_PROGRESS_DIR_ENV, str(tmp_path / "progress"))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    grpo_vllm.VllmSampler("m", "org/base", max_model_len=100, tensor_parallel_size=1).generate(
+        requests, generation_settings(), stop_token_ids=[]
+    )
+    assert [p.name for p in (tmp_path / "progress").iterdir()] == ["gpu-3"]
+    assert (tmp_path / "progress" / "gpu-3").read_text() == "3 3 18\n"

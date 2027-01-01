@@ -1013,13 +1013,21 @@ async def test_a_file_the_copy_check_cannot_read_is_rejected_after_bounded_retri
     assert not world.files[(B, "maths")]["rejected_at"] and not world.files[(A, "if")]["rejected_at"]
 
 
-async def test_a_copy_check_that_cannot_run_rejects_its_stage_files_only_after_the_grace(world):
+async def test_a_copy_check_that_cannot_run_rejects_its_stage_files_only_after_the_grace(world, monkeypatch):
+    told = []
+
+    async def notify(run, message):
+        told.append(message)
+
+    monkeypatch.setattr(driver, "_notify", notify)
     world.add(A, {"maths": _long("maths", "a")})
     world.rollouts_fail = True
     assert await step(world) == "pool"
     for _ in range(driver.SIDE_FILE_ATTEMPTS + 1):
         assert await step(world) == "prepare"  # before the grace: retried, nobody plays unchecked
     assert not world.files[(A, "maths")]["rejected_at"]
+    alerts = [m for m in told if "copy check cannot run" in m]
+    assert len(alerts) == 1 and "every file of the stage is rejected" in alerts[0]  # told before any file is dropped
     world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
     assert await step(world) == "prepare"
     assert "copy check could not run in time" in world.files[(A, "maths")]["rejected_reason"]

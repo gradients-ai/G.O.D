@@ -285,3 +285,56 @@ async def test_run_task_is_the_common_tb2_runner_interface():
     assert await tb2.run("org/m", tb2.load_items(["a"]), cfg) == [pytest.approx(2 / 3)]
     await cfg.tb2_runner.close()
     assert box.kinds()[-1] == "stop"
+
+
+def test_the_background_wait_reports_a_plain_progress_counter(tmp_path):
+    exit_file, pid_file = tmp_path / "j.exit", tmp_path / "j.pid"
+    script = tb2_box.background_wait_script(str(exit_file), str(pid_file), 0, progress_cmd="printf '4\\t2\\nx=y'")
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        pid_file.write_text(str(sleeper.pid))
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.strip()
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert out == "TB2BOX wait\tstate=running\tprogress=42xy"  # no tab, newline or '=' from the box gets through
+    assert tb2_box.TB2_PROGRESS_CMD in tb2_box.wait_script("j", 60)
+
+
+async def test_each_running_wait_reports_the_box_s_progress():
+    seen = []
+
+    class Progressing(CollectingBox):
+        async def run(self, command, *, timeout_s, env=None):
+            if "TB2BOX wait" in command and self.running_waits:
+                self.calls.append(("wait", command, env))
+                self.running_waits -= 1
+                return tb2_box.BoxResult(0, f"TB2BOX wait\tstate=running\tprogress={3 - self.running_waits}\n")
+            return await super().run(command, timeout_s=timeout_s, env=env)
+
+    async def on_progress(value):
+        seen.append(value)
+        if value == "2":
+            raise RuntimeError("database down")  # recording progress never breaks the wait
+
+    box = Progressing()
+    box.running_waits = 3
+    runner = _runner(box, wait={"reconnect_s": 0.0, "on_progress": on_progress})
+    assert (await runner.evaluate("org/m", "rev1", ["a"], 1)).runs == [[1.0]]
+    assert seen == ["1", "2", "3"]
+
+
+async def test_a_dropped_ssh_call_on_a_repeatable_step_is_tried_again():
+    class Flaky(CollectingBox):
+        drops = {"collect": 2, "health": 1}
+
+        async def run(self, command, *, timeout_s, env=None):
+            kind = "collect" if command.startswith("python3 -c") else re.search(r"TB2BOX (\w+)", command).group(1)
+            if Flaky.drops.get(kind):
+                Flaky.drops[kind] -= 1
+                raise ConnectionError("ssh dropped")
+            return await super().run(command, timeout_s=timeout_s, env=env)
+
+    box = Flaky()
+    assert (await _runner(box).evaluate("org/m", "rev1", ["a"], 1)).runs == [[1.0]]
+    assert Flaky.drops == {"collect": 0, "health": 0}
