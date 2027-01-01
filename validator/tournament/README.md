@@ -17,6 +17,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `brackets.py` | Bracket creation and advancement helpers. |
 | `chaining.py` | Read-only helpers for chained compression tasks (`upstream_task_id`). |
 | `challenger_code_review.py` | Automated code review of every miner entering round 2. |
+| `classification.py` | The classification lineage of text round 3: its constants and the predicates that tell its tasks apart. |
 | `constants.py` | Schedule, round plans, fees, crown and paired-test constants, retry limits. |
 | `cost_calculator.py` | Weekly training, prep and evaluation cost roll-up. |
 | `cost_constants.py` | GPU hourly prices and fee conversions for the cost roll-up. |
@@ -131,19 +132,19 @@ Any other set of head-to-heads leaves the boss in place.
 
 The tournament details endpoint also reports, for every miner scored on the task of a finished round 1-3, its head-to-head outcome against the boss (`boss_comparisons`, a `crown.HeadToHeadOutcome` value), read the same way as the challenger's.
 
-What a win is depends on the task. A non-win is banded on the compared value alone (score, scalar loss or effective bytes): the reason the task was not won does not move it. The GRPO task adds one test, described below the table. The constants that hold each tournament's numbers, all in `constants.py`:
+What a win is depends on the task. A non-win is banded on the compared value alone (score, scalar loss or effective bytes): the reason the task was not won does not move it. A GRPO task adds one test, described below the table. The constants that hold each tournament's numbers, all in `constants.py`:
 
 | Tournament | Task | Win | Non-win bands |
 | --- | --- | --- | --- |
-| Text | instruct, continuous (chat), DPO | paired test and `TEXT_CROWN_WIN_MARGIN` on the score | `CROWN_LARGER_ALLOWANCE` on the score deficit |
-| Text | GRPO | `GRPO_CROWN_MIN_MEAN_GAP` on the score, with a `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` lower bound above zero on the per-prompt results | as in the GRPO paragraph below |
+| Text | instruct (round 3's classification task and its fallback included), continuous (chat), DPO | paired test and `TEXT_CROWN_WIN_MARGIN` on the score | `CROWN_LARGER_ALLOWANCE` on the score deficit |
+| Text | GRPO (no text round creates one; the boss round draws one only after a round 3 that played the `text_r3` seed, see [Seeds](#seeds)) | `GRPO_CROWN_MIN_MEAN_GAP` on the score, with a `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` lower bound above zero on the per-prompt results | as in the GRPO paragraph below |
 | Image | image | `IMAGE_CROWN_WIN_MARGIN` on the weighted loss | `CROWN_LARGER_ALLOWANCE` on the loss |
 | Compression | freeform | `QUANT_FREEFORM_BOSS_BYTE_MARGIN` fewer effective bytes | `CROWN_LARGER_ALLOWANCE` on extra effective bytes |
 | Compression | fixed | paired test and `QUANT_FIXED_BOSS_MIN_IMPROVEMENT` on the loss | `CROWN_LARGER_ALLOWANCE` on the scalar loss |
 
-On the GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. A change to the evaluation settings or to a task's reward functions changes the fingerprint, so such changes are deployed only between tournaments. A pair needs both per-prompt results, of the same length, each with the same eval-set fingerprint. It is a win when the mean gap over the paired prompts is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
+On a GRPO task the score is a mean reward in [0, 1], the gaps are in points of score, and the paired test is run on the per-prompt results with no dead zone and no win-rate requirement. A change to the evaluation settings or to a task's reward functions changes the fingerprint, so such changes are deployed only between tournaments. A pair needs both per-prompt results, of the same length, each with the same eval-set fingerprint. It is a win when the mean gap over the paired prompts is at least `GRPO_CROWN_MIN_MEAN_GAP` and the `GRPO_CROWN_BOOTSTRAP_CONFIDENCE` bootstrap lower bound of the gap is above zero. A non-win is beyond the allowance only when the boss passes the same test against the challenger. When the per-prompt results cannot be paired, a challenger is beyond the allowance when it trails by more than `GRPO_CROWN_UNPAIRABLE_ALLOWANCE` points of score; the comparison is never a win.
 
-<a id="missing-scores"></a>**Missing scores.** An image crown task, or the GRPO task of a text tournament, on which both entries trained and neither has a valid score is not decided (`round_results.CrownEvaluationFault`). This holds even when both evaluations finished (for example both scored as failed): the round is paused and an alert is sent once, at the round-3 early-stop check and in the boss round. A human checks the task; usually the boss keeps the crown. The round resolves on its own once valid results exist. A failed training on either side is decided as usual, never a fault.
+<a id="missing-scores"></a>**Missing scores.** An image crown task, or a GRPO task of a text tournament, on which both entries trained and neither has a valid score is not decided (`round_results.CrownEvaluationFault`). This holds even when both evaluations finished (for example both scored as failed): the round is paused and an alert is sent once, at the round-3 early-stop check and in the boss round. A human checks the task; usually the boss keeps the crown. The round resolves on its own once valid results exist. A failed training on either side is decided as usual, never a fault.
 
 ### The paired per-example test
 
@@ -217,7 +218,7 @@ The miner in 2nd place is paid a base share plus a bonus for each task it won he
 - A task that cannot be decided, such as an image task with missing evaluation data, has no stored outcome and earns nothing.
 - A tournament that does not play the round plan has no stored outcomes and pays the base shares. So does a tournament in `_QUANT_PLACEMENT_OVERRIDES`.
 
-The Affine task prize applies from the Monday 28 December tournaments; tournaments created before 28 December are paid as before, because their rows were stored before the prize existed and hold both flags false ([scoring](../scoring/README.md)). There is no date in code. The prize is decided once, when the tournament completes, and stored with its head-to-heads: each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build; the Affine compression task counts from its first tournament, added there by its own change). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the prize.
+The Affine task prize applies from the Monday 28 December tournaments; tournaments created before 28 December are paid as before, because their rows were stored before the prize existed and hold both flags false ([scoring](../scoring/README.md)). There is no date in code. The prize is decided once, when the tournament completes, and stored with its head-to-heads: each row says whether its task is an Affine task (`is_affine_task` in `affine_tasks.py`: the task has a recorded Affine GRPO build, which no text or compression tournament task has). On each Affine task, the miner with the best score on it among the miners other than the boss is marked `affine_top_scorer`; a win on that row earns the prize.
 
 - The best score is the round ranking's order on that task alone (`task_top_scorers` in `round_results.py`). A tie goes to the miner in the better place.
 - A top scorer in 2nd or 3rd is marked on its place row. One outside the top three gets a row of its own, with no place, its outcome read by `round_task_boss_comparisons`. A top scorer in 1st gets nothing, and a disqualified challenger never takes the prize.

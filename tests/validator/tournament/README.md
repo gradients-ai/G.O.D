@@ -35,9 +35,10 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | Path | Covers |
 | --- | --- |
 | `test_seed_tasks.py` | Seed creation, the boss pin, task filters, hours routing, trainer priority, the hold and the replacement ladder. |
-| `test_text_seed_rounds.py` | Text seeds and rounds 1-3: the four seeds, attach in rounds 1 and 2, round 3's GRPO task and its hold, standings without the boss, the finalisation hold, seed replacement, the hours cap, adapter merge and seed hiding. |
-| `test_text_seed_failed_role.py` | A failed text seed role never halts the text tournament: its round plays a task drawn in its place. A prep-failed GRPO task of round 3 is created again and keeps the boss. |
-| `test_text_round_three_grpo.py` | Round 3's GRPO task: the seven crown tasks, the boss assigned with the round and trained with its pinned repo, its per-prompt vector stored so the head-to-head pairs, and the boss round following what round 3 played. |
+| `test_text_seed_rounds.py` | Text seeds and rounds 1-3: the four seeds, attach in rounds 1 and 2, round 3's classification task and its hold, standings without the boss, the finalisation hold, seed replacement, the hours cap, adapter merge and seed hiding. |
+| `test_text_seed_failed_role.py` | A failed text seed role never halts the text tournament: its round plays a task drawn in its place. A prep-failed classification task of round 3 is created again and keeps the boss. |
+| `test_text_round_three_grpo.py` | Round 3's task and the crown it leads to: the seven crown tasks, the boss round following what round 3 played, and a round-3 GRPO task still boss-trained with its per-prompt vector stored so the head-to-head pairs. |
+| `test_text_round_three_classification.py` | Round 3's classification task: creation on the lineage's cursor, the boss assigned to it, the hold and the fallback instruct task, replacements on the same chunk, and its per-example vectors stored for the head-to-head. |
 | `test_boss_round_seeds.py` | The compression boss round attaches its four seeds and adds challenger rows only. |
 | `test_boss_seed_hold.py` | The seed hold on every finalising path. |
 | `test_boss_seed_time_eval.py` | The boss's entries are evaluated when trained. The round evaluates the challenger. |
@@ -108,6 +109,8 @@ Some tests skip without their tools on `PATH`: `test_decoder_snapshot.py` and `t
 | `test_replacement_invariants.py` | A replacement task keeps the original's pool, lineage and model type, and the original is detached, not deleted. |
 | `test_carry_forward_continuous_sft.py` | Carrying each continuous lineage's winner to its state row. |
 | `test_continuous_sft_chunk_scheme.py` | Continuous-task position bookkeeping. |
+| `test_classification_constants.py` | The classification lineage's constants, its dataset-id helpers and the predicate that tells its tasks apart. |
+| `test_classification_carry_forward.py` | Carrying round 3's classification winner to the lineage's state row, and a fallback week advancing nothing. |
 | `test_continuous_sft_constants.py` | Continuous-SFT constants, the text boss-round task mix, and the dataset-id and lineage helpers. |
 
 **Orchestration and compute**

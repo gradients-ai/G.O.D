@@ -44,6 +44,7 @@ pytest tests/validator/scoring
 | `test_refinalize_reranks.py` | Re-finalising a task re-ranks every valid miner. |
 | `test_image_score_validity.py` | An image entry that is not a fine-tune, has empty loss vectors or failed evaluation holds no valid score through persist, finalise and ranking. |
 | `test_image_per_image_losses.py` | The per-image loss vector of an image tournament task: computed, persisted beside the scalar, absent for organic tasks and mismatched lengths. |
+| `test_classification_tokenizer_pin.py` | A classification task is evaluated with its lineage seed's tokenizer; an ordinary instruct task is not pinned. |
 | `test_scorecard.py` | The freeform scorecard builder and the per-task assembly. |
 | `test_scorecard_endpoint.py` | Non-finite scorecard numbers reach the auditing route as JSON null. |
 | `__init__.py` | Package marker. |
