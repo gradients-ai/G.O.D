@@ -11,6 +11,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 | `ifeval.py` | IFEval prompt | the IF stage's checks (`validator/tasks/rewards/if_checks.py`, without its content check) for 24 of IFEval's 25 instruction ids (not `language:response_language`); items with other ids or unusable kwargs are dropped for both models. Not the official scorer; not comparable with published numbers |
 | `tb2.py` | Terminal-Bench 2 task, 5 runs | resolved rate over runs, via an injectable `TB2Runner` |
 | `tb2_box.py` | the runner: TB2 on a rented GPU box | `TB2BoxRunner(box, suite_url=...)`, see below |
+| `cascade_runner.py` | the crown runner, public, no secrets: vLLM generation only, for a `CrownJob` file | hash-checks every weight file against the job, writes raw generations to `results.json`; the validator grades (`validator/side_tournament/lium.py`) |
 
 `gates.aa_noise(...)` simulates two identical models and reports the lower-bound spread and false-fail rate, to size the margins.
 

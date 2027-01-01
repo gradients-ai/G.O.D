@@ -322,6 +322,22 @@ The miner kept by round 2's cut is the challenger. Round 2's runner-up does not 
 
 Source: [`final.py`](../validator/side_tournament/final.py), [`gates.py`](../validator/side_tournament/gates.py) (`crown_rule`), [`crown.py`](../validator/tournament/crown.py).
 
+## Benchmark settings
+
+The crown benchmarks are generated the same way for every model, with the settings below.
+
+| Benchmark | Questions | Samples per question | Temperature | Top-p | Top-k | Max new tokens | Thinking |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| AIME (2025) | 30 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
+| BeyondAIME | 100 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
+| LiveCodeBench | 100 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
+| IFEval | 300 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
+| MMLU-Pro | 500 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
+
+- A question's score is the mean over its samples. A sample that does not finish in time, or repeats itself in a loop, scores 0.
+- The generation runs on a rented node with vLLM and the public script [`cascade_runner.py`](../ops/tools/benchmarks/cascade_runner.py). It checks the hash of every weight file against the hub at the pinned revision before it generates, and it holds no secret.
+- The validator grades the raw outputs itself, then re-runs a random slice of questions on its usual evaluation pods. If the two disagree beyond a set tolerance, the result is held until a person checks it.
+
 ## What your code receives
 
 Every round is a GRPO task. Your container runs as in [How your code runs](miner.md#how-your-code-runs) and gets the text GRPO arguments and train file described in [What your code receives](miner_text.md#what-your-code-receives) (`--task-type GrpoTask`, `--dataset-type`, the train file at `/cache/datasets/{task_id}_train_data.json`). These are the differences.
