@@ -238,3 +238,63 @@ def test_a_set_that_cannot_be_read_is_an_error_without_detail(client, monkeypatc
     response = client.get("/v1/cascade/questions?stage=maths", headers=AUTH)
     assert response.status_code == status
     assert "secret-url" not in response.text
+
+
+# --- GET /v1/cascade/pool-seeds: the draw inputs, only once the tournament is completed -------------------------------------
+
+SEEDS = [
+    dict(stage="if", seed="s" * 64, build_id=None, source_ref="side-if:v1", pool_excluded_sha256="e" * 64,
+         split_sizes={"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 300}),
+]  # fmt: skip
+
+
+@pytest.fixture
+def seeds_client(monkeypatch):
+    from core.models.tournament_models import TournamentType
+    from validator.tournament.models import TournamentStatus
+
+    monkeypatch.setenv("FRONTEND_API_KEY", KEY)
+    state = SimpleNamespace(status=TournamentStatus.ACTIVE, type=TournamentType.CASCADE, reads=[])
+
+    async def get_tournament(tid, db):
+        if tid != "t-1":
+            return None
+        return SimpleNamespace(tournament_id=tid, tournament_type=state.type, status=state.status)
+
+    async def get_seeds(tid, db):
+        state.reads.append(tid)
+        return SEEDS
+
+    monkeypatch.setattr(cascade_endpoint.tournament_sql, "get_tournament", get_tournament)
+    monkeypatch.setattr(cascade_endpoint.side_sql, "get_side_pool_seeds", get_seeds)
+    app = FastAPI()
+    app.state.config = SimpleNamespace(psql_db=SimpleNamespace(connect=AsyncMock()))
+    app.include_router(cascade_endpoint.factory_router())
+    return TestClient(app), state
+
+
+def test_the_pool_seeds_are_hidden_until_the_tournament_is_completed_then_shown(seeds_client):
+    from validator.tournament.models import TournamentStatus
+
+    client, state = seeds_client
+    for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE, TournamentStatus.CANCELLED):
+        state.status = status
+        response = client.get("/v1/cascade/pool-seeds?tournament_id=t-1", headers=AUTH)
+        assert response.status_code == 404 and "s" * 64 not in response.text
+    assert state.reads == []  # not even read before completion
+    state.status = TournamentStatus.COMPLETED
+    response = client.get("/v1/cascade/pool-seeds?tournament_id=t-1", headers=AUTH)
+    assert response.status_code == 200
+    assert response.json() == {"tournament_id": "t-1", "stages": SEEDS}
+
+
+def test_the_pool_seeds_of_an_unknown_or_other_tournament_are_a_404(seeds_client):
+    from core.models.tournament_models import TournamentType
+    from validator.tournament.models import TournamentStatus
+
+    client, state = seeds_client
+    state.status = TournamentStatus.COMPLETED
+    assert client.get("/v1/cascade/pool-seeds?tournament_id=nope", headers=AUTH).status_code == 404
+    state.type = TournamentType.TEXT
+    assert client.get("/v1/cascade/pool-seeds?tournament_id=t-1", headers=AUTH).status_code == 404
+    assert client.get("/v1/cascade/pool-seeds?tournament_id=t-1").status_code in (401, 403)

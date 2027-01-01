@@ -226,11 +226,13 @@ def world(monkeypatch):
         times = [t for s, t in w.pool_drawn_at.items() if stage is None or s == stage]
         return min(times) if times else None
 
-    async def insert_pool(tid, seed, build_id, rows, db, stage="maths", source_ref=None):
+    async def insert_pool(tid, seed, build_id, rows, db, stage="maths", source_ref=None, pool_excluded_sha256=None):
         w.calls.append(f"insert_pool:{stage}")
         w.pool += [
-            dict(question_id=q, split=s, build_id=build_id, seed=seed, stage=stage, source_ref=source_ref) for q, s in rows
-        ]
+            dict(question_id=q, split=s, build_id=build_id, seed=seed, stage=stage, source_ref=source_ref,
+                 pool_excluded_sha256=pool_excluded_sha256)
+            for q, s in rows
+        ]  # fmt: skip
         w.pool_drawn_at.setdefault(stage, w.clock.now)
 
     async def previous_champion(tid, db):
@@ -1297,6 +1299,42 @@ async def test_the_code_pool_never_draws_an_audit_excluded_question(world, monke
     for stage in ("if", "maths"):  # unchanged: their full pools from their own sets
         rows = [r for r in world.pool if r["stage"] == stage]
         assert len(rows) == stages.spec(stage).pool_size and all(r["question_id"].startswith(PREFIX[stage]) for r in rows)
+
+
+def _published_seeds(world):
+    """What GET /v1/cascade/pool-seeds shows per stage, from the world's pool rows (side_sql.get_side_pool_seeds)."""
+    out = {}
+    for row in world.pool:
+        entry = out.setdefault(row["stage"], dict(
+            stage=row["stage"], seed=row["seed"], build_id=row["build_id"], source_ref=row["source_ref"],
+            pool_excluded_sha256=row["pool_excluded_sha256"], split_sizes={},
+        ))  # fmt: skip
+        entry["split_sizes"][row["split"]] = entry["split_sizes"].get(row["split"], 0) + 1
+    return out
+
+
+async def test_the_published_seeds_recompute_every_stored_pool(world, monkeypatch):
+    from ops.tools.side_tournament import recompute_pool_draw
+
+    _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=_audit(CODE_EXCLUDED))
+    _real_code_loader(world, monkeypatch)
+    world.add(A)
+    assert await step(world) == "pool"
+    seeds = _published_seeds(world)
+    assert len({entry["seed"] for entry in seeds.values()}) == 3  # one seed per stage
+    code = await driver.load_stage_manifest_source(None, stages.Stage.CODE)
+    sources = {"if": (QUESTIONS["if"], frozenset()), "maths": (QUESTIONS["maths"], frozenset()),
+               "code": (code.candidates, code.pool_excluded)}  # fmt: skip
+    assert seeds["code"]["pool_excluded_sha256"] == pool.excluded_ids_sha256(CODE_EXCLUDED)
+    for stage, (candidates, exclude) in sources.items():
+        splits = recompute_pool_draw.recompute_stage_draw(seeds[stage], candidates, exclude)
+        recompute_pool_draw.compare_with_pool(stage, splits, world.pool)  # the same questions in the same splits
+    with pytest.raises(recompute_pool_draw.DrawMismatch):  # another exclude list is caught by its hash
+        recompute_pool_draw.recompute_stage_draw(seeds["code"], code.candidates, frozenset())
+    wrong = dict(seeds["if"], seed=pool.derive_seed("other secret", TID, "if"))
+    with pytest.raises(recompute_pool_draw.DrawMismatch):  # another seed draws another pool
+        redrawn = recompute_pool_draw.recompute_stage_draw(wrong, QUESTIONS["if"], ())
+        recompute_pool_draw.compare_with_pool("if", redrawn, world.pool)
 
 
 @pytest.mark.parametrize(

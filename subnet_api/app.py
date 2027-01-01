@@ -140,6 +140,12 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
             "/v1/cascade/questions", {"stage": stage}, timeout=slow, if_none_match=request.headers.get("if-none-match")
         )
 
+    @app.get("/cascade/pool-seeds", tags=["tournaments"])
+    async def cascade_pool_seeds(request: Request, tournament_id: Annotated[str, Query(pattern=r"^[A-Za-z0-9_-]{1,128}$")]):
+        """A completed Cascade tournament's stage pool seeds (the validator answers 404 until it is completed)."""
+        body = await _validator(request).get("/v1/cascade/pool-seeds", {"tournament_id": tournament_id}, timeout=slow)
+        return models.CascadePoolSeedsResponse.model_validate(body)
+
     @app.get("/v1/performance/latest-tournament-weights", tags=["performance"])
     async def latest_tournament_weights(request: Request) -> models.TournamentWeightsResponse:
         body = await _validator(request).get("/v1/performance/latest-tournament-weights", timeout=slow)

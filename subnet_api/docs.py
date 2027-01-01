@@ -109,6 +109,14 @@ OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
             "uses. Large; send `If-None-Match` with the `ETag` you have to get a `304` while the set is unchanged."
         ),
     },
+    ("get", "/cascade/pool-seeds"): {
+        "tags": ["Tournaments"],
+        "summary": "Cascade pool seeds",
+        "description": (
+            "Each stage pool's seed, question set (`source_ref`), `build_id`, the sha256 of the ids the draw left out and "
+            "the split sizes, once the tournament is completed (`404` before). With them the draw can be recomputed."
+        ),
+    },
     ("get", "/tournament/active"): {
         "tags": ["Tournaments"],
         "summary": "Active tournaments",

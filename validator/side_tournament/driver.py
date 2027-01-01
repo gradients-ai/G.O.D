@@ -520,7 +520,9 @@ async def _reveal_stage(run: _Run, deadline: datetime, now: datetime) -> bool:
 
 async def _draw_pools(run: _Run) -> str | None:
     """Draw and store every stage pool not drawn yet, each with its own seed from one secret made here, after the last
-    reveal. None when every pool is drawn; 'pool' once drawn now; 'pool-hold' when a stage's questions cannot be loaded."""
+    reveal, and the sha256 of the ids the draw left out. The seeds stay secret until the tournament is completed (then
+    GET /v1/cascade/pool-seeds publishes them). None when every pool is drawn; 'pool' once drawn now; 'pool-hold' when a
+    stage's questions cannot be loaded."""
     tid = run.tournament_id
     missing = [item for item in stages.CASCADE if not run.pool_rows.get(item.stage.value)]
     if not missing:
@@ -540,8 +542,9 @@ async def _draw_pools(run: _Run) -> str | None:
     for item, source, seed, splits in drawn:  # inserted only once every missing stage could be drawn
         stage = item.stage.value
         await side_sql.insert_side_pool(
-            tid, seed, source.build_id, pool.pool_rows(splits), run.db, stage=stage, source_ref=source.source_ref
-        )
+            tid, seed, source.build_id, pool.pool_rows(splits), run.db, stage=stage, source_ref=source.source_ref,
+            pool_excluded_sha256=pool.excluded_ids_sha256(source.pool_excluded),
+        )  # fmt: skip
         run._sources[stage] = source
         logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref}), "
                     f"{len(pool.pool_ids(splits))} questions")  # fmt: skip

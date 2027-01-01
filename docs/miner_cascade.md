@@ -196,6 +196,7 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 - Every pool question, gate questions included, is removed from that stage's train file.
 - A gate question is never a round's test question or a top-up.
+- Each stage's seed is published once the tournament is completed, never before, because the IF pool's gate splits are used again in round 2 and in the final ([Pool seeds](#pool-seeds)).
 
 Source: [`STAGES`](../validator/side_tournament/stages.py), [`pool.py`](../validator/side_tournament/pool.py).
 
@@ -532,6 +533,21 @@ curl -sS --fail --etag-save if.etag -o if.json "https://<subnet api>/cascade/que
 ```
 
 Source: [`public_questions.py`](../validator/side_tournament/public_questions.py), [`cascade.py`](../validator/endpoints/cascade.py).
+
+### Pool seeds
+
+```text
+GET /cascade/pool-seeds?tournament_id=<id>
+```
+
+- Returns `404` until the tournament is completed. After that it returns `tournament_id` and `stages`, one entry per stage: `stage`, `seed`, `build_id`, `source_ref` (the frozen question set the pool was drawn from), `pool_excluded_sha256` and `split_sizes`.
+- `pool_excluded_sha256` is the sha256 of the ids the draw left out (the code audit's exclusions and the questions overlapping a benchmark), sorted, one per line.
+- `pool.draw_stage_pool(candidates, seed, stage, exclude)` gives the same pool again. `candidates` is every question of the stage's set, its train and test files. [`recompute_pool_draw.py`](../ops/tools/side_tournament/recompute_pool_draw.py) redraws each stage, checks the exclusion hash and split sizes, and prints a sha256 for each split. The IF and maths test files are not public, so the script reads the set with the validator's stage file access:
+
+```bash
+curl -sS --fail -o seeds.json "https://<subnet api>/cascade/pool-seeds?tournament_id=<id>"
+python -m ops.tools.side_tournament.recompute_pool_draw seeds.json
+```
 
 ### Results
 

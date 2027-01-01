@@ -529,3 +529,26 @@ async def test_cascade_questions_pass_revalidation_and_errors_through() -> None:
     async with client(validator) as api:
         failed = await api.get("/cascade/questions", params={"stage": "maths"})
     assert failed.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_cascade_pool_seeds_pass_through_and_a_404_before_completion_stays_a_404() -> None:
+    seeds = {
+        "tournament_id": "tourn_c",
+        "stages": [{"stage": "if", "seed": "s" * 64, "build_id": None, "source_ref": "side-if:v1",
+                    "pool_excluded_sha256": "e" * 64, "split_sizes": {"r1": 500}, "extra": "dropped"}],
+    }  # fmt: skip
+    validator = FakeValidator()
+    validator.respond("/v1/cascade/pool-seeds", json=seeds)
+    async with client(validator) as api:
+        shown = await api.get("/cascade/pool-seeds", params={"tournament_id": "tourn_c"})
+        bad = await api.get("/cascade/pool-seeds", params={"tournament_id": "../x"})
+    assert shown.status_code == 200
+    assert shown.json()["stages"][0]["seed"] == "s" * 64 and "extra" not in shown.json()["stages"][0]
+    assert bad.status_code == 422
+
+    validator = FakeValidator()
+    validator.respond("/v1/cascade/pool-seeds", status_code=404, json={"detail": "not completed"})
+    async with client(validator) as api:
+        hidden = await api.get("/cascade/pool-seeds", params={"tournament_id": "tourn_c"})
+    assert hidden.status_code == 404

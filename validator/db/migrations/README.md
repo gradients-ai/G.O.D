@@ -163,6 +163,8 @@ task dbup
 | `20261224235000_side_benchmarks_round.sql` | Add `round_number` (default 4, the final) to `side_benchmarks` and to its primary key: a model's TB2 gate runs are stored per round. |
 | `20261224235500_side_pool_gate_splits.sql` | Let `side_pool.split` hold the held-out gate splits `gate_r2` and `gate_final`. |
 | `20270101090000_side_final_candidate_no_boss.sql` | Let `side_final_candidates.lower_bound` and `beats_boss` be NULL: the boss does not train in the Cascade final, so a finalist has no lower bound against it. |
+| `20270101120000_side_benchmark_scan.sql` | Add `benchmark_scan` to `side_submissions` and `side_submission_answers`: the Cascade crown benchmark contamination scan of an entry's repo files and of its answers rows. |
+| `20270101130000_side_pool_excluded_sha256.sql` | Add `pool_excluded_sha256` to `side_pool`: the sha256 of the ids a stage pool's draw left out, published with the stage seeds once the tournament is completed. |
 
 ## See also
 

@@ -61,6 +61,12 @@ def derive_seed(secret: str, tournament_id: str, stage: stages.Stage | str | Non
     return hashlib.sha256(label.encode()).hexdigest()
 
 
+def excluded_ids_sha256(ids: Collection[str]) -> str:
+    """The sha256 of a draw's exclude list (its distinct ids sorted, one per line, UTF-8), stored with the pool and
+    published with the seed once the tournament is completed, so a recomputed draw can show it left out the same ids."""
+    return hashlib.sha256("\n".join(sorted({str(i) for i in ids})).encode()).hexdigest()
+
+
 def derive_rng(seed: str) -> random.Random:
     return random.Random(f"{POOL_SEED_LABEL}:{seed}")
 

@@ -378,6 +378,20 @@ class CascadePrizePublic(PublicModel):
     of_total: float | None = None
 
 
+class CascadePoolSeedPublic(PublicModel):
+    stage: str
+    seed: str
+    build_id: int | None = None
+    source_ref: str | None = None
+    pool_excluded_sha256: str | None = None
+    split_sizes: dict[str, int] = Field(default_factory=dict)
+
+
+class CascadePoolSeedsResponse(PublicModel):
+    tournament_id: str
+    stages: list[CascadePoolSeedPublic] = Field(default_factory=list)
+
+
 class CascadeDetailsPublic(PublicModel):
     week_one: bool
     boss_hotkey: str | None = None
