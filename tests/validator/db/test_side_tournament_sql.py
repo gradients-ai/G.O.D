@@ -124,7 +124,7 @@ def test_the_cascade_helpers_are_exposed():
     names = {name for name, member in inspect.getmembers(side_tournament, inspect.iscoroutinefunction)}
     assert {
         "get_side_submission_answers",
-        "update_side_answers_url",
+        "record_side_repo_answers",
         "mark_side_answers_rejected",
         "mark_side_answers_revealed",
         "mark_side_answers_cleaned",
@@ -323,6 +323,28 @@ async def test_two_stages_of_one_tournament_do_not_see_each_others_pool(connecti
         )
 
 
+async def test_the_answers_read_from_a_repo_are_stored_in_one_go(connection: asyncpg.Connection):
+    db = _Db(connection)
+    assert await side_tournament.insert_side_submission("side_1", "hk", "repo", "c" * 40, None, db)
+    assert await side_tournament.get_side_submission_answers("side_1", db) == []  # nothing before the reveal
+    records = {
+        "if": {"answers_sha256": "a" * 64, "answers_object_key": "side/side_1/if/hk/raw.json", "rows_submitted": 5},
+        "code": {"answers_sha256": "", "rejected_reason": "answers/code/a.json is a Git LFS pointer"},
+    }
+    await side_tournament.record_side_repo_answers("side_1", "hk", records, db)
+    entry = await side_tournament.get_side_submission("side_1", "hk", db)
+    assert entry["revealed_at"] is not None and entry["rejected_at"] is None
+    rows = {r["stage"]: r for r in await side_tournament.get_side_submission_answers("side_1", db)}
+    assert set(rows) == {"if", "code"}  # maths had no files: no row, no answers
+    assert rows["if"]["revealed_at"] and rows["if"]["rows_submitted"] == 5 and rows["if"]["rejected_at"] is None
+    assert rows["if"]["answers_object_key"] == "side/side_1/if/hk/raw.json" and rows["if"]["answers_url"] is None
+    assert rows["code"]["rejected_at"] and "LFS" in rows["code"]["rejected_reason"] and rows["code"]["revealed_at"] is None
+    # A second call (a retried pass) keeps the rows it finds.
+    await side_tournament.record_side_repo_answers("side_1", "hk", {"if": {"answers_sha256": "b" * 64}}, db)
+    (if_row,) = await side_tournament.get_side_submission_answers("side_1", db, stage="if")
+    assert if_row["answers_sha256"] == "a" * 64
+
+
 async def test_per_stage_answers_round_trip(connection: asyncpg.Connection):
     db = _Db(connection)
     answers = {"if": {"answers_sha256": "a" * 64, "answers_url": "https://x/if"}, "code": {"answers_sha256": "c" * 64}}
@@ -335,9 +357,7 @@ async def test_per_stage_answers_round_trip(connection: asyncpg.Connection):
     rows = await side_tournament.get_side_submission_answers("side_1", db)
     assert [(r["stage"], r["answers_sha256"]) for r in rows] == [("code", "c" * 64), ("if", "a" * 64)]
 
-    assert await side_tournament.update_side_answers_url("side_1", "hk", "code", "https://x/code", db)
     assert await side_tournament.mark_side_answers_revealed("side_1", "hk", "if", "side/side_1/if/hk/raw.json", 10, db)
-    assert not await side_tournament.update_side_answers_url("side_1", "hk", "if", "https://moved", db)  # revealed
     assert await side_tournament.mark_side_answers_cleaned("side_1", "hk", "if", 2, 1, db, rows_scored=7, mean_row_score=0.5)
     assert await side_tournament.mark_side_answers_scanned("side_1", "hk", "if", 3, db)
     assert not await side_tournament.mark_side_answers_scanned("side_1", "hk", "maths", 3, db)  # no maths file

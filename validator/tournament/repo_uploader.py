@@ -1,4 +1,5 @@
 import hashlib
+import os
 import tempfile
 from typing import Optional
 
@@ -14,6 +15,11 @@ from validator.app.config import Config
 
 
 logger = get_logger(__name__)
+
+# GitHub refuses a push over 2 GB. A batched upload (clone_and_push_repository(batched_dirs=...)) keeps the files it adds
+# per push under this (their size on disk: git compresses, so the pack is smaller).
+MAX_BATCH_PUSH_BYTES = 1536 * 1024 * 1024
+PUBLISHED_BRANCH = "main"  # the branch a re-uploaded repo is pushed to
 
 
 async def create_github_repository(name: str, description: str, token: str, username: str) -> dict:
@@ -70,13 +76,56 @@ async def update_repository_description(name: str, description: str, token: str,
                 return False
 
 
+def batch_files(root: str, dirs: tuple[str, ...], max_bytes: int = MAX_BATCH_PUSH_BYTES) -> list[list[str]]:
+    """The files under dirs (repo-relative, sorted), in batches of at most max_bytes on disk; a file over max_bytes is a
+    batch of its own."""
+    files = []
+    for folder in dirs:
+        base = os.path.join(root, folder)
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                files.append((os.path.relpath(path, root), os.lstat(path).st_size))
+    batches: list[list[str]] = []
+    size = 0
+    for rel, file_size in files:
+        if not batches or (size + file_size > max_bytes and batches[-1]):
+            batches.append([])
+            size = 0
+        batches[-1].append(rel)
+        size += file_size
+    return [batch for batch in batches if batch]
+
+
+def _push_in_batches(repo: Repo, commit_message: str, batched_dirs: tuple[str, ...], max_batch_bytes: int) -> int:
+    """On the orphan branch: commit and force-push everything but batched_dirs, then each batch of their files in its own
+    commit and push. Returns the number of pushes."""
+    root = repo.working_tree_dir
+    repo.git.rm("-r", "-q", "--cached", "--ignore-unmatch", "--", *batched_dirs)  # the index keeps every other file
+    repo.git.commit("--allow-empty", "-m", commit_message)
+    repo.git.push("origin", PUBLISHED_BRANCH, "--force")
+    batches = batch_files(root, tuple(d for d in batched_dirs if os.path.isdir(os.path.join(root, d))), max_batch_bytes)
+    for number, batch in enumerate(batches, 1):
+        repo.git.add("-f", "--", *batch)  # tracked in the source commit, even if a .gitignore matches
+        repo.git.commit("-m", f"{commit_message} - {', '.join(batched_dirs)} part {number} of {len(batches)}")
+        repo.git.push("origin", PUBLISHED_BRANCH)
+    return 1 + len(batches)
+
+
 def clone_and_push_repository(
     repo_url: str,
     new_repo_url: str,
     github_token: str,
     commit_hash: Optional[str] = None,
     source_github_token: Optional[str] = None,
+    batched_dirs: tuple[str, ...] = (),
+    max_batch_bytes: int = MAX_BATCH_PUSH_BYTES,
 ) -> None:
+    """Publish the repo at commit_hash as one orphan commit, force-pushed to new_repo_url. batched_dirs (the Cascade
+    tournament's answers/, up to 2 GiB): the code is the first commit and push, then those directories' files follow in
+    commits of at most max_batch_bytes, one push each, so no push passes GitHub's 2 GB limit. Default: one commit, one
+    push, as the main tournaments have always done."""
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             source_clone_url = build_authenticated_git_url(repo_url, source_github_token)
@@ -102,23 +151,29 @@ def clone_and_push_repository(
             repo.create_remote("origin", new_repo_url_with_token)
 
             try:
-                repo.git.branch("-D", "main")
+                repo.git.branch("-D", PUBLISHED_BRANCH)
             except GitCommandError:
                 pass
             except Exception as e:
                 logger.error(f"Error deleting main branch: {e}. Will continue anyway.")
 
-            repo.git.checkout("--orphan", "main")
-
-            repo.git.add(".")
+            repo.git.checkout("--orphan", PUBLISHED_BRANCH)
 
             commit_message = f"Tournament winner repository - Commit: {commit_hash[:8] if commit_hash else 'latest'}"
-            repo.git.commit("-m", commit_message)
+            if batched_dirs:
+                repo.git.config("--local", "user.name", "GOD Tournament Bot")
+                repo.git.config("--local", "user.email", "tournament@god.ai")
+                pushes = _push_in_batches(repo, commit_message, batched_dirs, max_batch_bytes)
+                logger.info(f"Pushed {new_repo_url} in {pushes} pushes ({', '.join(batched_dirs)} batched)")
+            else:
+                repo.git.add(".")
 
-            repo.git.config("--local", "user.name", "GOD Tournament Bot")
-            repo.git.config("--local", "user.email", "tournament@god.ai")
+                repo.git.commit("-m", commit_message)
 
-            repo.git.push("origin", "main", "--force")
+                repo.git.config("--local", "user.name", "GOD Tournament Bot")
+                repo.git.config("--local", "user.email", "tournament@god.ai")
+
+                repo.git.push("origin", PUBLISHED_BRANCH, "--force")
 
             logger.info(f"Successfully pushed to {new_repo_url} with only the specified commit")
 
@@ -137,8 +192,9 @@ async def upload_tournament_participant_repository(
     config: Config,
     position: Optional[int] = None,
     participant_github_token: Optional[str] = None,
+    batched_dirs: tuple[str, ...] = (),
 ) -> Optional[str]:
-    """Upload a tournament participant's repository to GitHub."""
+    """Upload a tournament participant's repository to GitHub. batched_dirs: see clone_and_push_repository."""
     github_token = config.github_token
     github_username = config.github_username
 
@@ -176,6 +232,7 @@ async def upload_tournament_participant_repository(
             github_token,
             commit_hash,
             source_github_token=participant_github_token,
+            batched_dirs=batched_dirs,
         )
 
         logger.info(f"Successfully re-uploaded {training_repo} to {new_repo_url}")

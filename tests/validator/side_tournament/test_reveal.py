@@ -1,122 +1,147 @@
-import hashlib
 import json
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
+import shutil
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 
 from validator.side_tournament import reveal
 
+from .repo_fixtures import commit_all
+from .repo_fixtures import write_answers
 
-DEADLINE = datetime(2026, 12, 30, tzinfo=timezone.utc)
+
 ROWS = [{"id": "q1", "completion": "a"}, {"id": "q2", "completion": "b"}]
-RAW = json.dumps(ROWS).encode()
-SHA = hashlib.sha256(RAW).hexdigest()
+LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "a" * 64 + "\nsize 9\n"
 
 
 @pytest.fixture
-def env(monkeypatch):
+def env(monkeypatch, tmp_path):
+    """A miner repo on disk; the fetch checks out its commit (the real one fetches from GitHub)."""
     m = SimpleNamespace(
-        upload=AsyncMock(return_value=True),
-        revealed=AsyncMock(),
+        repo=tmp_path / "miner",
+        uploaded={},
+        upload_ok=True,
+        fetch_error=None,
+        recorded=AsyncMock(),
         rejected=AsyncMock(),
-        download=AsyncMock(return_value=RAW),
-        submissions=[],
     )
-    monkeypatch.setattr(reveal.async_minio_client, "upload_file", m.upload, raising=False)
-    monkeypatch.setattr(reveal.side_sql, "mark_side_submission_revealed", m.revealed)
+    m.repo.mkdir()
+    (m.repo / "train.py").write_text("print('train')\n")
+
+    def fake_fetch(repo, commit, token, dest):
+        if m.fetch_error:
+            raise reveal.repo_answers.RepoFetchError(m.fetch_error)
+        subprocess.run(["git", "clone", "-q", str(m.repo), dest], check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-q", commit], cwd=dest, check=True, capture_output=True)
+        shutil.rmtree(Path(dest) / ".git")
+
+    async def upload(bucket, key, path):
+        m.uploaded[key] = Path(path).read_bytes()
+        return m.upload_ok
+
+    monkeypatch.setattr(reveal.repo_answers, "fetch_repo_at_commit", fake_fetch)
+    monkeypatch.setattr(reveal.async_minio_client, "upload_file", upload, raising=False)
+    monkeypatch.setattr(reveal.side_sql, "record_side_repo_answers", m.recorded)
     monkeypatch.setattr(reveal.side_sql, "mark_side_submission_rejected", m.rejected)
-    monkeypatch.setattr(reveal.side_sql, "get_side_submissions", AsyncMock(side_effect=lambda *a: m.submissions))
-    monkeypatch.setattr(reveal, "download_answers", m.download)
     return m
 
 
-def _sub(sha=SHA, **kw):
-    return {"hotkey": "hk1", "answers_sha256": sha, "answers_url": "https://f.example/a.json", **kw}
+def _sub(commit):
+    return {"hotkey": "hk1", "repo": "https://github.com/o/r", "commit_hash": commit}
 
 
 @pytest.mark.asyncio
-async def test_reveal_ok_uploads_raw_bytes(env):
-    assert await reveal.reveal_submission("t1", _sub(), None) == "revealed"
-    bucket, key, path = env.upload.await_args.args
-    assert key == "side/t1/hk1/raw.json"
-    env.revealed.assert_awaited_once_with("t1", "hk1", "side/t1/hk1/raw.json", 2, 0, 0, 0, None)
+async def test_reads_each_stage_from_the_repo_at_the_commit_and_stores_the_rows(env):
+    write_answers(env.repo, "if", "part-1.json", ROWS[:1])
+    write_answers(env.repo, "if", "part-2.json", ROWS[1:])
+    write_answers(env.repo, "code", "a.json", ROWS)
+    commit = commit_all(env.repo)
+    write_answers(env.repo, "maths", "late.json", ROWS)
+    commit_all(env.repo)  # after the entered commit: not read
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "revealed"
+    assert json.loads(env.uploaded["side/t1/if/hk1/raw.json"]) == ROWS
+    assert json.loads(env.uploaded["side/t1/code/hk1/raw.json"]) == ROWS
+    assert set(env.uploaded) == {"side/t1/if/hk1/raw.json", "side/t1/code/hk1/raw.json"}
+    tid, hotkey, records, _ = env.recorded.await_args.args
+    assert (tid, hotkey, list(records)) == ("t1", "hk1", ["if", "code"])  # maths: no files at the commit, no answers
+    assert records["if"]["rows_submitted"] == 2 and records["if"]["answers_object_key"] == "side/t1/if/hk1/raw.json"
+    assert len(records["if"]["answers_sha256"]) == 64
     env.rejected.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_hash_mismatch_rejected(env):
-    assert await reveal.reveal_submission("t1", _sub(sha="0" * 64), None) == "rejected"
-    env.upload.assert_not_awaited()
-    env.revealed.assert_not_awaited()
-    assert "does not match" in env.rejected.await_args.args[2]
+async def test_a_repo_without_answers_is_read_and_plays_without(env):
+    commit = commit_all(env.repo)
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "revealed"
+    assert env.recorded.await_args.args[2] == {} and env.uploaded == {}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [b"not json", b'{"a": 1}', b'[{"id": 1}]'])
-async def test_bad_schema_rejected(env, payload):
-    env.download.return_value = payload
-    assert await reveal.reveal_submission("t1", _sub(sha=hashlib.sha256(payload).hexdigest()), None) == "rejected"
-    env.revealed.assert_not_awaited()
+async def test_an_lfs_stage_is_rejected_alone(env):
+    write_answers(env.repo, "if", "a.json", ROWS)
+    write_answers(env.repo, "maths", "a.json", LFS_POINTER)
+    commit = commit_all(env.repo)
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "revealed"
+    records = env.recorded.await_args.args[2]
+    assert "Git LFS pointer" in records["maths"]["rejected_reason"] and records["if"]["rows_submitted"] == 2
+    assert "side/t1/maths/hk1/raw.json" not in env.uploaded
 
 
 @pytest.mark.asyncio
-async def test_oversize_from_download_rejected(env):
-    env.download.side_effect = reveal.RevealRejected("over the cap")
-    assert await reveal.reveal_submission("t1", _sub(), None) == "rejected"
+async def test_a_stage_over_its_cap_is_rejected_alone(env, monkeypatch):
+    write_answers(env.repo, "if", "a.json", ROWS)
+    write_answers(env.repo, "code", "a.json", ROWS * 50)
+    commit = commit_all(env.repo)
+    cap = (env.repo / "answers" / "code" / "a.json").stat().st_size - 1
+    real = reveal.repo_answers.list_answers
+    monkeypatch.setattr(reveal.repo_answers, "list_answers", lambda root: real(root, max_stage_bytes=cap))
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "revealed"
+    records = env.recorded.await_args.args[2]
+    assert "over the cap" in records["code"]["rejected_reason"] and "rows_submitted" in records["if"]
 
 
 @pytest.mark.asyncio
-async def test_transient_failures_record_nothing(env):
-    env.download.side_effect = reveal.RevealRetry("timeout")
-    assert await reveal.reveal_submission("t1", _sub(), None) == "retry"
-    env.download.side_effect = None
-    env.upload.return_value = False
-    assert await reveal.reveal_submission("t1", _sub(), None) == "retry"
-    env.revealed.assert_not_awaited()
+async def test_an_entry_over_the_entry_cap_is_rejected(env, monkeypatch):
+    write_answers(env.repo, "if", "a.json", ROWS)
+    write_answers(env.repo, "code", "a.json", ROWS)
+    commit = commit_all(env.repo)
+    real = reveal.repo_answers.list_answers
+    monkeypatch.setattr(reveal.repo_answers, "list_answers", lambda root: real(root, max_entry_bytes=10))
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "rejected"
+    assert "in total, over the cap of 10 bytes per entry" in env.rejected.await_args.args[2]
+    env.recorded.assert_not_awaited()
+    assert env.uploaded == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_fetch_or_upload_records_nothing(env):
+    write_answers(env.repo, "if", "a.json", ROWS)
+    commit = commit_all(env.repo)
+    env.fetch_error = "network"
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "retry"
+    env.fetch_error = None
+    env.upload_ok = False
+    assert await reveal.reveal_entry_answers("t1", _sub(commit), None, None) == "retry"
+    env.recorded.assert_not_awaited()
     env.rejected.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_reveal_all_waits_for_deadline_and_skips_done(env):
-    env.submissions = [_sub(), {**_sub(), "hotkey": "hk2", "revealed_at": "x"}, {**_sub(), "hotkey": "hk3", "rejected_at": "x"}]
-    assert await reveal.reveal_side_tournament("t1", None, DEADLINE, now=DEADLINE - timedelta(seconds=1)) == {}
-    assert await reveal.reveal_side_tournament("t1", None, DEADLINE, now=DEADLINE) == {"hk1": "revealed"}
+async def test_read_rows_streams_a_stored_file(monkeypatch):
+    async def download(bucket, key, path):
+        Path(path).write_text(json.dumps(ROWS))
 
-
-def _patch_http(monkeypatch, handler):
-    real = httpx.AsyncClient
-    monkeypatch.setattr(reveal.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-    monkeypatch.setattr(reveal, "check_url_is_public", AsyncMock())
+    monkeypatch.setattr(reveal.async_minio_client, "download_file", download, raising=False)
+    assert await reveal.read_rows("side/t1/if/hk1/cleaned.json") == ROWS
 
 
 @pytest.mark.asyncio
-async def test_download_streams_and_caps(monkeypatch):
-    _patch_http(monkeypatch, lambda request: httpx.Response(200, content=b"x" * 100))
-    assert await reveal.download_answers("https://f.example/a", max_bytes=100) == b"x" * 100
-    with pytest.raises(reveal.RevealRejected):
-        await reveal.download_answers("https://f.example/a", max_bytes=99)
-
-
-@pytest.mark.asyncio
-async def test_download_http_error_is_retry(monkeypatch):
-    _patch_http(monkeypatch, lambda request: httpx.Response(404))
-    with pytest.raises(reveal.RevealRetry):
-        await reveal.download_answers("https://f.example/a")
-
-
-@pytest.mark.asyncio
-async def test_private_and_non_https_urls_refused():
-    with pytest.raises(reveal.RevealRejected):
-        await reveal.check_url_is_public("http://f.example/a")
-    with pytest.raises(reveal.RevealRejected):
-        await reveal.check_url_is_public("https://127.0.0.1/a")
-    with pytest.raises(reveal.RevealRejected):
-        await reveal.check_url_is_public("https://10.0.0.5/a")
+async def test_upload_stage_answers_writes_one_json_list(env):
+    assert await reveal.upload_stage_answers("t1", "hk1", "if", ROWS) == "side/t1/if/hk1/cleaned.json"
+    assert json.loads(env.uploaded["side/t1/if/hk1/cleaned.json"]) == ROWS
 
 
 @pytest.mark.asyncio
@@ -135,7 +160,7 @@ async def test_upload_cleaned_sets_url_on_round_tasks(env, monkeypatch):
     monkeypatch.setattr(reveal.task_sql, "set_answers_url", set_url)
     monkeypatch.setattr(reveal.async_minio_client, "get_public_url", lambda b, k: f"https://s3/{b}/{k}", raising=False)
     assert await reveal.upload_cleaned_answers("t1", "hk1", ROWS, None) == 2
-    assert env.upload.await_args.args[1] == "side/t1/hk1/cleaned.json"
+    assert "side/t1/hk1/cleaned.json" in env.uploaded
     assert {c.args[0] for c in set_url.await_args_list} == {"task-r1", "task-r2"}
     assert all(c.args[1] == "hk1" and c.args[2].endswith("/side/t1/hk1/cleaned.json") for c in set_url.await_args_list)
 
@@ -152,23 +177,9 @@ def test_object_keys_are_per_stage_and_the_single_stage_keys_are_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_a_stage_file_is_revealed_or_rejected_on_its_own_row(env, monkeypatch):
-    revealed, rejected = AsyncMock(return_value=True), AsyncMock(return_value=True)
-    monkeypatch.setattr(reveal.side_sql, "mark_side_answers_revealed", revealed)
-    monkeypatch.setattr(reveal.side_sql, "mark_side_answers_rejected", rejected)
-    row = {"hotkey": "hk1", "stage": "maths", "answers_sha256": SHA, "answers_url": "https://f.example/m.json"}
-    assert await reveal.reveal_stage_answers("t1", row, None) == "revealed"
-    assert env.upload.await_args.args[1] == "side/t1/maths/hk1/raw.json"
-    revealed.assert_awaited_once_with("t1", "hk1", "maths", "side/t1/maths/hk1/raw.json", 2, None)
-    assert await reveal.reveal_stage_answers("t1", {**row, "answers_sha256": "0" * 64}, None) == "rejected"
-    assert rejected.await_args.args[:3] == ("t1", "hk1", "maths")
-    env.rejected.assert_not_awaited()  # the entry itself is never rejected for one stage's file
-
-
-@pytest.mark.asyncio
 async def test_a_cleaned_stage_file_sets_no_task(env, monkeypatch):
     rounds_lookup = AsyncMock()
     monkeypatch.setattr(reveal.tournament_sql, "get_tournament_rounds", rounds_lookup)
     key = await reveal.upload_stage_answers("t1", "hk1", "if", ROWS)
-    assert key == "side/t1/if/hk1/cleaned.json" and env.upload.await_args.args[1] == key
+    assert key == "side/t1/if/hk1/cleaned.json" and key in env.uploaded
     rounds_lookup.assert_not_awaited()  # the driver sets the url on the stage's round task only

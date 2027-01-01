@@ -52,21 +52,6 @@ async def insert_side_submission(
         return result.endswith(" 1")
 
 
-async def update_side_submission_url(tournament_id: str, hotkey: str, answers_url: str, psql_db: PSQLDB) -> None:
-    """The url is not bound by the committed hash; let the entrant move the file until it is revealed."""
-    async with await psql_db.connection() as connection:
-        connection: Connection
-        await connection.execute(
-            f"""
-            UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET answers_url = $3
-            WHERE tournament_id = $1 AND hotkey = $2 AND revealed_at IS NULL AND rejected_at IS NULL
-            """,
-            tournament_id,
-            hotkey,
-            answers_url,
-        )
-
-
 async def mark_side_submission_rejected(tournament_id: str, hotkey: str, reason: str, psql_db: PSQLDB) -> None:
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -991,17 +976,38 @@ async def _update_side_answers(
         return result == "UPDATE 1"
 
 
-async def update_side_answers_url(tournament_id: str, hotkey: str, stage: str, answers_url: str, psql_db: PSQLDB) -> bool:
-    """Move a stage's answers file (the url is not bound by the hash) until it is revealed or rejected."""
-    return await _update_side_answers(
-        tournament_id,
-        hotkey,
-        stage,
-        "answers_url = $4",
-        (answers_url,),
-        psql_db,
-        where="AND revealed_at IS NULL AND rejected_at IS NULL",
-    )
+async def record_side_repo_answers(tournament_id: str, hotkey: str, records: dict[str, dict], psql_db: PSQLDB) -> None:
+    """Store what the reveal read from a cascade entrant's repo, in one transaction: one side_submission_answers row per
+    stage that has files (records: stage -> {"answers_sha256", then "answers_object_key" and "rows_submitted" when
+    revealed, or "rejected_reason"}), and side_submissions.revealed_at (the entry's repo was read; a stage with no row
+    has no answers). A stage row that exists already is kept."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            for stage, record in records.items():
+                rejected = record.get("rejected_reason")
+                await connection.execute(
+                    f"""
+                    INSERT INTO {cst.SIDE_SUBMISSION_ANSWERS_TABLE}
+                        (tournament_id, hotkey, stage, answers_sha256, answers_object_key, revealed_at, rows_submitted,
+                         rejected_reason, rejected_at)
+                    VALUES ($1, $2, $3, $4, $5, CASE WHEN $5::TEXT IS NULL THEN NULL ELSE NOW() END, $6, $7,
+                            CASE WHEN $7::TEXT IS NULL THEN NULL ELSE NOW() END)
+                    ON CONFLICT (tournament_id, hotkey, stage) DO NOTHING
+                    """,
+                    tournament_id,
+                    hotkey,
+                    _stage(stage),
+                    record.get("answers_sha256") or "",
+                    None if rejected else record.get("answers_object_key"),
+                    None if rejected else record.get("rows_submitted"),
+                    rejected[:500] if rejected else None,
+                )
+            await connection.execute(
+                f"UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET revealed_at = NOW() WHERE tournament_id = $1 AND hotkey = $2",
+                tournament_id,
+                hotkey,
+            )
 
 
 async def mark_side_answers_rejected(tournament_id: str, hotkey: str, stage: str, reason: str, psql_db: PSQLDB) -> bool:

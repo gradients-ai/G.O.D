@@ -1,12 +1,15 @@
 """Parsing, cleaning and filtering of a miner's answers file and of the train rows the script gets."""
 
+import functools
 import json
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
 
 
-MAX_ANSWERS_BYTES = 500 * 1024 * 1024
+# MINER-FACING: at most this much answers data per stage, the stage's files together (WanderingWeights, 2027-01-01).
+MAX_ANSWERS_BYTES = 1024 * 1024 * 1024
 BASE64_BLOB_MIN_CHARS = 200
 HEX_BLOB_MIN_CHARS = 200
 
@@ -53,9 +56,28 @@ def parse_answers(raw_bytes: bytes, max_bytes: int = MAX_ANSWERS_BYTES) -> list:
     return data
 
 
+def _is_hidden(ch: str) -> bool:
+    return ch not in _KEEP and (ch in _ZERO_WIDTH or unicodedata.category(ch) in ("Cc", "Cf"))
+
+
+@functools.cache
+def _hidden_pattern() -> re.Pattern:
+    """Every hidden code point as one character class (built once: a regex pass is many times faster than a per-character
+    loop on a 1 GiB file)."""
+    ranges: list[list[int]] = []
+    for code in range(sys.maxunicode + 1):
+        if _is_hidden(chr(code)):
+            if ranges and ranges[-1][1] == code - 1:
+                ranges[-1][1] = code
+            else:
+                ranges.append([code, code])
+    parts = (re.escape(chr(a)) if a == b else f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in ranges)
+    return re.compile("[" + "".join(parts) + "]+")
+
+
 def strip_hidden_chars(text: str) -> str:
     """Remove zero-width and control characters, keeping newline and tab."""
-    return "".join(ch for ch in text if ch in _KEEP or (ch not in _ZERO_WIDTH and unicodedata.category(ch) not in ("Cc", "Cf")))
+    return _hidden_pattern().sub("", text)
 
 
 def _split_blob(text: str) -> bool:

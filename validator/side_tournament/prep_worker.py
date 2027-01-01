@@ -23,6 +23,7 @@ import json
 import os
 import sys
 from collections.abc import Iterator
+from collections.abc import Mapping
 from dataclasses import asdict
 from dataclasses import dataclass
 
@@ -164,7 +165,7 @@ def clean_and_grade(
     train_ids: set[str],
     pool_ids: set[str],
     stage: stages.Stage | str,
-    extras_path: str,
+    extras_path: "str | Mapping[str, object]",
     out_path: str | None = None,
     grader: grade.Grader | None = None,
     piece_rows: int = PIECE_ROWS,
@@ -172,7 +173,8 @@ def clean_and_grade(
     """Clean raw_path against the stage's train and pool ids, grade every kept row (grade.grading: grade, don't drop) and
     write the cleaned file; (its path, the clean and grade reports). Raises clean.AnswersFormatError for a file that is
     not an answers file, grade.GraderUnavailable / GraderFailed when grading cannot finish; out_path is then not
-    written. grader is grade_rows' test hook."""
+    written. grader is grade_rows' test hook. extras_path may also be the extras themselves (question id -> extra), as the
+    driver holds them."""
     stage = stages.as_stage(stage)
     out_path = out_path or f"{raw_path}.cleaned.json"
     spool_path = f"{out_path}.spool.jsonl"
@@ -187,7 +189,7 @@ def clean_and_grade(
                 for row in cleaned:
                     kept_ids.add(row["id"])
                     spool.write(json.dumps(row, ensure_ascii=False) + "\n")
-        extras = _read_extras(extras_path, kept_ids)
+        extras = extras_path if isinstance(extras_path, Mapping) else _read_extras(extras_path, kept_ids)
         with grade.grading(stage, grader) as session, open(spool_path, encoding="utf-8") as spool:
             with open(partial_path, "w", encoding="utf-8") as out:
                 out.write("[")

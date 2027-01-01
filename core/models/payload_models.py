@@ -320,14 +320,6 @@ class ModelPrepJob(TrainerJob):
     model_config = ConfigDict(protected_namespaces=())
 
 
-# MINER-FACING: the per-stage answers files of the Cascade tournament (build plan C2).
-class StageAnswers(BaseModel):
-    """One stage's answers file of a Cascade tournament entry (TrainingRepoResponse.stage_answers)."""
-
-    answers_sha256: str = Field(..., description="sha256 (hex) of the stage's answers JSON the miner commits to")
-    answers_url: str = Field(..., description="URL the stage's answers file is fetched from after the deadline")
-
-
 class TrainingRepoResponse(BaseModel):
     github_repo: str = Field(..., description="The GitHub repository URL: https://github.com/<owner>/<repo>")
     commit_hash: str = Field(..., description="The commit hash of the repository")
@@ -335,34 +327,11 @@ class TrainingRepoResponse(BaseModel):
     requested_datasets: list[str] | None = Field(
         default=None, description="Optional list of HuggingFace dataset repo IDs from the whitelist"
     )
-    answers_sha256: str | None = Field(
-        default=None, description="Cascade tournament only: sha256 (hex) of the answers JSON the miner commits to"
-    )
-    answers_url: str | None = Field(
-        default=None, description="Cascade tournament only: URL the answers file is fetched from after the deadline"
-    )
-    # MINER-FACING: optional; a response without it parses as before and its answers_sha256/answers_url are stage "if".
-    stage_answers: dict[str, StageAnswers] | None = Field(
-        default=None,
-        description=(
-            "Cascade tournament only: one answers file per stage ('if', 'maths', 'code'), each with its own "
-            "sha256 and url. When set, answers_sha256/answers_url are ignored; when unset, they are the 'if' stage's "
-            "file. A stage left out is played without answers. Left out of the response when None, so every other "
-            "response is unchanged."
-        ),
-    )
 
     @field_validator("github_repo")
     @classmethod
     def validate_github_repo(cls, value: str) -> str:
         return validate_github_repo_url(value)
-
-    @model_serializer(mode="wrap")
-    def _omit_unset_stage_answers(self, handler):
-        data = handler(self)
-        if isinstance(data, dict) and data.get("stage_answers") is None:
-            data.pop("stage_answers", None)
-        return data
 
 
 class EnvConfig(BaseModel):

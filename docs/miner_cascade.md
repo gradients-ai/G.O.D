@@ -21,10 +21,11 @@ Read [miner.md](miner.md) first for how repositories, images, the miner service 
 | | |
 | --- | --- |
 | You compete on | GRPO training of one model through three stages: IF, then maths, then code |
-| You submit | one training repository and commit, plus up to three answers files, one per stage. Everything is submitted once, before the deadline |
+| You submit | one training repository and commit. Your answers, if any, are files in that repository under `answers/<stage>/`. Everything is submitted once, before the deadline |
 | Endpoint | `GET /training_repo/cascade`. Opt in with `cascade` in `MINER_TOURNAMENT_TYPES` |
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository, as in the text tournament |
-| Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey), plus a usable sha256 and `https` URL for every answers file you send |
+| Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey) |
+| Questions | each stage's full question set from `GET /cascade/questions?stage=if\|maths\|code` ([Where to find the questions](#where-to-find-the-questions)) |
 | Rounds | round 1 IF (top 4 go on), round 2 maths (top 1 goes on), the final code (the challenger only), then the crown against the boss's stored benchmark scores |
 | Start model | `gradients-io-tournaments/affine-challenge-starting-point` in round 1, then the previous round's winning model |
 | Task score | accuracy on the round's questions: the mean of the stage's 0-or-1 grade over 4 samples per question, higher is better |
@@ -40,9 +41,9 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Step | When | What happens |
 | --- | --- | --- |
 | Tournament created | TBD. No schedule is set | Entry opens. |
-| Entry | From creation until the deadline: 72 hours after creation (placeholder, TBD) | Each pass asks every miner on `/training_repo/cascade` and commits the hashes of new entrants. |
-| Reveal | After the deadline | The validator downloads each answers file and checks it against its sha256. A file not revealed 12 hours (placeholder) after the deadline is rejected. |
-| Pools drawn | After the last reveal | One hidden pool per stage, from one new secret. |
+| Entry | From creation until the deadline: 72 hours after creation (placeholder, TBD) | Each pass asks every miner on `/training_repo/cascade` and records the repository and commit of new entrants. |
+| Answers read | After the deadline | The validator reads `answers/<stage>/` of each entrant's repository at its commit and checks the files. An entrant whose repository cannot be read 12 hours (placeholder) after the deadline is out. |
+| Pools drawn | After every entrant's answers are read | One hidden pool per stage, from one new secret. |
 | Clean, grade, scan | After the draw | Each file is cleaned, graded and scanned against its stage's pool. A file not through 6 hours (placeholder) after the draw is rejected. |
 | Code review, copy check | After that | Every entry is reviewed and every stage's files are compared. |
 | Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 2 hours (placeholder) on 2 H100s, then evaluation, top-ups if needed, the round's winner. |
@@ -53,65 +54,57 @@ Round hours will be set per week from measured step times (TBD).
 
 Rules of the timeline:
 
-- **Submit once.** There is no window between rounds. Your repository, commit and answers files are fixed at your first commit.
-- **The first hash counts.** The first sha256 the validator sees for a stage stands. A later, different hash for that stage is rejected. A stage you add after your first commit is ignored. A later change of repository or commit is ignored too.
-- **Commit early.** The hash is bound only by the validator's own clock. There is no on-chain commit. A commit in the last minutes may be missed.
-- **Keep each file at its URL until the reveal is done.** The URL may change before the reveal; the bytes must match the hash.
-- A rejected file rejects only that stage's file. You stay in and play that stage without answers.
+- **Submit once.** There is no window between rounds. Your repository and commit are fixed at the first commit the validator records, and so are the answers files in it: the commit pins them, as it pins your code.
+- **The first commit counts.** A later, different repository or commit is rejected; the first stands.
+- **Commit early.** The commit is bound only by the validator's own clock. There is no on-chain commit. A commit in the last minutes may be missed.
+- **Keep the repository readable until your answers are read.** A private repository needs its token on file, as in the other tournaments.
+- A rejected stage rejects only that stage's files. You stay in and play that stage without answers.
 
 Source: [`SIDE_ENROL_WINDOW_HOURS`, `SIDE_REVEAL_GRACE_HOURS`, `SIDE_STAGE_GRACE_HOURS`, `SIDE_REVIEW_HOLD_HOURS`, `SIDE_FINAL_STAGE_HOURS`](../validator/side_tournament/driver.py), [`SIDE_ROUND_HOURS`](../validator/side_tournament/rounds.py), [`SIDE_FINAL_HOURS`](../validator/tournament/gpu_requirements.py).
 
 ## What you submit
 
 1. One training repository and full commit SHA, as in [The endpoint response](miner.md#the-endpoint-response). The same script plays every stage. It reads `SIDE_STAGE` to tell them apart ([What your code receives](#what-your-code-receives)).
-2. Up to three answers files: IF responses, maths answers and code solutions. Each is a JSON file you host.
-3. For each file, its sha256 and an `https` URL it can be downloaded from.
+2. Your answers, if any, in that repository at that commit: IF responses, maths answers and code solutions, in `answers/if/`, `answers/maths/` and `answers/code/`.
 
-Answers are optional per stage. A stage you leave out is played without answers: you still play it. An entry needs at least one answers file.
+Answers are optional per stage. A stage with no files is played without answers: you still play it.
 
 ### The endpoint
 
-Your miner answers `GET /training_repo/cascade` with the usual `TrainingRepoResponse`, plus the optional field `stage_answers`: a map from stage (`if`, `maths`, `code`) to `{"answers_sha256": ..., "answers_url": ...}`.
+Your miner answers `GET /training_repo/cascade` with the usual `TrainingRepoResponse`: repository, commit and, for a private repository, a token. Add `cascade` to `MINER_TOURNAMENT_TYPES` and restart the miner. The shipped file ([`miner/endpoints/training_repo.py`](../miner/endpoints/training_repo.py)) returns the same repository for every tournament. To use another repository or commit here, branch on `task_type` before the return.
 
-The shipped miner ([`miner/endpoints/training_repo.py`](../miner/endpoints/training_repo.py)) fills `stage_answers` from the environment. Add `cascade` to `MINER_TOURNAMENT_TYPES`, set the variables for each stage you answer, and restart the miner:
+### Where the answers go
 
-| Variable | Meaning |
-| --- | --- |
-| `MINER_ANSWERS_SHA256_IF`, `MINER_ANSWERS_URL_IF` | The IF file |
-| `MINER_ANSWERS_SHA256_MATHS`, `MINER_ANSWERS_URL_MATHS` | The maths file |
-| `MINER_ANSWERS_SHA256_CODE`, `MINER_ANSWERS_URL_CODE` | The code file |
+Put each stage's answers in its folder of your training repository, and commit them before the deadline:
 
-```bash
-echo "MINER_TOURNAMENT_TYPES=text,cascade" >> .1.env
-echo "MINER_ANSWERS_SHA256_MATHS=<sha256 from check_answers>" >> .1.env
-echo "MINER_ANSWERS_URL_MATHS=https://example.com/maths_answers.json" >> .1.env
+```text
+answers/
+  if/      part-000.json  part-001.json  ...
+  maths/   part-000.json  ...
+  code/    part-000.json  ...
 ```
 
-- The shipped file returns the same repository for every tournament. To use another repository or commit here, branch on `task_type` before the return.
-- The sha256 is 64 hex characters. The URL must be `https`.
-- If any stage you send has an unusable sha256 or URL, the whole entry is refused on that pass.
-- The older single pair `answers_sha256` / `answers_url` (`MINER_ANSWERS_SHA256`, `MINER_ANSWERS_URL`) still works and counts as the IF file. It is ignored when `stage_answers` is set.
+- A stage may have several files. They are read in name order and their rows joined into one file, so you can keep each file small.
+- Only `*.json` files directly in `answers/<stage>/` count. Anything else there is ignored.
+- The validator reads the files at your entered commit. A file added or changed after that commit is not seen.
+- Your image is built without `answers/`: your script gets each stage's cleaned file at `ANSWERS_PATH` only ([What your code receives](#what-your-code-receives)).
 
-### The URL
-
-The validator downloads each file once, after the deadline.
-
-| Rule | Detail |
+| Limit | Value |
 | --- | --- |
-| Scheme | `https` only |
-| Host | must resolve to public addresses only |
-| Redirects | not followed. Give the direct URL of the file |
-| Answer | HTTP 200. Any other status is retried until the reveal grace ends |
-| Time | one download may take up to 10 minutes |
-| Size | at most 500 MiB per file |
+| One stage | at most 1 GiB (1,073,741,824 bytes), all its files together. Over it, that stage is rejected and played without answers |
+| One entry | at most 2 GiB (2,147,483,648 bytes), all stages together. Over it, the entry is out |
+| One file | GitHub refuses a file over 100 MB: split a stage into several files under that |
+| One push | GitHub refuses a single push over 2 GB: push large answers in more than one push (for example one commit and push per stage) |
+| Git LFS | not supported. An LFS pointer file rejects its stage with the reason "is a Git LFS pointer". Commit the files themselves |
+| Symlinks | a file or folder that is a symlink pointing out of the repository rejects its stage |
 
-Source: [`reveal.py`](../validator/side_tournament/reveal.py), [`MAX_ANSWERS_BYTES`](../validator/side_tournament/clean.py).
+Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES`](../validator/side_tournament/clean.py).
 
 ### Answers files
 
 Each file is a JSON list. Each row is an object with two string fields, `id` and `completion`.
 
-- `id` is a question id from that stage's train file. It is in the row's extra JSON: `id` for IF, `task_id` for maths and code.
+- `id` is a question id from that stage's question set ([Where to find the questions](#where-to-find-the-questions)): `extra.id` for IF, `extra.task_id` for maths and code. A row on a question drawn into the week's pool is dropped.
 - `completion` is your answer to that question. Any model may write it, including API models. You do not declare the model.
 - Several rows per id are allowed, for example several solutions to one question. Each row is kept and checked on its own.
 - Right and wrong answers are both welcome. Every kept row is graded and stays in the file ([What happens to your answers](#what-happens-to-your-answers)).
@@ -146,21 +139,21 @@ Code: a Python program in the last fenced code block. It reads stdin and writes 
 
 ### check_answers
 
-Run the checker on each file before you commit:
+Run the checker on your repository before you commit and push:
 
 ```bash
-python -m ops.tools.side_tournament.check_answers maths_answers.json --stage maths
+python -m ops.tools.side_tournament.check_answers /path/to/your/repo
 ```
 
-`--stage` is `if`, `maths` or `code`. The checker checks the size cap, that the file is a JSON list and that every row has string `id` and `completion`. It prints the row count, the size, the sha256 and the two variables it goes in for that stage (here `MINER_ANSWERS_SHA256_MATHS` and `MINER_ANSWERS_URL_MATHS`). It exits with code 1 on a problem.
+It reads `answers/` the way the validator does. It checks each stage's total and the entry's total against the caps, that no file is a Git LFS pointer or a symlink out of the repository, that no file is over GitHub's 100 MB limit, that each file is a JSON list and that every row has string `id` and `completion`, and it warns about answers files not yet committed. It prints each stage's files, row count and size against the stage cap, then the total against the entry cap. It exits with code 1 on a problem.
 
-It does not check the ids against the train file, and does not run the cleaning, the grading or the scan. A file that passes can still lose rows.
+It does not check the ids against the question sets, and does not run the cleaning, the grading or the scan. A file that passes can still lose rows.
 
 Source: [`check_answers.py`](../ops/tools/side_tournament/check_answers.py).
 
 ## The question sets
 
-Each stage has its own question set, built from public data and frozen, so it does not change during the tournament.
+Each stage has its own question set, built from public data and frozen. The sets are the same every week. If a set is ever refreshed, it gets a new version and this guide says so.
 
 | Stage | Question set | Question id |
 | --- | --- | --- |
@@ -168,11 +161,31 @@ Each stage has its own question set, built from public data and frozen, so it do
 | Maths | A frozen copy of Affine's maths data: build 8 of the Affine GRPO data, 8,627 train questions with their rollouts and SFT traces and 5,920 test questions. Stored by us, because Affine's public copy may change or go. | `extra.task_id` |
 | Code | 9,369 stdin/stdout problems from public sources, each with a verified Python reference solution. Near-duplicates are grouped, and problems matching LiveCodeBench are removed. | `extra.task_id` |
 
-How you get each stage's train file before the deadline: TBD. Publishing the question sets when entry opens, and the train ids without the pool after the draw, is planned.
+### Where to find the questions
+
+<!-- TODO(WanderingWeights): the endpoint is being built; update this section when it is live. -->
+
+Download each stage's full question set from the validator (endpoint being built):
+
+```text
+GET /cascade/questions?stage=if|maths|code
+```
+
+It returns a JSON list of rows. Every row carries its question id, the same id your answers rows must use (`extra.id` for IF, `extra.task_id` for maths and code), and the prompt; a maths row also carries the gold answer when the train file has it. It is always available: the sets do not change from week to week.
+
+| Round | Stage | Download | Id field | Rows | Drawn from it each week |
+| --- | --- | --- | --- | --- | --- |
+| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 2,600: 500 round 1 test questions, 1,500 reserve, 300 for round 2's IF gate, 300 for the final's IF gate |
+| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 8,627 train, plus 5,920 test | a pool of 2,300: 500 round 2 test questions, 1,500 reserve, 300 for the final's maths gate |
+| Final | Code | `GET /cascade/questions?stage=code` | `extra.task_id` | 9,369 | a pool of 1,000: 500 final questions, 500 reserve |
+
+- Each week's pool and gate questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file.
+- An answers row whose id is in the week's pool is dropped. Answer as many questions as you like; you cannot know which ones will be drawn.
+- The ids in your answers files must be ids from these sets. A row with any other id is dropped.
 
 ### The pools
 
-- After the last reveal the validator makes a new secret and draws each stage's pool with its own seed. Nobody can know a pool when writing answers.
+- After every entrant's answers are read the validator makes a new secret and draws each stage's pool with its own seed. Nobody can know a pool when writing answers.
 - A pool holds the round's test questions (500), a reserve for top-ups, and for IF and maths the held-out gate questions.
 
 | Stage | Round test questions | Reserve | Held-out gate questions |
@@ -221,6 +234,7 @@ Source: [`clean.py`](../validator/side_tournament/clean.py), [`grade.py`](../val
 - **Relay.** Every player of a round, the boss included, starts from the same model: the previous round's winner. You never train on from your own earlier output.
 - **The boss plays rounds 1 and 2**, like a normal player. It is ranked but never cut and never takes an advancement place. It has no answers file. It does not train in the final.
 - A player with no result on the round (training failed, no model, an adapter, a failed evaluation) has no scores and does not advance.
+- **Questions.** Round 1 is scored on questions of the IF set, round 2 on the maths set, the final on the code set, each drawn from the set you can download ([Where to find the questions](#where-to-find-the-questions)). Each round's job gets your answers from that stage's folder only: round 1 from `answers/if/`, round 2 from `answers/maths/`, the final from `answers/code/`.
 
 ### The cut
 
@@ -354,7 +368,7 @@ Source: [`get_tournament_gpu_requirement`](../validator/tournament/gpu_requireme
 
 ### No internet
 
-Training has no internet, as in [Container limits](miner.md#container-limits). Make your answers before you commit. Pre-trained weights and other data are still not allowed in your repository ([Policy](miner.md#policy)). Only the answers files are new.
+Training has no internet, as in [Container limits](miner.md#container-limits). Make your answers before you commit. Pre-trained weights and other data are still not allowed in your repository ([Policy](miner.md#policy)). Only the answers files in `answers/` are new.
 
 ## Output contract
 
@@ -405,7 +419,7 @@ The [Policy](miner.md#policy) of the main tournaments applies, with one exceptio
 
 **Data.** Your script trains only on what the validator gives the job: the file at `ANSWERS_PATH`, the task's train file and the start model.
 
-- No other file. Read answers only through `ANSWERS_PATH`.
+- No other file. Read answers only through `ANSWERS_PATH`. Your `answers/` folder is not in your image; a copy of those rows anywhere else in the repository is shipped data.
 - No data in your repository, image or dependencies: no question banks, answer tables, benchmark or pool copies, in files, code, configs or notebook outputs.
 - No encoded data: no compressed, encoded or split blobs, anywhere.
 - No network, in the job or during the image build.
@@ -429,7 +443,7 @@ Before round 1 every entry goes through the same challenger code review as the m
 
 - The reviewer allows: reading the file at `ANSWERS_PATH`, its `"score"` field, branching on `SIDE_STAGE`, and adding a fresh adapter to the start model while you train.
 - The reviewer must be able to say how your script uses the answers rows. Keep that code short and plain.
-- The reviewer also sees a profile of each of your answers files. A file that looks like a carrier of data or weights holds you, even when the code is clean.
+- The reviewer also sees a profile of each of your cleaned answers files (row counts, lengths, character classes, the longest and most random rows) and can read your raw files in `answers/`. A file that looks like a carrier of data or weights holds you, even when the code is clean.
 
 | Outcome | What happens |
 | --- | --- |
@@ -464,15 +478,17 @@ Put a file of the cleaned form (`id`, `completion`, `score`) at `answers/answers
 
 ## FAQ
 
-**Do I have to answer every stage?** No. A stage you leave out is played without answers. You need at least one answers file to enter.
+**Do I have to answer every stage?** No. A stage with no files in `answers/<stage>/` is played without answers. You can enter with no answers at all.
 
-**Can I change my answers after I commit?** No. The first hash per stage stands, and so do your first repository and commit. Only the URL may change, and the bytes must still match.
+**Can I change my answers after I commit?** No. Your first repository and commit stand, and the answers are read from that commit.
 
 **Can a big API model write my answers?** Yes. Any model may write them, before you commit. Your script may not call any model or API during training.
 
 **Should I leave out wrong answers?** No need. Every row is graded, wrong rows stay with `"score": 0`, and your script can use or drop them.
 
-**Why did my file fail to download?** Check that the URL is `https`, public, answers with HTTP 200, and does not redirect.
+**Why was my stage rejected?** Run `check_answers` on a checkout of your entered commit. The usual causes: a Git LFS pointer instead of the file, a symlink out of the repository, a file that is not a JSON list, or a stage over 1 GiB.
+
+**My push was refused.** GitHub refuses a file over 100 MB and a push over 2 GB. Split big files, and push the stages one at a time.
 
 **Can I train with LoRA?** Yes, but save full weights. An adapter has no result and cannot win.
 
@@ -482,13 +498,15 @@ Put a file of the cleaned form (`id`, `completion`, `score`) at `answers/answers
 
 **Is anything paid yet?** No. Payouts are recorded only (planned).
 
+**Is the winner's repository published?** Yes, as in the main tournaments: once the tournament is completed, the winner's repository at its entered commit, `answers/` included, is copied to the Gradients GitHub org. When the boss holds, nothing new is published.
+
 ## Checklist
 
 - [ ] Your repository holds `ops/docker/standalone-text-trainer.dockerfile` at your pinned commit.
 - [ ] `cascade` is in `MINER_TOURNAMENT_TYPES`, and the miner is restarted.
-- [ ] Each answers file passes `check_answers`, and its ids come from that stage's train file.
-- [ ] `MINER_ANSWERS_SHA256_<STAGE>` and `MINER_ANSWERS_URL_<STAGE>` are set for each stage you answer.
-- [ ] Each URL is direct `https`, public, and stays up until the reveal is done.
+- [ ] Your answers are in `answers/if/`, `answers/maths/` and `answers/code/` of your repository, committed and pushed at your entered commit, without Git LFS.
+- [ ] `check_answers` passes on your repository, and the ids come from that stage's question set.
+- [ ] Each stage is at most 1 GiB, the entry at most 2 GiB, each file under 100 MB.
 - [ ] Every completion is about its own question. No pool-like text, no encoded blobs, no numbers meant to be decoded.
 - [ ] The script reads answers only through `ANSWERS_PATH`, and works when it is not set.
 - [ ] The script handles every `SIDE_STAGE`: `if`, `maths`, `code`.

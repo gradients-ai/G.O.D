@@ -3,18 +3,19 @@ active side tournament by one step. The stage is derived from the database on ev
 run every few minutes and again after a validator restart, and a step that already happened does nothing.
 
 The cascade (stages.py, decisions of 2027-01-01): round 1 IF, round 2 maths, the final (round 4) code. Every entrant submits
-once, before round 1: one repo (script) and one answers file per stage (side_submission_answers). So every check runs before
-round 1, per stage where the data differs; there is no window between rounds. The boss (BOSS_HOTKEY) plays rounds 1 and 2 as
-an entrant, with no answers file; it does not train in the final, where the finalist meets its stored benchmark scores (the
-crown, final.py). Relay: every player of a round, the boss included, starts from the same start model, the previous round's
-winner (side_round_results).
+ once, before round 1: one repo (script) at one commit, whose answers/<stage>/*.json are its answers (repo_answers.py; one
+ side_submission_answers row per stage that has files). So every check runs before round 1, per stage where the data differs;
+ there is no window between rounds. The boss (BOSS_HOTKEY) plays rounds 1 and 2 as an entrant, with no answers file; it does
+ not train in the final, where the finalist meets its stored benchmark scores (the crown, final.py). Relay: every player of a
+ round, the boss included, starts from the same start model, the previous round's winner (side_round_results).
 
 Stages, in order (what in the database says the stage is done; the returned names are for logs and tests):
 
-  enrol        before the deadline (tournament created_at + SIDE_ENROL_WINDOW_HOURS): enrol.enrol_side_tournament commits each
-               entrant's hashes. A pending tournament is activated first.                 done: the deadline has passed
-  reveal       reveal.reveal_stage_answers per stage file. A stage file not revealed SIDE_REVEAL_GRACE_HOURS after the
-               deadline is rejected (that file only: the entrant stays in).    done: every stage file revealed or rejected
+  enrol        before the deadline (tournament created_at + SIDE_ENROL_WINDOW_HOURS): enrol.enrol_side_tournament records each
+               entrant's repo and commit. A pending tournament is activated first.        done: the deadline has passed
+  reveal       reveal.reveal_entry_answers per entrant: its repo at its commit, each stage's files checked and stored. An
+               entrant whose repo is still unreadable SIDE_REVEAL_GRACE_HOURS after the deadline is rejected.
+                                                                      done: every live entrant's repo read (revealed_at)
   pool         one pool per stage (pool.draw_stage_pool), each with its own seed from one secret made only now, after the
                last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
   clean, scan  per stage file: clean.clean_answers against the stage's pool, every kept row graded with the stage's grader
@@ -84,6 +85,8 @@ from validator.side_tournament import extensions
 from validator.side_tournament import gates
 from validator.side_tournament import grade
 from validator.side_tournament import pool
+from validator.side_tournament import prep_worker
+from validator.side_tournament import publish
 from validator.side_tournament import reveal
 from validator.side_tournament import review
 from validator.side_tournament import rounds
@@ -108,7 +111,7 @@ SIDE_TOURNAMENT_ENABLED_ENV = "SIDE_TOURNAMENT_ENABLED"
 SIDE_CYCLE_INTERVAL_SECONDS = 300  # D11 default, waits on WanderingWeights
 SIDE_ENROL_WINDOW_HOURS = 72.0  # D11 default, waits on WanderingWeights: the deadline is created_at + this
 SIDE_REVEAL_GRACE_HOURS = (
-    12.0  # D11 default, waits on WanderingWeights: a stage file not revealed this long after the deadline is rejected
+    12.0  # D11 default, waits on WanderingWeights: an entrant whose repo is unread this long after the deadline is out
 )
 SIDE_STAGE_GRACE_HOURS = (
     6.0  # D11 default, waits on WanderingWeights: a stage file not cleaned and scanned this long after the draw is rejected
@@ -301,14 +304,6 @@ async def load_extension_records(
     return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
 
-async def read_object(object_key: str) -> bytes:
-    with tempfile.TemporaryDirectory() as scratch:
-        path = os.path.join(scratch, "object")
-        await async_minio_client.download_file(service_cst.BUCKET_NAME, object_key, path)
-        with open(path, "rb") as f:
-            return f.read()
-
-
 async def run_embedding_scan_job(
     tournament_id: str,
     hotkey: str,
@@ -332,10 +327,16 @@ async def run_embedding_scan_job(
         raise EmbeddingScanUnavailable(f"{stage or 'answers'}: {e}") from e
 
 
-async def grade_answers(stage: str, rows: list[dict], question_extras) -> grade.GradeReport:
-    """Grade a stage file's cleaned rows in place with the stage's grader (grade.grade_rows), off the event loop: the code
-    grader runs every row's tests. Raises when the grader is unavailable or fails: the file stays uncleaned (retried)."""
-    return await asyncio.to_thread(grade.grade_rows, stage, rows, question_extras)
+async def clean_and_grade_file(
+    stage: str, raw_path: str, train_ids: set[str], pool_ids: set[str], question_extras, out_path: str
+) -> tuple[clean.CleanReport, grade.GradeReport]:
+    """Clean a stage file against its train and pool ids and grade every kept row with the stage's grader (grade, don't
+    drop), streamed and off the event loop (prep_worker.clean_and_grade): the code grader runs every row's tests. Raises
+    when the grader is unavailable or fails, or the file is not an answers file: the file stays uncleaned (retried)."""
+    _, reports = await asyncio.to_thread(
+        prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path
+    )
+    return reports.clean, reports.grade
 
 
 async def check_winner_model(repo: str) -> tuple[str | None, str | None]:
@@ -466,23 +467,30 @@ async def _stage_files(run: _Run, entries: dict[str, dict], stage: str | None = 
 
 
 async def _reveal_stage(run: _Run, deadline: datetime, now: datetime) -> bool:
-    """Reveal every stage file left; reject a stage file still unrevealed after the grace. True when none is pending."""
+    """Read every live entrant's answers files from its repo at its commit (reveal.reveal_entry_answers), once per
+    entrant. An entrant whose repo still cannot be read SIDE_REVEAL_GRACE_HOURS after the deadline is rejected (its code
+    cannot be trained either). True when none is pending."""
     tid = run.tournament_id
-    entries = await _entries(run)
-    pending = [r for r in await _stage_files(run, entries) if not r.get("revealed_at") and _open(r)]
-    for row in pending:
-        with LogContext(node_hotkey=row["hotkey"]):
-            try:
-                await reveal.reveal_stage_answers(tid, row, run.db)
-            except Exception as e:  # noqa: BLE001 - one file never blocks the others; retried next cycle
-                logger.warning(f"Side reveal of the {row['stage']} file of {row['hotkey']} in {tid} failed: {e}")
+
+    def unread(entries: dict[str, dict]) -> list[dict]:
+        return [s for s in entries.values() if not s.get("revealed_at")]
+
+    pending = unread(await _entries(run))
     if not pending:
         return True
-    pending = [r for r in await _stage_files(run, entries) if not r.get("revealed_at") and _open(r)]
+    tokens = {p.hotkey: p.github_token for p in await tournament_sql.get_tournament_participants(tid, run.db)}
+    for submission in pending:
+        with LogContext(node_hotkey=submission["hotkey"]):
+            try:
+                await reveal.reveal_entry_answers(tid, submission, tokens.get(submission["hotkey"]), run.db)
+            except Exception as e:  # noqa: BLE001 - one entrant never blocks the others; retried next cycle
+                logger.warning(f"Side reveal of the answers of {submission['hotkey']} in {tid} failed: {e}")
+    pending = unread(await _entries(run))
     if pending and now >= deadline + timedelta(hours=SIDE_REVEAL_GRACE_HOURS):
-        for row in pending:
-            logger.warning(f"Rejecting the {row['stage']} file of {row['hotkey']} in {tid}: not revealed in time")
-            await side_sql.mark_side_answers_rejected(tid, row["hotkey"], row["stage"], "answers not revealed in time", run.db)
+        for submission in pending:
+            reason = "the training repo could not be read at its commit in time"
+            logger.warning(f"Rejecting {submission['hotkey']} in {tid}: {reason}")
+            await side_sql.mark_side_submission_rejected(tid, submission["hotkey"], reason, run.db)
         return True
     return not pending
 
@@ -518,13 +526,17 @@ async def _draw_pools(run: _Run) -> str | None:
 
 
 async def _clean_one(run: _Run, row: dict) -> None:
+    """Clean and grade one stage file, streamed (prep_worker.clean_and_grade): the raw file is read a row at a time and
+    the cleaned file written piece by piece, so memory never holds the file."""
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
     source = await run.source(stage)
-    answers = clean.parse_answers(await read_object(row["answers_object_key"]))
-    cleaned, report = clean.clean_answers(answers, source.train_ids, run.pool_ids(stage))
-    del answers
-    graded = await grade_answers(stage, cleaned, await run.question_extras(stage))  # wrong rows stay, scored
-    await reveal.upload_stage_answers(tid, hotkey, stage, cleaned)
+    with tempfile.TemporaryDirectory(prefix="side-clean-") as scratch:
+        raw_path = await reveal.download_to(row["answers_object_key"], os.path.join(scratch, "raw.json"))
+        out_path = os.path.join(scratch, "cleaned.json")
+        report, graded = await clean_and_grade_file(
+            stage, raw_path, source.train_ids, run.pool_ids(stage), await run.question_extras(stage), out_path
+        )
+        await reveal.upload_stage_file(tid, hotkey, stage, out_path)
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
     await side_sql.mark_side_answers_cleaned(
         tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db,
@@ -538,7 +550,7 @@ async def _clean_one(run: _Run, row: dict) -> None:
 
 async def _scan_one(run: _Run, row: dict) -> None:
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
-    rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey, stage)))
+    rows = await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
     keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
     report = scan.scan_ngram(keyed, await run.index(stage), hotkey)
     dropped = set(report.dropped_ngram_ids)
@@ -601,7 +613,7 @@ async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
             continue  # nothing to compare, or already run: the question set is not loaded for it
 
         async def load_answers(hotkey: str, stage: str = stage) -> list[dict]:
-            return clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey, stage)))
+            return await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
 
         try:
             await copy_stage.run_stage_copy_check(
@@ -966,7 +978,9 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
 
 
 async def run_side_tournament_cycle(config: Config) -> None:
-    """One pass over every pending or active side tournament. One tournament raising does not stop the others."""
+    """One pass over every pending or active side tournament. One tournament raising does not stop the others. First the
+    latest completed tournament's winner repo is published (publish.py, the main tournaments' rule)."""
+    await publish.publish_completed_winner(config)
     for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE):
         for tournament in await tournament_sql.get_tournaments_with_status(status, config.psql_db):
             if tournament.tournament_type != TournamentType.CASCADE:

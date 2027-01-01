@@ -84,3 +84,45 @@ def test_snapshot_drops_ci_config(monkeypatch, tmp_path):
         ["git", "ls-tree", "-r", "--name-only", BRANCH], cwd=target, check=True, capture_output=True, text=True
     ).stdout.split()
     assert sorted(listed) == [".github/CODEOWNERS", "Dockerfile", "src/train.py"]
+
+
+def test_a_cascade_snapshot_leaves_out_the_answers_directory(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    for path in ("Dockerfile", "answers/if/a.json", "answers/maths/b.json", "src/answers.py"):
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text("x\n")
+    _run("init", "-q", cwd=source)
+    _run("add", "-A", cwd=source)
+    _run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=source)
+    target = tmp_path / "snapshot.git"
+    _run("init", "-q", "--bare", str(target), cwd=tmp_path)
+
+    urls = {REPO: str(source), SETTINGS.snapshot_repo: str(target)}
+    real_env = image_builds._git_env
+    monkeypatch.setattr(image_builds, "_git_env", lambda: {**real_env(), "GIT_ALLOW_PROTOCOL": "file"})
+    monkeypatch.setattr("validator.tournament.image_builds.build_authenticated_git_url", lambda url, token: urls[url])
+    snapshot_submission(REPO, None, None, BRANCH, SETTINGS, image_builds.CASCADE_SNAPSHOT_EXCLUDED_PATHS)
+
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", BRANCH], cwd=target, check=True, capture_output=True, text=True
+    ).stdout.split()
+    assert sorted(listed) == ["Dockerfile", "src/answers.py"]
+
+
+@pytest.mark.asyncio
+async def test_only_a_cascade_scope_excludes_the_answers(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from core.models.tournament_models import TournamentType
+
+    kinds = {"cascade-1": TournamentType.CASCADE, "text-1": TournamentType.TEXT}
+    monkeypatch.setattr(
+        image_builds.tournament_sql,
+        "get_tournament",
+        AsyncMock(side_effect=lambda tid, db: SimpleNamespace(tournament_type=kinds[tid]) if tid in kinds else None),
+    )
+    config = SimpleNamespace(psql_db=None)
+    assert await image_builds._scope_excluded_paths("cascade-1", config) == ("answers",)
+    assert await image_builds._scope_excluded_paths("text-1", config) == ()
+    assert await image_builds._scope_excluded_paths(image_builds.UNTRACKED_SCOPE, config) == ()
