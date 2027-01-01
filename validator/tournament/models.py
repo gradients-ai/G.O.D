@@ -1040,6 +1040,7 @@ class ActiveTournamentsResponse(BaseModel):
     text: ActiveTournamentInfo | None
     image: ActiveTournamentInfo | None
     quant: ActiveTournamentInfo | None = None
+    cascade: ActiveTournamentInfo | None = None
 
 
 class TournamentBurnData(BaseModel):

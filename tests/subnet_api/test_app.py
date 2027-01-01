@@ -173,6 +173,7 @@ async def test_tournament_schedule_routes_relay_public_fields_only() -> None:
             },
             "image": None,
             "quant": {"tournament_id": "tourn_q", "tournament_type": "quant", "status": "active", "participants": []},
+            "cascade": {"tournament_id": "tourn_c", "tournament_type": "cascade", "status": "active", "participants": []},
         },
     )
     validator.respond(
@@ -223,6 +224,7 @@ async def test_tournament_schedule_routes_relay_public_fields_only() -> None:
     assert next_dates.json()["image"]["scheduled_hour"] == 14
     # Compression (quant) is passed through on both, not dropped.
     assert active.json()["quant"]["tournament_id"] == "tourn_q"
+    assert active.json()["cascade"]["tournament_id"] == "tourn_c"
     assert next_dates.json()["quant"]["next_start_date"] == "2026-11-23T16:00:00Z"
     assert history.status_code == 200
     assert history.json()["tournaments"][0]["winner_hotkey"] == HOTKEY

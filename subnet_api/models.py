@@ -433,6 +433,7 @@ class ActiveTournamentsResponse(PublicModel):
     image: ActiveTournamentPublic | None = None
     environment: ActiveTournamentPublic | None = None
     quant: ActiveTournamentPublic | None = None
+    cascade: ActiveTournamentPublic | None = None
 
 
 class NextTournamentInfoPublic(PublicModel):

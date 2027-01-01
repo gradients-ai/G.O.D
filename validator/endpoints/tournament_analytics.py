@@ -757,6 +757,7 @@ async def get_active_tournaments(
         text_info = await get_active_tournament_info(TournamentType.TEXT)
         image_info = await get_active_tournament_info(TournamentType.IMAGE)
         quant_info = await get_active_tournament_info(TournamentType.QUANT)
+        cascade_info = await get_active_tournament_info(TournamentType.CASCADE)
 
         logger.info(
             f"Retrieved active tournaments: text={text_info.tournament_id if text_info else None}, "
@@ -764,7 +765,7 @@ async def get_active_tournaments(
             f"quant={quant_info.tournament_id if quant_info else None}"
         )
 
-        return ActiveTournamentsResponse(text=text_info, image=image_info, quant=quant_info)
+        return ActiveTournamentsResponse(text=text_info, image=image_info, quant=quant_info, cascade=cascade_info)
 
     except Exception as e:
         logger.error(f"Error retrieving active tournaments: {str(e)}")
