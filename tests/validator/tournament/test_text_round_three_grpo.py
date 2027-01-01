@@ -1,10 +1,11 @@
-"""Round 3 of a seeded text tournament: the GRPO task the round creates, which is not a seed.
+"""Round 3 of a seeded text tournament: the task the round creates, which is not a seed, and the crown it leads to.
 
-The boss is assigned to it with the round's miners, gets its training row with its pinned repo like any of them, and has
-its per-prompt vector stored, so the crown's head-to-head on the task pairs. The boss round then attaches the text_r3
-seed; after a round 3 that played the text_r3 seed it draws its own GRPO task instead. Drives the real task creation, node
-assignment, training-row creation and result persistence; the layout tests run over the `world` fixture of
-test_text_seed_rounds.py, the vector-storage gate against a real Postgres.
+Round 3 creates the classification lineage's task; the boss round then attaches the text_r3 seed. After a round 3 that
+played the text_r3 seed the boss round draws its own GRPO task instead. A round-3 GRPO task (of a tournament that plays
+the Affine GRPO task there) is still boss-trained: the boss is assigned to it with the round's miners, gets its training
+row with its pinned repo like any of them, and has its per-prompt vector stored, so the crown's head-to-head on the task
+pairs. Drives the real task creation, node assignment, training-row creation and result persistence; the layout tests run
+over the `world` fixture of test_text_seed_rounds.py, the vector-storage gate against a real Postgres.
 """
 
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from validator.scoring import tasks as scoring_tasks
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tournament import classification as cls_cst
 from validator.tournament import constants as t_cst
 from validator.tournament import orchestrator
 from validator.tournament import round_results
@@ -53,7 +55,7 @@ PROMPTS = 500
 PLANNED_LAYOUT = [
     SeedRole.TEXT_R1,
     SeedRole.TEXT_R2,
-    "created GrpoTask",
+    "classification task",
     SeedRole.TEXT_CONTINUOUS,
     SeedRole.TEXT_R3,
     "created DpoTask",
@@ -115,6 +117,8 @@ def _kind(world: TextWorld, task) -> SeedRole | str:
     seed = next((row for row in world.env.store.rows if str(row.task_id) == str(task.task_id)), None)
     if seed is not None:
         return seed.role
+    if cls_cst.is_classification_task(task):
+        return "classification task"
     return "big task" if task_creator.is_text_big_task(task) else f"created {task.task_type.value}"
 
 
@@ -137,15 +141,16 @@ def _attached_round(world: TextWorld, role: SeedRole) -> str | None:
 
 
 class TestTheCrownTasks:
-    async def test_round_three_plays_the_grpo_task_and_the_boss_round_attaches_text_r3(self, world):
+    async def test_round_three_plays_the_classification_task_and_the_boss_round_attaches_text_r3(self, world):
         seeds = await world.create_seeds()
-        assert SeedRole.TEXT_R3 in seeds and world.grpo_calls == []  # text_r3 is seeded at start, the GRPO task is not
+        assert SeedRole.TEXT_R3 in seeds and world.classification_calls == []  # text_r3 is seeded at start, round 3's not
 
         rounds = await _play_rounds(world)
         crown = [_kind(world, task) for task in [*rounds, *await _boss_round(world)]]
 
         assert crown == PLANNED_LAYOUT and len(crown) == t_cst.CROWN_TASKS
-        assert world.grpo_calls == ["round"]  # one GRPO task per tournament, created by round 3
+        # one classification task per tournament, created by round 3; no Affine GRPO task
+        assert world.classification_calls == [cls_cst.round_three_lineage()] and world.grpo_calls == []
         assert _attached_round(world, SeedRole.TEXT_R3) == BOSS_ROUND_ID  # the boss's upfront run is its entry there
         # the boss round drew only the DPO task (capped pool) and the big task
         assert [task_type for task_type, _ in world.drawn] == [TaskType.DPOTASK, TaskType.INSTRUCTTEXTTASK]
@@ -167,7 +172,7 @@ class TestTheCrownTasks:
 
     async def test_the_boss_round_follows_what_round_three_played_not_the_plan(self, world, monkeypatch):
         await world.create_seeds()
-        rounds = await _play_rounds(world)  # round 3 played the GRPO task
+        rounds = await _play_rounds(world)  # round 3 played the classification task
 
         plan = (*t_cst.TEXT_ROUND_PLAN[:2], TextRoundSpec(round_number=3, seed_role=SeedRole.TEXT_R3, advance=1))
         monkeypatch.setattr(t_cst, "TEXT_ROUND_PLAN", plan)
@@ -181,7 +186,7 @@ class TestTheCrownTasks:
 
         again = await task_creator.create_text_tournament_tasks(world.round_of(3), TID, world.env.config)
 
-        assert again == first and len(world.registry) == 1 and world.grpo_calls == ["round"]
+        assert again == first and len(world.registry) == 1 and len(world.classification_calls) == 1
         assert _attached_round(world, SeedRole.TEXT_R3) is None
 
 
