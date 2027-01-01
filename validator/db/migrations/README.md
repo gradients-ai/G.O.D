@@ -169,6 +169,7 @@ task dbup
 | `20270101120000_side_benchmark_scan.sql` | Add `benchmark_scan` to `side_submissions` and `side_submission_answers`: the Cascade crown benchmark contamination scan of an entry's repo files and of its answers rows. |
 | `20270101130000_side_pool_excluded_sha256.sql` | Add `pool_excluded_sha256` to `side_pool`: the sha256 of the ids a stage pool's draw left out, published with the stage seeds once the tournament is completed. |
 | `20270101140000_side_pool_candidates_sha256.sql` | Add `candidates_sha256` to `side_pool`: the sha256 of the candidate ids a stage pool was drawn from, published with the stage seeds once the tournament is completed. |
+| `20270101150000_side_submissions_node_identity.sql` | Add `coldkey` and `ip` to `side_submissions`: the entrant's node at commit time, which later Cascade enrolment passes deduplicate against. |
 
 ## See also
 

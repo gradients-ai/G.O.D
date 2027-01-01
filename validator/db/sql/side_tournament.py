@@ -25,21 +25,28 @@ async def insert_side_submission(
     psql_db: PSQLDB,
     answers_url: str | None = None,
     stage_answers: dict[str, dict] | None = None,
+    coldkey: str | None = None,
+    ip: str | None = None,
 ) -> bool:
     """Record an entrant's committed hash. False when the entrant already committed (the first commit stands).
+
+    coldkey and ip: the entrant's node as the metagraph has it at commit, stored with the entry for enrolment's dedup.
 
     Single-stage entry: answers_sha256 (and answers_url) on side_submissions. Cascade entry: stage_answers maps each stage
     to {"answers_sha256", "answers_url", optional "commit_hash": the stage's own commit of the repo} and is stored in
     side_submission_answers, in the same transaction as the entry (answers_sha256 may then be None). The per-stage rows
     are written only with a new entry: the first commit stands."""
     if stage_answers is not None:
-        return await _insert_cascade_submission(tournament_id, hotkey, repo, commit_hash, answers_sha256, stage_answers, psql_db)
+        return await _insert_cascade_submission(
+            tournament_id, hotkey, repo, commit_hash, answers_sha256, stage_answers, psql_db, coldkey=coldkey, ip=ip
+        )
     async with await psql_db.connection() as connection:
         connection: Connection
         result = await connection.execute(
             f"""
-            INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE} (tournament_id, hotkey, repo, commit_hash, answers_sha256, answers_url)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE}
+                (tournament_id, hotkey, repo, commit_hash, answers_sha256, answers_url, coldkey, ip)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (tournament_id, hotkey) DO NOTHING
             """,
             tournament_id,
@@ -48,6 +55,8 @@ async def insert_side_submission(
             commit_hash,
             answers_sha256,
             answers_url,
+            coldkey,
+            ip,
         )
         return result.endswith(" 1")
 
@@ -917,6 +926,8 @@ async def _insert_cascade_submission(
     answers_sha256: str | None,
     stage_answers: dict[str, dict],
     psql_db: PSQLDB,
+    coldkey: str | None = None,
+    ip: str | None = None,
 ) -> bool:
     rows = []
     for stage, answers in stage_answers.items():
@@ -939,8 +950,8 @@ async def _insert_cascade_submission(
         async with connection.transaction():
             result = await connection.execute(
                 f"""
-                INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE} (tournament_id, hotkey, repo, commit_hash, answers_sha256)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE} (tournament_id, hotkey, repo, commit_hash, answers_sha256, coldkey, ip)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (tournament_id, hotkey) DO NOTHING
                 """,
                 tournament_id,
@@ -948,6 +959,8 @@ async def _insert_cascade_submission(
                 repo,
                 commit_hash,
                 answers_sha256,
+                coldkey,
+                ip,
             )
             if not result.endswith(" 1"):
                 return False

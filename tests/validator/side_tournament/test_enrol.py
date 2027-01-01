@@ -158,3 +158,31 @@ async def test_a_distinct_second_entrant_on_a_later_pass_is_committed(env):
     env.responding = [_resp("hk1"), _resp("hk2")]
     report = await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE)
     assert report.committed == ["hk2"] and not report.excluded
+
+
+@pytest.mark.asyncio
+async def test_the_commit_stores_the_node_s_coldkey_and_ip(env):
+    env.responding = [_resp("hk1")]
+    await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE)
+    assert env.insert.await_args.kwargs["coldkey"] == "ck-hk1" and env.insert.await_args.kwargs["ip"] == "ip-hk1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shared, second",
+    [
+        ("coldkey", SimpleNamespace(hotkey="hk2", ip="ip-hk2", coldkey="ck-stored")),
+        ("IP address", SimpleNamespace(hotkey="hk2", ip="ip-stored", coldkey="ck-hk2")),
+    ],
+)
+async def test_the_stored_coldkey_and_ip_block_after_the_entrant_s_node_changed_or_left(env, monkeypatch, shared, second):
+    """hk1 committed with coldkey ck-stored at ip-stored, then left the metagraph (or moved): a second hotkey with that
+    coldkey or IP is still excluded."""
+    env.committed = [
+        {"hotkey": "hk1", "repo": "https://github.com/hk1/repo", "commit_hash": C1, "coldkey": "ck-stored", "ip": "ip-stored"}
+    ]
+    monkeypatch.setattr(enrol, "get_all_nodes", AsyncMock(return_value=[second]))  # hk1 is no longer in the metagraph
+    env.responding = [RespondingNode(node=second, training_repo_response=_resp("hk2").training_repo_response)]
+    report = await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE)
+    assert report.committed == [] and f"duplicate {shared} of the entrant hk1" in report.excluded["hk2"]
+    env.insert.assert_not_awaited()

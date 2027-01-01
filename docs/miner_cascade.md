@@ -24,7 +24,7 @@ Read [miner.md](miner.md) first for how repositories, images, the miner service 
 | You submit | one training repository and commit. Your answers, if any, are files in that repository under `answers/<stage>/`. Everything is submitted once, before the deadline |
 | Endpoint | `GET /training_repo/cascade`. Opt in with `cascade` in `MINER_TOURNAMENT_TYPES` |
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository, as in the text tournament |
-| Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey over the whole entry window: a later hotkey that shares one with an entrant already recorded is excluded) |
+| Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey over the whole entry window: a later hotkey that shares one with an entrant already recorded is excluded; an entrant's coldkey and IP are the ones its node had when its commit was recorded) |
 | Questions | each stage's full question set from `GET /cascade/questions?stage=if\|maths\|code` ([Where to find the questions](#where-to-find-the-questions)) |
 | Rounds | round 1 IF (every entrant, top 8 go on), round 2 maths (top 2 go on), the final code (those 2), then the crown against the boss's stored benchmark scores. The boss plays no round |
 | Start model | `gradients-io-tournaments/affine-challenge-starting-point` in round 1, then the previous round's winning model |

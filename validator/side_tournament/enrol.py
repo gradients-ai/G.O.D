@@ -3,9 +3,10 @@
 Each miner answers the training repo request with its repo and commit (TrainingRepoResponse, as in the main tournaments).
 Its answers files live in that repo at that commit (answers/<stage>/*.json, repo_answers.py) and are read after the
 deadline (reveal.reveal_entry_answers): the commit pins them, as it pins the code. Before the deadline the first commit
-seen per hotkey is stored (side_submissions) and the miner becomes a tournament participant, so the orchestrator trains
-its repo. The first commit stands: a later, different repo or commit is rejected and logged. The commit is only as binding
-as this validator's own timestamp (there is no commit-reveal on chain).
+seen per hotkey is stored (side_submissions, with the node's coldkey and IP at that time for the dedup) and the miner
+becomes a tournament participant, so the orchestrator trains its repo. The first commit stands: a later, different repo
+or commit is rejected and logged. The commit is only as binding as this validator's own timestamp (there is no
+commit-reveal on chain).
 """
 
 import asyncio
@@ -141,8 +142,16 @@ async def enrol_side_tournament(
                 await update_tournament_participant_training_repo(
                     tournament_id, hotkey, response.github_repo, response.commit_hash, response.github_token, None, psql_db
                 )
+            node = responding_node.node
             if await side_sql.insert_side_submission(
-                tournament_id, hotkey, response.github_repo, response.commit_hash, None, psql_db
+                tournament_id,
+                hotkey,
+                response.github_repo,
+                response.commit_hash,
+                None,
+                psql_db,
+                coldkey=getattr(node, "coldkey", None) or None,
+                ip=getattr(node, "ip", None) or None,
             ):
                 logger.info(
                     f"Committed {hotkey} in {tournament_id} at {response.commit_hash}; its answers are read from the repo "
@@ -160,19 +169,20 @@ def _github_account(repo: str | None) -> str | None:
 def _exclude_duplicates_of_committed(
     tournament_id: str, new_nodes: list[RespondingNode], committed: dict[str, dict], all_nodes: list, report: EnrolReport
 ) -> list[RespondingNode]:
-    """The new responders that share no coldkey, IP or GitHub account with an already committed entrant (its node as the
-    metagraph has it now, and the repo it committed). The others are excluded with the reason."""
+    """The new responders that share no coldkey, IP or GitHub account with an already committed entrant. An entrant's
+    coldkey and IP are the ones stored with its commit (the metagraph at commit time), so a node that later changes IP or
+    leaves the metagraph still blocks; its node as the metagraph has it now blocks too. The GitHub account is the one of the
+    repo it committed. The others are excluded with the reason."""
     if not committed:
         return new_nodes
     by_hotkey = {node.hotkey: node for node in all_nodes}
     taken: dict[str, dict[str, str]] = {"coldkey": {}, "IP address": {}, "GitHub account": {}}
     for hotkey, submission in committed.items():
         node = by_hotkey.get(hotkey)
-        if node is not None:
-            if getattr(node, "coldkey", None):
-                taken["coldkey"].setdefault(node.coldkey, hotkey)
-            if getattr(node, "ip", None):
-                taken["IP address"].setdefault(node.ip, hotkey)
+        for kind, column in (("coldkey", "coldkey"), ("IP address", "ip")):
+            for value in (submission.get(column), getattr(node, column, None) if node is not None else None):
+                if value:
+                    taken[kind].setdefault(value, hotkey)
         account = _github_account(submission.get("repo"))
         if account:
             taken["GitHub account"].setdefault(account, hotkey)

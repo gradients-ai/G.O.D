@@ -16,6 +16,9 @@ GATE_SPLITS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/202
 NO_BOSS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20270101090000_side_final_candidate_no_boss.sql"
 # Every side tournament migration, in the order dbmate applies them.
 SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20261224*_side_*.sql"))
+# Every side migration of any date, applied to the test database.
+ALL_SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20*_side_*.sql"))
+NODE_IDENTITY_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20270101150000_side_submissions_node_identity.sql"
 TABLES = ("side_submissions", "side_pool", "side_evals", "side_benchmarks")
 ALL_SIDE_TABLES = (
     "side_round_results",
@@ -184,6 +187,16 @@ def test_the_stage_review_migration_is_a_full_pair_after_the_cascade_one():
     assert "update_side_answers_code_review" in dir(side_tournament)
 
 
+def test_the_node_identity_migration_adds_the_coldkey_and_ip_of_an_entry():
+    up, down = NODE_IDENTITY_MIGRATION.read_text().split("-- migrate:down")
+    assert up.startswith("-- migrate:up")
+    for column in ("coldkey", "ip"):
+        assert f"ALTER TABLE side_submissions ADD COLUMN IF NOT EXISTS {column} TEXT;" in up
+        assert f"ALTER TABLE side_submissions DROP COLUMN IF EXISTS {column};" in down
+    for function in (side_tournament.insert_side_submission, side_tournament._insert_cascade_submission):
+        assert "coldkey, ip)" in inspect.getsource(function)
+
+
 import asyncpg  # noqa: E402
 import pytest  # noqa: E402
 
@@ -215,7 +228,7 @@ async def connection(cluster):
     await connection.execute("CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, tournament_id text, round_number int)")
     await connection.execute("CREATE TABLE tournament_tasks (tournament_id text, round_id text, task_id uuid)")
     await connection.execute("INSERT INTO tournaments VALUES ('side_1')")
-    for migration in SIDE_MIGRATIONS:
+    for migration in ALL_SIDE_MIGRATIONS:
         await connection.execute(_section("up", migration))
     yield connection
     await connection.close()
@@ -226,6 +239,9 @@ async def test_helpers_round_trip(connection: asyncpg.Connection):
 
     assert await side_tournament.insert_side_submission("side_1", "hk", "repo", "c" * 40, "ab" * 32, db) is True
     assert await side_tournament.insert_side_submission("side_1", "hk", "repo2", "d" * 40, "cd" * 32, db) is False
+    assert await side_tournament.insert_side_submission("side_1", "hk9", "repo", "c" * 40, None, db, coldkey="ck", ip="1.2.3.4")
+    stored = await side_tournament.get_side_submission("side_1", "hk9", db)
+    assert (stored["coldkey"], stored["ip"]) == ("ck", "1.2.3.4")
     await side_tournament.mark_side_submission_revealed("side_1", "hk", "side/side_1/hk/raw.json", 10, 1, 2, 3, db)
     submission = await side_tournament.get_side_submission("side_1", "hk", db)
     assert submission["answers_sha256"] == "ab" * 32
