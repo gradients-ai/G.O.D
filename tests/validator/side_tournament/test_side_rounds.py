@@ -2,8 +2,9 @@
 
 - A task row without an answers url builds the same training request as before; with one, the request carries it freshly
   presigned.
-- Round 1 trains everyone from the task's model; from round 2 each player starts from its own full-weights output of the
-  round before, and a player without one is left out.
+- Cascade relay: round 1 (IF) trains everyone from the task's model; every later round starts every player, the boss
+  included, from the same start model (the previous round's winner), which must be full weights. Each stage's task comes
+  from its own factory (maths: the Affine GRPO task on the pool's build; IF and code: build plan C6).
 - Round tasks skip model prep, test on the round's pool split, drop every pool question from the train file, and are
   held in prep until their round registers them.
 - Their evaluation refuses adapters (the evaluator then never merges into the task's original model).
@@ -55,9 +56,7 @@ def _extra(i: int) -> str:
 
 
 def _train(ids) -> Dataset:
-    return Dataset.from_list(
-        [{"prompt": f"train {i}", "extra": _extra(i), "rollouts": [], "sft": []} for i in ids]
-    )
+    return Dataset.from_list([{"prompt": f"train {i}", "extra": _extra(i), "rollouts": [], "sft": []} for i in ids])
 
 
 def _test(ids) -> Dataset:
@@ -201,6 +200,7 @@ class TestPrep:
         monkeypatch.setattr(preparation, "download_and_load_dataset", download)
         monkeypatch.setattr(preparation, "upload_file_to_minio", upload)
         monkeypatch.setattr(preparation, "reject_near_duplicate_dataset", AsyncMock())
+
         async def record_eval_set(task_id, question_ids, set_hash, psql_db):
             state.eval_sets.append((task_id, question_ids, set_hash))
             return True
@@ -273,30 +273,39 @@ class TestEvaluationRequiresFullWeights:
         assert dispatched["original_model"] == task.model_id
 
 
+def _stage_pool(stage, split, ids, build_id=BUILD_ID):
+    return [
+        {"question_id": f"q{i}", "split": split, "build_id": build_id if stage == "maths" else None, "stage": stage} for i in ids
+    ]
+
+
+START = f"{RAYONLABS_HF_USERNAME}/tournament-r1-winner"
+
+
 class FakeRoundsDb:
     """The SQL the round creation uses, recording every write in order."""
 
     def __init__(self):
         self.writes: list[tuple] = []
         self.round_tasks: dict[str, list[TournamentTask]] = {}
-        self.expected_repos: dict[tuple[str, str], str] = {}
         self.rounds: list[SimpleNamespace] = []
         self.groups: dict[str, list[str]] = {}
         self.next_task_id = uuid.uuid4()
         self.task_build = BUILD_ID
+        self.pool_reads: list[tuple] = []
 
     def install(self, monkeypatch, pool, hub: dict[str, str | None]):
+        from validator.tasks.synthetics import scheduler
+
         async def get_tournament(tournament_id, psql_db):
             return SimpleNamespace(tournament_id=tournament_id, tournament_type=TournamentType.AFFINE_ANSWERS)
 
         async def get_tournament_tasks(round_id, psql_db):
             return self.round_tasks.get(round_id, [])
 
-        async def get_side_pool(tournament_id, psql_db, split=None):
-            return [row for row in pool if split is None or row["split"] == split]
-
-        async def get_expected_repo_name(task_id, hotkey, psql_db):
-            return self.expected_repos.get((str(task_id), hotkey))
+        async def get_side_pool(tournament_id, psql_db, split=None, stage=None):
+            self.pool_reads.append((split, stage))
+            return [row for row in pool if (split is None or row["split"] == split) and (stage is None or row["stage"] == stage)]
 
         async def full_model_rejection(repo):
             if repo not in hub:
@@ -306,8 +315,11 @@ class FakeRoundsDb:
             return hub[repo]
 
         async def create_affine_grpo_task(config, hours_to_complete=None, training_start_point=None, pinned_build_id=None):
-            self.pinned_build_id = pinned_build_id
-            self.writes.append(("create_task", hours_to_complete, training_start_point))
+            self.writes.append(("create_task", "maths", hours_to_complete, training_start_point, pinned_build_id))
+            return SimpleNamespace(task_id=self.next_task_id)
+
+        async def create_side_stage_task(config, stage, hours):
+            self.writes.append(("create_task", stage.value, hours, None, None))
             return SimpleNamespace(task_id=self.next_task_id)
 
         async def get_build(task_id, psql_db):
@@ -321,7 +333,7 @@ class FakeRoundsDb:
             self.writes.append(("round", round_data.round_id))
 
         async def node(hotkey, psql_db):
-            return SimpleNamespace(hotkey=hotkey)
+            return None if hotkey == "no-node" else SimpleNamespace(hotkey=hotkey)
 
         def recorder(name):
             async def record(*args):
@@ -351,97 +363,98 @@ class FakeRoundsDb:
         monkeypatch.setattr(rounds.tournament_sql, "get_tournament_groups", get_groups)
         monkeypatch.setattr(rounds.tournament_sql, "insert_tournament_groups_with_members", insert_groups)
         monkeypatch.setattr(rounds.side_sql, "get_side_pool", get_side_pool)
-        monkeypatch.setattr(rounds.task_sql, "get_expected_repo_name", get_expected_repo_name)
         monkeypatch.setattr(rounds.task_sql, "assign_node_to_task", recorder("assign"))
         monkeypatch.setattr(rounds.task_sql, "set_expected_repo_name", recorder("expected_repo"))
         monkeypatch.setattr(rounds.task_sql, "set_starting_model_repo", recorder("starting_model"))
+        monkeypatch.setattr(rounds.task_sql, "set_answers_url", recorder("answers_url"))
         monkeypatch.setattr(rounds.task_sql, "delete_task", delete_task)
         monkeypatch.setattr(rounds, "full_model_rejection", full_model_rejection)
         monkeypatch.setattr(rounds, "create_affine_grpo_task", create_affine_grpo_task)
+        monkeypatch.setattr(scheduler, "create_side_stage_task", create_side_stage_task, raising=False)
         monkeypatch.setattr(rounds, "get_affine_grpo_task_build", get_build)
         monkeypatch.setattr(rounds, "get_node_by_hotkey", node)
 
 
 class TestCreateSideRoundTask:
     CONFIG = SimpleNamespace(psql_db="db")
+    BOSS = "5Boss"
 
-    async def test_round_one_trains_everyone_from_the_task_model_and_registers_the_task_last(self, monkeypatch):
+    async def test_round_one_trains_everyone_from_the_task_model_with_answers_set_before_the_task_is_registered(
+        self, monkeypatch
+    ):
         db = FakeRoundsDb()
-        db.install(monkeypatch, _pool(r1=[1, 2]), hub={})
+        db.install(monkeypatch, _stage_pool("if", "r1", [1, 2]) + _stage_pool("maths", "r2", [3]), hub={})
+        urls = {HOTKEY_A: "https://s3/side/t/if/a/cleaned.json"}
 
-        created = await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A, HOTKEY_B], self.CONFIG)
+        created = await rounds.create_side_round_task(
+            TOURNAMENT_ID, 1, [HOTKEY_A, HOTKEY_B, self.BOSS], self.CONFIG, start_model_repo=rounds.BASE_START_MODEL,
+            answers_urls=urls,
+        )  # fmt: skip
 
         task_id = str(db.next_task_id)
         round_id = generate_round_id(TOURNAMENT_ID, 1)
-        assert created.players == {HOTKEY_A: None, HOTKEY_B: None}
-        assert db.writes[0] == ("create_task", rounds.SIDE_ROUND_HOURS, TrainingStartPoint.OWN_PREVIOUS_ROUND)
-        assert rounds.SIDE_ROUND_HOURS == 2.0
+        assert created.players == {HOTKEY_A: None, HOTKEY_B: None, self.BOSS: None}
+        assert db.writes[0] == ("create_task", "if", rounds.SIDE_ROUND_HOURS, None, None)  # the IF stage's factory
+        assert db.pool_reads == [("r1", "if")]
         assert not [write for write in db.writes if write[0] == "starting_model"]
+        assert [w for w in db.writes if w[0] == "answers_url"] == [("answers_url", task_id, HOTKEY_A, urls[HOTKEY_A])]
+        assert db.writes.index(("answers_url", task_id, HOTKEY_A, urls[HOTKEY_A])) < len(db.writes) - 1
         assert db.writes[-1] == ("tournament_task", round_id, task_id)
-        # tournament_tasks.group_id references tournament_groups: the group row with the players comes first, once.
-        assert db.writes[-2] == ("group", round_id, [HOTKEY_A, HOTKEY_B])
+        assert db.writes[-2] == ("group", round_id, [HOTKEY_A, HOTKEY_B, self.BOSS])
         expected_a = ("expected_repo", task_id, HOTKEY_A, rounds.side_round_expected_repo_name(TOURNAMENT_ID, task_id, HOTKEY_A))
         assert expected_a in db.writes
         await rounds._ensure_group_row(round_id, [HOTKEY_A, HOTKEY_B], "db")
-        assert [w for w in db.writes if w[0] == "group"] == [("group", round_id, [HOTKEY_A, HOTKEY_B])]
+        assert len([w for w in db.writes if w[0] == "group"]) == 1
 
-    async def test_round_two_starts_each_player_from_its_own_round_one_output(self, monkeypatch):
+    async def test_round_two_starts_every_player_and_the_boss_from_the_round_one_winner(self, monkeypatch):
         db = FakeRoundsDb()
-        r1_task = str(uuid.uuid4())
-        db.round_tasks[generate_round_id(TOURNAMENT_ID, 1)] = [
-            TournamentTask(tournament_id=TOURNAMENT_ID, round_id=generate_round_id(TOURNAMENT_ID, 1), task_id=r1_task)
-        ]
-        repo_a = rounds.side_round_expected_repo_name(TOURNAMENT_ID, r1_task, HOTKEY_A)
-        repo_b = rounds.side_round_expected_repo_name(TOURNAMENT_ID, r1_task, HOTKEY_B)
-        db.expected_repos = {(r1_task, HOTKEY_A): repo_a, (r1_task, HOTKEY_B): repo_b}
-        db.install(
-            monkeypatch,
-            _pool(r1=[1], r2=[2]),
-            hub={f"{RAYONLABS_HF_USERNAME}/{repo_a}": None, f"{RAYONLABS_HF_USERNAME}/{repo_b}": "has adapter_config.json"},
+        db.install(monkeypatch, _stage_pool("if", "r1", [1]) + _stage_pool("maths", "r2", [2]), hub={START: None})
+
+        created = await rounds.create_side_round_task(
+            TOURNAMENT_ID, 2, [HOTKEY_A, HOTKEY_B, self.BOSS], self.CONFIG, start_model_repo=START
         )
 
-        created = await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A, HOTKEY_B], self.CONFIG)
-
         task_id = str(db.next_task_id)
-        assert created.players == {HOTKEY_A: f"{RAYONLABS_HF_USERNAME}/{repo_a}"}
-        assert "not full weights" in created.left_out[HOTKEY_B]
+        assert created.players == {HOTKEY_A: START, HOTKEY_B: START, self.BOSS: START}
+        assert db.writes[0] == ("create_task", "maths", rounds.SIDE_ROUND_HOURS, TrainingStartPoint.OWN_PREVIOUS_ROUND, BUILD_ID)
         starting = [write for write in db.writes if write[0] == "starting_model"]
-        assert starting == [("starting_model", task_id, HOTKEY_A, f"{RAYONLABS_HF_USERNAME}/{repo_a}")]
+        assert starting == [("starting_model", task_id, h, START) for h in (HOTKEY_A, HOTKEY_B, self.BOSS)]
         # The starting model is set before the tournament task row releases prep (and so training).
-        assert db.writes.index(starting[0]) < db.writes.index(("tournament_task", generate_round_id(TOURNAMENT_ID, 2), task_id))
-        assert not [write for write in db.writes if write[0] == "assign" and HOTKEY_B in write]
+        last = ("tournament_task", generate_round_id(TOURNAMENT_ID, 2), task_id)
+        assert all(db.writes.index(write) < db.writes.index(last) for write in starting)
 
-    async def test_a_player_without_a_round_one_repo_is_left_out(self, monkeypatch):
+    @pytest.mark.parametrize("hub,match", [({START: "has adapter_config.json"}, "not full weights"), ({}, "does not exist")])
+    async def test_a_start_model_that_is_not_full_weights_creates_nothing(self, monkeypatch, hub, match):
         db = FakeRoundsDb()
-        r1_task = str(uuid.uuid4())
-        db.round_tasks[generate_round_id(TOURNAMENT_ID, 1)] = [
-            TournamentTask(tournament_id=TOURNAMENT_ID, round_id=generate_round_id(TOURNAMENT_ID, 1), task_id=r1_task)
-        ]
-        repo_a = rounds.side_round_expected_repo_name(TOURNAMENT_ID, r1_task, HOTKEY_A)
-        db.expected_repos = {(r1_task, HOTKEY_A): repo_a, (r1_task, HOTKEY_B): "never-uploaded"}
-        db.install(monkeypatch, _pool(r2=[2]), hub={f"{RAYONLABS_HF_USERNAME}/{repo_a}": None})
+        db.install(monkeypatch, _stage_pool("maths", "r2", [2]), hub=hub)
+        with pytest.raises(rounds.SideRoundError, match=match):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A], self.CONFIG, start_model_repo=START)
+        assert db.writes == []
 
-        created = await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A, HOTKEY_B], self.CONFIG)
+    async def test_a_player_without_a_node_is_left_out(self, monkeypatch):
+        db = FakeRoundsDb()
+        db.install(monkeypatch, _stage_pool("if", "r1", [1]), hub={})
+        created = await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A, "no-node"], self.CONFIG)
+        assert list(created.players) == [HOTKEY_A] and created.left_out == {"no-node": "no node for the hotkey"}
 
-        assert list(created.players) == [HOTKEY_A]
-        assert "does not exist" in created.left_out[HOTKEY_B]
-
-    async def test_a_task_on_another_build_than_the_pool_is_deleted(self, monkeypatch):
+    async def test_a_maths_task_on_another_build_than_the_pool_is_deleted(self, monkeypatch):
         db = FakeRoundsDb()
         db.task_build = BUILD_ID + 1
-        db.install(monkeypatch, _pool(r1=[1]), hub={})
+        db.install(monkeypatch, _stage_pool("maths", "r2", [1]), hub={})
 
         with pytest.raises(rounds.SideRoundError, match="not the pool's"):
-            await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
+            await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A], self.CONFIG)
 
         assert db.writes[-1] == ("delete_task", str(db.next_task_id))
         assert not [write for write in db.writes if write[0] in ("assign", "tournament_task")]
 
-    async def test_a_round_is_not_created_twice_nor_without_its_pool_split(self, monkeypatch):
+    async def test_a_round_is_not_created_twice_nor_without_its_stage_split_nor_in_round_three(self, monkeypatch):
         db = FakeRoundsDb()
-        db.install(monkeypatch, _pool(r2=[1]), hub={})
-        with pytest.raises(rounds.SideRoundError, match="no r1 questions"):
+        db.install(monkeypatch, _stage_pool("maths", "r1", [1]), hub={})  # an r1 split, but of the wrong stage
+        with pytest.raises(rounds.SideRoundError, match="no r1 questions drawn for stage if"):
             await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
+        with pytest.raises(rounds.SideRoundError, match="not 3"):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 3, [HOTKEY_A], self.CONFIG)
 
         round_id = generate_round_id(TOURNAMENT_ID, 2)
         db.round_tasks[round_id] = [TournamentTask(tournament_id=TOURNAMENT_ID, round_id=round_id, task_id=str(uuid.uuid4()))]
@@ -449,5 +462,23 @@ class TestCreateSideRoundTask:
             await rounds.create_side_round_task(TOURNAMENT_ID, 2, [HOTKEY_A], self.CONFIG)
         assert db.writes == []
 
+    async def test_round_hours_are_read_at_call_time(self, monkeypatch):
+        db = FakeRoundsDb()
+        db.install(monkeypatch, _stage_pool("if", "r1", [1]), hub={})
+        monkeypatch.setattr(rounds, "SIDE_ROUND_HOURS", 0.25)  # the test harness's short rounds
+        await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
+        assert db.writes[0][2] == 0.25
+
+    async def test_a_stage_without_a_task_factory_holds_with_a_clear_reason(self, monkeypatch):
+        from validator.tasks.synthetics import scheduler
+
+        db = FakeRoundsDb()
+        db.install(monkeypatch, _stage_pool("code", "final", [1]), hub={})
+        monkeypatch.delattr(scheduler, "create_side_stage_task", raising=False)
+        with pytest.raises(rounds.SideRoundError, match="C6"):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 4, [HOTKEY_A], self.CONFIG, hours=4.0)
+        assert db.writes == []
+
     def test_round_tasks_are_grpo_tasks(self):
         assert _grpo_task().task_type == TaskType.GRPOTASK
+        assert rounds.SIDE_ROUND_NUMBERS == (1, 2, 4)

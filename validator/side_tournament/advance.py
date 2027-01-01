@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 import validator.tournament.constants as t_cst
+from validator.side_tournament import stages
 from validator.tournament.models import PairedTestRule
 from validator.tournament.thresholds import compare_paired_losses
 
@@ -25,9 +26,10 @@ ACCURACY_RULE = PairedTestRule(
     confidence=t_cst.BOSS_ROUND_BOOTSTRAP_CONFIDENCE,
     unit="pass_rate",
 )
-# The field kept after each round (D3, WanderingWeights 26 Dec): 8 after round 1, 4 after round 2, 1 winner after round 3
-# (the runner-up is recorded as 2nd).
-ROUND_KEEP: dict[int, int] = {1: 8, 2: 4, 3: 1}
+# The field kept after each cascade round (decisions of 2027-01-01, stages.StageSpec.keep_after): 4 after round 1 (IF), 1
+# after round 2 (maths: the challenger of the final; the runner-up is recorded as 2nd). The boss is not in the cut: it plays
+# every round as an entrant (driver). The final (code) has no cut.
+ROUND_KEEP: dict[int, int] = {item.round_number: item.keep_after for item in stages.CASCADE if item.keep_after is not None}
 # The chance of a wrong cut, over every look of one round (looks: see look_confidence).
 CUT_FAMILY_ERROR = 1.0 - ACCURACY_RULE.confidence
 
@@ -134,7 +136,7 @@ def cut_round(vectors: dict[str, list[float]], keep: int, confidence: float, las
     return result(0, "undecided", lower_bound, tested=True)
 
 
-class FinalVerdict(BaseModel):
+class FinalVerdict(BaseModel):  # also each round's head-to-head against the boss (driver.boss_head_to_heads)
     passed: bool
     mean_gap: float  # challenger - boss
     lower_bound: float

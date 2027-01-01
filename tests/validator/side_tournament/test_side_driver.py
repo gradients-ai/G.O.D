@@ -1,4 +1,5 @@
-"""The side tournament driver: each stage transition, idempotency, restart, holds and drops, and the off switch.
+"""The side tournament cascade driver: each stage transition, the relay, the boss in every round, idempotency, restart,
+holds and drops, and the off switch.
 
 The database is an in-memory world patched in for the sql helpers; the stage modules that need the network, a GPU or the
 bucket are replaced by fakes that write to the same world. Every step builds its state from the world, as after a restart.
@@ -19,6 +20,7 @@ import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 from core.models.tournament_models import TournamentType
+from validator.side_tournament import advance
 from validator.side_tournament import copy_stage
 from validator.side_tournament import driver
 from validator.side_tournament import enrol
@@ -27,6 +29,7 @@ from validator.side_tournament import pool
 from validator.side_tournament import reveal
 from validator.side_tournament import review
 from validator.side_tournament import rounds
+from validator.side_tournament import stages
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import generate_round_id
 
@@ -36,28 +39,54 @@ CREATED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 DEADLINE = driver.enrol_deadline(CREATED)
 AFTER = DEADLINE + timedelta(minutes=1)
 A, B, C = "hotkey-a", "hotkey-b", "hotkey-c"
-N_QUESTIONS = 5200
+BOSS = driver.BOSS_HOTKEY
+STAGES = ("if", "maths", "code")
+PREFIX = {"if": "i", "maths": "q", "code": "c"}
+N_QUESTIONS = 2600  # per stage: more than the largest stage pool (2,000)
+FINAL = stages.SIDE_FINAL_ROUND_NUMBER
 
 
 def rid(n):
     return generate_round_id(TID, n)
 
 
-QUESTIONS = [
-    pool.Candidate(id=f"q{i}", prompt=f"What is {i} plus {i * 7} in the sum of things number {i}?", answer=str(i * 8))
-    for i in range(N_QUESTIONS)
-]
+def _questions(stage):
+    p = PREFIX[stage]
+    return [
+        pool.Candidate(
+            id=f"{p}{i}", prompt=f"{stage} item {i}: what is {i} plus {i * 7} in the sum of things number {i}?", answer=str(i * 8)
+        )
+        for i in range(N_QUESTIONS)
+    ]
+
+
+QUESTIONS = {stage: _questions(stage) for stage in STAGES}
+
+
+def _good_answers(stage, step=3):
+    p = PREFIX[stage]
+    return [
+        {"id": f"{p}{i}", "completion": f"The answer for item {i} is derived by plain steps"} for i in range(0, N_QUESTIONS, step)
+    ]
+
+
+def _long(stage, tag, step=3):
+    """Answers of 25 words each, unique to the tag, so two miners with the same tag are exact copies."""
+    p = PREFIX[stage]
+    return [{"id": f"{p}{i}", "completion": " ".join(f"{tag}{i}x{k}" for k in range(25))} for i in range(0, N_QUESTIONS, step)]
 
 
 class World:
     def __init__(self):
         self.status = TournamentStatus.ACTIVE
         self.submissions: dict[str, dict] = {}
+        self.files: dict[tuple[str, str], dict] = {}  # (hotkey, stage) -> side_submission_answers row
         self.pool: list[dict] = []
-        self.pool_drawn_at = None
+        self.pool_drawn_at: dict[str, datetime] = {}
         self.objects: dict[str, bytes] = {}
         self.tasks: dict[str, str] = {}  # round id -> task id
         self.players: dict[str, list[str]] = {}  # task id -> hotkeys
+        self.starts: dict[int, str | None] = {}  # round -> start model the task was created with
         self.training: dict[str, dict[str, str]] = {}
         self.evaluations: dict[str, list[dict]] = {}
         self.evals: dict[int, list[dict]] = {}
@@ -65,47 +94,56 @@ class World:
         self.vectors: dict[int, dict[str, list[float]]] = {}
         self.answers_urls: dict[tuple[str, str], str] = {}
         self.round_status: dict[str, str] = {}
+        self.results: dict[int, dict] = {}
         self.calls: list[str] = []
-        self.reveal_blocked: set[str] = set()
+        self.reveal_blocked: set[tuple[str, str]] = set()
         self.unreadable: set[str] = set()
         self.review_status: dict[str, str] = {}
-        self.final_calls: list[tuple[str, list[str]]] = []
+        self.final_calls: list[dict] = []
         self.final_done = False
+        self.boss_entered = 0
+        self.boss_missing = False
         self.embed_available = True
-        self.embed_flags: dict[str, list[str]] = {}
-        self.rollouts: dict[str, list[str]] = {}  # public rollouts per question id
+        self.embed_flags: dict[tuple[str, str], list[str]] = {}
+        self.rollouts: dict[str, list[str]] = {}
         self.rollouts_fail = False
-        self.eval_sets: dict[int, list[list[str]]] = {}  # eval key -> plan (extensions only here)
-        self.ext_scores = None  # (hotkey, n questions) -> an extension vector
+        self.eval_sets: dict[int, list[list[str]]] = {}
+        self.ext_scores = None
+        self.rejected_repos: dict[str, str] = {}
+        self.source_broken: set[str] = set()
 
-    def add(self, hotkey, answers):
-        raw = json.dumps(answers).encode()
+    def add(self, hotkey, answers=None, stages_=STAGES):
         self.submissions[hotkey] = dict(
-            tournament_id=TID, hotkey=hotkey, repo="r", commit_hash="c" * 40, answers_sha256="0" * 64, answers_url="https://x/a.json",
-            committed_at=CREATED, answers_object_key=None, revealed_at=None, rejected_at=None, rejected_reason=None,
-            rows_submitted=None, rows_dropped_pool=None, rows_dropped_scan=None, rows_dropped_clean=None,
-            code_review=None, code_review_reason=None, cleaned_at=None, scanned_at=None,
-            copy_checked_at=None, copy_check=None,
+            tournament_id=TID, hotkey=hotkey, repo="r", commit_hash="c" * 40, answers_sha256=None, committed_at=CREATED,
+            rejected_at=None, rejected_reason=None, code_review=None, code_review_reason=None,
         )  # fmt: skip
-        self.objects[f"pending/{hotkey}"] = raw
+        for stage in stages_:
+            rows = (answers or {}).get(stage, _good_answers(stage))
+            self.files[(hotkey, stage)] = dict(
+                tournament_id=TID, hotkey=hotkey, stage=stage, answers_sha256="0" * 64, answers_url="https://x/a.json",
+                committed_at=CREATED, answers_object_key=None, revealed_at=None, rows_submitted=None,
+                rows_dropped_pool=None, rows_dropped_clean=None, rows_dropped_scan=None, cleaned_at=None, scanned_at=None,
+                copy_checked_at=None, copy_check=None, rejected_reason=None, rejected_at=None,
+            )  # fmt: skip
+            self.objects[f"pending/{stage}/{hotkey}"] = json.dumps(rows).encode()
+
+    def task_of(self, n):
+        return self.tasks[rid(n)]
 
     def settle_round(self, n, vectors):
-        task_id = self.tasks[rid(n)] if rid(n) in self.tasks else None
-        assert task_id
+        task_id = self.task_of(n)
         self.training[task_id] = {h: "success" for h in self.players[task_id]}
         self.evaluations[task_id] = [{"hotkey": h, "evaluation_status": "success"} for h in self.players[task_id]]
         self.vectors[n] = vectors
 
-
-def _good_answers():
-    return [{"id": f"q{i}", "completion": f"The answer for item {i} is derived by plain steps"} for i in range(0, N_QUESTIONS, 3)]
+    def created(self, n):
+        return next(c for c in self.calls if c.startswith(f"create:{n}:")).split(":")[2].split(",")
 
 
 @pytest.fixture
 def world(monkeypatch):
     w = World()
-    now_holder = SimpleNamespace(now=AFTER)
-    w.clock = now_holder
+    w.clock = SimpleNamespace(now=AFTER)
     config = SimpleNamespace(psql_db=object(), discord_url=None, keypair=None)
     w.config = config
 
@@ -137,38 +175,99 @@ def world(monkeypatch):
     async def eval_rows(task_id, db):
         return w.evaluations.get(str(task_id), [])
 
-    async def set_answers_url(task_id, hotkey, url, db):
-        w.answers_urls[(task_id, hotkey)] = url
+    async def expected_repo(task_uuid, hotkey, db):
+        return f"out-{task_uuid}-{hotkey}"
 
     async def get_subs(tid, db):
         return [dict(s) for s in w.submissions.values()]
 
-    async def get_pool(tid, db, split=None):
-        return [dict(r) for r in w.pool if split is None or r["split"] == split]
+    async def get_files(tid, db, stage=None, hotkey=None):
+        return [
+            dict(row)
+            for (h, s), row in sorted(w.files.items())
+            if (stage is None or s == stage) and (hotkey is None or h == hotkey)
+        ]
 
-    async def drawn_at(tid, db):
-        return w.pool_drawn_at
+    def file_update(hotkey, stage, **values):
+        w.files[(hotkey, stage)].update(values)
+        return True
 
-    async def insert_pool(tid, seed, build_id, rows, db):
-        w.pool = [dict(question_id=q, split=s, build_id=build_id, seed=seed) for q, s in rows]
-        w.pool_drawn_at = w.clock.now
+    async def reject_file(tid, hotkey, stage, reason, db):
+        return file_update(hotkey, stage, rejected_at=w.clock.now, rejected_reason=reason)
 
-    async def reject(tid, hotkey, reason, db):
-        w.submissions[hotkey].update(rejected_at=w.clock.now, rejected_reason=reason)
+    async def mark_cleaned(tid, hotkey, stage, dropped_pool, dropped_clean, db, rows_scored=None, mean_row_score=None):
+        return file_update(
+            hotkey, stage, cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean
+        )
 
-    async def mark_cleaned(tid, hotkey, dropped_pool, dropped_clean, db):
-        w.submissions[hotkey].update(cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean)
+    async def mark_scanned(tid, hotkey, stage, dropped_scan, db):
+        return file_update(hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan)
 
-    async def mark_scanned(tid, hotkey, dropped_scan, db):
-        w.submissions[hotkey].update(scanned_at=w.clock.now, rows_dropped_scan=dropped_scan)
-
-    async def record_copy_check(tid, results, holds, db):
-        w.calls.append("copy_check")
+    async def record_copy_check(tid, stage, results, holds, db):
+        w.calls.append(f"copy_check:{stage}")
         for hotkey, result in results.items():
-            w.submissions[hotkey].update(copy_checked_at=w.clock.now, copy_check=result)
+            file_update(hotkey, stage, copy_checked_at=w.clock.now, copy_check=result)
         for hotkey, reason in holds.items():
             if w.submissions[hotkey]["code_review"] == "clean":  # the same condition as the real UPDATE
-                w.submissions[hotkey].update(code_review="needs_review", code_review_reason=reason)
+                w.submissions[hotkey].update(code_review="needs_review", code_review_reason=f"{stage}: {reason}")
+
+    async def get_pool(tid, db, split=None, stage=None):
+        return [dict(r) for r in w.pool if (split is None or r["split"] == split) and (stage is None or r["stage"] == stage)]
+
+    async def drawn_at(tid, db, stage=None):
+        times = [t for s, t in w.pool_drawn_at.items() if stage is None or s == stage]
+        return min(times) if times else None
+
+    async def insert_pool(tid, seed, build_id, rows, db, stage="maths", source_ref=None):
+        w.calls.append(f"insert_pool:{stage}")
+        w.pool += [
+            dict(question_id=q, split=s, build_id=build_id, seed=seed, stage=stage, source_ref=source_ref) for q, s in rows
+        ]
+        w.pool_drawn_at.setdefault(stage, w.clock.now)
+
+    async def previous_champion(tid, db):
+        return None
+
+    async def start_round(tid, n, stage, repo, db, start_model_revision=None):
+        w.results.setdefault(
+            n,
+            dict(tournament_id=TID, round_number=n, stage=stage, start_model_repo=repo, start_model_revision=start_model_revision,
+                 published_at=None, carried_forward=False, winner_hotkey=None, winner_repo=None, winner_revision=None,
+                 winner_is_boss=False, advanced_hotkeys=None, gates=None, gates_passed=None, candidates_tried=None,
+                 boss_head_to_heads=None),
+        )  # fmt: skip
+        return dict(w.results[n])
+
+    async def get_result(tid, n, db):
+        return dict(w.results[n]) if n in w.results else None
+
+    async def get_results(tid, db):
+        return [dict(w.results[n]) for n in sorted(w.results)]
+
+    async def publish(
+        tid,
+        n,
+        db,
+        winner_hotkey,
+        winner_repo,
+        winner_revision=None,
+        winner_is_boss=False,
+        advanced_hotkeys=None,
+        gates=None,
+        gates_passed=None,
+        candidates_tried=None,
+        boss_head_to_heads=None,
+    ):
+        carried = side_sql._round_outcome(winner_hotkey, winner_repo, winner_is_boss)
+        row = w.results.get(n)
+        if row is None or row["published_at"] is not None:
+            return False
+        w.calls.append(f"publish:{n}")
+        row.update(winner_hotkey=winner_hotkey, winner_repo=winner_repo, winner_revision=winner_revision,
+                   winner_is_boss=winner_is_boss, carried_forward=carried, advanced_hotkeys=advanced_hotkeys, gates=gates,
+                   gates_passed=gates_passed, candidates_tried=candidates_tried, boss_head_to_heads=boss_head_to_heads,
+                   published_at=w.clock.now)  # fmt: skip
+        return True
 
     async def fake_rollout_chunks(config, build_id, ids):
         w.calls.append(f"rollouts:{build_id}")
@@ -198,15 +297,21 @@ def world(monkeypatch):
         (tournament_sql, "update_round_status", update_round_status),
         (tournament_sql, "get_training_status_for_task", training_status),
         (task_sql, "get_task_evaluation_rows", eval_rows),
-        (task_sql, "set_answers_url", set_answers_url),
+        (task_sql, "get_expected_repo_name", expected_repo),
         (side_sql, "get_side_submissions", get_subs),
+        (side_sql, "get_side_submission_answers", get_files),
+        (side_sql, "mark_side_answers_rejected", reject_file),
+        (side_sql, "mark_side_answers_cleaned", mark_cleaned),
+        (side_sql, "mark_side_answers_scanned", mark_scanned),
+        (copy_stage, "record_side_answers_copy_check", record_copy_check),
         (side_sql, "get_side_pool", get_pool),
         (side_sql, "get_side_pool_drawn_at", drawn_at),
         (side_sql, "insert_side_pool", insert_pool),
-        (side_sql, "mark_side_submission_rejected", reject),
-        (side_sql, "mark_side_submission_cleaned", mark_cleaned),
-        (side_sql, "mark_side_submission_scanned", mark_scanned),
-        (copy_stage, "record_side_copy_check", record_copy_check),
+        (side_sql, "get_previous_side_champion", previous_champion),
+        (side_sql, "start_side_round", start_round),
+        (side_sql, "get_side_round_result", get_result),
+        (side_sql, "get_side_round_results", get_results),
+        (side_sql, "publish_side_round_result", publish),
         (driver, "load_rollout_chunks", fake_rollout_chunks),
         (side_sql, "get_side_evals", get_side_evals),
         (side_sql, "get_side_round_evaluated_at", evaluated_at),
@@ -218,20 +323,22 @@ def world(monkeypatch):
     async def fake_enrol(tid, config, db, deadline, now=None):
         w.calls.append("enrol")
 
-    async def fake_reveal(tid, db, deadline, now=None):
-        w.calls.append("reveal")
-        for hotkey, s in w.submissions.items():
-            if s["revealed_at"] or s["rejected_at"] or hotkey in w.reveal_blocked:
-                continue
-            raw = w.objects[f"pending/{hotkey}"]
-            key = reveal.raw_object_key(tid, hotkey)
-            w.objects[key] = raw
-            s.update(revealed_at=w.clock.now, answers_object_key=key, rows_submitted=len(json.loads(raw)))
+    async def fake_reveal(tid, row, db):
+        hotkey, stage = row["hotkey"], row["stage"]
+        w.calls.append(f"reveal:{stage}:{hotkey}")
+        if (hotkey, stage) in w.reveal_blocked:
+            return "retry"
+        raw = w.objects[f"pending/{stage}/{hotkey}"]
+        key = reveal.raw_object_key(tid, hotkey, stage)
+        w.objects[key] = raw
+        file_update(hotkey, stage, revealed_at=w.clock.now, answers_object_key=key, rows_submitted=len(json.loads(raw)))
+        return "revealed"
 
-    async def fake_upload(tid, hotkey, cleaned, db):
-        w.calls.append(f"upload:{hotkey}")
-        w.objects[reveal.cleaned_object_key(tid, hotkey)] = json.dumps(cleaned).encode()
-        return 0
+    async def fake_upload(tid, hotkey, stage, cleaned):
+        w.calls.append(f"upload:{stage}:{hotkey}")
+        key = reveal.cleaned_object_key(tid, hotkey, stage)
+        w.objects[key] = json.dumps(cleaned).encode()
+        return key
 
     async def fake_review(tid, db, discord_url=None, reviewer=None):
         w.calls.append("review")
@@ -240,28 +347,42 @@ def world(monkeypatch):
                 continue
             s["code_review"] = w.review_status.get(hotkey, "clean")
 
-    async def fake_load(config, build_id=None):
-        w.calls.append("load_pool_source")
-        return driver.PoolSource(build_id=7, candidates=QUESTIONS, train_ids={c.id for c in QUESTIONS})
+    async def fake_source(config, stage, build_id=None):
+        stage = stages.as_stage(stage).value
+        w.calls.append(f"source:{stage}")
+        if stage in w.source_broken:
+            raise NotImplementedError(f"{stage} loader not built")
+        ids = {c.id for c in QUESTIONS[stage]}
+        return driver.PoolSource(
+            build_id=7 if stage == "maths" else None,
+            candidates=QUESTIONS[stage],
+            train_ids=ids,
+            source_ref=None if stage == "maths" else f"side/datasets/{stage}/v1",
+        )
 
     async def fake_read(key):
-        if key in w.unreadable or any(h in key and h in w.unreadable for h in w.submissions):
+        if any(h in key for h in w.unreadable):
             raise OSError("bucket down")
         return w.objects[key]
 
-    async def fake_embed(tid, hotkey, rows, pool_questions, db=None):
+    async def fake_embed(tid, hotkey, rows, pool_questions, db=None, stage=None):
         if not w.embed_available:
             raise driver.EmbeddingScanUnavailable("no gpu")
-        return w.embed_flags.get(hotkey, [])
+        return w.embed_flags.get((hotkey, stage), [])
 
-    async def fake_create(tid, n, hotkeys, config):
+    async def fake_create(tid, n, hotkeys, config, start_model_repo=None, hours=None, answers_urls=None):
         w.calls.append(f"create:{n}:{','.join(hotkeys)}")
         round_id = generate_round_id(tid, n)
         task_id = str(uuid.UUID(int=n))
         w.tasks[round_id] = task_id
         w.players[task_id] = list(hotkeys)
+        w.starts[n] = start_model_repo
         w.training[task_id] = {h: "training" for h in hotkeys}
-        return rounds.SideRoundTask(round_id=round_id, task=SimpleNamespace(task_id=task_id), players={h: None for h in hotkeys})
+        for hotkey, url in (answers_urls or {}).items():
+            w.answers_urls[(task_id, hotkey)] = url
+        return rounds.SideRoundTask(
+            round_id=round_id, task=SimpleNamespace(task_id=task_id), players={h: start_model_repo for h in hotkeys}
+        )
 
     async def fake_collect(tid, n, db):
         w.calls.append(f"collect:{n}")
@@ -271,27 +392,42 @@ def world(monkeypatch):
     async def fake_vectors(tid, n, db):
         return w.vectors.get(n, {})
 
-    async def fake_final(tid, finalists, config):
-        w.final_calls.append((tid, list(finalists)))
+    async def fake_final(tid, finalists, config, start_model_repo=None, answers_urls=None):
+        w.final_calls.append(dict(finalists=list(finalists), start=start_model_repo, answers_urls=dict(answers_urls or {})))
         return w.final_done
 
-    monkeypatch.setattr(enrol, "enrol_side_tournament", fake_enrol)
-    monkeypatch.setattr(reveal, "reveal_side_tournament", fake_reveal)
-    monkeypatch.setattr(reveal, "upload_cleaned_answers", fake_upload)
-    monkeypatch.setattr(review, "review_side_submissions", fake_review)
-    monkeypatch.setattr(driver, "load_pool_source", fake_load)
+    async def fake_ensure_boss(tid, previous, config):
+        if w.boss_missing:
+            raise RuntimeError("no text champion script")
+        w.boss_entered += 1
+
+    async def fake_check(repo):
+        w.calls.append(f"check:{repo}")
+        if repo in w.rejected_repos:
+            return None, w.rejected_repos[repo]
+        return f"sha-{repo[-8:]}", None
 
     async def fake_pin(config, build_id):
         w.calls.append(f"pin:{build_id}")
 
+    monkeypatch.setattr(enrol, "enrol_side_tournament", fake_enrol)
+    monkeypatch.setattr(reveal, "reveal_stage_answers", fake_reveal)
+    monkeypatch.setattr(reveal, "upload_stage_answers", fake_upload)
+    monkeypatch.setattr(review, "review_side_submissions", fake_review)
+    monkeypatch.setattr(driver, "load_stage_source", fake_source)
     monkeypatch.setattr(driver, "pin_build", fake_pin)
     monkeypatch.setattr(driver, "read_object", fake_read)
     monkeypatch.setattr(driver, "run_embedding_scan_job", fake_embed)
+    monkeypatch.setattr(driver, "check_winner_model", fake_check)
     monkeypatch.setattr(rounds, "create_side_round_task", fake_create)
     monkeypatch.setattr(evals, "collect_round_evals", fake_collect)
     monkeypatch.setattr(evals, "get_round_vectors", fake_vectors)
     monkeypatch.setattr(driver, "async_minio_client", SimpleNamespace(get_public_url=lambda bucket, key: f"https://s3/{key}"))
-    monkeypatch.setitem(sys.modules, "validator.side_tournament.final", SimpleNamespace(run_final_step=fake_final))
+    fake_final_module = SimpleNamespace(run_final_step=fake_final, ensure_boss_participant=fake_ensure_boss, BOSS_HOTKEY=BOSS)
+    monkeypatch.setitem(sys.modules, "validator.side_tournament.final", fake_final_module)
+    import validator.side_tournament as side_pkg
+
+    monkeypatch.setattr(side_pkg, "final", fake_final_module, raising=False)
     return w
 
 
@@ -299,18 +435,23 @@ async def step(w, now=None):
     return await driver.run_side_tournament_step(TID, w.config, now or w.clock.now)
 
 
-async def run_until_stable(w, limit=30):
-    stages = []
-    for _ in range(limit):
-        stage = await step(w)
-        stages.append(stage)
-        if len(stages) > 1 and stages[-1] == stages[-2]:
-            break
-    return stages
+def repo(n, hotkey):
+    return f"{driver.RAYONLABS_HF_USERNAME}/out-{uuid.UUID(int=n)}-{hotkey}"
 
 
-def vec(*values):
-    return list(values)
+async def _to_round_one(world):
+    assert await step(world) == "pool"
+    return await step(world)
+
+
+async def _publish_round_one(world, vectors):
+    """From a created round 1 to its published result."""
+    world.settle_round(1, vectors)
+    assert await step(world) == "r1-evals"
+    assert await step(world) == "r1-published"
+
+
+# --- Enrol, reveal, pools -------------------------------------------------------------------------------------------------
 
 
 async def test_pending_tournament_is_activated_and_enrols_before_the_deadline(world):
@@ -319,31 +460,41 @@ async def test_pending_tournament_is_activated_and_enrols_before_the_deadline(wo
     assert world.calls == ["activate", "enrol"]
     assert world.status == TournamentStatus.ACTIVE
     assert await step(world, DEADLINE - timedelta(minutes=5)) == "enrol"
-    assert world.calls.count("reveal") == 0 and not world.pool
+    assert not any(c.startswith("reveal") for c in world.calls) and not world.pool
 
 
-async def test_reveal_after_the_deadline_and_pool_only_after_the_last_reveal(world):
-    world.add(A, _good_answers())
-    world.add(B, _good_answers())
-    world.reveal_blocked = {B}
+async def test_every_stage_file_is_revealed_before_any_pool_is_drawn(world):
+    world.add(A)
+    world.add(B)
+    world.reveal_blocked = {(B, "code")}
     assert await step(world) == "reveal"
-    assert world.submissions[A]["revealed_at"] and not world.submissions[B]["revealed_at"]
-    assert not world.pool and "load_pool_source" not in world.calls
+    assert world.files[(A, "code")]["revealed_at"] and world.files[(B, "if")]["revealed_at"]
+    assert not world.files[(B, "code")]["revealed_at"]
+    assert not world.pool and not any(c.startswith("source:") for c in world.calls)
     world.reveal_blocked = set()
     assert await step(world) == "pool"
-    assert {r["split"] for r in world.pool} == set(pool.POOL_SPLITS) and len(world.pool) == pool.POOL_SIZE
-    assert {r["build_id"] for r in world.pool} == {7}
+    for stage in STAGES:
+        rows = [r for r in world.pool if r["stage"] == stage]
+        sizes = stages.stage_split_sizes(stage)
+        assert len(rows) == sum(sizes.values()) and {r["split"] for r in rows} == set(sizes)
+        assert all(r["question_id"].startswith(PREFIX[stage]) for r in rows)
+    assert len({r["seed"] for r in world.pool}) == 3  # one seed per stage
+    assert {r["build_id"] for r in world.pool if r["stage"] == "maths"} == {7} and "pin:7" in world.calls
+    assert {r["source_ref"] for r in world.pool if r["stage"] == "code"} == {"side/datasets/code/v1"}
 
 
-async def test_unrevealed_entrant_is_rejected_after_the_grace_and_the_others_go_on(world):
-    world.add(A, _good_answers())
-    world.add(B, _good_answers())
-    world.reveal_blocked = {B}
-    late = DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=1)
-    world.clock.now = late
+async def test_an_unrevealed_stage_file_is_rejected_after_the_grace_and_its_entrant_plays_without_it(world):
+    world.add(A)
+    world.add(B)
+    world.reveal_blocked = {(B, "if")}
+    world.clock.now = DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=1)
     assert await step(world) == "pool"
-    assert world.submissions[B]["rejected_at"] and "not revealed" in world.submissions[B]["rejected_reason"]
-    assert world.submissions[A]["revealed_at"]
+    assert world.files[(B, "if")]["rejected_at"] and "not revealed" in world.files[(B, "if")]["rejected_reason"]
+    assert not world.submissions[B]["rejected_at"]
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B, BOSS}
+    task = world.task_of(1)
+    assert (task, A) in world.answers_urls and (task, B) not in world.answers_urls
 
 
 async def test_no_entrant_completes_the_tournament(world):
@@ -351,268 +502,508 @@ async def test_no_entrant_completes_the_tournament(world):
     assert world.status == TournamentStatus.COMPLETED
 
 
-async def test_pool_is_drawn_once(world):
-    world.add(A, _good_answers())
+async def test_pools_are_drawn_once_and_a_stage_without_its_loader_holds_them_all(world):
+    world.add(A)
+    world.source_broken = {"code"}
+    assert await step(world) == "pool-hold"
+    assert not world.pool  # no stage is stored while another cannot be drawn
+    world.source_broken = set()
     assert await step(world) == "pool"
     first = [dict(r) for r in world.pool]
     await step(world)
-    assert world.pool == first
-    assert world.calls.count("load_pool_source") >= 1
-    assert any(c.startswith("pin:") for c in world.calls)
+    await step(world)
+    assert world.pool == first and sum(c.startswith("insert_pool:") for c in world.calls) == 3
 
 
-async def test_clean_records_drops_and_stores_cleaned_answers(world):
-    answers = _good_answers() + [
-        {"id": "q0", "completion": "second solution"},  # second row of an id: kept
-        {"id": "nope", "completion": "unknown id"},
-        {"id": "q1", "completion": "A" * 300},  # blob (q1 may also be in the pool)
-        {"bad": "row"},
-    ]
+# --- Clean, scan, review, copy check, roster -------------------------------------------------------------------------------
+
+
+async def test_clean_drops_each_stage_pool_from_that_stage_file_only(world):
+    answers = {
+        "if": _good_answers("if") + [{"id": "nope", "completion": "unknown id"}, {"bad": "row"}],
+        "maths": _good_answers("maths") + [{"id": "i1", "completion": "an IF id in the maths file is unknown there"}],
+    }
     world.add(A, answers)
-    await step(world)  # pool
-    await step(world)  # clean + scan + review + round 1
-    s = world.submissions[A]
-    assert s["cleaned_at"] and s["scanned_at"]
-    pool_ids = {r["question_id"] for r in world.pool}
-    in_pool = sum(1 for a in answers if isinstance(a.get("id"), str) and a["id"] in pool_ids)
-    assert s["rows_dropped_pool"] == in_pool and s["rows_dropped_pool"] > 0
-    assert s["rows_dropped_clean"] >= 2
-    cleaned = json.loads(world.objects[reveal.cleaned_object_key(TID, A)])
-    assert cleaned and all(row["id"] not in pool_ids for row in cleaned)
-    if "q0" not in pool_ids:
-        assert [row["completion"] for row in cleaned if row["id"] == "q0"][-1] == "second solution"
+    assert await _to_round_one(world) == "r1-created"
+    for stage in STAGES:
+        row = world.files[(A, stage)]
+        assert row["cleaned_at"] and row["scanned_at"]
+        pool_ids = {r["question_id"] for r in world.pool if r["stage"] == stage}
+        cleaned = json.loads(world.objects[reveal.cleaned_object_key(TID, A, stage)])
+        assert cleaned and all(r["id"] not in pool_ids for r in cleaned)
+        assert row["rows_dropped_pool"] == sum(1 for r in _good_answers(stage) if r["id"] in pool_ids) > 0
+    assert world.files[(A, "if")]["rows_dropped_clean"] >= 2 and world.files[(A, "maths")]["rows_dropped_clean"] >= 1
 
 
-async def test_scan_drops_smuggled_rows_and_records_the_count(world):
-    world.add(A, _good_answers())
-    await step(world)
-    # smuggle: a completion that repeats a pool question verbatim, plus an embedding-flagged row
-    pool_ids = sorted(r["question_id"] for r in world.pool)
-    kept_ids = [c.id for c in QUESTIONS if c.id not in set(pool_ids)]
-    smuggled = next(c for c in QUESTIONS if c.id == pool_ids[0])
-    world.objects["pending/x"] = b""
+async def test_scan_drops_smuggled_rows_of_a_stage_file(world):
+    world.add(A)
+    assert await step(world) == "pool"
+    pool_ids = sorted(r["question_id"] for r in world.pool if r["stage"] == "maths")
+    kept = [c.id for c in QUESTIONS["maths"] if c.id not in set(pool_ids)]
+    smuggled = next(c for c in QUESTIONS["maths"] if c.id == pool_ids[0])
     answers = [
-        {"id": kept_ids[0], "completion": f"Here you go: {smuggled.prompt} and then {smuggled.prompt}"},
-        {"id": kept_ids[1], "completion": "ok fine"},
-        {"id": kept_ids[2], "completion": "para"},
-        {"id": kept_ids[0], "completion": "an honest second row of the smuggled id"},
+        {"id": kept[0], "completion": f"Here you go: {smuggled.prompt} and then {smuggled.prompt}"},
+        {"id": kept[1], "completion": "ok fine"},
+        {"id": kept[2], "completion": "para"},
+        {"id": kept[0], "completion": "an honest second row of the smuggled id"},
     ]
-    raw = json.dumps(answers).encode()
-    world.objects[reveal.raw_object_key(TID, A)] = raw
-    world.embed_flags[A] = ["2"]  # the embedding job sees row positions, not question ids
-    await step(world)
-    s = world.submissions[A]
-    assert s["rows_dropped_scan"] == 2
-    final = json.loads(world.objects[reveal.cleaned_object_key(TID, A)])
-    assert [r["id"] for r in final] == [kept_ids[1], kept_ids[0]]  # one smuggled row never drops the id's other rows
-    assert final[1]["completion"] == "an honest second row of the smuggled id"
+    world.objects[reveal.raw_object_key(TID, A, "maths")] = json.dumps(answers).encode()
+    world.embed_flags[(A, "maths")] = ["2"]  # row positions, not question ids
+    assert await step(world) == "r1-created"
+    assert world.files[(A, "maths")]["rows_dropped_scan"] == 2 and world.files[(A, "if")]["rows_dropped_scan"] == 0
+    final = json.loads(world.objects[reveal.cleaned_object_key(TID, A, "maths")])
+    assert [r["id"] for r in final] == [kept[1], kept[0]]
 
 
-async def test_embedding_scan_unavailable_fails_closed_then_miner_is_dropped_after_the_grace(world):
-    world.add(A, _good_answers())
-    world.add(B, _good_answers())
+async def test_roster_waits_for_every_stage_file_then_drops_only_the_unchecked_files(world):
+    world.add(A)
+    world.add(B)
+    assert await step(world) == "pool"
     world.embed_available = False
-    await step(world)  # pool
-    assert await step(world) == "prepare"
-    assert not world.submissions[A]["scanned_at"] and world.submissions[A]["cleaned_at"]
+    assert await step(world) == "prepare"  # nobody can be scanned: round 1 waits, nobody plays unchecked
+    assert world.files[(A, "if")]["cleaned_at"] and not world.files[(A, "if")]["scanned_at"]
+    assert not any(c.startswith("create:") for c in world.calls) and "review" not in world.calls
     world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
-    assert await step(world) == "empty"  # nobody was scanned: nobody plays
-    assert world.submissions[A]["rejected_at"]
+    assert await step(world) == "r1-created"  # fail closed: the files are rejected, the entrants play without answers
+    assert all(row["rejected_at"] for row in world.files.values())
+    assert set(world.created(1)) == {A, B, BOSS} and not world.answers_urls
 
 
-async def test_a_miner_failing_clean_drops_out_without_blocking_the_others(world):
-    world.add(A, _good_answers())
-    world.add(B, _good_answers())
-    await step(world)  # pool
+async def test_round_one_is_not_created_while_one_entrants_file_is_unread(world):
+    world.add(A)
+    world.add(B)
+    assert await step(world) == "pool"
     world.unreadable = {B}
-    assert await step(world) == "prepare"  # B cannot be read yet: the others are scanned, round 1 waits for the grace
-    assert world.submissions[A]["scanned_at"] and not world.submissions[B]["cleaned_at"]
-    world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
-    assert await step(world) == "round1-created"
-    assert world.submissions[B]["rejected_at"]
-    assert world.calls[-2].startswith(f"create:1:{A}") or f"create:1:{A}" in world.calls
+    assert await step(world) == "prepare"
+    assert world.files[(A, "code")]["scanned_at"] and not world.files[(B, "if")]["cleaned_at"]
+    world.unreadable = set()
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B, BOSS}
+    assert world.calls.count(f"upload:if:{A}") == 1  # A was not cleaned a second time
 
 
-async def test_needs_review_holds_that_miner_only(world):
+async def test_needs_review_holds_that_miner_only_and_an_excluded_one_is_out(world):
     for h in (A, B, C):
-        world.add(h, _good_answers())
-    world.review_status = {B: "needs_review"}
-    await step(world)  # pool
-    assert await step(world) == "round1-created"
-    create = next(c for c in world.calls if c.startswith("create:1"))
-    assert set(create.split(":")[2].split(",")) == {A, C}
-    assert world.submissions[B]["code_review"] == "needs_review"
+        world.add(h)
+    world.review_status = {B: "needs_review", C: "accepted"}
+    assert await _to_round_one(world) == "r1-created"
+    assert set(world.created(1)) == {A, BOSS}
+    assert world.calls.count("review") == 1
 
 
 async def test_review_hold_window_delays_round_one(world, monkeypatch):
     monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 4.0)
     for h in (A, B):
-        world.add(h, _good_answers())
+        world.add(h)
     world.review_status = {B: "needs_review"}
-    await step(world)
+    assert await step(world) == "pool"
     assert await step(world) == "prepare"
     world.submissions[B]["code_review"] = "rejected"  # the operator skipped the flag
-    assert await step(world) == "round1-created"
-    assert {A, B} == set(next(c for c in world.calls if c.startswith("create:1")).split(":")[2].split(","))
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B, BOSS}
 
 
-async def test_excluded_miner_is_out_and_does_not_hold_the_others(world):
-    for h in (A, B):
-        world.add(h, _good_answers())
-    world.review_status = {B: "accepted"}
-    await step(world)
-    assert await step(world) == "round1-created"
-    assert f"create:1:{A}" in world.calls
+async def test_copied_pair_in_one_stage_holds_the_later_miner_only(world):
+    world.add(A, {"if": _long("if", "same")})
+    world.add(B, {"if": _long("if", "same")})
+    world.add(C, {"if": _long("if", "own")})
+    world.submissions[B]["committed_at"] = CREATED + timedelta(minutes=5)
+    world.submissions[C]["committed_at"] = CREATED + timedelta(minutes=9)
+    assert await _to_round_one(world) == "r1-created"
+    assert set(world.created(1)) == {A, C, BOSS}
+    assert world.submissions[B]["code_review"] == "needs_review"
+    assert world.submissions[B]["code_review_reason"].startswith("if: copy check: 100% near-copies of hotkey-")
+    assert world.files[(B, "if")]["copy_check"]["held"] and world.files[(A, "if")]["copy_check"]["held"] is None
+    assert sorted(c for c in world.calls if c.startswith("copy_check:")) == [
+        "copy_check:code",
+        "copy_check:if",
+        "copy_check:maths",
+    ]
 
 
-async def test_full_run_through_the_rounds_to_the_final_and_idempotent_steps(world):
-    hotkeys = ["h1", "h2", "h3", "h4"]
-    for h in hotkeys:
-        world.add(h, _good_answers())
+async def test_public_rollouts_are_compared_in_the_maths_stage_only(world):
+    world.add(A, {"maths": _long("maths", "own"), "if": _long("if", "pub")})
+    world.add(B, {"maths": _long("maths", "pub")})
+    world.rollouts = {f"q{i}": [" ".join(f"pub{i}x{k}" for k in range(25))] for i in range(0, N_QUESTIONS, 3)}
+    world.rollouts.update({f"i{i}": [" ".join(f"pub{i}x{k}" for k in range(25))] for i in range(0, N_QUESTIONS, 3)})
+    assert await _to_round_one(world) == "r1-created"
+    assert set(world.created(1)) == {A, BOSS}
+    assert "public Affine rollouts" in world.submissions[B]["code_review_reason"]
+    assert [c for c in world.calls if c.startswith("rollouts:")] == ["rollouts:7"]
+
+
+async def test_copy_checks_run_once_across_cycles_and_unreadable_rollouts_hold_round_one(world):
+    world.add(A, {"maths": _long("maths", "a")})
+    world.rollouts_fail = True
     assert await step(world) == "pool"
-    assert await step(world) == "round1-created"
-    assert world.answers_urls[(world.tasks[rid(1)], "h1")].endswith(f"{TID}/h1/cleaned.json")
-    assert world.round_status[rid(1)] == "active"
-    # training still running: repeated steps change nothing
-    assert [await step(world) for _ in range(3)] == ["round1-training"] * 3
-    assert sum(c.startswith("create:1") for c in world.calls) == 1 and "collect:1" not in world.calls
+    assert await step(world) == "prepare"
+    assert not world.files[(A, "maths")]["copy_checked_at"]
+    world.rollouts_fail = False
+    assert await step(world) == "r1-created"
+    for _ in range(3):
+        await step(world)
+    assert sorted(c for c in world.calls if c.startswith("copy_check:")) == [
+        "copy_check:code",
+        "copy_check:if",
+        "copy_check:maths",
+    ]
 
-    world.settle_round(1, {"h1": [1.0] * 20, "h2": [1.0] * 15 + [0.0] * 5, "h3": [0.0] * 20, "h4": [0.0] * 20})
-    assert await step(world) == "round1-evals"
-    assert world.round_status[rid(1)] == "completed"
-    assert await step(world) == "round2-created"
-    assert f"create:2:{','.join(advance_hotkeys(world, 1))}" in world.calls
-    assert await step(world) == "round2-training"
 
-    world.settle_round(2, {"h1": [1.0] * 20, "h2": [0.0] * 20})
-    assert await step(world) == "round2-evals"
-    assert await step(world) == "round3-created"
-    world.settle_round(3, {"h1": [1.0] * 20, "h2": [0.0] * 20})
-    assert await step(world) == "round3-evals"
+async def test_the_real_review_leaves_a_copy_hold_alone(monkeypatch):
+    row = dict(hotkey=B, code_review="needs_review", code_review_reason="if: copy check: 80% near-copies of hotkey-a",
+               repo="r", commit_hash="c")  # fmt: skip
+    updates = []
+
+    async def subs(tid, db):
+        return [row]
+
+    async def participants(tid, db):
+        return []
+
+    async def update(*args):
+        updates.append(args)
+
+    async def never(participant, kind):
+        raise AssertionError("a held miner is not reviewed again")
+
+    monkeypatch.setattr(review, "get_side_submissions", subs)
+    monkeypatch.setattr(review, "get_tournament_participants", participants)
+    monkeypatch.setattr(review, "update_side_submission_code_review", update)
+    result = await review.review_side_submissions(TID, object(), None, never)
+    assert result.held == {B: row["code_review_reason"]} and not updates
+
+
+# --- Rounds, relay, boss, publish -------------------------------------------------------------------------------------------
+
+
+def _r1_vectors():
+    return {
+        "h1": [1.0] * 20,
+        "h2": [1.0] * 16 + [0.0] * 4,
+        "h3": [1.0] * 12 + [0.0] * 8,
+        "h4": [1.0] * 10 + [0.0] * 10,
+        "h5": [0.0] * 20,
+        BOSS: [1.0] * 8 + [0.0] * 12,
+    }
+
+
+async def test_full_cascade_walk_relays_the_winner_with_the_boss_in_every_round(world):
+    hotkeys = ["h1", "h2", "h3", "h4", "h5"]
+    for h in hotkeys:
+        world.add(h)
+    assert await step(world) == "pool"
+    assert await step(world) == "r1-created"
+    # round 1 (IF): every entrant and the boss, all from the base model, each with its IF answers (the boss has none)
+    assert world.created(1) == [*hotkeys, BOSS]
+    assert world.starts[1] == driver.BASE_START_MODEL and world.boss_entered == 1
+    task1 = world.task_of(1)
+    assert all(world.answers_urls[(task1, h)].endswith(f"{TID}/if/{h}/cleaned.json") for h in hotkeys)
+    assert (task1, BOSS) not in world.answers_urls
+    assert world.results[1]["stage"] == "if" and world.results[1]["start_model_repo"] == driver.BASE_START_MODEL
+    assert [await step(world) for _ in range(3)] == ["r1-training"] * 3
+
+    await _publish_round_one(world, _r1_vectors())
+    r1 = world.results[1]
+    assert r1["winner_hotkey"] == "h1" and r1["winner_repo"] == repo(1, "h1") and not r1["carried_forward"]
+    assert r1["winner_revision"] == f"sha-{repo(1, 'h1')[-8:]}" and r1["advanced_hotkeys"] == ["h1", "h2", "h3", "h4"]
+    assert r1["gates"]["status"] == "not_built" and r1["gates_passed"] is None
+    assert set(r1["boss_head_to_heads"]) == set(hotkeys)  # every challenger, never the boss
+    assert r1["boss_head_to_heads"]["h1"]["beats_boss"] is True and r1["boss_head_to_heads"]["h5"]["beats_boss"] is False
+
+    # round 2 (maths): the advancers and the boss, every one from round 1's winner, the non-winners included
+    assert await step(world) == "r2-created"
+    assert world.created(2) == ["h1", "h2", "h3", "h4", BOSS]
+    assert world.starts[2] == repo(1, "h1") and world.results[2]["start_model_repo"] == repo(1, "h1")
+    assert world.results[2]["start_model_revision"] == r1["winner_revision"]
+    task2 = world.task_of(2)
+    assert world.answers_urls[(task2, "h2")].endswith(f"{TID}/maths/h2/cleaned.json")
+    assert await step(world) == "r2-training"
+    world.settle_round(2, {"h1": [0.0] * 20, "h2": [1.0] * 20, "h3": [0.0] * 20, "h4": [0.0] * 20, BOSS: [1.0] * 5 + [0.0] * 15})
+    assert await step(world) == "r2-evals"
+    assert await step(world) == "r2-published"
+    r2 = world.results[2]
+    assert r2["winner_hotkey"] == "h2" and r2["advanced_hotkeys"] == ["h2"]
+
+    # the final (code): the challenger and the runner-up placed, both final players from round 2's winner
     assert await step(world) == "final"
-    assert world.final_calls == [(TID, ["h1", "h2"])]
-    assert world.status == TournamentStatus.ACTIVE
+    call = world.final_calls[-1]
+    assert call["finalists"][0] == "h2" and len(call["finalists"]) == 2 and BOSS not in call["finalists"]
+    assert call["start"] == repo(2, "h2") and world.results[FINAL]["stage"] == "code"
+    assert call["answers_urls"] == {"h2": f"https://s3/{reveal.cleaned_object_key(TID, 'h2', 'code')}"}
     world.final_done = True
     assert await step(world) == "completed"
     assert world.status == TournamentStatus.COMPLETED
-    assert sum(c.startswith("create:") for c in world.calls) == 3
+    assert sum(c.startswith("create:") for c in world.calls) == 2
+    assert [c for c in world.calls if c.startswith("publish:")] == ["publish:1", "publish:2"]
+    assert all(world.calls.count(f"upload:{s}:{h}") == 1 for s in STAGES for h in hotkeys)
 
 
-def advance_hotkeys(world, n):
-    from validator.side_tournament import advance
+async def test_a_restart_in_every_stage_does_nothing_twice(world):
+    """Every step is run twice (a second process picking up the same database): the second never redoes work."""
+    for h in ("h1", "h2"):
+        world.add(h)
+    seen = []
 
-    return advance.cut_round(world.vectors[n], advance.ROUND_KEEP[n], 0.99, last_look=True).advanced
+    async def twice():
+        first = await step(world)
+        before = list(world.calls)
+        second = await step(world)
+        new = [c for c in world.calls[len(before) :] if not c.startswith(("check:", "source:"))]
+        seen.append((first, second, new))
+        return first, second, new
+
+    first, second, new = await twice()  # pool, then clean/scan/review/copy + r1 created
+    assert (first, second) == ("pool", "r1-created")
+    first, second, new = await twice()
+    assert (first, second, new) == ("r1-training", "r1-training", [])
+    world.settle_round(1, {"h1": [1.0] * 10, "h2": [0.0] * 10, BOSS: [0.0] * 10})
+    first, second, new = await twice()
+    assert (first, second) == ("r1-evals", "r1-published")
+    first, second, new = await twice()
+    assert (first, second) == ("r2-created", "r2-training") and not any(c.startswith("create:") for c in new)
+    world.settle_round(2, {"h1": [1.0] * 10, "h2": [0.0] * 10, BOSS: [0.0] * 10})
+    first, second, new = await twice()
+    assert (first, second) == ("r2-evals", "r2-published")
+    first, second, new = await twice()
+    assert (first, second) == ("final", "final") and not any(c.startswith(("publish:", "create:")) for c in new)
+    assert len(world.final_calls) == 2 and world.final_calls[0] == world.final_calls[1]
+    assert world.calls.count("publish:1") == world.calls.count("publish:2") == 1
+    assert sum(c.startswith("create:") for c in world.calls) == 2
+    assert sum(c.startswith("collect:") for c in world.calls) == 2
+    assert all(world.calls.count(f"upload:{s}:{h}") == 1 for s in STAGES for h in ("h1", "h2"))
+    assert world.calls.count("review") >= 1 and sum(c.startswith("copy_check:") for c in world.calls) == 3
+
+
+async def test_rank_one_failing_the_gates_publishes_rank_two(world, monkeypatch):
+    for h in ("h1", "h2", "h3"):
+        world.add(h)
+    gated = []
+
+    async def gates(tid, n, start_repo, hotkey, candidate_repo, config):
+        gated.append((n, start_repo, hotkey))
+        if hotkey == "h1":
+            return driver.GateOutcome(passed=False, gates={"lcb": "regressed"})
+        return driver.GateOutcome(passed=True, gates={"lcb": "ok"})
+
+    monkeypatch.setattr(driver, "ROUND_GATES", gates)
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 10, "h2": [1.0] * 8 + [0.0] * 2, "h3": [0.0] * 10, BOSS: [0.0] * 10})
+    r1 = world.results[1]
+    assert r1["winner_hotkey"] == "h2" and r1["gates_passed"] is True and r1["gates"] == {"lcb": "ok"}
+    assert [(c["hotkey"], c["gates_passed"]) for c in r1["candidates_tried"]] == [("h1", False), ("h2", True)]
+    assert gated == [(1, driver.BASE_START_MODEL, "h1"), (1, driver.BASE_START_MODEL, "h2")]
+    assert r1["advanced_hotkeys"] == ["h1", "h2", "h3"]  # the gates pick the winner, not the advancers
+    assert await step(world) == "r2-created"
+    assert world.starts[2] == repo(1, "h2")
+
+
+async def test_nobody_passing_carries_the_start_model_forward(world, monkeypatch):
+    for h in ("h1", "h2"):
+        world.add(h)
+
+    async def gates(tid, n, start_repo, hotkey, candidate_repo, config):
+        return driver.GateOutcome(passed=False, gates={"maths": "regressed"})
+
+    monkeypatch.setattr(driver, "ROUND_GATES", gates)
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 10, "h2": [0.0] * 10, BOSS: [0.0] * 10})
+    r1 = world.results[1]
+    assert r1["carried_forward"] and r1["winner_hotkey"] is None and r1["gates_passed"] is False
+    assert len(r1["candidates_tried"]) == 3  # both advancers and the boss were tried
+    assert await step(world) == "r2-created"
+    assert world.starts[2] == driver.BASE_START_MODEL and world.created(2) == ["h1", "h2", BOSS]
+
+
+async def test_gates_still_running_hold_the_round_until_they_finish(world, monkeypatch):
+    world.add("h1")
+    state = {"done": False}
+
+    async def gates(tid, n, start_repo, hotkey, candidate_repo, config):
+        return driver.GateOutcome(passed=True, gates={"ok": 1}) if state["done"] else None
+
+    monkeypatch.setattr(driver, "ROUND_GATES", gates)
+    assert await _to_round_one(world) == "r1-created"
+    world.settle_round(1, {"h1": [1.0] * 10, BOSS: [0.0] * 10})
+    assert await step(world) == "r1-evals"
+    assert [await step(world) for _ in range(2)] == ["r1-gates"] * 2
+    assert world.results[1]["published_at"] is None
+    state["done"] = True
+    assert await step(world) == "r1-published"
+    assert world.results[1]["winner_hotkey"] == "h1"
+
+
+async def test_a_winner_repo_that_is_not_full_weights_is_passed_over(world):
+    for h in ("h1", "h2"):
+        world.add(h)
+    assert await _to_round_one(world) == "r1-created"
+    world.rejected_repos = {repo(1, "h1"): "has adapter_config.json (a LoRA adapter)"}
+    await _publish_round_one(world, {"h1": [1.0] * 10, "h2": [1.0] * 6 + [0.0] * 4, BOSS: [0.0] * 10})
+    r1 = world.results[1]
+    assert r1["winner_hotkey"] == "h2"
+    assert r1["candidates_tried"][0]["rejected"].startswith("has adapter_config.json")
+
+
+async def test_the_boss_may_win_a_round_and_is_then_the_next_start_model(world):
+    for h in ("h1", "h2"):
+        world.add(h)
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 5 + [0.0] * 5, "h2": [0.0] * 10, BOSS: [1.0] * 10})
+    r1 = world.results[1]
+    assert r1["winner_hotkey"] == BOSS and r1["winner_is_boss"] and BOSS not in r1["advanced_hotkeys"]
+    assert r1["boss_head_to_heads"]["h1"]["beats_boss"] is False
+    assert await step(world) == "r2-created"
+    assert world.starts[2] == repo(1, BOSS) and world.created(2) == ["h1", "h2", BOSS]
+
+
+async def test_a_boss_without_a_result_records_no_head_to_head_win(world):
+    world.add("h1")
+    assert await _to_round_one(world) == "r1-created"
+    task = world.task_of(1)
+    world.training[task] = {"h1": "success", BOSS: "failure"}
+    world.evaluations[task] = [{"hotkey": "h1", "evaluation_status": "success"}]
+    world.vectors[1] = {"h1": [1.0] * 10}
+    assert await step(world) == "r1-evals"
+    assert await step(world) == "r1-published"
+    assert world.results[1]["boss_head_to_heads"]["h1"]["beats_boss"] is None
+
+
+async def test_no_boss_script_holds_round_one(world):
+    world.add("h1")
+    world.boss_missing = True
+    assert await _to_round_one(world) == "r1-hold"
+    assert not any(c.startswith("create:") for c in world.calls) and 1 not in world.results
+    world.boss_missing = False
+    assert await step(world) == "r1-created"
 
 
 def _near_tie_round_one(n=500):
-    """Ten miners whose 8th and 9th by mean are one answer apart on the round's questions."""
+    """Six miners whose 4th and 5th by mean are one answer apart on the round's questions, and the boss."""
     import numpy as np
 
     base = np.random.default_rng(5).random(n) < 0.6
-    vectors = {f"top{i}": (np.random.default_rng(i).random(n) < 0.97).astype(float).tolist() for i in range(7)}
+    vectors = {f"top{i}": (np.random.default_rng(i).random(n) < 0.97).astype(float).tolist() for i in range(3)}
     vectors["cut"] = base.astype(float).tolist()
     worse = base.copy()
     worse[np.flatnonzero(base)[:1]] = False
     vectors["next"] = worse.astype(float).tolist()
     vectors["low"] = (np.random.default_rng(9).random(n) < 0.1).astype(float).tolist()
+    vectors[BOSS] = (np.random.default_rng(11).random(n) < 0.5).astype(float).tolist()
     return vectors
 
 
-async def test_an_undecided_round_one_cut_runs_an_extension_eval_then_advances(world, monkeypatch):
+async def test_an_undecided_round_one_cut_evaluates_the_boss_on_the_extension_but_never_cuts_it(world, monkeypatch):
     from validator.side_tournament import extensions
     from validator.side_tournament import sharded_eval
 
     vectors = _near_tie_round_one()
     for h in vectors:
-        world.add(h, _good_answers())
-    assert await step(world) == "pool"
-    assert await step(world) == "round1-created"
-    task_id = world.tasks[rid(1)]
-
+        if h != BOSS:
+            world.add(h)
+    assert await _to_round_one(world) == "r1-created"
+    task_id = world.task_of(1)
     loaded, ran = [], []
 
     async def get_task(task_uuid, db):
         return SimpleNamespace(task_id=str(task_uuid))
 
-    async def repo_name(task_uuid, hotkey, db):
-        return f"tournament-{TID}-{task_uuid}-{hotkey[:8]}"
+    async def load_records(config, build_id, task, question_ids, stage="maths"):
+        loaded.append((build_id, task.task_id, stage, list(question_ids)))
+        return [{"extra": {"id": qid}} for qid in question_ids]
 
-    async def load_records(config, build_id, task, question_ids):
-        loaded.append((build_id, task.task_id, list(question_ids)))
-        return [{"extra": {"task_id": qid}} for qid in question_ids]
-
-    async def run_eval(task, repo, plan, records, seed_key, ledger=None, **kwargs):
-        ran.append((repo, ledger.round_number, ledger.hotkey, seed_key))
-        n = sum(len(shard) for shard in plan)
-        return SimpleNamespace(scores=world.ext_scores(ledger.hotkey, n))
+    async def run_eval(task, repo_, plan, records, seed_key, ledger=None, **kwargs):
+        ran.append((ledger.round_number, ledger.hotkey))
+        return SimpleNamespace(scores=world.ext_scores(ledger.hotkey, sum(len(shard) for shard in plan)))
 
     async def store(tid, key, hotkey, combined, db):
         world.vectors.setdefault(key, {})[hotkey] = combined.scores
 
     monkeypatch.setattr(task_sql, "get_task", get_task)
-    monkeypatch.setattr(task_sql, "get_expected_repo_name", repo_name)
     monkeypatch.setattr(driver, "load_extension_records", load_records)
     monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run_eval)
     monkeypatch.setattr(sharded_eval, "store_sharded_eval", store)
     world.ext_scores = lambda h, n: [0.0 if h in ("next", "low") else 1.0] * n
 
     world.settle_round(1, vectors)
-    assert await step(world) == "round1-evals"
+    assert await step(world) == "r1-evals"
     key = extensions.extension_key(1, 1)
-    assert await step(world) == "round1-extension"  # undecided: 500 spare questions planned
-    spare = sorted(r["question_id"] for r in world.pool if r["split"] == "spare")
-    assert world.eval_sets[key] == [spare[:500]] and f"plan:{key}:{task_id}" in world.calls
-    assert not ran
-    assert await step(world) == "round1-extension"  # every round 1 model evaluated on them
-    assert sorted(h for _, _, h, _ in ran) == sorted(vectors) and {k for _, k, _, _ in ran} == {key}
-    assert loaded == [(7, task_id, spare[:500])]
-    assert await step(world) == "round2-created"
-    created = next(c for c in world.calls if c.startswith("create:2:")).split(":")[2].split(",")
-    assert len(created) == 8 and "cut" in created and "next" not in created and "low" not in created
-    assert len(ran) == 10 and sum(c.startswith("plan:") for c in world.calls) == 1  # nothing re-run or re-planned
+    assert await step(world) == "r1-extension"  # undecided: 500 IF spare questions planned
+    spare = sorted(r["question_id"] for r in world.pool if r["stage"] == "if" and r["split"] == "spare")
+    assert world.eval_sets[key] == [spare[:500]] and all(q.startswith("i") for q in spare)
+    assert await step(world) == "r1-extension"  # every round 1 model, the boss included, evaluated on them
+    assert sorted(h for _, h in ran) == sorted(vectors)
+    assert loaded == [(None, task_id, "if", spare[:500])]
+    assert await step(world) == "r1-published"
+    r1 = world.results[1]
+    assert sorted(r1["advanced_hotkeys"]) == ["cut", "top0", "top1", "top2"]
+    assert r1["boss_head_to_heads"]["top0"]["n_questions"] == 1000  # the head-to-heads cover the extension too
+    assert await step(world) == "r2-created"
+    assert sorted(world.created(2)) == sorted(["cut", "top0", "top1", "top2", BOSS])
+    assert len(ran) == 7 and sum(c.startswith("plan:") for c in world.calls) == 1
 
 
 async def test_a_failed_training_drops_that_player_only(world):
     for h in ("h1", "h2"):
-        world.add(h, _good_answers())
-    await step(world)
-    await step(world)
-    task_id = world.tasks[rid(1)]
-    world.training[task_id] = {"h1": "success", "h2": "failure"}
-    world.evaluations[task_id] = [{"hotkey": "h1", "evaluation_status": "success"}]
-    world.vectors[1] = {"h1": [1.0] * 10}
-    assert await step(world) == "round1-evals"
-    assert await step(world) == "round2-created"
-    assert "create:2:h1" in world.calls
-
-
-async def test_restart_in_the_middle_of_a_stage_resumes_from_the_database(world):
-    world.add(A, _good_answers())
-    world.add(B, _good_answers())
-    await step(world)  # pool
-    world.unreadable = {B}
-    await step(world)  # A cleaned and scanned, B not
-    assert world.submissions[A]["scanned_at"] and not world.submissions[B]["cleaned_at"]
-    calls_before = len(world.calls)
-    world.unreadable = set()
-    # a new process: nothing in memory, only the world
-    assert await step(world) == "round1-created"
-    assert f"create:1:{A},{B}" in world.calls
-    assert not any(c == f"upload:{A}" for c in world.calls[calls_before:])  # A was not cleaned a second time
+        world.add(h)
+    assert await _to_round_one(world) == "r1-created"
+    task_id = world.task_of(1)
+    world.training[task_id] = {"h1": "success", "h2": "failure", BOSS: "success"}
+    world.evaluations[task_id] = [{"hotkey": h, "evaluation_status": "success"} for h in ("h1", BOSS)]
+    world.vectors[1] = {"h1": [1.0] * 10, BOSS: [0.0] * 10}
+    assert await step(world) == "r1-evals"
+    assert await step(world) == "r1-published"
+    assert await step(world) == "r2-created"
+    assert world.created(2) == ["h1", BOSS]
 
 
 async def test_round_creation_error_is_retried_not_fatal(world, monkeypatch):
-    world.add(A, _good_answers())
-    await step(world)
+    world.add(A)
+    assert await step(world) == "pool"
     real = rounds.create_side_round_task
 
     async def broken(*args, **kwargs):
-        raise rounds.SideRoundError("build moved on")
+        raise rounds.SideRoundError("no task factory for side stage 'if'")
 
     monkeypatch.setattr(rounds, "create_side_round_task", broken)
-    assert await step(world) == "round1-hold"
+    assert await step(world) == "r1-hold"
+    assert world.results[1]["start_model_repo"] == driver.BASE_START_MODEL  # the start stands for the retry
     monkeypatch.setattr(rounds, "create_side_round_task", real)
-    assert await step(world) == "round1-created"
+    assert await step(world) == "r1-created"
+
+
+async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
+    world.add("h1")
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 10, BOSS: [0.0] * 10})
+    assert await step(world) == "r2-created"
+    world.settle_round(2, {"h1": [1.0] * 10, BOSS: [0.0] * 10})
+    assert await step(world) == "r2-evals"
+    assert await step(world) == "r2-published"
+    assert await step(world) == "final"
+    assert world.final_calls[-1]["finalists"] == ["h1"]
+    world.clock.now = AFTER + timedelta(hours=driver.SIDE_FINAL_STAGE_HOURS, minutes=1)
+    assert await step(world) == "final-needs-operator"
+    assert len(world.final_calls) == 1 and world.status == TournamentStatus.ACTIVE
+
+
+async def test_round_keep_is_the_cascade_cut():
+    assert advance.ROUND_KEEP == {1: 4, 2: 1}
+    assert driver.SIDE_ROUND_NUMBERS == (1, 2) and driver.FINAL_STAGE.round_number == FINAL
+    assert [item.stage.value for item in driver.CASCADE_ROUNDS] == ["if", "maths"]
+
+
+async def test_the_default_gate_hook_does_not_stop_a_candidate_and_says_so():
+    outcome = await driver.gates_not_built(TID, 1, "base", "h1", "repo", None)
+    assert outcome.passed and not outcome.ran and outcome.gates["status"] == "not_built"
+
+
+async def test_stage_loaders_not_built_raise_a_clear_error():
+    with pytest.raises(NotImplementedError, match="C6"):
+        await driver.load_stage_manifest_source(None, stages.Stage.IF)
+    with pytest.raises(NotImplementedError, match="C6"):
+        await driver.load_extension_records(None, None, None, ["i1"], stage="if")
+
+
+# --- The loop -------------------------------------------------------------------------------------------------------------
 
 
 async def test_cycle_isolates_a_failing_tournament_and_skips_other_types(world, monkeypatch):
@@ -657,163 +1048,6 @@ def test_runner_registers_the_side_loop():
     assert "process_side_tournaments(config)" in inspect.getsource(runner.cycle)
 
 
-async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
-    world.add("h1", _good_answers())
-    await step(world)
-    await step(world)
-    for n in (1, 2, 3):
-        world.settle_round(n, {"h1": [1.0] * 10})
-        await step(world)  # evals
-        if n < 3:
-            await step(world)  # next round
-    assert await step(world) == "final"
-    assert len(world.final_calls) == 1
-    world.clock.now = AFTER + timedelta(hours=driver.SIDE_FINAL_STAGE_HOURS, minutes=1)
-    assert await step(world) == "final-needs-operator"
-    assert len(world.final_calls) == 1 and world.status == TournamentStatus.ACTIVE
-
-
-# --- The copy check ---------------------------------------------------------------------------------------------------------
-
-
-def _long(tag, step=3):
-    """Answers of 25 words each, unique to the tag, so two miners with the same tag are exact copies."""
-    return [{"id": f"q{i}", "completion": " ".join(f"{tag}{i}x{k}" for k in range(25))} for i in range(0, N_QUESTIONS, step)]
-
-
-def _later(hotkey, world, minutes=5):
-    world.submissions[hotkey]["committed_at"] = CREATED + timedelta(minutes=minutes)
-
-
-async def _to_round_one(world):
-    await step(world)  # pool
-    return await step(world)
-
-
-def _players(world, n=1):
-    return set(next(c for c in world.calls if c.startswith(f"create:{n}")).split(":")[2].split(","))
-
-
-async def test_copied_pair_holds_the_later_miner_only(world, monkeypatch):
-    sent = []
-
-    async def fake_send(url, message):
-        sent.append(message)
-
-    monkeypatch.setattr(review, "send_to_discord", fake_send)
-    world.config.discord_url = "http://discord"
-    world.add(A, _long("same"))
-    world.add(B, _long("same"))
-    world.add(C, _long("own"))
-    _later(B, world)
-    _later(C, world, 9)
-    assert await _to_round_one(world) == "round1-created"
-    assert _players(world) == {A, C}
-    assert world.submissions[B]["code_review"] == "needs_review"
-    assert world.submissions[B]["code_review_reason"].startswith("copy check: 100% near-copies of hotkey-")
-    assert world.submissions[A]["code_review"] == "clean" and world.submissions[C]["code_review"] == "clean"
-    assert world.submissions[B]["copy_check"]["held"] and world.submissions[A]["copy_check"]["held"] is None
-    assert all(s["copy_checked_at"] for s in world.submissions.values())
-    assert len(sent) == 1 and B in sent[0] and "code_review --side agree" in sent[0]
-
-
-async def test_tie_on_commit_time_holds_both(world):
-    world.add(A, _long("same"))
-    world.add(B, _long("same"))
-    world.add(C, _long("own"))
-    assert await _to_round_one(world) == "round1-created"
-    assert _players(world) == {C}
-    assert world.submissions[A]["code_review"] == world.submissions[B]["code_review"] == "needs_review"
-    assert "same commit time" in world.submissions[A]["code_review_reason"]
-
-
-async def test_copying_public_rollouts_holds_that_miner(world):
-    world.add(A, _long("own"))
-    world.add(B, _long("pub"))
-    world.rollouts = {f"q{i}": [" ".join(f"pub{i}x{k}" for k in range(25))] for i in range(0, N_QUESTIONS, 3)}
-    assert await _to_round_one(world) == "round1-created"
-    assert _players(world) == {A}
-    assert world.submissions[B]["code_review"] == "needs_review"
-    assert "public Affine rollouts" in world.submissions[B]["code_review_reason"]
-    assert world.submissions[B]["copy_check"]["rollouts"]["flagged"]
-
-
-async def test_no_flags_lets_everyone_play(world):
-    world.add(A, _long("a"))
-    world.add(B, _long("b"))
-    world.rollouts = {"q0": ["unrelated rollout " * 20]}
-    assert await _to_round_one(world) == "round1-created"
-    assert _players(world) == {A, B}
-    assert all(s["copy_checked_at"] and s["copy_check"]["held"] is None for s in world.submissions.values())
-
-
-async def test_copy_check_runs_once_across_cycles(world):
-    world.add(A, _long("same"))
-    world.add(B, _long("same"))
-    _later(B, world)
-    await _to_round_one(world)
-    for _ in range(3):
-        await step(world)
-    assert world.calls.count("copy_check") == 1 and sum(c.startswith("rollouts:") for c in world.calls) == 1
-    world.submissions[B]["code_review"] = "rejected"  # the operator skipped the flag: the check does not hold B again
-    await step(world)
-    assert world.calls.count("copy_check") == 1 and world.submissions[B]["code_review"] == "rejected"
-
-
-async def test_review_does_not_clear_a_copy_hold_and_a_review_hold_is_kept(world):
-    world.add(A, _long("same"))
-    world.add(B, _long("same"))
-    world.add(C, _long("same"))
-    _later(B, world)
-    _later(C, world, 9)
-    world.review_status = {C: "needs_review"}
-    await _to_round_one(world)
-    assert world.submissions[B]["code_review"] == "needs_review" and "copy check" in world.submissions[B]["code_review_reason"]
-    assert world.submissions[C]["code_review"] == "needs_review"
-    assert world.submissions[C]["code_review_reason"] is None  # the review's hold and reason stand, the flag is in copy_check
-    assert world.submissions[C]["copy_check"]["held"]
-
-
-async def test_unreadable_rollouts_hold_round_one_and_retry(world):
-    world.add(A, _long("a"))
-    world.rollouts_fail = True
-    await step(world)
-    assert await step(world) == "prepare"
-    assert not world.submissions[A]["copy_checked_at"]
-    world.rollouts_fail = False
-    assert await step(world) == "round1-created"
-    assert world.submissions[A]["copy_checked_at"]
-
-
-async def test_the_real_review_leaves_a_copy_hold_alone(monkeypatch):
-    row = dict(
-        hotkey=B,
-        code_review="needs_review",
-        code_review_reason="copy check: 80% near-copies of hotkey-a",
-        repo="r",
-        commit_hash="c",
-    )
-    updates = []
-
-    async def subs(tid, db):
-        return [row]
-
-    async def participants(tid, db):
-        return []
-
-    async def update(*args):
-        updates.append(args)
-
-    async def never(participant, kind):
-        raise AssertionError("a held miner is not reviewed again")
-
-    monkeypatch.setattr(review, "get_side_submissions", subs)
-    monkeypatch.setattr(review, "get_tournament_participants", participants)
-    monkeypatch.setattr(review, "update_side_submission_code_review", update)
-    result = await review.review_side_submissions(TID, object(), None, never)
-    assert result.held == {B: row["code_review_reason"]} and not updates
-
-
 async def test_load_pool_source_reads_answers_from_string_extra(monkeypatch):
     """Affine builds store extra as a JSON string: the gold answer must still reach the scan index."""
     import validator.tasks.datasets.preparation as preparation
@@ -830,6 +1064,6 @@ async def test_load_pool_source_reads_answers_from_string_extra(monkeypatch):
 
     monkeypatch.setattr(driver, "_fetch_build", fake_fetch)
     monkeypatch.setattr(preparation, "download_and_load_dataset", fake_download)
-    source = await driver.load_pool_source(SimpleNamespace())
+    source = await driver.load_stage_source(SimpleNamespace(), "maths")
     assert {c.id: c.answer for c in source.candidates} == {"1": "42", "2": "7"}
     assert source.train_ids == {"2"}

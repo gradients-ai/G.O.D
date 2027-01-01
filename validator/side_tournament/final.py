@@ -1,21 +1,24 @@
 """Boss, final and verdict of the affine answers side tournament (plan steps 16 and 18, decisions D4, D6 and D7).
 
-run_final_step(tournament_id, finalists, config) takes the round 3 placings, best first: finalists[0] is the round 3 winner (the
-challenger), finalists[1], when there is one, the runner-up. It advances the final one step per call from what the database
+run_final_step(tournament_id, finalists, config, start_model_repo) takes the round 2 placings of the cascade (stages.py: R1 IF,
+R2 maths, the final code), best first: finalists[0] is the round 2 winner of the cut (the challenger), finalists[1], when there
+is one, the runner-up. start_model_repo is the relay's start model (round 2's published winner, or its start carried forward):
+the boss and the challenger both start from it. It advances the final one step per call from what the database
 holds, and returns True once the verdict is recorded (a later call returns True at once, so the driver may call it every loop):
 
 1. the boss is entered under BOSS_HOTKEY (D4). From week 2 it is the previous edition's champion: that miner's script at its
    commit (its participant row in the tournament it won, side_sql.get_previous_side_champion). In week 1 (no champion yet) it is
    the reigning text champion's GRPO script (get_base_contestant), a baseline only: nobody must beat it. Either way it runs on
    the plain train file with no answers file;
-2. the final task is created (rounds.create_side_round_task, round 4): SIDE_FINAL_HOURS on 8xH100 (gpu_requirements) for the
-   boss and the challenger. The challenger starts from its round 3 output, the boss from the original base model;
-3. once both trainings have settled, each trained model is evaluated on the final's 2,000 questions (sharded_eval, one model
+2. the final task is created (rounds.create_side_round_task, round 4, the code stage): SIDE_FINAL_HOURS on 8xH100
+   (gpu_requirements) for the boss and the challenger, both from start_model_repo;
+3. once both trainings have settled, each trained model is evaluated on the code pool's final split (sharded_eval, one model
    per call), keeping the same questions, decoding and eval-set fingerprint for both;
 4. the challenger is paired against the boss with advance.final_beats_boss (99% lower bound of challenger - boss above 0);
 5. from week 2, a challenger that beat the boss goes through the benchmark gates (D6): ops.tools.benchmarks.gates.uplift_rule
    over the per-benchmark scores of _benchmark_scores (the gate pod, D6b, not built yet);
-6. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts). Week 1: the
+6. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
+   tournaments' rule, 2nd place plus a bonus per task the overall challenger won against the boss, see place_payouts). Week 1: the
    challenger wins and becomes the champion, the boss's result is recorded as a baseline. Week 2+: a challenger that beat the
    boss and passed the gates wins and becomes the champion; otherwise the boss holds and its owner stays champion. The text
    lists lower bounds and benchmark uplifts, never a model's own score.
@@ -39,6 +42,7 @@ from validator.scoring.constants import EMISSION_BURN_SHARE
 from validator.side_tournament import evals
 from validator.side_tournament import rounds
 from validator.side_tournament import sharded_eval
+from validator.side_tournament import stages
 from validator.side_tournament.advance import final_beats_boss
 from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.evals import SideEvalError
@@ -60,28 +64,73 @@ BOSS_HOTKEY = EMISSION_BURN_HOTKEY
 # does not read them yet. It would take them out of the burn node's weight, which validator/scoring/weights.py:332 sets to the
 # burn share plus the undistributed weight; until it does, the side tournament pays nothing on chain.
 SIDE_PRIZE_SHARE = EMISSION_BURN_SHARE
-SIDE_PLACE_SHARES = (0.95, 0.05)  # 1st, 2nd
+SIDE_PLACE_SHARES = (0.95, 0.05)  # 1st, 2nd: the base shares
+# Decision 2027-01-01 (WanderingWeights): the main tournaments' rule (docs/miner.md, "Split over the paid places"): 2nd place
+# adds SIDE_SECOND_PLACE_WIN_BONUS for each task the overall challenger (the finalist) won head-to-head against the boss,
+# out of 1st's share. Only the overall challenger earns it. Tasks that count (bot default): round 1 (IF), round 2 (maths) and
+# the final's code task, so 2nd is at most 5% + 3 x 5 = 20%. A win is the crown margin of the final: advance.final_beats_boss.
+SIDE_SECOND_PLACE_WIN_BONUS = 0.05
+SIDE_BONUS_ROUND_NUMBERS = stages.CASCADE_ROUND_NUMBERS  # (1, 2, 4)
+SIDE_SECOND_PLACE_MAX_SHARE = SIDE_PLACE_SHARES[1] + SIDE_SECOND_PLACE_WIN_BONUS * len(SIDE_BONUS_ROUND_NUMBERS)
 
 
 def _repo(expected_repo_name: str) -> str:
     return f"{RAYONLABS_HF_USERNAME}/{expected_repo_name}"
 
 
+def second_place_share(boss_wins: int) -> float:
+    """2nd place's share of the side prize: the base plus the bonus per task won against the boss, capped."""
+    wins = max(0, min(int(boss_wins), len(SIDE_BONUS_ROUND_NUMBERS)))
+    return min(SIDE_PLACE_SHARES[1] + SIDE_SECOND_PLACE_WIN_BONUS * wins, SIDE_SECOND_PLACE_MAX_SHARE)
+
+
 def place_payouts(
-    challenger: str, runner_up: str | None, week_one: bool, challenger_won: bool, boss_owner: str | None
+    challenger: str,
+    runner_up: str | None,
+    week_one: bool,
+    challenger_won: bool,
+    boss_owner: str | None,
+    challenger_boss_wins: int = 0,
 ) -> list[tuple[int, str, float]]:
-    """The payout rows (place, hotkey, share of miner emissions). Week 1, or a challenger that won: 1st the challenger (the round
-    3 winner), 2nd the round 3 runner-up. A boss that holds: by default 1st goes to the boss's owner (the reigning champion) and
-    2nd to the challenger. This default is ours, not a decision yet; change it here. An unfilled place is not paid."""
-    if week_one or challenger_won:
-        places = [challenger, runner_up]
+    """The payout rows (place, hotkey, share of miner emissions).
+
+    Week 1 (no champion): 1st the challenger (the round 2 winner), 2nd the round 2 runner-up at the base share.
+    Week 2+, the challenger takes the crown: 1st the challenger, 2nd the old boss's owner at the base share (bot default of
+    2027-01-01, as in the main tournaments where the old boss holds 2nd). Week 2+, the boss holds: 1st the boss's owner, 2nd
+    the challenger at the base share plus SIDE_SECOND_PLACE_WIN_BONUS per task it won against the boss
+    (challenger_boss_wins: rounds 1, 2 and the final), out of 1st's share. Only the overall challenger earns the bonus; when
+    it is 1st the bonus would come out of its own share, so there is none. An unfilled place is not paid; 1st is paid what
+    2nd leaves."""
+    if week_one:
+        places = [(challenger, None), (runner_up, SIDE_PLACE_SHARES[1])]
+    elif challenger_won:
+        places = [(challenger, None), (boss_owner, SIDE_PLACE_SHARES[1])]
     else:
-        places = [boss_owner, challenger]  # default: the boss's owner 1st, the round 3 winner 2nd
+        places = [(boss_owner, None), (challenger, second_place_share(challenger_boss_wins))]
+    second = places[1][1]
+    shares = [1.0 - second, second]
     return [
         (place, hotkey, SIDE_PRIZE_SHARE * share)
-        for place, (hotkey, share) in enumerate(zip(places, SIDE_PLACE_SHARES), start=1)
+        for place, ((hotkey, _), share) in enumerate(zip(places, shares), start=1)
         if hotkey is not None
     ]
+
+
+async def challenger_head_to_heads(
+    tournament_id: str, challenger: str, final_beats_boss: bool | None, config: Config
+) -> dict[int, bool]:
+    """round number -> whether the challenger won its head-to-head against the boss there: rounds 1 and 2 from the round
+    results (side_round_results.boss_head_to_heads, written when the driver publishes the round), the final from its own
+    comparison. A round without a record (the boss had no result, the challenger did not play) is not a win."""
+    out: dict[int, bool] = {}
+    for result in await side_sql.get_side_round_results(tournament_id, config.psql_db):
+        number = result.get("round_number")
+        if number not in SIDE_BONUS_ROUND_NUMBERS or number == SIDE_FINAL_ROUND_NUMBER:
+            continue
+        record = (result.get("boss_head_to_heads") or {}).get(challenger) or {}
+        out[number] = bool(record.get("beats_boss"))
+    out[SIDE_FINAL_ROUND_NUMBER] = bool(final_beats_boss)
+    return out
 
 
 def _gate_view(rule: dict | None) -> dict:
@@ -99,9 +148,10 @@ def verdict_text(
     candidates: list[dict],
     absent: dict[str, str],
     payouts: list[tuple[int, str, float]],
+    head_to_heads: dict[int, bool] | None = None,
 ) -> str:
     """The public verdict: lower bounds and benchmark uplifts, never a model's own score."""
-    lines = [f"Final of {tournament_id}: the 2,000-question set, paired against the boss at 99%."]
+    lines = [f"Final of {tournament_id}: the code stage's final set, paired against the boss at 99%."]
     if week_one:
         lines.append(f"Week 1: no champion yet, the boss is a baseline only. Winner: {winner}.")
     else:
@@ -121,6 +171,10 @@ def verdict_text(
                 lines.append(f"  {name}: uplift {uplift:+.4f}, allowance {allowance}")
     for hotkey, reason in sorted(absent.items()):
         lines.append(f"- {hotkey}: not compared ({reason})")
+    if head_to_heads:
+        names = {SIDE_FINAL_ROUND_NUMBER: "final"}
+        won = ", ".join(f"{names.get(n, f'round {n}')} {'won' if head_to_heads[n] else 'not won'}" for n in sorted(head_to_heads))
+        lines.append(f"Challenger against the boss: {won}")
     for place, hotkey, amount in payouts:
         lines.append(f"Place {place}: {hotkey}, {amount:.4f} of miner emissions (recorded, not paid yet)")
     return "\n".join(lines)
@@ -147,6 +201,12 @@ async def _boss_participant(tournament_id: str, previous: dict | None, config: C
     )
 
 
+async def ensure_boss_participant(tournament_id: str, previous: dict | None, config: Config) -> None:
+    """The boss's participant row (BOSS_HOTKEY), added once. The driver calls it before round 1: the boss plays every
+    round as an entrant."""
+    await _ensure_boss_participant(tournament_id, previous, config)
+
+
 async def _ensure_boss_participant(tournament_id: str, previous: dict | None, config: Config) -> None:
     db = config.psql_db
     if await tournament_sql.get_tournament_participant(tournament_id, BOSS_HOTKEY, db) is not None:
@@ -171,7 +231,12 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
     task = await task_sql.get_task(UUID(task_id), db)
     records = await sharded_eval.fetch_test_records(task.test_data)
     ids = [sharded_eval.record_question_id(record) for record in records]
-    final_ids = {row["question_id"] for row in await side_sql.get_side_pool(tournament_id, db, split="final")}
+    final_ids = {
+        row["question_id"]
+        for row in await side_sql.get_side_pool(
+            tournament_id, db, split="final", stage=stages.stage_of_round(SIDE_FINAL_ROUND_NUMBER).value
+        )
+    }
     if None in ids or set(ids) != final_ids or len(set(ids)) != len(ids):
         raise SideEvalError(f"The final task's test file is not the {len(final_ids)} questions of the pool's final split")
     expected = evals.split_into_shards(ids)
@@ -226,17 +291,36 @@ async def _conclude(
         winner, champion, champion_tid = challenger, challenger, tournament_id
     else:
         winner, champion, champion_tid = None, previous["champion_hotkey"], previous["champion_tournament_id"]
-    payouts = place_payouts(challenger, runner_up, week_one, won, None if week_one else previous["champion_hotkey"])
     candidates = await side_sql.get_side_final_candidates(tournament_id, db)
-    text = verdict_text(tournament_id, winner, week_one, candidates, absent, payouts)
+    final_candidate = next((c for c in candidates if c["hotkey"] == challenger), None)
+    head_to_heads = await challenger_head_to_heads(
+        tournament_id, challenger, final_candidate["beats_boss"] if final_candidate else None, config
+    )
+    payouts = place_payouts(
+        challenger,
+        runner_up,
+        week_one,
+        won,
+        None if week_one else previous["champion_hotkey"],
+        challenger_boss_wins=sum(head_to_heads.values()),
+    )
+    text = verdict_text(tournament_id, winner, week_one, candidates, absent, payouts, head_to_heads)
     await side_sql.record_side_final_verdict(tournament_id, winner, text, payouts, champion, champion_tid, week_one, db)
     logger.info(f"Side final {tournament_id}: {text}")
     return True
 
 
-async def run_final_step(tournament_id: str, finalists: list[str], config: Config) -> bool:
+async def run_final_step(
+    tournament_id: str,
+    finalists: list[str],
+    config: Config,
+    start_model_repo: str | None = None,
+    answers_urls: dict[str, str] | None = None,
+) -> bool:
     """Advance the final by one step; True once the verdict is recorded. Idempotent: every step reads the database first.
-    finalists: the round 3 placings, best first ([winner, runner-up]); only the winner plays the final."""
+    finalists: the round 2 placings, best first ([winner, runner-up]); only the winner plays the final, against the boss,
+    both from start_model_repo (None: the task's own model). answers_urls: hotkey -> its cleaned code-stage answers file,
+    set on the final task when it is created (the boss has none)."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         return True
@@ -256,8 +340,9 @@ async def run_final_step(tournament_id: str, finalists: list[str], config: Confi
                 SIDE_FINAL_ROUND_NUMBER,
                 [challenger, BOSS_HOTKEY],
                 config,
+                start_model_repo=start_model_repo,
                 hours=SIDE_FINAL_HOURS,
-                fresh_start_hotkeys=frozenset({BOSS_HOTKEY}),
+                answers_urls={h: url for h, url in (answers_urls or {}).items() if h == challenger},
             )
         except rounds.SideRoundError as error:
             logger.error(f"Side final {tournament_id}: cannot create the final task: {error}")

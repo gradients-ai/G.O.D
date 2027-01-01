@@ -46,12 +46,17 @@ class RevealRetry(Exception):
     """A transient failure (network, bucket): nothing is recorded and the next pass tries again."""
 
 
-def raw_object_key(tournament_id: str, hotkey: str) -> str:
-    return f"side/{tournament_id}/{hotkey}/raw.json"
+def _prefix(tournament_id: str, hotkey: str, stage: str | None) -> str:
+    """side/<tournament>/<hotkey> (single stage) or side/<tournament>/<stage>/<hotkey> (a cascade stage's file)."""
+    return f"side/{tournament_id}/{hotkey}" if stage is None else f"side/{tournament_id}/{stage}/{hotkey}"
 
 
-def cleaned_object_key(tournament_id: str, hotkey: str) -> str:
-    return f"side/{tournament_id}/{hotkey}/cleaned.json"
+def raw_object_key(tournament_id: str, hotkey: str, stage: str | None = None) -> str:
+    return f"{_prefix(tournament_id, hotkey, stage)}/raw.json"
+
+
+def cleaned_object_key(tournament_id: str, hotkey: str, stage: str | None = None) -> str:
+    return f"{_prefix(tournament_id, hotkey, stage)}/cleaned.json"
 
 
 def _is_public_ip(address: str) -> bool:
@@ -141,6 +146,35 @@ async def reveal_submission(tournament_id: str, submission: dict, psql_db: PSQLD
     await side_sql.mark_side_submission_revealed(tournament_id, hotkey, key, rows, 0, 0, 0, psql_db)
     logger.info(f"Revealed {rows} answers of {hotkey} in {tournament_id} at {key}")
     return "revealed"
+
+
+async def reveal_stage_answers(tournament_id: str, answers_row: dict, psql_db: PSQLDB) -> str:
+    """Reveal one cascade stage file (a side_submission_answers row): 'revealed', 'rejected' (that stage's file only; the
+    entry stays in) or 'retry'. Same checks as reveal_submission; stored at side/<tournament>/<stage>/<hotkey>/raw.json."""
+    hotkey, stage = answers_row["hotkey"], answers_row["stage"]
+    try:
+        raw = await download_answers(answers_row.get("answers_url") or "")
+        rows = verify_answers(raw, answers_row["answers_sha256"])
+        key = raw_object_key(tournament_id, hotkey, stage)
+        await _upload_bytes(key, raw)
+    except RevealRejected as e:
+        logger.warning(f"Rejecting the {stage} answers of {hotkey} in {tournament_id}: {e}")
+        await side_sql.mark_side_answers_rejected(tournament_id, hotkey, stage, str(e), psql_db)
+        return "rejected"
+    except RevealRetry as e:
+        logger.warning(f"Reveal of the {stage} answers of {hotkey} in {tournament_id} will be retried: {e}")
+        return "retry"
+    await side_sql.mark_side_answers_revealed(tournament_id, hotkey, stage, key, rows, psql_db)
+    logger.info(f"Revealed {rows} {stage} answers of {hotkey} in {tournament_id} at {key}")
+    return "revealed"
+
+
+async def upload_stage_answers(tournament_id: str, hotkey: str, stage: str, cleaned: list[dict]) -> str:
+    """Store a cascade stage's cleaned rows at side/<tournament>/<stage>/<hotkey>/cleaned.json; returns the object key. The
+    driver points the stage's round task node at it when the round is created. Raises RevealRetry when the upload fails."""
+    key = cleaned_object_key(tournament_id, hotkey, stage)
+    await _upload_bytes(key, json.dumps(cleaned, ensure_ascii=False).encode("utf-8"))
+    return key
 
 
 async def reveal_side_tournament(

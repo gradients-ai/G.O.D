@@ -138,3 +138,37 @@ async def test_upload_cleaned_sets_url_on_round_tasks(env, monkeypatch):
     assert env.upload.await_args.args[1] == "side/t1/hk1/cleaned.json"
     assert {c.args[0] for c in set_url.await_args_list} == {"task-r1", "task-r2"}
     assert all(c.args[1] == "hk1" and c.args[2].endswith("/side/t1/hk1/cleaned.json") for c in set_url.await_args_list)
+
+
+# --- Cascade: one answers file per stage ----------------------------------------------------------------------------------
+
+
+def test_object_keys_are_per_stage_and_the_single_stage_keys_are_unchanged():
+    assert reveal.raw_object_key("t1", "hk1") == "side/t1/hk1/raw.json"
+    assert reveal.raw_object_key("t1", "hk1", "if") == "side/t1/if/hk1/raw.json"
+    assert reveal.cleaned_object_key("t1", "hk1", "code") == "side/t1/code/hk1/cleaned.json"
+    keys = {reveal.cleaned_object_key("t1", "hk1", stage) for stage in ("if", "maths", "code")}
+    assert len(keys) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_stage_file_is_revealed_or_rejected_on_its_own_row(env, monkeypatch):
+    revealed, rejected = AsyncMock(return_value=True), AsyncMock(return_value=True)
+    monkeypatch.setattr(reveal.side_sql, "mark_side_answers_revealed", revealed)
+    monkeypatch.setattr(reveal.side_sql, "mark_side_answers_rejected", rejected)
+    row = {"hotkey": "hk1", "stage": "maths", "answers_sha256": SHA, "answers_url": "https://f.example/m.json"}
+    assert await reveal.reveal_stage_answers("t1", row, None) == "revealed"
+    assert env.upload.await_args.args[1] == "side/t1/maths/hk1/raw.json"
+    revealed.assert_awaited_once_with("t1", "hk1", "maths", "side/t1/maths/hk1/raw.json", 2, None)
+    assert await reveal.reveal_stage_answers("t1", {**row, "answers_sha256": "0" * 64}, None) == "rejected"
+    assert rejected.await_args.args[:3] == ("t1", "hk1", "maths")
+    env.rejected.assert_not_awaited()  # the entry itself is never rejected for one stage's file
+
+
+@pytest.mark.asyncio
+async def test_a_cleaned_stage_file_sets_no_task(env, monkeypatch):
+    rounds_lookup = AsyncMock()
+    monkeypatch.setattr(reveal.tournament_sql, "get_tournament_rounds", rounds_lookup)
+    key = await reveal.upload_stage_answers("t1", "hk1", "if", ROWS)
+    assert key == "side/t1/if/hk1/cleaned.json" and env.upload.await_args.args[1] == key
+    rounds_lookup.assert_not_awaited()  # the driver sets the url on the stage's round task only

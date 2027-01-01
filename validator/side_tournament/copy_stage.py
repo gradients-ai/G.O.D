@@ -96,10 +96,14 @@ async def run_copy_check(
     read_object: ReadObject,
     load_rollout_chunks: Callable[[set[str]], Awaitable[Iterator[dict[str, list[str]]]]],
     discord_url: str | None = None,
+    stage: str | None = None,
 ) -> dict[str, str] | None:
     """Check the miners that can still play (not excluded) and store the result; returns the holds placed (hotkey -> reason),
     None when it had already run or there is nobody to check. Raises when answers or rollouts cannot be read: nothing is
-    stored then and the next cycle tries again."""
+    stored then and the next cycle tries again.
+
+    stage None: the single-stage path. A cascade stage: live holds that stage's rows (hotkey, code_review, committed_at and
+    the stage row's copy_checked_at), read from and recorded on that stage (see the module docstring)."""
     if already_run(live):
         return None
     checked = [s for s in live if s.get("code_review") not in review.EXCLUDED]
@@ -108,15 +112,20 @@ async def run_copy_check(
     answers: dict[str, list[dict]] = {}
     committed_at: dict[str, datetime] = {}
     for s in checked:
-        rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tournament_id, s["hotkey"])))
+        rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tournament_id, s["hotkey"], stage)))
         answers[s["hotkey"]] = _compact(rows)
         del rows
         if s.get("committed_at"):
             committed_at[s["hotkey"]] = s["committed_at"]
 
     pairs = copy_check.find_copy_pairs(answers, committed_at)
-    rollouts = _check_rollouts(answers, await load_rollout_chunks({str(r["id"]) for rows in answers.values() for r in rows}))
+    if stage is None or stage == "maths":
+        rollouts = _check_rollouts(answers, await load_rollout_chunks({str(r["id"]) for rows in answers.values() for r in rows}))
+    else:
+        rollouts = []
     holds = _holds(pairs, rollouts)
+    if stage is not None:
+        holds = {hotkey: f"{stage}: {reason}" for hotkey, reason in holds.items()}
 
     results = {
         hotkey: {
@@ -126,7 +135,13 @@ async def run_copy_check(
         }
         for hotkey in answers
     }
-    await record_side_copy_check(tournament_id, results, holds, db)
+    if stage is None:
+        await record_side_copy_check(tournament_id, results, holds, db)
+    else:
+        # record_side_answers_copy_check prefixes the stage to the stored reason itself
+        await record_side_answers_copy_check(
+            tournament_id, stage, results, {h: r.removeprefix(f"{stage}: ") for h, r in holds.items()}, db
+        )
 
     status = {s["hotkey"]: s.get("code_review") for s in checked}
     applied = {h: r for h, r in holds.items() if status.get(h) == "clean"}  # what record_side_copy_check's UPDATE touched

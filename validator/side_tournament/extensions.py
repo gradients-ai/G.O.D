@@ -1,5 +1,10 @@
-"""The cut of a side tournament round (R1 keeps 8, R2 4, R3 1: advance.ROUND_KEEP) and the extra questions an undecided
+"""The cut of a side tournament cascade round (R1 keeps 4, R2 1: advance.ROUND_KEEP) and the extra questions an undecided
 cut adds (D3, WanderingWeights 26 Dec).
+
+Stages: every pool read here is the round's stage pool only (stages.stage_of_round): the IF, maths and code question sets
+have their own ids, so one stage's questions are never another's reserve or "used" set. The boss plays every round but is
+not in the cut (ignore_hotkeys): it is still evaluated on every extension, so its head-to-heads and the round's winner
+ranking (combined_round_vectors) cover the same questions as the cut.
 
 After a round's evals land, round_cut looks at the cut (advance.cut_round) on every question the round has been tested on
 so far. When the paired test does not separate the last kept miner from the first dropped one, the same round's trained
@@ -39,6 +44,7 @@ from validator.app.config import Config
 from validator.side_tournament import advance
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
+from validator.side_tournament import stages
 from validator.side_tournament.pool import SPARE_SPLIT
 
 
@@ -50,9 +56,26 @@ MAX_EXTENSIONS = EXTENSION_KEY_BASE - 1
 FINAL_SPLIT = "final"
 CUT_ROUND_NUMBERS = tuple(advance.ROUND_KEEP)
 
-# (config, build id, round task, question ids) -> the prepared test records of those questions (the task's test file
-# columns). The driver passes the real one (driver.load_extension_records); tests replace it.
-RecordsLoader = Callable[[Config, int, object, list[str]], Awaitable[list[dict]]]
+# (config, build id, round task, question ids, stage=...) -> the prepared test records of those questions (the task's test
+# file columns). build id is the maths pool's Affine build (None for IF and code). The driver passes the real one
+# (driver.load_extension_records); tests replace it.
+RecordsLoader = Callable[..., Awaitable[list[dict]]]
+
+
+def _stage_of(round_number: int) -> str:
+    return stages.stage_of_round(round_number).value
+
+
+def _stage_rounds(round_numbers, stage: str) -> list[int]:
+    """The rounds of round_numbers that play this stage (in the cascade: one round per stage)."""
+    out = []
+    for n in round_numbers:
+        try:
+            if _stage_of(n) == stage:
+                out.append(n)
+        except stages.UnknownStageError:
+            continue
+    return out
 
 
 def extension_key(round_number: int, extension: int) -> int:
@@ -129,11 +152,12 @@ async def _evaluate_extension(
     """Evaluate each of hotkeys' round outputs on the extension, all at once (each shard waits for eval GPU capacity),
     storing each that combines. A failure is logged and retried on the next call."""
     db = config.psql_db
+    stage = _stage_of(round_number)
     task = await task_sql.get_task(UUID(task_id), db)
-    pool_builds = {row["build_id"] for row in await side_sql.get_side_pool(tournament_id, db)}
+    pool_builds = {row.get("build_id") for row in await side_sql.get_side_pool(tournament_id, db, stage=stage)}
     if len(pool_builds) != 1:
-        raise evals.SideEvalError(f"{tournament_id}'s pool comes from {len(pool_builds)} Affine builds, not one")
-    records = await load_records(config, next(iter(pool_builds)), task, [qid for shard in plan for qid in shard])
+        raise evals.SideEvalError(f"{tournament_id}'s {stage} pool comes from {len(pool_builds)} builds, not one")
+    records = await load_records(config, next(iter(pool_builds)), task, [qid for shard in plan for qid in shard], stage=stage)
 
     async def one(hotkey: str) -> None:
         repo_name = await task_sql.get_expected_repo_name(UUID(task_id), hotkey, db)
@@ -151,6 +175,18 @@ async def _evaluate_extension(
             logger.warning(f"Side round {round_number} of {tournament_id}: extension {key} eval of {hotkey[:8]} failed: {result}")
 
 
+async def combined_round_vectors(tournament_id: str, round_number: int, db) -> dict[str, list[float]]:
+    """Every model's vector on the round's own test set followed by each of its extensions, in order, for the models that
+    have a vector on all of them (the questions the cut was decided on)."""
+    vectors = {hotkey: list(vec) for hotkey, vec in (await evals.get_round_vectors(tournament_id, round_number, db)).items()}
+    if round_number not in CUT_ROUND_NUMBERS:
+        return vectors
+    for key, _ in await _extension_plans(tournament_id, round_number, db):
+        stored = await evals.get_round_vectors(tournament_id, key, db)
+        vectors = {hotkey: vec + list(stored[hotkey]) for hotkey, vec in vectors.items() if hotkey in stored}
+    return vectors
+
+
 async def round_cut(
     tournament_id: str,
     round_number: int,
@@ -158,15 +194,19 @@ async def round_cut(
     config: Config,
     load_records: RecordsLoader,
     final_split_available: bool = False,
+    ignore_hotkeys: frozenset[str] = frozenset(),
 ) -> advance.CutResult | None:
     """The round's cut once it is settled, or None while an extension is being planned or evaluated (call again).
 
-    Call after the round's own evals are stored. The field is every miner with a vector on the round's test set; each
-    extension must hold a vector of every field miner before the next look (a miner whose extension eval keeps failing
-    holds the round). An empty field gives a result with nobody advanced."""
+    Call after the round's own evals are stored. The field is every miner with a vector on the round's test set except
+    ignore_hotkeys (the boss: evaluated on each extension like the field, never cut); each extension must hold a vector of
+    every evaluated model before the next look (a model whose extension eval keeps failing holds the round). An empty field
+    gives a result with nobody advanced."""
     db = config.psql_db
     keep = advance.ROUND_KEEP[round_number]
-    base = await evals.get_round_vectors(tournament_id, round_number, db)
+    stage = _stage_of(round_number)
+    evaluated = await evals.get_round_vectors(tournament_id, round_number, db)
+    base = {hotkey: vec for hotkey, vec in evaluated.items() if hotkey not in ignore_hotkeys}
     if not base:
         return advance.CutResult(
             miners=[], advanced=[], keep=keep, status="no_test", confidence=None, lower_bound=None, n_questions=0, runner_up=None
@@ -174,17 +214,18 @@ async def round_cut(
     if len(base) <= keep:
         return advance.cut_round(base, keep, advance.ACCURACY_RULE.confidence, last_look=True)
 
-    reserve = reserve_ids(await side_sql.get_side_pool(tournament_id, db), final_split_available)
-    earlier = await _used_ids(tournament_id, [n for n in CUT_ROUND_NUMBERS if n < round_number], db)
+    reserve = reserve_ids(await side_sql.get_side_pool(tournament_id, db, stage=stage), final_split_available)
+    earlier = await _used_ids(tournament_id, _stage_rounds([n for n in CUT_ROUND_NUMBERS if n < round_number], stage), db)
     looks_allowed = max_looks(reserve, earlier)
     confidence = advance.look_confidence(looks_allowed)
 
     field = sorted(base)
+    to_evaluate = sorted(evaluated)  # the field and the ignored models that played (the boss)
     vectors = {hotkey: list(base[hotkey]) for hotkey in field}
     plans = await _extension_plans(tournament_id, round_number, db)
     for key, plan in plans:
         stored = await evals.get_round_vectors(tournament_id, key, db)
-        missing = [hotkey for hotkey in field if hotkey not in stored]
+        missing = [hotkey for hotkey in to_evaluate if hotkey not in stored]
         if missing:
             await _evaluate_extension(tournament_id, round_number, key, plan, task_id, missing, config, load_records)
             return None
@@ -200,7 +241,7 @@ async def round_cut(
     if cut.decided:
         return cut
 
-    used = await _used_ids(tournament_id, [*CUT_ROUND_NUMBERS, evals.SIDE_FINAL_ROUND_NUMBER], db)
+    used = await _used_ids(tournament_id, _stage_rounds([*CUT_ROUND_NUMBERS, evals.SIDE_FINAL_ROUND_NUMBER], stage), db)
     ids = next_extension_ids(reserve, used)
     if not ids:  # the reserve went to another eval set since the round started: nothing left to add
         logger.warning(f"Side round {round_number} of {tournament_id}: no reserve question left; cut by mean")

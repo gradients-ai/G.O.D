@@ -10,6 +10,7 @@ MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224120000_
 SHARDS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224160000_side_eval_shards.sql"
 CASCADE_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224230000_side_cascade_stages.sql"
 STAGE_REVIEW_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224234000_side_answers_stage_review.sql"
+HEAD_TO_HEADS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224233000_side_round_boss_head_to_heads.sql"
 # Every side tournament migration, in the order dbmate applies them.
 SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20261224*_side_*.sql"))
 TABLES = ("side_submissions", "side_pool", "side_evals", "side_benchmarks")
@@ -65,8 +66,13 @@ def test_the_shards_migration_adds_and_drops_its_table_and_columns():
         assert f"DROP COLUMN IF EXISTS {column}" in down
 
 
-def test_the_cascade_migration_is_a_full_pair_after_the_single_stage_ones():
+def test_the_cascade_migration_is_a_full_pair_followed_by_the_head_to_heads_column():
     assert SIDE_MIGRATIONS.index(CASCADE_MIGRATION) > SIDE_MIGRATIONS.index(SHARDS_MIGRATION)
+    assert SIDE_MIGRATIONS[-3:] == [CASCADE_MIGRATION, HEAD_TO_HEADS_MIGRATION, STAGE_REVIEW_MIGRATION]
+    up, down = HEAD_TO_HEADS_MIGRATION.read_text().split("-- migrate:down")
+    assert up.startswith("-- migrate:up")
+    assert "ALTER TABLE side_round_results ADD COLUMN IF NOT EXISTS boss_head_to_heads JSONB;" in up
+    assert "ALTER TABLE side_round_results DROP COLUMN IF EXISTS boss_head_to_heads;" in down
     up, down = CASCADE_MIGRATION.read_text().split("-- migrate:down")
     assert up.startswith("-- migrate:up")
     for table in ("side_submission_answers", "side_round_results"):
@@ -340,10 +346,13 @@ async def test_round_results_relay(connection: asyncpg.Connection):
         gates=gates,
         gates_passed=True,
         candidates_tried=[{"hotkey": "hk", "passed": True}],
+        boss_head_to_heads={"hk": {"beats_boss": True, "lower_bound": 0.01, "mean_gap": 0.1, "n_questions": 500}},
     )
     assert not await side_tournament.publish_side_round_result("side_1", 1, db, None, None)  # published once
     r1 = await side_tournament.get_side_round_result("side_1", 1, db)
     assert r1["gates"] == gates and r1["advanced_hotkeys"] == ["hk", "boss"] and r1["candidates_tried"][0]["hotkey"] == "hk"
+    assert r1["boss_head_to_heads"]["hk"]["beats_boss"] is True
+    assert (await side_tournament.get_side_round_results("side_1", db))[0]["boss_head_to_heads"]["hk"]["n_questions"] == 500
     assert side_tournament.next_start_model(r1) == ("hk/r1", "rev1")
 
     await side_tournament.start_side_round("side_1", 2, "maths", "hk/r1", db)

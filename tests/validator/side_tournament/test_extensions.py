@@ -1,5 +1,6 @@
 """The round cut with extensions: reserve selection, looks, and round_cut's plan / evaluate / decide steps on an in-memory
-store."""
+store. Cascade: round 1 (IF) keeps 4, round 2 (maths) keeps 1; each round reads its own stage's pool only; the boss is
+evaluated on every extension but never cut."""
 
 from types import SimpleNamespace
 
@@ -15,11 +16,17 @@ from validator.side_tournament import extensions
 TID = "tourn-x"
 
 
-def _pool(spare=1500, final=2000):
-    rows = [dict(question_id=f"r1-{i:04d}", split="r1", build_id=7) for i in range(500)]
-    rows += [dict(question_id=f"s-{i:04d}", split="spare", build_id=7) for i in reversed(range(spare))]
-    rows += [dict(question_id=f"f-{i:04d}", split="final", build_id=7) for i in range(final)]
+def _pool(spare=1500, final=2000, stage="if", split="r1", prefix=""):
+    build = 7 if stage == "maths" else None
+    rows = [dict(question_id=f"{prefix}{split}-{i:04d}", split=split, build_id=build, stage=stage) for i in range(500)]
+    rows += [dict(question_id=f"{prefix}s-{i:04d}", split="spare", build_id=build, stage=stage) for i in reversed(range(spare))]
+    rows += [dict(question_id=f"{prefix}f-{i:04d}", split="final", build_id=build, stage=stage) for i in range(final)]
     return rows
+
+
+def _cascade_pool(spare=1500):
+    """The IF pool (round 1) and the maths pool (round 2) of one tournament: their ids are disjoint."""
+    return _pool(spare=spare, final=0) + _pool(spare=spare, final=0, stage="maths", split="r2", prefix="m")
 
 
 def test_reserve_is_spare_then_final_only_when_available():
@@ -49,9 +56,11 @@ def test_max_looks_counts_only_the_reserve_left_by_earlier_rounds():
 
 
 def test_extension_keys_do_not_meet_round_numbers():
-    assert extensions.extension_key(1, 1) == 101 and extensions.extension_key(3, 7) == 307
+    assert extensions.extension_key(1, 1) == 101 and extensions.extension_key(2, 7) == 207
     with pytest.raises(ValueError):
-        extensions.extension_key(4, 1)
+        extensions.extension_key(3, 1)  # the cascade has no round 3
+    with pytest.raises(ValueError):
+        extensions.extension_key(4, 1)  # the final has no cut
     with pytest.raises(ValueError):
         extensions.extension_key(1, 0)
 
@@ -63,24 +72,26 @@ def _bits(p, seed, n):
     return (np.random.default_rng(seed).random(n) < p).astype(float).tolist()
 
 
-def _near_tie(n=500, field=10):
+def _near_tie(n=500, field=6):
+    """The 4th (cut) and 5th (next) by mean one answer apart; round 1 keeps 4."""
     base = np.random.default_rng(5).random(n) < 0.6
-    vecs = {f"top{i}": _bits(0.97, i, n) for i in range(7)}
+    vecs = {f"top{i}": _bits(0.97, i, n) for i in range(3)}
     vecs["cut"] = base.astype(float).tolist()
     v = base.copy()
     v[np.flatnonzero(base)[:1]] = False
     vecs["next"] = v.astype(float).tolist()
-    for i in range(field - 9):
+    for i in range(field - 5):
         vecs[f"low{i}"] = _bits(0.1, 50 + i, n)
     return vecs
 
 
 @pytest.fixture
 def store(monkeypatch):
-    s = SimpleNamespace(pool=_pool(), eval_sets={}, vectors={}, evaluated=[], ext_scores=None)
+    s = SimpleNamespace(pool=_cascade_pool(), eval_sets={}, vectors={}, evaluated=[], ext_scores=None, stages=[])
 
-    async def get_pool(tid, db, split=None):
-        return [dict(r) for r in s.pool if split is None or r["split"] == split]
+    async def get_pool(tid, db, split=None, stage=None):
+        s.stages.append(stage)
+        return [dict(r) for r in s.pool if (split is None or r["split"] == split) and (stage is None or r["stage"] == stage)]
 
     async def get_sets(tid, key, db):
         return [dict(shard=i, question_ids=ids) for i, ids in enumerate(s.eval_sets.get(key, []))]
@@ -105,9 +116,11 @@ def store(monkeypatch):
     return s
 
 
-async def _cut(n=1, final_split_available=False):
+async def _cut(n=1, final_split_available=False, ignore=frozenset()):
     config = SimpleNamespace(psql_db=object())
-    return await extensions.round_cut(TID, n, "task-1", config, load_records=None, final_split_available=final_split_available)
+    return await extensions.round_cut(
+        TID, n, "task-1", config, load_records=None, final_split_available=final_split_available, ignore_hotkeys=ignore
+    )
 
 
 async def test_undecided_cut_plans_an_extension_evaluates_it_and_then_decides(store):
@@ -121,9 +134,10 @@ async def test_undecided_cut_plans_an_extension_evaluates_it_and_then_decides(st
     cut = await _cut()
     assert cut.status == "decided" and cut.n_questions == 1000
     assert cut.confidence == pytest.approx(advance.look_confidence(4))
-    assert "cut" in cut.advanced and "next" not in cut.advanced and len(cut.advanced) == 8
+    assert "cut" in cut.advanced and "next" not in cut.advanced and len(cut.advanced) == 4
     assert await _cut() == cut  # idempotent: nothing more is planned or run
     assert list(store.eval_sets) == [101] and len(store.evaluated) == 1
+    assert set(store.stages) == {"if"}  # round 1 reads the IF pool only
 
 
 async def test_a_miner_missing_on_an_extension_is_evaluated_alone(store):
@@ -143,7 +157,7 @@ async def test_reserve_exhausted_cuts_by_mean(store):
         assert await _cut() is None
     assert sorted(store.eval_sets) == [101, 102, 103]
     cut = await _cut()
-    assert cut.status == "by_mean" and cut.n_questions == 2000 and len(cut.advanced) == 8
+    assert cut.status == "by_mean" and cut.n_questions == 2000 and len(cut.advanced) == 4
     assert not set(store.eval_sets[101][0]) & set(store.eval_sets[103][0])
 
 
@@ -152,29 +166,48 @@ async def test_no_reserve_cuts_by_mean_at_once(store):
     store.vectors[1] = _near_tie()
     cut = await _cut()
     assert cut.status == "by_mean" and cut.confidence == pytest.approx(0.99)
-    cut = await _cut(final_split_available=True)  # week 1: the final split is reserve too
+    cut = await _cut(final_split_available=True)  # the final split is reserve too when allowed
     assert cut is None and store.eval_sets[101][0][0] == "f-0000"
 
 
-async def test_later_round_level_counts_reserve_used_by_earlier_rounds(store):
-    store.eval_sets[101] = [[f"s-{i:04d}" for i in range(500)]]
-    store.vectors[2] = {f"m{i}": _bits(0.5, i, 500) for i in range(5)}  # 5 near-equal: undecided at 4
+async def test_a_later_round_reads_its_own_stage_pool_not_the_reserve_an_earlier_stage_used(store):
+    store.eval_sets[101] = [[f"s-{i:04d}" for i in range(500)]]  # round 1 used 500 IF spare questions
+    store.vectors[2] = {f"m{i}": _bits(0.5, i, 500) for i in range(5)}  # 5 near-equal: undecided at 1
     assert await _cut(n=2) is None
-    assert store.eval_sets[201] == [[f"s-{i:04d}" for i in range(500, 1000)]]
+    assert store.eval_sets[201] == [[f"ms-{i:04d}" for i in range(500)]]  # the maths spare, from its start
+    assert store.stages and set(store.stages) == {"maths"}
     store.vectors[201] = {h: [1.0] * 500 for h in store.vectors[2]}
-    store.ext_scores = None
     assert await _cut(n=2) is None  # still undecided: extension 202
+    assert store.eval_sets[202] == [[f"ms-{i:04d}" for i in range(500, 1000)]]
     store.vectors[202] = {h: [1.0] * 500 for h in store.vectors[2]}
-    cut = await _cut(n=2)  # looks allowed: 1 + 1000 left / 500 = 3
-    assert cut.status == "by_mean" and cut.confidence == pytest.approx(advance.look_confidence(3))
+    store.vectors[203] = {}
+    assert await _cut(n=2) is None  # looks allowed: 1 + 1500 / 500 = 4, so a third extension
+    store.vectors[203] = {h: [1.0] * 500 for h in store.vectors[2]}
+    cut = await _cut(n=2)
+    assert cut.status == "by_mean" and cut.confidence == pytest.approx(advance.look_confidence(4))
+    assert len(cut.advanced) == 1 and cut.runner_up is not None
+
+
+async def test_the_boss_is_evaluated_on_each_extension_but_never_in_the_cut(store):
+    boss = "boss"
+    store.vectors[1] = {**_near_tie(), boss: [1.0] * 500}
+    store.ext_scores = lambda h, n: [0.0 if h == "next" or h.startswith("low") else 1.0] * n
+    ignore = frozenset({boss})
+    assert await _cut(ignore=ignore) is None
+    assert await _cut(ignore=ignore) is None
+    assert boss in store.evaluated[0][1]
+    cut = await _cut(ignore=ignore)
+    assert cut.status == "decided" and boss not in cut.advanced and boss not in {m.hotkey for m in cut.miners}
+    combined = await extensions.combined_round_vectors(TID, 1, object())
+    assert len(combined[boss]) == 1000 and len(combined["cut"]) == 1000
 
 
 async def test_field_at_most_keep_needs_no_store(store):
-    store.vectors[2] = {"a": [1.0], "b": [0.0]}
+    store.vectors[2] = {"a": [1.0]}
     cut = await _cut(n=2)
-    assert cut.status == "no_test" and cut.advanced == ["a", "b"] and not store.eval_sets
+    assert cut.status == "no_test" and cut.advanced == ["a"] and not store.eval_sets
 
 
 async def test_empty_field_advances_nobody(store):
-    cut = await _cut(n=3)
+    cut = await _cut(n=2)
     assert cut.advanced == [] and cut.decided

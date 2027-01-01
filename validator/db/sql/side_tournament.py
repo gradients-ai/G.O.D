@@ -1046,7 +1046,7 @@ async def update_side_answers_code_review(
 # One row per cascade round. start_side_round stores the start model every player of the round starts from (the first
 # stored start stands); publish_side_round_result stores the outcome once. The next round starts from the winner's
 # repo@revision, or from this round's start model when it was carried forward (next_start_model).
-_ROUND_RESULT_JSON = ("gates", "candidates_tried")
+_ROUND_RESULT_JSON = ("gates", "candidates_tried", "boss_head_to_heads")
 
 
 async def start_side_round(
@@ -1125,9 +1125,11 @@ async def publish_side_round_result(
     gates: dict | None = None,
     gates_passed: bool | None = None,
     candidates_tried: list | None = None,
+    boss_head_to_heads: dict | None = None,
 ) -> bool:
     """Publish the round's outcome, once: a winner (hotkey and repo; the boss may win) or, with both None, carried forward
-    (nobody passed the gates). False when the round has no start row or is already published (nothing is written)."""
+    (nobody passed the gates). False when the round has no start row or is already published (nothing is written).
+    boss_head_to_heads: hotkey -> that challenger's head-to-head against the boss on the round (migration 233000)."""
     carried_forward = _round_outcome(winner_hotkey, winner_repo, winner_is_boss)
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -1136,7 +1138,7 @@ async def publish_side_round_result(
             UPDATE {cst.SIDE_ROUND_RESULTS_TABLE}
             SET winner_hotkey = $3, winner_repo = $4, winner_revision = $5, winner_is_boss = $6, carried_forward = $7,
                 advanced_hotkeys = $8, gates = $9::JSONB, gates_passed = $10, candidates_tried = $11::JSONB,
-                published_at = NOW(), updated_at = NOW()
+                boss_head_to_heads = $12::JSONB, published_at = NOW(), updated_at = NOW()
             WHERE tournament_id = $1 AND round_number = $2 AND published_at IS NULL
             """,
             tournament_id,
@@ -1150,6 +1152,7 @@ async def publish_side_round_result(
             json.dumps(gates) if gates is not None else None,
             gates_passed,
             json.dumps(candidates_tried) if candidates_tried is not None else None,
+            json.dumps(boss_head_to_heads) if boss_head_to_heads is not None else None,
         )
         return result == "UPDATE 1"
 

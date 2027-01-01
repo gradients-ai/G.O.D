@@ -1,54 +1,73 @@
-"""Driver of the affine answers side tournament (TournamentType.AFFINE_ANSWERS): one periodic cycle advances every active side
-tournament by one step. The stage is derived from the database on every call, never from memory, so a cycle can run every few
-minutes and again after a validator restart, and a step that already happened does nothing.
+"""Driver of the affine answers side tournament cascade (TournamentType.AFFINE_ANSWERS): one periodic cycle advances every
+active side tournament by one step. The stage is derived from the database on every call, never from memory, so a cycle can
+run every few minutes and again after a validator restart, and a step that already happened does nothing.
 
-Stages, in order (what in the database says the stage is done):
+The cascade (stages.py, decisions of 2027-01-01): round 1 IF, round 2 maths, the final (round 4) code. Every entrant submits
+once, before round 1: one repo (script) and one answers file per stage (side_submission_answers). So every check runs before
+round 1, per stage where the data differs; there is no window between rounds. The boss (BOSS_HOTKEY) plays every round as an
+entrant, with no answers file. Relay: every player of a round, the boss included, starts from the same start model, the
+previous round's winner (side_round_results).
+
+Stages, in order (what in the database says the stage is done; the returned names are for logs and tests):
 
   enrol        before the deadline (tournament created_at + SIDE_ENROL_WINDOW_HOURS): enrol.enrol_side_tournament commits each
-               entrant's hash. A pending tournament is activated first.            done: the deadline has passed
-  reveal       reveal.reveal_side_tournament fetches every committed answers file.  done: every submission is revealed or
-               An entrant not revealed SIDE_REVEAL_GRACE_HOURS after the deadline is rejected.            rejected
-  pool         pool.draw_pool with a seed made only now, after the last reveal.     done: side_pool has rows
-  clean        clean.clean_answers, then reveal.upload_cleaned_answers.             done: side_submissions.cleaned_at
-  scan         scan.py n-gram stage here, the embedding stage through run_embedding_scan_job (a GPU pod, embed_job.py).
-                                                                                    done: side_submissions.scanned_at
-  review       review.review_side_submissions; a miner under review is held, the others go on.  done: code_review resolved
-  copy check   copy_stage.run_copy_check once, after the review: the later commit of a copying pair (both on a tie) and a miner
-               copying public rollouts is held like a review hold (needs_review). done: side_submissions.copy_checked_at
-  R1, R2, R3   rounds.create_side_round_task (R2 and R3 with the advancers of the round before) -> wait for the round's
-               trainings and evaluations -> evals.collect_round_evals.    done: the round's task and its side_evals rows
-  cut          extensions.round_cut before the next round (or the final) starts: 8 -> 4 -> 1. An undecided cut adds 500
-               reserve questions per cycle (planned, then evaluated) until decided.  done: the cut is decided or by mean
-  final        final.run_final_step each cycle with [R3 winner, runner-up] until it returns True; then the tournament completes.
-               SIDE_FINAL_STAGE_HOURS after R3's evals were stored it is no longer called: the tournament needs an operator.
+               entrant's hashes. A pending tournament is activated first.                 done: the deadline has passed
+  reveal       reveal.reveal_stage_answers per stage file. A stage file not revealed SIDE_REVEAL_GRACE_HOURS after the
+               deadline is rejected (that file only: the entrant stays in).    done: every stage file revealed or rejected
+  pool         one pool per stage (pool.draw_stage_pool), each with its own seed from one secret made only now, after the
+               last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
+  clean, scan  per stage file: clean.clean_answers against the stage's pool, then the n-gram and embedding scan. A stage
+               file not cleaned and scanned SIDE_STAGE_GRACE_HOURS after the draw is rejected (fail closed: the entrant plays
+               without it).                                                     done: side_submission_answers.scanned_at
+  review       review.review_side_submissions, once per entrant (one repo for every stage); a miner under review is held.
+  copy check   copy_stage.run_copy_check once per stage, on that stage's cleaned files; a copier is held like a review hold.
+  roster       round 1 is created only when the roster is complete (_roster_complete): every live entrant is ready,
+               excluded or held past SIDE_REVIEW_HOLD_HOURS, and no stage file is still unchecked.
+  r1, r2       per round: start model stored (side_sql.start_side_round) -> round task (rounds.create_side_round_task, the
+               advancers of the round before plus the boss, everyone from the start model, each with its stage's answers
+               file) -> trainings and evaluations -> evals.collect_round_evals -> cut (extensions.round_cut: 8 -> 4 -> 1; the
+               boss is evaluated but never cut) -> gates (ROUND_GATES, build plan C7) -> publish (_publish_round: winner,
+               head-to-heads against the boss, advancers).                      done: side_round_results.published_at
+  final        final.run_final_step each cycle with [round 2 winner of the cut, runner-up], from round 2's published start
+               for the next round, until it returns True; then the tournament completes. SIDE_FINAL_STAGE_HOURS after round 2
+               was published it is no longer called: the tournament needs an operator.
 Round tasks go through the normal task evaluation of the lifecycle (their per-question losses are what collect_round_evals
 reads), so lifecycle is deliberately not told to skip them.
 
-A miner that fails a stage drops out (rejected with a reason) or is held; it never blocks the others. The rows_dropped_*
-columns of side_submissions are written after clean (pool, clean) and scan (scan).
+A miner that fails a stage drops out (rejected with a reason), plays without that stage's answers, or is held; it never
+blocks the others.
 """
 
 import asyncio
 import json
 import os
 import tempfile
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Iterator
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from uuid import UUID
 
+from huggingface_hub import HfApi
+from huggingface_hub.errors import RepositoryNotFoundError
+
 import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 import validator.infrastructure.service_constants as service_cst
+from core.constants.credentials import HUGGINGFACE_TOKEN
+from core.constants.credentials import RAYONLABS_HF_USERNAME
 from core.logging import LogContext
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
 from validator.infrastructure.minio_client import async_minio_client
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.side_tournament import advance
 from validator.side_tournament import clean
 from validator.side_tournament import copy_stage
@@ -61,6 +80,8 @@ from validator.side_tournament import reveal
 from validator.side_tournament import review
 from validator.side_tournament import rounds
 from validator.side_tournament import scan
+from validator.side_tournament import stages
+from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tournament.models import RoundStatus
 from validator.tournament.models import TournamentStatus
 from validator.tournament.models import TrainingStatus
@@ -79,20 +100,28 @@ SIDE_TOURNAMENT_ENABLED_ENV = "SIDE_TOURNAMENT_ENABLED"
 SIDE_CYCLE_INTERVAL_SECONDS = 300  # D11 default, waits on WanderingWeights
 SIDE_ENROL_WINDOW_HOURS = 72.0  # D11 default, waits on WanderingWeights: the deadline is created_at + this
 SIDE_REVEAL_GRACE_HOURS = (
-    12.0  # D11 default, waits on WanderingWeights: an entrant not revealed this long after the deadline is out
+    12.0  # D11 default, waits on WanderingWeights: a stage file not revealed this long after the deadline is rejected
 )
 SIDE_STAGE_GRACE_HOURS = (
-    6.0  # D11 default, waits on WanderingWeights: a miner not cleaned and scanned this long after the draw is out
+    6.0  # D11 default, waits on WanderingWeights: a stage file not cleaned and scanned this long after the draw is rejected
 )
 SIDE_REVIEW_HOLD_HOURS = 0.0  # D11 default, waits on WanderingWeights: how long round 1 waits, after the draw, for a held review
-SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R3's evals
-# Whether an undecided cut may also use the pool's final split once the spare split is used up (extensions.reserve_ids).
-# False holds the final split out for the final against the boss; week 1 has no boss and may set it (not wired yet).
+SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R2
+# Whether an undecided cut may also use the stage pool's final split once the spare split is used up
+# (extensions.reserve_ids). In the cascade only the code stage has a final split, and it has no cut: off.
 SIDE_FINAL_SPLIT_FOR_EXTENSIONS = False
-# plan section 2 step 12: R1-R3 here; the final (round SIDE_FINAL_ROUND_NUMBER) is run by final.run_final_step
-SIDE_ROUND_NUMBERS = tuple(n for n in rounds.SIDE_ROUND_NUMBERS if n != evals.SIDE_FINAL_ROUND_NUMBER)
 SIDE_REVIEW_PASS = review.ALLOWED
 SIDE_REVIEW_EXCLUDED = review.EXCLUDED
+
+# The cascade: the rounds the driver plays itself (R1 IF, R2 maths), then the final (code) that final.run_final_step plays.
+CASCADE_ROUNDS: tuple[stages.StageSpec, ...] = tuple(item for item in stages.CASCADE if not item.is_final)
+FINAL_STAGE: stages.StageSpec = next(item for item in stages.CASCADE if item.is_final)
+SIDE_ROUND_NUMBERS = tuple(item.round_number for item in CASCADE_ROUNDS)  # (1, 2)
+# The boss plays every round as an entrant (final.BOSS_HOTKEY, the same constant). It has no answers file and is never cut.
+BOSS_HOTKEY = EMISSION_BURN_HOTKEY
+# Round 1's start model: the task's own model. TODO(C9): from week 2 the previous champion's final model, once the verdict
+# stores it (side_final_verdicts has no champion model column yet).
+BASE_START_MODEL = rounds.BASE_START_MODEL
 
 _TRAINING_DONE = frozenset({TrainingStatus.SUCCESS.value, TrainingStatus.FAILURE.value})
 _EVALUATION_DONE = frozenset({"success", "failure"})
@@ -103,19 +132,46 @@ def side_tournament_enabled() -> bool:
 
 
 class EmbeddingScanUnavailable(RuntimeError):
-    """The embedding half of the smuggling scan cannot run here. The miner stays unscanned (fail closed), never unchecked."""
+    """The embedding half of the smuggling scan cannot run here. The stage file stays unscanned (fail closed), never
+    unchecked."""
 
 
 @dataclass
 class PoolSource:
-    """The Affine build the pool is drawn from: every candidate question with its gold answer, and the train file's ids."""
+    """A stage's question set: every candidate question with its reference text (maths: the gold answer), the ids of its
+    train file, and where it came from (maths: the Affine build; IF and code: the frozen stage file set, source_ref)."""
 
-    build_id: int
+    build_id: int | None
     candidates: list[pool.Candidate]
     train_ids: set[str]
+    source_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class GateOutcome:
+    """A round candidate's gates (build plan C7). ran False: no gate ran (not built), which does not stop the candidate."""
+
+    passed: bool
+    gates: dict = field(default_factory=dict)
+    ran: bool = True
+
+
+# (tournament id, round number, start model repo, candidate hotkey, candidate repo, config) -> the candidate's gates, or
+# None while they are still running (call again next cycle). Idempotent, one step per call (C7's run_round_gates).
+RoundGates = Callable[[str, int, str, str, str, Config], Awaitable[GateOutcome | None]]
 
 
 # --- Injectable edges: the parts that need the network, a GPU or the bucket. Tests replace them. ----------------------------
+
+
+async def gates_not_built(
+    tournament_id: str, round_number: int, start_model_repo: str, hotkey: str, candidate_repo: str, config: Config
+) -> GateOutcome:
+    """The gate hook until build plan C7 lands: no gate runs, the candidate is not stopped, and the round records that."""
+    return GateOutcome(passed=True, gates={"status": "not_built", "note": "per-round gates (build plan C7) not built"}, ran=False)
+
+
+ROUND_GATES: RoundGates = gates_not_built  # C7 replaces it with gates.run_round_gates
 
 
 async def _fetch_build(config: Config, build_id: int | None):
@@ -196,17 +252,32 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
     return PoolSource(build_id=build.build_id, candidates=list(candidates.values()), train_ids=train_ids)
 
 
-async def pin_build(config: Config, build_id: int) -> None:
-    """Pin the pool's Affine build on the content service so retention keeps it for the round tasks (idempotent). The pin
-    is not released when the tournament ends yet: an operator unpins it (AFFINE_GRPO_UNPIN_ENDPOINT)."""
-    from validator.infrastructure.content_service import post_content_service
+async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> PoolSource:
+    """An IF or code stage's question set from its frozen stage file set (side/datasets/<stage>/<version>/ in the content
+    bucket, stages.StageSpec.dataset_version). Not built (build plan C6 builds the stage files and their loader): raises
+    NotImplementedError, so the pool stage holds with a clear reason."""
+    raise NotImplementedError(
+        f"The {stage.value} stage's question set loader (build plan C6) is not built; "
+        f"dataset version {stages.spec(stage).dataset_version}"
+    )
 
-    await post_content_service(service_cst.AFFINE_GRPO_PIN_ENDPOINT.format(build_id=build_id), config.keypair)
+
+async def load_stage_source(config: Config, stage: stages.Stage | str, build_id: int | None = None) -> PoolSource:
+    """A stage's question set: maths is the Affine build (load_pool_source; build_id pins it), IF and code their stage files."""
+    stage = stages.as_stage(stage)
+    if stage == stages.Stage.MATHS:
+        return await load_pool_source(config, build_id)
+    return await load_stage_manifest_source(config, stage)
 
 
-async def load_extension_records(config: Config, build_id: int, task, question_ids: list[str]) -> list[dict]:
-    """The test records of an extension's questions, cut from the pool's build and written as prep writes a round task's
-    test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format)."""
+async def load_extension_records(
+    config: Config, build_id: int | None, task, question_ids: list[str], stage: str = stages.Stage.MATHS.value
+) -> list[dict]:
+    """The test records of an extension's questions, cut from the stage's question set and written as prep writes a round
+    task's test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format). Maths only for now:
+    the IF stage's records come with its stage files (build plan C6)."""
+    if stages.as_stage(stage) != stages.Stage.MATHS:
+        raise NotImplementedError(f"Extension records of the {stage} stage need its stage files (build plan C6)")
     from validator.side_tournament.round_test_set import question_rows
     from validator.tasks.datasets.preparation import change_to_json_format
     from validator.tasks.datasets.preparation import columns_for_split
@@ -231,20 +302,47 @@ async def read_object(object_key: str) -> bytes:
 
 
 async def run_embedding_scan_job(
-    tournament_id: str, hotkey: str, rows: list[dict], pool_questions: list[dict], psql_db: PSQLDB | None = None
+    tournament_id: str,
+    hotkey: str,
+    rows: list[dict],
+    pool_questions: list[dict],
+    psql_db: PSQLDB | None = None,
+    stage: str | None = None,
 ) -> list[str]:
-    """Ids of rows whose chunks embed near a pool question (stage 2 of the scan). rows are the n-gram survivors,
-    pool_questions a list of {"id", "question"}.
+    """Ids of rows whose chunks embed near a pool question (stage 2 of the scan). rows are the n-gram survivors of one
+    stage file, pool_questions that stage's pool as a list of {"id", "question"}.
 
     Runs ops/tools/side_tournament/scan_embed.py as a pod on the GRPO evaluator image, holding an eval GPU reservation
-    (embed_job.py). Any failure (no capacity, pod error, unusable result) raises EmbeddingScanUnavailable: the miner stays
-    unscanned, is retried next cycle and, after SIDE_STAGE_GRACE_HOURS, is dropped from the tournament. Fails closed."""
+    (embed_job.py). Any failure (no capacity, pod error, unusable result) raises EmbeddingScanUnavailable: the stage file
+    stays unscanned, is retried next cycle and, after SIDE_STAGE_GRACE_HOURS, is rejected. Fails closed. The job's ledger
+    row is keyed per hotkey, not per stage (build plan C10 owns that)."""
     if psql_db is None:
         raise EmbeddingScanUnavailable("no database for the embedding scan ledger")
     try:
         return await embed_job.run_embedding_scan(tournament_id, hotkey, rows, pool_questions, psql_db)
     except embed_job.EmbedJobError as e:
-        raise EmbeddingScanUnavailable(str(e)) from e
+        raise EmbeddingScanUnavailable(f"{stage or 'answers'}: {e}") from e
+
+
+async def check_winner_model(repo: str) -> tuple[str | None, str | None]:
+    """(hub revision, rejection) of a round winner's trained repo: the revision the next round starts from, or why the repo
+    cannot be a start model (not full weights, D10; missing). Other hub errors raise: retried next cycle."""
+    try:
+        rejection = await full_model_rejection(repo)
+    except RepositoryNotFoundError:
+        return None, "the repo does not exist"
+    if rejection is not None:
+        return None, rejection
+    info = await asyncio.to_thread(HfApi(token=HUGGINGFACE_TOKEN).model_info, repo)
+    return info.sha, None
+
+
+async def pin_build(config: Config, build_id: int) -> None:
+    """Pin the pool's Affine build on the content service so retention keeps it for the round tasks (idempotent). The pin
+    is not released when the tournament ends yet: an operator unpins it (AFFINE_GRPO_UNPIN_ENDPOINT)."""
+    from validator.infrastructure.content_service import post_content_service
+
+    await post_content_service(service_cst.AFFINE_GRPO_PIN_ENDPOINT.format(build_id=build_id), config.keypair)
 
 
 # --- Helpers ---------------------------------------------------------------------------------------------------------
@@ -262,150 +360,280 @@ def _live(submissions: list[dict]) -> list[dict]:
     return [s for s in submissions if not s.get("rejected_at")]
 
 
+def _open(row: dict) -> bool:
+    """A stage file still in play (not rejected)."""
+    return not row.get("rejected_at")
+
+
+def _checked(row: dict) -> bool:
+    """A stage file through clean and scan (a rejected one is settled too, see _settled)."""
+    return bool(row.get("scanned_at")) and _open(row)
+
+
+def _settled(row: dict) -> bool:
+    return _checked(row) or not _open(row)
+
+
+def _output_repo(expected_repo_name: str) -> str:
+    return f"{RAYONLABS_HF_USERNAME}/{expected_repo_name}"
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def _final_module():
+    """final.py, imported late so this module loads without it (tests replace it)."""
+    from validator.side_tournament import final
+
+    return final
+
+
 class _Run:
-    """What one step loads at most once: the pool source and the n-gram index."""
+    """What one step loads at most once: each stage's pool rows, question set and n-gram index."""
 
     def __init__(self, tournament_id: str, config: Config):
         self.tournament_id = tournament_id
         self.config = config
         self.db = config.psql_db
-        self._source: PoolSource | None = None
-        self._index: scan.PoolIndex | None = None
-        self.pool_rows: list[dict] = []
+        self.pool_rows: dict[str, list[dict]] = {}
+        self._sources: dict[str, PoolSource] = {}
+        self._indexes: dict[str, scan.PoolIndex] = {}
 
-    async def source(self) -> PoolSource:
-        if self._source is None:
-            build_ids = {row["build_id"] for row in self.pool_rows}
-            self._source = await load_pool_source(self.config, next(iter(build_ids)) if len(build_ids) == 1 else None)
-        return self._source
+    def pool_ids(self, stage: str) -> set[str]:
+        return {row["question_id"] for row in self.pool_rows.get(stage, [])}
+
+    def _build_id(self, stage: str) -> int | None:
+        build_ids = {row.get("build_id") for row in self.pool_rows.get(stage, [])}
+        return next(iter(build_ids)) if len(build_ids) == 1 else None
+
+    async def source(self, stage: str) -> PoolSource:
+        if stage not in self._sources:
+            self._sources[stage] = await load_stage_source(self.config, stage, self._build_id(stage))
+        return self._sources[stage]
 
     async def rollout_chunks(self, ids: set[str]) -> Iterator[dict[str, list[str]]]:
-        """The public rollouts of these question ids, from the pool's build (see load_rollout_chunks)."""
-        build_ids = {row["build_id"] for row in self.pool_rows}
-        return await load_rollout_chunks(self.config, next(iter(build_ids)), ids)
+        """The public rollouts of these question ids, from the maths pool's build (only Affine publishes rollouts)."""
+        return await load_rollout_chunks(self.config, self._build_id(stages.Stage.MATHS.value), ids)
 
-    async def index(self) -> scan.PoolIndex:
-        if self._index is None:
-            source = await self.source()
-            ids = {row["question_id"] for row in self.pool_rows}
-            self._index = scan.PoolIndex.build((c.prompt, c.answer) for c in source.candidates if c.id in ids)
-        return self._index
-
-
-# --- Stages ----------------------------------------------------------------------------------------------------------------
+    async def index(self, stage: str) -> scan.PoolIndex:
+        if stage not in self._indexes:
+            source = await self.source(stage)
+            ids = self.pool_ids(stage)
+            self._indexes[stage] = scan.PoolIndex.build((c.prompt, c.answer) for c in source.candidates if c.id in ids)
+        return self._indexes[stage]
 
 
-async def _reveal_stage(run: _Run, deadline: datetime, now: datetime) -> list[dict]:
-    """Reveal what is left; reject what is still unrevealed after the grace. Returns the submissions as they stand."""
+async def _entries(run: _Run) -> dict[str, dict]:
+    """The live entrants (side_submissions not rejected), by hotkey."""
+    return {s["hotkey"]: s for s in _live(await side_sql.get_side_submissions(run.tournament_id, run.db))}
+
+
+async def _stage_files(run: _Run, entries: dict[str, dict], stage: str | None = None) -> list[dict]:
+    """The stage files (side_submission_answers rows) of the live entrants; stage None: every stage's."""
+    rows = await side_sql.get_side_submission_answers(run.tournament_id, run.db, stage=stage)
+    return [row for row in rows if row["hotkey"] in entries]
+
+
+# --- Before round 1: reveal, pools, clean, scan, review, copy check, per stage ------------------------------------------
+
+
+async def _reveal_stage(run: _Run, deadline: datetime, now: datetime) -> bool:
+    """Reveal every stage file left; reject a stage file still unrevealed after the grace. True when none is pending."""
     tid = run.tournament_id
-    submissions = await side_sql.get_side_submissions(tid, run.db)
-    if any(not s.get("revealed_at") and not s.get("rejected_at") for s in submissions):
-        await reveal.reveal_side_tournament(tid, run.db, deadline, now)
-        submissions = await side_sql.get_side_submissions(tid, run.db)
-    if now >= deadline + timedelta(hours=SIDE_REVEAL_GRACE_HOURS):
-        for s in submissions:
-            if not s.get("revealed_at") and not s.get("rejected_at"):
-                logger.warning(f"Rejecting {s['hotkey']} in {tid}: answers not revealed within {SIDE_REVEAL_GRACE_HOURS} h")
-                await side_sql.mark_side_submission_rejected(tid, s["hotkey"], "answers not revealed in time", run.db)
-        submissions = await side_sql.get_side_submissions(tid, run.db)
-    return submissions
+    entries = await _entries(run)
+    pending = [r for r in await _stage_files(run, entries) if not r.get("revealed_at") and _open(r)]
+    for row in pending:
+        with LogContext(node_hotkey=row["hotkey"]):
+            try:
+                await reveal.reveal_stage_answers(tid, row, run.db)
+            except Exception as e:  # noqa: BLE001 - one file never blocks the others; retried next cycle
+                logger.warning(f"Side reveal of the {row['stage']} file of {row['hotkey']} in {tid} failed: {e}")
+    if not pending:
+        return True
+    pending = [r for r in await _stage_files(run, entries) if not r.get("revealed_at") and _open(r)]
+    if pending and now >= deadline + timedelta(hours=SIDE_REVEAL_GRACE_HOURS):
+        for row in pending:
+            logger.warning(f"Rejecting the {row['stage']} file of {row['hotkey']} in {tid}: not revealed in time")
+            await side_sql.mark_side_answers_rejected(tid, row["hotkey"], row["stage"], "answers not revealed in time", run.db)
+        return True
+    return not pending
 
 
-async def _draw_pool(run: _Run) -> bool:
-    """Draw and store the pool; the seed is made here, after the last reveal. False when it cannot be drawn now."""
+async def _draw_pools(run: _Run) -> str | None:
+    """Draw and store every stage pool not drawn yet, each with its own seed from one secret made here, after the last
+    reveal. None when every pool is drawn; 'pool' once drawn now; 'pool-hold' when a stage's questions cannot be loaded."""
     tid = run.tournament_id
-    try:
-        source = await load_pool_source(run.config, None)
-        await pin_build(run.config, source.build_id)
-        seed = pool.derive_seed(pool.make_seed(), tid)
-        splits = pool.draw_pool(source.candidates, seed)
-    except Exception as e:  # noqa: BLE001 - content service down, too few questions: retried next cycle
-        logger.error(f"Side tournament {tid}: the pool cannot be drawn yet: {e}")
+    missing = [item for item in stages.CASCADE if not run.pool_rows.get(item.stage.value)]
+    if not missing:
+        return None
+    secret = pool.make_seed()
+    drawn = []
+    for item in missing:
+        try:
+            source = await load_stage_source(run.config, item.stage)
+            if item.stage == stages.Stage.MATHS:
+                await pin_build(run.config, source.build_id)
+            seed = pool.derive_seed(secret, tid, item.stage)
+            drawn.append((item, source, seed, pool.draw_stage_pool(source.candidates, seed, item.stage)))
+        except Exception as e:  # noqa: BLE001 - content service down, too few questions, loader not built: retried
+            logger.error(f"Side tournament {tid}: the {item.stage.value} pool cannot be drawn yet: {e}")
+            return "pool-hold"
+    for item, source, seed, splits in drawn:  # inserted only once every missing stage could be drawn
+        stage = item.stage.value
+        await side_sql.insert_side_pool(
+            tid, seed, source.build_id, pool.pool_rows(splits), run.db, stage=stage, source_ref=source.source_ref
+        )
+        run._sources[stage] = source
+        logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref or source.build_id}), "
+                    f"{len(pool.pool_ids(splits))} questions")  # fmt: skip
+    return "pool"
+
+
+async def _clean_one(run: _Run, row: dict) -> None:
+    tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
+    source = await run.source(stage)
+    answers = clean.parse_answers(await read_object(row["answers_object_key"]))
+    cleaned, report = clean.clean_answers(answers, source.train_ids, run.pool_ids(stage))
+    del answers
+    await reveal.upload_stage_answers(tid, hotkey, stage, cleaned)
+    dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
+    await side_sql.mark_side_answers_cleaned(tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db)
+    logger.info(f"Cleaned the {stage} file of {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept")
+
+
+async def _scan_one(run: _Run, row: dict) -> None:
+    tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
+    rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey, stage)))
+    keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
+    report = scan.scan_ngram(keyed, await run.index(stage), hotkey)
+    dropped = set(report.dropped_ngram_ids)
+    survivors = [r for r in keyed if r["id"] not in dropped]
+    source = await run.source(stage)
+    ids = run.pool_ids(stage)
+    questions = [{"id": c.id, "question": c.prompt} for c in source.candidates if c.id in ids]
+    scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions, run.db, stage=stage))
+    if report.dropped_scan:
+        await reveal.upload_stage_answers(tid, hotkey, stage, list(scan.keep_rows(rows, report)))
+    await side_sql.mark_side_answers_scanned(tid, hotkey, stage, report.dropped_scan, run.db)
+    logger.info(f"Scanned the {stage} file of {hotkey} in {tid}: {report.summary(max_examples=0)}")
+
+
+async def _per_file(step_name: str, run: _Run, rows: list[dict], step) -> None:
+    """Run a step for each stage file; one file's failure is logged and retried next cycle, never blocking the others."""
+    for row in rows:
+        with LogContext(node_hotkey=row["hotkey"]):
+            try:
+                await step(run, row)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"Side {step_name} of the {row['stage']} file of {row['hotkey']} in {run.tournament_id} failed, "
+                    f"retrying later: {e}"
+                )
+
+
+def _ready(entry: dict) -> bool:
+    return entry.get("code_review") in SIDE_REVIEW_PASS
+
+
+def _held(entry: dict) -> bool:
+    return entry.get("code_review") not in SIDE_REVIEW_PASS | SIDE_REVIEW_EXCLUDED
+
+
+def _roster_complete(entries: dict[str, dict], files: list[dict], now: datetime, drawn_at: datetime) -> bool:
+    """Round 1 may be created: every stage file is checked or rejected, and every live entrant is ready, excluded, or
+    held past SIDE_REVIEW_HOLD_HOURS after the draw (it then does not play). The lesson of a round created with one
+    player: never start while a check of someone is still running."""
+    if not all(_settled(row) for row in files):
         return False
-    await side_sql.insert_side_pool(tid, seed, source.build_id, pool.pool_rows(splits), run.db)
-    run._source = source
-    logger.info(f"Side tournament {tid}: pool drawn from build {source.build_id}, {len(pool.pool_ids(splits))} questions")
+    held = [entry for entry in entries.values() if _held(entry)]
+    return not held or now >= drawn_at + timedelta(hours=SIDE_REVIEW_HOLD_HOURS)
+
+
+async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
+    """The copy check of each stage, once, on that stage's checked files. False when one could not run (retried)."""
+    tid = run.tournament_id
+    for item in stages.CASCADE:
+        stage = item.stage.value
+        live = [
+            dict(
+                hotkey=row["hotkey"],
+                code_review=entries[row["hotkey"]].get("code_review"),
+                committed_at=entries[row["hotkey"]].get("committed_at"),
+                copy_checked_at=row.get("copy_checked_at"),
+            )
+            for row in await _stage_files(run, entries, stage)
+            if _checked(row)
+        ]
+        if not live or copy_stage.already_run(live):
+            continue
+        try:
+            await copy_stage.run_copy_check(
+                tid, live, run.db, read_object, run.rollout_chunks, run.config.discord_url, stage=stage
+            )
+        except Exception as e:  # noqa: BLE001 - answers or rollouts unreadable: nobody plays unchecked, retried next cycle
+            logger.warning(f"Side tournament {tid}: the {stage} copy check could not run, retrying later: {e}")
+            return False
+        entries.update(await _entries(run))  # a hold changes code_review, which the next stage's check reads
     return True
 
 
-async def _clean_one(run: _Run, submission: dict) -> None:
-    tid, hotkey = run.tournament_id, submission["hotkey"]
-    source = await run.source()
-    answers = clean.parse_answers(await read_object(submission["answers_object_key"]))
-    pool_ids = {row["question_id"] for row in run.pool_rows}
-    cleaned, report = clean.clean_answers(answers, source.train_ids, pool_ids)
-    await reveal.upload_cleaned_answers(tid, hotkey, cleaned, run.db)
-    dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
-    await side_sql.mark_side_submission_cleaned(tid, hotkey, report.dropped_pool, dropped_clean, run.db)
-    logger.info(f"Cleaned {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept")
-
-
-async def _scan_one(run: _Run, submission: dict) -> None:
-    tid, hotkey = run.tournament_id, submission["hotkey"]
-    rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey)))
-    keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
-    report = scan.scan_ngram(keyed, await run.index(), hotkey)
-    dropped = set(report.dropped_ngram_ids)
-    survivors = [row for row in keyed if row["id"] not in dropped]
-    source = await run.source()
-    ids = {row["question_id"] for row in run.pool_rows}
-    questions = [{"id": c.id, "question": c.prompt} for c in source.candidates if c.id in ids]
-    scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions, run.db))
-    if report.dropped_scan:
-        await reveal.upload_cleaned_answers(tid, hotkey, list(scan.keep_rows(rows, report)), run.db)
-    await side_sql.mark_side_submission_scanned(tid, hotkey, report.dropped_scan, run.db)
-    logger.info(f"Scanned {hotkey} in {tid}: {report.summary(max_examples=0)}")
-
-
-async def _per_miner(stage: str, run: _Run, submissions: list[dict], step) -> None:
-    """Run a stage for each miner; one miner's failure is logged and retried next cycle, never blocking the others."""
-    for submission in submissions:
-        with LogContext(node_hotkey=submission["hotkey"]):
-            try:
-                await step(run, submission)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"Side {stage} of {submission['hotkey']} in {run.tournament_id} failed, retrying later: {e}")
-
-
-def _ready(s: dict) -> bool:
-    return bool(s.get("scanned_at")) and s.get("code_review") in SIDE_REVIEW_PASS
-
-
 async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
-    """Clean, scan and review the live miners. The hotkeys that play round 1 when it can start now, else None."""
+    """Clean, scan, review and copy check every live entrant's stage files. The hotkeys that play round 1 once the roster
+    is complete (_roster_complete), else None."""
     tid = run.tournament_id
-    live = _live(await side_sql.get_side_submissions(tid, run.db))
-    await _per_miner("clean", run, [s for s in live if not s.get("cleaned_at")], _clean_one)
-    live = _live(await side_sql.get_side_submissions(tid, run.db))
-    await _per_miner("scan", run, [s for s in live if s.get("cleaned_at") and not s.get("scanned_at")], _scan_one)
-    live = _live(await side_sql.get_side_submissions(tid, run.db))
+    entries = await _entries(run)
+    for item in stages.CASCADE:
+        stage = item.stage.value
+        files = await _stage_files(run, entries, stage)
+        await _per_file(
+            "clean", run, [r for r in files if r.get("revealed_at") and not r.get("cleaned_at") and _open(r)], _clean_one
+        )
+        files = await _stage_files(run, entries, stage)
+        await _per_file(
+            "scan", run, [r for r in files if r.get("cleaned_at") and not r.get("scanned_at") and _open(r)], _scan_one
+        )
 
+    files = await _stage_files(run, entries)
     drawn_at = _utc(await side_sql.get_side_pool_drawn_at(tid, run.db) or now)
-    if now >= drawn_at + timedelta(hours=SIDE_STAGE_GRACE_HOURS):
-        for s in live:
-            if not s.get("scanned_at"):
-                logger.warning(f"Rejecting {s['hotkey']} in {tid}: cleaning and scan did not finish in time")
-                await side_sql.mark_side_submission_rejected(tid, s["hotkey"], "cleaning and scan did not finish in time", run.db)
-        live = _live(await side_sql.get_side_submissions(tid, run.db))
-    elif any(not s.get("scanned_at") for s in live):
-        return None
+    unsettled = [row for row in files if not _settled(row)]
+    if unsettled:
+        if now < drawn_at + timedelta(hours=SIDE_STAGE_GRACE_HOURS):
+            return None
+        for row in unsettled:
+            logger.warning(
+                f"Rejecting the {row['stage']} file of {row['hotkey']} in {tid}: clean and scan did not finish in time"
+            )
+            reason = "cleaning and scan did not finish in time"
+            await side_sql.mark_side_answers_rejected(tid, row["hotkey"], row["stage"], reason, run.db)
+        files = await _stage_files(run, entries)
 
-    if any(s.get("scanned_at") for s in live):
-        await review.review_side_submissions(tid, run.db, run.config.discord_url)
-        live = _live(await side_sql.get_side_submissions(tid, run.db))
-        if not copy_stage.already_run(live):
-            try:
-                await copy_stage.run_copy_check(tid, live, run.db, read_object, run.rollout_chunks, run.config.discord_url)
-            except Exception as e:  # noqa: BLE001 - answers or rollouts unreadable: nobody plays unchecked, retried next cycle
-                logger.warning(f"Side tournament {tid}: the copy check could not run, retrying later: {e}")
-                return None
-            live = _live(await side_sql.get_side_submissions(tid, run.db))
-    held = [s for s in live if s.get("scanned_at") and s.get("code_review") not in SIDE_REVIEW_PASS | SIDE_REVIEW_EXCLUDED]
-    if held and now < drawn_at + timedelta(hours=SIDE_REVIEW_HOLD_HOURS):
+    await review.review_side_submissions(tid, run.db, run.config.discord_url)
+    entries = await _entries(run)
+    if not await _copy_checks(run, entries):
         return None
-    for s in held:
-        logger.warning(f"Side tournament {tid}: {s['hotkey']} is held in code review ({s.get('code_review')}); not in round 1")
-    return [s["hotkey"] for s in live if _ready(s)]
+    if not _roster_complete(entries, files, now, drawn_at):
+        return None
+    for entry in entries.values():
+        if _held(entry):
+            logger.warning(f"Side tournament {tid}: {entry['hotkey']} is held ({entry.get('code_review')}); not in round 1")
+    return [hotkey for hotkey, entry in entries.items() if _ready(entry)]
+
+
+async def _answers_urls(run: _Run, stage: str, hotkeys: list[str]) -> dict[str, str]:
+    """hotkey -> the public url of its checked answers file of this stage; a player without one trains without answers."""
+    entries = await _entries(run)
+    checked = {row["hotkey"] for row in await _stage_files(run, entries, stage) if _checked(row)}
+    return {
+        hotkey: async_minio_client.get_public_url(
+            service_cst.BUCKET_NAME, reveal.cleaned_object_key(run.tournament_id, hotkey, stage)
+        )
+        for hotkey in hotkeys
+        if hotkey in checked
+    }
+
+
+# --- Rounds --------------------------------------------------------------------------------------------------------------
 
 
 async def _round_task_id(tid: str, round_number: int, db) -> str | None:
@@ -428,7 +656,8 @@ async def _round_settled(task_id: str, db) -> bool:
 
 
 async def _round_cut(run: _Run, round_number: int) -> advance.CutResult | None:
-    """The round's settled cut, or None while an extension of it is planned or evaluated (extensions.round_cut)."""
+    """The round's settled cut, or None while an extension of it is planned or evaluated (extensions.round_cut). The boss
+    is evaluated on every extension but never cut."""
     task_id = await _round_task_id(run.tournament_id, round_number, run.db)
     return await extensions.round_cut(
         run.tournament_id,
@@ -437,65 +666,146 @@ async def _round_cut(run: _Run, round_number: int) -> advance.CutResult | None:
         run.config,
         load_records=load_extension_records,
         final_split_available=SIDE_FINAL_SPLIT_FOR_EXTENSIONS,
+        ignore_hotkeys=frozenset({BOSS_HOTKEY}),
     )
 
 
-async def _start_round(run: _Run, round_number: int, hotkeys: list[str]) -> str:
-    tid = run.tournament_id
+async def _start_round(run: _Run, item: stages.StageSpec, players: list[str], start: tuple[str, str | None]) -> str:
+    """Store the round's start model (the first stored stands), then create its task for the players and the boss, every
+    one from that start model, each player with its checked answers file of the stage."""
+    tid, n, stage = run.tournament_id, item.round_number, item.stage.value
+    final = _final_module()
     try:
-        created = await rounds.create_side_round_task(tid, round_number, hotkeys, run.config)
+        previous = await side_sql.get_previous_side_champion(tid, run.db)
+        await final.ensure_boss_participant(tid, previous, run.config)
+    except Exception as e:  # noqa: BLE001 - no boss script yet: the round waits for it (retried each cycle)
+        logger.error(f"Side tournament {tid}: the boss cannot be entered for round {n}: {e}")
+        return f"r{n}-hold"
+    result = await side_sql.start_side_round(tid, n, stage, start[0], run.db, start_model_revision=start[1])
+    start_repo = result["start_model_repo"]
+    answers_urls = await _answers_urls(run, stage, players)
+    try:
+        created = await rounds.create_side_round_task(
+            tid, n, [*players, BOSS_HOTKEY], run.config, start_model_repo=start_repo, answers_urls=answers_urls
+        )
     except rounds.SideRoundError as e:
-        logger.error(f"Side tournament {tid}: round {round_number} cannot be created yet: {e}")
-        return f"round{round_number}-hold"
-    # Each player's own cleaned answers; upload_cleaned_answers set them on the tasks that existed at clean time (none).
-    for hotkey in created.players:
-        url = async_minio_client.get_public_url(service_cst.BUCKET_NAME, reveal.cleaned_object_key(tid, hotkey))
-        await task_sql.set_answers_url(str(created.task.task_id), hotkey, url, run.db)
+        logger.error(f"Side tournament {tid}: round {n} cannot be created yet: {e}")
+        return f"r{n}-hold"
     await tournament_sql.update_round_status(created.round_id, RoundStatus.ACTIVE, run.db)
-    return f"round{round_number}-created"
+    return f"r{n}-created"
 
 
-async def _rounds_and_final(run: _Run, r1_hotkeys: list[str] | None, final_step, now: datetime) -> str:
+def boss_head_to_heads(vectors: dict[str, list[float]]) -> dict[str, dict]:
+    """hotkey -> each challenger's head-to-head against the boss on the round's questions (advance.final_beats_boss, the
+    final's margin). beats_boss None when the boss has no result on the round."""
+    boss = vectors.get(BOSS_HOTKEY)
+    out: dict[str, dict] = {}
+    for hotkey, vector in sorted(vectors.items()):
+        if hotkey == BOSS_HOTKEY:
+            continue
+        if boss is None or len(boss) != len(vector) or not vector:
+            out[hotkey] = dict(beats_boss=None, lower_bound=None, mean_gap=None, n_questions=len(vector),
+                               reason="the boss has no result on the round")  # fmt: skip
+            continue
+        verdict = advance.final_beats_boss(vector, boss)
+        out[hotkey] = dict(beats_boss=verdict.passed, lower_bound=verdict.lower_bound, mean_gap=verdict.mean_gap,
+                           n_questions=len(vector), reason="paired against the boss at 99%")  # fmt: skip
+    return out
+
+
+def winner_candidates(cut: advance.CutResult, vectors: dict[str, list[float]]) -> list[str]:
+    """Who may win the round, in the order they are tried (DP3): the advancers and the boss, by mean on the round's
+    questions (the cut's), best first."""
+    pool_of = [h for h in dict.fromkeys([*cut.advanced, BOSS_HOTKEY]) if h in vectors]
+    return sorted(pool_of, key=lambda h: (-_mean(vectors[h]), h))
+
+
+async def _notify(run: _Run, message: str) -> None:
+    logger.info(message)
+    if run.config.discord_url:
+        try:
+            await send_to_discord(run.config.discord_url, message)
+        except Exception as e:  # noqa: BLE001 - the log line and the round result are the record
+            logger.error(f"Failed to send the side round line: {e}")
+
+
+async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result: dict, cut: advance.CutResult) -> str:
+    """Pick the round's winner and publish the round once (side_sql.publish_side_round_result).
+
+    Candidates (winner_candidates) are tried in order: the trained repo must be full weights (its hub revision is pinned),
+    then the round's gates (ROUND_GATES) must pass. The first that passes wins; its model is every player's start model in
+    the next round. Nobody passes: carried forward (the next round starts from this round's start model). The advancers
+    advance either way. The head-to-heads against the boss are stored for the final's payout."""
+    tid, n, db = run.tournament_id, item.round_number, run.db
+    vectors = await extensions.combined_round_vectors(tid, n, db)
+    tried: list[dict] = []
+    winner: tuple[str, str, str | None, GateOutcome] | None = None
+    for hotkey in winner_candidates(cut, vectors):
+        repo = _output_repo(await task_sql.get_expected_repo_name(UUID(task_id), hotkey, db))
+        try:
+            revision, rejection = await check_winner_model(repo)
+        except Exception as e:  # noqa: BLE001 - hub error: not the candidate's fault, retried next cycle
+            logger.warning(f"Side round {n} of {tid}: cannot check {repo} yet: {e}")
+            return f"r{n}-hold"
+        if rejection is not None:
+            tried.append(dict(hotkey=hotkey, repo=repo, revision=None, rejected=rejection, gates_passed=None))
+            continue
+        outcome = await ROUND_GATES(tid, n, result["start_model_repo"], hotkey, repo, run.config)
+        if outcome is None:
+            return f"r{n}-gates"
+        tried.append(dict(hotkey=hotkey, repo=repo, revision=revision, rejected=None,
+                          gates_passed=outcome.passed if outcome.ran else None, gates=outcome.gates))  # fmt: skip
+        if outcome.passed:
+            winner = (hotkey, repo, revision, outcome)
+            break
+    advanced = [h for h in cut.advanced if h != BOSS_HOTKEY]
+    published = await side_sql.publish_side_round_result(
+        tid,
+        n,
+        db,
+        winner_hotkey=winner[0] if winner else None,
+        winner_repo=winner[1] if winner else None,
+        winner_revision=winner[2] if winner else None,
+        winner_is_boss=bool(winner) and winner[0] == BOSS_HOTKEY,
+        advanced_hotkeys=advanced,
+        gates=winner[3].gates if winner else None,
+        gates_passed=(winner[3].passed if winner[3].ran else None) if winner else False,
+        candidates_tried=tried,
+        boss_head_to_heads=boss_head_to_heads(vectors),
+    )
+    if published:
+        stage = item.stage.value
+        if winner:
+            who = "the boss" if winner[0] == BOSS_HOTKEY else winner[0]
+            line = f"winner {who}, {winner[1]}@{winner[2]}: every player of the next round starts from it"
+        else:
+            line = f"nobody passed the gates; the next round starts from {result['start_model_repo']} again"
+        await _notify(run, f"Side tournament {tid}: round {n} ({stage}) published, {line}. Advancing: {', '.join(advanced)}")
+    return f"r{n}-published"
+
+
+async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
+    """The final (code): the challenger (round 2's advancer) and the boss, both from round 2's published start for the next
+    round (its winner, or its start carried forward)."""
     tid, db = run.tournament_id, run.db
-    for n in SIDE_ROUND_NUMBERS:
-        task_id = await _round_task_id(tid, n, db)
-        if task_id is None:
-            if n == 1:
-                hotkeys = r1_hotkeys
-            else:
-                cut = await _round_cut(run, n - 1)
-                if cut is None:
-                    return f"round{n - 1}-extension"
-                hotkeys = cut.advanced
-            if not hotkeys:
-                logger.error(f"Side tournament {tid}: nobody to play round {n}")
-                return f"round{n}-empty"
-            return await _start_round(run, n, hotkeys)
-        if not await side_sql.get_side_evals(tid, n, db):
-            if not await _round_settled(task_id, db):
-                return f"round{n}-training"
-            try:
-                await evals.collect_round_evals(tid, n, db)
-            except evals.SideEvalError as e:
-                logger.error(f"Side tournament {tid}: round {n} evals cannot be collected: {e}")
-                return f"round{n}-hold"
-            await tournament_sql.update_round_status(generate_round_id(tid, n), RoundStatus.COMPLETED, db)
-            return f"round{n}-evals"
-    last = SIDE_ROUND_NUMBERS[-1]
-    cut = await _round_cut(run, last)
+    n = last["round_number"]
+    cut = await _round_cut(run, n)  # settled and stored: reading it again only reads vectors
     if cut is None:
-        return f"round{last}-extension"
-    # run_final_step takes the round 3 placings, best first: [winner, runner-up]; the runner-up is 2nd by mean (cut.runner_up).
-    finalists = cut.advanced[:1] + ([cut.runner_up] if cut.advanced and cut.runner_up else [])
+        return f"r{n}-extension"
+    finalists = [h for h in cut.advanced if h != BOSS_HOTKEY][:1]
+    if finalists and cut.runner_up and cut.runner_up != BOSS_HOTKEY:
+        finalists.append(cut.runner_up)
     if not finalists:
         logger.error(f"Side tournament {tid}: nobody reached the final")
         return "final-empty"
-    # The final's clock starts when round 3's last eval set (its last extension, if any) was first stored.
-    started = await side_sql.get_side_round_evaluated_at(tid, await extensions.last_eval_key(tid, last, db), db)
-    if started is not None and now > _utc(started) + timedelta(hours=SIDE_FINAL_STAGE_HOURS):
+    start_repo, start_revision = side_sql.next_start_model(last)
+    start = await side_sql.start_side_round(
+        tid, FINAL_STAGE.round_number, FINAL_STAGE.stage.value, start_repo, db, start_model_revision=start_revision
+    )
+    if now > _utc(last["published_at"]) + timedelta(hours=SIDE_FINAL_STAGE_HOURS):
         # run_final_step retries failed training, evals and gates for ever: past the deadline an operator takes over.
         message = (
-            f"Side tournament {tid}: the final has not finished {SIDE_FINAL_STAGE_HOURS} h after round 3; it needs an operator"
+            f"Side tournament {tid}: the final has not finished {SIDE_FINAL_STAGE_HOURS} h after round {n}; it needs an operator"
         )
         logger.error(message)
         if tid not in _OPERATOR_ALERTED and run.config.discord_url:
@@ -505,18 +815,59 @@ async def _rounds_and_final(run: _Run, r1_hotkeys: list[str] | None, final_step,
             except Exception as e:  # noqa: BLE001 - the log line is the record
                 logger.error(f"Failed to send the side final alert: {e}")
         return "final-needs-operator"
-    if await final_step(tid, finalists, run.config):
+    answers_urls = await _answers_urls(run, FINAL_STAGE.stage.value, finalists[:1])
+    if await final_step(tid, finalists, run.config, start_model_repo=start["start_model_repo"], answers_urls=answers_urls):
         await tournament_sql.update_tournament_status(tid, TournamentStatus.COMPLETED.value, db)
         return "completed"
     return "final"
 
 
+async def _rounds_and_final(run: _Run, r1_players: list[str] | None, final_step, now: datetime) -> str:
+    tid, db = run.tournament_id, run.db
+    previous: dict | None = None
+    for item in CASCADE_ROUNDS:
+        n = item.round_number
+        result = await side_sql.get_side_round_result(tid, n, db)
+        if result is not None and result.get("published_at"):
+            previous = result
+            continue
+        task_id = await _round_task_id(tid, n, db)
+        if task_id is None:
+            if previous is None:
+                players, start = r1_players, (BASE_START_MODEL, None)
+            else:
+                players = [h for h in previous.get("advanced_hotkeys") or [] if h != BOSS_HOTKEY]
+                start = side_sql.next_start_model(previous)
+            if not players:
+                logger.error(f"Side tournament {tid}: nobody to play round {n}")
+                return f"r{n}-empty"
+            return await _start_round(run, item, players, start)
+        if not await side_sql.get_side_evals(tid, n, db):
+            if not await _round_settled(task_id, db):
+                return f"r{n}-training"
+            try:
+                await evals.collect_round_evals(tid, n, db)
+            except evals.SideEvalError as e:
+                logger.error(f"Side tournament {tid}: round {n} evals cannot be collected: {e}")
+                return f"r{n}-hold"
+            await tournament_sql.update_round_status(generate_round_id(tid, n), RoundStatus.COMPLETED, db)
+            return f"r{n}-evals"
+        try:
+            cut = await _round_cut(run, n)
+        except (NotImplementedError, evals.SideEvalError) as e:
+            logger.error(f"Side tournament {tid}: round {n}'s cut cannot go on yet: {e}")
+            return f"r{n}-hold"
+        if cut is None:
+            return f"r{n}-extension"
+        if result is None:  # a round task with no start row (created outside the driver): store the task's start
+            result = await side_sql.start_side_round(tid, n, item.stage.value, BASE_START_MODEL, db)
+        return await _publish_round(run, item, task_id, result, cut)
+    return await _final(run, previous, final_step, now)
+
+
 async def run_side_tournament_step(tournament_id: str, config: Config, now: datetime | None = None) -> str:
     """Advance one side tournament by one step; returns the stage it worked on (for logs and tests)."""
-    from validator.side_tournament.final import (
-        run_final_step,  # written separately; imported late so this module loads without it
-    )
-
+    final = _final_module()
     now = _utc(now or datetime.now(timezone.utc))
     db = config.psql_db
     tournament = await tournament_sql.get_tournament(tournament_id, db)
@@ -532,30 +883,30 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
         return "enrol"
 
     run = _Run(tournament_id, config)
-    submissions = await _reveal_stage(run, deadline, now)
-    if any(not s.get("revealed_at") and not s.get("rejected_at") for s in submissions):
+    if not await _reveal_stage(run, deadline, now):
         return "reveal"
-    if not _live(submissions):
+    if not await _entries(run):
         logger.warning(f"Side tournament {tournament_id} has no entrant left; completing it")
         await tournament_sql.update_tournament_status(tournament_id, TournamentStatus.COMPLETED.value, db)
         return "empty"
 
-    run.pool_rows = await side_sql.get_side_pool(tournament_id, db)
-    if not run.pool_rows:
-        if not await _draw_pool(run):
-            return "pool-hold"
-        return "pool"
+    run.pool_rows = {
+        item.stage.value: await side_sql.get_side_pool(tournament_id, db, stage=item.stage.value) for item in stages.CASCADE
+    }
+    drawn = await _draw_pools(run)
+    if drawn is not None:
+        return drawn
 
-    r1_hotkeys: list[str] | None = None
-    if await _round_task_id(tournament_id, 1, db) is None:
-        r1_hotkeys = await _prepare_miners(run, now)
-        if r1_hotkeys is None:
+    r1_players: list[str] | None = None
+    if await _round_task_id(tournament_id, CASCADE_ROUNDS[0].round_number, db) is None:
+        r1_players = await _prepare_miners(run, now)
+        if r1_players is None:
             return "prepare"
-        if not r1_hotkeys:
+        if not r1_players:
             logger.warning(f"Side tournament {tournament_id}: no miner is ready for round 1; completing it")
             await tournament_sql.update_tournament_status(tournament_id, TournamentStatus.COMPLETED.value, db)
             return "empty"
-    return await _rounds_and_final(run, r1_hotkeys, run_final_step, now)
+    return await _rounds_and_final(run, r1_players, final.run_final_step, now)
 
 
 async def run_side_tournament_cycle(config: Config) -> None:
