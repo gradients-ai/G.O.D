@@ -139,10 +139,9 @@ STAGES: dict[Stage, StageSpec] = {
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
         gate_benchmarks=("ifeval", "maths", "mmlu_pro"),  # bot default; gates.round_benchmarks adds tb2 when enabled
-        # TODO(dataset_version): set the version and manifest sha256 once the code set (build_code_dataset.py) is
-        # uploaded to side/datasets/code/<version>/; until then SIDE_DATASET_VERSION_CODE / SIDE_DATASET_MANIFEST_SHA256_CODE.
-        dataset_version=None,
-        dataset_manifest_sha256=None,
+        # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
+        dataset_version="2027-01-01",
+        dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",
         dataset_train_file="questions.jsonl",  # one file: the train file is it minus the pool, the test set its pool rows
         dataset_test_file="questions.jsonl",
     ),

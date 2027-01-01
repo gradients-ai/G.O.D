@@ -1122,6 +1122,13 @@ async def test_the_default_gate_hook_does_not_stop_a_candidate_and_says_so():
 async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatch):
     monkeypatch.delenv("SIDE_DATASET_VERSION_CODE", raising=False)
     monkeypatch.delenv("SIDE_DATASET_MANIFEST_SHA256_CODE", raising=False)
+    import dataclasses
+
+    monkeypatch.setitem(
+        stages.STAGES,
+        stages.Stage.CODE,
+        dataclasses.replace(stages.STAGES[stages.Stage.CODE], dataset_version=None, dataset_manifest_sha256=None),
+    )
     with pytest.raises(stages.StageDatasetNotConfigured):  # a NotImplementedError: the pool stage holds
         await driver.load_stage_manifest_source(None, stages.Stage.CODE)
     with pytest.raises(stages.StageDatasetNotConfigured):
