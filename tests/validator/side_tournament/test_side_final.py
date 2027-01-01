@@ -1,19 +1,24 @@
-"""Side tournament boss, final, crown and verdict (validator/side_tournament/final.py) and the final's GPU tier.
+"""Side tournament final (the code round), crown and verdict (validator/side_tournament/final.py) and the rounds' GPU tiers.
 
-- The final is the cascade's code round for the finalist only (round 2's winner of the cut), from the relay's start model,
-  with its code-stage answers file. The boss does not train in the final.
-- Week 1 (no previous champion): no crown, no regression check. The finalist wins, is paid 1st (the runner-up 2nd), becomes
-  the champion, and its crown benchmark vectors are evaluated alone and stored (they are the boss's once it holds).
-- Week 2+: the finalist passes the regression checks against the final's start model, then the crown against the boss
+- The final is the cascade's code round for round 2's top 2 (stages.FINAL_FIELD), from the relay's start model, each with
+  its code-stage answers file, SIDE_FINAL_HOURS on SIDE_FINAL_GPU_REQUIREMENT (4 x H100) each. The boss does not train.
+- The challenger is the finalist that trained with the better mean on the code pool's final split; the other is the
+  runner-up (a finalist whose training failed ranks after one that trained).
+- Week 1 (no previous champion): no crown, no regression check. The challenger wins, is paid 1st (the runner-up 2nd),
+  becomes the champion, and its crown benchmark vectors are evaluated alone and stored (they are the boss's once it holds).
+- Week 2+: the challenger passes the regression checks against the final's start model, then the crown against the boss
   reference's stored scores (gates.crown_rule: the main tournaments' crown.py, one paired head-to-head per benchmark).
-  Crowned: 1st, the old boss's owner 2nd at the base share. Not: the boss holds; its owner is 1st, the finalist 2nd with +5
-  points per task it won against the boss (rounds 1, 2 and the final = the crown), out of 1st's share.
+  Crowned: 1st, the old boss's owner 2nd at the base share. Not: the boss holds; its owner is 1st, the challenger 2nd with
+  +5 points per crown benchmark it won against the boss's stored scores (the only head-to-heads: no boss plays a round),
+  out of 1st's share, capped as in the main tournaments.
 - The payout rows are shares of SIDE_PRIZE_SHARE (the burn share for now).
 - run_final_step advances one step per call and a recorded verdict is final (a second call changes nothing).
-- Only the final task (the Affine GRPO task on OWN_PREVIOUS_ROUND for 4 h) gets 8xH100; a 2 h round task keeps 2xH100.
+- GPUs per entrant follow the round's stage: R1 SIDE_R1_GPU_REQUIREMENT, R2 SIDE_R2_GPU_REQUIREMENT, the code round
+  SIDE_FINAL_GPU_REQUIREMENT, never above SIDE_MAX_GPU_COUNT.
 - The verdict text lists outcomes and differences against the boss, never a model's own score.
 """
 
+import json
 import random
 import uuid
 from types import SimpleNamespace
@@ -24,6 +29,7 @@ from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
+from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
 from validator.side_tournament import final
 from validator.tournament import gpu_requirements
 from validator.tournament.constants import AFFINE_GRPO_MODEL_ID
@@ -62,7 +68,7 @@ class World:
     """In-memory stand-ins for every database and eval call run_final_step makes."""
 
     def __init__(self, previous: dict | None, crown: dict[str, tuple] | None = None):
-        self.vectors = {A: _vec(0.6, 1)}
+        self.vectors = {A: _vec(0.6, 1), B: _vec(0.4, 2)}  # A the better on the final split: the challenger
         self.previous = previous
         self.crown = dict(crown or {name: WIN for name in CROWN})  # benchmark -> (challenger, boss) per-item scores
         self.crown_errors: dict[str, str] = {}  # benchmark -> the error it failed closed with
@@ -104,9 +110,6 @@ class World:
         async def add_participants(rows, _):
             for row in rows:
                 world.participants[row.hotkey] = row
-
-        async def base_contestant(_db, _type, _config):
-            return TournamentParticipant(tournament_id="", hotkey=BOSS, training_repo="champ/repo")
 
         async def tournament_tasks(round_id, _):
             return [SimpleNamespace(task_id=TASK_ID)] if world.task_created else []
@@ -230,7 +233,6 @@ class World:
         monkeypatch.setattr(final.tournament_sql, "add_tournament_participants", add_participants)
         monkeypatch.setattr(final.tournament_sql, "get_tournament_tasks", tournament_tasks)
         monkeypatch.setattr(final.tournament_sql, "get_training_status_for_task", statuses)
-        monkeypatch.setattr(final, "get_base_contestant", base_contestant)
         monkeypatch.setattr(final, "_benchmark_scores", scores)
         monkeypatch.setattr(final, "_regression_scores", regression)
         monkeypatch.setattr(final.rounds, "create_side_round_task", create_task)
@@ -262,14 +264,6 @@ async def _step(config, finalists=(A, B)):
     return await final.run_final_step(TID, list(finalists), config, start_model_repo=START, answers_urls=URLS)
 
 
-def _h2h(**wins):
-    """Round results whose boss_head_to_heads record A's win or loss in rounds 1 and 2."""
-    return [
-        {"round_number": n, "boss_head_to_heads": {A: {"beats_boss": won}, B: {"beats_boss": True}}}
-        for n, won in ((1, wins.get("r1", False)), (2, wins.get("r2", False)))
-    ]
-
-
 async def _drive(world: World, config, calls: int = 12) -> list[bool]:
     results = []
     for _ in range(calls):
@@ -281,20 +275,12 @@ async def _drive(world: World, config, calls: int = 12) -> list[bool]:
     return results
 
 
-def test_challenger_head_to_heads_count_only_its_own_rounds():
-    import asyncio
-
-    async def results(tid, db):
-        return _h2h(r1=True) + [{"round_number": 4, "boss_head_to_heads": {A: {"beats_boss": True}}}]
-
-    side = final.side_sql
-    original = side.get_side_round_results
-    side.get_side_round_results = results
-    try:
-        out = asyncio.run(final.challenger_head_to_heads(TID, A, False, SimpleNamespace(psql_db=None)))
-    finally:
-        side.get_side_round_results = original
-    assert out == {1: True, 2: False, 4: False}  # the final counts as won only with the crown
+def test_crown_wins_are_the_crown_benchmarks_won_against_the_boss():
+    view = {"crown": {"benchmarks": {"ifeval": {"outcome": "win"}, "lcb": {"outcome": "loss"}, "aime": {"outcome": "win"}}}}
+    assert final.crown_wins(view) == {"ifeval": True, "lcb": False, "aime": True}
+    assert final.crown_wins(json.dumps(view)) == final.crown_wins(view)  # the JSONB column may hand back text
+    assert final.crown_wins(None) == {} and final.crown_wins({"crown": None}) == {}  # no crown ran: no head-to-head
+    assert not hasattr(final, "challenger_head_to_heads")  # no boss plays a round: no round head-to-heads
 
 
 FIRST, SECOND = EMISSION_CASCADE_SHARE * 0.95, EMISSION_CASCADE_SHARE * 0.05
@@ -306,11 +292,11 @@ FIRST, SECOND = EMISSION_CASCADE_SHARE * 0.95, EMISSION_CASCADE_SHARE * 0.05
         (True, False, 0, [(1, A, 0.95), (2, B, 0.05)]),  # week 1: the challenger 1st, the runner-up 2nd, no bonus
         (True, False, 3, [(1, A, 0.95), (2, B, 0.05)]),  # the bonus is for a 2nd-placed challenger only
         (False, True, 2, [(1, A, 0.95), (2, C, 0.05)]),  # crown taken: the old boss's owner 2nd at the base share
-        (False, False, 0, [(1, C, 0.95), (2, A, 0.05)]),  # boss holds, no task won against it
-        (False, False, 1, [(1, C, 0.90), (2, A, 0.10)]),  # +5 points per task won, out of 1st's share
+        (False, False, 0, [(1, C, 0.95), (2, A, 0.05)]),  # boss holds, no crown benchmark won against it
+        (False, False, 1, [(1, C, 0.90), (2, A, 0.10)]),  # +5 points per crown benchmark won, out of 1st's share
         (False, False, 2, [(1, C, 0.85), (2, A, 0.15)]),
-        (False, False, 3, [(1, C, 0.80), (2, A, 0.20)]),  # rounds 1, 2 and the final: at most 20%
-        (False, False, 7, [(1, C, 0.80), (2, A, 0.20)]),  # capped at the tasks that count
+        (False, False, 4, [(1, C, 0.75), (2, A, 0.25)]),  # the main tournaments' cap: 25% at 4 wins
+        (False, False, 7, [(1, C, 0.75), (2, A, 0.25)]),
     ],
 )
 def test_place_payouts_follow_the_main_tournaments_bonus_table(week_one, won, wins, expected):
@@ -323,7 +309,7 @@ def test_place_payouts_follow_the_main_tournaments_bonus_table(week_one, won, wi
 
 def test_an_unfilled_place_is_not_paid():
     assert [(p, h) for p, h, _ in final.place_payouts(A, None, True, False, None)] == [(1, A)]
-    assert final.SIDE_BONUS_ROUND_NUMBERS == (1, 2, 4) and final.SIDE_SECOND_PLACE_MAX_SHARE == pytest.approx(0.20)
+    assert final.SIDE_SECOND_PLACE_MAX_SHARE == pytest.approx(TOURNAMENT_SECOND_PLACE_MAX_SHARE)
 
 
 @pytest.mark.asyncio
@@ -346,18 +332,29 @@ async def test_week_two_finalist_passing_the_regression_checks_and_the_crown_win
 
 
 @pytest.mark.asyncio
-async def test_the_final_task_trains_the_finalist_only(monkeypatch):
+async def test_the_code_round_trains_round_two_s_top_two(monkeypatch):
     world = World(PREVIOUS)
     config = world.install(monkeypatch)
-    assert await _step(config) is False
+    assert await _step(config, finalists=(A, B, C)) is False  # at most stages.FINAL_FIELD play
     number, hotkeys, hours, start, answers = world.create_args
-    assert (number, hours, start) == (4, 4.0, START)
-    assert hotkeys == [A]  # the boss does not train in the final; the runner-up does not play
-    assert answers == {A: URLS[A]}
+    assert (number, hours, start) == (4, gpu_requirements.SIDE_FINAL_HOURS, START)
+    assert hotkeys == [A, B]  # round 2's top 2; the boss does not train
+    assert answers == URLS
     assert BOSS not in world.participants  # the final never adds the boss
     results = await _drive(world, config)
-    assert results[-1] is True and world.evaluated == [A]  # the finalist on the code pool's final split, once
+    assert results[-1] is True and world.evaluated == [A, B]  # both on the code pool's final split, once each
     assert ("final", "code") in world.pool_stages
+    assert world.regression_calls == [(A_REPO, START)]  # only the challenger (the better mean) runs the checks
+
+
+@pytest.mark.asyncio
+async def test_the_better_finalist_on_the_code_split_is_the_challenger(monkeypatch):
+    world = World(None)
+    world.vectors = {A: _vec(0.3, 1), B: _vec(0.7, 2)}  # round 2's runner-up is better at code
+    config = world.install(monkeypatch)
+    assert (await _drive(world, config))[-1] is True
+    assert world.verdict["winner_hotkey"] == B
+    assert [(p, h) for p, h, _ in world.payouts] == [(1, B), (2, A)]
 
 
 @pytest.mark.asyncio
@@ -403,15 +400,25 @@ async def test_a_crown_benchmark_that_fails_closed_leaves_the_boss_holding(monke
 
 
 @pytest.mark.asyncio
-async def test_a_holding_boss_pays_the_finalist_a_bonus_per_round_it_won_against_the_boss(monkeypatch):
-    world = World(PREVIOUS, crown={name: LOSS for name in CROWN})
-    world.round_results = _h2h(r1=True, r2=True)  # A beat the boss in rounds 1 and 2, not the crown
+async def test_a_holding_boss_pays_the_challenger_a_bonus_per_crown_benchmark_it_won(monkeypatch):
+    world = World(PREVIOUS, crown=dict(zip(CROWN, (WIN, WIN, LOSS, LOSS, LOSS))))  # 2 of 5 won: no crown
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
     share = final.SIDE_PRIZE_SHARE
+    assert world.verdict["winner_hotkey"] is None
     assert world.payouts == [(1, C, pytest.approx(share * 0.85)), (2, A, pytest.approx(share * 0.15))]
-    text = world.verdict["verdict_text"]
-    assert "round 1 won" in text and "round 2 won" in text and "final (crown) not won" in text
+    assert "Crown benchmarks the challenger won against the boss: 2 of 5" in world.verdict["verdict_text"]
+
+
+@pytest.mark.asyncio
+async def test_no_round_result_gives_a_bonus(monkeypatch):
+    world = World(PREVIOUS, crown={name: LOSS for name in CROWN})
+    # a stale round row that still records a round head-to-head against the boss earns nothing
+    world.round_results = [{"round_number": 1, "boss_head_to_heads": {A: {"beats_boss": True}}}]
+    config = world.install(monkeypatch)
+    assert (await _drive(world, config))[-1] is True
+    share = final.SIDE_PRIZE_SHARE
+    assert world.payouts == [(1, C, pytest.approx(share * 0.95)), (2, A, pytest.approx(share * 0.05))]
 
 
 @pytest.mark.asyncio
@@ -466,14 +473,27 @@ async def test_the_final_gates_are_the_gates_module_regression_then_the_crown(mo
 
 
 @pytest.mark.asyncio
-async def test_week_two_finalist_whose_final_training_failed_leaves_the_boss_holding(monkeypatch):
+async def test_week_two_finalists_whose_final_trainings_failed_leave_the_boss_holding(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    await _step(config)
+    world.settle(**{A: "failure", B: "failure"})
+    assert await _step(config) is True
+    assert world.verdict["winner_hotkey"] is None and [h for _, h, _ in world.payouts] == [C, A]
+    assert world.evaluated == [] and world.gate_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_finalist_whose_training_failed_leaves_the_other_as_the_challenger(monkeypatch):
     world = World(PREVIOUS)
     config = world.install(monkeypatch)
     await _step(config)
     world.settle(**{A: "failure"})
-    assert await _step(config) is True
-    assert world.verdict["winner_hotkey"] is None and [h for _, h, _ in world.payouts] == [C, A]
-    assert world.evaluated == [] and world.gate_calls == []
+    assert (await _drive(world, config))[-1] is True
+    b_repo = f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{B[:8]}"
+    assert world.evaluated == [B] and world.regression_calls == [(b_repo, START)]
+    assert world.verdict["winner_hotkey"] == B
+    assert "its final training failed" in world.verdict["verdict_text"]
 
 
 @pytest.mark.asyncio
@@ -507,7 +527,7 @@ async def test_week_one_finalist_whose_training_failed_still_wins(monkeypatch):
     world = World(None)
     config = world.install(monkeypatch)
     await _step(config)
-    world.settle(**{A: "failure"})
+    world.settle(**{A: "failure", B: "failure"})
     assert await _step(config) is True
     assert world.verdict["winner_hotkey"] == A and world.evaluated == [] and world.gate_calls == []
 
@@ -552,7 +572,7 @@ async def test_each_call_is_one_step_and_a_recorded_verdict_is_final(monkeypatch
     gate_calls, created, evaluated = list(world.gate_calls), world.created, list(world.evaluated)
     assert await _step(config) is True
     assert (world.verdict, world.gate_calls, world.created, world.evaluated) == (first, gate_calls, created, evaluated)
-    assert world.ledgers == [(TID, 4, A)]  # one ledger, round 4, the finalist only
+    assert world.ledgers == [(TID, 4, A), (TID, 4, B)]  # one ledger per finalist, round 4
 
 
 @pytest.mark.asyncio
@@ -568,15 +588,64 @@ async def test_a_single_finalist_that_wins_leaves_2nd_to_the_old_boss_only(monke
     assert [(p, h) for p, h, _ in world.payouts] == expected
 
 
-def test_only_the_final_task_gets_eight_gpus():
+def _side_requirement(stage: str | None, hours: float | None):
+    return gpu_requirements.get_tournament_gpu_requirement(
+        TaskType.GRPOTASK,
+        0,
+        model_id=AFFINE_GRPO_MODEL_ID,
+        training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
+        hours_to_complete=hours,
+        side_stage=stage,
+    )
+
+
+def test_each_round_has_its_own_gpus_and_hours():
+    g = gpu_requirements
+    assert (g.SIDE_R1_GPU_REQUIREMENT, g.SIDE_R1_HOURS) == (GpuRequirement.H100_2X, 1.0)  # R1 IF: 2 H100 x 1 h
+    assert (g.SIDE_R2_GPU_REQUIREMENT, g.SIDE_R2_HOURS) == (GpuRequirement.H100_2X, 2.0)  # R2 maths: 2 H100 x 2 h
+    assert (g.SIDE_FINAL_GPU_REQUIREMENT, g.SIDE_FINAL_HOURS) == (GpuRequirement.H100_4X, 4.0)  # code: 4 H100 x 4 h
+    assert max(item.gpu_count for item in g.SIDE_STAGE_GPU_REQUIREMENTS.values()) <= g.SIDE_MAX_GPU_COUNT == 4
+    assert set(g.SIDE_STAGE_GPU_REQUIREMENTS) == {item.stage.value for item in final.stages.CASCADE}
+    assert _side_requirement("if", g.SIDE_R1_HOURS) == g.SIDE_R1_GPU_REQUIREMENT
+    assert _side_requirement("maths", g.SIDE_R2_HOURS) == g.SIDE_R2_GPU_REQUIREMENT
+    assert _side_requirement("code", g.SIDE_FINAL_HOURS) == g.SIDE_FINAL_GPU_REQUIREMENT
+    # the round's hours are what create_side_round_task gives a round task by default
+    assert [final.rounds.round_hours(n) for n in (1, 2, 4)] == [g.SIDE_R1_HOURS, g.SIDE_R2_HOURS, g.SIDE_FINAL_HOURS]
+
+
+def test_the_stage_not_the_hours_picks_a_round_s_gpus(monkeypatch):
+    # R1 moved to 1 GPU x 2 h: the same hours as R2, still told apart by the stage in the task's ds
+    table = {**gpu_requirements.SIDE_STAGE_GPU_REQUIREMENTS, "if": GpuRequirement.H100_1X}
+    monkeypatch.setattr(gpu_requirements, "SIDE_STAGE_GPU_REQUIREMENTS", table)
+    assert _side_requirement("if", 2.0) == GpuRequirement.H100_1X
+    assert _side_requirement("maths", 2.0) == GpuRequirement.H100_2X
+    task = SimpleNamespace(
+        task_type=TaskType.GRPOTASK,
+        model_params_count=0,
+        model_id=AFFINE_GRPO_MODEL_ID,
+        training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
+        hours_to_complete=2.0,
+        ds="side-if:2027-01-01",
+    )
+    assert gpu_requirements.get_task_gpu_requirement(task) == GpuRequirement.H100_1X
+
+
+def test_side_stage_of_ds_reads_the_stage_source_ref():
+    assert gpu_requirements.side_stage_of_ds("side-code:2027-01-01") == "code"
+    assert gpu_requirements.side_stage_of_ds("side-maths:v1") == "maths"
+    for ds in (None, "", "some/hf-dataset", "side-unknown:v1", "side-if"):
+        assert gpu_requirements.side_stage_of_ds(ds) is None
+
+
+def test_the_final_task_by_hours_alone_gets_four_gpus():
     kwargs = dict(model_id=AFFINE_GRPO_MODEL_ID, training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND)
     final_req = gpu_requirements.get_tournament_gpu_requirement(TaskType.GRPOTASK, 0, hours_to_complete=4.0, **kwargs)
-    assert final_req == GpuRequirement.H100_8X
+    assert final_req == GpuRequirement.H100_4X  # "absolute max is 4x"
     round_req = gpu_requirements.get_tournament_gpu_requirement(TaskType.GRPOTASK, 0, hours_to_complete=2.0, **kwargs)
     assert round_req == GpuRequirement.H100_2X
     plain = gpu_requirements.get_tournament_gpu_requirement(
-        TaskType.GRPOTASK, 0, model_id=AFFINE_GRPO_MODEL_ID, hours_to_complete=4.0
+        TaskType.GRPOTASK, 0, model_id=AFFINE_GRPO_MODEL_ID, hours_to_complete=4.0, side_stage="code"
     )
-    assert plain == GpuRequirement.H100_2X  # a 4 h Affine task that is not on OWN_PREVIOUS_ROUND keeps 2xH100
+    assert plain == GpuRequirement.H100_2X  # an Affine task that is not on OWN_PREVIOUS_ROUND keeps 2xH100
     no_hours = gpu_requirements.get_tournament_gpu_requirement(TaskType.GRPOTASK, 0, **kwargs)
     assert no_hours == GpuRequirement.H100_2X
