@@ -10,27 +10,52 @@ on a pool question and smuggling or encoded rows are dropped (clean.py, scan.py)
     code    validator.tasks.rewards.code_tests:code_tests_reward                       tests (stdin/stdout)
 
 The graders are the round's reward functions, so a row's score is what the round's reward would give that completion.
-Each is imported on first use (GraderUnavailable when it cannot be, e.g. math-verify missing: the driver then leaves
-the file uncleaned and retries); tests may pass their own grader. A miner's own "score" key is never kept:
-clean.clean_answers rebuilds every row.
+Nothing a miner wrote is graded in the calling process (the validator's tournament runner):
+
+  code         the rows are miners' programs: they run only in the code grader (validator.evaluation.code_grader,
+               code_grading_runner(): `docker run --network none`), CODE_JOB_ROWS rows per CodeGradingJob, each answers
+               row a test row of its own with one sample, its score 1 - that row's per-example loss. No runner
+               configured: GraderUnavailable. A runner that fails, or a job the grader could not grade: GraderFailed.
+  maths, if    the stage's reward runs in one child process per call (multiprocessing spawn; its main thread, where
+               math-verify's signal timeouts work), batch_rows rows per message, each batch bounded by
+               CHILD_BATCH_TIMEOUT_S (the import by CHILD_START_TIMEOUT_S). A timeout kills the child; a timeout, a crash
+               or a grader that raises is GraderFailed; a reward that cannot be imported there is GraderUnavailable.
+
+Either way the call raises and no row is left half graded as 0: the driver then leaves the file uncleaned and retries.
+A `grader` passed by the caller (tests) runs in the calling process, for any stage. A miner's own "score" key is never
+kept: clean.clean_answers rebuilds every row.
 
 The call per stage, after clean and before the scan (driver._clean_one, through driver.grade_answers):
 
     report = grade.grade_rows(stage, cleaned, question_extras)     # question id -> pool.Candidate.grading_extra()
     -> side_sql.mark_side_answers_cleaned(..., rows_scored=report.rows_scored, mean_row_score=report.mean_score)
+
+A caller grading one file in several pieces (prep_worker.py) opens one grading(stage) session and calls its grade() per
+piece, so the child process or the runner is set up once per file.
 """
 
+import asyncio
+import concurrent.futures
 import importlib
 import json
+import multiprocessing
 from collections.abc import Callable
+from collections.abc import Iterator
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from validator.side_tournament import stages
 
 
 SCORE_KEY = stages.ANSWER_ROW_SCORE_KEY
-GRADE_BATCH_ROWS = 64  # rows per grader call (the code grader runs its tests in parallel within one call)
+GRADE_BATCH_ROWS = 64  # rows per grader call of maths and IF (one message to the grading child)
+CODE_JOB_ROWS = 1024  # answers rows per code grader container (one CodeGradingJob)
+CHILD_START_TIMEOUT_S = 300.0  # the grading child's start: spawn, imports, the reward's import (math-verify, sympy)
+CHILD_BATCH_TIMEOUT_S = 600.0  # one batch of GRADE_BATCH_ROWS rows in the grading child
+CHILD_STOP_TIMEOUT_S = 10.0
+CODE_JOB_REPO = "side-answers"  # the repo label of a code answers job (the grader checks the generation is of it)
+CODE_JOB_SEED_KEY = "side-answers"
 
 # "module:function" of each stage's grader: the reward function body itself, not its RewardFunction factory.
 STAGE_GRADERS: dict[stages.Stage, str] = {
@@ -38,12 +63,20 @@ STAGE_GRADERS: dict[stages.Stage, str] = {
     stages.Stage.IF: "validator.tasks.rewards.if_checks:if_constraints_reward",
     stages.Stage.CODE: "validator.tasks.rewards.code_tests:code_tests_reward",
 }
+# Stages whose rows are programs: graded in the code grader only, never in a process of the validator.
+SANDBOXED_STAGES = frozenset({stages.Stage.CODE})
 
 Grader = Callable[..., list[float]]  # grader(completions, extra_data=[...]) -> one score per completion
 
 
 class GraderUnavailable(RuntimeError):
-    """The stage's grader cannot be imported (not built yet, or a dependency such as math-verify is missing)."""
+    """The stage's grader cannot run: its reward cannot be imported (a dependency such as math-verify is missing), or no
+    code grader is configured."""
+
+
+class GraderFailed(RuntimeError):
+    """The grader ran and did not grade: it raised, crashed, ran past its bound, or returned no usable result. An
+    infrastructure failure, never a row's 0."""
 
 
 @dataclass
@@ -60,12 +93,21 @@ class GradeReport:
         return self.score_sum / self.rows_scored if self.rows_scored else None
 
 
+def _load(spec: str) -> Grader:
+    module, _, name = spec.partition(":")
+    return getattr(importlib.import_module(module), name)
+
+
 def stage_grader(stage: stages.Stage | str) -> Grader:
-    module, _, name = STAGE_GRADERS[stages.as_stage(stage)].partition(":")
+    """The stage's reward function, imported here. Only for a stage whose rows are not programs: a code row is never run
+    in this process (ValueError)."""
+    stage = stages.as_stage(stage)
+    if stage in SANDBOXED_STAGES:
+        raise ValueError(f"The {stage.value} stage is graded in the code grader only, never in this process")
     try:
-        return getattr(importlib.import_module(module), name)
+        return _load(STAGE_GRADERS[stage])
     except (ImportError, AttributeError) as e:
-        raise GraderUnavailable(f"The {stages.as_stage(stage).value} grader {module}:{name} is not available: {e}") from e
+        raise GraderUnavailable(f"The {stage.value} grader {STAGE_GRADERS[stage]} is not available: {e}") from e
 
 
 def _extra(extra) -> dict | None:
@@ -86,6 +128,274 @@ def _score(value) -> float:
     return min(1.0, max(0.0, score)) if score == score else 0.0
 
 
+# --- maths and IF: the reward in a child process ----------------------------------------------------------------------
+
+
+def _child_main(conn, spec: str) -> None:
+    """The grading child: import the reward, then grade each (completions, extras) batch it is sent until None."""
+    try:
+        function = _load(spec)
+    except (ImportError, AttributeError) as e:
+        conn.send(("unavailable", f"{type(e).__name__}: {e}"))
+        return
+    conn.send(("ready", None))
+    while True:
+        message = conn.recv()
+        if message is None:
+            return
+        completions, extras = message
+        try:
+            conn.send(("ok", list(function(completions, extra_data=extras))))
+        except Exception as e:  # noqa: BLE001 - reported to the parent, which raises GraderFailed
+            conn.send(("error", f"{type(e).__name__}: {e}"))
+
+
+class _ChildGrader:
+    """A stage's reward in a spawned child process; each call is one batch, bounded by batch_timeout_s."""
+
+    def __init__(self, stage: stages.Stage, start_timeout_s: float, batch_timeout_s: float):
+        self.stage = stage
+        self.batch_timeout_s = batch_timeout_s
+        context = multiprocessing.get_context("spawn")
+        self._conn, child_conn = context.Pipe()
+        self._process = context.Process(
+            target=_child_main, args=(child_conn, STAGE_GRADERS[stage]), name=f"side-grade-{stage.value}"
+        )
+        self._process.start()
+        child_conn.close()
+        try:
+            kind, detail = self._receive(start_timeout_s, "start")
+        except BaseException:
+            self.close()
+            raise
+        if kind == "unavailable":
+            self.close()
+            raise GraderUnavailable(f"The {stage.value} grader {STAGE_GRADERS[stage]} is not available: {detail}")
+        if kind != "ready":
+            self.close()
+            raise GraderFailed(f"The {stage.value} grading child did not start: {kind} {detail}")
+
+    def _receive(self, timeout_s: float, what: str):
+        if not self._conn.poll(timeout_s):
+            self._kill()
+            raise GraderFailed(f"The {self.stage.value} grading child ran past {timeout_s:.0f} s ({what}); killed")
+        try:
+            return self._conn.recv()
+        except (EOFError, OSError) as e:
+            self._process.join(CHILD_STOP_TIMEOUT_S)
+            raise GraderFailed(
+                f"The {self.stage.value} grading child died ({what}, exit code {self._process.exitcode}): {e!r}"
+            ) from e
+
+    def __call__(self, completions: list[str], extra_data: list[dict]) -> list:
+        try:
+            self._conn.send((completions, extra_data))
+        except (OSError, ValueError) as e:
+            self._kill()
+            raise GraderFailed(f"The {self.stage.value} grading child cannot be sent a batch: {e!r}") from e
+        kind, detail = self._receive(self.batch_timeout_s, f"a batch of {len(completions)} rows")
+        if kind != "ok":
+            raise GraderFailed(f"The {self.stage.value} grader failed on a batch: {detail}")
+        return detail
+
+    def _kill(self) -> None:
+        if self._process.is_alive():
+            self._process.kill()
+        self._process.join(CHILD_STOP_TIMEOUT_S)
+
+    def close(self) -> None:
+        if self._process.is_alive():
+            try:
+                self._conn.send(None)
+            except (OSError, ValueError):
+                pass
+            self._process.join(CHILD_STOP_TIMEOUT_S)
+        self._kill()
+        self._conn.close()
+
+
+# --- code: the code grader's `--network none` container ----------------------------------------------------------------
+
+
+def _code_runner():
+    """The configured code grading runner (validator.evaluation.code_grader); GraderUnavailable when there is none."""
+    from validator.evaluation import code_grader
+
+    try:
+        return code_grader.code_grading_runner()
+    except code_grader.CodeGraderNotConfigured as e:
+        raise GraderUnavailable(f"The code stage needs the code grader: {e}") from e
+
+
+def code_job(completions: list[str], extras: list[dict], cpus: int):
+    """The CodeGradingJob of one batch of code answers rows: each row a test row (its question's extra, its tests) with
+    one sample, the row's completion, in the fields a generate-only pod would have reported for it."""
+    from core.models.dataset_models import GrpoDatasetType
+    from validator.evaluation import code_grading
+    from validator.evaluation import constants as vcst
+    from validator.evaluation import grpo_generation
+    from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
+    from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
+    from validator.tasks.rewards.code_tests import code_tests_reward_function
+
+    close = vcst.GRPO_REASONING_CLOSE_TAG
+    rows = [
+        grpo_generation.GrpoEvalRow(prompt=f"answers row {index}", extra=extra, extra_raw=json.dumps(extra, sort_keys=True))
+        for index, extra in enumerate(extras)
+    ]
+    settings = grpo_generation.generation_settings().model_copy(update={"samples_per_prompt": 1})
+    generation = code_grading.CodeGeneration(
+        repo=CODE_JOB_REPO,
+        seed_key=CODE_JOB_SEED_KEY,
+        is_finetune=False,
+        chat_template_sha256="none",
+        prompts_sha256=code_grading.prompts_sha256([row.prompt for row in rows]),
+        settings=settings,
+        prompt_opens_reasoning=[False] * len(rows),
+        samples=[
+            [
+                code_grading.GeneratedSample(
+                    answer=grpo_generation.answer_text(completion),
+                    closed_reasoning=close in completion,
+                    capped=False,
+                    seed=grpo_generation.sample_seed(CODE_JOB_SEED_KEY, index, 0),
+                )
+            ]
+            for index, completion in enumerate(completions)
+        ],
+    )
+    dataset_type = GrpoDatasetType(
+        field_prompt=STANDARD_GRPO_PROMPT_COLUMN,
+        extra_column=STANDARD_GRPO_EXTRA_COLUMN,
+        reward_functions=[code_tests_reward_function(1.0)],
+    )
+    return code_grading.CodeGradingJob(
+        repo=CODE_JOB_REPO,
+        dataset_type=dataset_type,
+        rows=rows,
+        generation=generation,
+        cpus=cpus,
+        grading_timeout_seconds=code_grading.grading_timeout_seconds(len(rows), cpus),
+    )
+
+
+def _job_scores(output, n_rows: int) -> list[float]:
+    from validator.evaluation.grpo_scoring import GrpoEvalSuccess
+
+    if output.evaluation_error is not None or output.result is None:
+        raise GraderFailed(f"The code grader could not grade the answers rows: {output.evaluation_error or 'no result'}")
+    try:
+        result = GrpoEvalSuccess.model_validate(output.result)
+    except ValueError as e:
+        raise GraderFailed(f"The code grader returned an unreadable result: {e}") from e
+    if len(result.per_example_losses) != n_rows:
+        raise GraderFailed(f"The code grader gave {len(result.per_example_losses)} scores for {n_rows} rows")
+    return [1.0 - loss for loss in result.per_example_losses]
+
+
+async def _grade_code_jobs(runner, batches: list[tuple[list[str], list[dict]]]) -> list[list[float]]:
+    """Every batch as its own job, at once (the runner bounds its containers); the first failure cancels the rest."""
+
+    async def one(completions, extras):
+        try:
+            output = await runner.grade(code_job(completions, extras, runner.cpus))
+        except GraderFailed:
+            raise
+        except Exception as e:  # noqa: BLE001 - any runner failure is the grader's, never the rows'
+            raise GraderFailed(f"The code grader failed on {len(completions)} answers rows: {e}") from e
+        return _job_scores(output, len(completions))
+
+    tasks = [asyncio.ensure_future(one(completions, extras)) for completions, extras in batches]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def _run_async(coroutine_factory):
+    """Run a coroutine to its end from sync code, in a thread of its own when this thread already runs a loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine_factory())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(coroutine_factory())).result()
+
+
+# --- the session --------------------------------------------------------------------------------------------------------
+
+
+class Grading:
+    """One stage's grading session (grading()): grade() sets the scores of rows in place and adds them to report. The
+    grading child or the code runner is set up on the first row to grade, so a file with none needs neither."""
+
+    def __init__(self, stage: stages.Stage, grader: Grader | None, batch_rows: int):
+        self.stage = stage
+        self.report = GradeReport()
+        self._grader = grader
+        self._batch_rows = max(1, batch_rows)
+        self._child: _ChildGrader | None = None
+        self._runner = None
+
+    def _apply(self, batch: list[tuple[dict, dict]], scores) -> None:
+        scores = list(scores)
+        if len(scores) != len(batch):
+            raise ValueError(f"The {self.stage.value} grader gave {len(scores)} scores for {len(batch)} rows")
+        for (row, _), value in zip(batch, scores, strict=True):
+            row[SCORE_KEY] = _score(value)
+            self.report.rows_scored += 1
+            self.report.rows_correct += row[SCORE_KEY] >= 1.0
+            self.report.score_sum += row[SCORE_KEY]
+
+    def _grade_code(self, pending: list[tuple[dict, dict]]) -> None:
+        if self._runner is None:
+            self._runner = _code_runner()
+        batches = [pending[start : start + CODE_JOB_ROWS] for start in range(0, len(pending), CODE_JOB_ROWS)]
+        payload = [([row["completion"] for row, _ in batch], [extra for _, extra in batch]) for batch in batches]
+        for batch, scores in zip(batches, _run_async(lambda: _grade_code_jobs(self._runner, payload)), strict=True):
+            self._apply(batch, scores)
+
+    def grade(self, rows: list[dict], question_extras: Mapping[str, object]) -> None:
+        self.report.rows += len(rows)
+        pending: list[tuple[dict, dict]] = []
+        for row in rows:
+            row.pop(SCORE_KEY, None)
+            extra = _extra(question_extras.get(str(row["id"])))
+            if extra is None:
+                self.report.rows_without_question += 1
+                continue
+            pending.append((row, extra))
+        if not pending:
+            return
+        if self._grader is None and self.stage in SANDBOXED_STAGES:
+            self._grade_code(pending)
+            return
+        if self._grader is None and self._child is None:
+            self._child = _ChildGrader(self.stage, CHILD_START_TIMEOUT_S, CHILD_BATCH_TIMEOUT_S)
+        function = self._grader or self._child
+        for start in range(0, len(pending), self._batch_rows):
+            batch = pending[start : start + self._batch_rows]
+            self._apply(batch, function([row["completion"] for row, _ in batch], extra_data=[extra for _, extra in batch]))
+
+    def close(self) -> None:
+        if self._child is not None:
+            self._child.close()
+            self._child = None
+
+
+@contextmanager
+def grading(stage: stages.Stage | str, grader: Grader | None = None, batch_rows: int = GRADE_BATCH_ROWS) -> Iterator[Grading]:
+    """A grading session for one stage file (see the module docstring for where each stage's rows are graded)."""
+    session = Grading(stages.as_stage(stage), grader, batch_rows)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
 def grade_rows(
     stage: stages.Stage | str,
     rows: list[dict],
@@ -95,33 +405,8 @@ def grade_rows(
 ) -> GradeReport:
     """Set rows[i]["score"] in place for every row whose question id has an extra (its question's grading data), graded by
     the stage's grader in batches. A row without one keeps no score and is counted in rows_without_question (clean has
-    already dropped unknown ids, so this is a question whose data is missing). A grader that raises on a batch fails the
-    whole call: a stage's file is stored either fully graded or not at all, and the caller retries."""
-    grader = grader or stage_grader(stage)
-    report = GradeReport(rows=len(rows))
-    batch: list[tuple[dict, dict]] = []
-
-    def flush() -> None:
-        if not batch:
-            return
-        scores = grader([row["completion"] for row, _ in batch], extra_data=[extra for _, extra in batch])
-        if len(scores) != len(batch):
-            raise ValueError(f"The {stages.as_stage(stage).value} grader gave {len(scores)} scores for {len(batch)} rows")
-        for (row, _), value in zip(batch, scores, strict=True):
-            row[SCORE_KEY] = _score(value)
-            report.rows_scored += 1
-            report.rows_correct += row[SCORE_KEY] >= 1.0
-            report.score_sum += row[SCORE_KEY]
-        batch.clear()
-
-    for row in rows:
-        row.pop(SCORE_KEY, None)
-        extra = _extra(question_extras.get(str(row["id"])))
-        if extra is None:
-            report.rows_without_question += 1
-            continue
-        batch.append((row, extra))
-        if len(batch) >= batch_rows:
-            flush()
-    flush()
-    return report
+    already dropped unknown ids, so this is a question whose data is missing). A grader that raises, fails or times out
+    on a batch fails the whole call: a stage's file is stored either fully graded or not at all, and the caller retries."""
+    with grading(stage, grader, batch_rows) as session:
+        session.grade(rows, question_extras)
+    return session.report

@@ -1,12 +1,26 @@
-"""Per-row grading of a stage's cleaned answers: every row keeps its score under "score"; wrong rows are kept."""
+"""Per-row grading of a stage's cleaned answers: every row keeps its score under "score"; wrong rows are kept. Code rows
+are graded only in the code grader (a fake runner here), maths and IF rows in a child process."""
 
+import asyncio
 import importlib.util
+import multiprocessing
+import os
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 
+from validator.evaluation import code_grader
+from validator.evaluation import code_grading
+from validator.evaluation import constants as vcst
+from validator.evaluation.evaluators import grpo_absolute
+from validator.evaluation.grpo_rewards import LoadedRewardFunction
 from validator.side_tournament import clean
 from validator.side_tournament import grade
 from validator.side_tournament import stages
+from validator.tasks.rewards import code_tests
 
 
 def _stub(calls):
@@ -62,11 +76,13 @@ def test_a_miners_own_score_is_never_kept():
     assert cleaned[0]["score"] == 0.0
 
 
-def test_every_stage_has_a_grader_and_a_missing_one_is_reported():
+def test_every_stage_has_a_grader_and_code_is_never_loaded_in_process():
     assert set(grade.STAGE_GRADERS) == set(stages.Stage)
-    assert grade.stage_grader("code").__name__ == "code_tests_reward"
+    assert grade.STAGE_GRADERS[stages.Stage.CODE].endswith(":code_tests_reward")
     assert grade.stage_grader("maths").__name__ == "math_boxed_answer_reward"
     assert grade.stage_grader("if").__name__ == "if_constraints_reward"
+    with pytest.raises(ValueError, match="code grader only"):
+        grade.stage_grader("code")
 
 
 def test_the_real_if_grader_scores_rows_and_keeps_the_wrong_ones():
@@ -88,3 +104,201 @@ def test_the_real_maths_grader_scores_rows():
     rows = [{"id": "q", "completion": "so \\boxed{4}"}, {"id": "q", "completion": "so \\boxed{5}"}]
     report = grade.grade_rows("maths", rows, {"q": {"answer": "4"}})
     assert [row["score"] for row in rows] == [1.0, 0.0] and report.rows_correct == 1
+
+
+# --- maths and IF: in a child process ---------------------------------------------------------------------------------
+
+
+def _hang(completions, extra_data=None):
+    time.sleep(3600)
+
+
+def _crash(completions, extra_data=None):
+    os._exit(7)
+
+
+def _raise(completions, extra_data=None):
+    raise RuntimeError("grader broke")
+
+
+def _grade_with(monkeypatch, spec, **timeouts):
+    monkeypatch.setitem(grade.STAGE_GRADERS, stages.Stage.IF, spec)
+    for name, value in timeouts.items():
+        monkeypatch.setattr(grade, name, value)
+    rows = [{"id": "q", "completion": "a"}]
+    return grade.grade_rows("if", rows, {"q": {}})
+
+
+def test_the_default_if_grader_runs_in_a_child_not_in_this_process(monkeypatch):
+    from validator.tasks.rewards import if_checks
+
+    def in_process(*args, **kwargs):
+        raise AssertionError("the IF reward ran in the validator process")
+
+    monkeypatch.setattr(if_checks, "if_constraints_reward", in_process)  # the child imports its own, unpatched
+    extra = {"id": "q", "instruction_ids": ["keywords:existence"], "kwargs": [{"keywords": ["river"]}], "content": False}
+    rows = [{"id": "q", "completion": "The river runs."}, {"id": "q", "completion": "The stream runs."}]
+    report = grade.grade_rows("if", rows, {"q": extra})
+    assert [row["score"] for row in rows] == [1.0, 0.0] and report.rows_correct == 1
+    assert not multiprocessing.active_children()
+
+
+def test_a_hanging_grader_child_is_killed_and_the_call_raises(monkeypatch):
+    started = time.monotonic()
+    with pytest.raises(grade.GraderFailed, match="ran past 3 s"):
+        _grade_with(monkeypatch, f"{__name__}:_hang", CHILD_BATCH_TIMEOUT_S=3.0)
+    assert time.monotonic() - started < 60
+    assert not multiprocessing.active_children()
+
+
+def test_a_crashing_or_raising_grader_child_raises_never_a_zero(monkeypatch):
+    with pytest.raises(grade.GraderFailed, match="exit code 7"):
+        _grade_with(monkeypatch, f"{__name__}:_crash")
+    with pytest.raises(grade.GraderFailed, match="grader broke"):
+        _grade_with(monkeypatch, f"{__name__}:_raise")
+    with pytest.raises(grade.GraderUnavailable):
+        _grade_with(monkeypatch, "no_such_module_here:reward")
+    assert not multiprocessing.active_children()
+
+
+def test_a_file_with_nothing_to_grade_starts_no_child_and_needs_no_runner(monkeypatch):
+    monkeypatch.delenv(vcst.CODE_GRADER_BACKEND_ENV, raising=False)
+    assert grade.grade_rows("if", [{"id": "gone", "completion": "a"}], {}).rows_without_question == 1
+    assert grade.grade_rows("code", [], {}).rows == 0
+
+
+# --- code: through the code grader only -------------------------------------------------------------------------------
+
+
+def _loss(answer: str) -> float:
+    return 0.0 if "correct" in answer else 1.0
+
+
+class FakeRunner:
+    """A code grading runner that checks each job as the container would (check_generation, score_generation on the
+    job's rows and settings) and grades a sample 1.0 when its answer says "correct"."""
+
+    cpus = 4
+
+    def __init__(self):
+        self.jobs: list[code_grading.CodeGradingJob] = []
+
+    async def grade(self, job: code_grading.CodeGradingJob) -> code_grading.CodeGradingOutput:
+        self.jobs.append(job)
+        await asyncio.sleep(0)
+        code_grading.check_generation(job.generation, job.repo, job.rows)
+
+        def stub_grade(chunks):
+            return [[[1.0 - _loss(answer)] for answer in row] for chunk in chunks for row in chunk.completions]
+
+        loaded = [LoadedRewardFunction(index=0, name="code_tests", weight=1.0, func=print, supports_extra=True)]
+        entry = grpo_absolute.score_generation(
+            job.repo, job.rows, job.dataset_type, loaded, job.generation.settings, job.generation.as_output(), stub_grade
+        )
+        return code_grading.CodeGradingOutput(result=entry)
+
+
+@pytest.fixture
+def no_program_runs_here(monkeypatch):
+    """Fails the test when code_tests_reward is entered in this process (any thread: a profile hook on its code object;
+    the function itself stays, so the job still carries its source) or when any subprocess is started here."""
+    entered = []
+    target = code_tests.code_tests_reward.__code__
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is target:
+            entered.append(threading.current_thread().name)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a code answers row ran in the validator process")
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    previous = sys.getprofile()
+    sys.setprofile(profile)
+    threading.setprofile(profile)
+    try:
+        yield entered
+    finally:
+        sys.setprofile(previous)
+        threading.setprofile(None)
+    assert entered == [], f"code_tests_reward ran in-process in {entered}"
+
+
+def test_code_rows_are_graded_only_through_the_code_grader(monkeypatch, no_program_runs_here):
+    runner = FakeRunner()
+    monkeypatch.setattr(code_grader, "code_grading_runner", lambda: runner)
+    monkeypatch.setattr(grade, "CODE_JOB_ROWS", 2)
+    extras = {"q1": {"tests": [{"input": "1", "output": "1"}]}, "q2": '{"tests": []}'}
+    rows = [
+        {"id": "q1", "completion": "<think>```python\nprint(0)\n```</think>correct ```python\nprint(1)\n```"},
+        {"id": "q1", "completion": "wrong"},
+        {"id": "gone", "completion": "correct"},
+        {"id": "q2", "completion": "correct"},
+        {"id": "q1", "completion": "<think>correct, in the reasoning only</think>no"},
+    ]
+
+    report = grade.grade_rows("code", rows, extras)
+
+    assert [row.get("score") for row in rows] == [1.0, 0.0, None, 1.0, 0.0]
+    assert (report.rows, report.rows_scored, report.rows_correct, report.rows_without_question) == (5, 4, 2, 1)
+    assert [len(job.rows) for job in runner.jobs] == [2, 2]
+    job = runner.jobs[0]
+    assert code_tests.uses_code_tests_reward(job.dataset_type.reward_functions)
+    assert job.rows[0].extra == extras["q1"] and job.generation.settings.samples_per_prompt == 1
+    assert job.generation.samples[0][0].answer == "correct ```python\nprint(1)\n```"
+    assert job.generation.samples[0][0].closed_reasoning
+    assert job.grading_timeout_seconds == code_grading.grading_timeout_seconds(2, runner.cpus)
+    assert runner.jobs[1].rows[0].extra == {"tests": []}  # stored JSON text, parsed
+
+
+def test_code_without_a_configured_grader_is_unavailable_and_runs_nothing(monkeypatch, no_program_runs_here):
+    monkeypatch.delenv(vcst.CODE_GRADER_BACKEND_ENV, raising=False)
+    rows = [{"id": "q", "completion": "```python\nprint(1)\n```"}]
+    with pytest.raises(grade.GraderUnavailable, match="code grader"):
+        grade.grade_rows("code", rows, {"q": {"tests": [{"input": "", "output": "1"}]}})
+    assert "score" not in rows[0]
+    monkeypatch.setenv(vcst.CODE_GRADER_BACKEND_ENV, "ssh-magic")  # a bad setting is unavailable too
+    with pytest.raises(grade.GraderUnavailable):
+        grade.grade_rows("code", rows, {"q": {"tests": []}})
+
+
+class _Failing:
+    cpus = 2
+
+    def __init__(self, behaviour):
+        self.behaviour = behaviour
+
+    async def grade(self, job):
+        if self.behaviour == "raise":
+            raise RuntimeError("docker daemon gone")
+        if self.behaviour == "error":
+            return code_grading.CodeGradingOutput(evaluation_error="the grader's self-test failed")
+        entry = await FakeRunner().grade(job)
+        entry.result["per_example_losses"] = entry.result["per_example_losses"][:-1]
+        return entry
+
+
+@pytest.mark.parametrize("behaviour", ["raise", "error", "short"])
+def test_a_code_grader_failure_raises_never_a_zero(monkeypatch, behaviour):
+    monkeypatch.setattr(code_grader, "code_grading_runner", lambda: _Failing(behaviour))
+    rows = [{"id": "q", "completion": "correct"}, {"id": "q", "completion": "x"}]
+    with pytest.raises(grade.GraderFailed):
+        grade.grade_rows("code", rows, {"q": {"tests": []}})
+    assert not any("score" in row for row in rows)
+
+
+def test_code_grading_works_from_inside_a_running_loop(monkeypatch):
+    runner = FakeRunner()
+    monkeypatch.setattr(code_grader, "code_grading_runner", lambda: runner)
+
+    async def inside():
+        return grade.grade_rows("code", [{"id": "q", "completion": "correct"}], {"q": {"tests": []}})
+
+    assert asyncio.run(inside()).rows_correct == 1
+
+
+def test_the_profile_hook_does_see_an_in_process_call(no_program_runs_here):
+    """The guard of the two tests above is live: calling the reward here is recorded (then cleared for this test)."""
+    code_tests.code_tests_reward(["no code block"], extra_data=[{"tests": []}])
+    assert no_program_runs_here == ["MainThread"]
+    no_program_runs_here.clear()

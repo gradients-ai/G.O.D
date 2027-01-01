@@ -1,0 +1,169 @@
+"""prep_worker: one stage answers file cleaned and graded outside the runner, streamed, as a `python -m` worker."""
+
+import json
+import os
+import resource
+import subprocess
+import sys
+
+import pytest
+
+from validator.evaluation import constants as vcst
+from validator.side_tournament import clean
+from validator.side_tournament import grade
+from validator.side_tournament import prep_worker
+
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _stub(completions, extra_data=None):
+    return [1.0 if c == e["answer"] else 0.0 for c, e in zip(completions, extra_data)]
+
+
+def _write(path, text):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return str(path)
+
+
+def _write_extras(path, extras: dict):
+    with open(path, "w", encoding="utf-8") as handle:
+        for question_id, extra in extras.items():
+            handle.write(json.dumps({"id": question_id, "extra": extra}) + "\n")
+    return str(path)
+
+
+@pytest.mark.parametrize("read_bytes", [1, 3, 7, 64, 1 << 20])
+def test_the_streamed_list_reads_as_json_loads(tmp_path, read_bytes):
+    items = [
+        {"id": "a", "completion": "x" * 500},  # longer than every small read
+        {"id": "b", "completion": 'quote " and \\\\ and \\u00e9 é \U0001f600'},
+        12345,
+        -1.5e10,
+        "s",
+        [1, [2, {"k": None}]],
+        True,
+        None,
+    ]
+    text = " \n[ " + " ,\n".join(json.dumps(item, ensure_ascii=False) for item in items) + " ]\n "
+    path = _write(tmp_path / "a.json", text)
+    assert list(prep_worker.iter_json_list(path, read_bytes=read_bytes)) == json.loads(text)
+    assert list(prep_worker.iter_json_list(_write(tmp_path / "e.json", " [ ] "), read_bytes=read_bytes)) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"id": "a"}', "[1, 2", "[1 2]", "[1,]", "[1] [2]", "", "[", "[1,", "not json", '["unterminated]'],
+)
+def test_a_file_that_is_not_a_json_list_is_a_format_error(tmp_path, text):
+    path = _write(tmp_path / "bad.json", text)
+    with pytest.raises(clean.AnswersFormatError):
+        list(prep_worker.iter_json_list(path, read_bytes=2))
+    with pytest.raises(clean.AnswersFormatError):
+        clean.parse_answers(text.encode())  # the same files parse_answers refuses
+
+
+def test_over_the_cap_and_not_utf8_are_format_errors(tmp_path):
+    with pytest.raises(clean.AnswersFormatError, match="over the cap"):
+        list(prep_worker.iter_json_list(_write(tmp_path / "big.json", "[1, 2, 3]"), max_bytes=4))
+    path = tmp_path / "latin.json"
+    path.write_bytes(b'["\xff"]')
+    with pytest.raises(clean.AnswersFormatError, match="UTF-8"):
+        list(prep_worker.iter_json_list(str(path)))
+
+
+def test_clean_and_grade_matches_clean_then_grade_rows(tmp_path):
+    answers = [
+        {"id": "t1", "completion": "4"},
+        {"id": "t1", "completion": "5", "score": 1.0},
+        {"id": "p1", "completion": "4"},  # pool question
+        {"id": "nope", "completion": "4"},  # unknown id
+        {"id": "t2", "completion": "A" * 300},  # blob
+        {"id": "t2", "completion": "y​"},  # zero-width stripped, then right
+        "not a row",
+        {"id": "t3", "completion": "no extra for t3"},
+    ] * 3
+    extras = {"t1": {"answer": "4"}, "t2": {"answer": "y"}, "p1": {"answer": "4"}}
+    raw = _write(tmp_path / "raw.json", json.dumps(answers))
+
+    out, reports = prep_worker.clean_and_grade(
+        raw, {"t1", "t2", "t3"}, {"p1"}, "maths", _write_extras(tmp_path / "extras.jsonl", extras), grader=_stub, piece_rows=5
+    )
+
+    expected, expected_clean = clean.clean_answers(answers, {"t1", "t2", "t3"}, {"p1"})
+    expected_grade = grade.grade_rows("maths", expected, extras, grader=_stub)
+    with open(out, encoding="utf-8") as handle:
+        assert json.load(handle) == expected
+    assert reports.clean == expected_clean and reports.grade == expected_grade
+    assert out == raw + ".cleaned.json"
+    assert sorted(os.listdir(tmp_path)) == ["extras.jsonl", "raw.json", "raw.json.cleaned.json"]  # no spool left
+
+
+def test_a_grading_failure_writes_nothing(tmp_path):
+    raw = _write(tmp_path / "raw.json", json.dumps([{"id": "t", "completion": "a"}]))
+    extras = _write_extras(tmp_path / "extras.jsonl", {"t": {"answer": "a"}})
+
+    def broken(completions, extra_data=None):
+        raise grade.GraderFailed("child died")
+
+    with pytest.raises(grade.GraderFailed):
+        prep_worker.clean_and_grade(raw, {"t"}, set(), "if", extras, grader=broken)
+    assert sorted(os.listdir(tmp_path)) == ["extras.jsonl", "raw.json"]
+
+
+def _run_worker(tmp_path, raw, stage, train, pool, extras, env=None):
+    train_path = _write(tmp_path / "train.txt", "\n".join(sorted(train)) + "\n")
+    pool_path = _write(tmp_path / "pool.txt", "\n".join(sorted(pool)) + "\n")
+    command = [sys.executable, "-m", "validator.side_tournament.prep_worker", "--raw", raw, "--stage", stage]
+    command += ["--train-ids", train_path, "--pool-ids", pool_path, "--extras", extras]
+    done = subprocess.run(command, capture_output=True, text=True, cwd=REPO_ROOT, env=env, timeout=170)
+    return done.returncode, json.loads(done.stdout.strip().splitlines()[-1]), done.stderr
+
+
+def test_the_worker_round_trips_a_10k_row_file(tmp_path):
+    """10k IF rows through `python -m ... prep_worker`, graded by the real IF reward in the worker's grading child."""
+    n_questions, n_rows = 500, 10_000
+    extras = {
+        f"q{i}": {"id": f"q{i}", "instruction_ids": ["keywords:existence"], "kwargs": [{"keywords": ["river"]}], "content": False}
+        for i in range(n_questions)
+    }
+    extras_path = _write_extras(tmp_path / "extras.jsonl", {**extras, "p0": extras["q0"]})
+    raw = str(tmp_path / "raw.json")
+    with open(raw, "w", encoding="utf-8") as handle:  # written row by row, as the worker reads it
+        handle.write("[")
+        for i in range(n_rows):
+            word = "river" if i % 4 == 0 else "stream"
+            row = {"id": "p0" if i % 100 == 99 else f"q{i % n_questions}", "completion": f"Row {i}: the {word} runs on."}
+            handle.write(("," if i else "") + json.dumps(row))
+        handle.write("]")
+
+    code, result, stderr = _run_worker(tmp_path, raw, "if", set(extras), {"p0"}, extras_path)
+    peak_kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+
+    assert code == 0, stderr[-2000:]
+    dropped_pool = n_rows // 100
+    kept = n_rows - dropped_pool
+    assert result["clean"]["rows_submitted"] == n_rows and result["clean"]["dropped_pool"] == dropped_pool
+    assert result["clean"]["cleaned"] == kept == result["grade"]["rows_scored"]
+    rivers = sum(1 for i in range(n_rows) if i % 4 == 0 and i % 100 != 99)
+    assert result["grade"]["rows_correct"] == rivers
+    with open(result["cleaned_path"], encoding="utf-8") as handle:
+        rows = json.load(handle)
+    assert len(rows) == kept and all(row["score"] == (1.0 if "river" in row["completion"] else 0.0) for row in rows)
+    assert rows[0] == {"id": "q0", "completion": "Row 0: the river runs on.", "score": 1.0}
+    assert peak_kb < 1_000_000  # the worker and its grading child stay small (ru_maxrss in KiB)
+    print(f"prep_worker 10k rows: peak child RSS {peak_kb / 1024:.0f} MiB")
+
+
+def test_the_worker_exit_codes_say_reject_or_retry(tmp_path):
+    extras = _write_extras(tmp_path / "extras.jsonl", {"q": {"tests": []}})
+    bad = _write(tmp_path / "bad.json", '{"id": "q"}')
+    code, result, _ = _run_worker(tmp_path, bad, "code", {"q"}, set(), extras)
+    assert (code, result["error"]) == (prep_worker.EXIT_FORMAT, "format")
+
+    good = _write(tmp_path / "good.json", json.dumps([{"id": "q", "completion": "```python\nprint(1)\n```"}]))
+    env = {key: value for key, value in os.environ.items() if key != vcst.CODE_GRADER_BACKEND_ENV}
+    code, result, _ = _run_worker(tmp_path, good, "code", {"q"}, set(), extras, env=env)
+    assert (code, result["error"]) == (prep_worker.EXIT_GRADER_UNAVAILABLE, "grader_unavailable")
+    assert not os.path.exists(good + ".cleaned.json")
