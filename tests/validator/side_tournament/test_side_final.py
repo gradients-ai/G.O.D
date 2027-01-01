@@ -23,7 +23,7 @@ import pytest
 from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.scoring.constants import EMISSION_BURN_SHARE
+from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.side_tournament import final
 from validator.tournament import gpu_requirements
 from validator.tournament.constants import AFFINE_GRPO_MODEL_ID
@@ -297,7 +297,7 @@ def test_challenger_head_to_heads_count_only_its_own_rounds():
     assert out == {1: True, 2: False, 4: False}  # the final counts as won only with the crown
 
 
-FIRST, SECOND = EMISSION_BURN_SHARE * 0.95, EMISSION_BURN_SHARE * 0.05
+FIRST, SECOND = EMISSION_CASCADE_SHARE * 0.95, EMISSION_CASCADE_SHARE * 0.05
 
 
 @pytest.mark.parametrize(
@@ -314,7 +314,7 @@ FIRST, SECOND = EMISSION_BURN_SHARE * 0.95, EMISSION_BURN_SHARE * 0.05
     ],
 )
 def test_place_payouts_follow_the_main_tournaments_bonus_table(week_one, won, wins, expected):
-    assert final.SIDE_PRIZE_SHARE == pytest.approx(0.30)
+    assert final.SIDE_PRIZE_SHARE == pytest.approx(0.20)
     rows = final.place_payouts(A, B, week_one, won, None if week_one else C, challenger_boss_wins=wins)
     assert [(p, h) for p, h, _ in rows] == [(p, h) for p, h, _ in expected]
     assert [amount for _, _, amount in rows] == pytest.approx([final.SIDE_PRIZE_SHARE * share for _, _, share in expected])

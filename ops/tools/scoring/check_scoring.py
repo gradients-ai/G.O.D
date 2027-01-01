@@ -63,6 +63,7 @@ async def check_hotkey_scoring(hotkey: str):
     print(f"  Text tournament weight: {tournament_audit_data.text_tournament_weight:.6f}")
     print(f"  Image tournament weight: {tournament_audit_data.image_tournament_weight:.6f}")
     print(f"  Quant tournament weight: {tournament_audit_data.quant_tournament_weight:.6f}")
+    print(f"  Cascade tournament weight: {tournament_audit_data.cascade_tournament_weight:.6f}")
     print(f"  Burn weight: {tournament_audit_data.burn_weight:.6f}")
     print(f"  Active participants: {len(tournament_audit_data.participants)}")
 

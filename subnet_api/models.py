@@ -415,6 +415,7 @@ class TournamentBurnData(PublicModel):
     image_tournament_weight: float
     environment_tournament_weight: float | None = None
     quant_tournament_weight: float | None = None
+    cascade_tournament_weight: float | None = None
     burn_weight: float
 
 

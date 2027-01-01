@@ -828,14 +828,35 @@ class TournamentDetailsResponse(BaseModel):
     place_shares: list[PaidPlaceShare] = Field(default_factory=list)
 
 
+class CascadePayout(BaseModel):
+    """A payout row of a Cascade verdict (side_payouts): the place, the hotkey and its share of miner emissions."""
+
+    place: int
+    hotkey: str
+    amount: float
+
+
+class CascadeTournamentData(BaseModel):
+    """The Cascade tournament whose verdict the Cascade pool pays: the latest completed one. No payouts (no verdict, or
+    nobody placed) burns the pool."""
+
+    tournament_id: str
+    created_at: datetime | None = None
+    payouts: list[CascadePayout] = Field(default_factory=list)
+
+
 class TournamentAuditData(BaseModel):
     text_tournament_data: TournamentResultsWithWinners | None = None
     image_tournament_data: TournamentResultsWithWinners | None = None
     quant_tournament_data: TournamentResultsWithWinners | None = None
+    # Read only while the Cascade split is on (cascade_tournament_weight > 0); None, as in a payload written before the
+    # field existed, burns the Cascade pool.
+    cascade_tournament_data: CascadeTournamentData | None = None
     participants: list[str] = []
     text_tournament_weight: float = 0.0
     image_tournament_weight: float = 0.0
     quant_tournament_weight: float = 0.0
+    cascade_tournament_weight: float = 0.0
     burn_weight: float = 0.0
     weekly_participation: list["HotkeyTaskParticipation"] = []
 
@@ -935,6 +956,7 @@ class TournamentBurnData(BaseModel):
     burn_weight: float
     quant_burn_proportion: float = 0.0
     quant_tournament_weight: float = 0.0
+    cascade_tournament_weight: float = 0.0
 
 
 class LatestTournamentsDetailsResponse(BaseModel):

@@ -9,7 +9,7 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 | Path | Purpose |
 | --- | --- |
 | `constants.py` | Scoring and emission constants. |
-| `emission_balance.py` | The emission split over the tournaments: the fixed split with its switch, and the participation-driven split paid until then. |
+| `emission_balance.py` | The emission split over the tournaments: the Cascade split and the fixed split with their switches, and the participation-driven split paid until then. |
 | `models.py` | Scoring models for task and tournament results. |
 | `organic.py` | Database-free evaluation of a single organic training result. |
 | `quant_ranking.py` | Compression rank keys, the normalised loss and the freeform effective-size penalty. |
@@ -21,16 +21,31 @@ The compression tournament is `quant` in code. Miner-facing scoring rules are in
 
 ## Tournament emission split
 
-Two splits exist, and `get_emission_base_weights` in `emission_balance.py` returns the one that is paid. The numbers and the split over paid places are in [Payouts](../../docs/miner.md#payouts). Who holds the paid places is in [Crown, early stop and placements](../tournament/README.md#crown-early-stop-and-placements).
+Three splits exist, and `get_emission_base_weights` in `emission_balance.py` returns the one that is paid. The numbers and the split over paid places are in [Payouts](../../docs/miner.md#payouts). Who holds the paid places is in [Crown, early stop and placements](../tournament/README.md#crown-early-stop-and-placements).
 
-**The fixed split.** Each pool is a constant and the rest is burned: `get_tournament_burn_details` returns it as `burn_weight`, which is set on the burn node with the undistributed weight. Participation moves nothing and the contender counts are not read.
+**The Cascade split** (`cascade_split`). Each pool is a constant and the rest is burned: `get_tournament_burn_details` returns it as `burn_weight`, which is set on the burn node with the undistributed weight. Participation moves nothing and the contender counts are not read.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `EMISSION_TEXT_SHARE` | 0.375 | Text's pool. |
-| `EMISSION_QUANT_SHARE` | 0.325 | Compression's pool. |
+| `EMISSION_TEXT_SHARE` | 0.25 | Text's pool. |
+| `EMISSION_QUANT_SHARE` | 0.20 | Compression's pool. |
 | `EMISSION_IMAGE_SHARE` | 0.0 | Image's pool; image tournaments are paused. |
-| `EMISSION_BURN_SHARE` | 0.30 | One minus the three pools. |
+| `EMISSION_CASCADE_SHARE` | 0.20 | The Cascade pool. |
+| `EMISSION_BURN_SHARE` | 0.35 | One minus the four pools. |
+| `EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM` | 2027-01-18 00:00 UTC | The creation time its switch is decided on. |
+
+The Cascade pool pays the payout rows (`side_payouts`) of the latest completed Cascade tournament, read into the audit payload as `cascade_tournament_data` (`get_cascade_tournament_data` in `weights.py`). A row's amount is its share of miner emissions, so its fraction of the pool is the amount over `EMISSION_CASCADE_SHARE` (`get_cascade_tournament_weights_from_data` in `tournaments.py`): 95/5 between 1st and 2nd, plus 2nd's bonus per task won against the boss ([Payout](../../docs/miner_cascade.md#payout)). The whole pool is burned when no Cascade tournament has completed, when the latest one recorded no verdict, when it was created before `EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM`, or when its rows are not a valid split. An unfilled place and an unregistered hotkey are burned like any other unpaid share.
+
+**Its switch** (`cascade_split_active`) works as the fixed split's below, on `EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM`: the Cascade split is paid once the latest completed text and compression tournaments were both created from it. Until then the fixed split is paid and the Cascade pays nothing.
+
+**The fixed split** (`fixed_split`), paid until the Cascade split. As above, with no Cascade pool.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `PRE_CASCADE_EMISSION_TEXT_SHARE` | 0.375 | Text's pool. |
+| `PRE_CASCADE_EMISSION_QUANT_SHARE` | 0.325 | Compression's pool. |
+| `PRE_CASCADE_EMISSION_IMAGE_SHARE` | 0.0 | Image's pool. |
+| `PRE_CASCADE_EMISSION_BURN_SHARE` | 0.30 | One minus the three pools. |
 | `EMISSION_SPLIT_EFFECTIVE_FROM` | 2026-12-21 00:00 UTC | The creation time the switch and the place shares are decided on. |
 
 **The switch** (`fixed_split_active`). The fixed split is paid once the latest completed text tournament and the latest completed compression tournament were both created at or after `EMISSION_SPLIT_EFFECTIVE_FROM`. With either one older, or missing, the participation-driven split below is paid for every tournament, image included, with `burn_weight` 0.0. Image never decides the switch. The switch reads the tournaments only, so the deploy time does not matter, and the weight setter's audit payload carries the resulting pools and `burn_weight`.
@@ -45,7 +60,7 @@ How the floating share is computed:
 
 A tournament with more contenders cedes floating share to one with fewer. Each base lies between its minimum and its minimum plus the whole floating share, and the three bases sum to 1.0.
 
-The pool of a tournament is exactly its base share. Under either split the three pools and `burn_weight` sum to 1.0, so nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool.
+The pool of a tournament is exactly its base share. Under every split the pools and `burn_weight` sum to 1.0, so nothing is renormalised. Every place of a tournament, the champion's included, is paid from its one pool.
 
 Until the first compression tournament completes, its share follows the latest text tournament's placements (`get_latest_paying_tournament` in `weights.py`): the same hotkeys, the boss's places paid to text's defending champion, at compression's pool and place split.
 

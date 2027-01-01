@@ -155,10 +155,10 @@ EVERY_STATE_IDS = ["old", "text", "quant", "new"]
 
 class TestTheConstants:
     def test_the_fixed_split(self):
-        assert cts.EMISSION_TEXT_SHARE == 0.375
-        assert cts.EMISSION_QUANT_SHARE == 0.325
-        assert cts.EMISSION_IMAGE_SHARE == 0.0
-        assert cts.EMISSION_BURN_SHARE == pytest.approx(0.30, abs=1e-12)
+        assert cts.PRE_CASCADE_EMISSION_TEXT_SHARE == 0.375
+        assert cts.PRE_CASCADE_EMISSION_QUANT_SHARE == 0.325
+        assert cts.PRE_CASCADE_EMISSION_IMAGE_SHARE == 0.0
+        assert cts.PRE_CASCADE_EMISSION_BURN_SHARE == pytest.approx(0.30, abs=1e-12)
         assert fixed_split() == {TEXT: 0.375, QUANT: 0.325, IMAGE: 0.0}
         assert burn_share(fixed_split()) == pytest.approx(0.30, abs=1e-12)
         assert max_weight_by_type(fixed=True) == fixed_split()
