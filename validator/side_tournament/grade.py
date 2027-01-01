@@ -6,16 +6,17 @@ on a pool question and smuggling or encoded rows are dropped (clean.py, scan.py)
 
     stage   grader (the stage's reward function, run on the row's own question)      question extra it reads
     maths   validator.tasks.rewards.math_answer:math_boxed_answer_reward               answer (the gold \\boxed{} content)
-    if      validator.tasks.rewards.if_checks:if_constraints_reward (C4)               instruction_ids, kwargs, content
+    if      validator.tasks.rewards.if_checks:if_constraints_reward                    instruction_ids, kwargs, content
     code    validator.tasks.rewards.code_tests:code_tests_reward                       tests (stdin/stdout)
 
 The graders are the round's reward functions, so a row's score is what the round's reward would give that completion.
-Each is imported on first use (GraderUnavailable while a stage's is not built, as IF before C4 merges); tests and the
-driver may pass their own grader. A miner's own "score" key is never kept: clean.clean_answers rebuilds every row.
+Each is imported on first use (GraderUnavailable when it cannot be, e.g. math-verify missing: the driver then leaves
+the file uncleaned and retries); tests may pass their own grader. A miner's own "score" key is never kept:
+clean.clean_answers rebuilds every row.
 
-The call per stage, after clean and before the scan (the driver, C3):
+The call per stage, after clean and before the scan (driver._clean_one, through driver.grade_answers):
 
-    report = grade.grade_rows(stage, cleaned, question_extras)     # question_extras: question id -> the row's extra
+    report = grade.grade_rows(stage, cleaned, question_extras)     # question id -> pool.Candidate.grading_extra()
     -> side_sql.mark_side_answers_cleaned(..., rows_scored=report.rows_scored, mean_row_score=report.mean_score)
 """
 

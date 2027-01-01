@@ -66,9 +66,21 @@ def test_every_stage_has_a_grader_and_a_missing_one_is_reported():
     assert set(grade.STAGE_GRADERS) == set(stages.Stage)
     assert grade.stage_grader("code").__name__ == "code_tests_reward"
     assert grade.stage_grader("maths").__name__ == "math_boxed_answer_reward"
-    if importlib.util.find_spec("validator.tasks.rewards.if_checks") is None:  # C4 not merged yet
-        with pytest.raises(grade.GraderUnavailable):
-            grade.stage_grader("if")
+    assert grade.stage_grader("if").__name__ == "if_constraints_reward"
+
+
+def test_the_real_if_grader_scores_rows_and_keeps_the_wrong_ones():
+    from validator.tasks.rewards import if_checks
+
+    assert grade.stage_grader("if") is if_checks.if_constraints_reward
+    extra = {"id": "q", "instruction_ids": ["keywords:existence"], "kwargs": [{"keywords": ["river"]}], "content": False}
+    rows = [
+        {"id": "q", "completion": "<think>plan</think>The river runs past the old mill and on to the sea."},
+        {"id": "q", "completion": "The stream runs past the old mill and on to the sea."},
+    ]
+    report = grade.grade_rows("if", rows, {"q": extra})
+    assert [row["score"] for row in rows] == [1.0, 0.0] and len(rows) == 2
+    assert report.rows_scored == 2 and report.rows_correct == 1 and report.mean_score == 0.5
 
 
 @pytest.mark.skipif(importlib.util.find_spec("math_verify") is None, reason="math-verify not installed")

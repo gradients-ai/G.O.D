@@ -25,6 +25,7 @@ from validator.side_tournament import copy_stage
 from validator.side_tournament import driver
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
+from validator.side_tournament import grade
 from validator.side_tournament import pool
 from validator.side_tournament import reveal
 from validator.side_tournament import review
@@ -99,6 +100,7 @@ class World:
         self.reveal_blocked: set[tuple[str, str]] = set()
         self.unreadable: set[str] = set()
         self.review_status: dict[str, str] = {}
+        self.stage_review_status: dict[tuple[str, str], str] = {}
         self.final_calls: list[dict] = []
         self.final_done = False
         self.boss_entered = 0
@@ -123,7 +125,8 @@ class World:
                 tournament_id=TID, hotkey=hotkey, stage=stage, answers_sha256="0" * 64, answers_url="https://x/a.json",
                 committed_at=CREATED, answers_object_key=None, revealed_at=None, rows_submitted=None,
                 rows_dropped_pool=None, rows_dropped_clean=None, rows_dropped_scan=None, cleaned_at=None, scanned_at=None,
-                copy_checked_at=None, copy_check=None, rejected_reason=None, rejected_at=None,
+                copy_checked_at=None, copy_check=None, rejected_reason=None, rejected_at=None, commit_hash=None,
+                code_review=None, code_review_reason=None, code_review_commit=None, rows_scored=None, mean_row_score=None,
             )  # fmt: skip
             self.objects[f"pending/{stage}/{hotkey}"] = json.dumps(rows).encode()
 
@@ -197,8 +200,9 @@ def world(monkeypatch):
 
     async def mark_cleaned(tid, hotkey, stage, dropped_pool, dropped_clean, db, rows_scored=None, mean_row_score=None):
         return file_update(
-            hotkey, stage, cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean
-        )
+            hotkey, stage, cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean,
+            rows_scored=rows_scored, mean_row_score=mean_row_score,
+        )  # fmt: skip
 
     async def mark_scanned(tid, hotkey, stage, dropped_scan, db):
         return file_update(hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan)
@@ -347,6 +351,27 @@ def world(monkeypatch):
                 continue
             s["code_review"] = w.review_status.get(hotkey, "clean")
 
+    async def fake_review_stages(tid, db, discord_url=None, reviewer=None):
+        """The stage reviews: each open stage file of a live entrant is reviewed once, for the commit it trains from."""
+        w.calls.append("review_stages")
+        for (hotkey, stage), row in sorted(w.files.items()):
+            entry = w.submissions[hotkey]
+            if entry["rejected_at"] or row["rejected_at"] or row["code_review"]:
+                continue
+            row.update(
+                code_review=w.stage_review_status.get((hotkey, stage), "clean"),
+                code_review_commit=review.stage_commit(entry, row),
+            )
+
+    async def fake_grade(stage, rows, question_extras):
+        """The stage grader, stubbed: a row is right when its completion says "correct"."""
+        w.calls.append(f"grade:{stage}")
+
+        def grader(completions, extra_data=None):
+            return [1.0 if "correct" in c else 0.0 for c in completions]
+
+        return grade.grade_rows(stage, rows, question_extras, grader=grader)
+
     async def fake_source(config, stage, build_id=None):
         stage = stages.as_stage(stage).value
         w.calls.append(f"source:{stage}")
@@ -414,6 +439,8 @@ def world(monkeypatch):
     monkeypatch.setattr(reveal, "reveal_stage_answers", fake_reveal)
     monkeypatch.setattr(reveal, "upload_stage_answers", fake_upload)
     monkeypatch.setattr(review, "review_side_submissions", fake_review)
+    monkeypatch.setattr(review, "review_side_stages", fake_review_stages)
+    monkeypatch.setattr(driver, "grade_answers", fake_grade)
     monkeypatch.setattr(driver, "load_stage_source", fake_source)
     monkeypatch.setattr(driver, "pin_build", fake_pin)
     monkeypatch.setattr(driver, "read_object", fake_read)
@@ -603,12 +630,107 @@ async def test_review_hold_window_delays_round_one(world, monkeypatch):
     assert set(world.created(1)) == {A, B, BOSS}
 
 
+async def test_clean_grades_every_kept_row_and_keeps_the_wrong_ones(world):
+    answers = {"if": [{"id": f"i{i}", "completion": "correct" if i % 2 else "wrong"} for i in range(0, N_QUESTIONS, 3)]}
+    world.add(A, answers)
+    assert await _to_round_one(world) == "r1-created"
+    assert [c for c in world.calls if c.startswith("grade:")] == ["grade:if", "grade:maths", "grade:code"]
+    cleaned = json.loads(world.objects[reveal.cleaned_object_key(TID, A, "if")])
+    assert {r["score"] for r in cleaned} == {0.0, 1.0}  # wrong rows stay in the file, scored 0
+    row = world.files[(A, "if")]
+    assert row["rows_scored"] == len(cleaned) and 0 < row["mean_row_score"] < 1
+
+
+async def test_a_grader_that_fails_leaves_the_file_uncleaned_and_retries(world, monkeypatch):
+    world.add(A)
+    assert await step(world) == "pool"
+    real = driver.grade_answers
+
+    async def broken(stage, rows, question_extras):
+        raise grade.GraderUnavailable("math-verify missing")
+
+    monkeypatch.setattr(driver, "grade_answers", broken)
+    assert await step(world) == "prepare"
+    assert not any(row["cleaned_at"] for row in world.files.values())
+    assert not any(c.startswith("upload:") for c in world.calls)
+    monkeypatch.setattr(driver, "grade_answers", real)
+    assert await step(world) == "r1-created"
+
+
+async def test_the_stage_index_and_embedding_scan_are_per_stage(world, monkeypatch):
+    built, embedded = [], []
+    real_build = driver.scan.build_stage_index
+
+    def spy_build(stage, pool_items, corpus_items=None):
+        built.append(stage)
+        return real_build(stage, pool_items, corpus_items)
+
+    async def spy_embed(tid, hotkey, rows, pool_questions, db=None, stage=None):
+        embedded.append((stage, {q["id"][0] for q in pool_questions}))
+        return []
+
+    monkeypatch.setattr(driver.scan, "build_stage_index", spy_build)
+    monkeypatch.setattr(driver, "run_embedding_scan_job", spy_embed)
+    world.add(A)
+    world.add(B)
+    assert await _to_round_one(world) == "r1-created"
+    assert built == ["if", "maths", "code"]  # one index per stage, built once per step
+    assert sorted(embedded) == sorted((s, {PREFIX[s]}) for s in STAGES for _ in (A, B))
+
+
+async def test_a_held_stage_review_holds_the_miner_and_an_accepted_one_excludes_it(world, monkeypatch):
+    monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 4.0)
+    for h in (A, B, C):
+        world.add(h)
+    world.stage_review_status = {(B, "code"): "needs_review", (C, "maths"): "accepted"}
+    assert await step(world) == "pool"
+    assert await step(world) == "prepare"  # B's code commit is under review: round 1 waits for it
+    assert "review_stages" in world.calls
+    world.clock.now = AFTER + timedelta(hours=4, minutes=1)
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, BOSS}  # B held past the window, C excluded
+
+
+async def test_a_stage_review_hold_waits_then_an_operator_skip_lets_the_miner_play(world, monkeypatch):
+    monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 4.0)
+    for h in (A, B):
+        world.add(h)
+    world.stage_review_status = {(B, "if"): "needs_review"}
+    assert await step(world) == "pool"
+    assert await step(world) == "prepare"
+    world.files[(B, "if")]["code_review"] = "rejected"  # the operator skipped the stage flag
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B, BOSS}
+    assert (world.task_of(1), B) in world.answers_urls
+
+
+async def test_a_stage_review_of_another_commit_does_not_pass_the_stage(world):
+    world.add(A)
+    world.add(B)
+    assert await step(world) == "pool"
+    world.files[(B, "maths")].update(code_review="clean", code_review_commit="d" * 40)  # reviewed an older commit
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, BOSS}
+
+
+async def test_a_rejected_stage_file_is_not_looked_at_by_the_roster(world):
+    world.add(A)
+    world.add(B)
+    world.reveal_blocked = {(B, "code")}
+    assert await step(world, DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=1)) == "pool"
+    world.clock.now = DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=2)
+    world.files[(B, "code")]["code_review"] = "needs_review"  # a stale status on a file that is out
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B, BOSS}
+
+
 async def test_copied_pair_in_one_stage_holds_the_later_miner_only(world):
     world.add(A, {"if": _long("if", "same")})
     world.add(B, {"if": _long("if", "same")})
     world.add(C, {"if": _long("if", "own")})
-    world.submissions[B]["committed_at"] = CREATED + timedelta(minutes=5)
-    world.submissions[C]["committed_at"] = CREATED + timedelta(minutes=9)
+    for hotkey, minutes in ((B, 5), (C, 9)):  # the stage file's own commit time orders the pair
+        world.submissions[hotkey]["committed_at"] = CREATED + timedelta(minutes=minutes)
+        world.files[(hotkey, "if")]["committed_at"] = CREATED + timedelta(minutes=minutes)
     assert await _to_round_one(world) == "r1-created"
     assert set(world.created(1)) == {A, C, BOSS}
     assert world.submissions[B]["code_review"] == "needs_review"

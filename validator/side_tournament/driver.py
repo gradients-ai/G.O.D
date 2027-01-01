@@ -16,13 +16,18 @@ Stages, in order (what in the database says the stage is done; the returned name
                deadline is rejected (that file only: the entrant stays in).    done: every stage file revealed or rejected
   pool         one pool per stage (pool.draw_stage_pool), each with its own seed from one secret made only now, after the
                last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
-  clean, scan  per stage file: clean.clean_answers against the stage's pool, then the n-gram and embedding scan. A stage
-               file not cleaned and scanned SIDE_STAGE_GRACE_HOURS after the draw is rejected (fail closed: the entrant plays
-               without it).                                                     done: side_submission_answers.scanned_at
-  review       review.review_side_submissions, once per entrant (one repo for every stage); a miner under review is held.
-  copy check   copy_stage.run_copy_check once per stage, on that stage's cleaned files; a copier is held like a review hold.
-  roster       round 1 is created only when the roster is complete (_roster_complete): every live entrant is ready,
-               excluded or held past SIDE_REVIEW_HOLD_HOURS, and no stage file is still unchecked.
+  clean, scan  per stage file: clean.clean_answers against the stage's pool, every kept row graded with the stage's grader
+               (grade.grade_rows: grade, don't drop; each row keeps its "score"), then the n-gram scan on the stage's own
+               index (scan.build_stage_index, scan.STAGE_SCAN) and the embedding scan on the stage's own ledger shard
+               (embed_job.SCAN_SHARDS). A stage file not cleaned and scanned SIDE_STAGE_GRACE_HOURS after the draw is
+               rejected (fail closed: the entrant plays without it).            done: side_submission_answers.scanned_at
+  review       review.review_side_submissions, once per entrant, then review.review_side_stages: each stage's commit,
+               reviewed only when no review of the same miner covers it yet; a miner under review is held.
+  copy check   copy_stage.run_stage_copy_check once per stage, with the stage's constants, on that stage's checked files;
+               a copier is held like a review hold.
+  roster       round 1 is created only when the roster is complete (_roster_complete): every live entrant is ready (its
+               entry and every stage file it still has pass review.stage_review_passed), excluded, or held past
+               SIDE_REVIEW_HOLD_HOURS, and no stage file is still unchecked.
   r1, r2       per round: start model stored (side_sql.start_side_round) -> round task (rounds.create_side_round_task, the
                advancers of the round before plus the boss, everyone from the start model, each with its stage's answers
                file) -> trainings and evaluations -> evals.collect_round_evals -> cut (extensions.round_cut: 8 -> 4 -> 1; the
@@ -75,6 +80,7 @@ from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
 from validator.side_tournament import extensions
+from validator.side_tournament import grade
 from validator.side_tournament import pool
 from validator.side_tournament import reveal
 from validator.side_tournament import review
@@ -314,14 +320,20 @@ async def run_embedding_scan_job(
 
     Runs ops/tools/side_tournament/scan_embed.py as a pod on the GRPO evaluator image, holding an eval GPU reservation
     (embed_job.py). Any failure (no capacity, pod error, unusable result) raises EmbeddingScanUnavailable: the stage file
-    stays unscanned, is retried next cycle and, after SIDE_STAGE_GRACE_HOURS, is rejected. Fails closed. The job's ledger
-    row is keyed per hotkey, not per stage (build plan C10 owns that)."""
+    stays unscanned, is retried next cycle and, after SIDE_STAGE_GRACE_HOURS, is rejected. Fails closed. Each stage has its
+    own ledger row and threshold (embed_job.scan_ledger_key, scan.STAGE_SCAN)."""
     if psql_db is None:
         raise EmbeddingScanUnavailable("no database for the embedding scan ledger")
     try:
-        return await embed_job.run_embedding_scan(tournament_id, hotkey, rows, pool_questions, psql_db)
+        return await embed_job.run_embedding_scan(tournament_id, hotkey, rows, pool_questions, psql_db, stage=stage)
     except embed_job.EmbedJobError as e:
         raise EmbeddingScanUnavailable(f"{stage or 'answers'}: {e}") from e
+
+
+async def grade_answers(stage: str, rows: list[dict], question_extras) -> grade.GradeReport:
+    """Grade a stage file's cleaned rows in place with the stage's grader (grade.grade_rows), off the event loop: the code
+    grader runs every row's tests. Raises when the grader is unavailable or fails: the file stays uncleaned (retried)."""
+    return await asyncio.to_thread(grade.grade_rows, stage, rows, question_extras)
 
 
 async def check_winner_model(repo: str) -> tuple[str | None, str | None]:
@@ -390,7 +402,7 @@ def _final_module():
 
 
 class _Run:
-    """What one step loads at most once: each stage's pool rows, question set and n-gram index."""
+    """What one step loads at most once: each stage's pool rows, question set, grading data and n-gram index."""
 
     def __init__(self, tournament_id: str, config: Config):
         self.tournament_id = tournament_id
@@ -399,6 +411,7 @@ class _Run:
         self.pool_rows: dict[str, list[dict]] = {}
         self._sources: dict[str, PoolSource] = {}
         self._indexes: dict[str, scan.PoolIndex] = {}
+        self._extras: dict[str, dict[str, dict]] = {}
 
     def pool_ids(self, stage: str) -> set[str]:
         return {row["question_id"] for row in self.pool_rows.get(stage, [])}
@@ -416,11 +429,31 @@ class _Run:
         """The public rollouts of these question ids, from the maths pool's build (only Affine publishes rollouts)."""
         return await load_rollout_chunks(self.config, self._build_id(stages.Stage.MATHS.value), ids)
 
+    async def question_extras(self, stage: str) -> dict[str, dict]:
+        """question id -> the grading data (pool.Candidate.grading_extra) of every question of the stage's set."""
+        if stage not in self._extras:
+            source = await self.source(stage)
+            self._extras[stage] = {c.id: c.grading_extra() for c in source.candidates}
+        return self._extras[stage]
+
+    async def question_texts(self, stage: str) -> dict[str, str]:
+        """question id -> prompt of the stage's set (the copy check removes a question's own words from its answers)."""
+        return {c.id: c.prompt for c in (await self.source(stage)).candidates}
+
+    async def pool_candidates(self, stage: str) -> list[pool.Candidate]:
+        ids = self.pool_ids(stage)
+        return [c for c in (await self.source(stage)).candidates if c.id in ids]
+
     async def index(self, stage: str) -> scan.PoolIndex:
+        """The stage's n-gram index over its pool (scan.build_stage_index); the whole question set gives the boilerplate
+        filter its document frequencies."""
         if stage not in self._indexes:
             source = await self.source(stage)
-            ids = self.pool_ids(stage)
-            self._indexes[stage] = scan.PoolIndex.build((c.prompt, c.answer) for c in source.candidates if c.id in ids)
+            self._indexes[stage] = scan.build_stage_index(
+                stage,
+                ((c.prompt, c.grading_extra()) for c in await self.pool_candidates(stage)),
+                ((c.prompt, c.grading_extra()) for c in source.candidates),
+            )
         return self._indexes[stage]
 
 
@@ -496,10 +529,17 @@ async def _clean_one(run: _Run, row: dict) -> None:
     answers = clean.parse_answers(await read_object(row["answers_object_key"]))
     cleaned, report = clean.clean_answers(answers, source.train_ids, run.pool_ids(stage))
     del answers
+    graded = await grade_answers(stage, cleaned, await run.question_extras(stage))  # wrong rows stay, scored
     await reveal.upload_stage_answers(tid, hotkey, stage, cleaned)
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
-    await side_sql.mark_side_answers_cleaned(tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db)
-    logger.info(f"Cleaned the {stage} file of {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept")
+    await side_sql.mark_side_answers_cleaned(
+        tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db,
+        rows_scored=graded.rows_scored, mean_row_score=graded.mean_score,
+    )  # fmt: skip
+    logger.info(
+        f"Cleaned the {stage} file of {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept, "
+        f"{graded.rows_scored} scored ({graded.rows_correct} correct)"
+    )
 
 
 async def _scan_one(run: _Run, row: dict) -> None:
@@ -509,9 +549,7 @@ async def _scan_one(run: _Run, row: dict) -> None:
     report = scan.scan_ngram(keyed, await run.index(stage), hotkey)
     dropped = set(report.dropped_ngram_ids)
     survivors = [r for r in keyed if r["id"] not in dropped]
-    source = await run.source(stage)
-    ids = run.pool_ids(stage)
-    questions = [{"id": c.id, "question": c.prompt} for c in source.candidates if c.id in ids]
+    questions = scan.embed_pool_questions(stage, ((c.id, c.prompt) for c in await run.pool_candidates(stage)))
     scan.apply_embed_flags(report, await run_embedding_scan_job(tid, hotkey, survivors, questions, run.db, stage=stage))
     if report.dropped_scan:
         await reveal.upload_stage_answers(tid, hotkey, stage, list(scan.keep_rows(rows, report)))
@@ -532,12 +570,19 @@ async def _per_file(step_name: str, run: _Run, rows: list[dict], step) -> None:
                 )
 
 
-def _ready(entry: dict) -> bool:
-    return entry.get("code_review") in SIDE_REVIEW_PASS
+READY, HELD, EXCLUDED = "ready", "held", "excluded"
 
 
-def _held(entry: dict) -> bool:
-    return entry.get("code_review") not in SIDE_REVIEW_PASS | SIDE_REVIEW_EXCLUDED
+def _standing(entry: dict, files: list[dict]) -> str:
+    """Where an entrant stands before round 1, from its entry review (with any copy check hold) and the stage review of
+    every stage file it still has (a rejected file is not played and not looked at): excluded when the operator agreed
+    with a flag on either, ready when every one passes (review.stage_review_passed), else held."""
+    own = [row for row in files if row["hotkey"] == entry["hotkey"] and _open(row)]
+    if entry.get("code_review") in SIDE_REVIEW_EXCLUDED or any(row.get("code_review") in SIDE_REVIEW_EXCLUDED for row in own):
+        return EXCLUDED
+    if entry.get("code_review") in SIDE_REVIEW_PASS and all(review.stage_review_passed(entry, row) for row in own):
+        return READY
+    return HELD
 
 
 def _roster_complete(entries: dict[str, dict], files: list[dict], now: datetime, drawn_at: datetime) -> bool:
@@ -546,30 +591,35 @@ def _roster_complete(entries: dict[str, dict], files: list[dict], now: datetime,
     player: never start while a check of someone is still running."""
     if not all(_settled(row) for row in files):
         return False
-    held = [entry for entry in entries.values() if _held(entry)]
+    held = [entry for entry in entries.values() if _standing(entry, files) == HELD]
     return not held or now >= drawn_at + timedelta(hours=SIDE_REVIEW_HOLD_HOURS)
 
 
 async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
-    """The copy check of each stage, once, on that stage's checked files. False when one could not run (retried)."""
+    """The copy check of each stage (copy_stage.run_stage_copy_check, the stage's constants), once, on that stage's
+    checked files. False when one could not run (retried)."""
     tid = run.tournament_id
     for item in stages.CASCADE:
         stage = item.stage.value
-        live = [
-            dict(
-                hotkey=row["hotkey"],
-                code_review=entries[row["hotkey"]].get("code_review"),
-                committed_at=entries[row["hotkey"]].get("committed_at"),
-                copy_checked_at=row.get("copy_checked_at"),
-            )
-            for row in await _stage_files(run, entries, stage)
-            if _checked(row)
-        ]
-        if not live or copy_stage.already_run(live):
-            continue
+        rows = await _stage_files(run, entries, stage)
+        checked = [row for row in rows if _checked(row)]
+        if not checked or any(row.get("copy_checked_at") for row in rows):
+            continue  # nothing to compare, or already run: the question set is not loaded for it
+
+        async def load_answers(hotkey: str, stage: str = stage) -> list[dict]:
+            return clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey, stage)))
+
         try:
-            await copy_stage.run_copy_check(
-                tid, live, run.db, read_object, run.rollout_chunks, run.config.discord_url, stage=stage
+            await copy_stage.run_stage_copy_check(
+                tid,
+                stage,
+                list(entries.values()),
+                rows,
+                run.db,
+                load_answers,
+                run.rollout_chunks,
+                question_texts=await run.question_texts(stage),
+                discord_url=run.config.discord_url,
             )
         except Exception as e:  # noqa: BLE001 - answers or rollouts unreadable: nobody plays unchecked, retried next cycle
             logger.warning(f"Side tournament {tid}: the {stage} copy check could not run, retrying later: {e}")
@@ -609,21 +659,33 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
         files = await _stage_files(run, entries)
 
     await review.review_side_submissions(tid, run.db, run.config.discord_url)
+    await review.review_side_stages(tid, run.db, run.config.discord_url)
     entries = await _entries(run)
     if not await _copy_checks(run, entries):
         return None
+    files = await _stage_files(run, entries)  # the stage reviews and copy checks wrote to them
     if not _roster_complete(entries, files, now, drawn_at):
         return None
-    for entry in entries.values():
-        if _held(entry):
-            logger.warning(f"Side tournament {tid}: {entry['hotkey']} is held ({entry.get('code_review')}); not in round 1")
-    return [hotkey for hotkey, entry in entries.items() if _ready(entry)]
+    standing = {hotkey: _standing(entry, files) for hotkey, entry in entries.items()}
+    for hotkey, state in standing.items():
+        if state == HELD:
+            reviews = {row["stage"]: row.get("code_review") for row in files if row["hotkey"] == hotkey and _open(row)}
+            logger.warning(
+                f"Side tournament {tid}: {hotkey} is held (entry {entries[hotkey].get('code_review')}, stages {reviews}); "
+                "not in round 1"
+            )
+    return [hotkey for hotkey, state in standing.items() if state == READY]
 
 
 async def _answers_urls(run: _Run, stage: str, hotkeys: list[str]) -> dict[str, str]:
-    """hotkey -> the public url of its checked answers file of this stage; a player without one trains without answers."""
+    """hotkey -> the public url of its checked answers file of this stage whose stage review passed; a player without one
+    (the stage left out, or its file rejected) trains without answers."""
     entries = await _entries(run)
-    checked = {row["hotkey"] for row in await _stage_files(run, entries, stage) if _checked(row)}
+    checked = {
+        row["hotkey"]
+        for row in await _stage_files(run, entries, stage)
+        if _checked(row) and review.stage_review_passed(entries[row["hotkey"]], row)
+    }
     return {
         hotkey: async_minio_client.get_public_url(
             service_cst.BUCKET_NAME, reveal.cleaned_object_key(run.tournament_id, hotkey, stage)

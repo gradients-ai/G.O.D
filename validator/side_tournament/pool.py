@@ -14,6 +14,7 @@ import hashlib
 import random
 import secrets
 from dataclasses import dataclass
+from dataclasses import field
 
 from validator.side_tournament import stages
 from validator.side_tournament.stages import SPARE_SPLIT
@@ -31,9 +32,17 @@ class InsufficientCandidatesError(ValueError):
 
 @dataclass(frozen=True)
 class Candidate:
+    """One question of a stage's question set. extra: the question's grading data (the row's extra: IF constraints, code
+    tests), which the stage's grader and scan read; None for maths, whose grading data is the gold answer alone."""
+
     id: str
     prompt: str
     answer: str
+    extra: dict | None = field(default=None, compare=False, hash=False)
+
+    def grading_extra(self) -> dict:
+        """The extra the stage's grader (grade.py) and scan (scan.pool_texts) read for this question."""
+        return self.extra if self.extra is not None else {"answer": self.answer}
 
 
 def make_seed() -> str:

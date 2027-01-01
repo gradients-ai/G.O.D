@@ -1,9 +1,12 @@
 """Enrolment and hash commit of the affine answers side tournament.
 
-Each miner answers the training repo request with its repo, commit and the sha256 (and url) of its answers file. Before the
-deadline the first hash seen per hotkey is stored (side_submissions) and the miner becomes a tournament participant, so the
-orchestrator trains its repo. A later, different hash is rejected and logged; the first commit stands. The hash is only as
-binding as this validator's own timestamp (there is no commit-reveal on chain). The url is not bound and may move.
+Each miner answers the training repo request with its repo, commit and one answers file per stage (the cascade, stages.py:
+TrainingRepoResponse.stage_answers, stage -> sha256 and url). A response without stage_answers commits its single
+answers_sha256/answers_url as the LEGACY_ANSWERS_STAGE file. A stage left out is played without answers. Before the
+deadline the first commit seen per hotkey is stored (side_submissions plus one side_submission_answers row per stage) and
+the miner becomes a tournament participant, so the orchestrator trains its repo. The first commit stands: a later,
+different hash of a stage is rejected and logged, and a stage added later is ignored. The hash is only as binding as this
+validator's own timestamp (there is no commit-reveal on chain). The url is not bound and may move until the reveal.
 """
 
 import asyncio
@@ -24,6 +27,7 @@ from validator.db.sql.nodes import get_all_nodes
 from validator.db.sql.tournaments import add_tournament_participants
 from validator.db.sql.tournaments import get_tournament
 from validator.db.sql.tournaments import update_tournament_participant_training_repo
+from validator.side_tournament import stages
 from validator.tournament import constants as t_cst
 from validator.tournament.github_validation import deduplicate_by_coldkey
 from validator.tournament.github_validation import deduplicate_by_github_account
@@ -40,6 +44,9 @@ logger = get_logger(__name__)
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _COMMIT_HASH = re.compile(r"[0-9a-f]{40}")
+# MINER-FACING: the stage a response's single answers_sha256/answers_url commits (a miner that sets no stage_answers): the
+# first round's stage, so an old miner's file plays round 1 (build plan C2).
+LEGACY_ANSWERS_STAGE = stages.Stage.IF.value
 
 
 @dataclass
@@ -61,6 +68,32 @@ def validate_commitment(answers_sha256: str | None, answers_url: str | None) -> 
     if parsed.scheme != "https" or not parsed.hostname:
         return "answers_url must be an https url"
     return digest, answers_url.strip()
+
+
+# MINER-FACING: how a training repo response's answers files are read (stage_answers, else the single legacy pair).
+def stage_commitments(response) -> dict[str, tuple[str, str]] | str:
+    """stage -> (normalised sha256, url) of every stage file the response commits, in cascade order, else the reason the
+    response is unusable (no stage file, an unknown stage, or a stage whose hash or url is unusable)."""
+    if response.stage_answers is None:
+        if not response.answers_sha256 and not response.answers_url:
+            return "no answers file: stage_answers (or answers_sha256 and answers_url) is required"
+        given = {LEGACY_ANSWERS_STAGE: (response.answers_sha256, response.answers_url)}
+    else:
+        given = {str(k).strip().lower(): (v.answers_sha256, v.answers_url) for k, v in response.stage_answers.items()}
+    unknown = sorted(set(given) - set(stages.STAGE_NAMES))
+    if unknown:
+        return f"unknown stage in stage_answers: {', '.join(unknown)} (stages: {', '.join(stages.STAGE_NAMES)})"
+    out: dict[str, tuple[str, str]] = {}
+    for item in stages.CASCADE:
+        if item.stage.value not in given:
+            continue
+        commitment = validate_commitment(*given[item.stage.value])
+        if isinstance(commitment, str):
+            return f"{item.stage.value} stage: {commitment}"
+        out[item.stage.value] = commitment
+    if not out:
+        return "no answers file: stage_answers is empty"
+    return out
 
 
 async def _fetch_responding_nodes(nodes: list, config: Config) -> list[RespondingNode]:
@@ -107,6 +140,10 @@ async def enrol_side_tournament(
     accepting = now < deadline
 
     committed = {s["hotkey"]: s for s in await side_sql.get_side_submissions(tournament_id, psql_db)}
+    stored: dict[str, dict[str, dict]] = {}
+    if committed:
+        for row in await side_sql.get_side_submission_answers(tournament_id, psql_db):
+            stored.setdefault(row["hotkey"], {})[row["stage"]] = row
     nodes = [n for n in await get_all_nodes(psql_db) if accepting or n.hotkey in committed]
     responding = await _fetch_responding_nodes(nodes, config)
     await validate_github_tokens(responding)
@@ -116,23 +153,12 @@ async def enrol_side_tournament(
         hotkey = responding_node.node.hotkey
         response = responding_node.training_repo_response
         with LogContext(node_hotkey=hotkey):
-            commitment = validate_commitment(response.answers_sha256, response.answers_url)
+            commitment = stage_commitments(response)
             existing = committed.get(hotkey)
             if existing:
-                if isinstance(commitment, str):
-                    continue  # a bad later answer changes nothing: the first commit stands
-                digest, url = commitment
-                if digest != existing["answers_sha256"]:
-                    logger.warning(
-                        f"Rejecting changed answers hash from {hotkey} in {tournament_id}: "
-                        f"committed {existing['answers_sha256']}, now {digest}; the first commit stands"
-                    )
-                    report.rejected_changed_hash.append(hotkey)
-                else:
-                    if url != existing.get("answers_url"):
-                        await side_sql.update_side_submission_url(tournament_id, hotkey, url, psql_db)
-                    report.unchanged.append(hotkey)
-                continue
+                if not isinstance(commitment, str):
+                    await _recheck_existing(tournament_id, hotkey, commitment, stored.get(hotkey, {}), report, psql_db)
+                continue  # a bad later answer changes nothing: the first commit stands
             if not accepting:
                 continue  # the deadline has passed: no new entrant
             if isinstance(commitment, str):
@@ -152,7 +178,7 @@ async def enrol_side_tournament(
                 logger.warning(f"Excluding {hotkey} from {tournament_id}: {reason}")
                 report.excluded[hotkey] = reason
                 continue
-            digest, url = validate_commitment(response.answers_sha256, response.answers_url)
+            commitment = stage_commitments(response)
             participant = TournamentParticipant(
                 tournament_id=tournament_id,
                 hotkey=hotkey,
@@ -166,9 +192,41 @@ async def enrol_side_tournament(
                 await update_tournament_participant_training_repo(
                     tournament_id, hotkey, response.github_repo, response.commit_hash, response.github_token, None, psql_db
                 )
+            stage_answers = {stage: {"answers_sha256": digest, "answers_url": url} for stage, (digest, url) in commitment.items()}
             if await side_sql.insert_side_submission(
-                tournament_id, hotkey, response.github_repo, response.commit_hash, digest, psql_db, answers_url=url
+                tournament_id, hotkey, response.github_repo, response.commit_hash, None, psql_db, stage_answers=stage_answers
             ):
-                logger.info(f"Committed answers hash {digest} for {hotkey} in {tournament_id}")
+                left_out = [name for name in stages.STAGE_NAMES if name not in commitment]
+                logger.info(
+                    f"Committed the {', '.join(commitment)} answers of {hotkey} in {tournament_id}"
+                    + (f"; plays {', '.join(left_out)} without answers" if left_out else "")
+                )
                 report.committed.append(hotkey)
     return report
+
+
+async def _recheck_existing(
+    tournament_id: str,
+    hotkey: str,
+    commitment: dict[str, tuple[str, str]],
+    stored: dict[str, dict],
+    report: EnrolReport,
+    psql_db: PSQLDB,
+) -> None:
+    """A committed entrant answered again: per stage, a changed hash is rejected (the first stands), a moved url is
+    updated, a stage not in the first commit is ignored."""
+    changed = False
+    for stage, (digest, url) in commitment.items():
+        row = stored.get(stage)
+        if row is None:
+            logger.info(f"Ignoring the {stage} answers {hotkey} added after its first commit in {tournament_id}")
+            continue
+        if digest != row["answers_sha256"]:
+            logger.warning(
+                f"Rejecting changed {stage} answers hash from {hotkey} in {tournament_id}: "
+                f"committed {row['answers_sha256']}, now {digest}; the first commit stands"
+            )
+            changed = True
+        elif url != row.get("answers_url"):
+            await side_sql.update_side_answers_url(tournament_id, hotkey, stage, url, psql_db)
+    (report.rejected_changed_hash if changed else report.unchanged).append(hotkey)

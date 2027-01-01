@@ -171,12 +171,17 @@ async def test_driver_default_maps_failures_to_unavailable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_driver_default_returns_flagged_ids(monkeypatch):
-    async def ok(tid, hotkey, rows, pool_questions, db):
+async def test_driver_default_returns_flagged_ids_on_the_stage_ledger_row(monkeypatch):
+    seen = []
+
+    async def ok(tid, hotkey, rows, pool_questions, db, stage=None):
+        seen.append(stage)
         return ["a"]
 
     monkeypatch.setattr(embed_job, "run_embedding_scan", ok)
     assert await driver.run_embedding_scan_job("t1", "hk", ROWS, POOL, DB) == ["a"]
+    assert await driver.run_embedding_scan_job("t1", "hk", ROWS, POOL, DB, stage="code") == ["a"]
+    assert seen == [None, "code"]  # the stage reaches the job: its own shard (SCAN_SHARDS) and threshold
 
 
 @pytest.mark.asyncio
@@ -233,6 +238,7 @@ def test_the_scan_ledger_key_is_per_stage():
     assert all(key[:3] == ("t1", embed_job.SCAN_ROUND_NUMBER, "hk") for key in keys.values())
     # the single-stage scan keeps its row (round 0, shard 0), which is the maths stage's
     assert embed_job.scan_ledger_key("t1", "hk") == ("t1", 0, "hk", 0) == keys["maths"]
+    assert {stage: key[3] for stage, key in keys.items()} == {"maths": 0, "if": 1, "code": 2}
 
 
 class KeyedLedger:
