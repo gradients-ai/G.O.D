@@ -1729,6 +1729,23 @@ async def _answers_url_for(task: AnyTypeRawTask, hotkey: str, config: Config) ->
     return url
 
 
+async def _side_stage_for(task: AnyTypeRawTask, config: Config) -> str | None:
+    """MINER-FACING: the cascade stage ("if", "maths", "code") of a side tournament round task (OWN_PREVIOUS_ROUND), sent
+    as TrainRequestText.side_stage (the SIDE_STAGE env var of the training container); None for any other task, and for
+    a round task not registered on a round or on a round the cascade does not play."""
+    if task.training_start_point != TrainingStartPoint.OWN_PREVIOUS_ROUND:
+        return None
+    from validator.side_tournament import stages
+
+    round_number = await side_sql.get_side_round_number_for_task(str(task.task_id), config.psql_db)
+    if round_number is None:
+        return None
+    try:
+        return stages.stage_of_round(round_number).value
+    except stages.UnknownStageError:
+        return None
+
+
 async def _create_training_request(
     task: AnyTypeRawTask,
     hotkey: str,
@@ -1828,6 +1845,7 @@ async def _create_training_request(
             use_kl=use_kl,
             kl_coef=kl_coef,
             answers_url=await _answers_url_for(task, hotkey, config),
+            side_stage=await _side_stage_for(task, config),  # MINER-FACING
         )
 
     return TrainerProxyRequest(

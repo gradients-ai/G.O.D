@@ -228,6 +228,8 @@ MINER_DATASETS_ENV = "MINER_DATASETS"
 JOB_ANSWERS_DIR = "/answers"
 JOB_ANSWERS_FILE_PATH = "/answers/answers.json"
 ANSWERS_PATH_ENV = "ANSWERS_PATH"
+# MINER-FACING: a side tournament round job's cascade stage ("if", "maths" or "code"; TrainRequestText.side_stage).
+SIDE_STAGE_ENV = "SIDE_STAGE"
 
 # Observability
 VECTOR_URL = "http://localhost:8688"  # Vector http_server for logging

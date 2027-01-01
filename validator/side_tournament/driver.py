@@ -259,13 +259,31 @@ async def load_pool_source(config: Config, build_id: int | None = None) -> PoolS
 
 
 async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> PoolSource:
-    """An IF or code stage's question set from its frozen stage file set (side/datasets/<stage>/<version>/ in the content
-    bucket, stages.StageSpec.dataset_version). Not built (build plan C6 builds the stage files and their loader): raises
-    NotImplementedError, so the pool stage holds with a clear reason."""
-    raise NotImplementedError(
-        f"The {stage.value} stage's question set loader (build plan C6) is not built; "
-        f"dataset version {stages.spec(stage).dataset_version}"
-    )
+    """An IF or code stage's question set from its frozen stage file set (stage_data.stage_files: the manifest pinned by
+    sha256, every file checked against its hash). Every question of the train and test file (code: the one questions file)
+    is a candidate, its texts the scan's (scan.pool_texts: IF the prompt and the constraint arguments, code the legend and
+    the tests); train_ids are the train file's. Raises stages.StageDatasetNotConfigured (a NotImplementedError) while the
+    stage has no version, DataFetchError while the set cannot be read: the pool stage holds with the reason."""
+    from validator.side_tournament import stage_data
+    from validator.side_tournament.round_test_set import question_id
+
+    stage = stages.as_stage(stage)
+    files = await stage_data.stage_files(stage)
+    train_ds, test_ds = await stage_data.load_stage_datasets(files)
+    key = stages.question_id_key(stage)
+    candidates: dict[str, pool.Candidate] = {}
+    train_ids: set[str] = set()
+    for name, ds in (("test", test_ds), ("train", train_ds)):
+        for prompt, extra in zip(ds["prompt"], ds["extra"], strict=True):
+            qid = question_id(extra, key)
+            if qid is None:
+                continue
+            if name == "train":
+                train_ids.add(qid)
+            if qid not in candidates:
+                question, answer = scan.pool_texts(stage, str(prompt), extra)
+                candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
+    return PoolSource(build_id=None, candidates=list(candidates.values()), train_ids=train_ids, source_ref=files.source_ref)
 
 
 async def load_stage_source(config: Config, stage: stages.Stage | str, build_id: int | None = None) -> PoolSource:
@@ -280,10 +298,8 @@ async def load_extension_records(
     config: Config, build_id: int | None, task, question_ids: list[str], stage: str = stages.Stage.MATHS.value
 ) -> list[dict]:
     """The test records of an extension's questions, cut from the stage's question set and written as prep writes a round
-    task's test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format). Maths only for now:
-    the IF stage's records come with its stage files (build plan C6)."""
-    if stages.as_stage(stage) != stages.Stage.MATHS:
-        raise NotImplementedError(f"Extension records of the {stage} stage need its stage files (build plan C6)")
+    task's test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format). Maths: the pinned
+    Affine build; IF and code: the stage file set the task was made from (task.ds is its source_ref, else ValueError)."""
     from validator.side_tournament.round_test_set import question_rows
     from validator.tasks.datasets.preparation import change_to_json_format
     from validator.tasks.datasets.preparation import columns_for_split
@@ -292,10 +308,22 @@ async def load_extension_records(
     from validator.tasks.datasets.preparation import standardize_grpo_column_names
     from validator.tasks.models import FileFormat
 
-    build = await _fetch_build(config, build_id)
-    train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
-    test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
-    rows = standardize_grpo_column_names(question_rows(train_ds, test_ds, set(question_ids), "extension questions"), task)
+    stage = stages.as_stage(stage)
+    if stage == stages.Stage.MATHS:
+        build = await _fetch_build(config, build_id)
+        train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
+        test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
+    else:
+        from validator.side_tournament import stage_data
+
+        files = await stage_data.stage_files(stage)
+        if getattr(task, "ds", None) != files.source_ref:
+            raise ValueError(f"The {stage.value} task was made from {task.ds}, the stage's question set is {files.source_ref}")
+        train_ds, test_ds = await stage_data.load_stage_datasets(files)
+    key = stages.question_id_key(stage)
+    rows = standardize_grpo_column_names(
+        question_rows(train_ds, test_ds, set(question_ids), "extension questions", key=key), task
+    )
     return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
 

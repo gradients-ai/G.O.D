@@ -293,9 +293,10 @@ async def run_trainer_container_text(
     quant_target: QuantTarget | None = None,
     extra_environment: dict[str, str] | None = None,
     with_answers: bool = False,
+    side_stage: str | None = None,
 ) -> Container:
     """with_answers (a side tournament job, its downloader wrote the answers file): mount the job's own answers directory
-    read-only and name the file in ANSWERS_PATH."""
+    read-only and name the file in ANSWERS_PATH. side_stage (a side tournament round job): its cascade stage in SIDE_STAGE."""
     client: docker.DockerClient = docker.from_env()
 
     await asyncio.to_thread(ensure_internal_network)
@@ -354,6 +355,9 @@ async def run_trainer_container_text(
         # Env only, never a flag: a miner's strict argparse would reject an unknown argument and fail the job.
         volumes.update(job_answers_volume(client, task_id, hotkey, "ro"))
         environment[cst.ANSWERS_PATH_ENV] = cst.JOB_ANSWERS_FILE_PATH
+    if side_stage:
+        # MINER-FACING: env only, never a flag (a miner's strict argparse would reject an unknown argument).
+        environment[cst.SIDE_STAGE_ENV] = side_stage
 
     container_name = f"text-trainer-{uuid.uuid4().hex}"
 
@@ -1007,6 +1011,7 @@ async def start_training_task(task: TrainerProxyRequest, local_repo_path: str):
                     quant_target=quant_target,
                     extra_environment=extra_environment,
                     with_answers=bool(answers_url),
+                    side_stage=training_data.side_stage if isinstance(training_data, TrainRequestText) else None,
                 ),
                 timeout=60,
             )

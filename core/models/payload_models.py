@@ -82,12 +82,24 @@ class TrainRequestText(TrainRequest):
             "ignores it (unknown fields are ignored)."
         ),
     )
+    # MINER-FACING: the training container gets it as the SIDE_STAGE env var (trainer/runtime.py).
+    side_stage: str | None = Field(
+        default=None,
+        description=(
+            "Affine answers side tournament only: the cascade stage of this round task ('if', 'maths' or 'code', "
+            "validator/side_tournament/stages.py). The trainer names it in the SIDE_STAGE env var of the training "
+            "container (env only, never a flag). Left out of the payload when None, like answers_url."
+        ),
+        examples=["if"],
+    )
 
     @model_serializer(mode="wrap")
-    def _omit_unset_answers_url(self, handler):
+    def _omit_unset_side_fields(self, handler):
         data = handler(self)
-        if isinstance(data, dict) and data.get("answers_url") is None:
-            data.pop("answers_url", None)
+        if isinstance(data, dict):
+            for name in ("answers_url", "side_stage"):
+                if data.get(name) is None:
+                    data.pop(name, None)
         return data
 
 

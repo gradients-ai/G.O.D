@@ -496,6 +496,9 @@ class FakeLedger:
             self.rows[key].update(status="done", gpu_count=None, deployment_id=None, result=json.dumps(result))
 
 
+LEDGER_ROUND = 2  # a maths round: its records carry extra.task_id (round 1 is the IF stage, extra.id)
+
+
 class TestShardLedger:
     PLAN = split_into_shards(FINAL_IDS[:1000])
 
@@ -510,7 +513,7 @@ class TestShardLedger:
         async def dispatch(shard, url, deployment_id=None):
             calls.dispatched.append(shard)
             calls.resumed[shard] = deployment_id
-            assert ledger_rows.rows[(TOURNAMENT_ID, 1, "hk", shard)]["gpu_count"] == vcst.GRPO_EVAL_GPU_COUNT
+            assert ledger_rows.rows[(TOURNAMENT_ID, LEDGER_ROUND, "hk", shard)]["gpu_count"] == vcst.GRPO_EVAL_GPU_COUNT
             if shard in calls.fail:
                 raise RuntimeError("deployment died")
             records = _records(self.PLAN[shard])
@@ -523,7 +526,7 @@ class TestShardLedger:
             ledger_rows.capacity = 100  # capacity frees up
 
         def go(**overrides):
-            ledger = sharded_eval.ShardLedger(TOURNAMENT_ID, 1, "hk", None, sleep=sleep, poll_seconds=1)
+            ledger = sharded_eval.ShardLedger(TOURNAMENT_ID, LEDGER_ROUND, "hk", None, sleep=sleep, poll_seconds=1)
             return sharded_eval.run_sharded_grpo_eval(
                 _task(), REPO, self.PLAN, _records(FINAL_IDS[:1000]), "side:r1",
                 dispatch=dispatch, upload=upload, resolve_revision=revision, ledger=ledger, **overrides,
@@ -544,7 +547,7 @@ class TestShardLedger:
         with pytest.raises(ShardCombineError):
             await run.go()
         assert ("release", 1, False) in run.ledger.events
-        assert (TOURNAMENT_ID, 1, "hk", 1) not in run.ledger.rows and run.ledger.held() == 0
+        assert (TOURNAMENT_ID, LEDGER_ROUND, "hk", 1) not in run.ledger.rows and run.ledger.held() == 0
 
         run.calls.fail = set()
         run.calls.dispatched.clear()
@@ -578,7 +581,7 @@ class TestShardLedger:
         assert sorted(run.calls.dispatched) == [0, 1]
 
     async def test_a_running_shard_is_re_attached_after_a_restart(self, run):
-        run.ledger.rows[(TOURNAMENT_ID, 1, "hk", 0)] = dict(
+        run.ledger.rows[(TOURNAMENT_ID, LEDGER_ROUND, "hk", 0)] = dict(
             status="running", gpu_count=None, deployment_id="dep-live", dataset_url="https://minio/old0.json",
             revision="rev1", set_hash=question_set_sha256(self.PLAN), result=None,
         )  # fmt: skip
@@ -604,9 +607,9 @@ class TestShardLedger:
 
         monkeypatch.setattr(docker_evaluation, "run_evaluation_basilica_grpo_absolute", fake_absolute)
         monkeypatch.setattr(sharded_eval.side_sql, "set_side_eval_shard_deployment", set_deployment)
-        ledger = sharded_eval.ShardLedger(TOURNAMENT_ID, 1, "hk", None)
+        ledger = sharded_eval.ShardLedger(TOURNAMENT_ID, LEDGER_ROUND, "hk", None)
 
         await sharded_eval.default_dispatch(_task(), REPO, "side:r1", ledger)(2, "https://minio/s.json", deployment_id="dep-old")
 
         assert captured["deployment_ids_by_repo"] == {REPO: "dep-old"} and captured["task_id"] is None
-        assert stored == [(TOURNAMENT_ID, 1, "hk", 2, "dep-new", None)]
+        assert stored == [(TOURNAMENT_ID, LEDGER_ROUND, "hk", 2, "dep-new", None)]

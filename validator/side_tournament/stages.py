@@ -42,6 +42,16 @@ POOL_SPLITS_ENV = "SIDE_POOL_SPLITS_{stage}"  # e.g. SIDE_POOL_SPLITS_CODE="fina
 # scan (0), a round (1..4) or its extensions (round * 100 + 1..99, extensions.extension_key).
 GATE_KEY_BASE = 1000
 MAX_GATE_BENCHMARKS = 99
+EXTENSION_KEY_BASE = 100  # extension e of round n is stored under n * 100 + e (extensions.extension_key)
+
+# Where a "stage_manifest" stage's frozen file set lives: <prefix>manifest.json plus the files it lists, in the bucket
+# SIDE_DATASET_BUCKET (default: the validator's S3_BUCKET_NAME). Every value can be set per stage by env.
+DATASET_KEY_PREFIX_DEFAULT = "side/datasets/{stage}/{version}/"
+DATASET_MANIFEST_NAME = "manifest.json"
+DATASET_BUCKET_ENV = "SIDE_DATASET_BUCKET"
+DATASET_VERSION_ENV = "SIDE_DATASET_VERSION_{stage}"  # e.g. SIDE_DATASET_VERSION_IF=2027-01-01
+DATASET_MANIFEST_SHA256_ENV = "SIDE_DATASET_MANIFEST_SHA256_{stage}"
+DATASET_KEY_PREFIX_ENV = "SIDE_DATASET_PREFIX_{stage}"  # e.g. SIDE_DATASET_PREFIX_CODE=side/datasets/code/v1/
 
 ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the final
 TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
@@ -73,6 +83,11 @@ class StageSpec:
     keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
     gate_benchmarks: tuple[str, ...] = field(default=())  # default (C7): the other stages' benchmarks
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
+    # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
+    # each file's sha256); the task's train and test files by name (code: one questions file for both).
+    dataset_manifest_sha256: str | None = None
+    dataset_train_file: str | None = None
+    dataset_test_file: str | None = None
 
     @property
     def is_final(self) -> bool:
@@ -94,6 +109,12 @@ STAGES: dict[Stage, StageSpec] = {
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=4,
         gate_benchmarks=("maths", "lcb"),
+        # TODO(dataset_version): set the version and manifest sha256 once the IF set (build_if_dataset.py) is uploaded
+        # to side/datasets/if/<version>/; until then SIDE_DATASET_VERSION_IF / SIDE_DATASET_MANIFEST_SHA256_IF.
+        dataset_version=None,
+        dataset_manifest_sha256=None,
+        dataset_train_file="train.jsonl",
+        dataset_test_file="test.jsonl",
     ),
     Stage.MATHS: StageSpec(
         stage=Stage.MATHS,
@@ -118,6 +139,12 @@ STAGES: dict[Stage, StageSpec] = {
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
         gate_benchmarks=("ifeval", "maths"),
+        # TODO(dataset_version): set the version and manifest sha256 once the code set (build_code_dataset.py) is
+        # uploaded to side/datasets/code/<version>/; until then SIDE_DATASET_VERSION_CODE / SIDE_DATASET_MANIFEST_SHA256_CODE.
+        dataset_version=None,
+        dataset_manifest_sha256=None,
+        dataset_train_file="questions.jsonl",  # one file: the train file is it minus the pool, the test set its pool rows
+        dataset_test_file="questions.jsonl",
     ),
 }
 
@@ -210,6 +237,71 @@ def gate_eval_key(round_number: int, benchmark_index: int) -> int:
     if not 0 <= benchmark_index < MAX_GATE_BENCHMARKS:
         raise ValueError(f"Gate benchmark index {benchmark_index} is not in 0..{MAX_GATE_BENCHMARKS - 1}")
     return GATE_KEY_BASE * round_number + benchmark_index
+
+
+def stage_of_eval_key(key: int) -> Stage | None:
+    """The stage whose questions an eval set key holds: a round (1, 2, 4) or one of its extensions (round * 100 + e).
+    None for any other key (the scan's 0, a gate set: its questions are a benchmark's, not a stage's)."""
+    round_number = key // EXTENSION_KEY_BASE if EXTENSION_KEY_BASE < key < GATE_KEY_BASE else key
+    try:
+        return stage_of_round(round_number)
+    except UnknownStageError:
+        return None
+
+
+class StageDatasetNotConfigured(NotImplementedError):
+    """A stage's frozen file set has no version or manifest sha256 yet: its pool and tasks hold with this reason."""
+
+
+@dataclass(frozen=True)
+class StageDataset:
+    """Where a "stage_manifest" stage's file set is: bucket keys of its manifest and of the task's train and test files."""
+
+    stage: Stage
+    version: str
+    prefix: str
+    manifest_sha256: str
+    train_file: str
+    test_file: str
+
+    @property
+    def manifest_key(self) -> str:
+        return self.prefix + DATASET_MANIFEST_NAME
+
+    @property
+    def source_ref(self) -> str:
+        """What side_pool.source_ref and the task's ds record: the stage and its file set's version."""
+        return f"side-{self.stage.value}:{self.version}"
+
+
+def stage_dataset(stage: Stage | str) -> StageDataset:
+    """A "stage_manifest" stage's file set from stages.STAGES, each value overridable by env (SIDE_DATASET_VERSION_<STAGE>,
+    SIDE_DATASET_MANIFEST_SHA256_<STAGE>, SIDE_DATASET_PREFIX_<STAGE>). Raises StageDatasetNotConfigured without a version
+    or manifest sha256, ValueError for the maths stage (the Affine build)."""
+    item = spec(stage)
+    if item.dataset_source != "stage_manifest":
+        raise ValueError(f"The {item.stage.value} stage's questions come from {item.dataset_source}, not a stage file set")
+    version = os.getenv(_env_name(DATASET_VERSION_ENV, item.stage), "").strip() or item.dataset_version
+    sha256 = os.getenv(_env_name(DATASET_MANIFEST_SHA256_ENV, item.stage), "").strip() or item.dataset_manifest_sha256
+    if not version or not sha256:
+        raise StageDatasetNotConfigured(
+            f"The {item.stage.value} stage's question set is not configured: set its dataset_version and manifest sha256 "
+            f"(stages.py, or {_env_name(DATASET_VERSION_ENV, item.stage)} and "
+            f"{_env_name(DATASET_MANIFEST_SHA256_ENV, item.stage)})"
+        )
+    prefix = os.getenv(_env_name(DATASET_KEY_PREFIX_ENV, item.stage), "").strip() or DATASET_KEY_PREFIX_DEFAULT.format(
+        stage=item.stage.value, version=version
+    )
+    if not prefix.endswith("/"):
+        prefix += "/"
+    return StageDataset(
+        stage=item.stage,
+        version=version,
+        prefix=prefix,
+        manifest_sha256=sha256.lower(),
+        train_file=item.dataset_train_file,
+        test_file=item.dataset_test_file,
+    )
 
 
 def reward_function_factory(stage: Stage | str):

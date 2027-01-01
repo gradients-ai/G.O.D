@@ -1118,11 +1118,82 @@ async def test_the_default_gate_hook_does_not_stop_a_candidate_and_says_so():
     assert outcome.passed and not outcome.ran and outcome.gates["status"] == "not_built"
 
 
-async def test_stage_loaders_not_built_raise_a_clear_error():
-    with pytest.raises(NotImplementedError, match="C6"):
+async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatch):
+    monkeypatch.delenv("SIDE_DATASET_VERSION_IF", raising=False)
+    monkeypatch.delenv("SIDE_DATASET_MANIFEST_SHA256_IF", raising=False)
+    with pytest.raises(stages.StageDatasetNotConfigured):  # a NotImplementedError: the pool stage holds
         await driver.load_stage_manifest_source(None, stages.Stage.IF)
-    with pytest.raises(NotImplementedError, match="C6"):
-        await driver.load_extension_records(None, None, None, ["i1"], stage="if")
+    with pytest.raises(stages.StageDatasetNotConfigured):
+        await driver.load_extension_records(None, None, SimpleNamespace(ds="side-if:v1"), ["i1"], stage="if")
+
+
+def _stage_set(monkeypatch, stage, train_rows, test_rows):
+    """stage_data.stage_files / load_stage_datasets faked: the stage's file set is side-<stage>:v1."""
+    from datasets import Dataset
+
+    from validator.side_tournament import stage_data
+
+    dataset = stages.StageDataset(stages.as_stage(stage), "v1", f"side/datasets/{stage}/v1/", "a" * 64, "train", "test")
+    files = stage_data.StageFiles(dataset, "https://s3/train", "1" * 64, "https://s3/test", "2" * 64)
+
+    async def stage_files(name):
+        assert stages.as_stage(name) == stages.as_stage(stage)
+        return files
+
+    async def load(given):
+        assert given is files
+        return Dataset.from_list(train_rows), Dataset.from_list(test_rows)
+
+    monkeypatch.setattr(stage_data, "stage_files", stage_files)
+    monkeypatch.setattr(stage_data, "load_stage_datasets", load)
+
+
+def _if_row(qid, keyword):
+    extra = {"id": qid, "instruction_ids": ["keywords:existence"], "kwargs": [{"keywords": [keyword]}]}
+    return {"prompt": f"Write about {qid}.", "extra": json.dumps(extra)}
+
+
+async def test_the_if_pool_source_is_the_stage_file_set(monkeypatch):
+    _stage_set(monkeypatch, "if", [_if_row("i1", "lantern"), _if_row("i2", "harbour")], [_if_row("i3", "orchid")])
+    source = await driver.load_stage_source(SimpleNamespace(), "if")
+
+    assert source.build_id is None and source.source_ref == "side-if:v1"
+    assert {c.id for c in source.candidates} == {"i1", "i2", "i3"}
+    assert source.train_ids == {"i1", "i2"}
+    # the scan's texts: the prompt and the constraint arguments
+    assert {c.id: (c.prompt, c.answer) for c in source.candidates}["i3"] == ("Write about i3.", "orchid")
+
+
+async def test_if_extension_records_come_from_the_tasks_stage_set(monkeypatch):
+    from core.models.dataset_models import FileFormat
+    from core.models.task_models import TaskStatus
+    from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
+    from validator.tasks.models import GrpoRawTask
+    from validator.tasks.rewards.if_checks import if_constraints_reward_function
+
+    _stage_set(monkeypatch, "if", [_if_row(f"i{n}", "w") for n in range(5)], [_if_row("i9", "w")])
+    task = GrpoRawTask(
+        task_id=uuid.uuid4(),
+        model_id="org/model",
+        ds="side-if:v1",
+        field_prompt="prompt",
+        extra_column="extra",
+        reward_functions=[if_constraints_reward_function(1.0)],
+        status=TaskStatus.TRAINING,
+        is_organic=False,
+        account_id=uuid.uuid4(),
+        hours_to_complete=2.0,
+        created_at=datetime(2027, 1, 1),
+        file_format=FileFormat.S3,
+        training_data="https://s3/train",
+        test_data="https://s3/test",
+    )
+    records = await driver.load_extension_records(None, None, task, ["i3", "i9", "i1"], stage="if")
+
+    assert sorted(json.loads(r[STANDARD_GRPO_EXTRA_COLUMN])["id"] for r in records) == ["i1", "i3", "i9"]
+    task.ds = "side-if:v0"
+    with pytest.raises(ValueError, match="side-if:v0"):
+        await driver.load_extension_records(None, None, task, ["i3"], stage="if")
 
 
 # --- The loop -------------------------------------------------------------------------------------------------------------

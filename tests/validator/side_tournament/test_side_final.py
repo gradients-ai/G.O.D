@@ -192,7 +192,7 @@ class World:
         monkeypatch.setattr(final.task_sql, "get_task", get_task)
         monkeypatch.setattr(final.task_sql, "get_expected_repo_name", repo_name)
         monkeypatch.setattr(final.sharded_eval, "fetch_test_records", fetch)
-        monkeypatch.setattr(final.sharded_eval, "record_question_id", lambda record: record["id"])
+        monkeypatch.setattr(final.sharded_eval, "record_question_id", lambda record, eval_key=None: record["id"])
         monkeypatch.setattr(final.sharded_eval, "run_sharded_grpo_eval", run_eval)
         monkeypatch.setattr(
             final.sharded_eval,

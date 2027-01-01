@@ -587,3 +587,11 @@ def if_constraints_reward_function(reward_weight: float = 1.0) -> RewardFunction
     return RewardFunction(
         reward_func=inspect.getsource(if_constraints_reward), reward_weight=reward_weight, is_generic=False, is_manual=True
     )
+
+
+IF_CONSTRAINTS_REWARD_DEF = re.compile(rf"^def {if_constraints_reward.__name__}\(", re.MULTILINE)
+
+
+def uses_if_constraints_reward(reward_functions: list[RewardFunction]) -> bool:
+    """True when one of a task's reward functions is the IF constraints reward (any version of its body)."""
+    return any(IF_CONSTRAINTS_REWARD_DEF.search(function.reward_func) for function in reward_functions)

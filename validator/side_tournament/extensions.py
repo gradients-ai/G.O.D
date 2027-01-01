@@ -51,7 +51,7 @@ from validator.side_tournament.pool import SPARE_SPLIT
 logger = get_logger(__name__)
 
 EXTENSION_QUESTIONS = evals.MAX_SHARD_QUESTIONS  # 500 per extension: one shard
-EXTENSION_KEY_BASE = 100
+EXTENSION_KEY_BASE = stages.EXTENSION_KEY_BASE  # 100
 MAX_EXTENSIONS = EXTENSION_KEY_BASE - 1
 FINAL_SPLIT = "final"
 CUT_ROUND_NUMBERS = tuple(advance.ROUND_KEEP)

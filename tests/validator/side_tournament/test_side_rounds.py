@@ -4,7 +4,8 @@
   presigned.
 - Cascade relay: round 1 (IF) trains everyone from the task's model; every later round starts every player, the boss
   included, from the same start model (the previous round's winner), which must be full weights. Each stage's task comes
-  from its own factory (maths: the Affine GRPO task on the pool's build; IF and code: build plan C6).
+  from its own factory (maths: the Affine GRPO task on the pool's build; IF and code: scheduler.create_side_stage_task on the
+  pool's stage question set).
 - Round tasks skip model prep, test on the round's pool split, drop every pool question from the train file, and are
   held in prep until their round registers them.
 - Their evaluation refuses adapters (the evaluator then never merges into the task's original model).
@@ -106,6 +107,9 @@ class TestTrainingRequestAnswersUrl:
         monkeypatch.setattr(orchestrator.task_sql, "get_miner_baseline_stats", AsyncMock(return_value=None))
         monkeypatch.setattr(orchestrator.task_sql, "get_answers_url", state.lookup)
         monkeypatch.setattr(orchestrator.async_minio_client, "get_new_presigned_url", state.presign)
+        state.round_number = 1
+        state.round_lookup = AsyncMock(side_effect=lambda *a: state.round_number)
+        monkeypatch.setattr(orchestrator.side_sql, "get_side_round_number_for_task", state.round_lookup)
         return state
 
     @staticmethod
@@ -129,8 +133,26 @@ class TestTrainingRequestAnswersUrl:
         assert isinstance(request.training_data, TrainRequestText)
         assert request.training_data.answers_url is None
         assert "answers_url" not in request.model_dump()["training_data"]
+        assert "side_stage" not in request.model_dump()["training_data"]
+        assert "side_stage" not in request.model_dump_json()
         lookups.lookup.assert_not_awaited()
         lookups.presign.assert_not_awaited()
+        lookups.round_lookup.assert_not_awaited()
+
+    @pytest.mark.parametrize("round_number, stage", [(1, "if"), (2, "maths"), (4, "code")])
+    async def test_a_round_task_names_its_cascade_stage(self, lookups, round_number, stage):
+        lookups.round_number = round_number
+        request = await self._request(_grpo_task())
+
+        assert request.training_data.side_stage == stage
+        assert request.model_dump()["training_data"]["side_stage"] == stage
+
+    @pytest.mark.parametrize("round_number", [None, 3])
+    async def test_a_round_task_on_no_cascade_round_sends_no_stage(self, lookups, round_number):
+        lookups.round_number = round_number
+        request = await self._request(_grpo_task())
+
+        assert "side_stage" not in request.model_dump()["training_data"]
 
     async def test_a_round_task_row_without_an_answers_url_sends_none(self, lookups):
         request = await self._request(_grpo_task())
@@ -275,7 +297,14 @@ class TestEvaluationRequiresFullWeights:
 
 def _stage_pool(stage, split, ids, build_id=BUILD_ID):
     return [
-        {"question_id": f"q{i}", "split": split, "build_id": build_id if stage == "maths" else None, "stage": stage} for i in ids
+        {
+            "question_id": f"q{i}",
+            "split": split,
+            "build_id": build_id if stage == "maths" else None,
+            "stage": stage,
+            "source_ref": None if stage == "maths" else f"side-{stage}:v1",
+        }
+        for i in ids
     ]
 
 
@@ -293,6 +322,7 @@ class FakeRoundsDb:
         self.next_task_id = uuid.uuid4()
         self.task_build = BUILD_ID
         self.pool_reads: list[tuple] = []
+        self.source_refs: list[str | None] = []
 
     def install(self, monkeypatch, pool, hub: dict[str, str | None]):
         from validator.tasks.synthetics import scheduler
@@ -318,7 +348,8 @@ class FakeRoundsDb:
             self.writes.append(("create_task", "maths", hours_to_complete, training_start_point, pinned_build_id))
             return SimpleNamespace(task_id=self.next_task_id)
 
-        async def create_side_stage_task(config, stage, hours):
+        async def create_side_stage_task(config, stage, hours, pinned_build_id=None, source_ref=None):
+            self.source_refs.append(source_ref)
             self.writes.append(("create_task", stage.value, hours, None, None))
             return SimpleNamespace(task_id=self.next_task_id)
 
@@ -396,6 +427,7 @@ class TestCreateSideRoundTask:
         assert created.players == {HOTKEY_A: None, HOTKEY_B: None, self.BOSS: None}
         assert db.writes[0] == ("create_task", "if", rounds.SIDE_ROUND_HOURS, None, None)  # the IF stage's factory
         assert db.pool_reads == [("r1", "if")]
+        assert db.source_refs == ["side-if:v1"]  # the factory checks its stage set is the one the pool was drawn from
         assert not [write for write in db.writes if write[0] == "starting_model"]
         assert [w for w in db.writes if w[0] == "answers_url"] == [("answers_url", task_id, HOTKEY_A, urls[HOTKEY_A])]
         assert db.writes.index(("answers_url", task_id, HOTKEY_A, urls[HOTKEY_A])) < len(db.writes) - 1
@@ -469,14 +501,27 @@ class TestCreateSideRoundTask:
         await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
         assert db.writes[0][2] == 0.25
 
-    async def test_a_stage_without_a_task_factory_holds_with_a_clear_reason(self, monkeypatch):
+    async def test_a_stage_whose_question_set_is_not_configured_holds_with_a_clear_reason(self, monkeypatch):
+        from validator.side_tournament import stages
         from validator.tasks.synthetics import scheduler
 
         db = FakeRoundsDb()
         db.install(monkeypatch, _stage_pool("code", "final", [1]), hub={})
-        monkeypatch.delattr(scheduler, "create_side_stage_task", raising=False)
-        with pytest.raises(rounds.SideRoundError, match="C6"):
+
+        async def not_configured(config, stage, hours, pinned_build_id=None, source_ref=None):
+            raise stages.StageDatasetNotConfigured("The code stage's question set is not configured")
+
+        monkeypatch.setattr(scheduler, "create_side_stage_task", not_configured)
+        with pytest.raises(rounds.SideRoundError, match="not configured"):
             await rounds.create_side_round_task(TOURNAMENT_ID, 4, [HOTKEY_A], self.CONFIG, hours=4.0)
+        assert db.writes == []
+
+    async def test_a_stage_pool_from_two_question_sets_holds(self, monkeypatch):
+        db = FakeRoundsDb()
+        pool = _stage_pool("if", "r1", [1]) + [dict(_stage_pool("if", "r1", [2])[0], source_ref="side-if:v0")]
+        db.install(monkeypatch, pool, hub={})
+        with pytest.raises(rounds.SideRoundError, match="not one set"):
+            await rounds.create_side_round_task(TOURNAMENT_ID, 1, [HOTKEY_A], self.CONFIG)
         assert db.writes == []
 
     def test_round_tasks_are_grpo_tasks(self):

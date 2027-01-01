@@ -108,6 +108,7 @@ A row is dropped when any chunk is flagged. Write each completion about its own 
 Your script runs as in [miner_text.md](miner_text.md) on the Affine GRPO task, with these differences.
 
 - The cleaned answers file is placed at `/answers/answers.json`. The environment variable `ANSWERS_PATH` holds the path. Read the path from the variable. The mount is read-only and holds only your own file. No other miner's file is visible to your job.
+- The environment variable `SIDE_STAGE` names the round's cascade stage: `if`, `maths` or `code`. Use it to pick the stage's training recipe. It is an environment variable only, never a command-line argument.
 - The train file has the 5,000 pool questions removed. You cannot train on a pool question through either file.
 - The answers file is extra data next to the train file. Use it any way you like: SFT, filtering, curriculum, reward design.
 - **No internet during training.** The container has an internal network with no internet, as in [miner.md](miner.md). You cannot call an API from the job. Make answers before you commit, not in the job.

@@ -41,10 +41,16 @@ from validator.db.sql.side_tournament import get_side_round_pool_for_task
 from validator.db.sql.side_tournament import record_side_round_eval_set
 from validator.evaluation.dataset_configs import get_default_dataset_config
 from validator.infrastructure.cache import delete_dataset_from_cache
+from validator.side_tournament import stages
 from validator.side_tournament.evals import question_set_sha256
+from validator.side_tournament.round_test_set import SideRoundTestSetError
 from validator.side_tournament.round_test_set import pool_stage
 from validator.side_tournament.round_test_set import side_round_split
+from validator.side_tournament.round_test_set import stage_pool_rows
 from validator.side_tournament.round_test_set import test_question_ids
+from validator.side_tournament.stage_data import StageFiles
+from validator.side_tournament.stage_data import load_stage_datasets
+from validator.side_tournament.stage_data import stage_files
 from validator.side_tournament.stages import question_id_key
 from validator.tasks.datasets.affine_grpo_data import fresh_affine_grpo_task_data
 from validator.tasks.datasets.calibration import ROW_HASH_COLUMN
@@ -958,6 +964,11 @@ async def prepare_text_task(
     else:
         # A side tournament round task tests on its round's pool questions: no prep until the round is registered.
         side_round = await _side_round_pool(task, psql_db)
+        side_stage = pool_stage(*side_round) if side_round is not None else None
+        # An IF or code round task's files are its stage's frozen set, fetched again at fresh urls with their hashes.
+        stage_files = await _side_stage_files(side_stage, side_round[1]) if side_stage is not None else None
+        if stage_files is not None:
+            task.training_data, task.test_data = stage_files.train_url, stage_files.test_url
         # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
         affine_data = (
             await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
@@ -968,20 +979,23 @@ async def prepare_text_task(
             task.training_data, task.test_data = affine_data.train_url, affine_data.test_url
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
-            train_ds = await download_and_load_dataset(
-                task.training_data,
-                task.file_format,
-                expected_sha256=affine_data.train_sha256 if affine_data is not None else None,
-            )
-            train_ds = select_continuous_rows(task, train_ds)
-            test_ds = await download_and_load_dataset(
-                task.test_data,
-                task.file_format,
-                expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
-            )
+            if stage_files is not None:
+                train_ds, test_ds = await load_stage_datasets(stage_files)
+            else:
+                train_ds = await download_and_load_dataset(
+                    task.training_data,
+                    task.file_format,
+                    expected_sha256=affine_data.train_sha256 if affine_data is not None else None,
+                )
+                train_ds = select_continuous_rows(task, train_ds)
+                test_ds = await download_and_load_dataset(
+                    task.test_data,
+                    task.file_format,
+                    expected_sha256=affine_data.test_sha256 if affine_data is not None else None,
+                )
             if side_round is not None:
                 round_number, pool = side_round
-                stage = pool_stage(round_number, pool)
+                stage = side_stage
                 train_ds, test_ds = side_round_split(
                     train_ds,
                     test_ds,
@@ -1028,7 +1042,8 @@ async def prepare_text_task(
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
 
     total_size = len(train_ds) + len(test_ds)
-    check_ds_num_rows(total_size, minimum=1 if _is_given_rollout_split(task) else cst.MINIMUM_DATASET_ROWS)
+    given_split = _is_given_rollout_split(task) or _is_side_round_task(task)
+    check_ds_num_rows(total_size, minimum=1 if given_split else cst.MINIMUM_DATASET_ROWS)
     await reject_near_duplicate_dataset(task, train_ds)
 
     columns_to_sample = pick_columns_to_sample(task, train_ds)
@@ -1173,14 +1188,34 @@ async def _side_round_pool(task: AnyTextTypeRawTask | QuantRawTask, psql_db) -> 
     """(round number, pool rows) of a side tournament round task (training_start_point OWN_PREVIOUS_ROUND); None for any
     other task. A round task its round has not registered yet (validator/side_tournament/rounds.py registers it last) is a
     DataFetchError: its prep is held and retried, never run on a randomly drawn test set."""
-    if getattr(task, "training_start_point", None) != TrainingStartPoint.OWN_PREVIOUS_ROUND:
+    if not _is_side_round_task(task):
         return None
-    if not _is_given_rollout_split(task) or psql_db is None or task.task_id is None:
-        raise ValueError(f"Side tournament round task {task.task_id} must be an Affine GRPO task prepped with a database")
+    if not (isinstance(task, GrpoRawTask) and task.test_data) or psql_db is None or task.task_id is None:
+        raise ValueError(
+            f"Side tournament round task {task.task_id} must be a GRPO task with a test file, prepped with a database"
+        )
     side_round = await get_side_round_pool_for_task(str(task.task_id), psql_db)
     if side_round is None:
         raise DataFetchError(f"Side tournament round task {task.task_id} is not registered on its round yet")
     return side_round
+
+
+def _is_side_round_task(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
+    return getattr(task, "training_start_point", None) == TrainingStartPoint.OWN_PREVIOUS_ROUND
+
+
+async def _side_stage_files(stage: str, pool: list[dict]) -> StageFiles | None:
+    """An IF or code round task's stage files at fresh urls (None for maths: the Affine build). The pool must have been
+    drawn from this very file set (side_pool.source_ref), else the task would test on questions of another version."""
+    if stages.spec(stage).dataset_source != "stage_manifest":
+        return None
+    files = await stage_files(stage)
+    pool_refs = {row.get("source_ref") for row in stage_pool_rows(pool, stage)}
+    if pool_refs != {files.source_ref}:
+        raise SideRoundTestSetError(
+            f"The {stage} pool was drawn from {sorted(map(str, pool_refs))}, the task's set is {files.source_ref}"
+        )
+    return files
 
 
 def _is_given_rollout_split(task: AnyTextTypeRawTask | QuantRawTask) -> bool:

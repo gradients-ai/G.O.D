@@ -271,12 +271,14 @@ async def test_two_stages_of_one_tournament_do_not_see_each_others_pool(connecti
         await connection.execute("INSERT INTO tournament_tasks VALUES ('side_1', $1, $2)", round_id, task_id)
         number, rows = await side_tournament.get_side_round_pool_for_task(task_id, db)
         assert number == round_number and rows and {row["stage"] for row in rows} == {stage}
+        assert await side_tournament.get_side_round_number_for_task(task_id, db) == round_number
 
     # Round 3 is held by no stage: no rows.
     await connection.execute("INSERT INTO tournament_rounds VALUES ('side_1_round_003', 'side_1', 3)")
     task_id = str(uuid4())
     await connection.execute("INSERT INTO tournament_tasks VALUES ('side_1', 'side_1_round_003', $1)", task_id)
     assert await side_tournament.get_side_round_pool_for_task(task_id, db) == (3, [])
+    assert await side_tournament.get_side_round_number_for_task(str(uuid4()), db) is None
 
     with pytest.raises(asyncpg.CheckViolationError):
         await connection.execute(

@@ -230,7 +230,7 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
         return True
     task = await task_sql.get_task(UUID(task_id), db)
     records = await sharded_eval.fetch_test_records(task.test_data)
-    ids = [sharded_eval.record_question_id(record) for record in records]
+    ids = [sharded_eval.record_question_id(record, SIDE_FINAL_ROUND_NUMBER) for record in records]
     final_ids = {
         row["question_id"]
         for row in await side_sql.get_side_pool(

@@ -43,6 +43,7 @@ from core.models.payload_models import DockerEvaluationResults
 from core.models.payload_models import EvaluationResultText
 from validator.db.database import PSQLDB
 from validator.evaluation.grpo_scoring import canonical_settings_json
+from validator.side_tournament import stages
 from validator.side_tournament.evals import MAX_SHARD_QUESTIONS
 from validator.side_tournament.evals import CombinedEval
 from validator.side_tournament.evals import EvalFingerprint
@@ -90,19 +91,29 @@ class ShardLedger:
         return (self.tournament_id, self.round_number, self.hotkey, shard)
 
 
-def record_question_id(record: dict) -> str | None:
-    """The question id of a prepared test file record (its extra column, standard or raw name)."""
+def eval_set_id_key(eval_key: int | None) -> str:
+    """The extra-JSON key of the question ids in eval set eval_key (side_eval_sets.round_number): the stage's key of a round
+    or its extension (stages.stage_of_eval_key); the legacy maths key for None or any key of no stage (the scan, a gate)."""
+    stage = stages.stage_of_eval_key(eval_key) if eval_key is not None else None
+    return stages.question_id_key(stage)
+
+
+def record_question_id(record: dict, eval_key: int | None = None) -> str | None:
+    """The question id of a prepared test file record (its extra column, standard or raw name), read under the key of the
+    stage of eval set eval_key (eval_set_id_key: IF rows carry extra.id, maths and code extra.task_id)."""
+    key = eval_set_id_key(eval_key)
     for column in (STANDARD_GRPO_EXTRA_COLUMN, "extra"):
         if column in record:
-            return question_id(record[column])
+            return question_id(record[column], key)
     return None
 
 
-def shard_records(records: list[dict], plan: list[list[str]]) -> list[list[dict]]:
-    """The records of each shard, in the plan's order. Every planned question must be in exactly one record."""
+def shard_records(records: list[dict], plan: list[list[str]], eval_key: int | None = None) -> list[list[dict]]:
+    """The records of each shard, in the plan's order. Every planned question must be in exactly one record. eval_key: the
+    eval set's key, whose stage names the question id key (record_question_id)."""
     by_id: dict[str, dict] = {}
     for index, record in enumerate(records):
-        qid = record_question_id(record)
+        qid = record_question_id(record, eval_key)
         if qid is None:
             continue
         if qid in by_id:
@@ -306,15 +317,20 @@ async def run_sharded_grpo_eval(
     resolve_revision: RevisionResolver = hub_revision,
     max_concurrent_shards: int | None = None,
     ledger: ShardLedger | None = None,
+    eval_key: int | None = None,
 ) -> CombinedEval:
     """Evaluate repo on every shard of the plan and combine, or raise ShardCombineError (a missing or failed shard, a
     changed revision, mismatched fingerprints). records are the prepared test file's records holding every planned
     question. Nothing is stored here (store_sharded_eval).
 
     With a ledger every shard takes an eval GPU reservation (waiting for capacity), is released when its job ends, is
-    re-attached when its row says it was running (a restart) and is not run again when it already finished."""
+    re-attached when its row says it was running (a restart) and is not run again when it already finished.
+
+    eval_key (default: the ledger's round_number, the eval set's key) picks the stage's question id key of the records."""
     set_hash = question_set_sha256(plan)
-    shard_files = shard_records(records, plan)
+    if eval_key is None and ledger is not None:
+        eval_key = ledger.round_number
+    shard_files = shard_records(records, plan, eval_key)
     dispatch = dispatch or default_dispatch(task, repo, seed_key, ledger)
     upload = upload or default_upload(f"{task.task_id}/{set_hash[:12]}")
     revision = await resolve_revision(repo)

@@ -157,15 +157,24 @@ def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
     per-model evaluator's image and settings, and cross-repo normalisation on the text image would score it wrongly.
     Every GRPO dispatch entry point routes such a task to the absolute path whatever its caller asked for, and the
     within-batch functions refuse it.
+
+    Also True for a task graded by a side tournament stage reward (the IF constraints or the code tests reward): the
+    cascade's IF and code round tasks have no rollout column but, like the maths round, need a per-question vector per model.
     """
-    return bool(dataset_type.field_rollouts or dataset_type.field_sft)
+    if dataset_type.field_rollouts or dataset_type.field_sft:
+        return True
+    from validator.tasks.rewards.code_tests import uses_code_tests_reward
+    from validator.tasks.rewards.if_checks import uses_if_constraints_reward
+
+    functions = dataset_type.reward_functions or []
+    return uses_code_tests_reward(functions) or uses_if_constraints_reward(functions)
 
 
 def is_absolutely_scored_grpo(task: RawTask) -> bool:
     """Whether a task is a GRPO task scored per model (grpo_requires_absolute_scoring): its score is the mean reward in
     [0, 1] and it stores a per-prompt vector with an eval-set fingerprint for every model."""
     return isinstance(task, GrpoRawTask) and grpo_requires_absolute_scoring(
-        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft)
+        GrpoDatasetType(field_rollouts=task.field_rollouts, field_sft=task.field_sft, reward_functions=task.reward_functions)
     )
 
 
@@ -186,7 +195,7 @@ def refuse_within_batch_grpo(dataset_type: GrpoDatasetType) -> None:
     """Raise when the within-batch GRPO evaluator is handed a task that requires absolute scoring."""
     if grpo_requires_absolute_scoring(dataset_type):
         raise ValueError(
-            "This GRPO task has rollout or SFT columns and requires absolute scoring "
+            "This GRPO task has rollout or SFT columns (or a side stage reward) and requires absolute scoring "
             "(evaluators/grpo_absolute.py on the GRPO evaluator image); the within-batch evaluator refuses it"
         )
 

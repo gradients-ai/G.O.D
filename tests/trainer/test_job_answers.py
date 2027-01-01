@@ -89,8 +89,10 @@ def _answers_dir(client: FakeDockerClient, hotkey: str) -> Path:
     return client.root / cst.JOB_ANSWERS_VOLUME_NAME / TASK_ID / hotkey
 
 
-async def _run_text(hotkey: str, with_answers: bool | None = None) -> None:
+async def _run_text(hotkey: str, with_answers: bool | None = None, side_stage: str | None = None) -> None:
     kwargs = {} if with_answers is None else {"with_answers": with_answers}
+    if side_stage is not None:
+        kwargs["side_stage"] = side_stage
     await runtime.run_trainer_container_text(
         task_id=TASK_ID,
         hotkey=hotkey,
@@ -149,6 +151,7 @@ class TestNoAnswersUrl:
         [run] = client.runs
         assert set(run["volumes"]) == {str(client.root / cst.CHECKPOINTS_VOLUME_NAME / TASK_ID / HOTKEY_A), cst.CACHE_VOLUME_NAME}
         assert cst.ANSWERS_PATH_ENV not in run["environment"]
+        assert cst.SIDE_STAGE_ENV not in run["environment"]
         assert client.created == []
 
 
@@ -189,6 +192,28 @@ class TestAnswersUrl:
         assert "--answers" not in " ".join(run["command"])
         assert cst.JOB_ANSWERS_FILE_PATH.startswith(cst.JOB_ANSWERS_DIR + "/")
         assert not cst.JOB_ANSWERS_DIR.startswith(cst.CACHE_ROOT_PATH)
+
+    async def test_the_side_stage_is_named_in_the_env_only(self, client: FakeDockerClient):
+        await _run_text(HOTKEY_A, with_answers=True, side_stage="if")
+
+        [run] = client.runs
+        assert run["environment"][cst.SIDE_STAGE_ENV] == "if"
+        assert run["environment"][cst.ANSWERS_PATH_ENV] == cst.JOB_ANSWERS_FILE_PATH
+        assert "if" not in run["command"] and "--side-stage" not in " ".join(run["command"])
+
+    def test_the_side_stage_is_sent_only_when_given(self):
+        fields = dict(
+            model="org/model",
+            task_id=TASK_ID,
+            hours_to_complete=2.0,
+            dataset="s3://bucket/train.json",
+            dataset_type=GrpoDatasetType(),
+            file_format=FileFormat.S3,
+        )
+        assert "side_stage" not in TrainRequestText(**fields).model_dump()
+        assert "side_stage" not in TrainRequestText(**fields, side_stage=None).model_dump_json()
+        assert TrainRequestText(**fields, side_stage="code").model_dump()["side_stage"] == "code"
+        assert TrainRequestText.model_validate(TrainRequestText(**fields, side_stage="code").model_dump()).side_stage == "code"
 
     async def test_two_jobs_of_one_task_mount_different_answers_dirs(self, client: FakeDockerClient):
         await _run_text(HOTKEY_A, with_answers=True)
@@ -272,7 +297,7 @@ class TestStartTrainingTask:
         return rec
 
     @staticmethod
-    def _request(answers_url: str | None) -> TrainerProxyRequest:
+    def _request(answers_url: str | None, side_stage: str | None = None) -> TrainerProxyRequest:
         return TrainerProxyRequest(
             training_data=TrainRequestText(
                 model="org/model",
@@ -283,6 +308,7 @@ class TestStartTrainingTask:
                 dataset_type=GrpoDatasetType(),
                 file_format=FileFormat.S3,
                 answers_url=answers_url,
+                side_stage=side_stage,
             ),
             github_repo="https://github.com/miner/repo",
             gpu_ids=[0],
@@ -295,6 +321,7 @@ class TestStartTrainingTask:
 
         assert recorder["downloads"][0]["answers_url"] is None
         assert recorder["text"][0]["with_answers"] is False
+        assert recorder["text"][0]["side_stage"] is None
         answers_root = recorder["client"].root / cst.JOB_ANSWERS_VOLUME_NAME
         assert not any(str(path).startswith(str(answers_root)) for path in recorder["cleared"])
         assert recorder["client"].created == []
@@ -306,5 +333,11 @@ class TestStartTrainingTask:
         answers_dir = _answers_dir(recorder["client"], HOTKEY_A)
         assert recorder["downloads"][0]["answers_url"] == ANSWERS_URL
         assert recorder["text"][0]["with_answers"] is True
+        assert recorder["text"][0]["side_stage"] is None
         assert recorder["cleared"].count(answers_dir) == 2  # before the download and after the job
         assert recorder["completed"] == [True]
+
+    async def test_the_side_stage_reaches_the_training_container(self, recorder: dict):
+        await runtime.start_training_task(self._request(ANSWERS_URL, side_stage="maths"), "/repo")
+
+        assert recorder["text"][0]["side_stage"] == "maths"
