@@ -679,7 +679,7 @@ changes:
       task: an instruct task on Qwen/Qwen3-8B-Base whose answers are one token (yes/no, a letter or a digit)
       from a list in the prompt, scored by held-out loss, lower is better. Like the
       continuous task it is a lineage: each week round 3 trains the previous week's best classifier on the next
-      data chunk. If no chunk is ready for 6 h, round 3 plays an ordinary 1.5-4B instruct task instead. The top
+      data chunk. If no chunk is ready in time, round 3 plays an ordinary instruct task instead. The top
       2 on the round 3 task still gate advancement. Affine moves to its own Cascade tournament, so text no
       longer pays an Affine task prize. Instead, from the Friday 15 January merge, 2nd place in text starts at
       10% of the text pool instead of 5%. The Affine compression task keeps its prize. Work in progress:
