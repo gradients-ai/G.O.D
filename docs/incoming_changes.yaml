@@ -647,14 +647,10 @@ changes:
   - id: cascade-tournament
     title: Cascade tournament
     summary: >-
-      Three stages, one model: instruction following, maths, then code; each round's winner starts the next. To enter, serve a training script
-      and 1 to 3 stage answers files before the commit deadline; the first valid response is final. Test pools are
-      drawn after it and kept hidden. The boss plays every round. Round 2's winner carries forward only if it does not
-      get worse on held-out instruction-following questions. The first edition's finalist wins; from the second, it
-      must beat the boss on code and, against the boss, be better on average on held-out questions of earlier stages
-      and public benchmarks, with at most one small drop. Payout 95/5; from the second edition a
-      finalist who loses is 2nd with 5 points more, out of 1st's share, per task it won against the boss. Prize size
-      to be announced. Rules (draft): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
+      A new tournament: one model is trained through three stages, instruction following, maths and code, and each
+      round's winner starts the next. You bring your own training script and your own answers data for each stage;
+      the test questions stay hidden. Payout 95/5, prize to be announced. Rules (draft):
+      https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
     why: >-
       Lets miners bring their own data for instruction following, maths and code while the test questions stay
       hidden, builds one model across the stages, and checks that a gain in one stage is not paid for in another.
