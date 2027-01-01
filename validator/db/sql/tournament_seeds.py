@@ -384,10 +384,12 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
     using the seed completes: input_small until round 2 of its tournament, input_large until round 3, a boss-round seed
     (the boss round's input and its two compressions) until the tournament is played out (_played_out_sql), which releases
     all of its seeds. The text seed roles, and the quant tasks chained on them, follow _text_seed_hidden_condition instead.
-    Other tasks are never returned.
+    A Cascade tournament's tasks stay hidden until it is completed (get_unfinished_cascade_task_ids). Other tasks are never
+    returned.
     """
     if not task_ids:
         return set()
+    hidden_cascade = await get_unfinished_cascade_task_ids(task_ids, psql_db)
     releasing_round_cases = " ".join(
         f"WHEN '{role.value}' THEN NOT EXISTS ("
         f"SELECT 1 FROM {cst.TOURNAMENT_ROUNDS_TABLE} r WHERE r.{cst.TOURNAMENT_ID} = h.{cst.TOURNAMENT_ID} "
@@ -423,6 +425,30 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
             END
             """,
             [UUID(str(task_id)) for task_id in task_ids],
+        )
+    return {str(row[cst.TASK_ID]) for row in rows} | hidden_cascade
+
+
+async def get_unfinished_cascade_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[str]:
+    """The given tasks that belong to a Cascade tournament not yet COMPLETED. Their train file is the stage's question set
+    minus its drawn pool (gate splits included) and their test file is the round's pool questions, so the set minus the
+    train file reveals the pool: both stay hidden, at any task status, until the tournament is completed."""
+    if not task_ids:
+        return set()
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT DISTINCT tt.{cst.TASK_ID}
+            FROM {cst.TOURNAMENT_TASKS_TABLE} tt
+            JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = tt.{cst.TOURNAMENT_ID}
+            WHERE tt.{cst.TASK_ID} = ANY($1::uuid[])
+              AND t.{cst.TOURNAMENT_TYPE} = $2
+              AND t.{cst.TOURNAMENT_STATUS} <> $3
+            """,
+            [UUID(str(task_id)) for task_id in task_ids],
+            TournamentType.CASCADE.value,
+            TournamentStatus.COMPLETED.value,
         )
     return {str(row[cst.TASK_ID]) for row in rows}
 
