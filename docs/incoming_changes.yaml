@@ -671,3 +671,29 @@ changes:
     prs: []
     docs: []
     shipped_on: null
+
+  - id: classification-lineage-r3
+    title: Text round 3 becomes a classification task
+    summary: >-
+      From the Monday 18 January tournaments, text round 3 is a classification task instead of the Affine GRPO
+      task: an instruct task on Qwen/Qwen3-8B-Base whose answers are one token (yes/no, a letter or a digit)
+      from a list in the prompt, scored by held-out loss, lower is better. Like the
+      continuous task it is a lineage: each week round 3 trains the previous week's best classifier on the next
+      data chunk. If no chunk is ready in time, round 3 plays an ordinary instruct task instead. The top
+      2 on the round 3 task still gate advancement. Affine moves to its own Cascade tournament, so text no
+      longer pays an Affine task prize. Instead, from the Friday 15 January merge, 2nd place in text starts at
+      10% of the text pool instead of 5%. The Affine compression task keeps its prize. Work in progress:
+      https://github.com/gradients-ai/G.O.D/tree/teambot/classification-task, merging Friday 15 January.
+    why: >-
+      Fast, calibrated classifiers that answer in one pass are in demand. A lineage trained week after week
+      builds one strong open classifier instead of a new one each week.
+    areas: [text]
+    status: planned
+    date: 2027-01-18
+    miner_action: >-
+      Make sure your training script handles instruct tasks whose answers are a single token: train only on the
+      answer, watch calibration, since the loss punishes confident wrong answers, and check that the model it
+      trains does not forget earlier chunks' labels. We plan to publish a starting branch before the merge.
+    prs: []
+    docs: [docs/miner_text.md]
+    shipped_on: null
