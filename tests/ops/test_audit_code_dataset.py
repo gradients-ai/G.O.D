@@ -61,10 +61,11 @@ def test_each_cheat_is_caught_on_the_question_it_passes():
     assert set(_passed(ZERO)) == {"first_sample_output", "modal_hidden_output", "const_0"}
 
 
-def test_an_empty_expected_output_is_passed_by_the_silent_program():
+def test_an_empty_expected_output_is_not_passed_by_the_silent_program():
+    """Under the output rule (decision Q8) an empty expected output is ungradable, so silence scores nothing."""
     empty = json.loads(DOUBLE["extra"])
     empty["tests"] = [{**t, "output": ""} for t in empty["tests"]]
-    assert "empty" in _passed({**DOUBLE, "extra": json.dumps(empty)})
+    assert "empty" not in _passed({**DOUBLE, "extra": json.dumps(empty)})
 
 
 def test_one_empty_expected_output_flags_the_question():
