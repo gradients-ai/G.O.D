@@ -73,6 +73,8 @@ from validator.evaluation.grpo_scoring import build_report
 from validator.evaluation.grpo_scoring import grpo_eval_set_fingerprint
 from validator.evaluation.grpo_scoring import normalised_weights
 from validator.evaluation.grpo_scoring import zero_unscored_rewards
+from validator.tasks.rewards.code_tests import PARALLEL_ENV as CODE_PARALLEL_ENV
+from validator.tasks.rewards.code_tests import uses_code_tests_reward
 from validator.tasks.rewards.math_answer import math_boxed_answer_reward
 
 
@@ -158,6 +160,12 @@ def available_cpus() -> int:
 def grading_processes(n_chunks: int, cpus: int) -> int:
     """Worker processes to grade n_chunks with: at most GRPO_EVAL_MAX_GRADING_PROCESSES, cpus and n_chunks, at least 1."""
     return max(1, min(vcst.GRPO_EVAL_MAX_GRADING_PROCESSES, cpus, n_chunks))
+
+
+def code_programs_per_worker(cpus: int, processes: int) -> int:
+    """Programs each grading worker runs at once under the code tests reward: the CPUs shared out over the workers, so
+    about one program per CPU in all (see GRPO_EVAL_GRADING_TIMEOUT_SECONDS)."""
+    return max(1, cpus // max(1, processes))
 
 
 def _chunks(answers: list[list[str]], extra_data: list | None) -> list[GradingChunk]:
@@ -359,6 +367,11 @@ def main() -> None:
     rows = load_rows(Path(dataset), dataset_type)
     if not rows:
         raise GrpoSelfTestFailed(f"test set {dataset} has no rows")
+    code_task = uses_code_tests_reward(dataset_type.reward_functions)
+    if code_task and dataset_url and not os.environ.get("DATASET"):
+        # The graded programs run on this machine: the downloaded test set (expected outputs included, at a path the
+        # public code names) must not be there for them to read. The rows are in memory from here on.
+        os.remove(dataset)
 
     # Uncaught on failure: the container exits non-zero before any model is loaded.
     loaded = self_test(dataset_type.reward_functions, rows, dataset_type, processes=1)
@@ -366,7 +379,11 @@ def main() -> None:
     cpus = available_cpus()
 
     def grade(chunks: list[GradingChunk]) -> list[list[list[float]]]:
-        return grade_in_workers(dataset_type.reward_functions, sample_rows, chunks, grading_processes(len(chunks), cpus))
+        processes = grading_processes(len(chunks), cpus)
+        if code_task:
+            # Read by the workers, which are spawned with this environment.
+            os.environ.setdefault(CODE_PARALLEL_ENV, str(code_programs_per_worker(cpus, processes)))
+        return grade_in_workers(dataset_type.reward_functions, sample_rows, chunks, processes)
 
     results = load_results()
     for key, model in _targets(repos, original_model, score_base):

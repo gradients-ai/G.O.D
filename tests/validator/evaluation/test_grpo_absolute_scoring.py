@@ -29,6 +29,8 @@ from validator.evaluation.grpo_rewards import grade_in_workers
 from validator.evaluation.grpo_rewards import load_reward_functions
 from validator.evaluation.result_processing import process_evaluation_results
 from validator.evaluation.result_processing import require_grpo_absolute_outputs
+from validator.tasks.rewards import code_tests
+from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
@@ -517,7 +519,7 @@ def test_a_model_with_every_sample_unfinished_is_scored_zero_not_an_evaluation_e
     assert result["per_example_losses"] == [1.0, 1.0]
 
 
-def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, generate=None, grade=None):
+def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, generate=None, grade=None, dataset_url=False):
     dataset = tmp_path / "test.json"
     dataset.write_text(json.dumps(RECORDS))
     results_path = tmp_path / "results.json"
@@ -530,7 +532,11 @@ def _run_main(monkeypatch, tmp_path, dataset_type, models, score_base=False, gen
     )
     generate = generate or Recorder(_output(SAMPLES))
     monkeypatch.setattr(grpo_absolute, "generate_in_subprocess", generate)
-    monkeypatch.setenv("DATASET", str(dataset))
+    if dataset_url:
+        monkeypatch.delenv("DATASET", raising=False)
+        monkeypatch.setenv("DATASET_URL", "https://bucket.example/test.json")
+    else:
+        monkeypatch.setenv("DATASET", str(dataset))
     monkeypatch.setenv("ORIGINAL_MODEL", BASE)
     monkeypatch.setenv("DATASET_TYPE", dataset_type.model_dump_json())
     monkeypatch.setenv("FILE_FORMAT", "json")
@@ -690,3 +696,37 @@ def test_main_asks_for_full_weights_only_when_the_dispatcher_says_so(monkeypatch
     _, generate = _run_main(monkeypatch, tmp_path, _dataset_type((ANSWER_FN, 1.0)), [REPO])
 
     assert [job.require_full_weights for job in generate.jobs] == [required]
+
+
+@pytest.mark.parametrize("cpus,processes,expected", [(32, 8, 4), (4, 4, 1), (1, 1, 1), (50, 8, 6), (8, 0, 8)])
+def test_code_programs_share_the_cpus_out_over_the_workers(cpus, processes, expected):
+    assert grpo_absolute.code_programs_per_worker(cpus, processes) == expected
+
+
+def test_the_grading_time_arithmetic_uses_the_code_rewards_limits():
+    assert code_tests.TEST_TIMEOUT_S * 2 == code_tests.SAMPLE_BUDGET_S
+    worst_case = 500 * vcst.GRPO_EVAL_SAMPLES_PER_PROMPT * code_tests.SAMPLE_BUDGET_S
+    assert worst_case / 40 <= vcst.GRPO_EVAL_GRADING_TIMEOUT_SECONDS < worst_case / 32
+
+
+@pytest.mark.parametrize("with_code_reward", [False, True])
+def test_main_hides_the_downloaded_test_set_and_shares_the_cpus_only_for_code_tasks(monkeypatch, tmp_path, with_code_reward):
+    functions = [(ANSWER_FN, 1.0)] + ([(code_tests_reward_function().reward_func, 1.0)] if with_code_reward else [])
+    downloaded = tmp_path / "downloaded.json"
+    downloaded.write_text(json.dumps(RECORDS))
+    monkeypatch.setattr(grpo_absolute, "_download_dataset", lambda url: str(downloaded))
+    monkeypatch.setattr(grpo_absolute, "available_cpus", lambda: 12)
+    monkeypatch.setenv(code_tests.PARALLEL_ENV, "")
+    monkeypatch.delenv(code_tests.PARALLEL_ENV)
+    seen_parallel = []
+
+    def grade(functions, rows, chunks, processes):
+        seen_parallel.append(os.environ.get(code_tests.PARALLEL_ENV))
+        return grade_in_workers(functions, rows, chunks, processes=0)
+
+    results, _ = _run_main(monkeypatch, tmp_path, _dataset_type(*functions), [REPO], grade=grade, dataset_url=True)
+
+    assert REPO in results and EVALUATION_ERROR_RESULT_KEY not in results[REPO]
+    assert downloaded.exists() is not with_code_reward
+    # The self-test grades first, with the default; the repo's one chunk then gets one worker, so all 12 CPUs.
+    assert seen_parallel[-1] == ("12" if with_code_reward else None)

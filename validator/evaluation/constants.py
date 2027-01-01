@@ -81,6 +81,15 @@ GRPO_EVAL_MAX_GRADING_PROCESSES = 8
 # allows for many slow expressions, each capped by math-verify's own timeouts, and fits inside
 # GRPO_EVAL_GENERATION_TIMEOUT_MARGIN_SECONDS with the pod start and download. Past it the repo gets an evaluation error.
 GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
+# Under the code tests reward (validator/tasks/rewards/code_tests.py) each sample runs up to one program per test,
+# 6 s each, stopping at the first failure, and at most 12 s in all (its per-sample budget; a breach scores 0). The plan's
+# bound, 500 rows x 4 samples x 10 tests x 6 s = 120,000 program-seconds, cannot fit 600 s on any pod (200 programs at
+# once), so the budget caps it: 2,000 samples x 12 s = 24,000 program-seconds at worst. The evaluator runs about one
+# program per CPU (GRPO_EVAL_MAX_GRADING_PROCESSES workers, each running SIDE_CODE_PARALLEL = CPUs // workers programs at
+# once), so the worst case fits 600 s only with 40 or more CPUs (48 with 20% headroom): 24,000 / 32 = 750 s on 32 CPUs,
+# 6,000 s on Basilica's 4. A miner's model that writes slow programs then gets an evaluation error, not a zero. Honest
+# answers are far from it: a trivial program costs about 70 ms in its namespaces (measured on a 2026 8-CPU box), so
+# 2,000 samples x 10 tests is about 1,400 program-seconds plus the programs' own work, 175 s on 8 CPUs.
 # Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
 # to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
 # the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the

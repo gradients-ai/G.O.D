@@ -20,6 +20,9 @@ from validator.evaluation.evaluators.grpo_absolute import generation_settings
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.models import grpo_requires_absolute_scoring
 from validator.tasks.models import refuse_within_batch_grpo
+from validator.tasks.rewards.code_tests import REQUIRE_ISOLATION_ENV as CODE_REQUIRE_ISOLATION_ENV
+from validator.tasks.rewards.code_tests import code_tests_reward_function
+from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
 GRPO_EVALUATOR = Path(__file__).parents[3] / "validator/evaluation/evaluators/grpo.py"
@@ -443,3 +446,18 @@ async def test_the_seed_key_is_the_task_id_unless_one_is_given(monkeypatch, seed
 
     env = captured["build_env_for_repo"](REPO)
     assert env[docker_cst.GRPO_EVAL_SEED_KEY_ENV] == (seed_key if seed_key is not None else str(task_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_code_reward", [False, True])
+async def test_a_code_tests_task_requires_network_isolation_on_the_pod(monkeypatch, with_code_reward):
+    functions = [math_answer_reward_function()] + ([code_tests_reward_function()] if with_code_reward else [])
+    dataset_type = GrpoDatasetType(field_prompt="prompt", extra_column="extra_data", reward_functions=functions)
+    raw = dict()
+    raw[REPO] = dict([(REPO, _complete_result(0.75))])
+    raw[OTHER] = dict([(OTHER, _complete_result(0.25))])
+
+    _, captured, _, _ = await _dispatch(monkeypatch, raw, dataset_type=dataset_type, absolute_scoring=True)
+
+    env = captured["build_env_for_repo"](REPO)
+    assert (env.get(CODE_REQUIRE_ISOLATION_ENV) == "1") is with_code_reward

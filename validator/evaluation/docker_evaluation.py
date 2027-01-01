@@ -37,6 +37,8 @@ from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.models import grpo_requires_absolute_scoring
 from validator.tasks.models import refuse_within_batch_grpo
+from validator.tasks.rewards.code_tests import REQUIRE_ISOLATION_ENV as CODE_REQUIRE_ISOLATION_ENV
+from validator.tasks.rewards.code_tests import uses_code_tests_reward
 
 
 logger = get_logger(__name__)
@@ -555,6 +557,8 @@ async def run_evaluation_basilica_grpo_absolute(
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
     require_full_weights sets GRPO_REQUIRE_FULL_WEIGHTS=1: a LoRA adapter is the repo's failed evaluation, never merged.
+    A task graded by the code tests reward gets SIDE_CODE_REQUIRE_ISOLATION=1: the reward raises (an evaluation error,
+    never a score) unless the programs it runs have no network on the pod.
     seed_key (default: the task id) is the first part of every sampling seed; the side tournament's sharded evals, which
     run with no task id, pass their own.
     deployment_id_persister (repo, deployment id), with deployment_ids_by_repo as the resume input, lets a caller without a
@@ -590,6 +594,8 @@ async def run_evaluation_basilica_grpo_absolute(
     }
     if require_full_weights:
         base_env[docker_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV] = "1"
+    if uses_code_tests_reward(dataset_type.reward_functions):
+        base_env[CODE_REQUIRE_ISOLATION_ENV] = "1"
 
     def build_env_for_repo(repo: str) -> dict[str, str]:
         return {**base_env, "MODELS": repo}

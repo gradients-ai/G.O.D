@@ -7,7 +7,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 | Module | Item | Scorer |
 | --- | --- | --- |
 | `maths.py` | AIME-style problem, 16 samples | repo's `math_boxed_answer_reward` (math-verify), mean over samples |
-| `lcb.py` | stdin-style LiveCodeBench problem | last python block run in a `python -I` subprocess with timeout, CPU and memory limits |
+| `lcb.py` | stdin-style LiveCodeBench problem | last python block run by the code stage's reward (`validator/tasks/rewards/code_tests.py`): `python -I`, empty environment, time, memory and output limits, no network where `unshare` works |
 | `ifeval.py` | IFEval prompt | built-in subset of 16 instruction checks (no checker library is vendored); unsupported items are dropped for both models. Not the official scorer; not comparable with published numbers |
 | `tb2.py` | Terminal-Bench 2 task, 5 runs | resolved rate over runs, via an injectable `TB2Runner` |
 
@@ -16,7 +16,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 ## What runs where
 - Anywhere (tested): scorers, gate math, selection, orchestration with a mock client, the OpenAI-compatible client against a mock transport.
 - Needs a GPU box: serving both models (vLLM, `OpenAICompatClient({repo: base_url})`).
-- Needs a rented box with Docker + network: TB2 (implement `TB2Runner.run_task`), and LCB sandboxing should run inside a container with networking off (the subprocess limits do not block network or file reads).
+- Needs a rented box with Docker + network: TB2 (implement `TB2Runner.run_task`). LCB programs get network, pid and user namespaces from `unshare` where it works; set `SIDE_CODE_REQUIRE_ISOLATION=1` to refuse to grade without them. They can still read world-readable files.
 
 ## Stubbed or unverified
 - No real `TB2Runner` exists. Dataset ids and column names (`constants.py`) were not checked against the hub; loaders import `datasets` lazily and are untested.
