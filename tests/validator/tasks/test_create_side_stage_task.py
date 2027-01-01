@@ -109,6 +109,13 @@ async def test_a_stage_without_a_configured_question_set_holds(monkeypatch):
     monkeypatch.setattr(scheduler, "add_task", add)
     monkeypatch.delenv("SIDE_DATASET_VERSION_CODE", raising=False)
     monkeypatch.delenv("SIDE_DATASET_MANIFEST_SHA256_CODE", raising=False)
+    import dataclasses
+
+    monkeypatch.setitem(
+        stages.STAGES,
+        stages.Stage.CODE,
+        dataclasses.replace(stages.STAGES[stages.Stage.CODE], dataset_version=None, dataset_manifest_sha256=None),
+    )
     with pytest.raises(stages.StageDatasetNotConfigured, match="SIDE_DATASET_VERSION_CODE"):
         await scheduler.create_side_stage_task(MagicMock(), "code", 2.0)
     add.assert_not_called()

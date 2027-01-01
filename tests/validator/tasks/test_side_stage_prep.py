@@ -243,6 +243,13 @@ async def test_the_prefix_is_configurable_and_a_missing_set_is_held(if_set, monk
 def test_a_stage_without_a_version_is_not_configured(monkeypatch):
     monkeypatch.delenv("SIDE_DATASET_VERSION_IF", raising=False)
     monkeypatch.delenv("SIDE_DATASET_MANIFEST_SHA256_IF", raising=False)
+    import dataclasses
+
+    monkeypatch.setitem(
+        stages.STAGES,
+        stages.Stage.IF,
+        dataclasses.replace(stages.STAGES[stages.Stage.IF], dataset_version=None, dataset_manifest_sha256=None),
+    )
     with pytest.raises(stages.StageDatasetNotConfigured):
         stages.stage_dataset("if")
     with pytest.raises(ValueError, match="affine"):
