@@ -367,9 +367,9 @@ def _gate_set(benchmark: str, seed: int) -> GateSet:
 
 async def _round_gate_set(tournament_id: str, round_number: int, benchmark: str, seed: int, config) -> GateSet:
     """The round's set of a benchmark: a held-out set (build_heldout_gate_set) or the public draw (_gate_set), kept in
-    memory for the next calls."""
+    memory for the next calls. A first load runs in a thread: a loader reads the whole pool (LCB parses GBs of JSON)."""
     if heldout_stage(benchmark) is None:
-        return _gate_set(benchmark, seed)
+        return _SET_CACHE.get((benchmark, seed)) or await asyncio.to_thread(_gate_set, benchmark, seed)
     key = (tournament_id, round_number, benchmark)
     if key not in _SET_CACHE:
         _cache(key, await build_heldout_gate_set(tournament_id, round_number, benchmark, config))

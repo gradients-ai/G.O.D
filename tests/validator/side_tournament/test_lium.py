@@ -474,6 +474,33 @@ async def test_an_operator_retry_clears_failed_nodes_and_never_rents_a_held_node
     assert store.records[name]["held_executors"] == ["f"]  # kept across the rental's records
 
 
+async def test_after_a_held_tb2_verification_both_nodes_are_kept_out_of_the_runs_and_the_verification(monkeypatch):
+    """The two nodes disagreed and which one is wrong is unknown: neither is rented again for that model's TB2 runs nor
+    for its verification."""
+    from validator.side_tournament import gates
+
+    store = lium.MemoryRentals()
+    tasks, slice_ids = ["t1", "t2", "t3"], ["t2"]
+    runs = [
+        {"hotkey": "m", "details": {"repo": "org/m", "revision": "abc", "task_ids": tasks, "node": {"executor_id": "n1"}}},
+        {"hotkey": "ok", "details": {"repo": "org/ok", "revision": "def", "task_ids": tasks, "node": {"executor_id": "n9"}}},
+    ]
+    checks = [
+        {"hotkey": "m", "details": {"status": gates.TB2_VERIFY_HELD, "slice": slice_ids, "verify_node": {"executor_id": "n2"}}},
+        {"hotkey": "ok", "details": {"status": gates.TB2_VERIFY_AGREES, "slice": slice_ids, "verify_node": {"executor_id": "n"}}},
+    ]
+
+    async def get(tid, db, benchmark=None, round_number=None):
+        return checks if benchmark == gates.TB2_VERIFY_BENCHMARK else runs
+
+    monkeypatch.setattr(lium.side_sql, "get_side_benchmarks", get)
+    assert await lium.hold_tb2_nodes("t1", 4, None, rentals=store) == ["n1", "n2"]
+    assert store.records == {
+        lium.tb2_pod_name("org/m", "abc", tasks): {"held_executors": ["n1", "n2"]},
+        lium.tb2_verify_pod_name("org/m", "abc", slice_ids): {"held_executors": ["n1", "n2"]},
+    }
+
+
 async def test_the_run_s_progress_is_recorded_on_every_wait(tmp_path):
     class Progressing(FakeBox):
         async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
@@ -999,7 +1026,12 @@ async def test_a_tb2_verification_rents_another_node_and_refuses_the_same_host(t
     assert lium.tb2_pod_name("org/fin", "r1", ["task-a"]) != lium.tb2_pod_name("org/fin", "r1", ["task-b"])
 
 
-async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_grading(step_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "record",
+    [{"last_executor_id": "e9", "ended_at": 1.0}, {"executor_id": "e9", "pod_id": "p"}],
+    ids=["closed", "close-failed"],
+)
+async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_grading(step_env, tmp_path, monkeypatch, record):
     (tmp_path / "key").write_text("x")
     (tmp_path / "key.pub").write_text("y")
     env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
@@ -1022,7 +1054,7 @@ async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_g
 
     async def rental_record(name, db):
         assert name == lium.crown_pod_name(step_env.job)
-        return {"last_executor_id": "e9", "ended_at": 1.0}
+        return record  # close-failed: _end_rental could not write last_executor_id; the rent's executor_id is still there
 
     monkeypatch.setattr(lium, "RUN_ON_LIUM", slow_run)
     monkeypatch.setattr(lium, "_finish", finish)

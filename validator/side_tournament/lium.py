@@ -1692,7 +1692,7 @@ async def _finish_held(
 async def _prepare(tournament_id: str, round_number: int, repo: str, original_model: str, benchmarks) -> tuple:
     revision = await sharded_eval.hub_revision(repo)
     label = gates.model_label(repo, revision)
-    benches = crown_benches(round_number, benchmarks)
+    benches = await asyncio.to_thread(crown_benches, round_number, benchmarks)  # a first load reads whole pools
     job = await build_job(tournament_id, label, repo, revision, original_model, benches)
     return label, benches, job
 
@@ -1720,8 +1720,9 @@ def _lium_job(tournament_id, round_number, job: CrownJob, cfg: LiumConfig, bench
         except Exception as error:  # noqa: BLE001 - the results are in: the node is only an aid for a retry
             record = None
             logger.warning(f"Crown benchmarks {tournament_id} {job.models[0].label}: the node of the run is unknown: {error}")
-        if (record or {}).get("last_executor_id"):
-            status["lium_executor"] = record["last_executor_id"]
+        executor = (record or {}).get("last_executor_id") or (record or {}).get("executor_id")  # the latter: not closed
+        if executor:
+            status["lium_executor"] = executor
         await _set_status(tournament_id, round_number, job.models[0].label, status, config.psql_db)
         return await _finish(tournament_id, round_number, job, results, benches, status, config)
 
@@ -1901,23 +1902,35 @@ async def _set_aside_results(prefix: str, results_path: str | None) -> None:
 
 
 async def hold_tb2_nodes(tournament_id: str, round_number: int, db, rentals: RentalStore | None = None) -> list[str]:
-    """An operator retry that reruns TB2: the node of every held TB2 verification's runs (the TB2 rows' node) is never
-    rented again for that model's TB2 (hold_executor on its tb2_pod_name). Returns the executors held."""
+    """An operator retry that reruns TB2: a held TB2 verification means the two nodes disagreed and which one is wrong is
+    unknown, so both (the TB2 rows' node and the verification's verify_node) are never rented again for that model's TB2,
+    for the runs and the verification alike (hold_executor on its tb2_pod_name and its tb2_verify_pod_name). Returns the
+    executors held."""
     rentals = rentals if rentals is not None else DbRentals(db)
     checks = await side_sql.get_side_benchmarks(
         tournament_id, db, benchmark=gates.TB2_VERIFY_BENCHMARK, round_number=round_number
     )
-    held_labels = {row["hotkey"] for row in checks if (row.get("details") or {}).get("status") == gates.TB2_VERIFY_HELD}
+    held_checks = {
+        row["hotkey"]: row.get("details") or {}
+        for row in checks
+        if (row.get("details") or {}).get("status") == gates.TB2_VERIFY_HELD
+    }
     runs = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=gates.TB2_BENCHMARK, round_number=round_number)
     held = []
     for row in runs:
         details = row.get("details") or {}
-        executor = (details.get("node") or {}).get("executor_id")
-        if row["hotkey"] not in held_labels or not executor or not details.get("repo") or not details.get("task_ids"):
+        check = held_checks.get(row["hotkey"])
+        if check is None or not details.get("repo") or not details.get("task_ids"):
             continue
-        name = tb2_pod_name(details["repo"], details.get("revision") or "", list(details["task_ids"]))
-        await hold_executor(rentals, name, str(executor))
-        held.append(str(executor))
+        repo, revision = details["repo"], details.get("revision") or ""
+        names = [tb2_pod_name(repo, revision, list(details["task_ids"]))]
+        if check.get("slice"):
+            names.append(tb2_verify_pod_name(repo, revision, list(check["slice"])))
+        nodes = ((details.get("node") or {}).get("executor_id"), (check.get("verify_node") or {}).get("executor_id"))
+        for executor in dict.fromkeys(str(node) for node in nodes if node):
+            for name in names:
+                await hold_executor(rentals, name, executor)
+            held.append(executor)
     return list(dict.fromkeys(held))
 
 
