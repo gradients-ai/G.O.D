@@ -110,10 +110,9 @@ STAGES: dict[Stage, StageSpec] = {
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=4,
         gate_benchmarks=("maths", "lcb", "mmlu_pro"),  # bot default: MMLU-Pro is the general check; not ifeval
-        # TODO(dataset_version): set the version and manifest sha256 once the IF set (build_if_dataset.py) is uploaded
-        # to side/datasets/if/<version>/; until then SIDE_DATASET_VERSION_IF / SIDE_DATASET_MANIFEST_SHA256_IF.
-        dataset_version=None,
-        dataset_manifest_sha256=None,
+        # The IF set built by build_if_dataset.py (58,091 questions), in side/datasets/if/2027-01-01/.
+        dataset_version="2027-01-01",
+        dataset_manifest_sha256="a921de6032b001f6223ed5dfdc44d40f1ab722087fa385453c069177f7e53b87",
         dataset_train_file="train.jsonl",
         dataset_test_file="test.jsonl",
     ),
