@@ -266,6 +266,15 @@ class TestTheClassificationTask:
 
         assert sorted(r3.assigned[str(seed_task.task_id)]) == sorted(MINERS)
 
+    async def test_a_round_three_environment_task_has_no_boss_entry(self, monkeypatch):
+        r3 = Round3(monkeypatch)
+        env_task = r3._store(SimpleNamespace(task_type=TaskType.ENVIRONMENTTASK, training_start_point=None, ds="env"))
+        r3.registry.append(TournamentTask(tournament_id=TID, round_id=ROUND_ID, task_id=env_task.task_id, group_id=GROUP_ID))
+
+        await r3.assign_nodes()
+
+        assert sorted(r3.assigned[str(env_task.task_id)]) == sorted(MINERS)
+
     async def test_round_one_and_two_tasks_have_no_boss_entry(self, monkeypatch):
         Round3(monkeypatch)  # wires the seed-row lookup
         task = SimpleNamespace(task_id=uuid4(), task_type=TaskType.INSTRUCTTEXTTASK)

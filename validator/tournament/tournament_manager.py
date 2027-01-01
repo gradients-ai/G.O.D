@@ -517,6 +517,7 @@ async def assign_nodes_to_tournament_tasks(
                     or (
                         task_obj.task_type in TEXT_TASK_TYPES
                         and task_obj.task_type not in QUANT_TASK_TYPES
+                        and task_obj.task_type != TaskType.ENVIRONMENTTASK
                         and await boss_trains_text_round_task(task_obj, round_structure.round_number, psql_db)
                         and await seeds_sql.is_seeded_text_tournament(tournament_id, psql_db)
                     )
@@ -1075,7 +1076,7 @@ async def advance_tournament(tournament: TournamentData, completed_round: Tourna
                     )
                 except Exception:
                     logger.error(
-                        f"Continuous-SFT carry-forward failed for tournament {tournament.tournament_id}; "
+                        f"Continuous-SFT or classification carry-forward failed for tournament {tournament.tournament_id}; "
                         "holding completion so the next cycle retries",
                         exc_info=True,
                     )
