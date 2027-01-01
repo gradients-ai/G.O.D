@@ -21,6 +21,7 @@ from core.logging import LogContext
 from core.logging import get_logger
 from core.models.payload_models import TrainingRepoResponse
 from core.models.task_models import QUANT_TASK_TYPES
+from core.models.task_models import TEXT_TASK_TYPES
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
 from validator.app.config import Config
@@ -514,8 +515,10 @@ async def assign_nodes_to_tournament_tasks(
                 boss_enters = bool(task_obj) and (
                     (task_obj.task_type == TaskType.IMAGETASK and await is_planned_image_tournament(tournament_id, psql_db))
                     or (
-                        await seeds_sql.is_seeded_text_tournament(tournament_id, psql_db)
+                        task_obj.task_type in TEXT_TASK_TYPES
+                        and task_obj.task_type not in QUANT_TASK_TYPES
                         and await boss_trains_text_round_task(task_obj, round_structure.round_number, psql_db)
+                        and await seeds_sql.is_seeded_text_tournament(tournament_id, psql_db)
                     )
                 )
                 task_participants = [*participants_to_assign, EMISSION_BURN_HOTKEY] if boss_enters else participants_to_assign
