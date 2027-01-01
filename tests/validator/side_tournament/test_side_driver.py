@@ -111,6 +111,7 @@ class World:
         self.boss_entered = 0
         self.embed_available = True
         self.slow_row_seconds = 0.0
+        self.verdict = None  # side_final_verdicts row (the fake final module never writes one; an operator may)
         self.embed_flags: dict[tuple[str, str], list[str]] = {}
         self.rollouts: dict[str, list[str]] = {}
         self.rollouts_fail = False
@@ -301,7 +302,11 @@ def world(monkeypatch):
         w.calls.append(f"plan:{key}:{task_id}")
         w.eval_sets[key] = plan
 
+    async def get_verdict(tid, db):
+        return w.verdict
+
     for module, name, fn in [
+        (side_sql, "get_side_final_verdict", get_verdict),
         (tournament_sql, "get_tournament", get_tournament),
         (tournament_sql, "get_tournaments_with_status", get_by_status),
         (tournament_sql, "activate_pending_tournament", activate),
@@ -1256,9 +1261,49 @@ async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
     assert await step(world) == "r2-published"
     assert await step(world) == "final"
     assert world.final_calls[-1]["finalists"] == ["h1"]
-    world.clock.now = AFTER + timedelta(hours=driver.SIDE_FINAL_STAGE_HOURS, minutes=1)
+    world.clock.now = AFTER + timedelta(hours=driver.final_stage_hours(), minutes=1)
     assert await step(world) == "final-needs-operator"
     assert len(world.final_calls) == 1 and world.status == TournamentStatus.ACTIVE
+    # the operator concludes it (final_operator.py records the verdict): the next cycle completes the tournament
+    world.verdict = {"verdict_text": "concluded by an operator"}
+    assert await step(world) == "completed"
+    assert world.status == TournamentStatus.COMPLETED and len(world.final_calls) == 1
+
+
+async def test_a_final_past_12_hours_still_runs_within_its_budget(world):
+    """Two finalists training one after the other already take 8 h: the budget covers training, the code eval, the
+    gates and every Lium attempt, so the final is still called 13 h after round 2."""
+    world.add("h1")
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 10})
+    assert await step(world) == "r2-created"
+    world.settle_round(2, {"h1": [1.0] * 10})
+    assert await step(world) == "r2-evals"
+    assert await step(world) == "r2-published"
+    world.clock.now = AFTER + timedelta(hours=13)
+    assert await step(world) == "final"
+    world.final_done = True
+    assert await step(world) == "completed"
+
+
+def test_the_final_budget_covers_every_step(monkeypatch):
+    from ops.tools.benchmarks import constants as bcst
+    from validator.side_tournament import lium
+    from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
+
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
+    parts = (
+        stages.FINAL_FIELD * SIDE_FINAL_HOURS
+        + driver.SIDE_FINAL_EVAL_HOURS
+        + driver.SIDE_FINAL_GATE_HOURS
+        + lium.LIUM_ATTEMPTS * lium.LIUM_RUN_TIMEOUT_S / 3600
+        + driver.SIDE_FINAL_VERIFY_HOURS
+    )
+    without_tb2 = driver.final_stage_hours({})
+    assert without_tb2 >= parts > 12
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
+    assert driver.final_stage_hours({}) >= without_tb2 + driver.tb2_hours()
+    assert driver.final_stage_hours({"SIDE_FINAL_STAGE_HOURS": "50"}) == 50.0
 
 
 async def test_round_keep_is_the_cascade_cut():

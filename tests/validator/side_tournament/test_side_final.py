@@ -756,3 +756,79 @@ async def test_a_denied_crown_hold_leaves_the_boss(monkeypatch):
     assert await _step(config) is True
     assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] == C
     assert "crown withheld after human review" in world.verdict["verdict_text"]
+
+
+# --- The operator path past the final's budget (final_operator.py) -------------------------------------------------------
+
+
+async def test_an_operator_concludes_a_final_stuck_in_its_gates_from_what_it_holds(monkeypatch):
+    """The finalists trained and were evaluated, the crown never finished: conclude records the verdict now (the boss
+    holds, the crown was not decided) and pays the places."""
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A], B: world.vectors[B]}
+    world.candidates = {h: {"hotkey": h, "repo": "r", "gates_passed": None, "gates": None} for h in (A, B)}
+    state = await final.final_state(TID, [A, B], config.psql_db)
+    assert state["evaluated"] == [A, B] and state["verdict"] is None
+    text = await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] == C and text
+    assert world.payouts == [(1, C, FIRST), (2, A, SECOND)]
+    with pytest.raises(final.FinalOperatorError, match="already recorded"):
+        await final.conclude_final_by_operator(TID, [A, B], config)
+
+
+async def test_an_operator_conclusion_in_week_one_crowns_the_evaluated_challenger(monkeypatch):
+    world = World(None)
+    config = world.install(monkeypatch)
+    world.evals = {B: world.vectors[B]}  # A never got evaluated
+    world.candidates = {B: {"hotkey": B, "repo": "r", "gates_passed": None, "gates": None}}
+    await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict["winner_hotkey"] == B and world.verdict["week_one"]
+    assert world.payouts == [(1, B, FIRST), (2, A, SECOND)]
+
+
+async def test_an_operator_cannot_conclude_without_an_evaluated_finalist_or_over_a_pending_hold(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    with pytest.raises(final.FinalOperatorError, match="use fail"):
+        await final.conclude_final_by_operator(TID, [A, B], config)
+    world.evals = {A: world.vectors[A]}
+    world.candidates = {A: {"hotkey": A, "repo": "r", "gates_passed": False, "gates": {"crown_hold": {"status": "pending"}}}}
+    with pytest.raises(final.FinalOperatorError, match="crown_hold"):
+        await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict is None
+
+
+@pytest.mark.parametrize("previous", [PREVIOUS, None], ids=["week-2", "week-1"])
+async def test_an_operator_fails_a_final_with_no_winner_and_no_payout(monkeypatch, previous):
+    world = World(previous)
+    config = world.install(monkeypatch)
+    text = await final.fail_final_by_operator(TID, "the trainers are gone", config)
+    assert world.verdict["winner_hotkey"] is None and world.payouts == []
+    assert world.verdict["champion_hotkey"] == (C if previous else None) and "the trainers are gone" in text
+
+
+async def test_the_operator_cli_concludes_and_completes_the_tournament(monkeypatch):
+    from ops.tools.side_tournament import final_operator
+
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A]}
+    world.candidates = {A: {"hotkey": A, "repo": "r", "gates_passed": None, "gates": None}}
+    statuses = []
+
+    async def round_result(tid, n, db):
+        assert n == 2
+        return {"advanced_hotkeys": [A, B]}
+
+    async def update_status(tid, status, db):
+        statuses.append((tid, status))
+
+    monkeypatch.setattr(final.side_sql, "get_side_round_result", round_result)
+    monkeypatch.setattr(final.tournament_sql, "update_tournament_status", update_status)
+    shown = json.loads(await final_operator.run("show", TID, "", config.psql_db))
+    assert shown["finalists"] == [A, B] and shown["evaluated"] == [A]
+    out = await final_operator.run("conclude", TID, "", config.psql_db)
+    assert "completed" in out and statuses == [(TID, "completed")] and world.verdict
+    with pytest.raises(SystemExit, match="already recorded"):
+        await final_operator.run("fail", TID, "x", config.psql_db)

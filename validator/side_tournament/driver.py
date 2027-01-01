@@ -43,8 +43,9 @@ Stages, in order (what in the database says the stage is done; the returned name
                (_publish_round: winner, advancers = the reviewed field).        done: side_round_results.published_at
   r2           the same for round 1's reviewed field (2 x H100, 2 h), cut to the top 2 (already reviewed: nobody new).
   final        final.run_final_step each cycle with round 2's two advancers, from round 2's published start for the next
-               round, until it returns True; then the tournament completes. SIDE_FINAL_STAGE_HOURS after round 2 was
-               published it is no longer called: the tournament needs an operator.
+               round, until it returns True; then the tournament completes. final_stage_hours() after round 2 was
+               published it is no longer called: an operator concludes or fails the final
+               (ops/tools/side_tournament/final_operator.py); a verdict it records completes the tournament.
 Round tasks go through the normal task evaluation of the lifecycle (their per-question losses are what collect_round_evals
 reads), so lifecycle is deliberately not told to skip them.
 
@@ -135,7 +136,15 @@ SIDE_REVIEW_HOLD_HOURS = review.Q7_REVIEW_HOLD_HOURS
 SIDE_ANSWERS_FILE_BUDGET_SECONDS = float(os.getenv("SIDE_ANSWERS_FILE_BUDGET_SECONDS", "5400"))
 # Stage files cleaned and graded (or scanned) at once: a slow file does not hold up the others.
 SIDE_PREP_CONCURRENCY = max(1, int(os.getenv("SIDE_PREP_CONCURRENCY", "4")))
-SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R2
+# The final's time budget after round 2 is published (final_stage_hours): past it run_final_step is no longer called and an
+# operator concludes or fails the final (ops/tools/side_tournament/final_operator.py). It is the sum of the final's own
+# steps in their worst case, with a margin; env SIDE_FINAL_STAGE_HOURS overrides it. Bot estimates of the steps that have
+# no timeout of their own (to be replaced by measured times):
+SIDE_FINAL_STAGE_HOURS_ENV = "SIDE_FINAL_STAGE_HOURS"
+SIDE_FINAL_EVAL_HOURS = 2.0  # the sharded code eval of the finalists on the final split
+SIDE_FINAL_GATE_HOURS = 3.0  # the regression checks (held-out IF and maths) against the start model
+SIDE_FINAL_VERIFY_HOURS = 1.0  # the Runpod re-run of the crown benchmarks' slice (lium.slice_agrees)
+SIDE_FINAL_BUDGET_MARGIN = 1.25
 # Whether an undecided cut may also use the stage pool's final split once the spare split is used up
 # (extensions.reserve_ids). In the cascade only the code stage has a final split, and it has no cut: off.
 SIDE_FINAL_SPLIT_FOR_EXTENSIONS = False
@@ -1086,10 +1095,15 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
     start = await side_sql.start_side_round(
         tid, FINAL_STAGE.round_number, FINAL_STAGE.stage.value, start_repo, db, start_model_revision=start_revision
     )
-    if now > _utc(last["published_at"]) + timedelta(hours=SIDE_FINAL_STAGE_HOURS) and not await _crown_held(tid, db):
-        # run_final_step retries failed training, evals and gates for ever: past the deadline an operator takes over.
+    if await side_sql.get_side_final_verdict(tid, db) is not None:  # recorded by the final or by an operator
+        await tournament_sql.update_tournament_status(tid, TournamentStatus.COMPLETED.value, db)
+        return "completed"
+    budget = final_stage_hours()
+    if now > _utc(last["published_at"]) + timedelta(hours=budget) and not await _crown_held(tid, db):
+        # run_final_step retries failed training, evals and gates for ever: past the budget an operator takes over.
         message = (
-            f"Side tournament {tid}: the final has not finished {SIDE_FINAL_STAGE_HOURS} h after round {n}; it needs an operator"
+            f"Side tournament {tid}: the final has not finished {budget} h after round {n}; it needs an operator: "
+            f"python -m ops.tools.side_tournament.final_operator show|conclude|fail {tid}"
         )
         logger.error(message)
         if tid not in _OPERATOR_ALERTED and run.config.discord_url:
@@ -1106,9 +1120,42 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
     return "final"
 
 
+def tb2_hours() -> float:
+    """The TB2 crown run of one model on its box, worst case: setup, serving, then every trial's waves at the agent cap."""
+    import math
+
+    from ops.tools.benchmarks import constants as bcst
+    from ops.tools.benchmarks import tb2_box
+    from validator.side_tournament import lium
+
+    concurrency = bcst.TB2_TASKS_PER_GPU * lium.LIUM_GPU_COUNT
+    waves = math.ceil(bcst.TB2_TASKS * bcst.TB2_RUNS_PER_TASK / concurrency)
+    trials = waves * (bcst.TB2_AGENT_TIMEOUT_S + tb2_box.TRIAL_OVERHEAD_S) + 1800.0
+    return (tb2_box.SETUP_TIMEOUT_S + tb2_box.SERVE_TIMEOUT_S + trials) / 3600
+
+
+def final_stage_hours(environ: dict[str, str] | None = None) -> float:
+    """The final's time budget in hours (SIDE_FINAL_STAGE_HOURS when set): the finalists' training one after the other
+    (FINAL_FIELD x SIDE_FINAL_HOURS), the code eval, the regression gates, every Lium attempt of the crown benchmarks to
+    its timeout, the Runpod slice and TB2 when it runs, times SIDE_FINAL_BUDGET_MARGIN."""
+    environ = os.environ if environ is None else environ
+    override = (environ.get(SIDE_FINAL_STAGE_HOURS_ENV) or "").strip()
+    if override:
+        return float(override)
+    from ops.tools.benchmarks import constants as bcst
+    from validator.side_tournament import lium
+    from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
+
+    training = stages.FINAL_FIELD * SIDE_FINAL_HOURS
+    crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_TIMEOUT_S / 3600 + SIDE_FINAL_VERIFY_HOURS
+    tb2 = tb2_hours() if bcst.GATE_TB2_ENABLED else 0.0
+    steps = training + SIDE_FINAL_EVAL_HOURS + SIDE_FINAL_GATE_HOURS + crown + tb2
+    return round(steps * SIDE_FINAL_BUDGET_MARGIN, 2)
+
+
 async def _crown_held(tournament_id: str, db) -> bool:
     """The final's crown is held for human review (final.crown_hold_status): the final waits on the operator's decision
-    past SIDE_FINAL_STAGE_HOURS, then concludes."""
+    past its budget (final_stage_hours), then concludes."""
     try:
         return await _final_module().crown_hold_status(tournament_id, db) is not None
     except Exception as e:  # noqa: BLE001 - unreadable: the operator alert stands
