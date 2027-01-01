@@ -4,6 +4,7 @@ The database, the hub and the eval pods are fakes: side_sql is an in-memory stor
 run_sharded_grpo_eval scores each record from a per-model table. The item pools are small fixtures (no download).
 """
 
+import dataclasses
 import json
 from types import SimpleNamespace
 
@@ -20,6 +21,23 @@ from validator.side_tournament import stages
 from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.if_checks import if_constraints_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
+
+
+# The gate machinery tests gate R1 and R2 on several benchmarks (the prod lists are shorter: R1 none, R2 ifeval).
+MACHINERY_GATES = {
+    stages.Stage.IF: ("maths", "lcb", "mmlu_pro"),
+    stages.Stage.MATHS: ("ifeval", "lcb", "mmlu_pro"),
+}
+
+
+@pytest.fixture(autouse=True)
+def _machinery_gates(request, monkeypatch):
+    if request.node.get_closest_marker("prod_gates"):
+        return
+    patched = dict(stages.STAGES)
+    for stage, names in MACHINERY_GATES.items():
+        patched[stage] = dataclasses.replace(patched[stage], gate_benchmarks=names)
+    monkeypatch.setattr(stages, "STAGES", patched)
 
 
 TID = "tourn-gates"
@@ -144,11 +162,22 @@ async def _until_done(store, round_number, start, candidate, calls=6):
 # ---- gate sets
 
 
-def test_round_benchmarks_are_the_bot_defaults():
-    assert gates.round_benchmarks(1) == ("maths", "lcb", "mmlu_pro")  # R1 (IF): never ifeval, the trained skill
-    assert gates.round_benchmarks(2) == ("ifeval", "lcb", "mmlu_pro")
+@pytest.mark.prod_gates
+def test_round_benchmarks_are_the_agreed_lists():
+    assert gates.round_benchmarks(1) == ()  # WanderingWeights, 2027-01-01: R1 runs no gates
+    assert gates.round_benchmarks(2) == ("ifeval",)  # R2: only the R1 skill
     assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro")
     assert bcst.GATE_TB2_ENABLED is False
+
+
+@pytest.mark.prod_gates
+async def test_an_ungated_round_passes_without_any_eval(monkeypatch):
+    async def no_run(*args, **kwargs):
+        raise AssertionError("an ungated round must not launch gate evals")
+
+    monkeypatch.setattr(gates, "run_round_gates", no_run)
+    outcome = await gates.driver_round_gates(TID, 1, BASE, "hk", X, SimpleNamespace())
+    assert outcome.passed is True and outcome.ran is False
 
 
 def test_tb2_joins_the_final_only_when_enabled(monkeypatch):

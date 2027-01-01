@@ -81,7 +81,7 @@ class StageSpec:
     dataset_source: str  # "affine_build": the pinned content-service build; "stage_manifest": a frozen stage file set
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
-    # bot default (C7, 2027-01-01): the other stages' benchmarks and MMLU-Pro, never the stage's own skill (gates.py)
+    # Gates: the final's list, R2 the R1 skill (WanderingWeights, 2027-01-01: R1 none, R2 only IF). Never the stage's own skill.
     gate_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
@@ -109,7 +109,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=4,
-        gate_benchmarks=("maths", "lcb", "mmlu_pro"),  # bot default: MMLU-Pro is the general check; not ifeval
+        gate_benchmarks=(),  # WanderingWeights, 2027-01-01: no R1 gates for now; add one if regressions show up
         # The IF set built by build_if_dataset.py (58,091 questions), in side/datasets/if/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="a921de6032b001f6223ed5dfdc44d40f1ab722087fa385453c069177f7e53b87",
@@ -125,7 +125,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="affine_build",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
         keep_after=1,
-        gate_benchmarks=("ifeval", "lcb", "mmlu_pro"),  # bot default
+        gate_benchmarks=("ifeval",),  # WanderingWeights, 2027-01-01: R2 is gated on the R1 (IF) skill only
     ),
     Stage.CODE: StageSpec(
         stage=Stage.CODE,

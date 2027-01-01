@@ -584,6 +584,8 @@ async def driver_round_gates(
     """driver.ROUND_GATES: run_round_gates, then no_regression_rule (DP4). None while the gates are still running."""
     from validator.side_tournament.driver import GateOutcome  # the driver imports this module
 
+    if not round_benchmarks(round_number):  # an ungated round: no pods, the candidate is not stopped
+        return GateOutcome(passed=True, gates={"status": "none", "note": "round has no gates"}, ran=False)
     run = await run_round_gates(tournament_id, round_number, start_model_repo, candidate_repo, config)
     if run is None:
         return None
