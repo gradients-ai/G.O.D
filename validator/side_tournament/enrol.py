@@ -29,6 +29,7 @@ from validator.tournament import constants as t_cst
 from validator.tournament.github_validation import deduplicate_by_coldkey
 from validator.tournament.github_validation import deduplicate_by_github_account
 from validator.tournament.github_validation import deduplicate_by_ip_address
+from validator.tournament.github_validation import parse_github_owner_repo
 from validator.tournament.github_validation import validate_github_tokens
 from validator.tournament.github_validation import validate_repo_license
 from validator.tournament.github_validation import validate_repo_obfuscation
@@ -94,7 +95,8 @@ async def enrol_side_tournament(
     accepting = now < deadline
 
     committed = {s["hotkey"]: s for s in await side_sql.get_side_submissions(tournament_id, psql_db)}
-    nodes = [n for n in await get_all_nodes(psql_db) if accepting or n.hotkey in committed]
+    all_nodes = await get_all_nodes(psql_db)
+    nodes = [n for n in all_nodes if accepting or n.hotkey in committed]
     responding = await _fetch_responding_nodes(nodes, config)
     await validate_github_tokens(responding)
 
@@ -111,6 +113,10 @@ async def enrol_side_tournament(
                 continue  # the deadline has passed: no new entrant
             new_nodes.append(responding_node)
 
+    # One entry per coldkey, IP and GitHub account over the whole enrolment window: a new responder that shares one with an
+    # entrant committed in an earlier pass is excluded, then the new responders of this pass are deduplicated among
+    # themselves (the main tournaments' rules).
+    new_nodes = _exclude_duplicates_of_committed(tournament_id, new_nodes, committed, all_nodes, report)
     new_nodes = deduplicate_by_coldkey(deduplicate_by_github_account(deduplicate_by_ip_address(new_nodes)))
 
     for responding_node in new_nodes:
@@ -144,6 +150,48 @@ async def enrol_side_tournament(
                 )
                 report.committed.append(hotkey)
     return report
+
+
+def _github_account(repo: str | None) -> str | None:
+    parsed = parse_github_owner_repo(repo or "")
+    return parsed.owner.lower() if parsed else None
+
+
+def _exclude_duplicates_of_committed(
+    tournament_id: str, new_nodes: list[RespondingNode], committed: dict[str, dict], all_nodes: list, report: EnrolReport
+) -> list[RespondingNode]:
+    """The new responders that share no coldkey, IP or GitHub account with an already committed entrant (its node as the
+    metagraph has it now, and the repo it committed). The others are excluded with the reason."""
+    if not committed:
+        return new_nodes
+    by_hotkey = {node.hotkey: node for node in all_nodes}
+    taken: dict[str, dict[str, str]] = {"coldkey": {}, "IP address": {}, "GitHub account": {}}
+    for hotkey, submission in committed.items():
+        node = by_hotkey.get(hotkey)
+        if node is not None:
+            if getattr(node, "coldkey", None):
+                taken["coldkey"].setdefault(node.coldkey, hotkey)
+            if getattr(node, "ip", None):
+                taken["IP address"].setdefault(node.ip, hotkey)
+        account = _github_account(submission.get("repo"))
+        if account:
+            taken["GitHub account"].setdefault(account, hotkey)
+    kept = []
+    for responding_node in new_nodes:
+        node = responding_node.node
+        values = {
+            "coldkey": getattr(node, "coldkey", None),
+            "IP address": getattr(node, "ip", None),
+            "GitHub account": _github_account(responding_node.training_repo_response.github_repo),
+        }
+        clash = next(((kind, taken[kind][value]) for kind, value in values.items() if value and value in taken[kind]), None)
+        if clash is None:
+            kept.append(responding_node)
+            continue
+        reason = f"duplicate {clash[0]} of the entrant {clash[1]} committed earlier: one entry per coldkey, IP and GitHub account"
+        logger.warning(f"Excluding {node.hotkey} from {tournament_id}: {reason}")
+        report.excluded[node.hotkey] = reason
+    return kept
 
 
 def _recheck_existing(tournament_id: str, hotkey: str, existing: dict, response, report: EnrolReport) -> None:

@@ -122,3 +122,39 @@ async def test_wrong_tournament_type(env, monkeypatch):
     report = await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE)
     assert report.committed == []
     env.insert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shared, second",
+    [
+        ("coldkey", SimpleNamespace(hotkey="hk2", ip="ip-hk2", coldkey="ck-hk1")),
+        ("IP address", SimpleNamespace(hotkey="hk2", ip="ip-hk1", coldkey="ck-hk2")),
+        ("GitHub account", SimpleNamespace(hotkey="hk2", ip="ip-hk2", coldkey="ck-hk2")),
+    ],
+)
+async def test_a_second_hotkey_on_a_later_pass_is_excluded_when_it_shares_an_entrants_identity(env, monkeypatch, shared, second):
+    """Pass 1 commits hk1. Pass 2 (hours later, the window is 72 h) has hk2 of the same coldkey, IP or GitHub account:
+    it is excluded, not committed, whatever the other checks say."""
+    env.responding = [_resp("hk1")]
+    first = await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE - timedelta(hours=48))
+    assert first.committed == ["hk1"]
+    env.committed = [{"hotkey": "hk1", "repo": "https://github.com/hk1/repo", "commit_hash": C1}]
+    monkeypatch.setattr(enrol, "get_all_nodes", AsyncMock(return_value=[_node("hk1"), second]))
+    repo = "https://github.com/HK1/another-repo" if shared == "GitHub account" else None
+    env.responding = [
+        _resp("hk1"),
+        RespondingNode(node=second, training_repo_response=_resp("hk2", repo=repo).training_repo_response),
+    ]
+    report = await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE)
+    assert report.committed == [] and report.unchanged == ["hk1"]
+    assert f"duplicate {shared} of the entrant hk1" in report.excluded["hk2"]
+    assert env.insert.await_count == 1  # hk1 only, from pass 1
+
+
+@pytest.mark.asyncio
+async def test_a_distinct_second_entrant_on_a_later_pass_is_committed(env):
+    env.committed = [{"hotkey": "hk1", "repo": "https://github.com/hk1/repo", "commit_hash": C1}]
+    env.responding = [_resp("hk1"), _resp("hk2")]
+    report = await enrol.enrol_side_tournament("t1", None, None, DEADLINE, now=BEFORE)
+    assert report.committed == ["hk2"] and not report.excluded
