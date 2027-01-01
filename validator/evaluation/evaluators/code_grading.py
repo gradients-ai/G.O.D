@@ -5,18 +5,23 @@ reads a code_grading.CodeGradingJob as JSON on stdin and writes a code_grading.C
 logs, and anything a reward function prints, go to stderr.
 
 The job's rows, expected outputs included, stay in this process's memory and its grading workers': they are never
-written, nor put in an argument or the environment. Programs run as nobody (code_tests) in a temporary directory that
-holds only the program, so they cannot read this process's memory, stdin or files. Before grading it checks it can
-drop to nobody and sets SIDE_CODE_REQUIRE_ISOLATION=1, so the reward refuses to grade unless the programs have no
-network (the container's own). Then as the pod would: the reward functions' self-test on the full rows, grading in
-workers bounded by the job's grading_timeout_seconds, and grpo_absolute.score_generation. Every failure is an
-evaluation_error, never a score; the container exits 0 whenever it wrote its output.
+written, nor put in an argument or the environment. Programs run as uids of their own (code_tests: one per running
+program, from UID_BASE) in work directories no other program can find, so they cannot read this process's memory,
+stdin or files, nor each other's. Before grading it checks it can drop a child to the pool's first uid, closes the
+container's shared writable directories (/tmp, /var/tmp, /dev/shm: mode 755, when world-writable and root's), and sets
+SIDE_CODE_REQUIRE_ISOLATION=1, so the reward refuses to grade unless the programs have no network (the container's own),
+can write nowhere but their work dirs and can create no IPC object. Then as the pod would: the reward functions'
+self-test on the full rows, grading in workers bounded by the job's grading_timeout_seconds, and
+grpo_absolute.score_generation. Every failure is an evaluation_error, never a score; the container exits 0 whenever it
+wrote its output.
 """
 
 import logging
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 
 from core.logging import get_logger
 from validator.evaluation.code_grading import CodeGenerationError
@@ -31,26 +36,52 @@ from validator.evaluation.grpo_rewards import grade_in_workers
 from validator.evaluation.grpo_scoring import GrpoEvalSuccess
 from validator.tasks.rewards.code_tests import PARALLEL_ENV as CODE_PARALLEL_ENV
 from validator.tasks.rewards.code_tests import REQUIRE_ISOLATION_ENV as CODE_REQUIRE_ISOLATION_ENV
+from validator.tasks.rewards.code_tests import UID_BASE as CODE_UID_BASE
 
 
 logger = get_logger(__name__)
 
-NOBODY = 65534
-_DROP_CHECK = f"import os\nos.setgroups([]);os.setgid({NOBODY});os.setuid({NOBODY})\nprint(os.geteuid(),os.getegid())\n"
+PROGRAM_UID = CODE_UID_BASE
+_DROP_CHECK = f"import os\nos.setgroups([]);os.setgid({PROGRAM_UID});os.setuid({PROGRAM_UID})\nprint(os.geteuid(),os.getegid())\n"
+# Directories every user may write in a container, closed to the programs before grading. Only in a container: on a
+# host they are shared with everything else, and the reward's isolation check then refuses to grade.
+SHARED_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
 
 
 class GraderPreflightFailed(RuntimeError):
-    """This container cannot grade safely: not root, or it cannot drop a program to nobody."""
+    """This container cannot grade safely: not root, or it cannot drop a program to a uid of its own."""
+
+
+def close_shared_dirs(paths: tuple[str, ...] = SHARED_DIRS, in_container: bool | None = None) -> list[str]:
+    """Make each world-writable directory of root's in paths (and the temp dir) mode 755; the ones changed. Read-only
+    or missing ones are left. Nothing outside a container."""
+    if in_container is None:
+        in_container = os.path.exists("/.dockerenv")
+    if not in_container:
+        return []
+    changed = []
+    for path in dict.fromkeys([*paths, tempfile.gettempdir()]):
+        try:
+            info = os.lstat(path)
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_mode & 0o002:
+                os.chmod(path, 0o755)
+                changed.append(path)
+        except OSError:
+            pass
+    return changed
 
 
 def preflight() -> None:
-    """GraderPreflightFailed unless this process is root and a child can drop to nobody, so code_tests runs every
-    program as nobody (a program running as the grader could read its memory)."""
+    """GraderPreflightFailed unless this process is root and a child can drop to a program uid, so code_tests runs every
+    program as a uid of its own (a program running as the grader could read its memory); then close_shared_dirs."""
     if os.geteuid() != 0:
-        raise GraderPreflightFailed(f"the grader runs as uid {os.geteuid()}, not root: programs could not drop to nobody")
+        raise GraderPreflightFailed(f"the grader runs as uid {os.geteuid()}, not root: programs could not drop to their uids")
     check = subprocess.run([sys.executable, "-I", "-c", _DROP_CHECK], capture_output=True, text=True, timeout=60, env={})
-    if check.returncode != 0 or check.stdout.split() != [str(NOBODY), str(NOBODY)]:
-        raise GraderPreflightFailed(f"a child cannot drop to nobody here: {check.stderr.strip()[-300:]}")
+    if check.returncode != 0 or check.stdout.split() != [str(PROGRAM_UID), str(PROGRAM_UID)]:
+        raise GraderPreflightFailed(f"a child cannot drop to uid {PROGRAM_UID} here: {check.stderr.strip()[-300:]}")
+    closed = close_shared_dirs()
+    if closed:
+        logger.info(f"Closed shared directories to the programs: {closed}")
 
 
 def grade_job(job: CodeGradingJob) -> CodeGradingOutput:

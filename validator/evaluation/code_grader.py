@@ -71,6 +71,11 @@ class CodeGradingRunner(Protocol):
     async def grade(self, job: CodeGradingJob) -> CodeGradingOutput: ...
 
 
+def default_memory(cpus: int) -> str:
+    """The grading container's memory limit when SIDE_CODE_GRADER_MEMORY is unset (constants.py, CODE_GRADER_MEMORY_*)."""
+    return f"{vcst.CODE_GRADER_MEMORY_BASE_GB + vcst.CODE_GRADER_MEMORY_PER_CPU_GB * cpus}g"
+
+
 # Containers this process runs at once on the grader host, per event loop (each takes the host's CPUs it was given).
 _SLOTS: dict[int, asyncio.Semaphore] = {}
 
@@ -85,8 +90,10 @@ def _slots(concurrency: int) -> asyncio.Semaphore:
 @dataclass
 class DockerNetworkNoneRunner:
     """Grades in `docker run --network none` on docker_host (None: the local daemon): root in the container (so code_tests
-    drops every program to nobody), every capability dropped but the three that drop and kill needs, no new privileges,
-    an init to reap orphans, a pid limit, cpus CPUs and an optional memory limit."""
+    runs every program as a uid of its own), every capability dropped but the three that drop and kill need, no new
+    privileges, an init to reap orphans, a pid limit, cpus CPUs, a memory limit (memory, or one from the CPUs), a
+    read-only root filesystem with a sized tmpfs /tmp, an open-file limit and System V IPC off (constants.py,
+    CODE_GRADER_*)."""
 
     cpus: int
     image: str = docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE
@@ -98,9 +105,9 @@ class DockerNetworkNoneRunner:
     # Extra environment of the docker CLI (tests); DOCKER_HOST comes from docker_host.
     cli_env: dict[str, str] = field(default_factory=dict)
 
-    def run_command(self, name: str) -> list[str]:
-        command = [
-            self.docker_binary, "run", "--rm", "-i", "--name", name,
+    def container_flags(self) -> list[str]:
+        """The `docker run` flags of a grading container (the red team runs its programs under the same ones)."""
+        flags = [
             "--network", "none",
             "--user", "0:0",
             "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
@@ -108,11 +115,18 @@ class DockerNetworkNoneRunner:
             "--init",
             "--pids-limit", str(vcst.CODE_GRADER_PIDS_LIMIT),
             "--cpus", str(self.cpus),
-            "--env", f"{CODE_REQUIRE_ISOLATION_ENV}=1",
+            "--memory", self.memory or default_memory(self.cpus),
+            "--read-only",
+            "--tmpfs", vcst.CODE_GRADER_TMPFS,
+            "--ulimit", f"nofile={vcst.CODE_GRADER_NOFILE}:{vcst.CODE_GRADER_NOFILE}",
+            "--ipc", "private",
         ]  # fmt: skip
-        if self.memory:
-            command += ["--memory", self.memory]
-        return [*command, self.image, *GRADER_COMMAND]
+        for sysctl in vcst.CODE_GRADER_SYSCTLS:
+            flags += ["--sysctl", sysctl]
+        return [*flags, "--env", f"{CODE_REQUIRE_ISOLATION_ENV}=1"]
+
+    def run_command(self, name: str) -> list[str]:
+        return [self.docker_binary, "run", "--rm", "-i", "--name", name, *self.container_flags(), self.image, *GRADER_COMMAND]
 
     def _env(self) -> dict[str, str]:
         env = {**os.environ, **self.cli_env}

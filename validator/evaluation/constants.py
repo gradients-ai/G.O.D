@@ -101,7 +101,8 @@ CODE_GRADING_START_SLACK_SECONDS = 1800
 # evaluation error before any pod starts. SIDE_CODE_GRADER_DOCKER_HOST is the docker daemon to run on (DOCKER_HOST syntax,
 # e.g. ssh://grader@10.0.0.5; unset: the local daemon), SIDE_CODE_GRADER_CPUS the CPUs each grading container gets,
 # SIDE_CODE_GRADER_IMAGE its image (default: the GRPO evaluator image), SIDE_CODE_GRADER_MEMORY its memory limit (docker
-# syntax, optional) and SIDE_CODE_GRADER_CONCURRENCY how many containers this validator runs there at once (default 1).
+# syntax; default from its CPUs, see CODE_GRADER_MEMORY_BASE_GB) and SIDE_CODE_GRADER_CONCURRENCY how many containers
+# this validator runs there at once (default 1).
 CODE_GRADER_BACKEND_ENV = "SIDE_CODE_GRADER_BACKEND"
 CODE_GRADER_DOCKER_HOST_ENV = "SIDE_CODE_GRADER_DOCKER_HOST"
 CODE_GRADER_CPUS_ENV = "SIDE_CODE_GRADER_CPUS"
@@ -111,6 +112,19 @@ CODE_GRADER_CONCURRENCY_ENV = "SIDE_CODE_GRADER_CONCURRENCY"
 CODE_GRADER_DOCKER_BACKEND = "docker"
 # Most processes in one grading container (docker --pids-limit): the workers, their programs and the programs' children.
 CODE_GRADER_PIDS_LIMIT = 8192
+# The grading container's other bounds, so no program can fill the grader host: a read-only root filesystem; /tmp, where
+# the programs' work dirs are, a tmpfs of CODE_GRADER_TMPFS_SIZE that programs cannot write outside their own dirs
+# (mode 755, the preflight closes /dev/shm too); open files per process; System V IPC off (no segment, queue or semaphore
+# set can be made, so none can carry data between programs; POSIX queues are off through the programs' rlimit); and a
+# memory limit that is always set: SIDE_CODE_GRADER_MEMORY, or CODE_GRADER_MEMORY_BASE_GB + CODE_GRADER_MEMORY_PER_CPU_GB
+# per CPU (the grader and its workers, the tmpfs, about one program of up to 1 GB per CPU). Programs' OOM score is 1000,
+# so at the limit the kernel kills a program, not the grader.
+CODE_GRADER_TMPFS_SIZE = "1g"
+CODE_GRADER_TMPFS = f"/tmp:rw,nosuid,nodev,noexec,size={CODE_GRADER_TMPFS_SIZE},mode=755"
+CODE_GRADER_NOFILE = 4096
+CODE_GRADER_SYSCTLS = ("kernel.shmmni=0", "kernel.msgmni=0", "kernel.sem=250 32000 32 0")
+CODE_GRADER_MEMORY_BASE_GB = 8
+CODE_GRADER_MEMORY_PER_CPU_GB = 1
 # Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
 # to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
 # the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the
@@ -322,6 +336,7 @@ def __getattr__(name: str):
     if name == "HF_CONTAINER_ENV_IMAGE":
         return hf_container_env(enable_hf_transfer=False)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Eval-deployment reconciler: a live Basilica deployment with no backing eval row, or an
 # active eval row whose deployment is gone, must be older/staler than this grace window

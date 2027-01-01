@@ -161,8 +161,9 @@ class TestLimits:
         monkeypatch.setenv(code_tests.PARALLEL_ENV, "4")
         sleeper = block("import time\ntime.sleep(1)\nprint(int(input()) * 2)")
         start = time.monotonic()
-        tests = [DOUBLE_TESTS[0]]
-        assert code_tests_reward([sleeper] * 4, extra_data=[row(tests)]) == [1.0] * 4
+        # Four rows: the samples of one row never run at the same time (test_code_tests_exploits.py, group 1).
+        rows = [row([dict(input=f"{i}", output=f"{2 * i}")]) for i in range(4)]
+        assert code_tests_reward([sleeper] * 4, extra_data=rows) == [1.0] * 4
         assert time.monotonic() - start < 3.5
 
     @needs_namespaces
@@ -178,10 +179,11 @@ class TestLimits:
 
 
 class TestWhatTheProgramSees:
-    def test_the_environment_is_empty_and_the_work_dir_holds_only_the_program(self, monkeypatch):
+    def test_the_environment_is_empty_and_the_work_dir_is_empty(self, monkeypatch):
+        # The source reaches the program on a pipe: no file holds it.
         monkeypatch.setenv("HF_TOKEN", "hf_secret_token")
-        probe = "import os\nprint(sorted(os.environ))\nprint(sorted(os.listdir('.')))"
-        expected = "['MKL_NUM_THREADS', 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS']\n['solution.py']"
+        probe = "import os\nprint(sorted(os.environ))\nprint(sorted(os.listdir('.')), __name__, __file__)"
+        expected = "['MKL_NUM_THREADS', 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS']\n[] __main__ solution.py"
         assert score(probe, [dict(input="", output=expected)]) == 1.0
 
     def test_numpy_imports_within_the_limits_where_installed(self):
@@ -333,6 +335,7 @@ class TestAsATaskFunction:
         source = inspect.getsource(code_tests_reward)
         assert f"test_timeout_s = {code_tests.TEST_TIMEOUT_S} if" in source
         assert f"sample_budget_s = {code_tests.SAMPLE_BUDGET_S}" in source
+        assert f"uid_base = {code_tests.UID_BASE}" in source and f"uid_pool = {code_tests.UID_POOL}" in source
         assert f'require_isolation_env = "{code_tests.REQUIRE_ISOLATION_ENV}"' in source
         assert f'parallel_env = "{code_tests.PARALLEL_ENV}"' in source
 
