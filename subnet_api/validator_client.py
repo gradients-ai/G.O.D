@@ -80,7 +80,10 @@ class ValidatorClient:
         If-None-Match is passed on, so a client with a current copy gets a 304."""
         headers = {"If-None-Match": if_none_match} if if_none_match else None
         request = self.http.build_request(
-            "GET", path, params={k: str(v) for k, v in (params or {}).items() if v is not None}, headers=headers,
+            "GET",
+            path,
+            params={k: str(v) for k, v in (params or {}).items() if v is not None},
+            headers=headers,
             timeout=timeout or self.timeout,
         )
         try:
