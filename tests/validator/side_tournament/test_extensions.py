@@ -17,11 +17,10 @@ TID = "tourn-x"
 
 
 def _pool(spare=1500, final=2000, stage="if", split="r1", prefix=""):
-    build = 7 if stage == "maths" else None
-    rows = [dict(question_id=f"{prefix}{split}-{i:04d}", split=split, build_id=build, stage=stage) for i in range(500)]
-    rows += [dict(question_id=f"{prefix}s-{i:04d}", split="spare", build_id=build, stage=stage) for i in reversed(range(spare))]
-    rows += [dict(question_id=f"{prefix}f-{i:04d}", split="final", build_id=build, stage=stage) for i in range(final)]
-    return rows
+    rows = [dict(question_id=f"{prefix}{split}-{i:04d}", split=split) for i in range(500)]
+    rows += [dict(question_id=f"{prefix}s-{i:04d}", split="spare") for i in reversed(range(spare))]
+    rows += [dict(question_id=f"{prefix}f-{i:04d}", split="final") for i in range(final)]
+    return [dict(row, build_id=None, stage=stage, source_ref=f"side-{stage}:v1") for row in rows]
 
 
 def _cascade_pool(spare=1500):

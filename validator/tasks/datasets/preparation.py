@@ -965,14 +965,14 @@ async def prepare_text_task(
         # A side tournament round task tests on its round's pool questions: no prep until the round is registered.
         side_round = await _side_round_pool(task, psql_db)
         side_stage = pool_stage(*side_round) if side_round is not None else None
-        # An IF or code round task's files are its stage's frozen set, fetched again at fresh urls with their hashes.
+        # A round task's files are its stage's frozen set, fetched again at fresh urls with their hashes.
         stage_files = await _side_stage_files(side_stage, side_round[1]) if side_stage is not None else None
         if stage_files is not None:
             task.training_data, task.test_data = stage_files.train_url, stage_files.test_url
         # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
         affine_data = (
             await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
-            if _is_given_rollout_split(task) and keypair is not None and psql_db is not None
+            if stage_files is None and _is_given_rollout_split(task) and keypair is not None and psql_db is not None
             else None
         )
         if affine_data is not None:
@@ -1205,7 +1205,7 @@ def _is_side_round_task(task: AnyTextTypeRawTask | QuantRawTask) -> bool:
 
 
 async def _side_stage_files(stage: str, pool: list[dict]) -> StageFiles | None:
-    """An IF or code round task's stage files at fresh urls (None for maths: the Affine build). The pool must have been
+    """A round task's stage files at fresh urls (None for a stage without a frozen file set). The pool must have been
     drawn from this very file set (side_pool.source_ref), else the task would test on questions of another version."""
     if stages.spec(stage).dataset_source != "stage_manifest":
         return None

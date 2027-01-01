@@ -3,8 +3,8 @@
 The cascade (stages.py): round 1 IF, round 2 maths, the final (round 4) code. A round task is its stage's GRPO task with
 training_start_point OWN_PREVIOUS_ROUND:
 
-- maths: the Affine GRPO task (create_affine_grpo_task) on the pool's pinned build; IF and code: the stage task factory
-  (scheduler.create_side_stage_task on the stage's frozen file set; NotImplementedError while the set has no version);
+- every stage (IF, maths, code): the stage task factory (stage_task.create_side_stage_task on the stage's frozen file set,
+  which must be the one the pool was drawn from; NotImplementedError while the set has no version);
 - its test set is the round's pool split of its stage (r1, r2, final) and its train file drops every pool question of
   that stage (prep: round_test_set.side_round_split);
 - it has no model prep (lifecycle.tasks.task_needs_model_prep);
@@ -29,18 +29,15 @@ import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 from core.constants.credentials import RAYONLABS_HF_USERNAME
-from core.constants.environments import TrainingStartPoint
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.db.database import PSQLDB
-from validator.db.sql.affine_grpo import get_affine_grpo_task_build
 from validator.db.sql.nodes import get_node_by_hotkey
 from validator.side_tournament import stages
 from validator.side_tournament.round_test_set import round_split
 from validator.tasks.models import RawTask
 from validator.tasks.quant_input_repo import full_model_rejection
-from validator.tasks.synthetics.scheduler import create_affine_grpo_task
 from validator.tournament.constants import AFFINE_GRPO_MODEL_ID
 from validator.tournament.models import Group
 from validator.tournament.models import GroupRound
@@ -130,23 +127,13 @@ async def _ensure_group_row(round_id: str, hotkeys: list[str], psql_db: PSQLDB) 
     return group_id
 
 
-async def create_stage_task(
-    config: Config, stage: stages.Stage, hours: float, pinned_build_id: int | None, source_ref: str | None = None
-) -> RawTask:
-    """The stage's GRPO task (scheduler.create_side_stage_task): maths is the Affine GRPO task on the pinned build; IF and
-    code a task on the stage's frozen file set, which must be source_ref (the pool's) when given. Raises
-    NotImplementedError (stages.StageDatasetNotConfigured) while a stage's file set has no version, so the round holds with
-    a clear reason instead of playing the wrong task."""
-    if stage == stages.Stage.MATHS:
-        return await create_affine_grpo_task(
-            config,
-            hours_to_complete=hours,
-            training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
-            pinned_build_id=pinned_build_id,
-        )
-    from validator.tasks.synthetics import scheduler
+async def create_stage_task(config: Config, stage: stages.Stage, hours: float, source_ref: str | None = None) -> RawTask:
+    """The stage's GRPO task (stage_task.create_side_stage_task): a task on the stage's frozen file set, which must be
+    source_ref (the pool's) when given. Raises NotImplementedError (stages.StageDatasetNotConfigured) while a stage's file
+    set has no version, so the round holds with a clear reason instead of playing the wrong task."""
+    from validator.side_tournament import stage_task
 
-    return await scheduler.create_side_stage_task(config, stage, hours, source_ref=source_ref)
+    return await stage_task.create_side_stage_task(config, stage, hours, source_ref=source_ref)
 
 
 async def create_side_round_task(
@@ -163,12 +150,11 @@ async def create_side_round_task(
 
     The stage is the round's (stages.stage_of_round). start_model_repo is the model every player starts from (the relay);
     None or the task's own model means no per-player starting model. hours is read at call time: None is
-    SIDE_ROUND_HOURS, the final passes SIDE_FINAL_HOURS (which also puts it on 8xH100, gpu_requirements). A maths task's
-    build must be the one its pool was drawn from, else the task is deleted; an IF or code task's question set must
-    be the pool's (side_pool.source_ref), and a set not configured yet raises SideRoundError. answers_urls (hotkey ->
-    the player's cleaned answers file of the round's stage) is set on each player's node before the task is registered,
-    so no player trains without it; a player not in it trains on the plain train file (the boss, or a stage file that
-    was rejected)."""
+    SIDE_ROUND_HOURS, the final passes SIDE_FINAL_HOURS (which also puts it on 8xH100, gpu_requirements). The task's
+    question set must be the pool's (side_pool.source_ref), and a set not configured yet raises SideRoundError.
+    answers_urls (hotkey -> the player's cleaned answers file of the round's stage) is set on each player's node before
+    the task is registered, so no player trains without it; a player not in it trains on the plain train file (the boss,
+    or a stage file that was rejected)."""
     psql_db = config.psql_db
     if round_number not in SIDE_ROUND_NUMBERS:
         raise SideRoundError(f"Side tournaments play rounds {SIDE_ROUND_NUMBERS}, not {round_number}")
@@ -183,7 +169,6 @@ async def create_side_round_task(
     pool = await side_sql.get_side_pool(tournament_id, psql_db, split=split, stage=stage.value)
     if not pool:
         raise SideRoundError(f"{tournament_id} has no {split} questions drawn for stage {stage.value}")
-    pool_builds = {row.get("build_id") for row in pool}
     players_in = list(dict.fromkeys(hotkeys))
     if not players_in:
         raise SideRoundError(f"No player for side round {round_number} of {tournament_id}")
@@ -196,27 +181,16 @@ async def create_side_round_task(
         if rejection is not None:
             raise SideRoundError(f"Round {round_number}'s start model {starting_model} is not full weights: {rejection}")
 
-    pinned_build_id = None
-    if stage == stages.Stage.MATHS:
-        if len(pool_builds) != 1 or None in pool_builds:
-            raise SideRoundError(f"{tournament_id}'s maths pool comes from {len(pool_builds)} Affine builds, not one")
-        pinned_build_id = next(iter(pool_builds))
+    source_refs = {row.get("source_ref") for row in pool}
+    source_ref = next(iter(source_refs)) if len(source_refs) == 1 else None
+    if source_ref is None:
+        # A pool drawn before its stage had a frozen file set (e.g. a maths pool from a live Affine build) has no source_ref.
+        raise SideRoundError(f"{tournament_id}'s {stage.value} pool comes from {sorted(map(str, source_refs))}, not one set")
     try:
-        source_refs = {row.get("source_ref") for row in pool}
-        source_ref = next(iter(source_refs)) if stage != stages.Stage.MATHS and len(source_refs) == 1 else None
-        if stage != stages.Stage.MATHS and (len(source_refs) != 1 or source_ref is None):
-            raise SideRoundError(f"{tournament_id}'s {stage.value} pool comes from {sorted(map(str, source_refs))}, not one set")
-        task = await create_stage_task(config, stage, hours, pinned_build_id, source_ref)
+        task = await create_stage_task(config, stage, hours, source_ref)
     except (NotImplementedError, ValueError) as e:
         raise SideRoundError(str(e)) from e
     task_id = str(task.task_id)
-    if stage == stages.Stage.MATHS:
-        build = await get_affine_grpo_task_build(task.task_id, psql_db)
-        if build is None or {build.build_id} != pool_builds:
-            await task_sql.delete_task(task.task_id, psql_db)
-            raise SideRoundError(
-                f"The Affine build {build.build_id if build else None} is not the pool's ({sorted(pool_builds)}); task deleted"
-            )
 
     round_id = await _ensure_round_row(tournament_id, round_number, psql_db)
     players: dict[str, str | None] = {}

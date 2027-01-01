@@ -785,7 +785,7 @@ _AFFINE_GRPO_LOCKED_OUT_BUILDS_ALERTED: set[int] = set()
 _AFFINE_GRPO_HOLD_LAST_ALERTED: dict[tuple[int | None, str], datetime] = {}
 
 
-def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime, pinned: bool = False) -> float:
+def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime) -> float:
     """The build's check age in hours, or ValueError for a build too stale or too small to make a task from.
 
     The check age is from checked_at, the last time the content service confirmed the build as the newest possible. Its
@@ -795,8 +795,7 @@ def _check_affine_grpo_build(build: AffineGrpoBuild, now: datetime, pinned: bool
     """
     check_age = now - _as_utc(build.checked_at)
     check_age_hours = max(check_age.total_seconds(), 0.0) / 3600
-    # A pinned build is frozen on purpose (the side tournament's pool and rounds share it), so its age is never refused.
-    if not pinned and check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
+    if check_age > timedelta(days=synth_cst.AFFINE_GRPO_MAX_STALE_DAYS):
         raise ValueError(
             f"Affine GRPO build {build.build_id} was last checked {check_age_hours / 24:.1f} days ago, "
             f"over the {synth_cst.AFFINE_GRPO_MAX_STALE_DAYS}-day limit"
@@ -910,19 +909,8 @@ async def _alert_affine_grpo_recovered(task: RawTask, build: AffineGrpoBuild, co
 
 
 @retry_network_with_backoff
-async def create_affine_grpo_task(
-    config: Config,
-    hours_to_complete: float | None = None,
-    training_start_point: TrainingStartPoint = TrainingStartPoint.DEFAULT,
-    pinned_build_id: int | None = None,
-) -> RawTask:
+async def create_affine_grpo_task(config: Config) -> RawTask:
     """Create the Affine GRPO task: Affine's fixed launch model on the content service's latest Affine build.
-
-    pinned_build_id uses that pinned build instead (the affine answers side tournament's rounds): its age is not refused
-    and it is not reported stale.
-
-    hours_to_complete overrides the hours sized from the model, and training_start_point is stored on the task as given:
-    the affine answers side tournament's round tasks (validator/side_tournament/rounds.py) are 2 h OWN_PREVIOUS_ROUND tasks.
 
     The train file holds one row per math prompt with its gold answer (extra), Affine's crowned rollouts and SFT traces;
     the test file holds the pool of eligible test prompts with their answers (Affine's active pool minus every prompt in
@@ -941,18 +929,9 @@ async def create_affine_grpo_task(
     current_time = datetime.utcnow()
     build: AffineGrpoBuild | None = None
     try:
-        if pinned_build_id is None:
-            response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
-        else:
-            response = await call_content_service(
-                service_cst.GET_AFFINE_GRPO_PINNED_DATA_ENDPOINT, config.keypair, params={"build_id": pinned_build_id}
-            )
+        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
         build = parse_affine_grpo_build(response)
-        if pinned_build_id is not None and build.build_id != pinned_build_id:
-            raise ValueError(f"content service answered build {build.build_id} for pinned build {pinned_build_id}")
-        check_age_hours = _check_affine_grpo_build(
-            build, current_time.replace(tzinfo=timezone.utc), pinned=pinned_build_id is not None
-        )
+        check_age_hours = _check_affine_grpo_build(build, current_time.replace(tzinfo=timezone.utc))
         prep_failures = await count_affine_grpo_build_prep_failures(build.build_id, config.psql_db)
         if prep_failures >= synth_cst.AFFINE_GRPO_MAX_PREP_FAILURES_PER_BUILD:
             refusal = ValueError(
@@ -961,7 +940,7 @@ async def create_affine_grpo_task(
             )
             await _alert_affine_grpo_build_locked_out(build, prep_failures, refusal, config)
             raise refusal
-        stale = pinned_build_id is None and check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
+        stale = check_age_hours > synth_cst.AFFINE_GRPO_MAX_CHECK_AGE_HOURS
         report = build.report
         logger.info(
             f"AFFINE_GRPO_TASK: build {build.build_id} ({build.ds}, Affine round {build.affine_round}, "
@@ -971,11 +950,7 @@ async def create_affine_grpo_task(
             f"{report.test_rows} eligible test prompts, {report.prompts_mixed_rewards} mixed-reward prompts, "
             f"{report.train_rows} train prompts, {report.train_rollouts} rollouts, {report.train_sft} SFT rows"
         )
-        number_of_hours = (
-            hours_to_complete
-            if hours_to_complete is not None
-            else get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
-        )
+        number_of_hours = get_grpo_training_hours(get_model_num_params(t_cst.AFFINE_GRPO_MODEL_ID))
         task = GrpoRawTask(
             model_id=t_cst.AFFINE_GRPO_MODEL_ID,
             ds=build.ds,
@@ -996,7 +971,6 @@ async def create_affine_grpo_task(
             account_id=service_cst.NULL_ACCOUNT_ID,
             yarn_factor=None,
             augmentation_config=None,
-            training_start_point=training_start_point,
         )
         task = await add_task(task, config.psql_db)
         try:
@@ -1029,62 +1003,6 @@ async def create_affine_grpo_task(
     await _alert_affine_grpo_recovered(task, build, config)
     if stale:
         await _alert_affine_grpo_stale_build(build, check_age_hours, config)
-    return task
-
-
-async def create_side_stage_task(
-    config: Config,
-    stage,
-    hours: float,
-    pinned_build_id: int | None = None,
-    source_ref: str | None = None,
-) -> RawTask:
-    """A round task of the affine answers side tournament's cascade stage (validator/side_tournament/stages.py).
-
-    maths: the Affine GRPO task (create_affine_grpo_task, on pinned_build_id). if and code: a GrpoRawTask on
-    AFFINE_GRPO_MODEL_ID from the stage's frozen file set (side_tournament.stage_data: train and test file at presigned
-    urls, which prep presigns again), graded by the stage's reward function (stages.reward_function_factory), with no
-    rollouts or SFT column and no system prompt (the IF constraints and the code answer format are in each prompt). Its ds
-    is the file set's source_ref; a source_ref given (the pool's) that is not it raises ValueError and stores nothing.
-    Both are OWN_PREVIOUS_ROUND, so the 2xH100 pin, the model-prep skip and the full-weights evaluation stay as for maths.
-    Raises stages.StageDatasetNotConfigured (a NotImplementedError) while the stage's file set has no version."""
-    from validator.side_tournament import stage_data
-    from validator.side_tournament import stages
-
-    stage = stages.as_stage(stage)
-    if stage == stages.Stage.MATHS:
-        return await create_affine_grpo_task(
-            config,
-            hours_to_complete=hours,
-            training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
-            pinned_build_id=pinned_build_id,
-        )
-    files = await stage_data.stage_files(stage)
-    if source_ref is not None and source_ref != files.source_ref:
-        raise ValueError(f"The {stage.value} question set is {files.source_ref}, the pool was drawn from {source_ref}")
-    current_time = datetime.utcnow()
-    task = GrpoRawTask(
-        model_id=t_cst.AFFINE_GRPO_MODEL_ID,
-        ds=files.source_ref,
-        file_format=FileFormat.S3,
-        training_data=files.train_url,
-        test_data=files.test_url,
-        field_prompt="prompt",
-        extra_column="extra",
-        system_prompt=None,
-        reward_functions=[stages.reward_function_factory(stage)(reward_weight=1.0)],
-        status=TaskStatus.PENDING,
-        is_organic=False,
-        created_at=current_time,
-        termination_at=current_time + timedelta(hours=hours),
-        hours_to_complete=hours,
-        account_id=service_cst.NULL_ACCOUNT_ID,
-        yarn_factor=None,
-        augmentation_config=None,
-        training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND,
-    )
-    task = await add_task(task, config.psql_db)
-    logger.info(f"SIDE_STAGE_TASK: saved {stage.value} task {task.task_id} on {task.model_id}, ds={task.ds}, hours={hours}")
     return task
 
 

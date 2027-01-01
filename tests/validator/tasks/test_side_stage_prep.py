@@ -1,4 +1,4 @@
-"""Prep of an IF or code round task of the side tournament cascade (preparation.prepare_text_task, side branch).
+"""Prep of an IF, maths or code round task of the side tournament cascade (preparation.prepare_text_task, side branch).
 
 The task's files are its stage's frozen set, fetched again at fresh urls and checked against the manifest's sha256; the
 test set is the stage's round split, the train file has no pool question of that stage, and the eval set is recorded.
@@ -252,8 +252,8 @@ def test_a_stage_without_a_version_is_not_configured(monkeypatch):
     )
     with pytest.raises(stages.StageDatasetNotConfigured):
         stages.stage_dataset("if")
-    with pytest.raises(ValueError, match="affine"):
-        stages.stage_dataset("maths")
+    maths = stages.stage_dataset("maths")  # a frozen copy of an Affine build, like the other stages
+    assert maths.source_ref == "side-maths:2027-01-01" and maths.prefix == "side/datasets/maths/2027-01-01/"
 
 
 # --- sharded_eval: question ids per stage ------------------------------------------------------------------------------

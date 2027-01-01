@@ -211,7 +211,7 @@ def build_gate_set(benchmark: str, seed: int, loaders: dict[str, ItemLoader] | N
     return GateSet(benchmark, draw_seed, [item.id for item in items], records, GATE_REWARDS[benchmark]())
 
 
-# (config, build id, the stage's round task, question ids, stage=...) -> the prepared test records of those questions, as
+# (config, the stage's round task, question ids, stage=...) -> the prepared test records of those questions, as
 # the stage's round task's test file holds them. None: driver.load_extension_records. Tests replace it.
 HELDOUT_RECORDS = None
 
@@ -231,8 +231,8 @@ async def _stage_round_task(tournament_id: str, round_number: int, db):
 async def build_heldout_gate_set(tournament_id: str, round_number: int, benchmark: str, config) -> GateSet:
     """A held-out gate set: the questions of the stage's gate split for this round (stages.gate_split_name), in the
     pool's stored order (by question id), as the stage's round task's test records, graded by the stage's reward function.
-    Raises GateSetError when the stage is not an earlier round's, its split is empty, its pool is not one build's, its
-    round task does not exist, or a question is missing from the records."""
+    Raises GateSetError when the stage is not an earlier round's, its split is empty, its pool is not from one stage file
+    set (side_pool.source_ref), its round task does not exist, or a question is missing from the records."""
     stage = heldout_stage(benchmark)
     if stage is None:
         raise GateSetError(f"{benchmark} is not a held-out gate")
@@ -245,9 +245,9 @@ async def build_heldout_gate_set(tournament_id: str, round_number: int, benchmar
     ids = sorted({row["question_id"] for row in rows})
     if not ids:
         raise GateSetError(f"{benchmark}: the {stage.value} pool has no {split} questions")
-    builds = {row.get("build_id") for row in rows}
-    if len(builds) != 1:
-        raise GateSetError(f"{benchmark}: the {stage.value} pool's {split} split comes from {len(builds)} builds")
+    refs = {row.get("source_ref") for row in rows}
+    if len(refs) != 1 or None in refs:
+        raise GateSetError(f"{benchmark}: the {stage.value} pool's {split} split comes from {sorted(map(str, refs))}")
     round_task = await _stage_round_task(tournament_id, item.round_number, db)
     if round_task is None:
         raise GateSetError(f"{benchmark}: the {stage.value} round (round {item.round_number}) has no task")
@@ -256,7 +256,7 @@ async def build_heldout_gate_set(tournament_id: str, round_number: int, benchmar
     loader = HELDOUT_RECORDS
     if loader is None:
         from validator.side_tournament.driver import load_extension_records as loader  # the driver imports this module
-    records = await loader(config, next(iter(builds)), task, ids, stage=stage.value)
+    records = await loader(config, task, ids, stage=stage.value)
     key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[benchmark])
     try:
         sharded_eval.shard_records(records, evals.split_into_shards(ids), key)  # every question has exactly one record

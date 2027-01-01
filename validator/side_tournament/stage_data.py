@@ -1,16 +1,18 @@
-"""The frozen question sets of the affine answers side tournament's IF and code stages (build plan C6).
+"""The frozen question sets of the affine answers side tournament's stages: IF, maths and code (build plan C6).
 
-A stage's file set (ops/tools/side_tournament/build_if_dataset.py, build_code_dataset.py) lives in the bucket under
-stages.stage_dataset(stage).prefix: manifest.json and the files it lists, each with its sha256. The manifest's own
-sha256 is pinned in stages.py (or by env), so the whole set is pinned: a manifest of another hash, or a file whose hash is
-not the manifest's, is a DataFetchError (the caller holds and retries; nothing is drawn, created or prepped from it).
+A stage's file set (ops/tools/side_tournament/build_if_dataset.py, freeze_maths_dataset.py, build_code_dataset.py) lives
+in the bucket under stages.stage_dataset(stage).prefix: manifest.json and the files it lists, each with its sha256. The
+manifest's own sha256 is pinned in stages.py (or by env), so the whole set is pinned: a manifest of another hash, or a file
+whose hash is not the manifest's, is a DataFetchError (the caller holds and retries; nothing is drawn, created or prepped
+from it).
 
-IF: train.jsonl and test.jsonl. Code: one questions.jsonl, the task's train and test file both (prep keeps the round's
-pool rows as the test set and drops every pool question from the train file, round_test_set.side_round_split).
+IF and maths: train.jsonl and test.jsonl (maths: a frozen copy of one content-service Affine GRPO build, with its
+rollouts and SFT columns in the train file). Code: one questions.jsonl, the task's train and test file both (prep keeps
+the round's pool rows as the test set and drops every pool question from the train file, round_test_set.side_round_split).
 
-Used by the pool draw (driver.load_stage_manifest_source), the task factory (scheduler.create_side_stage_task), prep
-(preparation.prepare_text_task, at fresh urls) and the extension records (driver.load_extension_records).
-"""
+Used by the pool draw (driver.load_stage_manifest_source), the task factory (stage_task.create_side_stage_task), prep
+(preparation.prepare_text_task, at fresh urls), the maths rollouts of the copy check (driver.load_rollout_chunks) and the
+extension and held-out gate records (driver.load_extension_records)."""
 
 import hashlib
 import json

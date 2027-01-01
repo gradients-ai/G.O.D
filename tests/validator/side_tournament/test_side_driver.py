@@ -274,8 +274,8 @@ def world(monkeypatch):
                    published_at=w.clock.now)  # fmt: skip
         return True
 
-    async def fake_rollout_chunks(config, build_id, ids):
-        w.calls.append(f"rollouts:{build_id}")
+    async def fake_rollout_chunks(config, source_ref, ids):
+        w.calls.append(f"rollouts:{source_ref}")
         if w.rollouts_fail:
             raise OSError("train file unavailable")
         return iter([{q: t for q, t in w.rollouts.items() if q in ids}] if w.rollouts else [])
@@ -373,17 +373,17 @@ def world(monkeypatch):
 
         return grade.grade_rows(stage, rows, question_extras, grader=grader)
 
-    async def fake_source(config, stage, build_id=None):
+    async def fake_source(config, stage):
         stage = stages.as_stage(stage).value
         w.calls.append(f"source:{stage}")
         if stage in w.source_broken:
             raise NotImplementedError(f"{stage} loader not built")
         ids = {c.id for c in QUESTIONS[stage]}
         return driver.PoolSource(
-            build_id=7 if stage == "maths" else None,
+            build_id=None,
             candidates=QUESTIONS[stage],
             train_ids=ids,
-            source_ref=None if stage == "maths" else f"side/datasets/{stage}/v1",
+            source_ref=f"side/datasets/{stage}/v1",
         )
 
     async def fake_read(key):
@@ -433,9 +433,6 @@ def world(monkeypatch):
             return None, w.rejected_repos[repo]
         return f"sha-{repo[-8:]}", None
 
-    async def fake_pin(config, build_id):
-        w.calls.append(f"pin:{build_id}")
-
     monkeypatch.setattr(enrol, "enrol_side_tournament", fake_enrol)
     monkeypatch.setattr(reveal, "reveal_stage_answers", fake_reveal)
     monkeypatch.setattr(reveal, "upload_stage_answers", fake_upload)
@@ -443,7 +440,6 @@ def world(monkeypatch):
     monkeypatch.setattr(review, "review_side_stages", fake_review_stages)
     monkeypatch.setattr(driver, "grade_answers", fake_grade)
     monkeypatch.setattr(driver, "load_stage_source", fake_source)
-    monkeypatch.setattr(driver, "pin_build", fake_pin)
     monkeypatch.setattr(driver, "read_object", fake_read)
     monkeypatch.setattr(driver, "run_embedding_scan_job", fake_embed)
     monkeypatch.setattr(driver, "check_winner_model", fake_check)
@@ -507,8 +503,9 @@ async def test_every_stage_file_is_revealed_before_any_pool_is_drawn(world):
         assert len(rows) == sum(sizes.values()) and {r["split"] for r in rows} == set(sizes)
         assert all(r["question_id"].startswith(PREFIX[stage]) for r in rows)
     assert len({r["seed"] for r in world.pool}) == 3  # one seed per stage
-    assert {r["build_id"] for r in world.pool if r["stage"] == "maths"} == {7} and "pin:7" in world.calls
-    assert {r["source_ref"] for r in world.pool if r["stage"] == "code"} == {"side/datasets/code/v1"}
+    assert {r["build_id"] for r in world.pool} == {None} and not any(c.startswith("pin") for c in world.calls)
+    for stage in STAGES:  # every stage, maths included, is drawn from its frozen file set
+        assert {r["source_ref"] for r in world.pool if r["stage"] == stage} == {f"side/datasets/{stage}/v1"}
 
 
 async def test_an_unrevealed_stage_file_is_rejected_after_the_grace_and_its_entrant_plays_without_it(world):
@@ -752,7 +749,7 @@ async def test_public_rollouts_are_compared_in_the_maths_stage_only(world):
     assert await _to_round_one(world) == "r1-created"
     assert set(world.created(1)) == {A, BOSS}
     assert "public Affine rollouts" in world.submissions[B]["code_review_reason"]
-    assert [c for c in world.calls if c.startswith("rollouts:")] == ["rollouts:7"]
+    assert [c for c in world.calls if c.startswith("rollouts:")] == ["rollouts:side/datasets/maths/v1"]
 
 
 async def test_copy_checks_run_once_across_cycles_and_unreadable_rollouts_hold_round_one(world):
@@ -1029,8 +1026,8 @@ async def test_an_undecided_round_one_cut_evaluates_the_boss_on_the_extension_bu
     async def get_task(task_uuid, db):
         return SimpleNamespace(task_id=str(task_uuid))
 
-    async def load_records(config, build_id, task, question_ids, stage="maths"):
-        loaded.append((build_id, task.task_id, stage, list(question_ids)))
+    async def load_records(config, task, question_ids, stage="maths"):
+        loaded.append((task.task_id, stage, list(question_ids)))
         return [{"extra": {"id": qid}} for qid in question_ids]
 
     async def run_eval(task, repo_, plan, records, seed_key, ledger=None, **kwargs):
@@ -1054,7 +1051,7 @@ async def test_an_undecided_round_one_cut_evaluates_the_boss_on_the_extension_bu
     assert world.eval_sets[key] == [spare[:500]] and all(q.startswith("i") for q in spare)
     assert await step(world) == "r1-extension"  # every round 1 model, the boss included, evaluated on them
     assert sorted(h for _, h in ran) == sorted(vectors)
-    assert loaded == [(None, task_id, "if", spare[:500])]
+    assert loaded == [(task_id, "if", spare[:500])]
     assert await step(world) == "r1-published"
     r1 = world.results[1]
     assert sorted(r1["advanced_hotkeys"]) == ["cut", "top0", "top1", "top2"]
@@ -1132,7 +1129,7 @@ async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatc
     with pytest.raises(stages.StageDatasetNotConfigured):  # a NotImplementedError: the pool stage holds
         await driver.load_stage_manifest_source(None, stages.Stage.CODE)
     with pytest.raises(stages.StageDatasetNotConfigured):
-        await driver.load_extension_records(None, None, SimpleNamespace(ds="side-code:v1"), ["i1"], stage="code")
+        await driver.load_extension_records(None, SimpleNamespace(ds="side-code:v1"), ["i1"], stage="code")
 
 
 def _stage_set(monkeypatch, stage, train_rows, test_rows):
@@ -1196,12 +1193,12 @@ async def test_if_extension_records_come_from_the_tasks_stage_set(monkeypatch):
         training_data="https://s3/train",
         test_data="https://s3/test",
     )
-    records = await driver.load_extension_records(None, None, task, ["i3", "i9", "i1"], stage="if")
+    records = await driver.load_extension_records(None, task, ["i3", "i9", "i1"], stage="if")
 
     assert sorted(json.loads(r[STANDARD_GRPO_EXTRA_COLUMN])["id"] for r in records) == ["i1", "i3", "i9"]
     task.ds = "side-if:v0"
     with pytest.raises(ValueError, match="side-if:v0"):
-        await driver.load_extension_records(None, None, task, ["i3"], stage="if")
+        await driver.load_extension_records(None, task, ["i3"], stage="if")
 
 
 # --- The loop -------------------------------------------------------------------------------------------------------------
@@ -1249,22 +1246,29 @@ def test_runner_registers_the_side_loop():
     assert "process_side_tournaments(config)" in inspect.getsource(runner.cycle)
 
 
-async def test_load_pool_source_reads_answers_from_string_extra(monkeypatch):
-    """Affine builds store extra as a JSON string: the gold answer must still reach the scan index."""
-    import validator.tasks.datasets.preparation as preparation
+def _maths_row(qid, answer, rollouts=None):
+    row = {"prompt": f"What is {qid}?", "extra": json.dumps({"answer": answer, "task_id": qid})}
+    if rollouts is not None:
+        row.update(rollouts=[{"output": text, "reward": 1.0, "round": "r1"} for text in rollouts], sft=[])
+    return row
 
-    build = SimpleNamespace(build_id=8, train_s3_url="train", train_sha256="t", test_s3_url="test", test_sha256="s")
 
-    async def fake_fetch(config, build_id):
-        return build
+async def test_the_maths_pool_source_is_the_stage_file_set(monkeypatch):
+    """The maths stage reads its frozen file set (no content service): extra is the Affine build's JSON string, the gold
+    answer reaches the scan index, train_ids are the train file's."""
+    _stage_set(monkeypatch, "maths", [_maths_row("t2", "7", ["x"])], [_maths_row("t1", "42")])
+    for source in (await driver.load_stage_source(SimpleNamespace(), "maths"), await driver.load_pool_source(SimpleNamespace())):
+        assert source.build_id is None and source.source_ref == "side-maths:v1"
+        texts = {c.id: (c.prompt, c.answer) for c in source.candidates}
+        assert texts == {"t1": ("What is t1?", "42"), "t2": ("What is t2?", "7")}
+        assert source.train_ids == {"t2"}
+        assert {c.id: c.grading_extra() for c in source.candidates}["t1"] == {"answer": "42"}
 
-    async def fake_download(url, file_format, expected_sha256=None):
-        if url == "test":
-            return {"prompt": ["q1"], "extra": [json.dumps({"task_id": "1", "answer": "42"})]}
-        return {"prompt": ["q2"], "extra": [{"task_id": "2", "answer": "7"}]}
 
-    monkeypatch.setattr(driver, "_fetch_build", fake_fetch)
-    monkeypatch.setattr(preparation, "download_and_load_dataset", fake_download)
-    source = await driver.load_stage_source(SimpleNamespace(), "maths")
-    assert {c.id: c.answer for c in source.candidates} == {"1": "42", "2": "7"}
-    assert source.train_ids == {"2"}
+async def test_maths_rollouts_come_from_the_stage_train_file(monkeypatch):
+    train = [_maths_row(f"t{n}", "1", [f"out {n} a", f"out {n} b"]) for n in range(5)] + [_maths_row("t9", "1", [])]
+    _stage_set(monkeypatch, "maths", train, [_maths_row("e1", "2")])
+    chunks = list(await driver.load_rollout_chunks(None, "side-maths:v1", {"t1", "t3", "t9", "e1"}, chunk_rows=1))
+    assert chunks == [{"t1": ["out 1 a", "out 1 b"]}, {"t3": ["out 3 a", "out 3 b"]}]
+    with pytest.raises(ValueError, match="side-maths:v0"):  # the maths pool was drawn from another set
+        await driver.load_rollout_chunks(None, "side-maths:v0", {"t1"})

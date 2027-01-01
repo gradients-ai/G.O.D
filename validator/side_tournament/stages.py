@@ -14,8 +14,11 @@ held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01: "n
 set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and gate_final (the final's), the maths pool
 gate_final. A gate split is never a round's test set or a top-up, and like every pool question it is not in the train file.
 
-The single-stage path (every round on the Affine maths build, pool splits r1/r2/r3/final/spare) is the legacy default:
+The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
+
+Every stage reads a frozen file set (stage_dataset), maths included: nothing is read from the content service's live Affine
+builds.
 
 Pure: no database, no network. Every value below that is not in the 2027-01-01 decisions is a default (marked).
 """
@@ -90,7 +93,7 @@ class StageSpec:
     # the stage pool in draw order: the round's split, the spare split (top-ups), then its held-out gate splits (if any)
     split_sizes: dict[str, int]
     question_id_key: str  # the key of the question id in a row's extra JSON
-    dataset_source: str  # "affine_build": the pinned content-service build; "stage_manifest": a frozen stage file set
+    dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
     # Gates (WanderingWeights, 2027-01-01): R1 none; R2 the held-out IF slice; the final the held-out IF and maths slices
@@ -102,6 +105,11 @@ class StageSpec:
     dataset_manifest_sha256: str | None = None
     dataset_train_file: str | None = None
     dataset_test_file: str | None = None
+    # The round task's GRPO columns beyond prompt and extra (maths: the Affine build's rollouts and SFT traces; None: none),
+    # and its system prompt as "module:NAME" (None: no system prompt; IF and code carry their instructions in the prompt).
+    rollouts_column: str | None = None
+    sft_column: str | None = None
+    system_prompt: str | None = None
 
     @property
     def is_final(self) -> bool:
@@ -142,11 +150,21 @@ STAGES: dict[Stage, StageSpec] = {
         # default: three top-ups; WanderingWeights, 2027-01-01: the maths pool also holds the final's held-out gate
         split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS, GATE_SPLIT_FINAL: GATE_QUESTIONS},
         question_id_key="task_id",  # the Affine build's extra.task_id
-        dataset_source="affine_build",
+        dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
         keep_after=1,
         # WanderingWeights, 2027-01-01: R2 is gated on the R1 (IF) skill only, on the IF pool's held-out gate_r2 slice
         gate_benchmarks=("heldout:if",),
+        # A frozen copy of the content service's Affine GRPO build 8 (train 8,627 rows with rollouts and SFT traces, test
+        # 5,920 eligible questions), in side/datasets/maths/2027-01-01/ (WanderingWeights, 2027-01-01: "we can't rely on
+        # affine keeping that data public"). The task keeps the build's rollouts and SFT columns and Affine's system prompt.
+        dataset_version="2027-01-01",
+        dataset_manifest_sha256="f6c38327019b7800bb3cf3b14718b20a6852f509a5044e8c20a9b2704e523e93",
+        dataset_train_file="train.jsonl",
+        dataset_test_file="test.jsonl",
+        rollouts_column="rollouts",
+        sft_column="sft",
+        system_prompt="validator.tasks.synthetics.constants:AFFINE_GRPO_SYSTEM_PROMPT",
     ),
     Stage.CODE: StageSpec(
         stage=Stage.CODE,
@@ -320,7 +338,7 @@ class StageDataset:
 def stage_dataset(stage: Stage | str) -> StageDataset:
     """A "stage_manifest" stage's file set from stages.STAGES, each value overridable by env (SIDE_DATASET_VERSION_<STAGE>,
     SIDE_DATASET_MANIFEST_SHA256_<STAGE>, SIDE_DATASET_PREFIX_<STAGE>). Raises StageDatasetNotConfigured without a version
-    or manifest sha256, ValueError for the maths stage (the Affine build)."""
+    or manifest sha256, ValueError for a stage whose questions come from elsewhere."""
     item = spec(stage)
     if item.dataset_source != "stage_manifest":
         raise ValueError(f"The {item.stage.value} stage's questions come from {item.dataset_source}, not a stage file set")
@@ -347,7 +365,17 @@ def stage_dataset(stage: Stage | str) -> StageDataset:
     )
 
 
+def _resolve(ref: str):
+    module, _, name = ref.partition(":")
+    return getattr(importlib.import_module(module), name)
+
+
 def reward_function_factory(stage: Stage | str):
     """The stage's reward function factory, imported on call."""
-    module, _, name = spec(stage).reward_function.partition(":")
-    return getattr(importlib.import_module(module), name)
+    return _resolve(spec(stage).reward_function)
+
+
+def system_prompt(stage: Stage | str) -> str | None:
+    """The stage's round task system prompt (imported on call), or None."""
+    ref = spec(stage).system_prompt
+    return _resolve(ref) if ref else None

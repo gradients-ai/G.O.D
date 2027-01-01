@@ -146,7 +146,8 @@ class EmbeddingScanUnavailable(RuntimeError):
 @dataclass
 class PoolSource:
     """A stage's question set: every candidate question with its reference text (maths: the gold answer), the ids of its
-    train file, and where it came from (maths: the Affine build; IF and code: the frozen stage file set, source_ref)."""
+    train file, and where it came from: the frozen stage file set (source_ref). build_id (side_pool.build_id) is None: no
+    stage reads a live Affine build."""
 
     build_id: int | None
     candidates: list[pool.Candidate]
@@ -181,38 +182,30 @@ async def gates_not_built(
 ROUND_GATES: RoundGates = gates.driver_round_gates  # C7: run_round_gates, then no_regression_rule
 
 
-async def _fetch_build(config: Config, build_id: int | None):
-    from validator.infrastructure.content_service import call_content_service
-    from validator.tasks.datasets.affine_grpo_data import parse_affine_grpo_build
-
-    if build_id is None:
-        response = await call_content_service(service_cst.GET_AFFINE_GRPO_DATA_ENDPOINT, config.keypair)
-    else:
-        response = await call_content_service(
-            service_cst.GET_AFFINE_GRPO_PINNED_DATA_ENDPOINT, config.keypair, params={"build_id": build_id}
-        )
-    return parse_affine_grpo_build(response)
-
-
 async def load_rollout_chunks(
-    config: Config, build_id: int, ids: set[str], chunk_rows: int = 500
+    config: Config, source_ref: str | None, ids: set[str], chunk_rows: int = 500
 ) -> Iterator[dict[str, list[str]]]:
-    """The public rollouts (the train file's "rollouts" column, a list of {output, reward, round}) of the question ids in `ids`,
-    as an iterator of {question id: [output, ...]} dicts of at most chunk_rows ids each, read from the memory-mapped train file
-    a slice at a time, so the whole column is never held. The build is the pool's pinned one."""
+    """The public rollouts (the maths train file's "rollouts" column, a list of {output, reward, round}) of the question ids
+    in `ids`, as an iterator of {question id: [output, ...]} dicts of at most chunk_rows ids each, read from the
+    memory-mapped train file a slice at a time, so the whole column is never held. The file is the maths stage's frozen
+    set (stage_data.stage_files), which must be source_ref (the maths pool's) when given, else ValueError."""
+    from validator.side_tournament import stage_data
     from validator.side_tournament.round_test_set import question_id
-    from validator.tasks.datasets.preparation import download_and_load_dataset
-    from validator.tasks.models import FileFormat
 
-    build = await _fetch_build(config, build_id)
-    train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
+    stage = stages.Stage.MATHS
+    column = stages.spec(stage).rollouts_column or "rollouts"
+    files = await stage_data.stage_files(stage)
+    if source_ref is not None and source_ref != files.source_ref:
+        raise ValueError(f"The maths pool was drawn from {source_ref}, the stage's question set is {files.source_ref}")
+    train_ds, _ = await stage_data.load_stage_datasets(files)
+    key = stages.question_id_key(stage)
 
     def chunks() -> Iterator[dict[str, list[str]]]:
         out: dict[str, list[str]] = {}
         for start in range(0, len(train_ds), 1000):
             batch = train_ds[start : start + 1000]
-            for extra, rollouts in zip(batch["extra"], batch["rollouts"], strict=True):
-                qid = question_id(extra)
+            for extra, rollouts in zip(batch["extra"], batch[column], strict=True):
+                qid = question_id(extra, key)
                 if qid is None or qid not in ids:
                     continue
                 if isinstance(rollouts, str):
@@ -232,39 +225,13 @@ async def load_rollout_chunks(
     return chunks()
 
 
-async def load_pool_source(config: Config, build_id: int | None = None) -> PoolSource:
-    """The latest Affine build (or build_id) with its train and test rows (D1 default: draw from train plus the eligible test
-    pool). The pool and the round tasks must come from the same build; rounds.create_side_round_task refuses a task whose
-    build differs, so a build that moved on between the draw and round 1 holds the tournament (retried each cycle)."""
-    from validator.side_tournament.round_test_set import extra_dict
-    from validator.side_tournament.round_test_set import question_id
-    from validator.tasks.datasets.preparation import download_and_load_dataset
-    from validator.tasks.models import FileFormat
-
-    build = await _fetch_build(config, build_id)
-    train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
-    test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
-    candidates: dict[str, pool.Candidate] = {}
-    train_ids: set[str] = set()
-    for name, ds in (("test", test_ds), ("train", train_ds)):
-        for prompt, extra in zip(ds["prompt"], ds["extra"], strict=True):
-            qid = question_id(extra)
-            if qid is None:
-                continue
-            if name == "train":
-                train_ids.add(qid)
-            if qid not in candidates:
-                answer = extra_dict(extra).get("answer", "")
-                candidates[qid] = pool.Candidate(id=qid, prompt=str(prompt), answer=str(answer))
-    return PoolSource(build_id=build.build_id, candidates=list(candidates.values()), train_ids=train_ids)
-
-
 async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> PoolSource:
-    """An IF or code stage's question set from its frozen stage file set (stage_data.stage_files: the manifest pinned by
-    sha256, every file checked against its hash). Every question of the train and test file (code: the one questions file)
-    is a candidate, its texts the scan's (scan.pool_texts: IF the prompt and the constraint arguments, code the legend and
-    the tests); train_ids are the train file's. Raises stages.StageDatasetNotConfigured (a NotImplementedError) while the
-    stage has no version, DataFetchError while the set cannot be read: the pool stage holds with the reason."""
+    """A stage's question set from its frozen stage file set (stage_data.stage_files: the manifest pinned by sha256, every
+    file checked against its hash). Every question of the train and test file (code: the one questions file) is a
+    candidate, its texts the scan's (scan.pool_texts: maths the prompt and the gold answer, IF the prompt and the
+    constraint arguments, code the legend and the tests); train_ids are the train file's. Raises
+    stages.StageDatasetNotConfigured (a NotImplementedError) while the stage has no version, DataFetchError while the set
+    cannot be read: the pool stage holds with the reason."""
     from validator.side_tournament import stage_data
     from validator.side_tournament.round_test_set import question_id
 
@@ -287,40 +254,34 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
     return PoolSource(build_id=None, candidates=list(candidates.values()), train_ids=train_ids, source_ref=files.source_ref)
 
 
-async def load_stage_source(config: Config, stage: stages.Stage | str, build_id: int | None = None) -> PoolSource:
-    """A stage's question set: maths is the Affine build (load_pool_source; build_id pins it), IF and code their stage files."""
-    stage = stages.as_stage(stage)
-    if stage == stages.Stage.MATHS:
-        return await load_pool_source(config, build_id)
-    return await load_stage_manifest_source(config, stage)
+async def load_stage_source(config: Config, stage: stages.Stage | str) -> PoolSource:
+    """A stage's question set (IF, maths and code alike): its frozen stage file set (load_stage_manifest_source)."""
+    return await load_stage_manifest_source(config, stages.as_stage(stage))
+
+
+async def load_pool_source(config: Config, stage: stages.Stage | str = stages.DEFAULT_STAGE) -> PoolSource:
+    """The question set a pool is drawn from: the stage's frozen file set (the legacy single-stage path: maths)."""
+    return await load_stage_source(config, stage)
 
 
 async def load_extension_records(
-    config: Config, build_id: int | None, task, question_ids: list[str], stage: str = stages.Stage.MATHS.value
+    config: Config, task, question_ids: list[str], stage: str = stages.Stage.MATHS.value
 ) -> list[dict]:
-    """The test records of an extension's questions, cut from the stage's question set and written as prep writes a round
-    task's test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format). Maths: the pinned
-    Affine build; IF and code: the stage file set the task was made from (task.ds is its source_ref, else ValueError)."""
+    """The test records of an extension's (or a held-out gate's) questions, cut from the stage's question set and written
+    as prep writes a round task's test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format),
+    from the stage file set the task was made from (task.ds is its source_ref, else ValueError)."""
+    from validator.side_tournament import stage_data
     from validator.side_tournament.round_test_set import question_rows
     from validator.tasks.datasets.preparation import change_to_json_format
     from validator.tasks.datasets.preparation import columns_for_split
-    from validator.tasks.datasets.preparation import download_and_load_dataset
     from validator.tasks.datasets.preparation import pick_columns_to_sample
     from validator.tasks.datasets.preparation import standardize_grpo_column_names
-    from validator.tasks.models import FileFormat
 
     stage = stages.as_stage(stage)
-    if stage == stages.Stage.MATHS:
-        build = await _fetch_build(config, build_id)
-        train_ds = await download_and_load_dataset(build.train_s3_url, FileFormat.S3, expected_sha256=build.train_sha256)
-        test_ds = await download_and_load_dataset(build.test_s3_url, FileFormat.S3, expected_sha256=build.test_sha256)
-    else:
-        from validator.side_tournament import stage_data
-
-        files = await stage_data.stage_files(stage)
-        if getattr(task, "ds", None) != files.source_ref:
-            raise ValueError(f"The {stage.value} task was made from {task.ds}, the stage's question set is {files.source_ref}")
-        train_ds, test_ds = await stage_data.load_stage_datasets(files)
+    files = await stage_data.stage_files(stage)
+    if getattr(task, "ds", None) != files.source_ref:
+        raise ValueError(f"The {stage.value} task was made from {task.ds}, the stage's question set is {files.source_ref}")
+    train_ds, test_ds = await stage_data.load_stage_datasets(files)
     key = stages.question_id_key(stage)
     rows = standardize_grpo_column_names(
         question_rows(train_ds, test_ds, set(question_ids), "extension questions", key=key), task
@@ -376,14 +337,6 @@ async def check_winner_model(repo: str) -> tuple[str | None, str | None]:
         return None, rejection
     info = await asyncio.to_thread(HfApi(token=HUGGINGFACE_TOKEN).model_info, repo)
     return info.sha, None
-
-
-async def pin_build(config: Config, build_id: int) -> None:
-    """Pin the pool's Affine build on the content service so retention keeps it for the round tasks (idempotent). The pin
-    is not released when the tournament ends yet: an operator unpins it (AFFINE_GRPO_UNPIN_ENDPOINT)."""
-    from validator.infrastructure.content_service import post_content_service
-
-    await post_content_service(service_cst.AFFINE_GRPO_PIN_ENDPOINT.format(build_id=build_id), config.keypair)
 
 
 # --- Helpers ---------------------------------------------------------------------------------------------------------
@@ -445,18 +398,18 @@ class _Run:
     def pool_ids(self, stage: str) -> set[str]:
         return {row["question_id"] for row in self.pool_rows.get(stage, [])}
 
-    def _build_id(self, stage: str) -> int | None:
-        build_ids = {row.get("build_id") for row in self.pool_rows.get(stage, [])}
-        return next(iter(build_ids)) if len(build_ids) == 1 else None
+    def _source_ref(self, stage: str) -> str | None:
+        refs = {row.get("source_ref") for row in self.pool_rows.get(stage, [])}
+        return next(iter(refs)) if len(refs) == 1 else None
 
     async def source(self, stage: str) -> PoolSource:
         if stage not in self._sources:
-            self._sources[stage] = await load_stage_source(self.config, stage, self._build_id(stage))
+            self._sources[stage] = await load_stage_source(self.config, stage)
         return self._sources[stage]
 
     async def rollout_chunks(self, ids: set[str]) -> Iterator[dict[str, list[str]]]:
-        """The public rollouts of these question ids, from the maths pool's build (only Affine publishes rollouts)."""
-        return await load_rollout_chunks(self.config, self._build_id(stages.Stage.MATHS.value), ids)
+        """The public rollouts of these question ids, from the maths pool's file set (only the maths set has rollouts)."""
+        return await load_rollout_chunks(self.config, self._source_ref(stages.Stage.MATHS.value), ids)
 
     async def question_extras(self, stage: str) -> dict[str, dict]:
         """question id -> the grading data (pool.Candidate.grading_extra) of every question of the stage's set."""
@@ -534,11 +487,9 @@ async def _draw_pools(run: _Run) -> str | None:
     for item in missing:
         try:
             source = await load_stage_source(run.config, item.stage)
-            if item.stage == stages.Stage.MATHS:
-                await pin_build(run.config, source.build_id)
             seed = pool.derive_seed(secret, tid, item.stage)
             drawn.append((item, source, seed, pool.draw_stage_pool(source.candidates, seed, item.stage)))
-        except Exception as e:  # noqa: BLE001 - content service down, too few questions, loader not built: retried
+        except Exception as e:  # noqa: BLE001 - bucket down, too few questions, set not configured: retried
             logger.error(f"Side tournament {tid}: the {item.stage.value} pool cannot be drawn yet: {e}")
             return "pool-hold"
     for item, source, seed, splits in drawn:  # inserted only once every missing stage could be drawn
@@ -547,7 +498,7 @@ async def _draw_pools(run: _Run) -> str | None:
             tid, seed, source.build_id, pool.pool_rows(splits), run.db, stage=stage, source_ref=source.source_ref
         )
         run._sources[stage] = source
-        logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref or source.build_id}), "
+        logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref}), "
                     f"{len(pool.pool_ids(splits))} questions")  # fmt: skip
     return "pool"
 

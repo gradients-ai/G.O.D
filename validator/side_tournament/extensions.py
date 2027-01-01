@@ -56,9 +56,9 @@ MAX_EXTENSIONS = EXTENSION_KEY_BASE - 1
 FINAL_SPLIT = "final"
 CUT_ROUND_NUMBERS = tuple(advance.ROUND_KEEP)
 
-# (config, build id, round task, question ids, stage=...) -> the prepared test records of those questions (the task's test
-# file columns). build id is the maths pool's Affine build (None for IF and code). The driver passes the real one
-# (driver.load_extension_records); tests replace it.
+# (config, round task, question ids, stage=...) -> the prepared test records of those questions (the task's test file
+# columns), from the stage file set the task was made from. The driver passes the real one (driver.load_extension_records);
+# tests replace it.
 RecordsLoader = Callable[..., Awaitable[list[dict]]]
 
 
@@ -154,10 +154,10 @@ async def _evaluate_extension(
     db = config.psql_db
     stage = _stage_of(round_number)
     task = await task_sql.get_task(UUID(task_id), db)
-    pool_builds = {row.get("build_id") for row in await side_sql.get_side_pool(tournament_id, db, stage=stage)}
-    if len(pool_builds) != 1:
-        raise evals.SideEvalError(f"{tournament_id}'s {stage} pool comes from {len(pool_builds)} builds, not one")
-    records = await load_records(config, next(iter(pool_builds)), task, [qid for shard in plan for qid in shard], stage=stage)
+    pool_refs = {row.get("source_ref") for row in await side_sql.get_side_pool(tournament_id, db, stage=stage)}
+    if len(pool_refs) != 1 or None in pool_refs:
+        raise evals.SideEvalError(f"{tournament_id}'s {stage} pool comes from {sorted(map(str, pool_refs))}, not one set")
+    records = await load_records(config, task, [qid for shard in plan for qid in shard], stage=stage)
 
     async def one(hotkey: str) -> None:
         repo_name = await task_sql.get_expected_repo_name(UUID(task_id), hotkey, db)

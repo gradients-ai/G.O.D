@@ -568,21 +568,26 @@ async def test_tb2_stays_out_of_rounds_1_and_2_and_of_the_final_when_off(tb2_sto
 # ---- held-out gates: slices of the earlier stages' own pools (WanderingWeights, 2027-01-01)
 
 HELD_SIZE = 12
-MATHS_BUILD = 7
 
 
 def _held_pool() -> list[dict]:
-    """The IF and maths pools of the tournament: each split's question ids, the maths pool from one Affine build."""
+    """The IF and maths pools of the tournament: each split's question ids, each pool from its stage's file set."""
 
-    def rows(stage, prefix, build_id, **splits):
+    def rows(stage, prefix, **splits):
         return [
-            {"question_id": f"{prefix}{split}-{i:02d}", "split": split, "stage": stage, "build_id": build_id}
+            {
+                "question_id": f"{prefix}{split}-{i:02d}",
+                "split": split,
+                "stage": stage,
+                "build_id": None,
+                "source_ref": f"side-{stage}:v1",
+            }
             for split, size in splits.items()
             for i in range(size)
         ]
 
-    return rows("if", "i", None, r1=10, spare=5, gate_r2=HELD_SIZE, gate_final=HELD_SIZE) + rows(
-        "maths", "m", MATHS_BUILD, r2=10, spare=5, gate_final=HELD_SIZE
+    return rows("if", "i", r1=10, spare=5, gate_r2=HELD_SIZE, gate_final=HELD_SIZE) + rows(
+        "maths", "m", r2=10, spare=5, gate_final=HELD_SIZE
     )
 
 
@@ -627,9 +632,9 @@ def held(store, monkeypatch):
     async def round_task(tid, round_number, db):
         return store.round_tasks.get(round_number)
 
-    async def load_records(config, build_id, task, question_ids, stage):
+    async def load_records(config, task, question_ids, stage):
         """As load_extension_records: the stage's rows in the round task's test file columns (IF ids under extra.id)."""
-        store.record_calls.append((build_id, task, list(question_ids), stage))
+        store.record_calls.append((task, list(question_ids), stage))
         key = stages.question_id_key(stage)
         return [
             {"prompt": f"{stage} question {qid}", "extra_data": json.dumps({key: qid, "stage": stage})} for qid in question_ids
@@ -646,10 +651,10 @@ def _split_ids(stage: str, split: str) -> list[str]:
 
 
 async def test_a_held_out_gate_set_is_the_rounds_split_with_the_stage_reward(held):
-    for round_number, benchmark, stage, split, build_id in (
-        (2, "heldout:if", "if", "gate_r2", None),
-        (FINAL, "heldout:if", "if", "gate_final", None),
-        (FINAL, "heldout:maths", "maths", "gate_final", MATHS_BUILD),
+    for round_number, benchmark, stage, split in (
+        (2, "heldout:if", "if", "gate_r2"),
+        (FINAL, "heldout:if", "if", "gate_final"),
+        (FINAL, "heldout:maths", "maths", "gate_final"),
     ):
         gate_set = await gates.build_heldout_gate_set(TID, round_number, benchmark, held.config)
         assert gate_set.question_ids == _split_ids(stage, split) and gate_set.split == split and gate_set.seed is None
@@ -658,7 +663,8 @@ async def test_a_held_out_gate_set_is_the_rounds_split_with_the_stage_reward(hel
         source = held.round_tasks[stages.spec(stage).round_number]
         assert gate_set.task.task_id == source.task_id and gate_set.task.system_prompt == source.system_prompt
         assert [r.reward_func for r in gate_set.task.reward_functions] == [gate_set.reward_function.reward_func]
-        assert held.record_calls[-1][0] == build_id and held.record_calls[-1][2:] == (gate_set.question_ids, stage)
+        assert held.record_calls[-1][0].task_id == source.task_id
+        assert held.record_calls[-1][1:] == (gate_set.question_ids, stage)
         key = stages.gate_eval_key(round_number, gates.GATE_BENCHMARK_INDEX[benchmark])
         assert [sharded_eval.record_question_id(r, key) for r in gate_set.records] == gate_set.question_ids
         assert not set(gate_set.question_ids) & {
@@ -675,6 +681,9 @@ async def test_a_held_out_gate_set_refuses_its_own_or_a_later_stage_and_a_missin
     held.pool = [row for row in held.pool if row["split"] != "gate_r2"]  # a pool drawn without the gate splits
     with pytest.raises(gates.GateSetError, match="no gate_r2 questions"):
         await gates.build_heldout_gate_set(TID, 2, "heldout:if", held.config)
+    held.pool = [dict(row, source_ref=None) if row["stage"] == "maths" else row for row in _held_pool()]
+    with pytest.raises(gates.GateSetError, match="comes from"):  # a pool drawn from no frozen set (a live Affine build)
+        await gates.build_heldout_gate_set(TID, FINAL, "heldout:maths", held.config)
     held.pool = _held_pool()
     del held.round_tasks[1]
     with pytest.raises(gates.GateSetError, match="has no task"):

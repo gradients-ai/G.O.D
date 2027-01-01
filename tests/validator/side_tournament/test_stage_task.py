@@ -1,9 +1,9 @@
-"""scheduler.create_side_stage_task: the round task of a side tournament cascade stage.
+"""stage_task.create_side_stage_task: the round task of a side tournament cascade stage.
 
-maths delegates to create_affine_grpo_task (on the pinned build, OWN_PREVIOUS_ROUND). IF and code build a GrpoRawTask on
-AFFINE_GRPO_MODEL_ID from the stage's frozen file set, graded by that stage's reward function, with no rollout or SFT
-column, OWN_PREVIOUS_ROUND, and the file set's source_ref as ds. A stage set that is not configured, or is not the
-pool's, stores nothing. Stage tasks stay on 2xH100 and are absolutely scored.
+Every stage (IF, maths, code) is a GrpoRawTask on AFFINE_GRPO_MODEL_ID from the stage's frozen file set, graded by that
+stage's reward function, OWN_PREVIOUS_ROUND, with the file set's source_ref as ds. Maths keeps the Affine build's rollouts
+and SFT columns and Affine's system prompt and never reads the live Affine build; IF and code have neither. A stage set
+that is not configured, or is not the pool's, stores nothing. Stage tasks stay on 2xH100 and are absolutely scored.
 """
 
 from unittest.mock import AsyncMock
@@ -16,11 +16,14 @@ from core.constants.environments import TrainingStartPoint
 from core.models.dataset_models import GrpoDatasetType
 from core.models.task_models import TaskType
 from validator.side_tournament import stage_data
+from validator.side_tournament import stage_task
 from validator.side_tournament import stages
 from validator.tasks.models import grpo_requires_absolute_scoring
 from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.rewards.code_tests import uses_code_tests_reward
 from validator.tasks.rewards.if_checks import uses_if_constraints_reward
+from validator.tasks.rewards.math_answer import math_answer_reward_function
+from validator.tasks.synthetics import constants as synth_cst
 from validator.tasks.synthetics import scheduler
 from validator.tournament import constants as t_cst
 from validator.tournament import gpu_requirements
@@ -50,10 +53,10 @@ def seams(monkeypatch):
         return task
 
     add = AsyncMock(side_effect=add_task)
-    affine = AsyncMock(return_value=MagicMock(task_id=uuid4()))
-    monkeypatch.setattr(scheduler, "add_task", add)
+    affine = AsyncMock(side_effect=AssertionError("no live Affine build"))
+    monkeypatch.setattr(stage_task, "add_task", add)
     monkeypatch.setattr(scheduler, "create_affine_grpo_task", affine)
-    files = {"if": _files("if"), "code": _files("code", one_file=True)}
+    files = {"if": _files("if"), "maths": _files("maths"), "code": _files("code", one_file=True)}
 
     async def stage_files(stage):
         return files[stages.as_stage(stage).value]
@@ -62,18 +65,21 @@ def seams(monkeypatch):
     return MagicMock(add=add, affine=affine, files=files)
 
 
-async def test_maths_delegates_to_the_affine_task_unchanged(seams):
-    task = await scheduler.create_side_stage_task(MagicMock(), "maths", 2.0, pinned_build_id=17)
+async def test_maths_is_a_task_on_the_frozen_build_copy_with_its_rollouts_sft_and_system_prompt(seams):
+    task = await stage_task.create_side_stage_task(MagicMock(), "maths", 2.0, source_ref="side-maths:v1")
 
-    assert task is seams.affine.return_value
-    seams.affine.assert_awaited_once()
-    kwargs = seams.affine.await_args.kwargs
-    assert kwargs == {
-        "hours_to_complete": 2.0,
-        "training_start_point": TrainingStartPoint.OWN_PREVIOUS_ROUND,
-        "pinned_build_id": 17,
-    }
-    seams.add.assert_not_called()
+    seams.affine.assert_not_called()
+    seams.add.assert_awaited_once()
+    assert task.task_type == TaskType.GRPOTASK
+    assert task.model_id == t_cst.AFFINE_GRPO_MODEL_ID
+    assert task.training_start_point == TrainingStartPoint.OWN_PREVIOUS_ROUND
+    assert task.field_rollouts == "rollouts" and task.field_sft == "sft"
+    assert task.system_prompt == synth_cst.AFFINE_GRPO_SYSTEM_PROMPT
+    assert task.ds == "side-maths:v1"
+    assert task.training_data == seams.files["maths"].train_url and task.test_data == seams.files["maths"].test_url
+    assert task.hours_to_complete == 2.0
+    assert [r.reward_func for r in task.reward_functions] == [math_answer_reward_function().reward_func]
+    assert is_absolutely_scored_grpo(task)
 
 
 @pytest.mark.parametrize(
@@ -81,7 +87,7 @@ async def test_maths_delegates_to_the_affine_task_unchanged(seams):
     [("if", uses_if_constraints_reward), ("code", uses_code_tests_reward)],
 )
 async def test_if_and_code_tasks_are_grpo_tasks_on_the_affine_model_with_the_stage_reward(seams, stage, uses):
-    task = await scheduler.create_side_stage_task(MagicMock(), stages.as_stage(stage), 2.0, source_ref=f"side-{stage}:v1")
+    task = await stage_task.create_side_stage_task(MagicMock(), stages.as_stage(stage), 2.0, source_ref=f"side-{stage}:v1")
 
     seams.affine.assert_not_called()
     seams.add.assert_awaited_once()
@@ -100,13 +106,13 @@ async def test_if_and_code_tasks_are_grpo_tasks_on_the_affine_model_with_the_sta
 
 async def test_a_pool_of_another_question_set_stores_nothing(seams):
     with pytest.raises(ValueError, match="side-if:v0"):
-        await scheduler.create_side_stage_task(MagicMock(), "if", 2.0, source_ref="side-if:v0")
+        await stage_task.create_side_stage_task(MagicMock(), "if", 2.0, source_ref="side-if:v0")
     seams.add.assert_not_called()
 
 
 async def test_a_stage_without_a_configured_question_set_holds(monkeypatch):
     add = AsyncMock()
-    monkeypatch.setattr(scheduler, "add_task", add)
+    monkeypatch.setattr(stage_task, "add_task", add)
     monkeypatch.delenv("SIDE_DATASET_VERSION_CODE", raising=False)
     monkeypatch.delenv("SIDE_DATASET_MANIFEST_SHA256_CODE", raising=False)
     import dataclasses
@@ -117,7 +123,7 @@ async def test_a_stage_without_a_configured_question_set_holds(monkeypatch):
         dataclasses.replace(stages.STAGES[stages.Stage.CODE], dataset_version=None, dataset_manifest_sha256=None),
     )
     with pytest.raises(stages.StageDatasetNotConfigured, match="SIDE_DATASET_VERSION_CODE"):
-        await scheduler.create_side_stage_task(MagicMock(), "code", 2.0)
+        await stage_task.create_side_stage_task(MagicMock(), "code", 2.0)
     add.assert_not_called()
 
 
