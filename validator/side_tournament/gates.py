@@ -5,8 +5,16 @@ driver_round_gates, ops.tools.benchmarks.gates.no_regression_rule, DP4: no bench
 In the final the challenger is gated against the boss (final._run_gates, uplift_rule, D6). Both read run_round_gates.
 
 Gate benchmarks per round: stages.StageSpec.gate_benchmarks (bot defaults, 2027-01-01): R1 (IF) maths, lcb, mmlu_pro;
-R2 (maths) ifeval, lcb, mmlu_pro; the final (code) ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED. tb2 has no
-GRPO eval path (its runner is build plan C8): enabled, it fails the final's gate closed.
+R2 (maths) ifeval, lcb, mmlu_pro; the final (code) ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED.
+
+TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through TB2_RUNNER (an
+ops.tools.benchmarks.tb2_box.TB2BoxRunner, set by whoever rents the box; None fails tb2 closed). Its set is a seeded draw of
+TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed), each run TB2_RUNS_PER_TASK times per
+model. A model's runs are stored in side_benchmarks (round_number, hotkey = the model label, one row per run, item_scores
+per task with None for an infra failure, details: set hash, task ids, tooling) and reused from any round of the tournament
+with the same set hash and label. Per task the score is the resolved rate over its scored runs; a task not scored for
+either model is left out for both, and fewer than TB2_MIN_SCORED_FRACTION of the tasks scored, or two models run on
+different tooling (box GPU type, pins, agent cap), fails closed.
 
 Gate sets (build_gate_set): one seeded draw per benchmark and tournament (tournament_gate_seed; benchmark_seed per
 benchmark), so every round and every model of a tournament sees the same items of a benchmark. Items come from the
@@ -50,6 +58,7 @@ from ops.tools.benchmarks import ifeval
 from ops.tools.benchmarks import lcb
 from ops.tools.benchmarks import maths
 from ops.tools.benchmarks import mmlu_pro
+from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import select_items
@@ -103,6 +112,13 @@ GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
 }
 
 
+# The TB2 box runner the gates use when GATE_TB2_ENABLED (tb2_box.TB2BoxRunner or anything with its evaluate). None: tb2
+# fails closed. Tests replace it with a runner on a fake box.
+TB2_RUNNER = None
+TB2_POOL: ItemLoader = tb2_box.load_pool
+TB2_BENCHMARK = "tb2"
+
+
 class GateSetError(RuntimeError):
     pass
 
@@ -146,7 +162,7 @@ def build_gate_set(benchmark: str, seed: int, loaders: dict[str, ItemLoader] | N
     without a GRPO gate (tb2), an empty pool or repeated item ids."""
     loaders = GATE_LOADERS if loaders is None else loaders
     if benchmark not in GATE_REWARDS or benchmark not in loaders:
-        raise GateSetError(f"{benchmark} has no GRPO gate" + (" (the TB2 runner is build plan C8)" if benchmark == "tb2" else ""))
+        raise GateSetError(f"{benchmark} has no GRPO gate" + (" (it runs on the TB2 box runner)" if benchmark == "tb2" else ""))
     pool = loaders[benchmark]()
     ids = [item.id for item in pool]
     if len(set(ids)) != len(ids):
@@ -326,6 +342,146 @@ def _closed(run: GateRun, benchmark: str, error: str) -> GateRun:
     return run
 
 
+def tb2_task_set(seed: int) -> tuple[int, list[str], str]:
+    """(draw seed, task ids, set hash) of the tournament's TB2 gate set."""
+    pool = TB2_POOL()
+    ids = [item.id for item in pool]
+    if len(set(ids)) != len(ids):
+        raise GateSetError("tb2: the task pool repeats ids")
+    draw_seed = benchmark_seed(seed, TB2_BENCHMARK)
+    tasks = [item.id for item in select_items(pool, bcst.TB2_TASKS, draw_seed)]
+    if not tasks:
+        raise GateSetError("tb2: empty task pool")
+    digest = hashlib.sha256(json.dumps([tasks, bcst.TB2_RUNS_PER_TASK]).encode()).hexdigest()
+    return draw_seed, tasks, digest
+
+
+def _tb2_stored(rows: list[dict], label: str, set_hash: str, round_number: int) -> dict | None:
+    """label's stored TB2 runs on the set: {runs, tooling, round} from this round if there, else another round's."""
+    by_round: dict[int, dict[int, dict]] = {}
+    for row in rows:
+        details = row.get("details") or {}
+        if row["hotkey"] == label and details.get("set_hash") == set_hash:
+            by_round.setdefault(row["round_number"], {})[row["run_index"]] = row
+    for number in sorted(by_round, key=lambda n: (n != round_number, n)):
+        runs = by_round[number]
+        if set(runs) >= set(range(bcst.TB2_RUNS_PER_TASK)):
+            ordered = [runs[i] for i in range(bcst.TB2_RUNS_PER_TASK)]
+            return {
+                "runs": [list(row["item_scores"]) for row in ordered],
+                "tooling": ordered[0]["details"].get("tooling"),
+                "round": number,
+            }
+    return None
+
+
+def _task_means(runs: list[list[float | None]]) -> list[float | None]:
+    out = []
+    for i in range(len(runs[0])):
+        scored = [run[i] for run in runs if run[i] is not None]
+        out.append(sum(scored) / len(scored) if scored else None)
+    return out
+
+
+def _tb2_row(challenger: dict, boss: dict, tasks: list[str], draw_seed: int, set_hash: str, labels: dict) -> dict | str:
+    """The tb2 per-benchmark row from both models' stored runs, or the reason it fails closed."""
+    if challenger["tooling"] != boss["tooling"]:
+        return "the two models were run on different TB2 tooling (box, pins or agent cap)"
+    c_means, b_means = _task_means(challenger["runs"]), _task_means(boss["runs"])
+    kept = [i for i in range(len(tasks)) if c_means[i] is not None and b_means[i] is not None]
+    if len(kept) < bcst.TB2_MIN_SCORED_FRACTION * len(tasks):
+        return f"only {len(kept)} of {len(tasks)} TB2 tasks were scored for both models (infra failures)"
+    c_vec, b_vec = [c_means[i] for i in kept], [b_means[i] for i in kept]
+    return {
+        "challenger_mean": sum(c_vec) / len(kept),
+        "boss_mean": sum(b_vec) / len(kept),
+        "lower_bound": accuracy_gap_lower_bound(c_vec, b_vec),
+        "n_items": len(kept),
+        "n_tasks": len(tasks),
+        "left_out": [tasks[i] for i in range(len(tasks)) if i not in set(kept)],
+        "runs_per_task": bcst.TB2_RUNS_PER_TASK,
+        "seed": draw_seed,
+        "set_hash": set_hash,
+        "tooling": challenger["tooling"],
+        "challenger_model": labels["challenger"],
+        "boss_model": labels["boss"],
+        "boss_runs_from_round": boss["round"],
+        "challenger_runs_from_round": challenger["round"],
+    }
+
+
+async def _tb2_evaluate(
+    tournament_id: str,
+    round_number: int,
+    key: int,
+    tasks: list[str],
+    draw_seed: int,
+    set_hash: str,
+    models: dict[str, tuple[str, str]],
+    db,
+) -> None:
+    """Run each missing model (label -> (repo, revision)) on the TB2 box, one after the other (the runner never shares its
+    GPUs), storing one side_benchmarks row per run. A failure is counted (GATE_EVAL_ATTEMPTS) and retried next call."""
+    for label, (repo, revision) in models.items():
+        try:
+            evaluation = await TB2_RUNNER.evaluate(repo, revision, tasks, bcst.TB2_RUNS_PER_TASK)
+            if evaluation.task_ids != tasks or len(evaluation.runs) != bcst.TB2_RUNS_PER_TASK:
+                raise tb2_box.TB2BoxError("the runner returned another task list or run count")
+            details = {
+                "set_hash": set_hash,
+                "seed": draw_seed,
+                "task_ids": tasks,
+                "repo": repo,
+                "revision": revision,
+                "tooling": evaluation.tooling,
+                "median_output_tok_s": evaluation.median_tok_s(),
+            }
+            for run_index, scores in enumerate(evaluation.runs):
+                await side_sql.insert_side_benchmark(
+                    tournament_id,
+                    label,
+                    TB2_BENCHMARK,
+                    evaluation.run_score(run_index),
+                    db,
+                    run_index=run_index,
+                    item_scores=scores,
+                    details=details,
+                    round_number=round_number,
+                )
+        except Exception as error:  # noqa: BLE001 - counted; fails closed after GATE_EVAL_ATTEMPTS
+            count = _FAILED_EVALS[(tournament_id, key, label)] = _FAILED_EVALS.get((tournament_id, key, label), 0) + 1
+            logger.warning(f"Side gates {tournament_id} tb2: run of {label} failed ({count}): {error}")
+
+
+async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: int, db):
+    """tb2's part of one gate step: ("row", row), ("closed", reason) or ("pending", a function giving the run to await)."""
+    if TB2_RUNNER is None:
+        return "closed", "no TB2 runner is configured (gates.TB2_RUNNER: a rented box with Docker and network)"
+    key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[TB2_BENCHMARK])
+    try:
+        draw_seed, tasks, set_hash = tb2_task_set(seed)
+    except Exception as error:  # noqa: BLE001 - fail closed
+        return "closed", f"{type(error).__name__}: {error}"
+    rows = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=TB2_BENCHMARK)
+    found, missing = {}, {}
+    for role, (label, repo, revision) in models.items():
+        stored = _tb2_stored(rows, label, set_hash, round_number)
+        if stored is not None:
+            found[role] = stored
+        elif label not in missing:
+            if _FAILED_EVALS.get((tournament_id, key, label), 0) >= bcst.GATE_EVAL_ATTEMPTS:
+                return "closed", f"the TB2 run of {label} failed {bcst.GATE_EVAL_ATTEMPTS} times"
+            missing[label] = (repo, revision)
+    if missing:
+        return "pending", lambda: _tb2_evaluate(tournament_id, round_number, key, tasks, draw_seed, set_hash, missing, db)
+    labels = {role: label for role, (label, _, _) in models.items()}
+    row = _tb2_row(found["challenger"], found["boss"], tasks, draw_seed, set_hash, labels)
+    if isinstance(row, str):
+        return "closed", row
+    row["eval_key"] = key
+    return "row", row
+
+
 async def run_round_gates(tournament_id: str, round_number: int, start_repo: str, candidate_repo: str, config) -> GateRun | None:
     """One step of the gates of candidate_repo (the challenger) against start_repo (the boss: the round's start model, or
     the final's boss) on round_number's gate benchmarks. None while a step ran or is still needed (call again); the
@@ -350,9 +506,20 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
     seed = tournament_gate_seed(tournament_id)
 
     pending: list[tuple[int, GateSet, list[list[str]], dict[str, tuple[str, str]]]] = []
+    tb2_pending = []
     for name in names:
         if name not in GATE_BENCHMARK_INDEX:
             return _closed(run, name, f"{name} is not a gate benchmark")
+        if name == TB2_BENCHMARK:
+            kind, value = await _tb2_step(tournament_id, round_number, models, seed, db)
+            if kind == "closed":
+                return _closed(run, name, value)
+            if kind == "pending":
+                tb2_pending.append(value)
+            else:
+                run.allowances[name] = gate_allowance(name, value["n_items"])
+                run.per_benchmark[name] = value
+            continue
         key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
         try:
             gate_set = _gate_set(name, seed)
@@ -396,8 +563,10 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
             "boss_vector_from_key": b_key,
             "challenger_vector_from_key": c_key,
         }
-    if pending:  # one step: every missing eval of every benchmark at once (each shard waits for eval GPU capacity)
-        await asyncio.gather(*(_evaluate(tournament_id, *work, start_repo, db) for work in pending))
+    if pending or tb2_pending:  # one step: every missing eval of every benchmark at once (shards wait for eval GPUs)
+        await asyncio.gather(
+            *(_evaluate(tournament_id, *work, start_repo, db) for work in pending), *(start() for start in tb2_pending)
+        )
         return None
     return run
 

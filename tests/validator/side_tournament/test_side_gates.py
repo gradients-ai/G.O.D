@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from ops.tools.benchmarks import constants as bcst
+from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
 from validator.side_tournament import driver
 from validator.side_tournament import evals
@@ -122,6 +123,7 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(gates, "_SET_CACHE", {})
     monkeypatch.setattr(gates, "_FAILED_EVALS", {})
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
+    monkeypatch.setattr(gates, "TB2_RUNNER", None)
 
 
 @pytest.fixture
@@ -182,7 +184,7 @@ def test_build_gate_set_is_a_seeded_draw_of_grpo_records_with_the_matching_rewar
 
 
 def test_build_gate_set_refuses_tb2_empty_pools_and_repeated_ids():
-    with pytest.raises(gates.GateSetError, match="C8"):
+    with pytest.raises(gates.GateSetError, match="TB2 box runner"):
         gates.build_gate_set("tb2", 1, {})
     with pytest.raises(gates.GateSetError, match="empty"):
         gates.build_gate_set("maths", 1, {"maths": list})
@@ -249,10 +251,10 @@ async def test_a_benchmark_that_cannot_be_built_fails_closed(store, monkeypatch)
     assert outcome.ran and outcome.passed is False and outcome.gates["reason"].startswith("lcb failed closed")
 
 
-async def test_tb2_enabled_fails_the_final_closed(store, monkeypatch):
+async def test_tb2_enabled_without_a_runner_fails_the_final_closed(store, monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
     run = await _until_done(store, stages.SIDE_FINAL_ROUND_NUMBER, BASE, X)
-    assert "C8" in run.per_benchmark["tb2"]["error"]
+    assert "no TB2 runner" in run.per_benchmark["tb2"]["error"]
     from ops.tools.benchmarks.gates import uplift_rule
 
     allowances = {name: value for name, value in run.allowances.items() if value is not None}
@@ -347,3 +349,161 @@ async def test_driver_hook_applies_no_regression_and_stores_no_mean(store):
     assert await gates.driver_round_gates(TID, 1, BASE, "h2", Y, store.config) is None  # the start model is reused
     outcome = await gates.driver_round_gates(TID, 1, BASE, "h2", Y, store.config)
     assert outcome.passed is True and outcome.gates["dropped"] == ["lcb"]
+
+
+# ---- tb2 on the TB2 box runner (build plan C8)
+
+FINAL = stages.SIDE_FINAL_ROUND_NUMBER
+TB2_TASKS = [f"task-{i}" for i in range(12)]
+
+
+class FakeTB2Runner:
+    """TB2BoxRunner.evaluate without a box: per (repo, task) a resolved rate, rounded over the runs; infra -> None."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, tuple[str, ...], int]] = []
+        self.rates: dict[str, float] = {}  # repo -> rate on every task; default 0.4
+        self.infra: dict[str, set[str]] = {}  # repo -> tasks never scored
+        self.fail: dict[str, int] = {}
+        self.tooling = {"gpu_name": "NVIDIA H200", "gpus": 8, "agent_timeout_s": 900}
+
+    async def evaluate(self, repo, revision, task_ids, runs):
+        self.calls.append((repo, revision, tuple(task_ids), runs))
+        if self.fail.get(repo, 0) > 0:
+            self.fail[repo] -= 1
+            raise tb2_box.TB2BoxError("box lost")
+        passes = round(self.rates.get(repo, 0.4) * runs)
+        scores = [
+            [None if task in self.infra.get(repo, set()) else (1.0 if r < passes else 0.0) for task in task_ids]
+            for r in range(runs)
+        ]
+        return tb2_box.TB2Evaluation(repo, revision, list(task_ids), scores, dict(self.tooling))
+
+
+@pytest.fixture
+def tb2_store(store, monkeypatch):
+    store.benchmarks = []
+
+    async def insert(tid, hotkey, benchmark, score, db, run_index=0, item_scores=None, details=None, round_number=FINAL):
+        store.benchmarks = [
+            row
+            for row in store.benchmarks
+            if (row["tournament_id"], row["round_number"], row["hotkey"], row["benchmark"], row["run_index"])
+            != (tid, round_number, hotkey, benchmark, run_index)
+        ]
+        store.benchmarks.append(
+            dict(
+                tournament_id=tid,
+                round_number=round_number,
+                hotkey=hotkey,
+                benchmark=benchmark,
+                run_index=run_index,
+                score=score,
+                item_scores=list(item_scores),
+                details=json.loads(json.dumps(details)),
+            )
+        )
+
+    async def get(tid, db, benchmark=None, round_number=None):
+        return [
+            dict(row)
+            for row in store.benchmarks
+            if row["tournament_id"] == tid
+            and (benchmark is None or row["benchmark"] == benchmark)
+            and (round_number is None or row["round_number"] == round_number)
+        ]
+
+    monkeypatch.setattr(gates.side_sql, "insert_side_benchmark", insert)
+    monkeypatch.setattr(gates.side_sql, "get_side_benchmarks", get)
+    monkeypatch.setattr(gates, "TB2_POOL", lambda: [BenchmarkItem(task, "") for task in TB2_TASKS])
+    monkeypatch.setattr(bcst, "TB2_TASKS", 10)
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
+    store.tb2 = FakeTB2Runner()
+    monkeypatch.setattr(gates, "TB2_RUNNER", store.tb2)
+    return store
+
+
+def test_the_tb2_pool_is_the_runners_87_tasks():
+    assert gates.TB2_POOL is tb2_box.load_pool and len(tb2_box.load_pool()) == 87
+
+
+async def test_tb2_runs_both_models_on_the_same_seeded_tasks_and_stores_each_run(tb2_store):
+    store = tb2_store
+    store.tb2.rates[X] = 0.6
+    run = await _until_done(store, FINAL, BASE, X)
+    assert run.benchmarks == ["ifeval", "maths", "mmlu_pro", "tb2"]
+    assert [(repo, rev) for repo, rev, _, _ in store.tb2.calls] == [(X, "rev-x1"), (BASE, "rev-base")]
+    tasks = {call[2] for call in store.tb2.calls}
+    assert len(tasks) == 1 and len(next(iter(tasks))) == 10 and {call[3] for call in store.tb2.calls} == {bcst.TB2_RUNS_PER_TASK}
+    _, drawn, set_hash = gates.tb2_task_set(gates.tournament_gate_seed(TID))
+    assert list(next(iter(tasks))) == drawn
+    row = run.per_benchmark["tb2"]
+    assert (row["challenger_mean"], row["boss_mean"], row["n_items"], row["left_out"]) == (
+        pytest.approx(0.6),
+        pytest.approx(0.4),
+        10,
+        [],
+    )
+    assert row["set_hash"] == set_hash and run.allowances["tb2"] == bcst.GATE_ALLOWANCES["tb2"]
+    stored = [r for r in store.benchmarks if r["benchmark"] == "tb2"]
+    assert len(stored) == 2 * bcst.TB2_RUNS_PER_TASK and {r["round_number"] for r in stored} == {FINAL}
+    assert {r["hotkey"] for r in stored} == {gates.model_label(X, "rev-x1"), gates.model_label(BASE, "rev-base")}
+    assert all(r["details"]["task_ids"] == drawn and len(r["item_scores"]) == 10 for r in stored)
+    again = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)  # idempotent: nothing runs again
+    assert again == run and len(store.tb2.calls) == 2
+
+
+async def test_tb2_resumes_after_a_restart_with_the_missing_model_only(tb2_store, monkeypatch):
+    store = tb2_store
+    store.tb2.fail[X] = 1
+    assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None
+    monkeypatch.setattr(gates, "_FAILED_EVALS", {})
+    monkeypatch.setattr(gates, "_SET_CACHE", {})
+    assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None
+    assert [repo for repo, *_ in store.tb2.calls] == [X, BASE, X]
+    run = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)
+    assert run is not None and "error" not in run.per_benchmark["tb2"]
+
+
+async def test_a_tb2_task_not_scored_for_one_model_is_left_out_for_both(tb2_store):
+    store = tb2_store
+    _, drawn, _ = gates.tb2_task_set(gates.tournament_gate_seed(TID))
+    store.tb2.infra[X] = {drawn[0]}
+    run = await _until_done(store, FINAL, BASE, X)
+    row = run.per_benchmark["tb2"]
+    assert row["n_items"] == 9 and row["left_out"] == [drawn[0]] and row["n_tasks"] == 10
+
+
+async def test_too_few_scored_tb2_tasks_fail_closed(tb2_store):
+    store = tb2_store
+    _, drawn, _ = gates.tb2_task_set(gates.tournament_gate_seed(TID))
+    store.tb2.infra[BASE] = set(drawn[:3])  # 7 of 10 scored: below TB2_MIN_SCORED_FRACTION
+    run = await _until_done(store, FINAL, BASE, X)
+    assert run.failed == "tb2" and "7 of 10" in run.per_benchmark["tb2"]["error"]
+
+
+async def test_tb2_runs_on_different_tooling_fail_closed(tb2_store):
+    store = tb2_store
+    assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None  # both stored on H200
+    for row in store.benchmarks:
+        if row["hotkey"] == gates.model_label(BASE, "rev-base"):
+            row["details"]["tooling"] = {**row["details"]["tooling"], "gpu_name": "NVIDIA A100"}
+    run = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)
+    assert run.failed == "tb2" and "tooling" in run.per_benchmark["tb2"]["error"]
+
+
+async def test_a_tb2_run_that_keeps_failing_fails_closed(tb2_store):
+    store = tb2_store
+    store.tb2.fail[X] = 100
+    for _ in range(bcst.GATE_EVAL_ATTEMPTS):
+        assert await gates.run_round_gates(TID, FINAL, BASE, X, store.config) is None
+    run = await gates.run_round_gates(TID, FINAL, BASE, X, store.config)
+    assert run.failed == "tb2" and "failed 3 times" in run.per_benchmark["tb2"]["error"]
+
+
+async def test_tb2_stays_out_of_rounds_1_and_2_and_of_the_final_when_off(tb2_store, monkeypatch):
+    store = tb2_store
+    await _until_done(store, 1, BASE, X)
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
+    run = await _until_done(store, FINAL, BASE, X)
+    assert "tb2" not in run.benchmarks and store.tb2.calls == []

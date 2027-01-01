@@ -68,7 +68,8 @@ GATE_ALLOWANCES: dict[str, float | None] = {
 }
 GATE_NOISE_SDS = 1.0  # placeholder: allowance = this many noise sds (then rounded up): "just above the noise"
 GATE_ALLOWANCE_STEP = 0.005
-# Off until the TB2 runner (build plan C8) exists. On without a runner, TB2 fails the final's gate closed.
+# Off by default: TB2 needs a rented GPU box (ops/tools/benchmarks/tb2_box.py). On, the final gates on tb2 through
+# validator.side_tournament.gates.TB2_RUNNER; on without a runner set there, TB2 fails the final's gate closed.
 GATE_TB2_ENABLED = False
 # Bot default: a gate eval of one model that fails this many times in one validator process fails the gate closed.
 GATE_EVAL_ATTEMPTS = 3
@@ -93,4 +94,15 @@ IFEVAL_MAX_TOKENS = 2_048
 MMLU_PRO_MAX_TOKENS = 4_096
 LCB_TEST_TIMEOUT_S = 6.0
 TB2_CONCURRENCY = 4
+
+# --- The TB2 box runner (tb2_box.py, build plan C8). Values from the team's TB2 runs (conclusions C62, C67). -------------
+# Agent wall-clock cap per trial. 900 s is the 15-min limit of C67 (the published table's limit).
+TB2_AGENT_TIMEOUT_S = 900
+# Concurrent trials per GPU of the box. The limit is wall-clock, so a score depends on decode speed: keep this fixed, never
+# share the box's GPUs between two models, and only compare vectors from the same GPU type (the runner records it).
+TB2_TASKS_PER_GPU = 6
+# Above this many concurrent trials Docker runs out of bridge subnets unless daemon.json sets default-address-pools.
+TB2_DOCKER_POOLS_CONCURRENCY = 32
+# A gate needs at least this share of its tasks scored for both models (infra failures are rerun once, then left out).
+TB2_MIN_SCORED_FRACTION = 0.8
 GENERATION_CONCURRENCY = 16

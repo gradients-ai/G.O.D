@@ -11,6 +11,7 @@ SHARDS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224
 CASCADE_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224230000_side_cascade_stages.sql"
 STAGE_REVIEW_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224234000_side_answers_stage_review.sql"
 HEAD_TO_HEADS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224233000_side_round_boss_head_to_heads.sql"
+BENCHMARKS_ROUND_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224235000_side_benchmarks_round.sql"
 # Every side tournament migration, in the order dbmate applies them.
 SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20261224*_side_*.sql"))
 TABLES = ("side_submissions", "side_pool", "side_evals", "side_benchmarks")
@@ -66,9 +67,25 @@ def test_the_shards_migration_adds_and_drops_its_table_and_columns():
         assert f"DROP COLUMN IF EXISTS {column}" in down
 
 
+def test_the_benchmarks_round_migration_adds_round_number_to_the_key():
+    up, down = BENCHMARKS_ROUND_MIGRATION.read_text().split("-- migrate:down")
+    assert up.startswith("-- migrate:up")
+    assert "ADD COLUMN IF NOT EXISTS round_number SMALLINT NOT NULL DEFAULT 4" in up
+    assert "PRIMARY KEY (tournament_id, round_number, hotkey, benchmark, run_index)" in up
+    assert "PRIMARY KEY (tournament_id, hotkey, benchmark, run_index)" in down and "DROP COLUMN IF EXISTS round_number" in down
+    assert "ON CONFLICT (tournament_id, round_number, hotkey, benchmark, run_index)" in inspect.getsource(
+        side_tournament.insert_side_benchmark
+    )
+
+
 def test_the_cascade_migration_is_a_full_pair_followed_by_the_head_to_heads_column():
     assert SIDE_MIGRATIONS.index(CASCADE_MIGRATION) > SIDE_MIGRATIONS.index(SHARDS_MIGRATION)
-    assert SIDE_MIGRATIONS[-3:] == [CASCADE_MIGRATION, HEAD_TO_HEADS_MIGRATION, STAGE_REVIEW_MIGRATION]
+    assert SIDE_MIGRATIONS[-4:] == [
+        CASCADE_MIGRATION,
+        HEAD_TO_HEADS_MIGRATION,
+        STAGE_REVIEW_MIGRATION,
+        BENCHMARKS_ROUND_MIGRATION,
+    ]
     up, down = HEAD_TO_HEADS_MIGRATION.read_text().split("-- migrate:down")
     assert up.startswith("-- migrate:up")
     assert "ALTER TABLE side_round_results ADD COLUMN IF NOT EXISTS boss_head_to_heads JSONB;" in up
@@ -231,6 +248,11 @@ async def test_helpers_round_trip(connection: asyncpg.Connection):
 
     await side_tournament.insert_side_benchmark("side_1", "hk", "ifeval", 0.7, db, details={"n": 3})
     assert len(await side_tournament.get_side_benchmarks("side_1", db, benchmark="ifeval")) == 1
+    await side_tournament.insert_side_benchmark("side_1", "hk", "tb2", 0.5, db, item_scores=[1.0, None], round_number=1)
+    await side_tournament.insert_side_benchmark("side_1", "hk", "tb2", 0.6, db, item_scores=[0.0, 1.0])
+    rows = await side_tournament.get_side_benchmarks("side_1", db, benchmark="tb2")
+    assert [(row["round_number"], row["item_scores"]) for row in rows] == [(1, [1.0, None]), (4, [0.0, 1.0])]
+    assert len(await side_tournament.get_side_benchmarks("side_1", db, round_number=1)) == 1
 
 
 async def test_the_migration_is_reversible(connection: asyncpg.Connection):

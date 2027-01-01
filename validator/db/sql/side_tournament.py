@@ -6,6 +6,7 @@ import validator.db.constants as cst
 from validator.db.database import PSQLDB
 from validator.side_tournament.stages import DEFAULT_STAGE
 from validator.side_tournament.stages import POOL_SPLITS
+from validator.side_tournament.stages import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.stages import as_stage
 from validator.side_tournament.stages import round_split_name
 
@@ -385,20 +386,23 @@ async def insert_side_benchmark(
     score: float,
     psql_db: PSQLDB,
     run_index: int = 0,
-    item_scores: list[float] | None = None,
+    item_scores: list[float | None] | None = None,
     details: dict | None = None,
+    round_number: int = SIDE_FINAL_ROUND_NUMBER,
 ) -> None:
+    """One benchmark run of a model in a round (the final by default). item_scores may hold None (an item not scored)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         await connection.execute(
             f"""
             INSERT INTO {cst.SIDE_BENCHMARKS_TABLE}
-                (tournament_id, hotkey, benchmark, run_index, score, item_scores, details)
-            VALUES ($1, $2, $3, $4, $5, $6, $7::JSONB)
-            ON CONFLICT (tournament_id, hotkey, benchmark, run_index)
+                (tournament_id, round_number, hotkey, benchmark, run_index, score, item_scores, details)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::JSONB)
+            ON CONFLICT (tournament_id, round_number, hotkey, benchmark, run_index)
             DO UPDATE SET score = EXCLUDED.score, item_scores = EXCLUDED.item_scores, details = EXCLUDED.details
             """,
             tournament_id,
+            round_number,
             hotkey,
             benchmark,
             run_index,
@@ -408,19 +412,29 @@ async def insert_side_benchmark(
         )
 
 
-async def get_side_benchmarks(tournament_id: str, psql_db: PSQLDB, benchmark: str | None = None) -> list[dict]:
+async def get_side_benchmarks(
+    tournament_id: str, psql_db: PSQLDB, benchmark: str | None = None, round_number: int | None = None
+) -> list[dict]:
+    """A tournament's benchmark runs, of every round unless round_number is given. details is decoded."""
     async with await psql_db.connection() as connection:
         connection: Connection
         rows = await connection.fetch(
             f"""
             SELECT * FROM {cst.SIDE_BENCHMARKS_TABLE}
-            WHERE tournament_id = $1 AND ($2::TEXT IS NULL OR benchmark = $2)
-            ORDER BY benchmark, hotkey, run_index
+            WHERE tournament_id = $1 AND ($2::TEXT IS NULL OR benchmark = $2) AND ($3::SMALLINT IS NULL OR round_number = $3)
+            ORDER BY benchmark, round_number, hotkey, run_index
             """,
             tournament_id,
             benchmark,
+            round_number,
         )
-        return [dict(row) for row in rows]
+        out = []
+        for row in rows:
+            item = dict(row)
+            if isinstance(item.get("details"), str):
+                item["details"] = json.loads(item["details"])
+            out.append(item)
+        return out
 
 
 async def update_side_submission_code_review(
