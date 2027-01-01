@@ -327,6 +327,7 @@ class CascadeStartModelPublic(PublicModel):
 
 class CascadeStageEntrantPublic(PublicModel):
     hotkey: str
+    is_boss: bool = False
     score: float | None = None
     rank: int | None = None
     advanced: bool = False
@@ -350,14 +351,17 @@ class CascadeStagePublic(PublicModel):
 class CascadeCrownComparisonPublic(PublicModel):
     benchmark: str
     label: str
+    challenger_score: float | None = None
+    boss_score: float | None = None
     delta: float | None = None
+    lower_bound: float | None = None
     outcome: str
+    crown_outcome: str | None = None
 
 
 class CascadeFinalPublic(PublicModel):
     challenger_hotkey: str | None = None
     runner_up_hotkey: str | None = None
-    regression_passed: bool | None = None
     comparisons: list[CascadeCrownComparisonPublic] = Field(default_factory=list)
     wins: int = 0
     needed: int | None = None

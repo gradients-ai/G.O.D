@@ -439,13 +439,23 @@ CASCADE = {
     ],
     "final": {
         "challenger_hotkey": HOTKEY,
-        "comparisons": [{"benchmark": "ifeval", "label": "IFEval", "delta": 0.02, "outcome": "win"}],
+        "comparisons": [
+            {"benchmark": "ifeval", "label": "IFEval", "delta": 0.02, "lower_bound": 0.004, "outcome": "win", "reason": "x"}
+        ],
         "wins": 1,
         "needed": 3,
         "of": 5,
         "verdict": "pending",
     },
-    "prize": {"emission_share": 0.2, "final": False, "places": []},
+    "prize": {
+        "emission_share": 0.2,
+        "final": True,
+        "places": [
+            {"position": 1, "hotkey": HOTKEY, "share": 0.95, "bonus_wins": 0},
+            {"position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 2},
+        ],
+        "of_total": 0.2,
+    },
 }
 
 
@@ -461,9 +471,27 @@ async def test_tournament_details_pass_the_cascade_block_through_its_allowlist()
 
     block = body["cascade"]
     assert body["cascade_tournament_weight"] == 0.2
-    assert block["stages"][0]["entrants"][0] == {"hotkey": HOTKEY, "score": 0.8, "rank": 1, "advanced": True, "rejected": False}
+    assert block["stages"][0]["entrants"][0] == {
+        "hotkey": HOTKEY,
+        "is_boss": False,
+        "score": 0.8,
+        "rank": 1,
+        "advanced": True,
+        "rejected": False,
+    }
     assert "gates" not in block["stages"][0]
-    assert block["final"]["comparisons"][0]["outcome"] == "win"
+    assert block["final"]["comparisons"][0] == {
+        "benchmark": "ifeval",
+        "label": "IFEval",
+        "challenger_score": None,
+        "boss_score": None,
+        "delta": 0.02,
+        "lower_bound": 0.004,
+        "outcome": "win",
+        "crown_outcome": None,
+    }
+    assert block["prize"]["places"][1] == {"position": 2, "hotkey": "b", "share": 0.15, "bonus_wins": 2}
+    assert block["prize"]["of_total"] == 0.2
     assert latest["cascade"]["cascade"]["boss_hotkey"] == "z"
 
 
@@ -471,9 +499,8 @@ async def test_tournament_details_pass_the_cascade_block_through_its_allowlist()
 async def test_cascade_questions_are_streamed_with_the_validators_cache_headers() -> None:
     validator = FakeValidator()
     body = b'{"stage": "if", "questions": [{"id": "if-1", "prompt": "p", "extra": {}}], "n_questions": 1}'
-    validator.routes["/v1/cascade/questions"] = httpx.Response(
-        200, content=body, headers={"content-type": "application/json", "etag": '"if-v"', "cache-control": "public, max-age=86400"}
-    )
+    headers = {"content-type": "application/json", "etag": '"if-v"', "cache-control": "public, max-age=86400"}
+    validator.routes["/v1/cascade/questions"] = httpx.Response(200, content=body, headers=headers)
     async with client(validator) as api:
         first = await api.get("/cascade/questions", params={"stage": "if"})
         second = await api.get("/cascade/questions", params={"stage": "if"})

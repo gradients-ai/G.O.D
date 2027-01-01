@@ -138,13 +138,13 @@ async def test_a_crowned_week_shows_every_stage_the_crown_and_the_prize(monkeypa
 
     final = block.final
     assert (final.challenger_hotkey, final.runner_up_hotkey) == ("b", "a")
-    assert final.regression_passed is True
-    assert [(c.benchmark, c.label, c.outcome) for c in final.comparisons] == [
-        ("ifeval", "IFEval", "win"),
-        ("maths", "AIME", "ahead"),
-        ("lcb", "LiveCodeBench", "level"),
+    assert [(c.benchmark, c.label, c.outcome, c.crown_outcome.value) for c in final.comparisons] == [
+        ("ifeval", "IFEval", "win", "win"),
+        ("maths", "AIME", "tie", "within_smaller"),
+        ("lcb", "LiveCodeBench", "tie", "within_larger"),
     ]
     assert final.comparisons[0].delta == pytest.approx(0.021)
+    assert all(c.challenger_score is None and c.boss_score is None for c in final.comparisons)
     assert (final.wins, final.needed, final.of) == (1, 1, 3)
     assert final.verdict == "crowned" and final.champion_hotkey == "b"
 
@@ -157,8 +157,54 @@ async def test_a_crowned_week_shows_every_stage_the_crown_and_the_prize(monkeypa
     assert prize.of_total == pytest.approx(EMISSION_CASCADE_SHARE)
 
     text = block.model_dump_json()
-    for private in ("secret", "gate detail", "private", "uplifts", "copy check", "m-b"):
+    for private in ("secret", "gate detail", "private", "uplifts", "copy check", "m-b", "vs_boss", "regression"):
         assert private not in text
+    assert not any(e.is_boss for s in block.stages for e in s.entrants)
+
+
+@pytest.mark.asyncio
+async def test_a_crown_benchmark_beyond_the_allowance_is_a_loss_and_an_unmeasured_lead_is_null(monkeypatch):
+    crown = {"crown": {"benchmarks": {
+        "tb2": {"outcome": "beyond", "improvement": None, "deficit": float("inf"), "reason": "no valid challenger result"},
+        "gpqa_diamond": {"outcome": "win", "improvement": 0.05, "lower_bound": 0.01, "deficit": 0.0},
+        "mmlu_pro": {"outcome": "something new", "improvement": float("-inf")},
+    }}}  # fmt: skip
+    _patch(
+        monkeypatch,
+        submissions=[_sub("a")],
+        results=[],
+        scores=[],
+        counts={},
+        candidates=[{"hotkey": "a", "gates_passed": False, "gates": crown}],
+        verdict=None,
+        payouts=[],
+        previous={"champion_hotkey": "z", "champion_tournament_id": "tourn_prev"},
+    )
+    comparisons = {c.benchmark: c for c in (await dashboard.cascade_details(TOURNAMENT, None)).final.comparisons}
+    assert (comparisons["tb2"].outcome, comparisons["tb2"].delta) == ("loss", None)
+    assert (comparisons["gpqa_diamond"].outcome, comparisons["gpqa_diamond"].lower_bound) == ("win", 0.01)
+    assert (comparisons["mmlu_pro"].outcome, comparisons["mmlu_pro"].delta) == ("loss", None)
+    assert comparisons["tb2"].label == "Terminal-Bench 2"
+
+
+@pytest.mark.asyncio
+async def test_a_boss_row_with_a_round_score_is_flagged(monkeypatch):
+    _patch(
+        monkeypatch,
+        submissions=[_sub("a")],
+        results=[_result(1, "if", advanced=["a"], winner="a")],
+        scores=[
+            {"round_number": 1, "hotkey": dashboard.BOSS_HOTKEY, "total": 100.0, "n": 500},
+            {"round_number": 1, "hotkey": "a", "total": 300.0, "n": 500},
+        ],
+        counts={1: 500},
+        candidates=[],
+        verdict=None,
+        payouts=[],
+        previous={"champion_hotkey": "z", "champion_tournament_id": "tourn_prev"},
+    )
+    r1 = (await dashboard.cascade_details(TOURNAMENT, None)).stages[0]
+    assert [(e.hotkey, e.is_boss, e.rank) for e in r1.entrants] == [("a", False, 1), (dashboard.BOSS_HOTKEY, True, 2)]
 
 
 @pytest.mark.asyncio

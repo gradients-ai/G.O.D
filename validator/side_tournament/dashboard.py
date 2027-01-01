@@ -9,6 +9,7 @@ Round shape: round 1 IF, round 2 maths, the code final (round 4), then the crown
 boss's stored benchmark scores. The boss does not play a round, so a round has no head-to-head against it."""
 
 import json
+import math
 
 import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.side_tournament_dashboard as dashboard_sql
@@ -27,6 +28,7 @@ from validator.tournament.models import CascadeStage
 from validator.tournament.models import CascadeStageEntrant
 from validator.tournament.models import CascadeStartModel
 from validator.tournament.models import CascadeTournamentData
+from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import TournamentData
 
 
@@ -43,8 +45,13 @@ BENCHMARK_LABELS = {
     "gpqa_diamond": "GPQA-Diamond",
 }
 
-# The crown's outcomes (HeadToHeadOutcome) in the words of the miner guide.
-CROWN_OUTCOMES = {"win": "win", "within_smaller": "ahead", "within_larger": "level", "beyond": "beyond"}
+# The crown's outcomes (HeadToHeadOutcome) as the page shows them: a non-win within the allowance is a tie, beyond it a loss.
+CROWN_OUTCOMES = {
+    HeadToHeadOutcome.WIN: "win",
+    HeadToHeadOutcome.WITHIN_SMALLER: "tie",
+    HeadToHeadOutcome.WITHIN_LARGER: "tie",
+    HeadToHeadOutcome.BEYOND: "loss",
+}
 
 
 def _json(value) -> dict:
@@ -53,19 +60,17 @@ def _json(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _entrants(
-    hotkeys: list[str], scores: dict[str, float], advanced: set[str], rejected: set[str]
-) -> list[CascadeStageEntrant]:
-    """Scored entrants best first (rank 1 the best mean; ties by hotkey), then the unscored by hotkey."""
-    seen = [hotkey for hotkey in dict.fromkeys(hotkeys) if hotkey != BOSS_HOTKEY]
+def _entrants(hotkeys: list[str], scores: dict[str, float], advanced: set[str], rejected: set[str]) -> list[CascadeStageEntrant]:
+    """Scored entrants best first (rank 1 the best mean; ties by hotkey), then the unscored by hotkey. The boss plays no
+    round, so its row is listed (is_boss) only when the round has a score of it."""
+    seen = [h for h in dict.fromkeys(hotkeys) if h != BOSS_HOTKEY or h in scores]
     scored = sorted((h for h in seen if h in scores), key=lambda h: (-scores[h], h))
     unscored = sorted(h for h in seen if h not in scores)
-    out = [
-        CascadeStageEntrant(hotkey=h, score=scores[h], rank=i, advanced=h in advanced, rejected=h in rejected)
-        for i, h in enumerate(scored, start=1)
-    ]
-    out += [CascadeStageEntrant(hotkey=h, advanced=h in advanced, rejected=h in rejected) for h in unscored]
-    return out
+
+    def entrant(h: str, **ranked) -> CascadeStageEntrant:
+        return CascadeStageEntrant(hotkey=h, is_boss=h == BOSS_HOTKEY, advanced=h in advanced, rejected=h in rejected, **ranked)
+
+    return [entrant(h, score=scores[h], rank=i) for i, h in enumerate(scored, start=1)] + [entrant(h) for h in unscored]
 
 
 def _stage(
@@ -106,6 +111,23 @@ def _crown_benchmarks() -> tuple[str, ...]:
     return gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
 
 
+def _comparison(name: str, row: dict) -> CascadeCrownComparison:
+    """A stored crown row (gates.crown_record); an outcome it does not name is a loss, as the crown rule reads it."""
+    try:
+        crown_outcome = HeadToHeadOutcome(row.get("outcome"))
+    except ValueError:
+        crown_outcome = HeadToHeadOutcome.BEYOND
+    delta = row.get("improvement")
+    return CascadeCrownComparison(
+        benchmark=name,
+        label=BENCHMARK_LABELS.get(name, name),
+        delta=delta if isinstance(delta, (int, float)) and math.isfinite(delta) else None,
+        lower_bound=row.get("lower_bound"),
+        outcome=CROWN_OUTCOMES[crown_outcome],
+        crown_outcome=crown_outcome,
+    )
+
+
 def _final(final_stage: CascadeStage, candidates: list[dict], verdict: dict | None, week_one: bool, runner_up: str | None):
     """The final: its challenger (the candidate whose checks ran, else the best final score), the crown's per-benchmark
     outcomes (pending until it runs; none in week 1, where there is no boss to compare with) and the verdict."""
@@ -119,17 +141,8 @@ def _final(final_stage: CascadeStage, candidates: list[dict], verdict: dict | No
     runner_up = others[0] if others else (runner_up if runner_up != challenger_hotkey else None)
 
     gate_view = _json(challenger.get("gates")) if challenger else {}
-    regression = gate_view.get("regression") or {}
     crown = gate_view.get("crown") or {}
-    comparisons = [
-        CascadeCrownComparison(
-            benchmark=name,
-            label=BENCHMARK_LABELS.get(name, name),
-            delta=row.get("improvement"),
-            outcome=CROWN_OUTCOMES.get(row.get("outcome"), "beyond"),
-        )
-        for name, row in (crown.get("benchmarks") or {}).items()
-    ]
+    comparisons = [_comparison(name, row) for name, row in (crown.get("benchmarks") or {}).items()]
     if not comparisons and not week_one and verdict is None:
         comparisons = [
             CascadeCrownComparison(benchmark=name, label=BENCHMARK_LABELS.get(name, name), outcome="pending")
@@ -148,7 +161,6 @@ def _final(final_stage: CascadeStage, candidates: list[dict], verdict: dict | No
     return CascadeFinal(
         challenger_hotkey=challenger_hotkey,
         runner_up_hotkey=runner_up,
-        regression_passed=regression.get("passed"),
         comparisons=comparisons,
         wins=sum(c.outcome == "win" for c in comparisons),
         needed=max(of - CROWN_MAX_NON_WINS, 0) if of else None,

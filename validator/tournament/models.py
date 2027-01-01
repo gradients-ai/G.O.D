@@ -857,6 +857,7 @@ class CascadeStageEntrant(BaseModel):
     """One player of a Cascade round: its mean score on every question of the round (top-ups included), its rank by it."""
 
     hotkey: str
+    is_boss: bool = False  # the boss's own row (the boss plays no round now, so normally never listed)
     score: float | None = None
     rank: int | None = None
     advanced: bool = False
@@ -881,18 +882,24 @@ class CascadeStage(BaseModel):
 
 class CascadeCrownComparison(BaseModel):
     """One crown benchmark of the final: the challenger against the boss's stored scores. delta is the challenger's lead in
-    score points (fraction, 0.021 = 2.1 points); a model's own score is never served."""
+    score points (fraction, 0.021 = 2.1 points; negative when behind); lower_bound the paired test's lower bound of that
+    lead when stored. A model's own score is never served: challenger_score and boss_score stay None. outcome: win; tie
+    (a non-win within the allowance: crown_outcome within_smaller when strictly ahead, within_larger when level or just
+    behind); loss (beyond the allowance: rules the crown out); pending (not run yet)."""
 
     benchmark: str
     label: str
+    challenger_score: float | None = None
+    boss_score: float | None = None
     delta: float | None = None
-    outcome: Literal["win", "ahead", "level", "beyond", "pending"]
+    lower_bound: float | None = None
+    outcome: Literal["win", "loss", "tie", "pending"]
+    crown_outcome: HeadToHeadOutcome | None = None  # the crown rule's own outcome (crown.py)
 
 
 class CascadeFinal(BaseModel):
     challenger_hotkey: str | None = None
     runner_up_hotkey: str | None = None
-    regression_passed: bool | None = None
     comparisons: list[CascadeCrownComparison] = Field(default_factory=list)
     wins: int = 0
     needed: int | None = None  # wins the crown needs when every benchmark is a win or ahead (of - CROWN_MAX_NON_WINS)
