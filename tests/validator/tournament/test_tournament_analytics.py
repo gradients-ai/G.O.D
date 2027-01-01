@@ -721,14 +721,14 @@ async def test_round_three_classification_task_carries_its_kind_lineage_and_stor
     assert round_three.round_task_top == TEXT_ROUND_THREE_TASK_TOP
     task = round_three.tasks[0]
     assert task.task_kind == "classification"
-    assert task.classification == ClassificationTaskInfo(lineage="jev-qwen3-8b", chunk_index=7, chunks_total=None)
+    assert task.classification == ClassificationTaskInfo(lineage="jev-qwen3-8b", chunk_index=7)
     get_chunks.assert_awaited_once_with([MOCK_FINAL_TASK_ID], mock_config.psql_db)
 
     public = TournamentDetailsPublicResponse.model_validate(details.model_dump(mode="json"))
     public_task = public.rounds[1].tasks[0]
     assert public.rounds[1].round_task_top == TEXT_ROUND_THREE_TASK_TOP
     assert public_task.task_kind == "classification"
-    assert public_task.classification.model_dump() == {"lineage": "jev-qwen3-8b", "chunk_index": 7, "chunks_total": None}
+    assert public_task.classification.model_dump() == {"lineage": "jev-qwen3-8b", "chunk_index": 7}
     dumped = json.dumps(public.model_dump(mode="json"))
     assert "opaque-label" not in dumped and "X-Amz-Signature" not in dumped
 

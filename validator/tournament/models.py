@@ -697,8 +697,6 @@ class ClassificationTaskInfo(BaseModel):
 
     lineage: str
     chunk_index: int
-    # The lineage's number of chunks; None, as G.O.D does not store it (only the content service knows it).
-    chunks_total: int | None = None
 
 
 class DetailedTournamentTaskScore(TournamentTaskScore, QuantFreeformRule):

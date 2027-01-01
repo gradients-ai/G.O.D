@@ -270,8 +270,6 @@ class ClassificationTaskPublic(PublicModel):
     lineage: str
     # The task's chunk of the lineage, from its stored chunk record.
     chunk_index: int
-    # None when G.O.D does not know the lineage's number of chunks.
-    chunks_total: int | None = None
 
 
 class TournamentTaskScorePublic(PublicModel):
