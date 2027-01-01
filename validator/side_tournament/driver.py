@@ -3,17 +3,19 @@ active side tournament by one step. The stage is derived from the database on ev
 run every few minutes and again after a validator restart, and a step that already happened does nothing.
 
 The cascade (stages.py, decisions of 2027-01-01): round 1 IF, round 2 maths, the final (round 4) code. Every entrant submits
-once, before round 1: one repo (script) and one answers file per stage (side_submission_answers). So every check runs before
+once, before round 1: one repo (script) at one commit, whose answers/<stage>/*.json are its answers (repo_answers.py; one
+side_submission_answers row per stage that has files). So every check runs before
 round 1, per stage where the data differs; there is no window between rounds. The boss (BOSS_HOTKEY) plays every round as an
 entrant, with no answers file. Relay: every player of a round, the boss included, starts from the same start model, the
 previous round's winner (side_round_results).
 
 Stages, in order (what in the database says the stage is done; the returned names are for logs and tests):
 
-  enrol        before the deadline (tournament created_at + SIDE_ENROL_WINDOW_HOURS): enrol.enrol_side_tournament commits each
-               entrant's hashes. A pending tournament is activated first.                 done: the deadline has passed
-  reveal       reveal.reveal_stage_answers per stage file. A stage file not revealed SIDE_REVEAL_GRACE_HOURS after the
-               deadline is rejected (that file only: the entrant stays in).    done: every stage file revealed or rejected
+  enrol        before the deadline (tournament created_at + SIDE_ENROL_WINDOW_HOURS): enrol.enrol_side_tournament records each
+               entrant's repo and commit. A pending tournament is activated first.        done: the deadline has passed
+  reveal       reveal.reveal_entry_answers per entrant: its repo at its commit, each stage's files checked and stored. An
+               entrant whose repo is still unreadable SIDE_REVEAL_GRACE_HOURS after the deadline is rejected.
+                                                                      done: every live entrant's repo read (revealed_at)
   pool         one pool per stage (pool.draw_stage_pool), each with its own seed from one secret made only now, after the
                last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
   clean, scan  per stage file: clean.clean_answers against the stage's pool, every kept row graded with the stage's grader
@@ -84,6 +86,7 @@ from validator.side_tournament import gates
 from validator.side_tournament import grade
 from validator.side_tournament import pool
 from validator.side_tournament import prep_worker
+from validator.side_tournament import publish
 from validator.side_tournament import reveal
 from validator.side_tournament import review
 from validator.side_tournament import rounds
@@ -108,7 +111,7 @@ SIDE_TOURNAMENT_ENABLED_ENV = "SIDE_TOURNAMENT_ENABLED"
 SIDE_CYCLE_INTERVAL_SECONDS = 300  # D11 default, waits on WanderingWeights
 SIDE_ENROL_WINDOW_HOURS = 72.0  # D11 default, waits on WanderingWeights: the deadline is created_at + this
 SIDE_REVEAL_GRACE_HOURS = (
-    12.0  # D11 default, waits on WanderingWeights: a stage file not revealed this long after the deadline is rejected
+    12.0  # D11 default, waits on WanderingWeights: an entrant whose repo is unread this long after the deadline is out
 )
 SIDE_STAGE_GRACE_HOURS = (
     6.0  # D11 default, waits on WanderingWeights: a stage file not cleaned and scanned this long after the draw is rejected
@@ -975,7 +978,9 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
 
 
 async def run_side_tournament_cycle(config: Config) -> None:
-    """One pass over every pending or active side tournament. One tournament raising does not stop the others."""
+    """One pass over every pending or active side tournament. One tournament raising does not stop the others. First the
+    latest completed tournament's winner repo is published (publish.py, the main tournaments' rule)."""
+    await publish.publish_completed_winner(config)
     for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE):
         for tournament in await tournament_sql.get_tournaments_with_status(status, config.psql_db):
             if tournament.tournament_type != TournamentType.CASCADE:

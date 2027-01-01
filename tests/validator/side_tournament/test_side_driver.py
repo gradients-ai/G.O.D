@@ -13,6 +13,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -460,6 +461,7 @@ def world(monkeypatch):
         return f"sha-{repo[-8:]}", None
 
     monkeypatch.setattr(enrol, "enrol_side_tournament", fake_enrol)
+    monkeypatch.setattr(driver.publish, "publish_completed_winner", AsyncMock(return_value=None))
     monkeypatch.setattr(reveal, "reveal_entry_answers", fake_reveal)
     monkeypatch.setattr(reveal, "upload_stage_answers", fake_upload)
     monkeypatch.setattr(reveal, "upload_stage_file", fake_upload_file)
@@ -1364,6 +1366,7 @@ async def test_cycle_isolates_a_failing_tournament_and_skips_other_types(world, 
     monkeypatch.setattr(driver, "run_side_tournament_step", boom)
     await driver.run_side_tournament_cycle(world.config)  # must not raise
     assert seen == [TID]
+    driver.publish.publish_completed_winner.assert_awaited_once_with(world.config)  # the completed winner, each cycle
 
 
 async def test_flag_off_runs_nothing(world, monkeypatch):

@@ -39,7 +39,7 @@ The compression tournament is `quant` in code (files, constants, task types). Mi
 | `registration_lint.py` | Build lint for immutable dependencies at compression enrolment. |
 | `repo_diff_report.py` | Repository diff report for a completed tournament. |
 | `repo_diff_report_config.json` | Diff report configuration. |
-| `repo_uploader.py` | Publishes the winning repository. |
+| `repo_uploader.py` | Publishes the winning repository: one orphan commit and push, or (the Cascade winner, `batched_dirs=("answers",)`) the code first and then `answers/` in pushes under GitHub's 2 GB limit. |
 | `reports.py` | Tournament report generation. |
 | `round_results.py` | Round standings, advancement, head-to-heads against the boss, third place. |
 | `runner.py` | Tournament loop runner. |
