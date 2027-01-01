@@ -1,4 +1,6 @@
 import math
+from datetime import datetime
+from datetime import timezone
 
 from fastapi import APIRouter
 from fastapi import Depends
@@ -7,7 +9,8 @@ import validator.scoring.constants as cts
 from validator.app.config import Config
 from validator.app.dependencies import get_config
 from validator.db.sql.tournaments import get_latest_completed_tournament
-from validator.scoring.emission_balance import fixed_split
+from validator.scoring.emission_balance import fixed_split_for_created_at
+from validator.scoring.tournaments import get_cascade_tournament_weights_from_data
 from validator.scoring.tournaments import get_quant_tournament_weights_from_data
 from validator.scoring.tournaments import get_tournament_weights_from_data
 from validator.scoring.weights import build_tournament_audit_data
@@ -93,7 +96,11 @@ async def get_latest_tournament_weights(config: Config = Depends(get_config)) ->
     text_undistributed = scaled_text_tournament_weight - text_distributed
     image_undistributed = scaled_image_tournament_weight - image_distributed
     quant_undistributed = scaled_quant_tournament_weight - quant_distributed
-    total_undistributed = text_undistributed + image_undistributed + quant_undistributed
+    scaled_cascade_tournament_weight = tournament_audit_data.cascade_tournament_weight * scale_factor
+    cascade_tournament_weights = get_cascade_tournament_weights_from_data(tournament_audit_data.cascade_tournament_data)
+    cascade_distributed = sum(weight * scaled_cascade_tournament_weight for weight in cascade_tournament_weights.values())
+    cascade_undistributed = scaled_cascade_tournament_weight - cascade_distributed
+    total_undistributed = text_undistributed + image_undistributed + quant_undistributed + cascade_undistributed
 
     total_burn_weight = scaled_burn_weight + total_undistributed
 
@@ -105,6 +112,7 @@ async def get_latest_tournament_weights(config: Config = Depends(get_config)) ->
         burn_weight=total_burn_weight,
         quant_burn_proportion=burn_data.quant_burn_proportion,
         quant_tournament_weight=burn_data.quant_tournament_weight,
+        cascade_tournament_weight=burn_data.cascade_tournament_weight,
     )
 
     text_top_miners = get_top_ranked_miners(
@@ -142,8 +150,8 @@ async def get_weight_projection(
     percentage_improvement: float,
     config: Config = Depends(get_config),
 ) -> WeightProjectionResponse:
-    # A projection is for a tournament entered from now on, which is paid from the fixed split.
-    base_weights = fixed_split()
+    # A projection is for a tournament entered from now on, which is paid from the fixed split of its creation date.
+    base_weights = fixed_split_for_created_at(datetime.now(timezone.utc))
 
     text_projection = await calculate_tournament_projection(
         config.psql_db,
@@ -180,8 +188,8 @@ async def get_weight_projection_static(
 ) -> MultiWeightProjectionResponse:
     percentage_improvements = [5.0, 10.0, 15.0, 20.0]
 
-    # A projection is for a tournament entered from now on, which is paid from the fixed split.
-    base_weights = fixed_split()
+    # A projection is for a tournament entered from now on, which is paid from the fixed split of its creation date.
+    base_weights = fixed_split_for_created_at(datetime.now(timezone.utc))
 
     projections = []
     for percentage_improvement in percentage_improvements:

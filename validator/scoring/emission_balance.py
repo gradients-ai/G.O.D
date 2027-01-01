@@ -1,10 +1,15 @@
 """
 The emission split between the tournament types.
 
-Two splits exist. The fixed split (cts.EMISSION_*_SHARE, the rest burned) is paid once both the latest completed text
-tournament and the latest completed compression tournament were created at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM
-(fixed_split_active); participation moves nothing in it. Until then the participation-driven split below is paid, the
-image pool included. get_emission_base_weights returns whichever applies.
+Three splits exist, each switched on by the creation time of the latest completed text and compression tournaments:
+
+- the Cascade split (cascade_split(): cts.EMISSION_*_SHARE with a Cascade pool, the rest burned), once both were created at
+  or after cts.EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM (cascade_split_active);
+- before that, the fixed split (fixed_split(): cts.PRE_CASCADE_EMISSION_*_SHARE, the rest burned, no Cascade pool), once
+  both were created at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM (fixed_split_active);
+- before that, the participation-driven split below, the image pool included.
+
+Participation moves nothing in either fixed split. get_emission_base_weights returns whichever applies.
 
 Participation-driven emission split: guaranteed minimums plus a balanced flex pool.
 
@@ -28,6 +33,7 @@ tournament falls back to the hotkeys that completed a round-1 task.
 """
 
 import time
+from datetime import datetime
 from statistics import mean
 
 import validator.scoring.constants as cts
@@ -36,6 +42,7 @@ from core.models.tournament_models import TournamentType
 from validator.db.sql.tournaments import count_round_one_completers
 from validator.db.sql.tournaments import get_latest_completed_tournament
 from validator.db.sql.tournaments import get_recent_completed_tournament_ids
+from validator.scoring.tournaments import created_under_cascade_split
 from validator.scoring.tournaments import created_under_fixed_split
 from validator.tournament.round_results import count_round_one_above_boss
 
@@ -74,17 +81,36 @@ def compute_dynamic_base_weights(entrant_counts: dict[TournamentType, float | No
 
 
 def fixed_split() -> dict[TournamentType, float]:
-    """The fixed share of miner emissions of each type once the switch is on. The rest (cts.EMISSION_BURN_SHARE) is burned."""
+    """The fixed share of miner emissions of each type from cts.EMISSION_SPLIT_EFFECTIVE_FROM until the Cascade switch. The
+    rest (cts.PRE_CASCADE_EMISSION_BURN_SHARE) is burned."""
+    return {
+        TournamentType.TEXT: cts.PRE_CASCADE_EMISSION_TEXT_SHARE,
+        TournamentType.QUANT: cts.PRE_CASCADE_EMISSION_QUANT_SHARE,
+        TournamentType.IMAGE: cts.PRE_CASCADE_EMISSION_IMAGE_SHARE,
+    }
+
+
+def cascade_split() -> dict[TournamentType, float]:
+    """The fixed share of miner emissions of each type, the Cascade pool included, once the Cascade switch is on. The rest
+    (cts.EMISSION_BURN_SHARE) is burned."""
     return {
         TournamentType.TEXT: cts.EMISSION_TEXT_SHARE,
         TournamentType.QUANT: cts.EMISSION_QUANT_SHARE,
         TournamentType.IMAGE: cts.EMISSION_IMAGE_SHARE,
+        TournamentType.CASCADE: cts.EMISSION_CASCADE_SHARE,
     }
 
 
+def fixed_split_for_created_at(created_at: datetime) -> dict[TournamentType, float]:
+    """The fixed split a tournament created at ``created_at`` is paid from once it completes: the Cascade split from
+    cts.EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM, the fixed split before it. For projections only; weight setting switches on
+    the completed tournaments (get_emission_base_weights)."""
+    return cascade_split() if created_under_cascade_split(created_at) else fixed_split()
+
+
 def burn_share(base_weights: dict[TournamentType, float]) -> float:
-    """The share of miner emissions the pools leave over, never negative."""
-    return max(0.0, 1.0 - sum(base_weights[t] for t in _TYPES))
+    """The share of miner emissions the pools (every type in base_weights) leave over, never negative."""
+    return max(0.0, 1.0 - sum(base_weights.values()))
 
 
 # The types whose latest completed tournament decides the switch. Image is not one: it opens no tournament under the fixed
@@ -122,6 +148,16 @@ async def fixed_split_active(psql_db) -> bool:
             f"The participation split is still paid, the image pool included, and nothing is burned."
         )
     return False
+
+
+async def cascade_split_active(psql_db) -> bool:
+    """Whether the Cascade split is paid: the latest completed tournament of BOTH text and compression was created at or
+    after cts.EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM. Like fixed_split_active it reads the tournaments only, never the clock."""
+    for tournament_type in _SWITCH_TYPES:
+        latest = await get_latest_completed_tournament(psql_db, tournament_type)
+        if latest is None or not created_under_cascade_split(latest.created_at):
+            return False
+    return True
 
 
 def max_weight_by_type(fixed: bool = False) -> dict[TournamentType, float]:
@@ -191,8 +227,20 @@ async def get_dynamic_base_weights(psql_db) -> dict[TournamentType, float]:
 
 
 async def get_emission_base_weights(psql_db) -> tuple[dict[TournamentType, float], bool]:
-    """The pool of each type as it is paid now, and whether that is the fixed split (fixed_split_active). Under the fixed
-    split the contender counts are not read and the balancer moves nothing."""
+    """The pool of each type as it is paid now, and whether that is a fixed split (the Cascade split, cascade_split_active,
+    whose pools include TournamentType.CASCADE, or the fixed split before it, fixed_split_active). Under a fixed split the
+    contender counts are not read and the balancer moves nothing."""
+    if await cascade_split_active(psql_db):
+        weights = cascade_split()
+        logger.info(
+            "Cascade emission split: text=%.4f quant=%.4f image=%.4f cascade=%.4f burn=%.4f",
+            weights[TournamentType.TEXT],
+            weights[TournamentType.QUANT],
+            weights[TournamentType.IMAGE],
+            weights[TournamentType.CASCADE],
+            burn_share(weights),
+        )
+        return weights, True
     if await fixed_split_active(psql_db):
         weights = fixed_split()
         logger.info(

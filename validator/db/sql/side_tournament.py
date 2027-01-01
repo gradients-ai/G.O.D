@@ -755,7 +755,8 @@ async def get_previous_side_champion(tournament_id: str, psql_db: PSQLDB) -> dic
 
 
 async def get_side_payouts(tournament_id: str, psql_db: PSQLDB) -> list[dict]:
-    """The payout rows of a verdict, 1st then 2nd. Nothing reads them into weights yet (see final.SIDE_PRIZE_SHARE)."""
+    """The payout rows of a verdict, 1st then 2nd. Weight setting pays them from the Cascade pool
+    (validator.scoring.weights.get_cascade_tournament_data)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         rows = await connection.fetch(

@@ -44,7 +44,7 @@ from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.scoring.constants import EMISSION_BURN_SHARE
+from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.side_tournament import evals
 from validator.side_tournament import gates
 from validator.side_tournament import rounds
@@ -64,13 +64,13 @@ logger = get_logger(__name__)
 
 BOSS_HOTKEY = EMISSION_BURN_HOTKEY
 
-# D7 (WanderingWeights 2026-12-26): a fixed emission to 1st and 2nd, funded from the burn share for now; the value is decided
-# later. SIDE_PRIZE_SHARE is the share of miner emissions the side tournament pays: for now the whole 30% burn share
-# (EMISSION_BURN_SHARE, validator/scoring/constants.py:79). The places split it 95/5 like the other tournaments' base shares
-# (TOURNAMENT_SECOND_PLACE_BASE_SHARE = 0.05, validator/scoring/constants.py:87). The rows are only recorded: weight setting
-# does not read them yet. It would take them out of the burn node's weight, which validator/scoring/weights.py:332 sets to the
-# burn share plus the undistributed weight; until it does, the side tournament pays nothing on chain.
-SIDE_PRIZE_SHARE = EMISSION_BURN_SHARE
+# D7 (WanderingWeights 2026-12-26) and the emission split of 2027-01-01: a fixed emission to 1st and 2nd. SIDE_PRIZE_SHARE is
+# the share of miner emissions the side tournament pays, the Cascade pool (EMISSION_CASCADE_SHARE, 20%). The places split it
+# 95/5 like the other tournaments' base shares. Each payout row records its place share times SIDE_PRIZE_SHARE; weight
+# setting pays the latest completed Cascade tournament's rows from the Cascade pool
+# (validator.scoring.tournaments.get_cascade_tournament_weights_from_data) once the Cascade split is on, and burns the pool
+# when there is no verdict.
+SIDE_PRIZE_SHARE = EMISSION_CASCADE_SHARE
 SIDE_PLACE_SHARES = (0.95, 0.05)  # 1st, 2nd: the base shares
 # Decision 2027-01-01 (WanderingWeights): the main tournaments' rule (docs/miner.md, "Split over the paid places"): 2nd place
 # adds SIDE_SECOND_PLACE_WIN_BONUS for each task the overall challenger (the finalist) won head-to-head against the boss,

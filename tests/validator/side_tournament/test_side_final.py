@@ -8,7 +8,7 @@
   pass the uplift gate (D6). If it does, it is 1st and the old boss's owner 2nd at the base share. If not, the boss holds:
   the boss's owner is 1st, the challenger 2nd with +5 points per task it won against the boss (rounds 1, 2 and the final,
   decision of 2027-01-01, the main tournaments' rule), out of 1st's share.
-- The payout rows are shares of SIDE_PRIZE_SHARE (the burn share for now).
+- The payout rows are shares of SIDE_PRIZE_SHARE (the Cascade pool, EMISSION_CASCADE_SHARE).
 - run_final_step advances one step per call and a recorded verdict is final (a second call changes nothing).
 - Only the final task (the Affine GRPO task on OWN_PREVIOUS_ROUND for 4 h) gets 8xH100; a 2 h round task keeps 2xH100.
 - The verdict text lists lower bounds and uplifts, never a model's own score.
@@ -24,7 +24,7 @@ from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
 from ops.tools.benchmarks.constants import BENCHMARK_ALLOWANCES
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
-from validator.scoring.constants import EMISSION_BURN_SHARE
+from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.side_tournament import final
 from validator.tournament import gpu_requirements
 from validator.tournament.constants import AFFINE_GRPO_MODEL_ID
@@ -283,7 +283,7 @@ def _world(rates: dict[str, float], previous: dict | None = PREVIOUS, uplifts: d
     return World(vectors, previous, uplifts)
 
 
-FIRST, SECOND = EMISSION_BURN_SHARE * 0.95, EMISSION_BURN_SHARE * 0.05
+FIRST, SECOND = EMISSION_CASCADE_SHARE * 0.95, EMISSION_CASCADE_SHARE * 0.05
 
 
 @pytest.mark.parametrize(
@@ -300,7 +300,7 @@ FIRST, SECOND = EMISSION_BURN_SHARE * 0.95, EMISSION_BURN_SHARE * 0.05
     ],
 )
 def test_place_payouts_follow_the_main_tournaments_bonus_table(week_one, won, wins, expected):
-    assert final.SIDE_PRIZE_SHARE == pytest.approx(0.30)
+    assert final.SIDE_PRIZE_SHARE == pytest.approx(0.20)
     rows = final.place_payouts(A, B, week_one, won, None if week_one else C, challenger_boss_wins=wins)
     assert [(p, h) for p, h, _ in rows] == [(p, h) for p, h, _ in expected]
     assert [amount for _, _, amount in rows] == pytest.approx([final.SIDE_PRIZE_SHARE * share for _, _, share in expected])

@@ -91,11 +91,13 @@ async def debug_weight_calculation():
     print(f"  Text tournament weight: {tournament_audit_data.text_tournament_weight:.6f}")
     print(f"  Image tournament weight: {tournament_audit_data.image_tournament_weight:.6f}")
     print(f"  Quant tournament weight: {tournament_audit_data.quant_tournament_weight:.6f}")
+    print(f"  Cascade tournament weight: {tournament_audit_data.cascade_tournament_weight:.6f}")
     print(f"  Burn weight: {tournament_audit_data.burn_weight:.6f}")
     total_weight = (
         tournament_audit_data.text_tournament_weight
         + tournament_audit_data.image_tournament_weight
         + tournament_audit_data.quant_tournament_weight
+        + tournament_audit_data.cascade_tournament_weight
         + tournament_audit_data.burn_weight
     )
     print(
@@ -241,6 +243,7 @@ async def debug_weight_calculation():
             "text_tournament_weight": tournament_audit_data.text_tournament_weight,
             "image_tournament_weight": tournament_audit_data.image_tournament_weight,
             "quant_tournament_weight": tournament_audit_data.quant_tournament_weight,
+            "cascade_tournament_weight": tournament_audit_data.cascade_tournament_weight,
             "burn_weight": tournament_audit_data.burn_weight,
             "participants_count": len(tournament_audit_data.participants),
             "text_tournament_id": tournament_audit_data.text_tournament_data.tournament_id

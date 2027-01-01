@@ -1,5 +1,6 @@
 
 import itertools
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,6 +16,7 @@ from validator.scoring.models import GroupStagePoints
 from validator.scoring.models import PairwiseOutcome
 from validator.scoring.models import TournamentScore
 from validator.scoring.models import TournamentTypeResult
+from validator.tournament.models import CascadeTournamentData
 from validator.tournament.models import PaidPlaceShare
 from validator.tournament.models import PlaceBonusWins
 from validator.tournament.models import TournamentResultsWithWinners
@@ -332,11 +334,21 @@ LEGACY_PLACE_SHARES = PlaceShareRule(
 def created_under_fixed_split(created_at: datetime | None) -> bool:
     """Whether a tournament created at ``created_at`` falls under the fixed emission split and its place shares: created at
     or after cts.EMISSION_SPLIT_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) does not."""
+    return _created_from(created_at, cts.EMISSION_SPLIT_EFFECTIVE_FROM)
+
+
+def created_under_cascade_split(created_at: datetime | None) -> bool:
+    """Whether a tournament created at ``created_at`` falls under the Cascade emission split: created at or after
+    cts.EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM. A naive timestamp is UTC. An unknown creation time (None) does not."""
+    return _created_from(created_at, cts.EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM)
+
+
+def _created_from(created_at: datetime | None, effective_from: datetime) -> bool:
     if created_at is None:
         return False
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
-    return created_at >= cts.EMISSION_SPLIT_EFFECTIVE_FROM
+    return created_at >= effective_from
 
 
 def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
@@ -655,3 +667,32 @@ def get_tournament_weights_from_data(
 def get_quant_tournament_weights_from_data(quant_tournament_data: TournamentResultsWithWinners | None) -> dict[str, float]:
     """Rank weights for the quant tournament's paid positions, on the same ladder as text and image."""
     return _compute_weights(TournamentType.QUANT, _apply_quant_placement_override(quant_tournament_data))
+
+
+def get_cascade_tournament_weights_from_data(cascade_tournament_data: CascadeTournamentData | None) -> dict[str, float]:
+    """Each paid hotkey's fraction of the Cascade pool, from the payout rows of the latest completed Cascade tournament.
+
+    A row's amount is its share of miner emissions, recorded as the place share times final.SIDE_PRIZE_SHARE
+    (= cts.EMISSION_CASCADE_SHARE), so the fraction of the pool is amount / cts.EMISSION_CASCADE_SHARE: 95/5 between 1st
+    and 2nd, plus 2nd's bonus per task won against the boss (final.place_payouts). The pool is burned whole (an empty
+    dict) when there is no Cascade tournament or no payout row (no verdict), when the tournament was created before
+    cts.EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM (its rows were recorded at another prize share), or when the rows are not a
+    valid split (a negative amount, or more than the whole pool). What the rows leave, an unfilled place, is burned too."""
+    if cascade_tournament_data is None or not cascade_tournament_data.payouts:
+        logger.info("Cascade pool: no verdict to pay; the pool is burned")
+        return {}
+    tournament_id = cascade_tournament_data.tournament_id
+    if not created_under_cascade_split(cascade_tournament_data.created_at):
+        logger.info(f"Cascade pool: tournament {tournament_id} was created before the Cascade split; the pool is burned")
+        return {}
+    weights: dict[str, float] = defaultdict(float)
+    for payout in cascade_tournament_data.payouts:
+        if not math.isfinite(payout.amount) or payout.amount < 0:
+            logger.error(f"Cascade pool: tournament {tournament_id} has an invalid payout {payout}; the pool is burned")
+            return {}
+        weights[payout.hotkey] += payout.amount / cts.EMISSION_CASCADE_SHARE
+    total = sum(weights.values())
+    if total > 1.0 + cts.WEIGHT_SUM_TOLERANCE:
+        logger.error(f"Cascade pool: tournament {tournament_id}'s payouts are {total:.6f} of the pool; the pool is burned")
+        return {}
+    return dict(weights)

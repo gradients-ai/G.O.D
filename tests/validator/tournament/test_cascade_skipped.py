@@ -1,5 +1,6 @@
-"""TournamentType.CASCADE is run by its own driver: the main tournament loops, the weights and the emission
-balance must ignore it."""
+"""TournamentType.CASCADE is run by its own driver: the main tournament loops and the participation-driven emission balance
+must ignore it. Weight setting pays it only from its own pool under the Cascade split (tests/validator/scoring/
+test_cascade_emissions.py)."""
 
 from unittest.mock import AsyncMock
 
@@ -103,8 +104,6 @@ def test_emission_balance_ignores_it():
     assert emission_balance.burn_share(with_side) == emission_balance.burn_share(base)
 
 
-def test_weights_helpers_do_not_read_it():
-    from validator.scoring import weights
-
-    source = open(weights.__file__).read()
-    assert "CASCADE" not in source
+def test_only_the_cascade_split_has_a_cascade_pool():
+    assert emission_balance.cascade_split()[TournamentType.CASCADE] > 0
+    assert TournamentType.CASCADE not in emission_balance.max_weight_by_type()

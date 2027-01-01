@@ -6,6 +6,7 @@ from datetime import datetime
 from dotenv import load_dotenv
 
 from validator.db.sql.auditing import store_latest_scores_url
+from validator.db.sql.side_tournament import get_side_payouts
 from validator.db.sql.tournaments import get_active_tournament_participants
 from validator.db.sql.tournaments import get_boss_head_to_heads
 from validator.db.sql.tournaments import get_boss_rank_comparisons
@@ -13,10 +14,13 @@ from validator.db.sql.tournaments import get_latest_completed_tournament
 from validator.db.sql.tournaments import get_tournament_full_results
 from validator.db.sql.tournaments import get_tournament_participants
 from validator.db.sql.tournaments import get_weekly_task_participation_data
+from validator.scoring.tournaments import get_cascade_tournament_weights_from_data
 from validator.scoring.tournaments import get_quant_tournament_weights_from_data
 from validator.scoring.tournaments import get_tournament_weights_from_data
 from validator.tournament.models import BossHeadToHeadRecord
 from validator.tournament.models import BossRankComparison
+from validator.tournament.models import CascadePayout
+from validator.tournament.models import CascadeTournamentData
 from validator.tournament.models import NodeWeightsResult
 from validator.tournament.models import TournamentAuditData
 from validator.tournament.models import TournamentBurnData
@@ -84,9 +88,10 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
 
     Until the fixed split is on (emission_balance.fixed_split_active), each type's pool is its participation-driven base
     share (guaranteed minimum plus flex); the bases sum to exactly 1.0 and nothing is burned. Once it is on, each pool is
-    its fixed share (cts.EMISSION_*_SHARE) and the rest is the burn weight. Either way the pools and the burn weight sum
-    to 1.0 and nothing is renormalised. The burn proportion of a type is the fraction of its cap (minimum plus the whole
-    flex pool, or its fixed share) its pool leaves unused.
+    its fixed share and the rest is the burn weight; under the Cascade split (emission_balance.cascade_split_active) the
+    pools include the Cascade pool (cts.EMISSION_CASCADE_SHARE). Either way the pools and the burn weight sum to 1.0 and
+    nothing is renormalised. The burn proportion of a type is the fraction of its cap (minimum plus the whole flex pool,
+    or its fixed share) its pool leaves unused.
 
     Returns:
         TournamentBurnData with the pool of each type, the burn weight and the burn proportions
@@ -94,10 +99,12 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
     logger.info("=== CALCULATING TOURNAMENT POOLS ===")
 
     base_weights, fixed = await get_emission_base_weights(psql_db)
-    max_weights = max_weight_by_type(fixed)
+    # Under a fixed split each pool is its own cap.
+    max_weights = dict(base_weights) if fixed else max_weight_by_type()
     text_weight = base_weights[TournamentType.TEXT]
     quant_weight = base_weights[TournamentType.QUANT]
     image_weight = base_weights[TournamentType.IMAGE]
+    cascade_weight = base_weights.get(TournamentType.CASCADE, 0.0)
     # Exactly 0.0 under the participation split, whose pools fill the pie by construction.
     burn_weight = burn_share(base_weights) if fixed else 0.0
 
@@ -111,13 +118,14 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
 
     logger.info(
         f"Pools ({'fixed split' if fixed else 'participation split'}) - Text: {text_weight}, Quant: {quant_weight}, "
-        f"Image: {image_weight}, Burn: {burn_weight}"
+        f"Image: {image_weight}, Cascade: {cascade_weight}, Burn: {burn_weight}"
     )
 
     pool_values = {
         "text_weight": text_weight,
         "quant_weight": quant_weight,
         "image_weight": image_weight,
+        "cascade_weight": cascade_weight,
         "burn_weight": burn_weight,
         "text_burn_proportion": text_burn_proportion,
         "quant_burn_proportion": quant_burn_proportion,
@@ -127,7 +135,7 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
     if non_finite:
         logger.error(f"Refusing to set weights from a non-finite pool: {pool_values}")
         raise ValueError(f"Non-finite tournament pool values: {non_finite}")
-    total = text_weight + quant_weight + image_weight + burn_weight
+    total = text_weight + quant_weight + image_weight + cascade_weight + burn_weight
     negative = [name for name, value in pool_values.items() if name.endswith("_weight") and value < 0]
     if negative or abs(total - 1.0) > 1e-9:
         logger.error(f"Refusing to set weights from pools that do not fill the emission pie exactly: {pool_values}")
@@ -141,6 +149,7 @@ async def get_tournament_burn_details(psql_db) -> TournamentBurnData:
         burn_weight=burn_weight,
         quant_burn_proportion=quant_burn_proportion,
         quant_tournament_weight=quant_weight,
+        cascade_tournament_weight=cascade_weight,
     )
 
 
@@ -220,6 +229,19 @@ def apply_quant_tournament_weights(
     )
 
 
+def apply_cascade_tournament_weights(
+    cascade_tournament_weights: dict[str, float],
+    hotkey_to_node_id: dict[str, int],
+    all_node_weights: list[float],
+    scaled_cascade_tournament_weight: float,
+) -> float:
+    """Pay the Cascade pool to its verdict's payout rows. Returns the undistributed weight: the whole pool when there is
+    no verdict to pay (get_cascade_tournament_weights_from_data returns nothing), so it goes to burn."""
+    return _apply_pool(
+        "cascade", cascade_tournament_weights, hotkey_to_node_id, all_node_weights, scaled_cascade_tournament_weight
+    )
+
+
 async def get_node_weights_from_tournament_audit_data(
     substrate: SubstrateInterface,
     netuid: int,
@@ -240,6 +262,7 @@ async def get_node_weights_from_tournament_audit_data(
     logger.info(f"Text tournament weight: {tournament_audit_data.text_tournament_weight:.6f}")
     logger.info(f"Quant tournament weight: {tournament_audit_data.quant_tournament_weight:.6f}")
     logger.info(f"Image tournament weight: {tournament_audit_data.image_tournament_weight:.6f}")
+    logger.info(f"Cascade tournament weight: {tournament_audit_data.cascade_tournament_weight:.6f}")
     logger.info(f"Total burn weight: {tournament_audit_data.burn_weight:.6f}")
 
     # Check that base weights sum to 1.0
@@ -247,9 +270,10 @@ async def get_node_weights_from_tournament_audit_data(
         tournament_audit_data.text_tournament_weight
         + tournament_audit_data.quant_tournament_weight
         + tournament_audit_data.image_tournament_weight
+        + tournament_audit_data.cascade_tournament_weight
         + tournament_audit_data.burn_weight
     )
-    logger.info(f"Base weights sum (text + quant + image + burn): {base_weight_sum:.10f}")
+    logger.info(f"Base weights sum (text + quant + image + cascade + burn): {base_weight_sum:.10f}")
     logger.info(f"Base weights sum to 1.0? {abs(base_weight_sum - 1.0) < 0.0001}")
 
     participants: list[str] = tournament_audit_data.participants
@@ -263,6 +287,7 @@ async def get_node_weights_from_tournament_audit_data(
     scaled_text_tournament_weight: float = tournament_audit_data.text_tournament_weight * scale_factor
     scaled_quant_tournament_weight: float = tournament_audit_data.quant_tournament_weight * scale_factor
     scaled_image_tournament_weight: float = tournament_audit_data.image_tournament_weight * scale_factor
+    scaled_cascade_tournament_weight: float = tournament_audit_data.cascade_tournament_weight * scale_factor
     scaled_burn_weight: float = tournament_audit_data.burn_weight * scale_factor
 
     # Check that scaled weights + participation still sum to 1.0
@@ -270,11 +295,12 @@ async def get_node_weights_from_tournament_audit_data(
         scaled_text_tournament_weight
         + scaled_quant_tournament_weight
         + scaled_image_tournament_weight
+        + scaled_cascade_tournament_weight
         + scaled_burn_weight
         + participation_total
     )
     logger.info(
-        "Scaled weights sum (scaled_text + scaled_quant + scaled_image + scaled_burn + participation): "
+        "Scaled weights sum (scaled_text + scaled_quant + scaled_image + scaled_cascade + scaled_burn + participation): "
         f"{scaled_weight_sum:.10f}"
     )
     logger.info(f"Scaled weights sum to 1.0? {abs(scaled_weight_sum - 1.0) < 0.0001}")
@@ -299,6 +325,17 @@ async def get_node_weights_from_tournament_audit_data(
         hotkey_to_node_id,
         all_node_weights,
         scaled_quant_tournament_weight,
+    )
+    cascade_tournament_weights = (
+        get_cascade_tournament_weights_from_data(tournament_audit_data.cascade_tournament_data)
+        if scaled_cascade_tournament_weight > 0
+        else {}
+    )
+    undistributed_weight += apply_cascade_tournament_weights(
+        cascade_tournament_weights,
+        hotkey_to_node_id,
+        all_node_weights,
+        scaled_cascade_tournament_weight,
     )
 
     # Check sum after tournament weights applied
@@ -389,6 +426,20 @@ async def get_latest_paying_tournament(psql_db, tournament_type: TournamentType)
     return tournament
 
 
+async def get_cascade_tournament_data(psql_db) -> CascadeTournamentData | None:
+    """The latest completed Cascade tournament with its verdict's payout rows (none when it recorded no verdict); None when
+    no Cascade tournament has completed."""
+    tournament = await get_latest_completed_tournament(psql_db, TournamentType.CASCADE)
+    if tournament is None:
+        return None
+    rows = await get_side_payouts(tournament.tournament_id, psql_db)
+    return CascadeTournamentData(
+        tournament_id=tournament.tournament_id,
+        created_at=tournament.created_at,
+        payouts=[CascadePayout(place=row["place"], hotkey=row["hotkey"], amount=row["amount"]) for row in rows],
+    )
+
+
 async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
     """
     Build TournamentAuditData with all necessary tournament information.
@@ -459,7 +510,12 @@ async def build_tournament_audit_data(psql_db) -> TournamentAuditData:
     tournament_audit_data.text_tournament_weight = burn_data.text_tournament_weight
     tournament_audit_data.quant_tournament_weight = burn_data.quant_tournament_weight
     tournament_audit_data.image_tournament_weight = burn_data.image_tournament_weight
+    tournament_audit_data.cascade_tournament_weight = burn_data.cascade_tournament_weight
     tournament_audit_data.burn_weight = burn_data.burn_weight
+
+    # The Cascade pool pays the latest completed Cascade tournament's verdict, only while the Cascade split is on.
+    if burn_data.cascade_tournament_weight > 0:
+        tournament_audit_data.cascade_tournament_data = await get_cascade_tournament_data(psql_db)
 
     # Fetch weekly participation data
     tournament_audit_data.weekly_participation = await get_weekly_task_participation_data(psql_db)
