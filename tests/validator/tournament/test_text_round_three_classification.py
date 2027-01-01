@@ -384,13 +384,28 @@ class TestTheHold:
         assert r3.registry == []
         assert len(r3.alerts) == 1 and "could not draw it" in r3.alerts[0] and "HOLDING" in r3.alerts[0]
 
-        last = task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[ROUND_ID]
-        task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[ROUND_ID] = last - timedelta(
+        key = f"{ROUND_ID}:fallback"
+        last = task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[key]
+        task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[key] = last - timedelta(
             hours=cls_cst.CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS
         )
         with pytest.raises(RuntimeError):
             await r3.create()
         assert len(r3.alerts) == 2
+
+    async def test_a_failing_fallback_alerts_at_once_after_a_hold_alert(self, monkeypatch):
+        r3 = Round3(
+            monkeypatch,
+            round_age_hours=cls_cst.CLASSIFICATION_HOLD_MAX_HOURS + 1,
+            observed_hours=cls_cst.CLASSIFICATION_HOLD_MIN_OBSERVED_HOURS,
+        )
+        task_creator._CLASSIFICATION_HOLD_LAST_ALERTED[ROUND_ID] = datetime.now(timezone.utc)
+        r3.chunk_service.side_effect = classification_data.DataFetchError("content service unreachable")
+        r3.fallback.side_effect = RuntimeError("no instruct datasets")
+
+        with pytest.raises(RuntimeError, match="fallback task cannot be created yet"):
+            await r3.create()
+        assert len(r3.alerts) == 1 and "could not draw it" in r3.alerts[0]
 
     async def test_the_fallback_is_a_small_standard_pool_instruct_task_with_kl_and_carve_off(self, monkeypatch):
         monkeypatch.setattr(task_creator, "_get_text_models", MagicMock(return_value="models"))

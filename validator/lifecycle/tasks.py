@@ -209,6 +209,11 @@ async def _hold_prep(original: AnyTypeRawTask, error: Exception, config: Config)
         context = (
             f"Data prep could not fetch the task's data {failures} times in a row. {retry_note} until the data can be fetched."
         )
+        if cls_cst.is_classification_task(original):
+            context += (
+                f" A classification task is held like this only until {cls_cst.CLASSIFICATION_PREP_FETCH_HOLD_HOURS} h after "
+                f"its creation; then its prep fails and round 3 replaces it (or plays its fallback)."
+            )
     await notify_evaluation_exception(config, task_id=task_id, task_type=original.task_type, context=context, error=error)
 
 

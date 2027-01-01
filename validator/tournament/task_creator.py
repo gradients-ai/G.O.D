@@ -325,7 +325,8 @@ _CLASSIFICATION_HOLD_FIRST_SEEN: dict[str, datetime] = {}
 
 
 async def _alert_classification_hold(round_id: str, message: str, config: Config) -> None:
-    """Send a holding round 3's alert, at most every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS."""
+    """Send a holding round 3's alert, at most every CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS per key. The fallback-draw
+    failure uses its own key (round id + ":fallback"), so it is sent the first time even right after a HOLDING alert."""
     now = datetime.now(timezone.utc)
     last = _CLASSIFICATION_HOLD_LAST_ALERTED.get(round_id)
     if last is None or now - last >= timedelta(hours=cls_cst.CLASSIFICATION_HOLD_ALERT_INTERVAL_HOURS):
@@ -335,6 +336,7 @@ async def _alert_classification_hold(round_id: str, message: str, config: Config
 
 def _clear_classification_hold(round_id: str) -> None:
     _CLASSIFICATION_HOLD_LAST_ALERTED.pop(round_id, None)
+    _CLASSIFICATION_HOLD_LAST_ALERTED.pop(f"{round_id}:fallback", None)
     _CLASSIFICATION_HOLD_FIRST_SEEN.pop(round_id, None)
 
 
@@ -352,7 +354,7 @@ async def play_classification_fallback(tournament_id: str, round_id: str, why: s
             f"draw it ({reason}); it is HOLDING and retries every cycle."
         )
         logger.error(message)
-        await _alert_classification_hold(round_id, message, config)
+        await _alert_classification_hold(f"{round_id}:fallback", message, config)
         raise RuntimeError(f"Round {round_id}: the fallback task cannot be created yet ({reason})") from None
     message = (
         f"Tournament {tournament_id}: round {round_id} {why}. It plays the FALLBACK instruct task {task.task_id} "
