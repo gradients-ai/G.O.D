@@ -647,13 +647,14 @@ changes:
   - id: cascade-tournament
     title: Cascade tournament
     summary: >-
-      A new tournament: one model is trained through three stages, instruction following, maths and code, and each
-      round's winner starts the next. You bring your own training script and your own answers data for each stage;
-      the test questions stay hidden. Prize to be announced. Branch (draft):
+      A new tournament in three stages: instruction following, maths and code. Each stage has its own pool of
+      questions. Miners bring their own answers and their own training script, and the model is cascaded between
+      rounds: each round's winner is the start model of the next. To take the crown, the final model must beat the
+      boss across a set of benchmark comparisons. Prize to be announced. Branch (draft):
       https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
     why: >-
-      Lets miners bring their own data for instruction following, maths and code while the test questions stay
-      hidden, builds one model across the stages, and checks that a gain in one stage is not paid for in another.
+      Lets miners bring their own answers and training for instruction following, maths and code, builds one model
+      across the stages, and crowns a new boss only when it is better across the benchmarks, not on one task.
     areas: [text]
     status: in_progress
     date: 2027-01-18
@@ -665,8 +666,7 @@ changes:
       in; you need at least one, and a hash without its URL refuses the whole entry. Then add cascade to
       MINER_TOURNAMENT_TYPES and restart your miner, early: the first valid response is binding and nothing can be
       added or changed after it. Rows with an id from the stage's train file are graded and kept, right or wrong;
-      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. In the first
-      edition 2nd is round 2's runner-up at 5%. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
+      rows on pool questions, unknown ids, malformed rows and encoded or smuggled rows are dropped. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_cascade.md
       Code to test against (branch): https://github.com/gradients-ai/G.O.D/tree/teambot/affine-answers-tourn
     prs: []
     docs: []
