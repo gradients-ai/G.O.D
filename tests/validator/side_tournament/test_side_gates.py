@@ -34,6 +34,7 @@ MACHINERY_GATES = {
 
 @pytest.fixture(autouse=True)
 def _machinery_gates(request, monkeypatch):
+    monkeypatch.setattr(gates, "_FAILED_BUILDS", {})
     if request.node.get_closest_marker("prod_gates"):
         return
     patched = dict(stages.STAGES)
@@ -297,6 +298,8 @@ async def test_a_benchmark_that_cannot_be_built_fails_closed(store, monkeypatch)
         raise RuntimeError("no network")
 
     monkeypatch.setitem(gates.GATE_LOADERS, "lcb", broken)
+    for _ in range(bcst.GATE_EVAL_ATTEMPTS - 1):  # an outage is retried first, never a verdict at once
+        assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
     run = await gates.run_round_gates(TID, 1, BASE, X, store.config)
     assert run is not None and "no network" in run.per_benchmark["lcb"]["error"]
     assert run.per_benchmark["mmlu_pro"]["error"].startswith("not run")

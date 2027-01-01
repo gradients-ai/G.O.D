@@ -35,7 +35,8 @@ side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is a
 a label "gate:<repo>@<hub revision>" in the hotkey column, so a vector is always tied to one revision. A model's vector
 on a set is reused from any gate key of the tournament holding the same benchmark's set with the same hash and the same
 label: round n's winner is round n+1's start model, so its vectors on a public benchmark both rounds gate on
-are not evaluated again (a held-out set is another split each round, so it is never reused across rounds). Every gate eval of a benchmark uses one sampling seed key (tournament, benchmark, set hash), so a
+are not evaluated again (a held-out set is another split each round, so it is never reused across rounds).
+Every gate eval of a benchmark uses one sampling seed key (tournament, benchmark, set hash), so a
 reused vector is the one a new eval would give.
 
 run_round_gates is idempotent and does one step per call (plan the missing sets and evaluate, all at once, the models
@@ -337,6 +338,8 @@ class GateRun(BaseModel):
 
 # (tournament, gate key, label) -> failed evals in this process. A restart forgets it: more retries, never a pass.
 _FAILED_EVALS: dict[tuple[str, int, str], int] = {}
+# (tournament, gate key) -> failed gate-set builds in this process (an outage, not a GateSetError).
+_FAILED_BUILDS: dict[tuple[str, int], int] = {}
 
 
 def _gate_task(tournament_id: str, benchmark: str, gate_set: GateSet, original_model: str) -> GrpoRawTask:
@@ -620,8 +623,15 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
         key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
         try:
             gate_set = await _round_gate_set(tournament_id, round_number, name, seed, config)
-        except Exception as error:  # noqa: BLE001 - fail closed: a set that cannot be built does not pass
+        except GateSetError as error:  # fail closed: a set that cannot be built does not pass
             return _closed(run, name, f"{type(error).__name__}: {error}")
+        except Exception as error:  # noqa: BLE001 - an outage (bucket, content service): retried, closed after a few tries
+            failures = _FAILED_BUILDS.get((tournament_id, key), 0) + 1
+            _FAILED_BUILDS[(tournament_id, key)] = failures
+            if failures >= bcst.GATE_EVAL_ATTEMPTS:
+                return _closed(run, name, f"{type(error).__name__}: {error} ({failures} tries)")
+            logger.warning(f"Side gate {name} set for {tournament_id} round {round_number} not built ({failures}): {error}")
+            return None
         sets = await side_sql.get_side_eval_sets(tournament_id, key, db)
         plan = _stored_plan(sets)
         if not sets or (plan != gate_set.plan and not await side_sql.get_side_evals(tournament_id, key, db)):
