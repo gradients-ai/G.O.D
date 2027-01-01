@@ -21,8 +21,8 @@ Stages, in order (what in the database says the stage is done; the returned name
                last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
   clean, scan  per stage file: clean.clean_answers against the stage's pool, every kept row graded with the stage's grader
                (grade.grade_rows: grade, don't drop; each row keeps its "score"), then the n-gram scan on the stage's own
-               index (scan.build_stage_index, scan.STAGE_SCAN), the crown benchmarks' n-gram scan (contamination.scan_rows) and the
-               embedding scan on the stage's own ledger shard
+               index (scan.build_stage_index, scan.STAGE_SCAN), the crown benchmarks' n-gram scan (contamination.scan_rows) and
+               the embedding scan on the stage's own ledger shard
                (embed_job.SCAN_SHARDS). A stage file not cleaned and scanned SIDE_STAGE_GRACE_HOURS after the draw is
                rejected (fail closed: the entrant plays without it).            done: side_submission_answers.scanned_at
   copy check   copy_stage.run_stage_copy_check once per stage, with the stage's constants, on that stage's checked files;
