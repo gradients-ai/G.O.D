@@ -86,6 +86,32 @@ CROWN_SEVENTH_BENCHMARK: str | None = None
 # Bot default: a gate eval of one model that fails this many times in one validator process fails the gate closed.
 GATE_EVAL_ATTEMPTS = 3
 
+# --- The crown benchmark runner (validator/side_tournament/crown_bench.py, ops/tools/benchmarks/cascade_runner.py) -------
+# Product owner, 2027-01-01: "use lium, it's cheaper for the benchmarks". "lium": the crown benchmarks are generated on a
+# secure Lium node the validator rents (crown_bench), graded by the validator and checked against a Runpod re-run of a
+# random slice. "runpod": the GRPO eval path (gates.run_round_gates), as the regression gates run.
+CROWN_RUNNER = "lium"
+# Samples generated per item on the crown runner (product owner, 2027-01-01). An item's score is the mean over them.
+CROWN_SAMPLES_PER_ITEM = {
+    "maths": 16,  # AIME
+    "beyond_aime": 16,
+    "lcb": 16,
+    "ifeval": 4,
+    "mmlu_pro": 4,
+}
+# Bot default: the box's generation stops at this many seconds (unfinished samples score 0, as on the eval path).
+CROWN_GENERATION_TIMEOUT_S = 6 * 60 * 60
+# The anti-fake check (crown_bench.verify_match). Bot defaults: this many items per benchmark, drawn at random by the
+# validator and never told to the box, are re-run per model on Runpod (GRPO_EVAL_SAMPLES_PER_PROMPT samples each). Per
+# model, the paired per-item difference (box - Runpod) must have a mean within max(CROWN_VERIFY_MIN_TOLERANCE, z x its
+# standard error), pooled over every slice item (z = CROWN_VERIFY_Z, two-sided 99%) and on each benchmark's slice alone
+# (z = CROWN_VERIFY_BENCHMARK_Z, two-sided 99.9%); any miss holds the crown. An honest box trips one of the six tests
+# about 1.5% of the time per model (normal approximation).
+CROWN_VERIFY_ITEMS = 24
+CROWN_VERIFY_Z = 2.576
+CROWN_VERIFY_BENCHMARK_Z = 3.29
+CROWN_VERIFY_MIN_TOLERANCE = 0.03
+
 # Item pools. Dataset ids are constants; nothing downloads at import time. None are verified from this box (no network).
 TB2_DATASET = "laude-institute/terminal-bench-2"  # tasks live in a git repo; the loader expects a list of task ids
 LCB_DATASET = "livecodebench/code_generation_lite"
