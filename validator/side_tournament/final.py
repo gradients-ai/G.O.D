@@ -285,14 +285,26 @@ async def _benchmark_scores(
 ) -> gates.GateRun | None:
     """One step of the crown benchmarks (gates.run_round_gates on gates.boss_benchmarks): the challenger against the boss
     reference, whose stored vectors are reused; boss_repo None: the challenger alone, its vectors stored for later weeks.
-    None while the gate evals run."""
+    None while the gate evals run.
+
+    bcst.CROWN_RUNNER "lium": first the challenger's vectors come from a rented Lium node (lium.crown_benchmarks_step,
+    graded here and checked on a Runpod slice); run_round_gates then finds them stored. None while that runs, is parked
+    (awaiting_benchmarks) or held."""
+    from ops.tools.benchmarks import constants as bcst
+    from validator.side_tournament import lium
+
+    names = gates.boss_benchmarks(SIDE_FINAL_ROUND_NUMBER)
+    if bcst.CROWN_RUNNER == "lium" and not await lium.crown_benchmarks_step(
+        tournament_id, SIDE_FINAL_ROUND_NUMBER, challenger_repo, boss_repo or challenger_repo, names, config
+    ):
+        return None
     return await gates.run_round_gates(
         tournament_id,
         SIDE_FINAL_ROUND_NUMBER,
         boss_repo,
         challenger_repo,
         config,
-        benchmarks=gates.boss_benchmarks(SIDE_FINAL_ROUND_NUMBER),
+        benchmarks=names,
     )
 
 
