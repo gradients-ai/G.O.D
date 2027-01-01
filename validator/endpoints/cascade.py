@@ -76,7 +76,7 @@ async def get_cascade_stage_file(
     config: Config = Depends(get_config),
 ) -> Response:
     """One file of the stage's question set, whole (public_questions.stage_file: the manifest, the train and test file,
-    and for code its pool audit), once the tournament is completed, never before: with the pool seeds anyone can then
+    and for code its pool audit), once the tournament is completed (signed off), never before: with the pool seeds anyone can then
     recompute the draw (ops/tools/side_tournament/recompute_pool_draw.py). Served only for the set the tournament drew
     from (its source_ref), which must be the one pinned now. Miners' answers are never served. 404 before completion, for
     an unknown tournament, another version or a file the stage has not."""

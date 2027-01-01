@@ -1095,9 +1095,10 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
     start = await side_sql.start_side_round(
         tid, FINAL_STAGE.round_number, FINAL_STAGE.stage.value, start_repo, db, start_model_revision=start_revision
     )
-    if await side_sql.get_side_final_verdict(tid, db) is not None:  # recorded by the final or by an operator
-        await tournament_sql.update_tournament_status(tid, TournamentStatus.COMPLETED.value, db)
-        return "completed"
+    verdict = await side_sql.get_side_final_verdict(tid, db)
+    if verdict is not None:  # recorded by the final or by an operator
+        await publish.await_sign_off(tid, verdict.get("winner_hotkey"), db)
+        return "awaiting-sign-off"
     budget = final_stage_hours()
     if now > _utc(last["published_at"]) + timedelta(hours=budget) and not await _crown_held(tid, db):
         # run_final_step retries failed training, evals and gates for ever: past the budget an operator takes over.
@@ -1115,8 +1116,9 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
         return "final-needs-operator"
     answers_urls = await _answers_urls(run, FINAL_STAGE.stage.value, finalists, reviewed=True)
     if await final_step(tid, finalists, run.config, start_model_repo=start["start_model_repo"], answers_urls=answers_urls):
-        await tournament_sql.update_tournament_status(tid, TournamentStatus.COMPLETED.value, db)
-        return "completed"
+        verdict = await side_sql.get_side_final_verdict(tid, db)
+        await publish.await_sign_off(tid, (verdict or {}).get("winner_hotkey"), db)
+        return "awaiting-sign-off"
     return "final"
 
 
@@ -1215,6 +1217,8 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
         await tournament_sql.activate_pending_tournament(tournament_id, db)
     elif tournament.status != TournamentStatus.ACTIVE:
         return "skipped"
+    if tournament.winner_hotkey:
+        return "awaiting-sign-off"  # played out: the human sign-off completes it (publish.await_sign_off)
     deadline = enrol_deadline(tournament.created_at)
     if now < deadline:
         await enrol.enrol_side_tournament(tournament_id, config, db, deadline, now)
@@ -1224,8 +1228,8 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
     if not await _reveal_stage(run, deadline, now):
         return "reveal"
     if not await _entries(run):
-        logger.warning(f"Side tournament {tournament_id} has no entrant left; completing it")
-        await tournament_sql.update_tournament_status(tournament_id, TournamentStatus.COMPLETED.value, db)
+        logger.warning(f"Side tournament {tournament_id} has no entrant left; it waits for the sign-off")
+        await publish.await_sign_off(tournament_id, None, db)
         return "empty"
 
     run.pool_rows = {
@@ -1241,8 +1245,8 @@ async def run_side_tournament_step(tournament_id: str, config: Config, now: date
         if r1_players is None:
             return "prepare"
         if not r1_players:
-            logger.warning(f"Side tournament {tournament_id}: no miner is ready for round 1; completing it")
-            await tournament_sql.update_tournament_status(tournament_id, TournamentStatus.COMPLETED.value, db)
+            logger.warning(f"Side tournament {tournament_id}: no miner is ready for round 1; it waits for the sign-off")
+            await publish.await_sign_off(tournament_id, None, db)
             return "empty"
     return await _rounds_and_final(run, r1_players, final.run_final_step, now)
 

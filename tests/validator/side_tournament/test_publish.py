@@ -85,3 +85,16 @@ async def test_a_failed_upload_is_retried_only_after_the_interval(seams):
 async def test_a_failing_lookup_never_raises(seams, monkeypatch):
     monkeypatch.setattr(publish.tournament_sql, "get_latest_completed_tournament", AsyncMock(side_effect=RuntimeError("db")))
     assert await publish.publish_completed_winner(SimpleNamespace(psql_db=None), NOW) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner, stored", [("hk1", "hk1"), (None, publish.EMISSION_BURN_HOTKEY)])
+async def test_a_played_out_tournament_waits_for_the_sign_off(monkeypatch, winner, stored):
+    """The driver records the winner (the boss hotkey when the boss holds or nobody played) and never the COMPLETED
+    status: that is the human sign-off's, which is what makes seeds, stage files and task data public."""
+    set_winner, set_status = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(publish.tournament_sql, "update_tournament_winner_hotkey", set_winner)
+    monkeypatch.setattr(publish.tournament_sql, "update_tournament_status", set_status)
+    await publish.await_sign_off(TID, winner, None)
+    set_winner.assert_awaited_once_with(TID, stored, None)
+    set_status.assert_not_awaited()

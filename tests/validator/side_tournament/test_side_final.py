@@ -822,7 +822,7 @@ async def test_an_operator_fails_a_final_with_no_winner_and_no_payout(monkeypatc
     assert world.verdict["champion_hotkey"] == (C if previous else None) and "the trainers are gone" in text
 
 
-async def test_the_operator_cli_concludes_and_completes_the_tournament(monkeypatch):
+async def test_the_operator_cli_concludes_and_leaves_the_completion_to_the_sign_off(monkeypatch):
     from ops.tools.side_tournament import final_operator
 
     world = World(PREVIOUS)
@@ -843,6 +843,6 @@ async def test_the_operator_cli_concludes_and_completes_the_tournament(monkeypat
     shown = json.loads(await final_operator.run("show", TID, "", config.psql_db))
     assert shown["finalists"] == [A, B] and shown["evaluated"] == [A]
     out = await final_operator.run("conclude", TID, "", config.psql_db)
-    assert "completed" in out and statuses == [(TID, "completed")] and world.verdict
+    assert "waits for the sign-off" in out and statuses == [] and world.verdict  # the sign-off completes it
     with pytest.raises(SystemExit, match="already recorded"):
         await final_operator.run("fail", TID, "x", config.psql_db)

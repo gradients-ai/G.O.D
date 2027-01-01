@@ -49,8 +49,11 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 8. Then the Claude code review of those 8: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
 | Round 2 (maths) | After round 1 is published and its top 8 are reviewed | Training 2 hours on 2 H100s, then evaluation, top-ups if needed, the top 2. |
 | Final (code) | After round 2 is published | Each of the 2 finalists trains 4 hours on 4 H100s, then its checks, the crown and the verdict. The final has a time budget that covers both trainings one after the other, the code evaluation, the checks, every crown benchmark run to its time limit and the re-check, with a margin (about 52 hours, 36 of them without Terminal-Bench 2). If it is not done by then, an operator concludes it from what it has (the better evaluated finalist is the challenger and takes the crown only if its checks passed) or fails it (no winner, no payout, the champion holds). |
+| Sign-off | After the verdict (or when nobody is left to play) | The validator records the winner and stops. A person signs the tournament off, as the main tournaments are signed off each Friday; only then is it **completed**. |
 
 Round hours will be set per week from measured step times (TBD).
+
+"Completed" on this page always means signed off by a person, never the moment the verdict is recorded. What is public only once the tournament is completed waits for the sign-off: the pool seeds and the stage files ([Pool seeds](#pool-seeds)), the round tasks' data on the auditing endpoints, the winner's repository, and the payout.
 
 Rules of the timeline:
 
@@ -60,7 +63,7 @@ Rules of the timeline:
 - **Keep the repository readable until your answers are read.** A private repository needs its token on file, as in the other tournaments.
 - A rejected stage rejects only that stage's files. You stay in and play that stage without answers.
 
-Source: [`SIDE_ENROL_WINDOW_HOURS`, `SIDE_REVEAL_GRACE_HOURS`, `SIDE_STAGE_GRACE_HOURS`, `SIDE_REVIEW_HOLD_HOURS`, `final_stage_hours`](../validator/side_tournament/driver.py), [`final_operator.py`](../ops/tools/side_tournament/final_operator.py), [`SIDE_ROUND_HOURS`](../validator/side_tournament/rounds.py), [`SIDE_FINAL_HOURS`](../validator/tournament/gpu_requirements.py).
+Source: [`SIDE_ENROL_WINDOW_HOURS`, `SIDE_REVEAL_GRACE_HOURS`, `SIDE_STAGE_GRACE_HOURS`, `SIDE_REVIEW_HOLD_HOURS`, `final_stage_hours`](../validator/side_tournament/driver.py), [`final_operator.py`](../ops/tools/side_tournament/final_operator.py), [`await_sign_off`](../validator/side_tournament/publish.py), [`SIDE_ROUND_HOURS`](../validator/side_tournament/rounds.py), [`SIDE_FINAL_HOURS`](../validator/tournament/gpu_requirements.py).
 
 ## What you submit
 

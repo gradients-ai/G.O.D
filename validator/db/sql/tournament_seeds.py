@@ -330,9 +330,7 @@ async def is_seeded_text_tournament(tournament_id: str, psql_db: PSQLDB) -> bool
 
 def _signed_off_sql(alias: str) -> str:
     """SQL for a tournament an operator closed: completed or cancelled."""
-    return (
-        f"{alias}.{cst.TOURNAMENT_STATUS} IN ('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}')"
-    )
+    return f"{alias}.{cst.TOURNAMENT_STATUS} IN ('{TournamentStatus.COMPLETED.value}', '{TournamentStatus.CANCELLED.value}')"
 
 
 def _played_out_sql(alias: str) -> str:
@@ -420,7 +418,7 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
             FROM seeded h
             JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = h.{cst.TOURNAMENT_ID}
             WHERE CASE WHEN {_text_seed_hidden_condition()}
-                ELSE NOT {_played_out_sql('t')}
+                ELSE NOT {_played_out_sql("t")}
                   AND CASE h.{cst.SEED_ROLE} {releasing_round_cases} ELSE TRUE END
             END
             """,
@@ -430,9 +428,10 @@ async def get_hidden_seed_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[
 
 
 async def get_unfinished_cascade_task_ids(task_ids: list[str], psql_db: PSQLDB) -> set[str]:
-    """The given tasks that belong to a Cascade tournament not yet COMPLETED. Their train file is the stage's question set
-    minus its drawn pool (gate splits included) and their test file is the round's pool questions, so the set minus the
-    train file reveals the pool: both stay hidden, at any task status, until the tournament is completed."""
+    """The given tasks that belong to a Cascade tournament not yet COMPLETED, that is not yet signed off (the driver never
+    completes one, validator/side_tournament/publish.py). Their train file is the stage's question set minus its drawn
+    pool (gate splits included) and their test file is the round's pool questions, so the set minus the train file reveals
+    the pool: both stay hidden, at any task status, until the tournament is completed."""
     if not task_ids:
         return set()
     async with await psql_db.connection() as connection:

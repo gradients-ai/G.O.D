@@ -1,4 +1,13 @@
-"""Publishing the Cascade tournament's winner repo, by the rule of the main tournaments
+"""Sign-off and publishing of the Cascade tournament.
+
+Sign-off is the main tournaments' (the Friday `tb request tournament-complete`, ops/tools/tournament/complete_tournament.py):
+the driver never completes a Cascade tournament. When it is played out (a final verdict is recorded, or nobody is left to
+play), the driver records the tournament's winner_hotkey (await_sign_off) and leaves it ACTIVE; the sign-off then sets
+it COMPLETED. Everything that is public only after sign-off keys on that status: the pool seeds and stage files
+(endpoints/cascade.py), the round tasks' data on the auditing endpoints (tournament_seeds.get_unfinished_cascade_task_ids),
+the payout rows (scoring.weights.get_cascade_tournament_data) and the winner repo below.
+
+Publishing the Cascade tournament's winner repo, by the rule of the main tournaments
 (tournament_manager.upload_completed_tournament_winner): once the tournament is completed, the winner's repo at its
 entered commit is re-uploaded to the org (repo_uploader.upload_tournament_participant_repository, position 1) and stored as
 its participant row's backup_repo. Idempotent (a winner with a backup_repo is skipped); a failed upload is retried at most
@@ -17,6 +26,7 @@ import validator.db.sql.tournaments as tournament_sql
 from core.logging import get_logger
 from core.models.tournament_models import TournamentType
 from validator.app.config import Config
+from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.side_tournament.repo_answers import ANSWERS_DIR
 from validator.tournament import constants as t_cst
 from validator.tournament import repo_uploader
@@ -25,6 +35,14 @@ from validator.tournament import repo_uploader
 logger = get_logger(__name__)
 
 _attempted_at: dict[str, datetime] = {}
+
+
+async def await_sign_off(tournament_id: str, winner_hotkey: str | None, db) -> None:
+    """Mark a played-out Cascade tournament as waiting for the human sign-off: its winner_hotkey is set (the verdict's
+    winner, or the boss hotkey when the boss holds or nobody played, as the main tournaments store a defended title) and
+    its status stays ACTIVE. The sign-off requires a winner_hotkey, and the driver skips a tournament that has one."""
+    await tournament_sql.update_tournament_winner_hotkey(tournament_id, winner_hotkey or EMISSION_BURN_HOTKEY, db)
+    logger.info(f"Cascade tournament {tournament_id} is played out; it is completed (made public) at the sign-off")
 
 
 async def publish_completed_winner(config: Config, now: datetime | None = None) -> str | None:

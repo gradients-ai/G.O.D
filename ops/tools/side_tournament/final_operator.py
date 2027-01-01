@@ -12,8 +12,10 @@ hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no
 fail: record a verdict with no winner and no payout rows (final.fail_final_by_operator): the Cascade pool burns for this
 edition and the sitting champion holds.
 
-conclude and fail write side_final_verdicts (and side_payouts for conclude) in one transaction and set the tournament
-COMPLETED; the driver skips it from then on. Needs DATABASE_URL in .vali.env.
+conclude and fail write side_final_verdicts (and side_payouts for conclude) in one transaction. The driver's next cycle
+then marks the tournament played out (its winner_hotkey); it stays ACTIVE until the human sign-off
+(tb request tournament-complete) completes it, as any Cascade tournament (validator/side_tournament/publish.py). Needs
+DATABASE_URL in .vali.env.
 """
 
 import argparse
@@ -26,10 +28,8 @@ from ops.tools.tournament.code_review import _database_url
 
 async def run(command: str, tournament_id: str, reason: str, db) -> str:
     import validator.db.sql.side_tournament as side_sql
-    import validator.db.sql.tournaments as tournament_sql
     from validator.side_tournament import final
     from validator.side_tournament import stages
-    from validator.tournament.models import TournamentStatus
 
     last_round = max(n for n in stages.CASCADE_ROUND_NUMBERS if n != stages.SIDE_FINAL_ROUND_NUMBER)  # round 2
     last = await side_sql.get_side_round_result(tournament_id, last_round, db)
@@ -46,8 +46,8 @@ async def run(command: str, tournament_id: str, reason: str, db) -> str:
             text = await final.fail_final_by_operator(tournament_id, reason, config)
     except final.FinalOperatorError as error:
         raise SystemExit(f"Not done: {error}") from None
-    await tournament_sql.update_tournament_status(tournament_id, TournamentStatus.COMPLETED.value, db)
-    return f"{text}\nThe tournament is completed."
+    # The driver's next cycle marks it played out; the human sign-off completes it (publish.await_sign_off).
+    return f"{text}\nThe tournament is played out and waits for the sign-off (tb request tournament-complete)."
 
 
 async def main() -> None:

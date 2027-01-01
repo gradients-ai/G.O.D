@@ -83,6 +83,7 @@ def _long(stage, tag, step=3):
 class World:
     def __init__(self):
         self.status = TournamentStatus.ACTIVE
+        self.winner_hotkey: str | None = None  # set by the driver when played out (publish.await_sign_off)
         self.submissions: dict[str, dict] = {}
         self.files: dict[tuple[str, str], dict] = {}  # (hotkey, stage) -> side_submission_answers row
         self.pool: list[dict] = []
@@ -159,7 +160,17 @@ def world(monkeypatch):
     w.config = config
 
     async def get_tournament(tid, db):
-        return SimpleNamespace(tournament_id=tid, tournament_type=TournamentType.CASCADE, status=w.status, created_at=CREATED)
+        return SimpleNamespace(
+            tournament_id=tid,
+            tournament_type=TournamentType.CASCADE,
+            status=w.status,
+            created_at=CREATED,
+            winner_hotkey=w.winner_hotkey,
+        )
+
+    async def update_winner(tid, hotkey, db):
+        w.calls.append(f"winner:{hotkey}")
+        w.winner_hotkey = hotkey
 
     async def get_by_status(status, db):
         return [SimpleNamespace(tournament_id=TID, tournament_type=TournamentType.CASCADE)] if status == w.status else []
@@ -311,6 +322,7 @@ def world(monkeypatch):
         (tournament_sql, "get_tournaments_with_status", get_by_status),
         (tournament_sql, "activate_pending_tournament", activate),
         (tournament_sql, "update_tournament_status", update_status),
+        (tournament_sql, "update_tournament_winner_hotkey", update_winner),
         (tournament_sql, "get_tournament_tasks", get_tasks),
         (tournament_sql, "update_round_status", update_round_status),
         (tournament_sql, "get_training_status_for_task", training_status),
@@ -600,9 +612,10 @@ async def test_a_stage_without_files_in_the_repo_is_played_without_answers(world
     assert (task, A) in world.answers_urls and (task, B) not in world.answers_urls
 
 
-async def test_no_entrant_completes_the_tournament(world):
+async def test_no_entrant_leaves_the_tournament_to_the_sign_off(world):
     assert await step(world) == "empty"
-    assert world.status == TournamentStatus.COMPLETED
+    assert world.status == TournamentStatus.ACTIVE and world.winner_hotkey == BOSS
+    assert await step(world) == "awaiting-sign-off"  # played out: nothing more until a person signs it off
 
 
 async def test_pools_are_drawn_once_and_a_stage_without_its_loader_holds_them_all(world):
@@ -1023,8 +1036,12 @@ async def test_full_cascade_walk_relays_the_winner_without_the_boss(world):
     assert call["start"] == repo(2, "h2") and world.results[FINAL]["stage"] == "code"
     assert call["answers_urls"] == {h: f"https://s3/{reveal.cleaned_object_key(TID, h, 'code')}" for h in ("h2", "h1")}
     world.final_done = True
-    assert await step(world) == "completed"
-    assert world.status == TournamentStatus.COMPLETED
+    world.verdict = {"winner_hotkey": "h2", "verdict_text": "h2 takes the crown"}
+    assert await step(world) == "awaiting-sign-off"
+    # the driver never completes it: it records the winner and leaves the completion (the public release) to the sign-off
+    assert world.status == TournamentStatus.ACTIVE and world.winner_hotkey == "h2"
+    calls_before = list(world.calls)
+    assert await step(world) == "awaiting-sign-off" and world.calls == calls_before
     assert sum(c.startswith("create:") for c in world.calls) == 2
     assert [c for c in world.calls if c.startswith("publish:")] == ["publish:1", "publish:2"]
     assert all(world.calls.count(f"upload:{s}:{h}") == 1 for s in STAGES for h in hotkeys)
@@ -1264,10 +1281,10 @@ async def test_final_is_given_up_to_an_operator_after_the_stage_deadline(world):
     world.clock.now = AFTER + timedelta(hours=driver.final_stage_hours(), minutes=1)
     assert await step(world) == "final-needs-operator"
     assert len(world.final_calls) == 1 and world.status == TournamentStatus.ACTIVE
-    # the operator concludes it (final_operator.py records the verdict): the next cycle completes the tournament
-    world.verdict = {"verdict_text": "concluded by an operator"}
-    assert await step(world) == "completed"
-    assert world.status == TournamentStatus.COMPLETED and len(world.final_calls) == 1
+    # the operator concludes it (final_operator.py records the verdict): the next cycle leaves it to the sign-off
+    world.verdict = {"verdict_text": "concluded by an operator", "winner_hotkey": None}
+    assert await step(world) == "awaiting-sign-off"
+    assert world.status == TournamentStatus.ACTIVE and world.winner_hotkey == BOSS and len(world.final_calls) == 1
 
 
 async def test_a_final_past_12_hours_still_runs_within_its_budget(world):
@@ -1283,7 +1300,7 @@ async def test_a_final_past_12_hours_still_runs_within_its_budget(world):
     world.clock.now = AFTER + timedelta(hours=13)
     assert await step(world) == "final"
     world.final_done = True
-    assert await step(world) == "completed"
+    assert await step(world) == "awaiting-sign-off"
 
 
 def test_the_final_budget_covers_every_step(monkeypatch):
