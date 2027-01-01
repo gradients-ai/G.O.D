@@ -94,7 +94,8 @@ Each stage has its own question set, built from public data, and its own hidden 
 
 - After the last reveal the validator makes a new secret and draws each stage's pool with its own seed. Nobody can know a pool when writing answers.
 - A pool holds the questions its round is tested on (500) and a reserve for top-ups (size TBD).
-- A stage's pool questions are removed from that stage's train file.
+- The IF and maths pools also hold held-out gate questions, 300 per slice: the IF pool one slice for round 2's gate and one for the final's gate, the maths pool one slice for the final's gate. A gate question is never a round's test question or a top-up, and it is not in any train file.
+- A stage's pool questions, gate questions included, are removed from that stage's train file.
 - Publishing per stage (the question set when entry opens, the train ids minus the pool and the decontamination list after the draw) is planned.
 
 ## What happens to your answers
@@ -142,17 +143,19 @@ Your script runs as a GRPO job, as in [miner_text.md](miner_text.md), with these
 
 ## Gates
 
-After each round the candidate winner is compared with the round's start model on benchmarks outside the round's own skill. No benchmark may fall by more than its allowance.
+Round 1 has no gate. After round 2 the candidate winner is compared with the round's start model, and in the final the challenger with the boss, on the skills of the earlier stages. In round 2 no gate may fall by more than its allowance; the final's rule is in [The final](#the-final).
 
-| Round | Gate benchmarks |
+| Round | Gates |
 | --- | --- |
-| 1 (IF) | Maths (AIME-style), LiveCodeBench, MMLU-Pro |
-| 2 (maths) | IFEval, LiveCodeBench, MMLU-Pro |
-| Final (code) | IFEval, maths, MMLU-Pro (Terminal-Bench 2 planned) |
+| 1 (IF) | None |
+| 2 (maths) | The IF pool's round 2 slice (300 held-out IF questions) |
+| Final (code) | The IF pool's final slice and the maths pool's final slice (300 held-out questions each), IFEval, maths (AIME-style), MMLU-Pro (Terminal-Bench 2 planned) |
 
-- Each benchmark's items are drawn once per tournament, so every round and model sees the same items.
-- An allowance is set just above that benchmark's run-to-run noise. The values are TBD (the code holds placeholders until the noise is measured). Set sizes are in `ops/tools/benchmarks/constants.py`.
-- A benchmark that fails to run fails the gate.
+- A held-out slice is graded with its stage's own reward function, with the same prompts as that stage's round.
+- Round 2 and the final use different IF slices, so the final's IF gate questions were never evaluated before the final.
+- Each public benchmark's items are drawn once per tournament, so every round and model sees the same items.
+- An allowance is set just above that gate's run-to-run noise. The values are TBD (the code holds placeholders until the noise is measured). Benchmark set sizes are in `ops/tools/benchmarks/constants.py`.
+- A gate that fails to run fails the gate.
 
 ## The final
 
@@ -162,7 +165,7 @@ The miner kept by round 2's cut (the challenger) plays the boss on the code stag
 - Both train from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model). The challenger gets its code answers file, the boss none.
 - Planned: from week 2, round 1 starts from the previous champion's final model. Today round 1 starts from the task's model.
 - **Week 1.** The challenger wins and becomes the champion.
-- **From week 2.** The challenger wins when it beats the boss on the code pool's final questions (paired 99% lower bound above zero) and passes the final gate: the average uplift over the gate benchmarks is above zero, at most one benchmark goes down, and that one by no more than its allowance. Otherwise the boss holds.
+- **From week 2.** The challenger wins when it beats the boss on the code pool's final questions (paired 99% lower bound above zero) and passes the final gate: the average uplift over the final's gates is above zero, at most one gate goes down, and that one by no more than its allowance. Otherwise the boss holds.
 - The verdict lists lower bounds and uplifts, never a model's own score.
 
 ## Payout

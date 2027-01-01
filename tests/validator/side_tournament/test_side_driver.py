@@ -43,7 +43,7 @@ A, B, C = "hotkey-a", "hotkey-b", "hotkey-c"
 BOSS = driver.BOSS_HOTKEY
 STAGES = ("if", "maths", "code")
 PREFIX = {"if": "i", "maths": "q", "code": "c"}
-N_QUESTIONS = 2600  # per stage: more than the largest stage pool (2,000)
+N_QUESTIONS = 3000  # per stage: more than the largest stage pool (IF, 2,600 with its gate splits)
 FINAL = stages.SIDE_FINAL_ROUND_NUMBER
 
 

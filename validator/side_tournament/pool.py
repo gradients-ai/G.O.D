@@ -6,7 +6,8 @@ the miners' answers are revealed, so the draw cannot be known when answers are w
 Two shapes:
   legacy single stage   draw_pool(candidates, seed): one maths pool of POOL_SIZE split r1/r2/r3/final/spare.
   cascade               draw_stage_pool(candidates, seed, stage): one pool per stage (stages.stage_split_sizes: the
-                        round's split and spare), each from the stage's own question set with its own seed
+                        round's split, spare and the stage's held-out gate splits, all disjoint), each from the stage's
+                        own question set with its own seed
                         derive_seed(secret, tournament_id, stage), all from one secret made after the deadline.
 """
 
@@ -22,7 +23,7 @@ from validator.side_tournament.stages import SPARE_SPLIT
 
 POOL_SIZE = 5000
 ROUND_SPLIT_SIZES: dict[str, int] = {"r1": 500, "r2": 500, "r3": 500, "final": 2000}
-POOL_SPLITS = (*ROUND_SPLIT_SIZES, SPARE_SPLIT)
+POOL_SPLITS = stages.POOL_SPLITS  # the legacy splits, then the cascade's held-out gate splits
 POOL_SEED_LABEL = "side-pool"
 
 

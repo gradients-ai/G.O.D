@@ -38,10 +38,31 @@ class TestRegistry:
     def test_each_stage_tests_on_its_rounds_split(self):
         for item in stages.CASCADE:
             assert item.split == stages.round_split_name(item.round_number)
-            assert list(item.split_sizes)[0] == item.split
-            assert set(item.split_sizes) == {item.split, stages.SPARE_SPLIT}
+            assert list(item.split_sizes)[:2] == [item.split, stages.SPARE_SPLIT]
+            assert set(item.split_sizes) - {item.split, stages.SPARE_SPLIT} <= set(stages.GATE_SPLITS)
             assert item.split_sizes[item.split] == 500
             assert set(item.split_sizes) <= set(stages.POOL_SPLITS)
+
+    def test_gate_splits_per_stage(self):
+        # WanderingWeights, 2027-01-01: the IF pool holds R2's and the final's held-out gates, the maths pool the final's
+        gates = {item.stage: {k: v for k, v in item.split_sizes.items() if k in stages.GATE_SPLITS} for item in stages.CASCADE}
+        assert gates == {
+            stages.Stage.IF: {"gate_r2": 300, "gate_final": 300},
+            stages.Stage.MATHS: {"gate_final": 300},
+            stages.Stage.CODE: {},
+        }
+        assert stages.GATE_QUESTIONS == 300
+        assert stages.gate_split_name(2) == "gate_r2" and stages.gate_split_name(SIDE_FINAL_ROUND_NUMBER) == "gate_final"
+        with pytest.raises(stages.UnknownStageError):
+            stages.gate_split_name(1)  # R1 is ungated
+
+    def test_held_out_gate_keys_name_their_stage(self):
+        for name, index in stages.HELDOUT_GATE_INDEX.items():
+            for n in (2, SIDE_FINAL_ROUND_NUMBER):
+                assert stages.stage_of_eval_key(stages.gate_eval_key(n, index)) == stages.as_stage(name)
+        for index in range(5):  # the public benchmarks' gate sets hold no stage's questions
+            assert stages.stage_of_eval_key(stages.gate_eval_key(2, index)) is None
+        assert stages.stage_of_eval_key(1) == stages.Stage.IF and stages.stage_of_eval_key(201) == stages.Stage.MATHS
 
     def test_stage_names(self):
         assert stages.STAGE_NAMES == ("if", "maths", "code")
@@ -68,7 +89,15 @@ class TestRegistry:
             monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", bad)
             with pytest.raises(ValueError):
                 stages.stage_split_sizes("code")
-        assert stages.stage_split_sizes("if") == {"r1": 500, "spare": 1500}
+        assert stages.stage_split_sizes("if") == {"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 300}
+        monkeypatch.setenv("SIDE_POOL_SPLITS_IF", "r1=400,gate_final=50")  # a gate split left out keeps its default
+        assert stages.stage_split_sizes("if") == {"r1": 400, "spare": 0, "gate_r2": 300, "gate_final": 50}
+        monkeypatch.setenv("SIDE_POOL_SPLITS_MATHS", "r2=500,spare=10,gate_final=20")
+        assert stages.stage_split_sizes("maths") == {"r2": 500, "spare": 10, "gate_final": 20}
+        for stage, bad in (("maths", "r2=5,gate_r2=3"), ("code", "final=5,gate_final=3")):  # not a split of that pool
+            monkeypatch.setenv(f"SIDE_POOL_SPLITS_{stage.upper()}", bad)
+            with pytest.raises(ValueError):
+                stages.stage_split_sizes(stage)
 
     def test_gate_keys_collide_with_no_other_eval_key(self):
         others = {SCAN_ROUND_NUMBER, 1, 2, 3, SIDE_FINAL_ROUND_NUMBER}
@@ -149,3 +178,41 @@ class TestStageRoundSplit:
             side_round_split(_ds([1], "id", "train"), _ds([99], "id", "test"), 2, pool, None)
         with pytest.raises(SideRoundTestSetError, match="not exactly one"):
             pool_stage(1, pool + _rows("code", r1=[2]))
+
+
+class TestHeldOutGateSplits:
+    """The held-out gate splits (WanderingWeights, 2027-01-01) are pool questions like any other: drawn disjoint from the
+    round's split and the spare, out of every train file and answers file, and never a round's test or top-up question."""
+
+    def test_drawn_disjoint_from_the_round_split_and_spare(self, monkeypatch):
+        from validator.side_tournament import pool as pool_mod
+
+        for stage in stages.Stage:
+            monkeypatch.delenv(f"SIDE_POOL_SPLITS_{stage.value.upper()}", raising=False)
+        cands = [pool_mod.Candidate(id=f"q{i}", prompt=f"p{i}", answer="") for i in range(3000)]
+        for stage in ("if", "maths"):
+            splits = pool_mod.draw_stage_pool(cands, pool_mod.derive_seed("s", "t", stage), stage)
+            gate_names = [name for name in splits if name in stages.GATE_SPLITS]
+            assert gate_names and all(len(splits[name]) == stages.GATE_QUESTIONS for name in gate_names)
+            ids = [qid for ids in splits.values() for qid in ids]
+            assert len(ids) == len(set(ids))  # every split disjoint from every other
+
+    def test_excluded_from_training_and_answers_and_never_tested_or_topped_up(self):
+        from validator.side_tournament import clean
+
+        pool = _rows("if", r1=[1, 2], spare=[3], gate_r2=[4, 5], gate_final=[6]) + _rows(
+            "maths", build_id=7, r2=[10], spare=[11], gate_final=[12]
+        )
+        train, test = side_round_split(_ds(range(15), "id", "train"), _ds([99], "id", "test"), 1, pool, None)
+        assert sorted(round_test_set.test_question_ids(test, "id")) == ["q1", "q2"]  # the gate splits are not R1's test
+        train_ids = {json.loads(e)["id"] for e in train["extra"]}
+        assert not train_ids & {"q4", "q5", "q6"} and {"q10", "q12"} <= train_ids  # another stage's pool stays
+        train, test = side_round_split(_ds(range(15), "task_id", "train"), _ds([99], "task_id", "test"), 2, pool, 7)
+        assert round_test_set.test_question_ids(test, "task_id") == ["q10"]
+        assert "q12" not in {json.loads(e)["task_id"] for e in train["extra"]}
+        if_rows = [row for row in pool if row["stage"] == "if"]
+        assert extensions.reserve_ids(if_rows, final_split_available=True) == ["q3"]  # top-ups: the spare only
+        pool_ids = {row["question_id"] for row in if_rows}
+        answers = [{"id": f"q{i}", "completion": "x"} for i in range(8)]
+        cleaned, report = clean.clean_answers(answers, {f"q{i}" for i in range(8)}, pool_ids)
+        assert [row["id"] for row in cleaned] == ["q0", "q7"] and report.dropped_pool == 6

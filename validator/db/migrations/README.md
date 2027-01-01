@@ -161,6 +161,7 @@ task dbup
 | `20261224233000_side_round_boss_head_to_heads.sql` | Add `boss_head_to_heads` to `side_round_results`: each challenger's head-to-head against the boss on the round (the 2nd-place bonus of the final's payout). |
 | `20261224234000_side_answers_stage_review.sql` | Side tournament cascade: add `commit_hash` (a stage's own commit) and its code review (`code_review`, `code_review_reason`, `code_review_commit`) to `side_submission_answers`. |
 | `20261224235000_side_benchmarks_round.sql` | Add `round_number` (default 4, the final) to `side_benchmarks` and to its primary key: a model's TB2 gate runs are stored per round. |
+| `20261224235500_side_pool_gate_splits.sql` | Let `side_pool.split` hold the held-out gate splits `gate_r2` and `gate_final`. |
 
 ## See also
 

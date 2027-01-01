@@ -1,11 +1,19 @@
 """The side tournament's benchmark gates on the GRPO eval path (build plan C7).
 
-After rounds 1 and 2 the round's winning candidate is gated against the round's start model (driver.ROUND_GATES:
+After a round the round's winning candidate is gated against the round's start model (driver.ROUND_GATES:
 driver_round_gates, ops.tools.benchmarks.gates.no_regression_rule, DP4: no benchmark falls by more than its allowance).
 In the final the challenger is gated against the boss (final._run_gates, uplift_rule, D6). Both read run_round_gates.
 
-Gate benchmarks per round: stages.StageSpec.gate_benchmarks (bot defaults, 2027-01-01): R1 (IF) maths, lcb, mmlu_pro;
-R2 (maths) ifeval, lcb, mmlu_pro; the final (code) ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED.
+Gate benchmarks per round: stages.StageSpec.gate_benchmarks (WanderingWeights, 2027-01-01): R1 none; R2 heldout:if; the
+final heldout:if, heldout:maths, ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED.
+
+Held-out gates ("heldout:<stage>", WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test set",
+"also not in R1"): the set is the stage's pool split for this round (stages.gate_split_name: gate_r2 in round 2,
+gate_final in the final), drawn with the pool and, like every pool question, never in a train file, a round's test set or
+a top-up. Its records are cut from the stage's pinned question set exactly as that stage's round task's test records are
+(HELDOUT_RECORDS: driver.load_extension_records), graded by the stage's own reward function (StageSpec.reward_function)
+and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only be gated on
+an earlier stage. Its allowance is the binomial placeholder (GATE_ALLOWANCES None) until a figure is set.
 
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through TB2_RUNNER (an
 ops.tools.benchmarks.tb2_box.TB2BoxRunner, set by whoever rents the box; None fails tb2 closed). Its set is a seeded draw of
@@ -26,8 +34,8 @@ Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval
 side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items). Models are stored under
 a label "gate:<repo>@<hub revision>" in the hotkey column, so a vector is always tied to one revision. A model's vector
 on a set is reused from any gate key of the tournament holding the same benchmark's set with the same hash and the same
-label: round n's winner is round n+1's start model, so its vectors on the benchmarks both rounds gate on (lcb, mmlu_pro)
-are not evaluated again. Every gate eval of a benchmark uses one sampling seed key (tournament, benchmark, set hash), so a
+label: round n's winner is round n+1's start model, so its vectors on a public benchmark both rounds gate on
+are not evaluated again (a held-out set is another split each round, so it is never reused across rounds). Every gate eval of a benchmark uses one sampling seed key (tournament, benchmark, set hash), so a
 reused vector is the one a new eval would give.
 
 run_round_gates is idempotent and does one step per call (plan the missing sets and evaluate, all at once, the models
@@ -78,8 +86,17 @@ from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 logger = get_logger(__name__)
 
+HELDOUT_PREFIX = "heldout:"
 # The fixed index of a benchmark in stages.gate_eval_key: one key per (round, benchmark) whatever the round's list holds.
-GATE_BENCHMARK_INDEX = {"ifeval": 0, "maths": 1, "lcb": 2, "mmlu_pro": 3, "tb2": 4}
+# The held-out gates' indexes live in stages.HELDOUT_GATE_INDEX (stages.stage_of_eval_key reads them).
+GATE_BENCHMARK_INDEX = {
+    "ifeval": 0,
+    "maths": 1,
+    "lcb": 2,
+    "mmlu_pro": 3,
+    "tb2": 4,
+    **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
+}
 GATE_LABEL_PREFIX = "gate:"
 GATE_SEED_KEY = "side-gates"
 _SET_CACHE_SIZE = 8
@@ -123,6 +140,16 @@ class GateSetError(RuntimeError):
     pass
 
 
+def heldout_stage(benchmark: str) -> stages.Stage | None:
+    """The stage of a held-out gate ("heldout:if" -> IF); None for a public benchmark."""
+    if not benchmark.startswith(HELDOUT_PREFIX):
+        return None
+    try:
+        return stages.as_stage(benchmark[len(HELDOUT_PREFIX) :])
+    except stages.UnknownStageError:
+        raise GateSetError(f"{benchmark}: no such stage") from None
+
+
 def _extra(benchmark: str, item: BenchmarkItem) -> dict:
     """The extra_data of one gate record: the question id (task_id, the key sharded_eval reads) and what the reward needs."""
     base = {"task_id": item.id, "id": item.id, "benchmark": benchmark}
@@ -142,10 +169,12 @@ def _extra(benchmark: str, item: BenchmarkItem) -> dict:
 @dataclass(frozen=True)
 class GateSet:
     benchmark: str
-    seed: int  # the benchmark's draw seed (benchmark_seed of the tournament's gate seed)
+    seed: int | None  # the benchmark's draw seed (benchmark_seed of the tournament's gate seed); None: a held-out set
     question_ids: list[str]
     records: list[dict]  # prepared GRPO eval records: prompt + extra_data (JSON text)
     reward_function: RewardFunction
+    task: GrpoRawTask | None = None  # a held-out set's eval task (the stage's round task); None: _gate_task
+    split: str | None = None  # a held-out set's pool split
 
     @property
     def plan(self) -> list[list[str]]:
@@ -181,16 +210,84 @@ def build_gate_set(benchmark: str, seed: int, loaders: dict[str, ItemLoader] | N
     return GateSet(benchmark, draw_seed, [item.id for item in items], records, GATE_REWARDS[benchmark]())
 
 
-_SET_CACHE: dict[tuple[str, int], GateSet] = {}
+# (config, build id, the stage's round task, question ids, stage=...) -> the prepared test records of those questions, as
+# the stage's round task's test file holds them. None: driver.load_extension_records. Tests replace it.
+HELDOUT_RECORDS = None
+
+
+async def _stage_round_task(tournament_id: str, round_number: int, db):
+    """The round task of the tournament's round round_number, or None when it does not exist."""
+    import validator.db.sql.tasks as task_sql
+    import validator.db.sql.tournaments as tournament_sql
+    from validator.tournament.models import generate_round_id
+
+    tasks = await tournament_sql.get_tournament_tasks(generate_round_id(tournament_id, round_number), db)
+    if len(tasks) != 1:
+        return None
+    return await task_sql.get_task(uuid.UUID(str(tasks[0].task_id)), db)
+
+
+async def build_heldout_gate_set(tournament_id: str, round_number: int, benchmark: str, config) -> GateSet:
+    """A held-out gate set: the questions of the stage's gate split for this round (stages.gate_split_name), in the
+    pool's stored order (by question id), as the stage's round task's test records, graded by the stage's reward function.
+    Raises GateSetError when the stage is not an earlier round's, its split is empty, its pool is not one build's, its
+    round task does not exist, or a question is missing from the records."""
+    stage = heldout_stage(benchmark)
+    if stage is None:
+        raise GateSetError(f"{benchmark} is not a held-out gate")
+    item = stages.spec(stage)
+    if item.round_number >= round_number:
+        raise GateSetError(f"{benchmark}: round {round_number} can only be gated on an earlier stage")
+    db = config.psql_db
+    split = stages.gate_split_name(round_number)
+    rows = await side_sql.get_side_pool(tournament_id, db, split=split, stage=stage.value)
+    ids = sorted({row["question_id"] for row in rows})
+    if not ids:
+        raise GateSetError(f"{benchmark}: the {stage.value} pool has no {split} questions")
+    builds = {row.get("build_id") for row in rows}
+    if len(builds) != 1:
+        raise GateSetError(f"{benchmark}: the {stage.value} pool's {split} split comes from {len(builds)} builds")
+    round_task = await _stage_round_task(tournament_id, item.round_number, db)
+    if round_task is None:
+        raise GateSetError(f"{benchmark}: the {stage.value} round (round {item.round_number}) has no task")
+    reward = stages.reward_function_factory(stage)(reward_weight=1.0)
+    task = round_task.model_copy(update={"reward_functions": [reward]})
+    loader = HELDOUT_RECORDS
+    if loader is None:
+        from validator.side_tournament.driver import load_extension_records as loader  # the driver imports this module
+    records = await loader(config, next(iter(builds)), task, ids, stage=stage.value)
+    key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[benchmark])
+    try:
+        sharded_eval.shard_records(records, evals.split_into_shards(ids), key)  # every question has exactly one record
+    except evals.SideEvalError as error:
+        raise GateSetError(f"{benchmark}: {error}") from error
+    return GateSet(benchmark, None, ids, records, reward, task=task, split=split)
+
+
+_SET_CACHE: dict[tuple, GateSet] = {}
+
+
+def _cache(key: tuple, gate_set: GateSet) -> GateSet:
+    while len(_SET_CACHE) >= _SET_CACHE_SIZE:
+        _SET_CACHE.pop(next(iter(_SET_CACHE)))
+    _SET_CACHE[key] = gate_set
+    return gate_set
 
 
 def _gate_set(benchmark: str, seed: int) -> GateSet:
     """build_gate_set, kept in memory for the next calls (a cycle must not reload a dataset)."""
     key = (benchmark, seed)
+    return _SET_CACHE[key] if key in _SET_CACHE else _cache(key, build_gate_set(benchmark, seed))
+
+
+async def _round_gate_set(tournament_id: str, round_number: int, benchmark: str, seed: int, config) -> GateSet:
+    """The round's set of a benchmark: a held-out set (build_heldout_gate_set) or the public draw (_gate_set), kept in
+    memory for the next calls."""
+    if heldout_stage(benchmark) is None:
+        return _gate_set(benchmark, seed)
+    key = (tournament_id, round_number, benchmark)
     if key not in _SET_CACHE:
-        while len(_SET_CACHE) >= _SET_CACHE_SIZE:
-            _SET_CACHE.pop(next(iter(_SET_CACHE)))
-        _SET_CACHE[key] = build_gate_set(benchmark, seed)
+        _cache(key, await build_heldout_gate_set(tournament_id, round_number, benchmark, config))
     return _SET_CACHE[key]
 
 
@@ -313,7 +410,7 @@ async def _evaluate(
 ) -> None:
     """Evaluate each label's model (label -> (repo, revision)) on the gate set, all at once, storing each that combines.
     A failure is counted (GATE_EVAL_ATTEMPTS) and retried on the next call."""
-    task = _gate_task(tournament_id, gate_set.benchmark, gate_set, start_repo)
+    task = gate_set.task or _gate_task(tournament_id, gate_set.benchmark, gate_set, start_repo)
     set_hash = evals.question_set_sha256(plan)
     seed_key = f"{GATE_SEED_KEY}:{tournament_id}:{gate_set.benchmark}:{set_hash[:16]}"
 
@@ -522,7 +619,7 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
             continue
         key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
         try:
-            gate_set = _gate_set(name, seed)
+            gate_set = await _round_gate_set(tournament_id, round_number, name, seed, config)
         except Exception as error:  # noqa: BLE001 - fail closed: a set that cannot be built does not pass
             return _closed(run, name, f"{type(error).__name__}: {error}")
         sets = await side_sql.get_side_eval_sets(tournament_id, key, db)
@@ -563,6 +660,8 @@ async def run_round_gates(tournament_id: str, round_number: int, start_repo: str
             "boss_vector_from_key": b_key,
             "challenger_vector_from_key": c_key,
         }
+        if gate_set.split is not None:
+            run.per_benchmark[name]["split"] = gate_set.split
     if pending or tb2_pending:  # one step: every missing eval of every benchmark at once (shards wait for eval GPUs)
         await asyncio.gather(
             *(_evaluate(tournament_id, *work, start_repo, db) for work in pending), *(start() for start in tb2_pending)

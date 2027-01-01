@@ -9,7 +9,10 @@ There is no round 3: the final keeps SIDE_FINAL_ROUND_NUMBER (4), the key the li
 already use for the final task. The boss plays every round as an entrant. Each miner submits once, before round 1: one
 repo (script) and one answers file per stage. Each stage has its own hidden pool, drawn after the deadline with its own
 seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question set; a stage's pool holds the split its
-round tests on (r1, r2 or final) and a spare split for the top-ups of an undecided cut.
+round tests on (r1, r2 or final), a spare split for the top-ups of an undecided cut and, for the IF and maths stages, the
+held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test
+set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and gate_final (the final's), the maths pool
+gate_final. A gate split is never a round's test set or a top-up, and like every pool question it is not in the train file.
 
 The single-stage path (every round on the Affine maths build, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
@@ -26,8 +29,12 @@ from enum import Enum
 
 SIDE_FINAL_ROUND_NUMBER = 4  # the final's round number (evals re-exports it)
 SPARE_SPLIT = "spare"
-# Every split name side_pool accepts (its CHECK). A cascade stage uses its round's split and spare only.
-POOL_SPLITS = ("r1", "r2", "r3", "final", SPARE_SPLIT)
+# The held-out gate splits: round 2's gate (on the IF pool) and the final's (on the IF and maths pools). gates.py reads them.
+GATE_SPLIT_R2 = "gate_r2"
+GATE_SPLIT_FINAL = "gate_final"
+GATE_SPLITS = (GATE_SPLIT_R2, GATE_SPLIT_FINAL)
+# Every split name side_pool accepts (its CHECK). A cascade stage uses its round's split, spare and its gate splits.
+POOL_SPLITS = ("r1", "r2", "r3", "final", SPARE_SPLIT, *GATE_SPLITS)
 
 # Answers files: each row is {"id", "completion"}; clean adds a per-row grader score under this key. A wrong answer is
 # never dropped (it stays, scored); only rows on a pool question and rows the smuggling scan flags are dropped.
@@ -42,6 +49,9 @@ POOL_SPLITS_ENV = "SIDE_POOL_SPLITS_{stage}"  # e.g. SIDE_POOL_SPLITS_CODE="fina
 # scan (0), a round (1..4) or its extensions (round * 100 + 1..99, extensions.extension_key).
 GATE_KEY_BASE = 1000
 MAX_GATE_BENCHMARKS = 99
+# The benchmark index (gates.GATE_BENCHMARK_INDEX) of each stage's held-out gate ("heldout:<stage>"), kept here so
+# stage_of_eval_key can name the stage (and so the question id key) of a held-out gate set. 0..4 are the public benchmarks.
+HELDOUT_GATE_INDEX = {"if": 5, "maths": 6}
 EXTENSION_KEY_BASE = 100  # extension e of round n is stored under n * 100 + e (extensions.extension_key)
 
 # Where a "stage_manifest" stage's frozen file set lives: <prefix>manifest.json plus the files it lists, in the bucket
@@ -55,6 +65,7 @@ DATASET_KEY_PREFIX_ENV = "SIDE_DATASET_PREFIX_{stage}"  # e.g. SIDE_DATASET_PREF
 
 ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the final
 TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
+GATE_QUESTIONS = 300  # bot default: each held-out gate split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
 
 
 class Stage(str, Enum):
@@ -76,12 +87,14 @@ class StageSpec:
     stage: Stage
     round_number: int
     split: str  # the pool split the round tests on
-    split_sizes: dict[str, int]  # the stage pool: the round's split, then the spare split (top-ups), in draw order
+    # the stage pool in draw order: the round's split, the spare split (top-ups), then its held-out gate splits (if any)
+    split_sizes: dict[str, int]
     question_id_key: str  # the key of the question id in a row's extra JSON
     dataset_source: str  # "affine_build": the pinned content-service build; "stage_manifest": a frozen stage file set
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
-    # Gates: the final's list, R2 the R1 skill (WanderingWeights, 2027-01-01: R1 none, R2 only IF). Never the stage's own skill.
+    # Gates (WanderingWeights, 2027-01-01): R1 none; R2 the held-out IF slice; the final the held-out IF and maths slices
+    # plus the public benchmarks. Never the stage's own skill.
     gate_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
@@ -104,7 +117,13 @@ STAGES: dict[Stage, StageSpec] = {
         stage=Stage.IF,
         round_number=1,
         split="r1",
-        split_sizes={"r1": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS},  # default: three top-ups
+        # default: three top-ups; WanderingWeights, 2027-01-01: the IF pool also holds R2's and the final's held-out gates
+        split_sizes={
+            "r1": ROUND_QUESTIONS,
+            SPARE_SPLIT: 3 * TOP_UP_QUESTIONS,
+            GATE_SPLIT_R2: GATE_QUESTIONS,
+            GATE_SPLIT_FINAL: GATE_QUESTIONS,
+        },
         question_id_key=IF_QUESTION_ID_KEY_DEFAULT,
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
@@ -120,12 +139,14 @@ STAGES: dict[Stage, StageSpec] = {
         stage=Stage.MATHS,
         round_number=2,
         split="r2",
-        split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS},  # default: three top-ups
+        # default: three top-ups; WanderingWeights, 2027-01-01: the maths pool also holds the final's held-out gate
+        split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS, GATE_SPLIT_FINAL: GATE_QUESTIONS},
         question_id_key="task_id",  # the Affine build's extra.task_id
         dataset_source="affine_build",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
         keep_after=1,
-        gate_benchmarks=("ifeval",),  # WanderingWeights, 2027-01-01: R2 is gated on the R1 (IF) skill only
+        # WanderingWeights, 2027-01-01: R2 is gated on the R1 (IF) skill only, on the IF pool's held-out gate_r2 slice
+        gate_benchmarks=("heldout:if",),
     ),
     Stage.CODE: StageSpec(
         stage=Stage.CODE,
@@ -138,7 +159,9 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
-        gate_benchmarks=("ifeval", "maths", "mmlu_pro"),  # bot default; gates.round_benchmarks adds tb2 when enabled
+        # WanderingWeights, 2027-01-01: the held-out IF and maths slices (gate_final) "plus the bench" (IFEval stays);
+        # maths and mmlu_pro are bot defaults; gates.round_benchmarks adds tb2 when enabled
+        gate_benchmarks=("heldout:if", "heldout:maths", "ifeval", "maths", "mmlu_pro"),
         # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",
@@ -176,6 +199,16 @@ def round_split_name(round_number: int) -> str:
     return "final" if round_number == SIDE_FINAL_ROUND_NUMBER else f"r{round_number}"
 
 
+def gate_split_name(round_number: int) -> str:
+    """The held-out gate split a round is gated on (in the earlier stages' pools): round 2 gate_r2, the final gate_final.
+    Raises UnknownStageError for a round with no held-out gate split (round 1 is ungated)."""
+    if round_number == 2:
+        return GATE_SPLIT_R2
+    if round_number == SIDE_FINAL_ROUND_NUMBER:
+        return GATE_SPLIT_FINAL
+    raise UnknownStageError(f"Round {round_number} has no held-out gate split")
+
+
 def next_stage(stage: Stage | str) -> Stage | None:
     """The stage after this one in the cascade; None after the final."""
     index = CASCADE.index(spec(stage))
@@ -207,17 +240,23 @@ def parse_split_sizes(text: str) -> dict[str, int]:
 
 
 def stage_split_sizes(stage: Stage | str) -> dict[str, int]:
-    """The stage pool's split sizes, the round's split first; env SIDE_POOL_SPLITS_<STAGE> overrides the defaults.
-    Raises ValueError when the override gives the round's split no question or names any split but it and spare."""
+    """The stage pool's split sizes in draw order (the round's split, spare, the stage's gate splits); env
+    SIDE_POOL_SPLITS_<STAGE> overrides the defaults. A spare the override leaves out is 0; a gate split it leaves out keeps
+    its default (a gate split of 0 fails its gate closed). Raises ValueError when the override gives the round's split no
+    question or names a split the stage's pool does not have."""
     item = spec(stage)
     override = os.getenv(_env_name(POOL_SPLITS_ENV, item.stage), "").strip()
     if not override:
         return dict(item.split_sizes)
     sizes = parse_split_sizes(override)
-    allowed = {item.split, SPARE_SPLIT}
+    allowed = set(item.split_sizes)
     if sizes.get(item.split, 0) <= 0 or set(sizes) - allowed:
         raise ValueError(f"{_env_name(POOL_SPLITS_ENV, item.stage)}={override!r}: needs {item.split}>0 and only {allowed}")
-    return {item.split: sizes[item.split], SPARE_SPLIT: sizes.get(SPARE_SPLIT, 0)}
+    out = {item.split: sizes[item.split], SPARE_SPLIT: sizes.get(SPARE_SPLIT, 0)}
+    for name, default in item.split_sizes.items():
+        if name in GATE_SPLITS:
+            out[name] = sizes.get(name, default)
+    return out
 
 
 def stage_holding_split(rows: list[dict], split: str) -> str:
@@ -239,8 +278,13 @@ def gate_eval_key(round_number: int, benchmark_index: int) -> int:
 
 
 def stage_of_eval_key(key: int) -> Stage | None:
-    """The stage whose questions an eval set key holds: a round (1, 2, 4) or one of its extensions (round * 100 + e).
-    None for any other key (the scan's 0, a gate set: its questions are a benchmark's, not a stage's)."""
+    """The stage whose questions an eval set key holds: a round (1, 2, 4), one of its extensions (round * 100 + e) or a
+    held-out gate set (gate_eval_key(round, HELDOUT_GATE_INDEX[stage]): a slice of that stage's pool). None for any other
+    key (the scan's 0, a public benchmark's gate set: its questions are a benchmark's, not a stage's)."""
+    if key >= GATE_KEY_BASE:
+        index = key % GATE_KEY_BASE
+        held = [name for name, value in HELDOUT_GATE_INDEX.items() if value == index]
+        return as_stage(held[0]) if held and key // GATE_KEY_BASE in CASCADE_ROUND_NUMBERS else None
     round_number = key // EXTENSION_KEY_BASE if EXTENSION_KEY_BASE < key < GATE_KEY_BASE else key
     try:
         return stage_of_round(round_number)

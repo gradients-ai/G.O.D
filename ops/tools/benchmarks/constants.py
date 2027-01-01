@@ -50,9 +50,9 @@ BENCHMARK_ALLOWANCES = {
 # scored by the absolute GRPO evaluator (k samples per item at its own decoding,
 # validator.evaluation.constants.GRPO_EVAL_SAMPLES_PER_PROMPT), not by this harness's runners.
 #
-# The gate benchmarks per round (bot defaults, 2027-01-01, in stages.StageSpec.gate_benchmarks): R1 (IF) maths, lcb,
-# mmlu_pro (the general check is MMLU-Pro only; ifeval stays out, it is the trained skill); R2 (maths) ifeval, lcb,
-# mmlu_pro; the final (code) ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED.
+# The gate benchmarks per round (WanderingWeights, 2027-01-01, in stages.StageSpec.gate_benchmarks): R1 none; R2 heldout:if
+# (a held-out slice of the IF stage's own pool); the final heldout:if, heldout:maths, ifeval, maths, mmlu_pro, plus tb2
+# when GATE_TB2_ENABLED.
 #
 # D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
 # figure where one exists, else measured. A float here is that figure. None: NOT MEASURED YET (placeholder): the gate uses
@@ -65,6 +65,8 @@ GATE_ALLOWANCES: dict[str, float | None] = {
     "maths": None,  # placeholder: binomial bound
     "lcb": None,  # placeholder: binomial bound
     "mmlu_pro": None,  # placeholder: binomial bound (the MMLU-Pro paper's ~2 points is prompt sensitivity, not run-to-run)
+    "heldout:if": None,  # placeholder: binomial bound (the IF stage's held-out gate slice)
+    "heldout:maths": None,  # placeholder: binomial bound (the maths stage's held-out gate slice)
 }
 GATE_NOISE_SDS = 1.0  # placeholder: allowance = this many noise sds (then rounded up): "just above the noise"
 GATE_ALLOWANCE_STEP = 0.005

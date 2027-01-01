@@ -23,10 +23,12 @@ from validator.tasks.rewards.if_checks import if_constraints_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
-# The gate machinery tests gate R1 and R2 on several benchmarks (the prod lists are shorter: R1 none, R2 ifeval).
+# The gate machinery tests gate R1, R2 and the final on public benchmarks only (the prod lists, WanderingWeights,
+# 2027-01-01: R1 none, R2 heldout:if, the final heldout:if, heldout:maths and public benchmarks; tests marked prod_gates).
 MACHINERY_GATES = {
     stages.Stage.IF: ("maths", "lcb", "mmlu_pro"),
     stages.Stage.MATHS: ("ifeval", "lcb", "mmlu_pro"),
+    stages.Stage.CODE: ("ifeval", "maths", "mmlu_pro"),
 }
 
 
@@ -40,6 +42,7 @@ def _machinery_gates(request, monkeypatch):
     monkeypatch.setattr(stages, "STAGES", patched)
 
 
+BENCHMARK_OF_INDEX = {index: name for name, index in gates.GATE_BENCHMARK_INDEX.items()}
 TID = "tourn-gates"
 BASE, X, Y = "org/base", "org/x", "org/y"
 POOL = 20
@@ -70,6 +73,7 @@ class Store:
         self.revisions = {BASE: "rev-base", X: "rev-x1", Y: "rev-y1"}
         self.rates: dict[tuple[str, str], float] = {}  # (repo, benchmark) -> share of items solved; default 0.5
         self.eval_calls: list[tuple] = []
+        self.eval_tasks: list = []
         self.fail: dict[str, int] = {}  # repo -> evals left to fail
         self.fingerprint = "fp"
 
@@ -100,16 +104,19 @@ class Store:
 
         async def run_eval(task, repo, plan, records, seed_key, resolve_revision=None, ledger=None, **_):
             await resolve_revision(repo)  # the pinned revision: raises when the repo moved
-            benchmark = json.loads(records[0]["extra_data"])["benchmark"]
+            benchmark = BENCHMARK_OF_INDEX[ledger.round_number % stages.GATE_KEY_BASE]
             self.eval_calls.append((ledger.round_number, ledger.hotkey, benchmark, seed_key))
+            self.eval_tasks.append(task)
             if self.fail.get(repo, 0) > 0:
                 self.fail[repo] -= 1
                 raise evals.ShardCombineError("shard 0 failed")
-            shards = sharded_eval.shard_records(records, plan)  # every planned question is a record
-            assert task.reward_functions[0].reward_func == gates.GATE_REWARDS[benchmark]().reward_func
+            shards = sharded_eval.shard_records(records, plan, ledger.round_number)  # every planned question is a record
+            held = gates.heldout_stage(benchmark)
+            factory = stages.reward_function_factory(held) if held else gates.GATE_REWARDS[benchmark]
+            assert task.reward_functions[0].reward_func == factory().reward_func
             results = []
             for index, (planned, rows) in enumerate(zip(plan, shards)):
-                ids = [sharded_eval.record_question_id(row) for row in rows]
+                ids = [sharded_eval.record_question_id(row, ledger.round_number) for row in rows]
                 assert ids == planned
                 solved = round(self.rate(repo, benchmark) * len(ids))
                 scores = [1.0 if i < solved else 0.0 for i in range(len(ids))]
@@ -164,10 +171,27 @@ async def _until_done(store, round_number, start, candidate, calls=6):
 
 @pytest.mark.prod_gates
 def test_round_benchmarks_are_the_agreed_lists():
-    assert gates.round_benchmarks(1) == ()  # WanderingWeights, 2027-01-01: R1 runs no gates
-    assert gates.round_benchmarks(2) == ("ifeval",)  # R2: only the R1 skill
-    assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro")
+    # WanderingWeights, 2027-01-01: R1 runs no gates; R2 only the R1 skill, on the IF pool's held-out slice; the final the
+    # held-out IF and maths slices "plus the bench"
+    assert gates.round_benchmarks(1) == ()
+    assert gates.round_benchmarks(2) == ("heldout:if",)
+    assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == (
+        "heldout:if",
+        "heldout:maths",
+        "ifeval",
+        "maths",
+        "mmlu_pro",
+    )
     assert bcst.GATE_TB2_ENABLED is False
+
+
+@pytest.mark.prod_gates
+def test_prod_gates_fit_the_key_space_and_have_an_allowance():
+    names = {name for n in stages.CASCADE_ROUND_NUMBERS for name in gates.round_benchmarks(n)} | {"tb2"}
+    assert names <= set(gates.GATE_BENCHMARK_INDEX) and names <= set(bcst.GATE_ALLOWANCES)
+    assert len(set(gates.GATE_BENCHMARK_INDEX.values())) == len(gates.GATE_BENCHMARK_INDEX)
+    assert max(gates.GATE_BENCHMARK_INDEX.values()) < stages.MAX_GATE_BENCHMARKS
+    assert bcst.GATE_ALLOWANCES["heldout:if"] is None and bcst.GATE_ALLOWANCES["heldout:maths"] is None  # placeholder
 
 
 @pytest.mark.prod_gates
@@ -536,3 +560,172 @@ async def test_tb2_stays_out_of_rounds_1_and_2_and_of_the_final_when_off(tb2_sto
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
     run = await _until_done(store, FINAL, BASE, X)
     assert "tb2" not in run.benchmarks and store.tb2.calls == []
+
+
+# ---- held-out gates: slices of the earlier stages' own pools (WanderingWeights, 2027-01-01)
+
+HELD_SIZE = 12
+MATHS_BUILD = 7
+
+
+def _held_pool() -> list[dict]:
+    """The IF and maths pools of the tournament: each split's question ids, the maths pool from one Affine build."""
+
+    def rows(stage, prefix, build_id, **splits):
+        return [
+            {"question_id": f"{prefix}{split}-{i:02d}", "split": split, "stage": stage, "build_id": build_id}
+            for split, size in splits.items()
+            for i in range(size)
+        ]
+
+    return rows("if", "i", None, r1=10, spare=5, gate_r2=HELD_SIZE, gate_final=HELD_SIZE) + rows(
+        "maths", "m", MATHS_BUILD, r2=10, spare=5, gate_final=HELD_SIZE
+    )
+
+
+def _round_task(stage: str):
+    """A stand-in of the stage's round task: its own columns and system prompt, and a reward the gate must replace."""
+    from datetime import datetime
+    from datetime import timezone
+    from uuid import uuid4
+
+    from validator.tasks.models import GrpoRawTask
+
+    return GrpoRawTask(
+        task_id=uuid4(),
+        is_organic=False,
+        status="success",
+        model_id="org/base-model",
+        ds=f"side-{stage}:v1",
+        account_id=uuid4(),
+        hours_to_complete=2,
+        created_at=datetime.now(timezone.utc),
+        field_prompt="prompt",
+        extra_column="extra",
+        system_prompt="maths system prompt" if stage == "maths" else None,
+        reward_functions=[code_tests_reward_function()],
+    )
+
+
+@pytest.fixture
+def held(store, monkeypatch):
+    """store plus the side pool, the stages' round tasks (R1 IF, R2 maths) and their records loader."""
+    store.pool = _held_pool()
+    store.round_tasks = {1: _round_task("if"), 2: _round_task("maths")}
+    store.record_calls = []
+
+    async def get_pool(tid, db, split=None, stage=None):
+        return [
+            dict(row)
+            for row in store.pool
+            if (split is None or row["split"] == split) and (stage is None or row["stage"] == stage)
+        ]
+
+    async def round_task(tid, round_number, db):
+        return store.round_tasks.get(round_number)
+
+    async def load_records(config, build_id, task, question_ids, stage):
+        """As load_extension_records: the stage's rows in the round task's test file columns (IF ids under extra.id)."""
+        store.record_calls.append((build_id, task, list(question_ids), stage))
+        key = stages.question_id_key(stage)
+        return [
+            {"prompt": f"{stage} question {qid}", "extra_data": json.dumps({key: qid, "stage": stage})} for qid in question_ids
+        ]
+
+    monkeypatch.setattr(gates.side_sql, "get_side_pool", get_pool)
+    monkeypatch.setattr(gates, "_stage_round_task", round_task)
+    monkeypatch.setattr(gates, "HELDOUT_RECORDS", load_records)
+    return store
+
+
+def _split_ids(stage: str, split: str) -> list[str]:
+    return sorted(row["question_id"] for row in _held_pool() if row["stage"] == stage and row["split"] == split)
+
+
+async def test_a_held_out_gate_set_is_the_rounds_split_with_the_stage_reward(held):
+    for round_number, benchmark, stage, split, build_id in (
+        (2, "heldout:if", "if", "gate_r2", None),
+        (FINAL, "heldout:if", "if", "gate_final", None),
+        (FINAL, "heldout:maths", "maths", "gate_final", MATHS_BUILD),
+    ):
+        gate_set = await gates.build_heldout_gate_set(TID, round_number, benchmark, held.config)
+        assert gate_set.question_ids == _split_ids(stage, split) and gate_set.split == split and gate_set.seed is None
+        assert gate_set.reward_function.reward_func == stages.reward_function_factory(stage)().reward_func
+        # the stage's round task, with the stage's reward: the same columns and system prompt as its round eval
+        source = held.round_tasks[stages.spec(stage).round_number]
+        assert gate_set.task.task_id == source.task_id and gate_set.task.system_prompt == source.system_prompt
+        assert [r.reward_func for r in gate_set.task.reward_functions] == [gate_set.reward_function.reward_func]
+        assert held.record_calls[-1][0] == build_id and held.record_calls[-1][2:] == (gate_set.question_ids, stage)
+        key = stages.gate_eval_key(round_number, gates.GATE_BENCHMARK_INDEX[benchmark])
+        assert [sharded_eval.record_question_id(r, key) for r in gate_set.records] == gate_set.question_ids
+        assert not set(gate_set.question_ids) & {
+            row["question_id"] for row in held.pool if row["split"] in ("r1", "r2", "spare")
+        }  # never a round's test or top-up question
+    assert set(_split_ids("if", "gate_r2")).isdisjoint(_split_ids("if", "gate_final"))
+
+
+async def test_a_held_out_gate_set_refuses_its_own_or_a_later_stage_and_a_missing_split(held):
+    with pytest.raises(gates.GateSetError, match="earlier stage"):
+        await gates.build_heldout_gate_set(TID, 2, "heldout:maths", held.config)  # R2's own skill
+    with pytest.raises(gates.GateSetError, match="no such stage"):
+        await gates.build_heldout_gate_set(TID, 2, "heldout:chess", held.config)
+    held.pool = [row for row in held.pool if row["split"] != "gate_r2"]  # a pool drawn without the gate splits
+    with pytest.raises(gates.GateSetError, match="no gate_r2 questions"):
+        await gates.build_heldout_gate_set(TID, 2, "heldout:if", held.config)
+    held.pool = _held_pool()
+    del held.round_tasks[1]
+    with pytest.raises(gates.GateSetError, match="has no task"):
+        await gates.build_heldout_gate_set(TID, 2, "heldout:if", held.config)
+
+
+@pytest.mark.prod_gates
+async def test_round_2_gates_on_the_held_out_if_slice_end_to_end(held, monkeypatch):
+    held.rates[(Y, "heldout:if")] = 0.25  # the R2 candidate loses a quarter of the held-out IF slice
+    assert await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config) is None  # plan and evaluate both models
+    key = stages.gate_eval_key(2, gates.GATE_BENCHMARK_INDEX["heldout:if"])
+    assert {k for _, k in held.sets} == {key}
+    assert [row["question_ids"] for row in held.sets[(TID, key)]] == [_split_ids("if", "gate_r2")]
+    assert sorted(label for _, label, _, _ in held.eval_calls) == sorted(
+        [gates.model_label(X, "rev-x1"), gates.model_label(Y, "rev-y1")]
+    )
+    assert {task.task_id for task in held.eval_tasks} == {held.round_tasks[1].task_id}  # the IF round task's columns
+    assert len({seed for *_, seed in held.eval_calls}) == 1
+
+    monkeypatch.setattr(gates, "_SET_CACHE", {})  # a validator restart between the step and the verdict
+    monkeypatch.setattr(gates, "_FAILED_EVALS", {})
+    outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
+    assert len(held.eval_calls) == 2  # nothing evaluated again: both vectors are stored
+    assert outcome.ran and outcome.passed is False and outcome.gates["regressed"] == ["heldout:if"]
+    row = outcome.gates["per_benchmark"]["heldout:if"]
+    assert row["split"] == "gate_r2" and row["n_items"] == HELD_SIZE and row["eval_key"] == key and row["seed"] is None
+    from ops.tools.benchmarks.gates import noise_allowance
+    from validator.evaluation import constants as vcst
+
+    assert outcome.gates["allowances"]["heldout:if"] == noise_allowance(HELD_SIZE, vcst.GRPO_EVAL_SAMPLES_PER_PROMPT)
+    assert "challenger_mean" not in row and "boss_mean" not in row
+
+    held.rates[(Y, "heldout:if")] = 0.5  # as good as the start model: passes
+    held.revisions[Y] = "rev-y2"
+    assert await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config) is None  # only the new revision runs
+    assert [label for _, label, _, _ in held.eval_calls[2:]] == [gates.model_label(Y, "rev-y2")]
+    outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
+    assert outcome.passed is True
+
+
+@pytest.mark.prod_gates
+async def test_a_held_out_gate_without_its_split_fails_closed(held):
+    held.pool = [row for row in held.pool if row["split"] != "gate_r2"]
+    outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
+    assert outcome.passed is False and "no gate_r2 questions" in outcome.gates["reason"] and held.eval_calls == []
+
+
+@pytest.mark.prod_gates
+async def test_the_final_gates_on_both_held_out_slices_and_the_benchmarks(held):
+    run = await _until_done(held, FINAL, BASE, X)
+    assert run.benchmarks == ["heldout:if", "heldout:maths", "ifeval", "maths", "mmlu_pro"] and run.failed is None
+    for name, stage in (("heldout:if", "if"), ("heldout:maths", "maths")):
+        key = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX[name])
+        assert [row["question_ids"] for row in held.sets[(TID, key)]] == [_split_ids(stage, "gate_final")]
+        assert run.per_benchmark[name]["split"] == "gate_final" and run.allowances[name] is not None
+    maths_tasks = {t.task_id for t in held.eval_tasks if t.system_prompt == "maths system prompt"}
+    assert maths_tasks == {held.round_tasks[2].task_id}

@@ -163,6 +163,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "gpu: tests that require GPU/model dependencies such as torch, transformers, or model downloads",
+    "prod_gates: side tournament gate tests on the agreed gate lists (the machinery tests patch them)",
 ]
 
 
