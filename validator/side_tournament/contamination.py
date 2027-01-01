@@ -420,14 +420,16 @@ def hold_reason(entry: dict, files: list[dict]) -> str | None:
 async def apply_benchmark_holds(
     tournament_id: str, entries: dict[str, dict], files: list[dict], psql_db, discord_url=None
 ) -> dict:
-    """Hold (code_review = needs_review) every entry with a heavy benchmark match whose code review passed ('clean'); run
-    after the reviews and copy checks, like copy_stage. Returns the holds placed (hotkey -> reason)."""
+    """Hold (code_review = needs_review) every entry with a heavy benchmark match that has no review status yet (the code
+    review runs after round 1) or a clean one: copy_stage.HOLDABLE, like the copy check, which runs just before it. A hold
+    or an operator's decision is never overwritten. Returns the holds placed (hotkey -> reason)."""
     import validator.db.sql.side_tournament as side_sql
+    from validator.side_tournament import copy_stage
     from validator.side_tournament import review
 
     placed = {}
     for hotkey, entry in entries.items():
-        if entry.get("code_review") != "clean":
+        if entry.get("code_review") not in copy_stage.HOLDABLE:
             continue
         reason = hold_reason(entry, files)
         if reason is None:

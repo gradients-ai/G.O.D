@@ -1075,14 +1075,15 @@ async def mark_side_answers_scanned(
 
 
 async def hold_clean_side_submission(tournament_id: str, hotkey: str, reason: str, psql_db: PSQLDB) -> bool:
-    """Hold an entry (code_review = needs_review with the reason) only where its code review passed it ('clean'): a hold
-    or an operator's decision is never overwritten. True when it was held now."""
+    """Hold an entry (code_review = needs_review with the reason) only where it has no review status yet (the cascade's
+    code review runs after round 1) or its review passed it ('clean'): copy_stage.HOLDABLE. A hold or an operator's
+    decision is never overwritten. True when it was held now."""
     async with await psql_db.connection() as connection:
         connection: Connection
         result = await connection.execute(
             f"""
             UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET code_review = 'needs_review', code_review_reason = $3
-            WHERE tournament_id = $1 AND hotkey = $2 AND code_review = 'clean'
+            WHERE tournament_id = $1 AND hotkey = $2 AND (code_review IS NULL OR code_review = 'clean')
             """,
             tournament_id,
             hotkey,

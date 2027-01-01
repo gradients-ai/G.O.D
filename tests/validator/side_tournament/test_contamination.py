@@ -174,7 +174,7 @@ def test_heavy_matches_hold_an_entry():
 
 
 @pytest.mark.asyncio
-async def test_a_hold_replaces_only_a_passing_review(monkeypatch):
+async def test_a_hold_replaces_no_review_yet_or_a_passing_one(monkeypatch):
     import validator.db.sql.side_tournament as side_sql
     from validator.side_tournament import review
 
@@ -195,9 +195,10 @@ async def test_a_hold_replaces_only_a_passing_review(monkeypatch):
         "b": {"hotkey": "b", "code_review": "accepted", "benchmark_scan": heavy},  # an operator already decided
         "c": {"hotkey": "c", "code_review": "pending", "benchmark_scan": heavy},  # held once its review passes
         "d": {"hotkey": "d", "code_review": "clean", "benchmark_scan": None},
+        "e": {"hotkey": "e", "code_review": None, "benchmark_scan": heavy},  # before round 1: no code review yet
     }
     placed = await contamination.apply_benchmark_holds("t", entries, [], SimpleNamespace())
-    assert list(placed) == held == ["a"] and told == [("a", "needs_review")]
+    assert list(placed) == held == ["a", "e"] and told == [("a", "needs_review"), ("e", "needs_review")]
 
 
 def test_the_hash_builder_reads_tb2_instructions_and_solutions(tmp_path):
