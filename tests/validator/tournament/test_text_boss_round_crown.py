@@ -23,6 +23,7 @@ from validator.db.sql import tournament_seeds as seeds_sql
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.models import MinerResultsText
 from validator.tournament import boss_round_cancel
+from validator.tournament import classification as cls_cst
 from validator.tournament import constants as t_cst
 from validator.tournament import crown
 from validator.tournament import orchestrator
@@ -809,6 +810,54 @@ class TestStageOneCreation:
 
         assert len(task_ids) == 3 and len(cup.created) == created
         assert len(cup.round_tasks(cup.final_round.round_id)) == 4
+
+
+class TestStageOneAfterAClassificationRoundThree:
+    """Round 3 played the classification lineage's task (or its fallback instruct task): neither has a text_r3 seed row, so
+    the boss round attaches the continuous and text_r3 seeds and draws only the DPO task; no GRPO task anywhere, and the
+    text_r3 compression seed is still played (task_creator.boss_round_attaches_text_r3)."""
+
+    @staticmethod
+    def _round_three(cup: Cup, classification: bool) -> SimpleNamespace:
+        task = cup.play_round_three(TaskType.INSTRUCTTEXTTASK)
+        if classification:
+            task.training_start_point = TrainingStartPoint.CONTINUOUS_SFT
+            task.ds = cls_cst.classification_ds("jev-qwen3-8b", "c0000")
+            assert cls_cst.is_classification_task(task)
+        return task
+
+    @pytest.mark.parametrize("classification", [True, False], ids=["classification", "fallback"])
+    async def test_stage_one_is_the_continuous_and_text_r3_seeds_and_one_drawn_dpo_task(self, monkeypatch, classification):
+        cup = Cup(monkeypatch)
+        round_three = self._round_three(cup, classification)
+
+        assert await task_creator.boss_round_attaches_text_r3(TID, None)
+        task_ids = await cup.start_boss_round()
+
+        registered = {str(row.task_id): row for row in cup.round_tasks(cup.final_round.round_id)}
+        assert set(task_ids) == set(registered) and len(registered) == t_cst.TEXT_BOSS_ROUND_STAGE_ONE_TASKS == 3
+        assert {str(cup.seed.task_id), str(cup.r3_task.task_id)} <= set(registered)
+        assert str(round_three.task_id) not in registered
+        assert _types(cup.created) == [TaskType.DPOTASK]
+        assert TaskType.GRPOTASK not in {task.task_type for task in cup.tasks.values()}
+        marked = [call.args[:2] for call in cup.mark_attached.await_args_list]
+        assert (cup.r3_task.task_id, cup.final_round.round_id) in marked
+
+    async def test_the_big_task_makes_the_seven_crown_tasks(self, monkeypatch):
+        cup = Cup(monkeypatch)
+        self._round_three(cup, classification=True)
+        await cup.start_boss_round()
+
+        big = await task_creator.create_seeded_text_big_task(TID, cup.final_round.round_id, cup.config)
+
+        assert task_creator.is_text_big_task(big) and _types(cup.created) == [TaskType.DPOTASK, TaskType.INSTRUCTTEXTTASK]
+        assert len(cup.round_tasks(cup.final_round.round_id)) == 4
+        assert t_cst.CROWN_TASKS == 3 + 4 == 7  # rounds 1-3 and the four boss-round tasks
+
+    async def test_a_round_three_that_played_the_text_r3_seed_still_draws_grpo(self, fallback_cup):
+        fallback_cup.play_round_three(TaskType.INSTRUCTTEXTTASK)  # the text_r3 seed itself, attached in round 3
+
+        assert not await task_creator.boss_round_attaches_text_r3(TID, None)
 
 
 class TestStageOneAfterAGrpoRoundThree:
