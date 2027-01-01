@@ -961,11 +961,13 @@ async def prepare_text_task(
             if _is_given_rollout_split(task) and keypair is not None and psql_db is not None
             else None
         )
-        classification_chunk = (
-            await fresh_classification_task_data(task, keypair, psql_db)
-            if is_classification and keypair is not None and psql_db is not None
-            else None
-        )
+        # Unlike the Affine task, a classification task never preps from its stored urls: without the chunk's hashes the
+        # files could not be checked, so prep without a keypair and database fails.
+        if is_classification and (keypair is None or psql_db is None):
+            raise ValueError(
+                f"Classification task {task.task_id} on {task.ds} needs the content service and its chunk record to prep"
+            )
+        classification_chunk = await fresh_classification_task_data(task, keypair, psql_db) if is_classification else None
         fresh_data = affine_data or classification_chunk
         if affine_data is not None:
             task.training_data, task.test_data = affine_data.train_url, affine_data.test_url
@@ -1011,8 +1013,8 @@ async def prepare_text_task(
             test_hashes = test_ds[ROW_HASH_COLUMN]
             train_ds = train_ds.remove_columns([ROW_HASH_COLUMN])
             test_ds = test_ds.remove_columns([ROW_HASH_COLUMN])
-        if is_classification:
-            check_classification_split(task, train_ds, test_ds)
+        if is_classification:  # loads the seed tokenizer from the hub: off the event loop
+            await asyncio.to_thread(check_classification_split, task, train_ds, test_ds)
 
     total_size = len(train_ds) + len(test_ds)
     check_ds_num_rows(total_size, minimum=1 if _is_given_rollout_split(task) else cst.MINIMUM_DATASET_ROWS)
