@@ -9,6 +9,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 | `maths.py` | AIME-style problem, 16 samples (`load_items`: AIME 2025; `load_beyond_aime_items`: BeyondAIME, 100 problems at a pinned revision, keyed by row index) | repo's `math_boxed_answer_reward` (math-verify), mean over samples |
 | `lcb.py` | stdin-style LiveCodeBench problem | last python block run by the code stage's reward (`validator/tasks/rewards/code_tests.py`): `python -I`, empty environment, time, memory and output limits, no network where `unshare` works |
 | `ifeval.py` | IFEval prompt | the IF stage's checks (`validator/tasks/rewards/if_checks.py`, without its content check) for 24 of IFEval's 25 instruction ids (not `language:response_language`); items with other ids or unusable kwargs are dropped for both models. Not the official scorer; not comparable with published numbers |
+| `ifbench.py` | IFBench prompt (`allenai/IFBench_test` at a pinned revision, the crown's 7th benchmark) | `validator/tasks/rewards/ifbench_checks.py`, a stdlib port of IFBench's verifiers, for 57 of its 58 test instruction ids (not `words:start_verb`, which needs a POS tagger); items with other ids or unusable kwargs are dropped for both models (294 of 300 kept). Not the official scorer; not comparable with published numbers |
 | `tb2.py` | Terminal-Bench 2 task, 5 runs | resolved rate over runs, via an injectable `TB2Runner` |
 | `tb2_box.py` | the runner: TB2 on a rented GPU box | `TB2BoxRunner(box, suite_url=...)`, see below |
 | `cascade_runner.py` | the crown runner, public, no secrets: vLLM generation only, for a `CrownJob` file | hash-checks every weight file against the job, writes raw generations to `results.json`; the validator grades (`validator/side_tournament/lium.py`) |
@@ -21,8 +22,8 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 - Needs a rented box with Docker + network: TB2, through `tb2_box.TB2BoxRunner`. LCB programs get network, pid and user namespaces from `unshare` where it works; set `SIDE_CODE_REQUIRE_ISOLATION=1` to refuse to grade unless programs have no network. The side tournament's LCB gate grades through the code grader instead ([code tasks](../../../validator/evaluation/README.md#code-tasks)). They can still read world-readable files.
 
 ## Stubbed or unverified
-- `tb2_box.py` has only run against a fake box; its first real run is the one TB2 task of test run T-CASCADE. Dataset ids and column names (`constants.py`) were not checked against the hub, except BeyondAIME (checked 2027-01-01); loaders import `datasets` lazily and are untested.
-- LCB uses public tests only and drops functional-signature problems. IFBench (preferred in D6) is not implemented; the crown's 7th benchmark (IFBench or GPQA-Diamond, `CROWN_SEVENTH_BENCHMARK`) is not chosen.
+- `tb2_box.py` has only run against a fake box; its first real run is the one TB2 task of test run T-CASCADE. Dataset ids and column names (`constants.py`) were not checked against the hub, except BeyondAIME and IFBench (checked 2027-01-01); loaders import `datasets` lazily and are untested.
+- LCB uses public tests only and drops functional-signature problems. The crown's 7th benchmark is IFBench (`CROWN_SEVENTH_BENCHMARK`).
 - Loaders return the whole pool; the caller wires them into `BenchmarkConfig.loaders`.
 - A/A noise has only been simulated, not measured on real models.
 
@@ -44,4 +45,4 @@ reasoning parsers, 128k context, all GPUs data parallel), reached by the task co
   output tokens) is infra: rerun once, then None. The qemu tasks are not in the pool (`load_pool`: 87 tasks).
 - Refuses a box with more than `TB2_DOCKER_POOLS_CONCURRENCY` concurrent trials unless `/etc/docker/daemon.json` sets
   `default-address-pools`. `run_task` implements `TB2Runner` for `tb2.run`; `close()` stops the server, not the box.
-- The side tournament's final uses it through `validator.side_tournament.gates.TB2_RUNNER` when `GATE_TB2_ENABLED`.
+- The side tournament's final uses it through `validator.side_tournament.gates.tb2_runner` (`GATE_TB2_ENABLED`, on): `TB2_RUNNER` when set, else `lium.LiumTB2Runner`, one Lium rental per model with no token and the tarball from the plain public URL `CASCADE_TB2_SUITE_URL`. Neither: TB2 fails closed and there is no crown.

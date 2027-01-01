@@ -934,7 +934,8 @@ class CascadeCrownComparison(BaseModel):
     score points (fraction, 0.021 = 2.1 points; negative when behind); lower_bound the paired test's lower bound of that
     lead when stored. A model's own score is never served: challenger_score and boss_score stay None. outcome: win; tie
     (a non-win within the allowance: crown_outcome within_smaller when strictly ahead, within_larger when level or just
-    behind); loss (beyond the allowance: rules the crown out); pending (not run yet)."""
+    behind); loss (beyond the allowance: rules the crown out); not_run (no result: it failed closed, which rules the crown
+    out); pending (not run yet)."""
 
     benchmark: str
     label: str
@@ -942,7 +943,7 @@ class CascadeCrownComparison(BaseModel):
     boss_score: float | None = None
     delta: float | None = None
     lower_bound: float | None = None
-    outcome: Literal["win", "loss", "tie", "pending"]
+    outcome: Literal["win", "loss", "tie", "not_run", "pending"]
     crown_outcome: HeadToHeadOutcome | None = None  # the crown rule's own outcome (crown.py)
 
 

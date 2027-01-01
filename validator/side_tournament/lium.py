@@ -46,6 +46,7 @@ import random
 import shlex
 import tempfile
 import time
+import urllib.parse
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -58,6 +59,7 @@ from pydantic import BaseModel
 import validator.db.sql.side_tournament as side_sql
 from core.logging import get_logger
 from ops.tools.benchmarks import constants as bcst
+from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.cascade_runner import DONE_FILE
 from ops.tools.benchmarks.cascade_runner import FAILED_FILE
 from ops.tools.benchmarks.cascade_runner import RESULTS_FILE
@@ -543,18 +545,122 @@ async def ensure_models_public(job: CrownJob) -> None:
     """Every model the node downloads is public: the finalist at its pinned revision (a private repo of the tournament org
     is made public here first: it is published before its benchmark) and the original model (its tokenizer). Anything
     else not public raises ModelNotPublic: the node never gets a token to read it."""
-    from core.constants.credentials import RAYONLABS_HF_USERNAME
-
     wanted = [(model.repo, model.revision) for model in job.models] + [(job.original_model, None)]
     for repo, revision in wanted:
-        if await asyncio.to_thread(IS_PUBLIC, repo, revision):
-            continue
-        if repo.split("/", 1)[0] != RAYONLABS_HF_USERNAME or revision is None:
-            raise ModelNotPublic(f"{repo} is not public: the Lium node downloads with no token")
-        logger.info(f"Crown benchmarks: making {repo} public before its benchmark run")
-        await asyncio.to_thread(MAKE_PUBLIC, repo)
-        if not await asyncio.to_thread(IS_PUBLIC, repo, revision):
-            raise ModelNotPublic(f"{repo} is still not public after it was made public")
+        await ensure_model_public(repo, revision)
+
+
+async def ensure_model_public(repo: str, revision: str | None) -> None:
+    """The model is readable without a token at revision: a private repo of the tournament org (RAYONLABS_HF_USERNAME)
+    with a pinned revision is made public here first; anything else not public raises ModelNotPublic."""
+    from core.constants.credentials import RAYONLABS_HF_USERNAME
+
+    if await asyncio.to_thread(IS_PUBLIC, repo, revision):
+        return
+    if repo.split("/", 1)[0] != RAYONLABS_HF_USERNAME or revision is None:
+        raise ModelNotPublic(f"{repo} is not public: the Lium node downloads with no token")
+    logger.info(f"Crown benchmarks: making {repo} public before its benchmark run")
+    await asyncio.to_thread(MAKE_PUBLIC, repo)
+    if not await asyncio.to_thread(IS_PUBLIC, repo, revision):
+        raise ModelNotPublic(f"{repo} is still not public after it was made public")
+
+
+# --- Terminal-Bench 2 on Lium ------------------------------------------------------------------------------------------
+# The crown's TB2 runs on its own Lium rental per model (gates.TB2_RUNNER: tb2_box.TB2BoxRunner on an SshBox): a secure
+# LIUM_GPU_COUNT x LIUM_GPU_TYPE node within the same spend cap, deleted in every case. Lium pods run Docker inside (sysbox),
+# which Harbor's task containers need. Like the crown runner, the node gets no secret: no Hugging Face token (the model
+# must be public, ensure_model_public) and the task files from a public URL.
+
+# The public URL of the TB2 task files (tb2_box.SUITE_OBJECT_KEY's tarball, sha256 checked on the node). It must be a plain
+# public URL: one with a query string (a presigned URL is a credential) is refused. Unset: TB2 fails the crown closed.
+TB2_SUITE_URL_ENV = "CASCADE_TB2_SUITE_URL"
+
+
+def tb2_run_timeout_s() -> float:
+    """One model's TB2 rental, worst case: boot, the box's setup, serving, then every trial's waves at the agent cap, and
+    half an hour of collection."""
+    concurrency = bcst.TB2_TASKS_PER_GPU * LIUM_GPU_COUNT
+    waves = math.ceil(bcst.TB2_TASKS * bcst.TB2_RUNS_PER_TASK / concurrency)
+    trials = waves * (bcst.TB2_AGENT_TIMEOUT_S + tb2_box.TRIAL_OVERHEAD_S) + 1800.0
+    return LIUM_BOOT_TIMEOUT_S + tb2_box.SETUP_TIMEOUT_S + tb2_box.SERVE_TIMEOUT_S + trials
+
+
+def tb2_suite_url(environ: dict[str, str] | None = None) -> str | None:
+    """The public TB2 suite URL from CASCADE_TB2_SUITE_URL, or None (unset, not https, or carrying a query string)."""
+    environ = os.environ if environ is None else environ
+    url = (environ.get(TB2_SUITE_URL_ENV) or "").strip()
+    if not url:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.username or parsed.password:
+        logger.error(f"{TB2_SUITE_URL_ENV} must be a plain public https URL (no query string, no credentials): TB2 is off")
+        return None
+    return url
+
+
+class LiumTB2Runner:
+    """gates.TB2_RUNNER on Lium: each evaluate rents a node, runs tb2_box.TB2BoxRunner there for one model and deletes
+    the node (try/finally, and Lium's own backstops set to the rental's cap)."""
+
+    def __init__(
+        self,
+        cfg: LiumConfig,
+        suite_url: str,
+        client: LiumClient | None = None,
+        box_factory: BoxFactory | None = None,
+        timeout_s: float | None = None,
+        poll_s: float = LIUM_BOOT_POLL_S,
+    ):
+        self._cfg = cfg
+        self._suite_url = suite_url
+        self._client = client
+        self._box_factory = box_factory or SshBox
+        self._timeout_s = timeout_s or tb2_run_timeout_s()
+        self._poll_s = poll_s
+
+    async def evaluate(self, model_repo: str, revision: str, task_ids: list[str], runs: int, first_run: int = 0):
+        await ensure_model_public(model_repo, revision)  # before anything is rented: the node downloads with no token
+        client = self._client or LiumClient(self._cfg.api_key)
+        pod_holder: list[str] = []
+        try:
+            return await asyncio.wait_for(
+                self._rent_and_evaluate(client, pod_holder, model_repo, revision, task_ids, runs, first_run),
+                timeout=self._timeout_s,
+            )
+        except asyncio.TimeoutError:
+            raise LiumError(f"the TB2 run of {model_repo} did not finish within {self._timeout_s:.0f} s") from None
+        finally:
+            for pod_id in pod_holder:
+                await delete_pod(client, pod_id)
+
+    async def _rent_and_evaluate(self, client, pod_holder, model_repo, revision, task_ids, runs, first_run):
+        with open(self._cfg.ssh_key_path + ".pub") as handle:
+            public_key = handle.read()
+        hours = rental_hours(self._timeout_s)
+        name = f"cascade-tb2-{hashlib.sha256(f'{model_repo}@{revision}'.encode()).hexdigest()[:12]}"
+        _, pod_id = await rent_within_cap(client, self._cfg.max_usd, name, public_key, hours)
+        pod_holder.append(pod_id)
+        try:
+            await client.schedule_removal(pod_id, time.time() + hours * 3600)
+        except Exception as error:  # noqa: BLE001 - a backstop only: termination_hours still removes the pod
+            logger.warning(f"Lium pod {pod_id}: schedule-removal failed: {error}")
+        pod = await wait_running(client, pod_id, LIUM_BOOT_TIMEOUT_S, self._poll_s)
+        user, host, port = pod.ssh_target()
+        runner = tb2_box.TB2BoxRunner(self._box_factory(user, host, port, self._cfg.ssh_key_path), suite_url=self._suite_url)
+        try:
+            return await runner.evaluate(model_repo, revision, task_ids, runs, first_run)
+        finally:
+            try:
+                await runner.close()
+            except Exception as error:  # noqa: BLE001 - the pod is deleted next anyway
+                logger.warning(f"Lium pod {pod_id}: closing the TB2 runner failed: {error}")
+
+
+def tb2_runner_from_env(environ: dict[str, str] | None = None) -> LiumTB2Runner | None:
+    """The Lium TB2 runner of the validator's settings (lium_config and CASCADE_TB2_SUITE_URL), or None."""
+    cfg = lium_config(environ)
+    url = tb2_suite_url(environ)
+    return LiumTB2Runner(cfg, url) if cfg is not None and url is not None else None
 
 
 # --- The content-service bucket ------------------------------------------------------------------------------------------

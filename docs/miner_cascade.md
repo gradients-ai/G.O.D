@@ -48,7 +48,7 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Cheap checks | After that | Only the cheap checks run before round 1: the enrolment checks, the answers scans and the copy check. |
 | Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 8. Then the Claude code review of those 8: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
 | Round 2 (maths) | After round 1 is published and its top 8 are reviewed | Training 2 hours on 2 H100s, then evaluation, top-ups if needed, the top 2. |
-| Final (code) | After round 2 is published | Each of the 2 finalists trains 4 hours on 4 H100s, then its checks, the crown and the verdict. The final has a time budget that covers both trainings one after the other, the code evaluation, the checks, every crown benchmark run to its time limit and the re-check, with a margin (about 36 hours, 43 with TB2). If it is not done by then, an operator concludes it from what it has (the better evaluated finalist is the challenger and takes the crown only if its checks passed) or fails it (no winner, no payout, the champion holds). |
+| Final (code) | After round 2 is published | Each of the 2 finalists trains 4 hours on 4 H100s, then its checks, the crown and the verdict. The final has a time budget that covers both trainings one after the other, the code evaluation, the checks, every crown benchmark run to its time limit and the re-check, with a margin (about 52 hours, 36 of them without Terminal-Bench 2). If it is not done by then, an operator concludes it from what it has (the better evaluated finalist is the challenger and takes the crown only if its checks passed) or fails it (no winner, no payout, the champion holds). |
 
 Round hours will be set per week from measured step times (TBD).
 
@@ -305,13 +305,13 @@ Round 2 keeps two finalists. The final trains both.
 | BeyondAIME | 100 |
 | LiveCodeBench | 100 |
 | MMLU-Pro | 500 |
-| Terminal-Bench 2 | planned (off) |
-| A 7th benchmark | to be decided: IFBench or GPQA-Diamond |
+| Terminal-Bench 2 | 30 tasks |
+| IFBench | 294 |
 
-- Each question is answered several times, and its score is the mean: 16 samples per question on AIME, BeyondAIME and LiveCodeBench, 4 on IFEval and MMLU-Pro ([Benchmark settings](#benchmark-settings)), and 5 runs per Terminal-Bench 2 task. The two models are compared question by question on the same questions.
+- Each question is answered several times, and its score is the mean: 16 samples per question on AIME, BeyondAIME and LiveCodeBench, 4 on IFEval, MMLU-Pro and IFBench ([Benchmark settings](#benchmark-settings)), and 5 runs per Terminal-Bench 2 task. The two models are compared question by question on the same questions.
 - Each benchmark is one head-to-head, decided as a GRPO task is in the [main tournaments](miner.md): it is a **win** when the challenger is ahead by at least 1 point and a 99% paired bootstrap says the lead is above zero. A non-win is **ahead** when the challenger's score is higher, **level** otherwise, and **beyond** when the boss itself passes that test against the challenger.
-- **The challenger takes the crown** under the main tournaments' crown rule over the crown benchmarks that run (5 at launch, while Terminal-Bench 2 is off and the 7th is to be decided): at most 2 may be non-wins, no non-win may be beyond, and, with 2 non-wins, at least one must be ahead.
-- A benchmark that fails to run counts as beyond, so the boss holds.
+- **The challenger takes the crown** under the main tournaments' crown rule over all 7 crown benchmarks: at most 2 may be non-wins, no non-win may be beyond, and, with 2 non-wins, at least one must be ahead.
+- Every benchmark needs a result for both models. A benchmark that fails to run, or has no result, is never counted for the challenger: there is no crown that week and the boss holds. The verdict lists it as not run.
 - Set sizes and dataset ids are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
 
 | Week | The challenger wins when |
@@ -337,8 +337,11 @@ The crown benchmarks are generated the same way for every model, with the settin
 | LiveCodeBench | 100 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
 | IFEval | 300 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 | MMLU-Pro | 500 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
+| IFBench | 294 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 
 - A question's score is the mean over its samples. A sample that does not finish in time, or repeats itself in a loop, scores 0.
+- IFBench is `allenai/IFBench_test` at a pinned revision. Its checks are our port of IFBench's verifiers ([`ifbench_checks.py`](../validator/tasks/rewards/ifbench_checks.py)): prompt-level strict, on the text after the last `</think>`. The 6 prompts that use `words:start_verb` (it needs a part-of-speech tagger) are left out. The numbers compare two models graded here; they are not the published IFBench scores.
+- Terminal-Bench 2 runs 30 seeded tasks, 5 runs each, on its own rented node per model, with no token: the model must be public.
 - The generation runs on a rented node with vLLM and the public script [`cascade_runner.py`](../ops/tools/benchmarks/cascade_runner.py). It checks the hash of every weight file against the hub at the pinned revision before it generates, and it holds no secret: the node gets no token, so it downloads only public models. The finalist's model is made public before its run.
 - The validator grades the raw outputs itself, then re-runs a random slice of questions on its usual evaluation pods. If the two disagree beyond a set tolerance, the result is held until a person checks it.
 
@@ -487,9 +490,9 @@ Source: [`review.py`](../validator/side_tournament/review.py), [`copy_check.py`]
 
 ### Contamination checks
 
-The validator compares text against the crown benchmarks' items (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro, Terminal-Bench 2) by word n-grams: a text matches when it shares a run of 14 or more words with an item. The repository holds only hashes of the n-grams, never the benchmark text. Prompt boilerplate that many items share is ignored.
+The validator compares text against the crown benchmarks' items (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro, Terminal-Bench 2, IFBench) by word n-grams: a text matches when it shares a run of 14 or more words with an item. The repository holds only hashes of the n-grams, never the benchmark text. Prompt boilerplate that many items share is ignored.
 
-- **Our pools.** The IF and maths question sets are checked against IFEval, AIME, BeyondAIME and MMLU-Pro. A question that overlaps one is never drawn into a pool (it stays in the public train file).
+- **Our pools.** The IF and maths question sets are checked against IFEval, AIME, BeyondAIME, MMLU-Pro and IFBench. A question that overlaps one is never drawn into a pool (it stays in the public train file).
 - **Your answers rows.** A row that matches a crown benchmark is dropped, like any other dropped row. You can see the count in `rows_dropped_scan`.
 - **Your repository.** At the reveal, every text file outside `answers/` at your commit is checked the same way (parquet text columns too).
 - **Heavy matches hold you.** 10 or more matching answers rows over your files, or any matching repository file, holds you like a review hold: an operator agrees (you are out) or skips (you play). The numbers are defaults and may change.

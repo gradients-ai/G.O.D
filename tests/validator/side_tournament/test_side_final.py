@@ -45,7 +45,7 @@ TASK_ID = str(uuid.uuid4())
 N = 400
 POINT = 0.123456
 PREVIOUS = {"tournament_id": PREV_TID, "champion_hotkey": C, "champion_tournament_id": PREV_TID}
-CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
+CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "ifbench")  # the seven (gates.boss_benchmarks)
 A_REPO = f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{A[:8]}"
 CROWNED_MODEL = "org/c-crowned-final"
 
@@ -407,10 +407,10 @@ async def test_week_two_finalist_that_regresses_against_the_start_model_does_not
 @pytest.mark.parametrize(
     "pairs,crowned",
     [
-        ((WIN, WIN, WIN, WIN, LEVEL), True),  # one non-win within 1%
-        ((WIN, WIN, WIN, LEVEL, LEVEL), False),  # two non-wins and neither strictly ahead
-        ((WIN, WIN, WIN, WIN, LOSS), False),  # the boss takes one on the paired test
-        ((WIN, WIN, LEVEL, LEVEL, LEVEL), False),  # three non-wins
+        ((WIN,) * 6 + (LEVEL,), True),  # one non-win within 1%
+        ((WIN,) * 5 + (LEVEL, LEVEL), False),  # two non-wins and neither strictly ahead
+        ((WIN,) * 6 + (LOSS,), False),  # the boss takes one on the paired test
+        ((WIN,) * 4 + (LEVEL, LEVEL, LEVEL), False),  # three non-wins
     ],
 )
 async def test_week_two_the_crown_is_the_main_tournaments_rule(monkeypatch, pairs, crowned):
@@ -430,17 +430,31 @@ async def test_a_crown_benchmark_that_fails_closed_leaves_the_boss_holding(monke
     assert (await _drive(world, config))[-1] is True
     assert world.verdict["winner_hotkey"] is None
     assert "beyond_aime failed closed" in world.candidates[A]["gates"]["reason"]
+    crown = world.candidates[A]["gates"]["crown"]
+    assert crown["crowned"] is False and crown["benchmarks"]["beyond_aime"]["outcome"] == final.gates.CROWN_NOT_RUN
+
+
+@pytest.mark.asyncio
+async def test_a_crown_benchmark_without_a_result_is_never_a_win_for_the_challenger(monkeypatch):
+    # Six wins and TB2 without a result (e.g. no TB2 runner): fail closed, the boss holds; TB2 earns no 2nd-place bonus.
+    world = World(PREVIOUS)
+    world.crown_errors = {"tb2": "no TB2 runner is configured"}
+    config = world.install(monkeypatch)
+    assert (await _drive(world, config))[-1] is True
+    assert world.verdict["winner_hotkey"] is None and world.candidates[A]["gates_passed"] is False
+    assert final.crown_wins(world.candidates[A]["gates"]) == {**{name: True for name in CROWN if name != "tb2"}, "tb2": False}
+    assert "Crown benchmarks the challenger won against the boss: 6 of 7" in world.verdict["verdict_text"]
 
 
 @pytest.mark.asyncio
 async def test_a_holding_boss_pays_the_challenger_a_bonus_per_crown_benchmark_it_won(monkeypatch):
-    world = World(PREVIOUS, crown=dict(zip(CROWN, (WIN, WIN, LOSS, LOSS, LOSS))))  # 2 of 5 won: no crown
+    world = World(PREVIOUS, crown=dict(zip(CROWN, (WIN, WIN) + (LOSS,) * 5)))  # 2 of 7 won: no crown
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
     share = final.SIDE_PRIZE_SHARE
     assert world.verdict["winner_hotkey"] is None
     assert world.payouts == [(1, C, pytest.approx(share * 0.85)), (2, A, pytest.approx(share * 0.15))]
-    assert "Crown benchmarks the challenger won against the boss: 2 of 5" in world.verdict["verdict_text"]
+    assert "Crown benchmarks the challenger won against the boss: 2 of 7" in world.verdict["verdict_text"]
 
 
 @pytest.mark.asyncio

@@ -1121,17 +1121,11 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
 
 
 def tb2_hours() -> float:
-    """The TB2 crown run of one model on its box, worst case: setup, serving, then every trial's waves at the agent cap."""
-    import math
-
-    from ops.tools.benchmarks import constants as bcst
-    from ops.tools.benchmarks import tb2_box
+    """The TB2 crown runs on Lium, worst case: one rental per model (lium.tb2_run_timeout_s), the challenger's and the boss
+    reference's one after the other (gates._tb2_evaluate: never two models on one box)."""
     from validator.side_tournament import lium
 
-    concurrency = bcst.TB2_TASKS_PER_GPU * lium.LIUM_GPU_COUNT
-    waves = math.ceil(bcst.TB2_TASKS * bcst.TB2_RUNS_PER_TASK / concurrency)
-    trials = waves * (bcst.TB2_AGENT_TIMEOUT_S + tb2_box.TRIAL_OVERHEAD_S) + 1800.0
-    return (tb2_box.SETUP_TIMEOUT_S + tb2_box.SERVE_TIMEOUT_S + trials) / 3600
+    return 2 * lium.tb2_run_timeout_s() / 3600
 
 
 def final_stage_hours(environ: dict[str, str] | None = None) -> float:

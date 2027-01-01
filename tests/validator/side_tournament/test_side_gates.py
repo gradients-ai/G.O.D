@@ -20,12 +20,15 @@ from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.if_checks import if_constraints_reward_function
+from validator.tasks.rewards.ifbench_checks import ifbench_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
+from validator.tournament import constants as t_cst
 
 
 # The gate machinery tests gate R1, R2 and the final on public benchmarks only (the prod lists, WanderingWeights,
 # 2027-01-01: R1 mmlu_pro, R2 heldout:if, the final heldout:if and maths, then the crown against the boss on ifeval, maths,
-# beyond_aime, lcb and mmlu_pro; tests marked prod_gates).
+# beyond_aime, lcb, mmlu_pro, tb2 and ifbench; tests marked prod_gates). TB2 is off unless a test turns it on (it needs
+# its box runner, a fake here).
 MACHINERY_BOSS_GATES = ("ifeval", "maths", "mmlu_pro")
 MACHINERY_GATES = {
     stages.Stage.IF: ("maths", "lcb", "mmlu_pro"),
@@ -47,6 +50,7 @@ def _machinery_gates(request, monkeypatch):
 
 
 BENCHMARK_OF_INDEX = {index: name for name, index in gates.GATE_BENCHMARK_INDEX.items()}
+PROD_TB2_ENABLED, PROD_SEVENTH = bcst.GATE_TB2_ENABLED, bcst.CROWN_SEVENTH_BENCHMARK  # before any fixture patches them
 TID = "tourn-gates"
 BASE, X, Y = "org/base", "org/x", "org/y"
 POOL = 20
@@ -66,6 +70,12 @@ def _pools() -> dict[str, list[BenchmarkItem]]:
         "beyond_aime": [BenchmarkItem(f"{i}", f"What is {i}+1?", {"answer": str(i + 1)}) for i in range(POOL)],
         "mmlu_pro": [
             BenchmarkItem(f"{i}", f"Q{i}", {"question": f"Q{i}", "answer": "B", "n_options": 4, "category": None})
+            for i in range(POOL)
+        ],
+        "ifbench": [
+            BenchmarkItem(
+                f"ifb{i}", f"Spell {i} with no whitespace.", {"instruction_ids": ["format:no_whitespace"], "kwargs": [{}]}
+            )
             for i in range(POOL)
         ],
     }
@@ -198,16 +208,19 @@ async def _boss_done(store, boss, candidate, tid=TID):
 
 
 @pytest.mark.prod_gates
-def test_round_benchmarks_are_the_agreed_lists():
+def test_round_benchmarks_are_the_agreed_lists(monkeypatch):
     # WanderingWeights, 2027-01-01: regression checks against the start model: R1 MMLU-Pro; R2 the held-out IF slice; the
-    # final the held-out IF slice and maths (AIME). Then the crown: the finalist against the boss's stored scores on IFEval,
-    # AIME, BeyondAIME, LCB and MMLU-Pro (TB2 behind GATE_TB2_ENABLED, the 7th still open).
+    # final the held-out IF slice and maths (AIME). Then the crown: the finalist against the boss's stored scores on the
+    # seven of the main tournaments' crown rule: IFEval, AIME, BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench.
+    assert PROD_TB2_ENABLED is True and PROD_SEVENTH == "ifbench"
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", PROD_TB2_ENABLED)
     assert gates.round_benchmarks(1) == ("mmlu_pro",)
     assert gates.round_benchmarks(2) == ("heldout:if",)
     assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("heldout:if", "maths")
-    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
+    names = gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
+    assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "ifbench")
+    assert len(names) == t_cst.CROWN_TASKS
     assert gates.boss_benchmarks(1) == gates.boss_benchmarks(2) == ()
-    assert bcst.GATE_TB2_ENABLED is False and bcst.CROWN_SEVENTH_BENCHMARK is None
 
 
 @pytest.mark.prod_gates
@@ -243,7 +256,7 @@ async def test_an_ungated_round_passes_without_any_eval(monkeypatch):
 
 def test_tb2_joins_the_final_boss_benchmarks_only_when_enabled(monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
-    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2")
+    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2", "ifbench")
     assert "tb2" not in gates.round_benchmarks(1) + gates.round_benchmarks(2) + gates.round_benchmarks(FINAL)
     assert "tb2" not in gates.boss_benchmarks(1) + gates.boss_benchmarks(2)
 
@@ -257,6 +270,7 @@ def test_build_gate_set_is_a_seeded_draw_of_grpo_records_with_the_matching_rewar
         "ifeval": if_constraints_reward_function,
         "lcb": code_tests_reward_function,
         "maths": math_answer_reward_function,
+        "ifbench": ifbench_reward_function,
     }
     for name in pools:
         one = gates.build_gate_set(name, 7, loaders)
@@ -272,6 +286,8 @@ def test_build_gate_set_is_a_seeded_draw_of_grpo_records_with_the_matching_rewar
     extra = json.loads(gates.build_gate_set("mmlu_pro", 7, loaders).records[0]["extra_data"])
     assert (extra["answer"], extra["n_options"]) == ("B", 4)
     assert "mmlu_pro_reward" in gates.build_gate_set("mmlu_pro", 7, loaders).reward_function.reward_func
+    extra = json.loads(gates.build_gate_set("ifbench", 7, loaders).records[0]["extra_data"])
+    assert extra["instruction_ids"] == ["format:no_whitespace"] and extra["kwargs"] == [{}] and "content" not in extra
 
 
 def test_build_gate_set_refuses_tb2_empty_pools_and_repeated_ids():
@@ -524,7 +540,7 @@ async def test_tb2_runs_both_models_on_the_same_seeded_tasks_and_stores_each_run
     store = tb2_store
     store.tb2.rates[X] = 0.6
     run = await _boss_done(store, BASE, X)
-    assert run.benchmarks == ["ifeval", "maths", "mmlu_pro", "tb2"]
+    assert run.benchmarks == ["ifeval", "maths", "mmlu_pro", "tb2", "ifbench"]
     assert [(repo, rev) for repo, rev, _, _ in store.tb2.calls] == [(X, "rev-x1"), (BASE, "rev-base")]
     tasks = {call[2] for call in store.tb2.calls}
     assert len(tasks) == 1 and len(next(iter(tasks))) == 10 and {call[3] for call in store.tb2.calls} == {bcst.TB2_RUNS_PER_TASK}
@@ -785,7 +801,8 @@ async def test_the_final_regression_checks_are_held_out_if_and_maths_against_the
 
 TID2, TID3 = "tourn-gates-2", "tourn-gates-3"
 REF, REF2 = "org/champion-final", "org/champion-final-2"
-CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
+CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench")  # the GRPO-path seven, tb2 off here
+CROWN_RULE = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "ifbench")  # the seven the crown rule reads
 
 
 @pytest.fixture
@@ -978,25 +995,58 @@ def test_crown_head_to_heads_are_the_main_tournaments_grpo_rule():
 @pytest.mark.parametrize(
     "pairs,crowned",
     [
-        ((WIN,) * 5, True),
-        ((WIN,) * 4 + (LEVEL,), True),  # one non-win within the allowance
-        ((WIN,) * 3 + (LEVEL, AHEAD), True),  # two non-wins, one strictly ahead
-        ((WIN,) * 3 + (LEVEL, LEVEL), False),  # two non-wins, neither ahead
-        ((WIN,) * 2 + (AHEAD, AHEAD, AHEAD), False),  # three non-wins
-        ((WIN,) * 4 + (LOSS,), False),  # a non-win beyond the allowance
+        ((WIN,) * 7, True),
+        ((WIN,) * 6 + (LEVEL,), True),  # one non-win within the allowance
+        ((WIN,) * 5 + (LEVEL, AHEAD), True),  # two non-wins, one strictly ahead
+        ((WIN,) * 5 + (LEVEL, LEVEL), False),  # two non-wins, neither ahead
+        ((WIN,) * 4 + (AHEAD, AHEAD, AHEAD), False),  # three non-wins
+        ((WIN,) * 6 + (LOSS,), False),  # a non-win beyond the allowance
     ],
 )
 def test_the_crown_rule_over_the_benchmarks(pairs, crowned):
-    run = _run_with({name: pair for name, pair in zip(CROWN, pairs)})
-    verdict, results = gates.crown_rule(run)
-    assert verdict.crowned_if_complete is crowned and len(results) == len(CROWN)
-    record = gates.crown_record(verdict, results)
-    assert record["crowned"] is crowned and set(record["benchmarks"]) == set(CROWN)
+    run = _run_with({name: pair for name, pair in zip(CROWN_RULE, pairs)})
+    verdict, results, missing = gates.crown_rule(run)
+    assert verdict.crowned is crowned and len(results) == len(CROWN_RULE) == t_cst.CROWN_TASKS and missing == {}
+    record = gates.crown_record(verdict, results, missing)
+    assert record["crowned"] is crowned and set(record["benchmarks"]) == set(CROWN_RULE)
     assert all(set(row) == {"outcome", "improvement", "deficit", "reason"} for row in record["benchmarks"].values())
 
 
 def test_a_crown_benchmark_that_failed_closed_rules_the_crown_out():
-    run = _run_with({name: WIN for name in CROWN[:4]}, errors={"mmlu_pro": "the eval failed 3 times"})
-    verdict, results = gates.crown_rule(run)
-    assert verdict.crowned_if_complete is False and "mmlu_pro beyond" in verdict.reason
-    assert results[-1].reason == "the eval failed 3 times"
+    # Six wins and no ifbench result: never counted for the challenger (not a win, not a head-to-head): no crown.
+    run = _run_with({name: WIN for name in CROWN_RULE[:6]}, errors={"ifbench": "the eval failed 3 times"})
+    verdict, results, missing = gates.crown_rule(run)
+    assert verdict.crowned is False and verdict.crowned_if_complete is False
+    assert missing == {"ifbench": "the eval failed 3 times"} and "ifbench" in verdict.reason
+    assert [result.label for result in results] == list(CROWN_RULE[:6])  # no "beyond" made up for it
+    record = gates.crown_record(verdict, results, missing)
+    assert record["crowned"] is False
+    assert record["benchmarks"]["ifbench"] == {
+        "outcome": gates.CROWN_NOT_RUN,
+        "improvement": None,
+        "deficit": None,
+        "reason": "the eval failed 3 times",
+    }
+
+
+def test_fewer_crown_benchmarks_than_the_rule_s_seven_are_never_a_crown():
+    # crown_verdict alone counts the two not run as wins ("can still be crowned"); the Cascade crown never does.
+    run = _run_with({name: WIN for name in CROWN_RULE[:5]})
+    verdict, results, missing = gates.crown_rule(run)
+    assert verdict.decided == 5 and verdict.crowned is False and verdict.crowned_if_complete is False
+    assert "exactly 7" in verdict.reason and missing == {}
+
+
+@pytest.mark.parametrize(
+    "vectors",
+    [
+        ([], _items(200)),  # no challenger items
+        (_items(300), []),  # no boss items: grpo_head_to_head would call it a win
+        (_items(300), _items(200)[:10]),  # not paired item by item
+    ],
+)
+def test_a_crown_benchmark_with_an_incomplete_result_rules_the_crown_out(vectors):
+    run = _run_with({**{name: WIN for name in CROWN_RULE[:6]}, "ifbench": vectors})
+    verdict, results, missing = gates.crown_rule(run)
+    assert verdict.crowned is False and set(missing) == {"ifbench"} and "incomplete" in missing["ifbench"]
+    assert len(results) == 6

@@ -3,7 +3,8 @@
 HTTP is mocked (httpx.MockTransport), the node is a fake box, the bucket and DB are in memory.
 - The cap: a node over CASCADE_LIUM_MAX_USD is never rented; no key or cap: the final parks (awaiting_benchmarks).
 - The node is deleted when done, on failure and on timeout.
-- The runner hashes the weights before generating. Samples: 16 for AIME, BeyondAIME, LCB; 4 for IFEval, MMLU-Pro.
+- The runner hashes the weights before generating. Samples: 16 for AIME, BeyondAIME, LCB; 4 for IFEval, MMLU-Pro, IFBench.
+- TB2 runs on its own Lium node per model (LiumTB2Runner; tb2_box.TB2BoxRunner is a fake here): no token, deleted after.
 - A slice that disagrees with Runpod holds the result; a parked final resumes from a results file in the bucket.
 """
 
@@ -116,7 +117,7 @@ def _cfg(tmp_path) -> lium.LiumConfig:
 
 
 def test_sample_counts_are_the_agreed_ones():
-    assert bcst.CROWN_SAMPLES_PER_ITEM == {"maths": 16, "beyond_aime": 16, "lcb": 16, "ifeval": 4, "mmlu_pro": 4}
+    assert bcst.CROWN_SAMPLES_PER_ITEM == {"maths": 16, "beyond_aime": 16, "lcb": 16, "ifeval": 4, "mmlu_pro": 4, "ifbench": 4}
 
 
 def test_config_needs_key_cap_and_ssh_key(tmp_path):
@@ -398,3 +399,96 @@ def test_runner_refuses_bad_weights_before_generating(tmp_path):
             stop_tokens=lambda *a: [],
         )
     assert not (tmp_path / "out" / runner.RESULTS_FILE).exists()
+
+
+# ---- Terminal-Bench 2 on Lium (lium.LiumTB2Runner: gates.tb2_runner when no TB2_RUNNER is set)
+
+SUITE_URL = "https://content.example.org/tb2/suite.tar.gz"
+
+
+class FakeTB2BoxRunner:
+    """Stands in for tb2_box.TB2BoxRunner (its own tests drive a fake box): records what the Lium runner gives it."""
+
+    made: list = []
+    fail = False
+
+    def __init__(self, box, suite_url, hf_token=None):
+        self.box, self.suite_url, self.hf_token, self.closed = box, suite_url, hf_token, False
+        FakeTB2BoxRunner.made.append(self)
+
+    async def evaluate(self, model_repo, revision, task_ids, runs, first_run=0):
+        if FakeTB2BoxRunner.fail:
+            raise RuntimeError("harbor failed")
+        return SimpleNamespace(model_repo=model_repo, revision=revision, task_ids=task_ids, runs=[None] * runs)
+
+    async def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def tb2_fake(monkeypatch):
+    FakeTB2BoxRunner.made, FakeTB2BoxRunner.fail = [], False
+    monkeypatch.setattr(lium.tb2_box, "TB2BoxRunner", FakeTB2BoxRunner)
+    return FakeTB2BoxRunner
+
+
+def test_tb2_suite_url_must_be_a_plain_public_https_url():
+    env = lium.TB2_SUITE_URL_ENV
+    assert lium.tb2_suite_url({env: SUITE_URL}) == SUITE_URL
+    assert lium.tb2_suite_url({}) is None
+    assert lium.tb2_suite_url({env: "http://content.example.org/suite.tar.gz"}) is None
+    assert lium.tb2_suite_url({env: f"{SUITE_URL}?X-Amz-Signature=abc"}) is None  # a presigned URL is a credential
+    assert lium.tb2_suite_url({env: "https://user:pw@content.example.org/suite.tar.gz"}) is None
+
+
+def test_tb2_runner_from_env_needs_the_lium_settings_and_the_suite_url(tmp_path):
+    (tmp_path / "key").write_text("x")
+    (tmp_path / "key.pub").write_text("y")
+    env = {"LIUM_API_KEY": "k", "CASCADE_LIUM_MAX_USD": "40", "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    assert isinstance(lium.tb2_runner_from_env({**env, lium.TB2_SUITE_URL_ENV: SUITE_URL}), lium.LiumTB2Runner)
+    assert lium.tb2_runner_from_env(env) is None
+    assert lium.tb2_runner_from_env({lium.TB2_SUITE_URL_ENV: SUITE_URL}) is None
+
+
+def test_the_gates_use_the_lium_tb2_runner_unless_one_is_set(monkeypatch):
+    from validator.side_tournament import gates
+
+    sentinel = object()
+    monkeypatch.setattr(gates, "TB2_RUNNER", None)
+    monkeypatch.setattr(lium, "tb2_runner_from_env", lambda environ=None: sentinel)
+    assert gates.tb2_runner() is sentinel
+    other = object()
+    monkeypatch.setattr(gates, "TB2_RUNNER", other)
+    assert gates.tb2_runner() is other
+
+
+async def test_tb2_on_lium_rents_one_node_per_model_with_no_token_and_deletes_it(tmp_path, tb2_fake):
+    calls = []
+    boxes = []
+    runner_ = lium.LiumTB2Runner(
+        _cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: boxes.append(a) or object(), 3600, 0
+    )
+    got = await runner_.evaluate("org/fin", "r1", ["task-a", "task-b"], 2)
+    assert (got.model_repo, got.revision, got.task_ids, len(got.runs)) == ("org/fin", "r1", ["task-a", "task-b"], 2)
+    made = tb2_fake.made[-1]
+    assert made.suite_url == SUITE_URL and made.hf_token is None and made.closed
+    assert boxes == [("root", "h", 2200, str(tmp_path / "key"))]
+    assert ("POST", "/api/executors/e/rent") in calls and ("DELETE", "/api/pods/pod1") in calls
+
+
+async def test_tb2_on_lium_deletes_the_node_when_the_run_fails(tmp_path, tb2_fake):
+    tb2_fake.fail = True
+    calls = []
+    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: object(), 3600, 0)
+    with pytest.raises(RuntimeError, match="harbor failed"):
+        await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
+    assert ("DELETE", "/api/pods/pod1") in calls and tb2_fake.made[-1].closed
+
+
+async def test_tb2_on_lium_rents_nothing_for_a_private_model(tmp_path, monkeypatch, tb2_fake):
+    calls = []
+    monkeypatch.setattr(lium, "IS_PUBLIC", lambda repo, revision: False)
+    runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls), lambda *a: object(), 3600, 0)
+    with pytest.raises(lium.ModelNotPublic):
+        await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
+    assert not calls and not tb2_fake.made

@@ -6,7 +6,7 @@ Python and shell tools for operators, grouped by domain. Run Python tools from t
 
 | Path | Purpose |
 | --- | --- |
-| `benchmarks/` | The Cascade crown benchmarks (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro; Terminal-Bench 2 off, a 7th to be decided): loaders, scorers, the public crown runner and an ops gate harness. |
+| `benchmarks/` | The Cascade crown benchmarks (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro, Terminal-Bench 2, IFBench): loaders, scorers, the public crown runner and an ops gate harness. |
 | `config/` | Interactive env-file generation. |
 | `datasets/` | Dataset generation tools. |
 | `db/` | SQL snippets for inspecting task state. |

@@ -9,3 +9,8 @@ user interfaces, or other materials that accompany the software or its
 derivatives.
 
 Gradients.io is owned by Grads LLC.
+
+validator/tasks/rewards/ifbench_checks.py is a modified port of the instruction
+checks of IFBench (https://github.com/allenai/IFBench, ifbench/instructions.py),
+Copyright 2025 Allen Institute for AI, licensed under the Apache License,
+Version 2.0. The changes are listed in that file's docstring.

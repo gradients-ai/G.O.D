@@ -167,6 +167,7 @@ async def test_a_crown_benchmark_beyond_the_allowance_is_a_loss_and_an_unmeasure
         "tb2": {"outcome": "beyond", "improvement": None, "deficit": float("inf"), "reason": "no valid challenger result"},
         "gpqa_diamond": {"outcome": "win", "improvement": 0.05, "lower_bound": 0.01, "deficit": 0.0},
         "mmlu_pro": {"outcome": "something new", "improvement": float("-inf")},
+        "ifbench": {"outcome": "not_run", "improvement": None, "deficit": None, "reason": "the eval failed 3 times"},
     }}}  # fmt: skip
     _patch(
         monkeypatch,
@@ -184,6 +185,9 @@ async def test_a_crown_benchmark_beyond_the_allowance_is_a_loss_and_an_unmeasure
     assert (comparisons["gpqa_diamond"].outcome, comparisons["gpqa_diamond"].lower_bound) == ("win", 0.01)
     assert (comparisons["mmlu_pro"].outcome, comparisons["mmlu_pro"].delta) == ("loss", None)
     assert comparisons["tb2"].label == "Terminal-Bench 2"
+    # a benchmark without a result (gates.CROWN_NOT_RUN) is shown as not run, not as a head-to-head it lost
+    assert (comparisons["ifbench"].outcome, comparisons["ifbench"].crown_outcome) == ("not_run", None)
+    assert comparisons["ifbench"].label == "IFBench"
 
 
 @pytest.mark.asyncio

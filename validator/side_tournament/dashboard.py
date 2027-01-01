@@ -111,7 +111,10 @@ def _crown_benchmarks() -> tuple[str, ...]:
 
 
 def _comparison(name: str, row: dict) -> CascadeCrownComparison:
-    """A stored crown row (gates.crown_record); an outcome it does not name is a loss, as the crown rule reads it."""
+    """A stored crown row (gates.crown_record); an outcome it does not name is a loss, as the crown rule reads it. A
+    benchmark without a result (gates.CROWN_NOT_RUN) is not_run: it ruled the crown out."""
+    if row.get("outcome") == "not_run":  # gates.CROWN_NOT_RUN
+        return CascadeCrownComparison(benchmark=name, label=BENCHMARK_LABELS.get(name, name), outcome="not_run")
     try:
         crown_outcome = HeadToHeadOutcome(row.get("outcome"))
     except ValueError:

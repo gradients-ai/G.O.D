@@ -30,6 +30,10 @@ TB2_ITEM = (
     "Configure the nginx server in the container so that requests to the /metrics path are proxied to the local "
     "exporter on port 9100 and every other path returns a static page reading hello terminal."
 )
+IFBENCH_ITEM = (
+    "Describe the migration of the silver lantern moths across the salt flats in exactly three sentences where each "
+    "sentence has the same number of characters and no word repeats."
+)
 OTHER = "An honest answer about something else entirely: the sum is 42 because six times seven is forty two, done."
 
 
@@ -43,6 +47,7 @@ POOLS = {
     "beyond_aime": [],
     "lcb": _items(LCB_ITEM),
     "mmlu_pro": _items(MMLU_ITEM),
+    "ifbench": _items(IFBENCH_ITEM),
 }
 
 
@@ -77,17 +82,18 @@ def test_boilerplate_shared_by_several_benchmark_items_is_not_indexed():
     assert contamination.text_matches(f"{shared} question number 1 about dogs", index) == {"maths": 3}  # the windows holding "1"
 
 
-def test_the_if_and_maths_pools_drop_questions_overlapping_ifeval_aime_beyondaime_and_mmlu_pro(index):
+def test_the_if_and_maths_pools_drop_questions_overlapping_ifeval_aime_beyondaime_mmlu_pro_and_ifbench(index):
     questions = [
         ("q-ifeval", f"{IFEVAL_ITEM} Also add a title."),
         ("q-aime", f"Solve: {AIME_ITEM}"),
         ("q-mmlu", MMLU_ITEM),
+        ("q-ifbench", f"{IFBENCH_ITEM} Use British spelling."),
         ("q-lcb", LCB_ITEM),  # LiveCodeBench is not one of the IF and maths pools' benchmarks
         ("q-ok", OTHER),
     ]
     for stage in ("if", "maths"):
         check = contamination.check_question_set(stage, questions, index)
-        assert check.pool_excluded == {"q-ifeval", "q-aime", "q-mmlu"}
+        assert check.pool_excluded == {"q-ifeval", "q-aime", "q-mmlu", "q-ifbench"}
         assert check.matches["q-aime"] == {"maths": pytest.approx(len(AIME_ITEM.split()) - 12, abs=2)}
     assert contamination.check_question_set("code", questions, index).pool_excluded == frozenset()
 

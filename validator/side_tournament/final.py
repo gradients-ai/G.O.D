@@ -14,16 +14,18 @@ and returns True once the verdict is recorded (a later call returns True at once
    the better by mean is the challenger (ties by hotkey), the other the runner-up;
 4. the challenger's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
    heldout:if and maths, no_regression_rule, as round 2), from week 2;
-5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (IFEval, AIME, BeyondAIME,
-   LCB, MMLU-Pro, plus TB2 when GATE_TB2_ENABLED and a 7th still to choose) against the boss reference model
+5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, AIME,
+   BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench) against the boss reference model
    (boss_reference_repo: the champion's final model of the tournament it won). The boss's vector on each benchmark is its
    first stored measurement (gates: reused from any tournament on the same fixed set), so only the challenger is evaluated.
    gates.crown_rule decides: the main tournaments' crown rule (validator/tournament/crown.py), each benchmark an absolutely
-   scored paired head-to-head (per item the mean over its samples). A crown won with a jump over the boss's stored scores
-   that the final's held-out gates (our own test splits) do not show (crown_mismatch, thresholds CROWN_MISMATCH_* in
-   ops/tools/benchmarks/constants.py) is HELD for human review: the candidate's gates get crown_hold (status pending, the
-   reason), no verdict is recorded and an operator is told, until `python -m ops.tools.side_tournament.crown_hold
-   award|deny` decides; the driver keeps calling this step past its budget (driver.final_stage_hours) while a hold exists;
+   scored paired head-to-head (per item the mean over its samples), over all seven: a benchmark without a result for
+   both models (failed closed, not run) never counts for the challenger, there is no crown and the boss holds. A crown
+   won with a jump over the boss's stored scores that the final's held-out gates (our own test splits) do not show
+   (crown_mismatch, thresholds CROWN_MISMATCH_* in ops/tools/benchmarks/constants.py) is HELD for human review: the
+   candidate's gates get crown_hold (status pending, the reason), no verdict is recorded and an operator is told, until
+   `python -m ops.tools.side_tournament.crown_hold award|deny` decides; the driver keeps calling this step past
+   its budget (driver.final_stage_hours) while a hold exists;
 6. week 1 (no champion) and a week whose champion has no final model: no crown. The challenger's crown benchmark vectors
    are evaluated alone (run_round_gates with no boss) and stored, so they are the boss's stored scores once it holds;
 7. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
@@ -395,9 +397,9 @@ async def _run_gates(
         stored = {"benchmarks": run.benchmarks, "reason": run.closed_reason() or "every crown benchmark stored"}
         reason = "no boss model: the challenger takes the title, its benchmark scores are stored as the boss's"
         return True, {"passed": True, "reason": reason, "regression": regression, "crown": None, "stored": stored}
-    verdict, results = gates.crown_rule(run)
-    crown = gates.crown_record(verdict, results)
-    passed = verdict.crowned_if_complete and run.failed is None
+    verdict, results, missing = gates.crown_rule(run)
+    crown = gates.crown_record(verdict, results, missing)
+    passed = verdict.crowned and run.failed is None
     reason = f"crown: {run.closed_reason() or verdict.reason}"
     view = {"passed": passed, "reason": reason, "regression": regression, "crown": crown, "stored": None}
     hold = crown_mismatch(crown, regression) if passed else None

@@ -20,6 +20,8 @@ LCB_MARGIN = 0.02
 IFEVAL_PROMPTS = 300
 # D6 default, waits on WanderingWeights
 IFEVAL_MARGIN = 0.02
+# Bot default (2027-01-01): every IFBench test item the checks support (294 of 300: words:start_verb is not implemented)
+IFBENCH_PROMPTS = 300
 # D6 default, waits on WanderingWeights
 TB2_TASKS = 30  # tasks drawn from the pool for one final
 # Bot default (2027-01-01): MMLU-Pro questions drawn per tournament (one eval shard of at most 500)
@@ -55,8 +57,8 @@ BENCHMARK_ALLOWANCES = {
 # The gate benchmarks per round (WanderingWeights, 2027-01-01): regression checks against the round's start model
 # (stages.StageSpec.gate_benchmarks): R1 mmlu_pro; R2 heldout:if (a held-out slice of the IF stage's own pool); the final
 # heldout:if and maths. Then the crown (WanderingWeights, 2027-01-01): the finalist against the boss's stored scores on
-# the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro, plus tb2 when
-# GATE_TB2_ENABLED and CROWN_SEVENTH_BENCHMARK once chosen), each a paired head-to-head decided by the main tournaments'
+# the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro, plus tb2
+# (GATE_TB2_ENABLED) and ifbench (CROWN_SEVENTH_BENCHMARK): seven), each a paired head-to-head decided by the main tournaments'
 # crown rule (validator/tournament/crown.py). The allowances below are for the regression gates; the crown uses its own.
 #
 # D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
@@ -67,6 +69,7 @@ BENCHMARK_ALLOWANCES = {
 GATE_ALLOWANCES: dict[str, float | None] = {
     "tb2": BENCHMARK_ALLOWANCES["tb2"],  # derived from published run-to-run noise (see BENCHMARK_ALLOWANCES)
     "ifeval": None,  # placeholder: binomial bound, no published run-to-run figure for this checker
+    "ifbench": None,  # placeholder: binomial bound, no published run-to-run figure for this checker
     "maths": None,  # placeholder: binomial bound
     "beyond_aime": None,  # placeholder: binomial bound
     "lcb": None,  # placeholder: binomial bound
@@ -76,13 +79,13 @@ GATE_ALLOWANCES: dict[str, float | None] = {
 }
 GATE_NOISE_SDS = 1.0  # placeholder: allowance = this many noise sds (then rounded up): "just above the noise"
 GATE_ALLOWANCE_STEP = 0.005
-# Off by default: TB2 needs a rented GPU box (ops/tools/benchmarks/tb2_box.py). On, the final gates on tb2 through
-# validator.side_tournament.gates.TB2_RUNNER; on without a runner set there, TB2 fails the final's gate closed.
-GATE_TB2_ENABLED = False
-# TODO(WanderingWeights, open on 2027-01-01): the crown's 7th benchmark, IFBench ("allenai/IFBench_test", needs its own
-# checker library) or GPQA-Diamond. None until decided: the crown runs on the others. Once set it needs a loader, a size,
-# a reward and an index in validator/side_tournament/gates.py.
-CROWN_SEVENTH_BENCHMARK: str | None = None
+# TB2 is a crown benchmark (team decision, 2027-01-01): on. It runs on its own Lium rental per model
+# (validator.side_tournament.gates.tb2_runner: lium.LiumTB2Runner, which needs the Lium settings and CASCADE_TB2_SUITE_URL);
+# without a runner TB2 fails the crown closed (beyond: no crown that week).
+GATE_TB2_ENABLED = True
+# The crown's 7th benchmark (team decision, 2027-01-01): IFBench, graded by validator/tasks/rewards/ifbench_checks.py.
+# With TB2 the crown is over seven benchmarks, the main tournaments' crown rule (validator/tournament/constants.CROWN_TASKS).
+CROWN_SEVENTH_BENCHMARK: str | None = "ifbench"
 # The crown mismatch check (bot default, 2027-01-01; validator/side_tournament/final.crown_mismatch): a finalist that takes the
 # crown with a large jump over the boss's stored crown scores, but no matching jump on the final's held-out gates (our own
 # test splits, heldout:*, its uplift over the final's start model), is held for human review instead of crowned.
@@ -108,6 +111,7 @@ CROWN_SAMPLES_PER_ITEM = {
     "lcb": 16,
     "ifeval": 4,
     "mmlu_pro": 4,
+    "ifbench": 4,
 }
 # Bot default: the box's generation stops at this many seconds (unfinished samples score 0, as on the eval path).
 CROWN_GENERATION_TIMEOUT_S = 6 * 60 * 60
@@ -133,9 +137,15 @@ MATHS_DATASET = "MathArena/aime_2025"  # AIME-style, fields: problem, answer
 BEYOND_AIME_DATASET = "ByteDance-Seed/BeyondAIME"
 BEYOND_AIME_SPLIT = "test"
 BEYOND_AIME_REVISION = "c705198ae1043810b1e1693bd879250b51a7a523"
-IFEVAL_DATASET = "google/IFEval"  # D6 default; allenai/IFBench_test is preferred but needs its own checker library
-# The IF gate's source (DG4 open: IFEval or IFBench test). Only IFEVAL_DATASET has a loader and checks.
+IFEVAL_DATASET = "google/IFEval"  # D6 default
+# The IF gate's source (DG4: IFEval; IFBench is the crown's own benchmark).
 IF_GATE_DATASET = IFEVAL_DATASET
+# The crown's IFBench (verified 2027-01-01, HF dataset API): the IFBench test set, 300 prompts in one parquet file whose
+# split is named "train" (data/train-00000-of-00001.parquet, sha256 80037e4d99c39a55...), columns key, prompt,
+# instruction_id_list, kwargs. ODC-BY-1.0. Pinned by revision.
+IFBENCH_DATASET = "allenai/IFBench_test"
+IFBENCH_SPLIT = "train"
+IFBENCH_REVISION = "ed7c12452594b7028b15807b86d3938150b663ae"
 MMLU_PRO_DATASET = "TIGER-Lab/MMLU-Pro"  # test split: 12,032 questions, fields question_id, question, options, answer
 MMLU_PRO_SPLIT = "test"
 

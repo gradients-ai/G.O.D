@@ -6,8 +6,8 @@ by more than its allowance), on stages.StageSpec.gate_benchmarks (round_benchmar
 mmlu_pro; R2 heldout:if; the final heldout:if and maths (AIME).
 
 Crown benchmarks (the final only): a finalist that passed its regression gates runs StageSpec.boss_benchmarks
-(boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, plus tb2 when GATE_TB2_ENABLED and the 7th,
-CROWN_SEVENTH_BENCHMARK, once chosen) against the boss reference model (final.boss_reference_repo), decided by crown_rule:
+(boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, tb2 (GATE_TB2_ENABLED, on) and ifbench
+(CROWN_SEVENTH_BENCHMARK): seven) against the boss reference model (final.boss_reference_repo), decided by crown_rule:
 the main tournaments' crown rule (validator/tournament/crown.py), one absolutely scored head-to-head per benchmark. The
 boss's vector on each is its first stored measurement on that set, from any tournament (see Storage), so it is not
 evaluated again; only the finalist is. A week with no boss model (week 1) runs the challenger alone (start_repo None), so
@@ -28,8 +28,8 @@ a top-up. Its records are cut from the stage's pinned question set exactly as th
 and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only be gated on
 an earlier stage. Its allowance is the binomial placeholder (GATE_ALLOWANCES None) until a figure is set.
 
-TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through TB2_RUNNER (an
-ops.tools.benchmarks.tb2_box.TB2BoxRunner, set by whoever rents the box; None fails tb2 closed). Its set is a seeded draw of
+TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through tb2_runner (TB2_RUNNER when set, else the
+validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; neither fails tb2 closed). Its set is a seeded draw of
 TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed, tournament_gate_seed: tb2's set stays
 per tournament), each run TB2_RUNS_PER_TASK times per model. A model's runs are stored in side_benchmarks (round_number,
 hotkey = the model label, one row per run, item_scores per task with None for an infra failure, details: set hash, task
@@ -42,7 +42,8 @@ Gate sets (build_gate_set): one seeded draw per public benchmark, the same in ev
 seed of GATE_SET_VERSION; benchmark_seed per benchmark), so every round, model and week sees the same items and set hash
 of a benchmark. Items come from the ops/tools/benchmarks loaders (GATE_LOADERS) and are written as GRPO eval records
 (prompt + extra_data JSON, extra_data carrying the question id under task_id) with the reward function that grades them:
-if_checks (IFEval, without the minimum-content check), code_tests (LiveCodeBench), math_answer (AIME and BeyondAIME),
+if_checks (IFEval, without the minimum-content check), ifbench_checks (IFBench), code_tests (LiveCodeBench), math_answer
+(AIME and BeyondAIME),
 mmlu_pro_reward (MMLU-Pro).
 
 Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval_key(round, GATE_BENCHMARK_INDEX[name]) in
@@ -79,10 +80,11 @@ from pydantic import Field
 
 import validator.db.sql.side_tournament as side_sql
 import validator.evaluation.constants as vcst
+import validator.tournament.constants as t_cst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
-from core.models.task_models import TaskType
 from ops.tools.benchmarks import constants as bcst
+from ops.tools.benchmarks import ifbench
 from ops.tools.benchmarks import ifeval
 from ops.tools.benchmarks import lcb
 from ops.tools.benchmarks import maths
@@ -102,12 +104,12 @@ from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
 from validator.tasks.models import GrpoRawTask
 from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.if_checks import if_constraints_reward_function
+from validator.tasks.rewards.ifbench_checks import ifbench_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
 from validator.tournament.crown import CrownVerdict
 from validator.tournament.crown import HeadToHead
 from validator.tournament.crown import crown_verdict
 from validator.tournament.crown import grpo_head_to_head
-from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.thresholds import PASS_RATE_RULE
 from validator.tournament.thresholds import compare_paired_losses
 from validator.tournament.thresholds import compare_paired_losses_swapped
@@ -125,6 +127,7 @@ GATE_BENCHMARK_INDEX = {
     "mmlu_pro": 3,
     "tb2": 4,
     "beyond_aime": 7,
+    "ifbench": 8,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
 GATE_LABEL_PREFIX = "gate:"
@@ -150,6 +153,7 @@ GATE_LOADERS: dict[str, ItemLoader] = {
     "maths": maths.load_items,
     "beyond_aime": maths.load_beyond_aime_items,
     "mmlu_pro": mmlu_pro.load_items,
+    "ifbench": ifbench.load_items,
 }
 GATE_SIZES = {
     "ifeval": bcst.IFEVAL_PROMPTS,
@@ -157,6 +161,7 @@ GATE_SIZES = {
     "maths": bcst.MATHS_PROBLEMS,
     "beyond_aime": bcst.BEYOND_AIME_PROBLEMS,
     "mmlu_pro": bcst.MMLU_PRO_QUESTIONS,
+    "ifbench": bcst.IFBENCH_PROMPTS,
 }
 GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
     "ifeval": if_constraints_reward_function,
@@ -164,14 +169,29 @@ GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
     "maths": math_answer_reward_function,
     "beyond_aime": math_answer_reward_function,
     "mmlu_pro": mmlu_pro.mmlu_pro_reward_function,
+    "ifbench": ifbench_reward_function,
 }
 
 
-# The TB2 box runner the gates use when GATE_TB2_ENABLED (tb2_box.TB2BoxRunner or anything with its evaluate). None: tb2
-# fails closed. Tests replace it with a runner on a fake box.
+# The TB2 box runner the gates use when GATE_TB2_ENABLED (tb2_box.TB2BoxRunner or anything with its evaluate). None: the
+# validator's Lium TB2 runner (lium.tb2_runner_from_env), and without one tb2 fails closed. Tests replace it with a runner
+# on a fake box.
 TB2_RUNNER = None
+
+
+def tb2_runner():
+    """TB2_RUNNER, else the Lium TB2 runner of the validator's settings, else None (tb2 fails closed)."""
+    if TB2_RUNNER is not None:
+        return TB2_RUNNER
+    from validator.side_tournament import lium  # lium imports this module
+
+    return lium.tb2_runner_from_env()
+
+
 TB2_POOL: ItemLoader = tb2_box.load_pool
 TB2_BENCHMARK = "tb2"
+# The stored crown outcome of a crown benchmark without a result (crown_rule: it rules the crown out).
+CROWN_NOT_RUN = "not_run"
 
 
 class GateSetError(RuntimeError):
@@ -195,6 +215,8 @@ def _extra(benchmark: str, item: BenchmarkItem) -> dict:
     if benchmark == "ifeval":
         # content False: the IFEval gate grades the constraints only, not the IF stage's minimum-content check
         return {**base, "instruction_ids": list(data["instruction_ids"]), "kwargs": list(data["kwargs"]), "content": False}
+    if benchmark == "ifbench":
+        return {**base, "instruction_ids": list(data["instruction_ids"]), "kwargs": list(data["kwargs"])}
     if benchmark == "lcb":
         return {**base, "tests": list(data["tests"])}
     if benchmark in ("maths", "beyond_aime"):
@@ -347,7 +369,8 @@ def round_benchmarks(round_number: int) -> tuple[str, ...]:
 
 def boss_benchmarks(round_number: int) -> tuple[str, ...]:
     """The crown benchmarks the final's challenger runs against the boss's stored scores: the stage's boss_benchmarks, plus
-    in the final tb2 when GATE_TB2_ENABLED and CROWN_SEVENTH_BENCHMARK once set. Empty for a round without any."""
+    in the final tb2 when GATE_TB2_ENABLED (on) and CROWN_SEVENTH_BENCHMARK (ifbench): the seven of the crown rule. Empty
+    for a round without any."""
     item = stages.spec(stages.stage_of_round(round_number))
     names = tuple(item.boss_benchmarks)
     if item.is_final:
@@ -607,7 +630,7 @@ async def _tb2_evaluate(
     GPUs), storing one side_benchmarks row per run. A failure is counted (GATE_EVAL_ATTEMPTS) and retried next call."""
     for label, (repo, revision) in models.items():
         try:
-            evaluation = await TB2_RUNNER.evaluate(repo, revision, tasks, bcst.TB2_RUNS_PER_TASK)
+            evaluation = await tb2_runner().evaluate(repo, revision, tasks, bcst.TB2_RUNS_PER_TASK)
             if evaluation.task_ids != tasks or len(evaluation.runs) != bcst.TB2_RUNS_PER_TASK:
                 raise tb2_box.TB2BoxError("the runner returned another task list or run count")
             details = {
@@ -638,8 +661,11 @@ async def _tb2_evaluate(
 
 async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: int, db):
     """tb2's part of one gate step: ("row", row), ("closed", reason) or ("pending", a function giving the run to await)."""
-    if TB2_RUNNER is None:
-        return "closed", "no TB2 runner is configured (gates.TB2_RUNNER: a rented box with Docker and network)"
+    if tb2_runner() is None:
+        return "closed", (
+            "no TB2 runner is configured (lium.tb2_runner_from_env: the Lium settings and CASCADE_TB2_SUITE_URL, a public "
+            "URL of the TB2 task files)"
+        )
     key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[TB2_BENCHMARK])
     try:
         draw_seed, tasks, set_hash = tb2_task_set(seed)
@@ -843,26 +869,41 @@ def crown_head_to_head(benchmark: str, challenger: list[float], boss: list[float
     return grpo_head_to_head(benchmark, benchmark, b_mean, c_mean, paired, boss_takes)
 
 
-def crown_rule(run: GateRun) -> tuple[CrownVerdict, list[HeadToHead]]:
-    """The crown over run's benchmarks (crown.crown_verdict on one crown_head_to_head per benchmark): at most
-    CROWN_MAX_NON_WINS non-wins, none beyond the allowance and, with two, one strictly ahead. The rule is read on the
-    benchmarks run (crowned_if_complete: fewer than the main tournaments' seven while tb2 is off and the 7th is not chosen).
-    A benchmark with no vectors (an error row: it failed closed or was not run) is beyond: it rules the crown out."""
-    results = []
+def crown_rule(run: GateRun) -> tuple[CrownVerdict, list[HeadToHead], dict[str, str]]:
+    """The crown over run's benchmarks (crown.crown_verdict on one crown_head_to_head per benchmark), the main tournaments'
+    rule over all CROWN_TASKS crown benchmarks (boss_benchmarks: the seven): at most CROWN_MAX_NON_WINS non-wins, none
+    beyond the larger allowance and, with two, one within the smaller. Returns (verdict, head_to_heads, missing).
+
+    Fail closed: a crown benchmark without a result for both models (an error row: it failed closed or was not run; an empty
+    vector; vectors of different lengths) is not a head-to-head and never counts for the challenger: it is listed in
+    missing (benchmark -> why) and the verdict is not crowned, so the boss holds. crown_verdict alone would count an
+    undecided task as a win; here the verdict is crowned only with exactly CROWN_TASKS head-to-heads (verdict.crowned).
+    "beyond" stays what grpo_head_to_head makes it (the boss takes the paired test, or an unpaired deficit past its
+    allowance)."""
+    results, missing = [], {}
     for name in run.benchmarks:
-        if name in run.vectors:
-            results.append(crown_head_to_head(name, *run.vectors[name]))
-            continue
-        error = (run.per_benchmark.get(name) or {}).get("error") or "no paired vectors"
-        results.append(
-            HeadToHead(task_id=name, label=name, task_type=TaskType.GRPOTASK, outcome=HeadToHeadOutcome.BEYOND, reason=error)
-        )
-    return crown_verdict(results), results
+        challenger, boss = run.vectors.get(name, ([], []))
+        if challenger and boss and len(challenger) == len(boss):
+            results.append(crown_head_to_head(name, challenger, boss))
+        elif name in run.vectors:
+            missing[name] = f"incomplete result ({len(challenger)} challenger and {len(boss)} boss items)"
+        else:
+            missing[name] = (run.per_benchmark.get(name) or {}).get("error") or "no result"
+    verdict = crown_verdict(results)
+    if missing:
+        named = ", ".join(f"{name} ({why})" for name, why in missing.items())
+        reason = f"no result on {named}: a crown benchmark without a result rules the crown out"
+        verdict = verdict.model_copy(update={"crowned_if_complete": False, "reason": reason})
+    elif verdict.decided != t_cst.CROWN_TASKS and verdict.crowned_if_complete:
+        reason = f"{verdict.decided} crown benchmarks decided, the crown rule is over exactly {t_cst.CROWN_TASKS}"
+        verdict = verdict.model_copy(update={"crowned_if_complete": False, "reason": reason})
+    return verdict, results, missing
 
 
-def crown_record(verdict: CrownVerdict, results: list[HeadToHead]) -> dict:
+def crown_record(verdict: CrownVerdict, results: list[HeadToHead], missing: dict[str, str] | None = None) -> dict:
     """The crown as stored and published: per benchmark its outcome, the challenger's improvement over the boss (points of
-    score), the deficit and the reason; never a model's own score."""
+    score), the deficit and the reason; never a model's own score. A benchmark in missing (crown_rule) has outcome
+    CROWN_NOT_RUN and no improvement."""
     per_benchmark = {
         result.label: {
             "outcome": result.outcome.value,
@@ -872,8 +913,10 @@ def crown_record(verdict: CrownVerdict, results: list[HeadToHead]) -> dict:
         }
         for result in results
     }
+    for name, why in (missing or {}).items():
+        per_benchmark[name] = {"outcome": CROWN_NOT_RUN, "improvement": None, "deficit": None, "reason": why}
     return {
-        "crowned": verdict.crowned_if_complete,
+        "crowned": verdict.crowned,
         "reason": verdict.reason,
         "non_wins": verdict.non_wins,
         "benchmarks": per_benchmark,
