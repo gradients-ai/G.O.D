@@ -113,8 +113,9 @@ OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
         "tags": ["Tournaments"],
         "summary": "Cascade pool seeds",
         "description": (
-            "Each stage pool's seed, question set (`source_ref`), `build_id`, the sha256 of the ids the draw left out and "
-            "the split sizes, once the tournament is completed (`404` before). With them the draw can be recomputed."
+            "Each stage pool's seed, question set (`source_ref`), `build_id`, the sha256 of the ids the draw left out, the "
+            "sha256 of the candidate ids it drew from and the split sizes, once the tournament is completed (`404` "
+            "before). With them anyone can recompute the draw."
         ),
     },
     ("get", "/tournament/active"): {

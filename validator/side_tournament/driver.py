@@ -55,6 +55,8 @@ import os
 import tempfile
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Collection
+from collections.abc import Iterable
 from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
@@ -250,17 +252,40 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
     stages.StageDatasetNotConfigured (a NotImplementedError) while the stage has no version, DataFetchError while the set
     or its pinned audit cannot be read or does not match: the pool stage holds with the reason."""
     from validator.side_tournament import stage_data
-    from validator.side_tournament.round_test_set import question_id
 
     stage = stages.as_stage(stage)
     files = await stage_data.stage_files(stage)
     train_ds, test_ds = await stage_data.load_stage_datasets(files)
     pool_excluded = await stage_data.pool_audit_exclusions(files)
+    return await asyncio.to_thread(
+        pool_source_of_rows,
+        stage,
+        zip(test_ds["prompt"], test_ds["extra"], strict=True),
+        zip(train_ds["prompt"], train_ds["extra"], strict=True),
+        files.source_ref,
+        pool_excluded,
+    )
+
+
+def pool_source_of_rows(
+    stage: stages.Stage | str,
+    test_rows: Iterable[tuple[object, object]],
+    train_rows: Iterable[tuple[object, object]],
+    source_ref: str | None,
+    audit_excluded: Collection[str] = frozenset(),
+) -> PoolSource:
+    """A stage's PoolSource from the (prompt, extra) rows of its test and train file (code: the one questions file, twice):
+    every question with an id is a candidate, test rows first; pool_excluded is audit_excluded plus, for IF and maths,
+    the questions overlapping a crown benchmark (contamination.question_set_check). The pool draw and
+    ops/tools/side_tournament/recompute_pool_draw.py both build their candidates here."""
+    from validator.side_tournament.round_test_set import question_id
+
+    stage = stages.as_stage(stage)
     key = stages.question_id_key(stage)
     candidates: dict[str, pool.Candidate] = {}
     train_ids: set[str] = set()
-    for name, ds in (("test", test_ds), ("train", train_ds)):
-        for prompt, extra in zip(ds["prompt"], ds["extra"], strict=True):
+    for name, rows in (("test", test_rows), ("train", train_rows)):
+        for prompt, extra in rows:
             qid = question_id(extra, key)
             if qid is None:
                 continue
@@ -269,15 +294,13 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
             if qid not in candidates:
                 question, answer = scan.pool_texts(stage, str(prompt), extra)
                 candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
-    bench = await asyncio.to_thread(
-        contamination.question_set_check, stage, [(c.id, c.prompt) for c in candidates.values()], files.source_ref
-    )
+    bench = contamination.question_set_check(stage, [(c.id, c.prompt) for c in candidates.values()], source_ref)
     return PoolSource(
         build_id=None,
         candidates=list(candidates.values()),
         train_ids=train_ids,
-        source_ref=files.source_ref,
-        pool_excluded=frozenset(pool_excluded) | bench.pool_excluded,
+        source_ref=source_ref,
+        pool_excluded=frozenset(audit_excluded) | bench.pool_excluded,
         benchmark_common=bench.common,
     )
 
@@ -520,9 +543,9 @@ async def _reveal_stage(run: _Run, deadline: datetime, now: datetime) -> bool:
 
 async def _draw_pools(run: _Run) -> str | None:
     """Draw and store every stage pool not drawn yet, each with its own seed from one secret made here, after the last
-    reveal, and the sha256 of the ids the draw left out. The seeds stay secret until the tournament is completed (then
-    GET /v1/cascade/pool-seeds publishes them). None when every pool is drawn; 'pool' once drawn now; 'pool-hold' when a
-    stage's questions cannot be loaded."""
+    reveal, with the sha256 of the ids the draw left out and of the candidate ids it drew from. The seeds stay secret
+    until the tournament is completed (then GET /v1/cascade/pool-seeds publishes them). None when every pool is drawn;
+    'pool' once drawn now; 'pool-hold' when a stage's questions cannot be loaded."""
     tid = run.tournament_id
     missing = [item for item in stages.CASCADE if not run.pool_rows.get(item.stage.value)]
     if not missing:
@@ -544,6 +567,7 @@ async def _draw_pools(run: _Run) -> str | None:
         await side_sql.insert_side_pool(
             tid, seed, source.build_id, pool.pool_rows(splits), run.db, stage=stage, source_ref=source.source_ref,
             pool_excluded_sha256=pool.excluded_ids_sha256(source.pool_excluded),
+            candidates_sha256=pool.candidate_ids_sha256(source.candidates),
         )  # fmt: skip
         run._sources[stage] = source
         logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref}), "

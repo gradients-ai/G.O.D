@@ -52,9 +52,11 @@ async def get_cascade_pool_seeds(
 ) -> dict:
     """Each stage pool's draw inputs, once the tournament is completed (signed off), never before: the IF pool's gate
     splits are used again in round 2 and in the final, so no seed is shown while any round is to come. Per stage: seed,
-    build_id, source_ref, pool_excluded_sha256 (pool.excluded_ids_sha256 of the ids the draw left out) and the number of
-    questions per split. pool.draw_stage_pool(candidates, seed, stage, exclude) on the stage's question set (source_ref)
-    gives the same draw (ops/tools/side_tournament/recompute_pool_draw.py). 404 for an unknown or unfinished tournament."""
+    build_id, source_ref, pool_excluded_sha256 (pool.excluded_ids_sha256 of the ids the draw left out), candidates_sha256
+    (pool.candidate_ids_sha256 of the questions it drew from) and the number of questions per split.
+    pool.draw_stage_pool(candidates, seed, stage, exclude) on the stage's question set (source_ref) gives the same draw:
+    anyone can recompute it from the public stage files (ops/tools/side_tournament/recompute_pool_draw.py). 404 for an
+    unknown or unfinished tournament."""
     tournament = await tournament_sql.get_tournament(tournament_id, config.psql_db)
     if tournament is None or tournament.tournament_type != TournamentType.CASCADE:
         raise HTTPException(status_code=404, detail=f"No Cascade tournament {tournament_id}")

@@ -244,7 +244,7 @@ def test_a_set_that_cannot_be_read_is_an_error_without_detail(client, monkeypatc
 
 SEEDS = [
     dict(stage="if", seed="s" * 64, build_id=None, source_ref="side-if:v1", pool_excluded_sha256="e" * 64,
-         split_sizes={"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 300}),
+         candidates_sha256="c" * 64, split_sizes={"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 300}),
 ]  # fmt: skip
 
 
@@ -280,7 +280,7 @@ def test_the_pool_seeds_are_hidden_until_the_tournament_is_completed_then_shown(
     for status in (TournamentStatus.PENDING, TournamentStatus.ACTIVE, TournamentStatus.CANCELLED):
         state.status = status
         response = client.get("/v1/cascade/pool-seeds?tournament_id=t-1", headers=AUTH)
-        assert response.status_code == 404 and "s" * 64 not in response.text
+        assert response.status_code == 404 and "s" * 64 not in response.text and "c" * 64 not in response.text
     assert state.reads == []  # not even read before completion
     state.status = TournamentStatus.COMPLETED
     response = client.get("/v1/cascade/pool-seeds?tournament_id=t-1", headers=AUTH)

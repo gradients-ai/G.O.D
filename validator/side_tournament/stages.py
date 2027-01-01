@@ -65,13 +65,18 @@ EXTENSION_KEY_BASE = 100  # extension e of round n is stored under n * 100 + e (
 # Where a "stage_manifest" stage's frozen file set lives: <prefix>manifest.json plus the files it lists, in the bucket
 # SIDE_DATASET_BUCKET (default: the validator's S3_BUCKET_NAME). Every value can be set per stage by env.
 DATASET_KEY_PREFIX_DEFAULT = "side/datasets/{stage}/{version}/"
+# The content-service bucket's public base url: <base>/<key> is any stage file (ops/tools/side_tournament/
+# recompute_pool_draw.py reads the pinned sets from it). Everything on the content service is public (WanderingWeights,
+# 2027-01-01); only a pool's seed is secret until its tournament is completed.
+PUBLIC_DATASET_BASE_URL = "https://s3.eu-central-003.backblazeb2.com/gradients-validator"
 DATASET_MANIFEST_NAME = "manifest.json"
 DATASET_BUCKET_ENV = "SIDE_DATASET_BUCKET"
 DATASET_VERSION_ENV = "SIDE_DATASET_VERSION_{stage}"  # e.g. SIDE_DATASET_VERSION_IF=2027-01-01
 DATASET_MANIFEST_SHA256_ENV = "SIDE_DATASET_MANIFEST_SHA256_{stage}"
 DATASET_KEY_PREFIX_ENV = "SIDE_DATASET_PREFIX_{stage}"  # e.g. SIDE_DATASET_PREFIX_CODE=side/datasets/code/v1/
 # A stage's pool audit (code: audit_code_dataset.py's cheatable.json, pool.audit_excluded_ids), in the same prefix and
-# pinned by its own sha256. Bucket only, never public: it names the questions a cheat passes.
+# pinned by its own sha256. Not served by GET /cascade/questions; recompute_pool_draw reads it from the bucket like the
+# stage's other files.
 DATASET_POOL_AUDIT_FILE_ENV = "SIDE_DATASET_POOL_AUDIT_FILE_{stage}"
 DATASET_POOL_AUDIT_SHA256_ENV = "SIDE_DATASET_POOL_AUDIT_SHA256_{stage}"
 

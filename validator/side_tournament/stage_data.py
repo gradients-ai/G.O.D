@@ -67,6 +67,11 @@ async def _read_manifest(dataset: stages.StageDataset, bucket: str) -> dict:
             raise DataFetchError(f"The {dataset.stage.value} stage manifest {dataset.manifest_key} cannot be read: {e}") from e
         with open(path, "rb") as f:
             raw = f.read()
+    return checked_manifest(dataset, raw)
+
+
+def checked_manifest(dataset: stages.StageDataset, raw: bytes) -> dict:
+    """The stage manifest from its bytes; DataFetchError unless they have the pinned sha256."""
     actual = hashlib.sha256(raw).hexdigest()
     if actual != dataset.manifest_sha256:
         raise DataFetchError(
@@ -76,7 +81,8 @@ async def _read_manifest(dataset: stages.StageDataset, bucket: str) -> dict:
     return json.loads(raw)
 
 
-def _file_sha256(manifest: dict, dataset: stages.StageDataset, name: str) -> str:
+def manifest_file_sha256(manifest: dict, dataset: stages.StageDataset, name: str) -> str:
+    """The sha256 the manifest gives one of its files; DataFetchError when it gives none."""
     entry = (manifest.get("files") or {}).get(name) or {}
     sha256 = entry.get("sha256")
     if not isinstance(sha256, str) or len(sha256) != 64:
@@ -91,8 +97,8 @@ async def stage_files(stage: stages.Stage | str) -> StageFiles:
     dataset = stages.stage_dataset(stage)
     bucket = dataset_bucket()
     manifest = await _read_manifest(dataset, bucket)
-    train_sha256 = _file_sha256(manifest, dataset, dataset.train_file)
-    test_sha256 = _file_sha256(manifest, dataset, dataset.test_file)
+    train_sha256 = manifest_file_sha256(manifest, dataset, dataset.train_file)
+    test_sha256 = manifest_file_sha256(manifest, dataset, dataset.test_file)
     train_url = await async_minio_client.get_presigned_url(bucket, dataset.prefix + dataset.train_file, PRESIGN_SECONDS)
     test_url = (
         train_url
@@ -133,6 +139,13 @@ async def pool_audit_exclusions(files: StageFiles) -> frozenset[str]:
                 raw = f.read()
         except Exception as e:  # noqa: BLE001 - the bucket is down or the audit is not uploaded: hold and retry
             raise DataFetchError(f"The {dataset.stage.value} stage pool audit {key} cannot be read: {e}") from e
+    return checked_audit_exclusions(dataset, raw, files.test_sha256)
+
+
+def checked_audit_exclusions(dataset: stages.StageDataset, raw: bytes, questions_sha256: str) -> frozenset[str]:
+    """The pool exclusions of a stage's pool audit from its bytes (pool.audit_excluded_ids); DataFetchError unless they
+    have the pinned sha256 and are a complete audit of the questions file of questions_sha256."""
+    key = dataset.pool_audit_key
     actual = hashlib.sha256(raw).hexdigest()
     if actual != dataset.pool_audit_sha256:
         raise DataFetchError(
@@ -143,7 +156,7 @@ async def pool_audit_exclusions(files: StageFiles) -> frozenset[str]:
         if not isinstance(audit, dict):
             raise ValueError("not a JSON object")
         # the questions file the pool is drawn from (code: train and test are the one file)
-        excluded = pool.audit_excluded_ids(audit, files.test_sha256)
+        excluded = pool.audit_excluded_ids(audit, questions_sha256)
     except ValueError as e:
         raise DataFetchError(f"The {dataset.stage.value} stage pool audit {key} cannot be used: {e}") from e
     logger.info(f"Side stage {dataset.stage.value}: pool audit {key} excludes {len(excluded)} questions")

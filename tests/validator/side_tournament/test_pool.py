@@ -131,6 +131,14 @@ def test_excluded_ids_are_never_drawn_and_the_draw_stays_deterministic():
         pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude={f"q{i}" for i in range(600)})
 
 
+def test_the_published_id_hashes_are_of_the_distinct_sorted_ids():
+    cands = _cands(3)
+    expected = hashlib.sha256(b"q0\nq1\nq2").hexdigest()
+    assert pool.candidate_ids_sha256(cands) == pool.candidate_ids_sha256(list(reversed(cands)) + cands[:1]) == expected
+    assert pool.excluded_ids_sha256(["q2", "q0", "q1", "q1"]) == expected
+    assert pool.candidate_ids_sha256(cands[:2]) != expected
+
+
 def test_audit_excluded_ids_needs_a_complete_audit_of_this_questions_file():
     audit = {"questions_sha256": "a" * 64, "complete": True, "pool_excluded": {"q1": ["echo"], "q2": ["clustered"]}}
     assert pool.audit_excluded_ids(audit, "a" * 64) == frozenset({"q1", "q2"})

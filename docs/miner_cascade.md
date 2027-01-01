@@ -305,11 +305,11 @@ Round 2 keeps two finalists. The final trains both.
 | LiveCodeBench | 100 |
 | MMLU-Pro | 500 |
 | Terminal-Bench 2 | planned (off) |
-| A 7th benchmark | TBD: IFBench or GPQA-Diamond |
+| A 7th benchmark | to be decided: IFBench or GPQA-Diamond |
 
-- Each question is answered several times (4 completions on the GRPO path, 5 runs per Terminal-Bench 2 task), and its score is the mean. The two models are compared question by question on the same questions.
+- Each question is answered several times, and its score is the mean: 16 samples per question on AIME, BeyondAIME and LiveCodeBench, 4 on IFEval and MMLU-Pro ([Benchmark settings](#benchmark-settings)), and 5 runs per Terminal-Bench 2 task. The two models are compared question by question on the same questions.
 - Each benchmark is one head-to-head, decided as a GRPO task is in the [main tournaments](miner.md): it is a **win** when the challenger is ahead by at least 1 point and a 99% paired bootstrap says the lead is above zero. A non-win is **ahead** when the challenger's score is higher, **level** otherwise, and **beyond** when the boss itself passes that test against the challenger.
-- **The challenger takes the crown** when it has at most 2 non-wins, no non-win is beyond, and, with 2 non-wins, at least one is ahead. This is the main tournaments' crown rule. It is read on the benchmarks that run (5 while Terminal-Bench 2 is off and the 7th is not chosen).
+- **The challenger takes the crown** under the main tournaments' crown rule over the crown benchmarks that run (5 at launch, while Terminal-Bench 2 is off and the 7th is to be decided): at most 2 may be non-wins, no non-win may be beyond, and, with 2 non-wins, at least one must be ahead.
 - A benchmark that fails to run counts as beyond, so the boss holds.
 - Set sizes and dataset ids are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
 
@@ -380,8 +380,9 @@ Source: [`trainer/constants.py`](../trainer/constants.py), [`trainer/runtime.py`
 
 | Task | GPUs | Hours |
 | --- | --- | --- |
-| Round 1, round 2 | 2 H100s | 2 (placeholder, TBD) |
-| Final | 8 H100s | 4 (placeholder, TBD) |
+| Round 1 (IF) | 2 H100s | 1 |
+| Round 2 (maths) | 2 H100s | 2 |
+| Final (code) | 4 H100s | 4 (placeholder, TBD) |
 
 Source: [`get_tournament_gpu_requirement`](../validator/tournament/gpu_requirements.py).
 
@@ -422,7 +423,7 @@ Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a
 
 | Result | 1st | 2nd |
 | --- | --- | --- |
-| Week 1 | the challenger | round 2's runner-up, 5% |
+| Week 1 | the challenger | the runner-up (the worse code finalist), 5% |
 | The challenger takes the crown | the challenger | the old champion, 5% |
 | The boss holds | the champion who owns the boss | the challenger, 5% + 5 per crown benchmark won |
 
@@ -458,7 +459,7 @@ The [Policy](miner.md#policy) of the main tournaments applies, with one exceptio
 
 ### Code review
 
-Before round 1 every entry goes through the same challenger code review as the main tournaments ([Code review before round 2](miner.md#code-review-before-round-2)), with this tournament's rules: the `side_rules` of [`challenger_code_review_config.json`](../validator/infrastructure/challenger_code_review_config.json).
+After round 1's evaluations, round 1's top 8 go through the same challenger code review as the main tournaments ([Code review before round 2](miner.md#code-review-before-round-2)), with this tournament's rules: the `side_rules` of [`challenger_code_review_config.json`](../validator/infrastructure/challenger_code_review_config.json).
 
 - The reviewer allows: reading the file at `ANSWERS_PATH`, its `"score"` field, branching on `SIDE_STAGE`, and adding a fresh adapter to the start model while you train.
 - The reviewer must be able to say how your script uses the answers rows. Keep that code short and plain.
@@ -466,10 +467,10 @@ Before round 1 every entry goes through the same challenger code review as the m
 
 | Outcome | What happens |
 | --- | --- |
-| Clean | You play. |
-| Flagged, needs review, suspicious file, or a review that crashes | You are held. The others go on. An operator agrees (you are out) or skips (you play). |
+| Clean | You play round 2. |
+| Flagged, needs review, suspicious file, or a review that crashes | You are held. The others go on. An operator agrees (you are out, and the next in round 1's ranking is reviewed in your place) or skips (you play). |
 
-Round 1 waits up to 6 hours (placeholder, TBD) after the draw for held miners. A miner still held then does not play.
+Round 2 waits up to 6 hours (placeholder, TBD) after round 1's evaluations for a held review. A miner still held then is replaced by the next in round 1's ranking. Before round 1, only the cheap checks can hold you (the copy check and the contamination checks); round 1 waits up to 6 hours (placeholder) after the draw for those holds.
 
 ### Copy check
 
@@ -540,9 +541,12 @@ Source: [`public_questions.py`](../validator/side_tournament/public_questions.py
 GET /cascade/pool-seeds?tournament_id=<id>
 ```
 
-- Returns `404` until the tournament is completed. After that it returns `tournament_id` and `stages`, one entry per stage: `stage`, `seed`, `build_id`, `source_ref` (the frozen question set the pool was drawn from), `pool_excluded_sha256` and `split_sizes`.
+Anyone can recompute each week's draw once the tournament is completed. Everything the draw uses is public except the seed, which is kept secret until then.
+
+- Returns `404` until the tournament is completed. After that it returns `tournament_id` and `stages`, one entry per stage: `stage`, `seed`, `build_id`, `source_ref` (the frozen question set the pool was drawn from), `candidates_sha256`, `pool_excluded_sha256` and `split_sizes`.
+- `candidates_sha256` is the sha256 of the ids the draw chose from (every question of the stage's set, its train and test files), sorted, one per line.
 - `pool_excluded_sha256` is the sha256 of the ids the draw left out (the code audit's exclusions and the questions overlapping a benchmark), sorted, one per line.
-- `pool.draw_stage_pool(candidates, seed, stage, exclude)` gives the same pool again. `candidates` is every question of the stage's set, its train and test files. [`recompute_pool_draw.py`](../ops/tools/side_tournament/recompute_pool_draw.py) redraws each stage, checks the exclusion hash and split sizes, and prints a sha256 for each split. The IF and maths test files are not public, so the script reads the set with the validator's stage file access:
+- `pool.draw_stage_pool(candidates, seed, stage, exclude)` gives the same pool again. [`recompute_pool_draw.py`](../ops/tools/side_tournament/recompute_pool_draw.py) downloads each stage's file set (its manifest, train and test files, and for code its pool audit) from the content-service bucket's public URLs. It checks each file against the hash pinned in [`stages.py`](../validator/side_tournament/stages.py) and the manifest, then redraws each stage. It checks the candidate hash, the exclusion hash and the split sizes, and prints a sha256 for each split. It needs no key:
 
 ```bash
 curl -sS --fail -o seeds.json "https://<subnet api>/cascade/pool-seeds?tournament_id=<id>"
@@ -563,8 +567,8 @@ A Cascade tournament's details carry the usual fields plus a `cascade` block:
 | --- | --- |
 | `week_one` | No boss yet. |
 | `boss_hotkey`, `boss_tournament_id` | The champion who owns the boss, and the tournament its model and stored benchmark scores are from. |
-| `stages[]` | Round 1 (IF), round 2 (maths) and the final (round 4, code): `round_number`, `stage`, `status` (`pending`, `active`, `published`), `published_at`, `n_questions` (top-ups included), `start_model` (`repo`, `revision`), `winner_hotkey`, `winner_is_boss`, `carried_forward`, `gates_passed`. |
-| `stages[].entrants[]` | `hotkey`, `is_boss`, `score` (the mean score on every question of the round), `rank`, `advanced`, `rejected`. |
+| `stages[]` | Round 1 (IF), round 2 (maths) and the final (round 4, code): `round_number`, `stage`, `status` (`pending`, `active`, `published`), `published_at`, `n_questions` (top-ups included), `start_model` (`repo`, `revision`), `winner_hotkey`, `carried_forward`, `gates_passed`. |
+| `stages[].entrants[]` | `hotkey`, `score` (the mean score on every question of the round), `rank`, `advanced`, `rejected`. |
 | `final` | `challenger_hotkey`, `runner_up_hotkey`, `comparisons[]`, `wins`, `needed`, `of`, `verdict` (`pending`, `crowned`, `boss_holds`, `week_one`), `verdict_text`, `champion_hotkey`. |
 | `final.comparisons[]` | One per crown benchmark: `benchmark`, `label`, `delta` (the challenger's lead over the boss in score points, 0.021 = 2.1 points), `lower_bound`, `outcome` (`win`, `tie`, `loss`, `pending`) and `crown_outcome` (the crown rule's own word: `win`, `within_smaller`, `within_larger`, `beyond`). `challenger_score` and `boss_score` are always null: a model's own benchmark score is not published. |
 | `prize` | `emission_share` (the Cascade share of miner emissions), `final` (the verdict is recorded), `places[]` (`position`, `hotkey`, `share` of this tournament's prize, `bonus_wins`), `of_total` (the fraction of all miner emissions the verdict pays, once final). |
@@ -593,7 +597,7 @@ Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 
 **What does the boss get?** Nothing to play: it plays no round, has no answers file and does not train. The challenger is compared with its stored benchmark scores at the crown.
 
-**Is anything paid yet?** No. Payouts are recorded only (planned).
+**Is anything paid yet?** The Cascade share (0.20) is paid from 18 January 2027: once the latest completed text and compression tournaments were both created from that Monday, and only for a Cascade tournament created from that date ([Payout](#payout)). Before that, nothing is paid.
 
 **Is the winner's repository published?** Yes, as in the main tournaments: once the tournament is completed, the winner's repository at its entered commit, `answers/` included, is copied to the Gradients GitHub org. When the boss holds, nothing new is published.
 

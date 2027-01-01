@@ -226,11 +226,13 @@ def world(monkeypatch):
         times = [t for s, t in w.pool_drawn_at.items() if stage is None or s == stage]
         return min(times) if times else None
 
-    async def insert_pool(tid, seed, build_id, rows, db, stage="maths", source_ref=None, pool_excluded_sha256=None):
+    async def insert_pool(
+        tid, seed, build_id, rows, db, stage="maths", source_ref=None, pool_excluded_sha256=None, candidates_sha256=None
+    ):
         w.calls.append(f"insert_pool:{stage}")
         w.pool += [
             dict(question_id=q, split=s, build_id=build_id, seed=seed, stage=stage, source_ref=source_ref,
-                 pool_excluded_sha256=pool_excluded_sha256)
+                 pool_excluded_sha256=pool_excluded_sha256, candidates_sha256=candidates_sha256)
             for q, s in rows
         ]  # fmt: skip
         w.pool_drawn_at.setdefault(stage, w.clock.now)
@@ -1307,7 +1309,7 @@ def _published_seeds(world):
     for row in world.pool:
         entry = out.setdefault(row["stage"], dict(
             stage=row["stage"], seed=row["seed"], build_id=row["build_id"], source_ref=row["source_ref"],
-            pool_excluded_sha256=row["pool_excluded_sha256"], split_sizes={},
+            pool_excluded_sha256=row["pool_excluded_sha256"], candidates_sha256=row["candidates_sha256"], split_sizes={},
         ))  # fmt: skip
         entry["split_sizes"][row["split"]] = entry["split_sizes"].get(row["split"], 0) + 1
     return out
@@ -1326,15 +1328,99 @@ async def test_the_published_seeds_recompute_every_stored_pool(world, monkeypatc
     sources = {"if": (QUESTIONS["if"], frozenset()), "maths": (QUESTIONS["maths"], frozenset()),
                "code": (code.candidates, code.pool_excluded)}  # fmt: skip
     assert seeds["code"]["pool_excluded_sha256"] == pool.excluded_ids_sha256(CODE_EXCLUDED)
+    assert seeds["code"]["candidates_sha256"] == pool.excluded_ids_sha256({f"c{i}" for i in range(1100)})
     for stage, (candidates, exclude) in sources.items():
         splits = recompute_pool_draw.recompute_stage_draw(seeds[stage], candidates, exclude)
         recompute_pool_draw.compare_with_pool(stage, splits, world.pool)  # the same questions in the same splits
     with pytest.raises(recompute_pool_draw.DrawMismatch):  # another exclude list is caught by its hash
         recompute_pool_draw.recompute_stage_draw(seeds["code"], code.candidates, frozenset())
+    with pytest.raises(recompute_pool_draw.DrawMismatch, match="candidate ids"):  # another question set too
+        recompute_pool_draw.recompute_stage_draw(seeds["code"], code.candidates[1:], code.pool_excluded)
     wrong = dict(seeds["if"], seed=pool.derive_seed("other secret", TID, "if"))
     with pytest.raises(recompute_pool_draw.DrawMismatch):  # another seed draws another pool
         redrawn = recompute_pool_draw.recompute_stage_draw(wrong, QUESTIONS["if"], ())
         recompute_pool_draw.compare_with_pool("if", redrawn, world.pool)
+
+
+def _public_code_set(monkeypatch, rows=CODE_ROWS, excluded=CODE_EXCLUDED):
+    """The code stage's file set as the public bucket serves it: {url: bytes}, with the manifest and the audit pinned."""
+    import dataclasses
+    import hashlib
+
+    questions = "".join(json.dumps(row) + "\n" for row in rows).encode()
+    questions_sha256 = hashlib.sha256(questions).hexdigest()
+    manifest = json.dumps({"files": {"questions.jsonl": {"sha256": questions_sha256}}}).encode()
+    audit = _audit(excluded, questions_sha256=questions_sha256)
+    monkeypatch.setitem(stages.STAGES, stages.Stage.CODE, dataclasses.replace(
+        stages.STAGES[stages.Stage.CODE], dataset_version="v1", dataset_manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+        dataset_pool_audit_sha256=hashlib.sha256(audit).hexdigest(),
+    ))  # fmt: skip
+    base = "https://public.example/bucket"
+    prefix = f"{base}/side/datasets/code/v1/"
+    return base, {prefix + "manifest.json": manifest, prefix + "questions.jsonl": questions, prefix + "cheatable.json": audit}
+
+
+def _serve(monkeypatch, objects):
+    import hashlib
+
+    import httpx
+
+    from ops.tools.side_tournament import recompute_pool_draw
+
+    fetched = []
+
+    def download(url, path):
+        fetched.append(url)
+        if url not in objects:
+            raise httpx.HTTPStatusError("401", request=httpx.Request("GET", url), response=httpx.Response(401))
+        with open(path, "wb") as f:
+            f.write(objects[url])
+        return hashlib.sha256(objects[url]).hexdigest()
+
+    monkeypatch.setattr(recompute_pool_draw, "download", download)
+    return fetched
+
+
+async def test_anyone_recomputes_the_code_draw_from_the_public_stage_files(monkeypatch, tmp_path, capsys):
+    from ops.tools.side_tournament import recompute_pool_draw
+
+    base, objects = _public_code_set(monkeypatch)
+    fetched = _serve(monkeypatch, objects)
+    source = recompute_pool_draw.public_stage_source("code", base, str(tmp_path))
+    assert sorted(fetched) == sorted(objects)  # manifest, questions file and audit, each once, no credential
+    _stage_set(monkeypatch, "code", CODE_ROWS, CODE_ROWS, audit=_audit(CODE_EXCLUDED))
+    validator_side = await driver.load_stage_manifest_source(None, stages.Stage.CODE)
+    assert [c.id for c in source.candidates] == [c.id for c in validator_side.candidates]
+    assert source.pool_excluded == validator_side.pool_excluded == CODE_EXCLUDED and source.source_ref == "side-code:v1"
+
+    seed = pool.derive_seed("secret", TID, "code")
+    splits = pool.draw_stage_pool(validator_side.candidates, seed, "code", exclude=validator_side.pool_excluded)
+    entry = dict(stage="code", seed=seed, build_id=None, source_ref="side-code:v1",
+                 pool_excluded_sha256=pool.excluded_ids_sha256(validator_side.pool_excluded),
+                 candidates_sha256=pool.candidate_ids_sha256(validator_side.candidates),
+                 split_sizes={k: len(v) for k, v in splits.items() if v})  # fmt: skip
+    rows = [dict(stage="code", split=k, question_id=q) for k, ids in splits.items() for q in ids]
+    assert recompute_pool_draw.run({"stages": [entry]}, base, rows, str(tmp_path)) == 0
+    out = capsys.readouterr().out
+    assert f"code final: 500 questions, sha256 {recompute_pool_draw.split_sha256(splits['final'])}" in out
+
+
+async def test_a_public_file_that_is_not_the_pinned_one_or_cannot_be_read_is_a_mismatch(monkeypatch, tmp_path, capsys):
+    from ops.tools.side_tournament import recompute_pool_draw
+
+    base, objects = _public_code_set(monkeypatch)
+    entry = dict(stage="code", seed="s" * 64, source_ref="side-code:v1")
+    questions = next(url for url in objects if url.endswith("questions.jsonl"))
+    _serve(monkeypatch, {**objects, questions: objects[questions] + b"\n"})
+    with pytest.raises(recompute_pool_draw.DrawMismatch, match="pinned"):
+        recompute_pool_draw.public_stage_source("code", base, str(tmp_path))
+    manifest = next(url for url in objects if url.endswith("manifest.json"))
+    _serve(monkeypatch, {**objects, manifest: b"{}"})
+    with pytest.raises(recompute_pool_draw.DrawMismatch, match="manifest"):
+        recompute_pool_draw.public_stage_source("code", base, str(tmp_path))
+    _serve(monkeypatch, {})  # a bucket that answers 401
+    assert recompute_pool_draw.run({"stages": [entry]}, base, None, str(tmp_path)) == 1
+    assert "MISMATCH code" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

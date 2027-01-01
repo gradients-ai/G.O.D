@@ -125,12 +125,14 @@ async def insert_side_pool(
     stage: str = DEFAULT_STAGE.value,
     source_ref: str | None = None,
     pool_excluded_sha256: str | None = None,
+    candidates_sha256: str | None = None,
 ) -> None:
     """Store a drawn pool; rows are (question_id, split). Existing questions of the stage are kept.
 
     stage: the pool's stage (default 'maths': the single-stage pool). build_id is the Affine build a maths pool was drawn
     from (None for IF and code); source_ref names the frozen stage file set an IF or code pool was drawn from;
-    pool_excluded_sha256 is pool.excluded_ids_sha256 of the ids the draw left out."""
+    pool_excluded_sha256 is pool.excluded_ids_sha256 of the ids the draw left out, candidates_sha256
+    pool.candidate_ids_sha256 of the questions it drew from."""
     stage = _stage(stage)
     for _, split in rows:
         if split not in POOL_SPLITS:
@@ -140,28 +142,29 @@ async def insert_side_pool(
         await connection.executemany(
             f"""
             INSERT INTO {cst.SIDE_POOL_TABLE}
-                (tournament_id, question_id, seed, build_id, split, stage, source_ref, pool_excluded_sha256)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                (tournament_id, question_id, seed, build_id, split, stage, source_ref, pool_excluded_sha256,
+                 candidates_sha256)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (tournament_id, stage, question_id) DO NOTHING
             """,
             [
-                (tournament_id, question_id, seed, build_id, split, stage, source_ref, pool_excluded_sha256)
+                (tournament_id, question_id, seed, build_id, split, stage, source_ref, pool_excluded_sha256, candidates_sha256)
                 for question_id, split in rows
             ],
         )
 
 
 async def get_side_pool_seeds(tournament_id: str, psql_db: PSQLDB) -> list[dict]:
-    """Per stage of the tournament's pool: its seed, build_id, source_ref, pool_excluded_sha256 and the number of
-    questions per split, by stage name. Secret until the tournament is completed (the public endpoint checks)."""
+    """Per stage of the tournament's pool: its seed, build_id, source_ref, pool_excluded_sha256, candidates_sha256 and
+    the number of questions per split, by stage name. Secret until the tournament is completed (the public endpoint checks)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         rows = await connection.fetch(
             f"""
-            SELECT stage, seed, build_id, source_ref, pool_excluded_sha256, split, COUNT(*) AS n
+            SELECT stage, seed, build_id, source_ref, pool_excluded_sha256, candidates_sha256, split, COUNT(*) AS n
             FROM {cst.SIDE_POOL_TABLE}
             WHERE tournament_id = $1
-            GROUP BY stage, seed, build_id, source_ref, pool_excluded_sha256, split
+            GROUP BY stage, seed, build_id, source_ref, pool_excluded_sha256, candidates_sha256, split
             ORDER BY stage, split
             """,
             tournament_id,
@@ -171,7 +174,8 @@ async def get_side_pool_seeds(tournament_id: str, psql_db: PSQLDB) -> list[dict]
         item = out.setdefault(
             row["stage"],
             dict(stage=row["stage"], seed=row["seed"], build_id=row["build_id"], source_ref=row["source_ref"],
-                 pool_excluded_sha256=row["pool_excluded_sha256"], split_sizes={}),
+                 pool_excluded_sha256=row["pool_excluded_sha256"], candidates_sha256=row["candidates_sha256"],
+                 split_sizes={}),
         )  # fmt: skip
         item["split_sizes"][row["split"]] = int(row["n"])
     return list(out.values())

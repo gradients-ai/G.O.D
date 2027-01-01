@@ -67,6 +67,12 @@ def excluded_ids_sha256(ids: Collection[str]) -> str:
     return hashlib.sha256("\n".join(sorted({str(i) for i in ids})).encode()).hexdigest()
 
 
+def candidate_ids_sha256(candidates: Collection[Candidate]) -> str:
+    """The sha256 of a draw's candidate ids, formed as excluded_ids_sha256 (distinct, sorted, one per line), stored with
+    the pool and published with the seed, so a recomputed draw can show it drew from the same questions."""
+    return excluded_ids_sha256([c.id for c in candidates])
+
+
 def derive_rng(seed: str) -> random.Random:
     return random.Random(f"{POOL_SEED_LABEL}:{seed}")
 

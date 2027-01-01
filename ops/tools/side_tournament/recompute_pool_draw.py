@@ -1,28 +1,36 @@
-"""Recompute a completed Cascade tournament's stage pools from their published seeds and check them.
+"""Recompute a completed Cascade tournament's stage pools from their published seeds and check them. Anyone can run it.
 
-The seeds are published once the tournament is completed (GET /v1/cascade/pool-seeds?tournament_id=..., see
+The seeds are published once the tournament is completed (GET /cascade/pool-seeds?tournament_id=..., see
 docs/miner_cascade.md). Each stage's pool is pool.draw_stage_pool(candidates, seed, stage, exclude): candidates are every
 question of the stage's frozen question set (source_ref: its train and test file; code: its one questions file), exclude
-the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.load_stage_manifest_source).
+the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows).
 
-    python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--pool pool.json]
+    python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--base-url URL] [--pool pool.json]
 
-seeds.json is the endpoint's response. The stage question sets are read with the validator's stage file access
-(stage_data.stage_files; the IF and maths test files are not public). Checks, per stage: the source_ref and the sha256 of
-the excluded ids match the published ones, and the split sizes match; prints the sha256 of each split's sorted ids. With
---pool (a JSON list of {"stage", "split", "question_id"} rows, e.g. an export of side_pool) the recomputed splits are also
-compared with it. Exit 1 on any mismatch. Reads only; writes nothing.
+seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, train and test file and,
+for code, its pool audit) is downloaded from the content-service bucket's public urls (--base-url, default
+stages.PUBLIC_DATASET_BASE_URL) into a temporary directory: the manifest must have the sha256 pinned in stages.py, and
+every file the sha256 its manifest gives. No key or credential is needed. Checks, per stage: the source_ref, the sha256
+of the candidate ids and of the excluded ids match the published ones, and the split sizes match; prints the sha256 of
+each split's sorted ids. With --pool (a JSON list of {"stage", "split", "question_id"} rows, e.g. an export of side_pool)
+the recomputed splits are also compared with it. Exit 1 on any mismatch. Writes nothing but its temporary files.
 """
 
 import argparse
-import asyncio
 import hashlib
 import json
+import os
 import sys
+import tempfile
 from collections.abc import Collection
+
+import httpx
 
 from validator.side_tournament import pool
 from validator.side_tournament import stages
+
+
+DOWNLOAD_TIMEOUT_S = 600.0
 
 
 class DrawMismatch(ValueError):
@@ -30,10 +38,13 @@ class DrawMismatch(ValueError):
 
 
 def recompute_stage_draw(entry: dict, candidates: list[pool.Candidate], exclude: Collection[str]) -> dict[str, list[str]]:
-    """The stage pool of a published seeds entry ({stage, seed, pool_excluded_sha256, split_sizes, ...}) drawn again from
-    the stage's candidates and excluded ids. DrawMismatch when the excluded ids or the split sizes are not the
-    published ones."""
+    """The stage pool of a published seeds entry ({stage, seed, candidates_sha256, pool_excluded_sha256, split_sizes, ...})
+    drawn again from the stage's candidates and excluded ids. DrawMismatch when the candidate ids, the excluded ids or the
+    split sizes are not the published ones."""
     stage = stages.as_stage(entry["stage"])
+    published = entry.get("candidates_sha256")
+    if published is not None and pool.candidate_ids_sha256(candidates) != published:
+        raise DrawMismatch(f"{stage.value}: the candidate ids hash to {pool.candidate_ids_sha256(candidates)}, not {published}")
     published = entry.get("pool_excluded_sha256")
     if published is not None and pool.excluded_ids_sha256(exclude) != published:
         raise DrawMismatch(f"{stage.value}: the excluded ids hash to {pool.excluded_ids_sha256(exclude)}, not {published}")
@@ -59,24 +70,93 @@ def split_sha256(ids: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
 
 
-async def _main(seeds_path: str, pool_path: str | None) -> int:
-    from validator.side_tournament.driver import load_stage_manifest_source
+def public_url(base_url: str, key: str) -> str:
+    return f"{base_url.rstrip('/')}/{key}"
 
-    seeds = json.load(open(seeds_path))
-    rows = json.load(open(pool_path)) if pool_path else None
+
+def download(url: str, path: str) -> str:
+    """Stream url to path; its sha256. Any HTTP error raises."""
+    digest = hashlib.sha256()
+    with httpx.stream("GET", url, timeout=DOWNLOAD_TIMEOUT_S, follow_redirects=True) as response:
+        response.raise_for_status()
+        with open(path, "wb") as f:
+            for block in response.iter_bytes(1 << 20):
+                digest.update(block)
+                f.write(block)
+    return digest.hexdigest()
+
+
+def _read(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _checked_download(url: str, path: str, expected_sha256: str, what: str) -> None:
+    actual = download(url, path)
+    if actual != expected_sha256:
+        raise DrawMismatch(f"{what}: {url} has sha256 {actual}, pinned {expected_sha256}")
+
+
+def _rows(path: str):
+    from validator.side_tournament.public_questions import _json_lines
+
+    for row in _json_lines(path):
+        if isinstance(row, dict):
+            yield row.get("prompt"), row.get("extra")
+
+
+def public_stage_source(stage: stages.Stage | str, base_url: str, scratch: str):
+    """The stage's PoolSource (driver.pool_source_of_rows) from its pinned file set at the public base_url, every file
+    checked against its pinned sha256 (a wrong file is a DrawMismatch). Files go to scratch."""
+    from validator.side_tournament import stage_data
+    from validator.side_tournament.driver import pool_source_of_rows
+    from validator.tasks.datasets.fetch import DataFetchError
+
+    dataset = stages.stage_dataset(stage)
+    name = dataset.stage.value
+    os.makedirs(os.path.join(scratch, name), exist_ok=True)
+
+    def local(file_name: str) -> str:
+        return os.path.join(scratch, name, file_name)
+
+    try:
+        download(public_url(base_url, dataset.manifest_key), local(stages.DATASET_MANIFEST_NAME))
+        manifest = stage_data.checked_manifest(dataset, _read(local(stages.DATASET_MANIFEST_NAME)))
+        train_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.train_file)
+        test_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.test_file)
+        audit_excluded: frozenset[str] = frozenset()
+        if dataset.pool_audit_key is not None:
+            download(public_url(base_url, dataset.pool_audit_key), local(dataset.pool_audit_file))
+            audit_excluded = stage_data.checked_audit_exclusions(dataset, _read(local(dataset.pool_audit_file)), test_sha256)
+    except DataFetchError as e:
+        raise DrawMismatch(str(e)) from e
+    _checked_download(public_url(base_url, dataset.prefix + dataset.train_file), local(dataset.train_file), train_sha256, name)
+    if dataset.test_file != dataset.train_file:
+        _checked_download(public_url(base_url, dataset.prefix + dataset.test_file), local(dataset.test_file), test_sha256, name)
+    return pool_source_of_rows(
+        dataset.stage, _rows(local(dataset.test_file)), _rows(local(dataset.train_file)), dataset.source_ref, audit_excluded
+    )
+
+
+def check_stage(entry: dict, source, rows: list[dict] | None) -> dict[str, list[str]]:
+    """The stage's recomputed splits from its PoolSource, checked against the published entry (and the stored rows)."""
+    stage = stages.as_stage(entry["stage"])
+    if source.source_ref != entry.get("source_ref"):
+        raise DrawMismatch(f"{stage.value}: the question set is {source.source_ref}, the draw used {entry.get('source_ref')}")
+    splits = recompute_stage_draw(entry, source.candidates, source.pool_excluded)
+    if rows is not None:
+        compare_with_pool(stage.value, splits, rows)
+    return splits
+
+
+def run(seeds: dict, base_url: str, rows: list[dict] | None, scratch: str) -> int:
     failed = False
     for entry in seeds["stages"]:
         stage = stages.as_stage(entry["stage"])
-        source = await load_stage_manifest_source(None, stage)
         try:
-            if source.source_ref != entry.get("source_ref"):
-                used = entry.get("source_ref")
-                raise DrawMismatch(f"{stage.value}: the question set is {source.source_ref}, the draw used {used}")
-            splits = recompute_stage_draw(entry, source.candidates, source.pool_excluded)
-            if rows is not None:
-                compare_with_pool(stage.value, splits, rows)
-        except DrawMismatch as e:
-            print(f"MISMATCH {e}")
+            splits = check_stage(entry, public_stage_source(stage, base_url, scratch), rows)
+        except (DrawMismatch, httpx.HTTPError) as e:
+            print(f"MISMATCH {stage.value}: {e}" if isinstance(e, httpx.HTTPError) else f"MISMATCH {e}")
             failed = True
             continue
         for split, ids in splits.items():
@@ -85,12 +165,24 @@ async def _main(seeds_path: str, pool_path: str | None) -> int:
     return 1 if failed else 0
 
 
+def _main(seeds_path: str, base_url: str, pool_path: str | None) -> int:
+    with open(seeds_path) as f:
+        seeds = json.load(f)
+    rows = None
+    if pool_path:
+        with open(pool_path) as f:
+            rows = json.load(f)
+    with tempfile.TemporaryDirectory() as scratch:
+        return run(seeds, base_url, rows, scratch)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("seeds", help="the GET /v1/cascade/pool-seeds response, as a file")
+    parser.add_argument("seeds", help="the GET /cascade/pool-seeds response, as a file")
+    parser.add_argument("--base-url", default=stages.PUBLIC_DATASET_BASE_URL, help="public base url of the stage files")
     parser.add_argument("--pool", help="stored pool rows to compare with (JSON list of stage, split, question_id)")
     args = parser.parse_args()
-    sys.exit(asyncio.run(_main(args.seeds, args.pool)))
+    sys.exit(_main(args.seeds, args.base_url, args.pool))
 
 
 if __name__ == "__main__":
