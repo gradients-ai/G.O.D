@@ -275,7 +275,7 @@ Before `SIDE_TOURNAMENT_ENABLED=true`, in this order:
    - `DISCORD_WEBHOOK`: where the spend, no-progress, long-run and parked alerts go (without it they are only log lines).
    - The content-service bucket (`S3_*`, `S3_BUCKET_NAME`, or `SIDE_DATASET_BUCKET`) and the Runpod (dstack) or Basilica settings of the main evals: the stage question sets, crown jobs and results are in the bucket, and the gate evals and the crown's Runpod slice run on the main eval path.
    - Optional: `CASCADE_RUNNER_REF`, `CASCADE_LIUM_STALL_ALERT_HOURS`, `CASCADE_SHARD_ALERT_HOURS`, `SIDE_FINAL_STAGE_HOURS` and the `SIDE_DATASET_*_<STAGE>` overrides.
-5. Set `SIDE_TOURNAMENT_ENABLED=true`. A stuck final is handled with `python -m ops.tools.side_tournament.final_operator` (`show`, `retry`, `conclude`, `fail`, `shards`, `release-shards`).
+5. Set `SIDE_TOURNAMENT_ENABLED=true` in `.vali.env` and restart the validator again: the process reads `.vali.env` only when it starts (or set it together with step 4's variables and restart once). A stuck final is handled with `python -m ops.tools.side_tournament.final_operator` (`show`, `retry`, `conclude`, `fail`, `shards`, `release-shards`).
 
 ## Running a trainer
 
