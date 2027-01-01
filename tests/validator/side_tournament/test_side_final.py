@@ -8,7 +8,7 @@
   pass the uplift gate (D6). If it does, it is 1st and the old boss's owner 2nd at the base share. If not, the boss holds:
   the boss's owner is 1st, the challenger 2nd with +5 points per task it won against the boss (rounds 1, 2 and the final,
   decision of 2027-01-01, the main tournaments' rule), out of 1st's share.
-- The payout rows are shares of SIDE_PRIZE_SHARE (the Cascade pool, EMISSION_CASCADE_SHARE).
+- The payout rows are shares of SIDE_PRIZE_SHARE (the burn share for now).
 - run_final_step advances one step per call and a recorded verdict is final (a second call changes nothing).
 - Only the final task (the Affine GRPO task on OWN_PREVIOUS_ROUND for 4 h) gets 8xH100; a 2 h round task keeps 2xH100.
 - The verdict text lists lower bounds and uplifts, never a model's own score.
