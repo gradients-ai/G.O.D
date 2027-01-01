@@ -222,3 +222,80 @@ def test_scan_miners_flags_over_threshold_and_reports_unreadable():
     out = scan_embed.scan_miners(pool, answers, Unit(), 0.85, "m")
     assert out["miners"]["a"]["flagged_ids"] == ["r1"] and out["miners"]["a"]["rows_scanned"] == 2
     assert out["miners"]["b"] == {"error": "answers unreadable"}
+
+
+# --- Per stage (cascade): one ledger row per (entrant, stage) ------------------------------------------------------
+
+
+def test_the_scan_ledger_key_is_per_stage():
+    keys = {stage: embed_job.scan_ledger_key("t1", "hk", stage) for stage in ("if", "maths", "code")}
+    assert len(set(keys.values())) == 3
+    assert all(key[:3] == ("t1", embed_job.SCAN_ROUND_NUMBER, "hk") for key in keys.values())
+    # the single-stage scan keeps its row (round 0, shard 0), which is the maths stage's
+    assert embed_job.scan_ledger_key("t1", "hk") == ("t1", 0, "hk", 0) == keys["maths"]
+
+
+class KeyedLedger:
+    """side_eval_shards as a dict by key: what one stage stores another must not see."""
+
+    def __init__(self):
+        self.rows = {}
+        self.reserved = []
+
+    def install(self, monkeypatch):
+        async def get(tid, round_number, hotkey, shard, db):
+            return self.rows.get((tid, round_number, hotkey, shard))
+
+        async def reserve(tid, round_number, hotkey, shard, gpus, model, set_hash, _dep, db):
+            key = (tid, round_number, hotkey, shard)
+            if key in self.rows and self.rows[key]["status"] == "running":
+                return False
+            self.reserved.append(key)
+            self.rows[key] = {"revision": model, "set_hash": set_hash, "status": "running"}
+            return True
+
+        async def set_dep(*a):
+            self.rows[a[:4]]["deployment_id"] = a[4]
+
+        async def release(tid, round_number, hotkey, shard, db, result=None):
+            row = self.rows[(tid, round_number, hotkey, shard)]
+            row.update(status="done" if result is not None else "failed", result=json.dumps(result) if result else None)
+
+        monkeypatch.setattr(side_sql, "get_side_eval_shard", get)
+        monkeypatch.setattr(side_sql, "reserve_side_eval_shard", reserve)
+        monkeypatch.setattr(side_sql, "set_side_eval_shard_deployment", set_dep)
+        monkeypatch.setattr(side_sql, "release_side_eval_shard", release)
+
+
+@pytest.mark.asyncio
+async def test_two_stages_of_one_miner_do_not_share_a_scan_row(monkeypatch):
+    ledger = KeyedLedger()
+    ledger.install(monkeypatch)
+    maths_launch = make_launch(good_result(("a",)))
+    if_launch = make_launch(good_result(("b",)))
+    if_pool = [{"id": "i1", "question": "write a poem"}]
+
+    assert await run(maths_launch, stage="maths") == ["a"]
+    # the IF scan of the same miner runs its own pod and keeps its own result
+    assert await embed_job.run_embedding_scan(
+        "t1", "hk", ROWS, if_pool, DB, launch=if_launch, upload=fake_upload, model="m", stage="if"
+    ) == ["b"]
+    assert len(if_launch.seen) == 1 and if_launch.seen[0][1].endswith("-if")
+    assert [key[3] for key in ledger.reserved] == [0, 1]
+    # and the maths result is still there, reused without a pod
+    again = make_launch(good_result())
+    assert await run(again, stage="maths") == ["a"] and again.seen == []
+
+
+@pytest.mark.asyncio
+async def test_the_stage_threshold_is_sent(monkeypatch):
+    import dataclasses
+
+    from validator.side_tournament import scan
+
+    FakeLedger().install(monkeypatch)
+    launch = make_launch(good_result())
+    code = scan.stages.Stage.CODE
+    monkeypatch.setitem(scan.STAGE_SCAN, code, dataclasses.replace(scan.STAGE_SCAN[code], embed_threshold=0.9))
+    await run(launch, stage="code")
+    assert launch.seen[0][0]["threshold"] == 0.9

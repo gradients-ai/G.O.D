@@ -103,12 +103,36 @@ def _user_prompt_template(config: dict[str, Any], tournament_type: str) -> str:
     return config["user_prompt_template"]
 
 
-async def _run_claude(cwd: Path, tournament_type: str, requested_datasets: list[str]) -> IntegrityVerdict:
+_SIDE_ANSWERS_KIND = {"if": "IF responses", "maths": "maths answers", "code": "code solutions"}
+
+
+def side_stage_prompt_values(side_stage: str | None) -> dict[str, str]:
+    """The side prompt's stage fields. side_stage: the cascade stage whose commit is reviewed; None: the single-stage path."""
+    if side_stage is None:
+        return {
+            "side_stage": "single-stage (maths answers, every round)",
+            "side_answers_file": "the miner's one answers file (maths answers)",
+        }
+    from validator.side_tournament import stages
+
+    spec = stages.spec(side_stage)
+    where = "the final" if spec.is_final else f"round {spec.round_number}"
+    kind = _SIDE_ANSWERS_KIND[spec.stage.value]
+    return {
+        "side_stage": f"{spec.stage.value} ({where}; SIDE_STAGE={spec.stage.value})",
+        "side_answers_file": f"the {spec.stage.value} stage's answers file ({kind}), not any other stage's",
+    }
+
+
+async def _run_claude(
+    cwd: Path, tournament_type: str, requested_datasets: list[str], side_stage: str | None = None
+) -> IntegrityVerdict:
     ClaudeAgentOptions, ResultMessage, query = _import_claude_sdk()
     config = _load_config()
     prompt = _user_prompt_template(config, tournament_type).format(
         tournament_type=tournament_type,
         requested_datasets=", ".join(requested_datasets) if requested_datasets else "none",
+        **side_stage_prompt_values(side_stage),
     )
     models = review_models(
         LLM_REVIEW_MODEL, t_cst.TOURN_DEDUP_CLAUDE_MODEL, LLM_REVIEW_FALLBACK_MODELS, t_cst.TOURN_REVIEW_FALLBACK_MODELS
@@ -224,8 +248,9 @@ def _merge_materialization_into_verdict(verdict: IntegrityVerdict, unresolved: l
 
 
 async def review_challenger_code(
-    participant: TournamentParticipant, tournament_type: str
+    participant: TournamentParticipant, tournament_type: str, side_stage: str | None = None
 ) -> IntegrityVerdict:
+    """side_stage: the affine answers cascade stage whose commit this is (named in the side prompt); None elsewhere."""
     if not participant.training_repo:
         raise RuntimeError("challenger has no training repository")
 
@@ -259,6 +284,7 @@ async def review_challenger_code(
             temp_root,
             tournament_type,
             participant.requested_datasets or [],
+            side_stage=side_stage,
         )
         verdict = _merge_materialization_into_verdict(verdict, materialization.unresolved)
         verdict = _demote_materialization_noise(verdict)

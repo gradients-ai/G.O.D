@@ -5,10 +5,15 @@ Usage:
     python -m ops.tools.tournament.code_review skip  <tournament_id> <hotkey>
     python -m ops.tools.tournament.code_review show  <tournament_id>
     python -m ops.tools.tournament.code_review --side agree|skip|show ...   (affine answers side tournament entrants)
+    python -m ops.tools.tournament.code_review --side --round <n> agree|skip|show ...   (a cascade round's stage commit)
     python -m ops.tools.tournament.code_review check <repo> [--commit SHA] [--type affine_answers]
 
 `check` runs the review on one repository with the rules of that tournament type (default affine_answers, the side
 rules) and prints the verdict; it needs the LLM key and writes nothing to the database.
+
+--side --round <n> acts on the review of the commit that round's stage trains from (round 1 IF, round 2 maths, round 4
+the final's code; side_submission_answers). A review belongs to a commit: agree or skip resolves every held review of the
+same miner and commit, the entry's and every stage's (--side without --round does the same from the entry's commit).
 """
 
 import argparse
@@ -48,9 +53,126 @@ async def check(repo: str, commit: str | None, tournament_type: str) -> None:
     print(verdict.model_dump_json(indent=2))
 
 
+# pending = Claude flagged cheat; needs_review = unresolved/opaque deps (or a copy check hold); error = review crash
+REVIEWABLE = {"agree": ("pending", "needs_review"), "skip": ("pending", "needs_review", "error")}
+RESOLVED = {"agree": "accepted", "skip": "rejected"}
+
+
+def side_stage_of_round(parser: argparse.ArgumentParser, round_number: int) -> str:
+    from validator.side_tournament import stages
+
+    try:
+        return stages.stage_of_round(round_number).value
+    except stages.UnknownStageError as e:
+        parser.error(str(e))
+
+
+async def show_side(connection, tournament_id: str, stage: str | None) -> None:
+    if stage is None:
+        rows = await connection.fetch(
+            """
+            SELECT hotkey, code_review, code_review_reason FROM side_submissions
+            WHERE tournament_id = $1 AND code_review IS NOT NULL ORDER BY hotkey
+            """,
+            tournament_id,
+        )
+    else:
+        rows = await connection.fetch(
+            """
+            SELECT hotkey, stage, code_review_commit, code_review, code_review_reason FROM side_submission_answers
+            WHERE tournament_id = $1 AND stage = $2 AND code_review IS NOT NULL ORDER BY hotkey
+            """,
+            tournament_id,
+            stage,
+        )
+    if not rows:
+        print("no side code reviews" if stage is None else f"no {stage} stage code reviews")
+        return
+    for row in rows:
+        print("\t".join(str(value) for value in row.values()))
+
+
+async def resolve_side(connection, tournament_id: str, hotkey: str, command: str, stage: str | None) -> str:
+    """Resolve a held side review and every other held review of the same miner and commit. Returns the message."""
+    status, reviewable = RESOLVED[command], list(REVIEWABLE[command])
+    async with connection.transaction():
+        if stage is None:
+            commit = await connection.fetchval(
+                """
+                SELECT commit_hash FROM side_submissions
+                WHERE tournament_id = $1 AND hotkey = $2 AND code_review = ANY($3::text[])
+                """,
+                tournament_id,
+                hotkey,
+                reviewable,
+            )
+            found = commit is not None
+        else:
+            row = await connection.fetchrow(
+                """
+                SELECT code_review_commit FROM side_submission_answers
+                WHERE tournament_id = $1 AND hotkey = $2 AND stage = $3 AND code_review = ANY($4::text[])
+                """,
+                tournament_id,
+                hotkey,
+                stage,
+                reviewable,
+            )
+            found, commit = row is not None, row["code_review_commit"] if row is not None else None
+        if not found:
+            raise SystemExit("No pending/needs_review code review matched that tournament, hotkey and round.")
+        if stage is not None:
+            await connection.execute(
+                """
+                UPDATE side_submission_answers SET code_review = $4
+                WHERE tournament_id = $1 AND hotkey = $2 AND stage = $3 AND code_review = ANY($5::text[])
+                """,
+                tournament_id,
+                hotkey,
+                stage,
+                status,
+                reviewable,
+            )
+        stages_done = await connection.fetch(
+            """
+            UPDATE side_submission_answers SET code_review = $4
+            WHERE tournament_id = $1 AND hotkey = $2 AND code_review_commit = $3 AND code_review = ANY($5::text[])
+            RETURNING stage
+            """,
+            tournament_id,
+            hotkey,
+            commit,
+            status,
+            reviewable,
+        )
+        # From a stage, the entry's copy check hold (needs_review, "copy check: ...") is not a review of the commit and stays.
+        entry = await connection.execute(
+            """
+            UPDATE side_submissions SET code_review = $4
+            WHERE tournament_id = $1 AND hotkey = $2 AND commit_hash = $3 AND code_review = ANY($5::text[])
+              AND (NOT $6 OR COALESCE(code_review_reason, '') NOT LIKE '%copy check:%')
+            """,
+            tournament_id,
+            hotkey,
+            commit,
+            status,
+            reviewable,
+            stage is not None,
+        )
+    covered = sorted({row["stage"] for row in stages_done} | ({stage} if stage else set()))
+    where = ", ".join(filter(None, ["the entry" if entry == "UPDATE 1" else "", *(f"the {s} stage" for s in covered)]))
+    return f"Code review marked {status} for {where} (commit {(commit or '')[:12]}). The tournament resumes on the next cycle."
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Resolve a round-2 challenger code review.")
     parser.add_argument("--side", action="store_true", help="act on affine answers side tournament entrants")
+    parser.add_argument(
+        "--round",
+        dest="round_number",
+        type=int,
+        help="with --side: the cascade round whose stage commit is resolved (1 IF, 2 maths, 4 the final's code)",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     for command in ("agree", "skip"):
         subparser = subparsers.add_parser(command)
@@ -72,14 +194,31 @@ async def main() -> None:
     if args.command == "check":
         await check(args.repo, args.commit, args.tournament_type)
         return
+    if args.round_number is not None:
+        if not args.side:
+            parser.error("--round needs --side")
+        stage = side_stage_of_round(parser, args.round_number)
+    else:
+        stage = None
 
-    table = "side_submissions" if args.side else "tournament_participants"
+    if args.side:
+        connection = await asyncpg.connect(_database_url())
+        try:
+            if args.command == "show":
+                await show_side(connection, args.tournament_id, stage)
+            else:
+                print(await resolve_side(connection, args.tournament_id, args.hotkey, args.command, stage))
+        finally:
+            await connection.close()
+        return
+
+    table = "tournament_participants"
     connection = await asyncpg.connect(_database_url())
     try:
         if args.command == "show":
             rows = await connection.fetch(
                 f"""
-                SELECT hotkey, code_review{", code_review_reason" if args.side else ""}
+                SELECT hotkey, code_review
                 FROM {table}
                 WHERE tournament_id = $1 AND code_review IS NOT NULL
                 ORDER BY hotkey

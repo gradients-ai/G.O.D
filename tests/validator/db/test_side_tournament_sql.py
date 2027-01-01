@@ -9,6 +9,7 @@ from validator.db.sql import side_tournament
 MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224120000_side_tournament.sql"
 SHARDS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224160000_side_eval_shards.sql"
 CASCADE_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224230000_side_cascade_stages.sql"
+STAGE_REVIEW_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224234000_side_answers_stage_review.sql"
 # Every side tournament migration, in the order dbmate applies them.
 SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20261224*_side_*.sql"))
 TABLES = ("side_submissions", "side_pool", "side_evals", "side_benchmarks")
@@ -64,8 +65,8 @@ def test_the_shards_migration_adds_and_drops_its_table_and_columns():
         assert f"DROP COLUMN IF EXISTS {column}" in down
 
 
-def test_the_cascade_migration_is_the_last_side_migration_and_a_full_pair():
-    assert SIDE_MIGRATIONS[-1] == CASCADE_MIGRATION
+def test_the_cascade_migration_is_a_full_pair_after_the_single_stage_ones():
+    assert SIDE_MIGRATIONS.index(CASCADE_MIGRATION) > SIDE_MIGRATIONS.index(SHARDS_MIGRATION)
     up, down = CASCADE_MIGRATION.read_text().split("-- migrate:down")
     assert up.startswith("-- migrate:up")
     for table in ("side_submission_answers", "side_round_results"):
@@ -134,6 +135,16 @@ async def test_unknown_stages_are_refused_before_the_database():
 # Round trip on a throwaway local Postgres (skipped when its binaries are missing).
 import shutil  # noqa: E402
 from uuid import uuid4  # noqa: E402
+
+
+def test_the_stage_review_migration_is_a_full_pair_after_the_cascade_one():
+    assert SIDE_MIGRATIONS.index(STAGE_REVIEW_MIGRATION) > SIDE_MIGRATIONS.index(CASCADE_MIGRATION)
+    up, down = STAGE_REVIEW_MIGRATION.read_text().split("-- migrate:down")
+    for column in ("commit_hash", "code_review", "code_review_reason", "code_review_commit"):
+        assert f"ADD COLUMN IF NOT EXISTS {column} TEXT" in up
+        assert f"DROP COLUMN IF EXISTS {column};" in down
+    assert "update_side_answers_code_review" in dir(side_tournament)
+
 
 import asyncpg  # noqa: E402
 import pytest  # noqa: E402
@@ -372,3 +383,18 @@ async def test_the_cascade_migration_down_keeps_the_single_stage_data(connection
 
     await connection.execute(_section("up", CASCADE_MIGRATION))  # up again over the kept data
     assert [(r["question_id"], r["stage"]) for r in await side_tournament.get_side_pool("side_1", db)] == [("q1", "maths")]
+
+
+async def test_stage_commits_and_their_reviews_round_trip(connection: asyncpg.Connection):
+    db = _Db(connection)
+    answers = {"if": {"answers_sha256": "a" * 64}, "code": {"answers_sha256": "c" * 64, "commit_hash": "f" * 40}}
+    assert await side_tournament.insert_side_submission("side_1", "hk", "repo", "e" * 40, None, db, stage_answers=answers)
+    rows = {r["stage"]: r for r in await side_tournament.get_side_submission_answers("side_1", db)}
+    assert rows["if"]["commit_hash"] is None and rows["code"]["commit_hash"] == "f" * 40
+    assert rows["code"]["code_review"] is None
+
+    await side_tournament.update_side_answers_code_review("side_1", "hk", "code", "pending", "bank", "f" * 40, db)
+    (code,) = await side_tournament.get_side_submission_answers("side_1", db, stage="code")
+    assert (code["code_review"], code["code_review_reason"], code["code_review_commit"]) == ("pending", "bank", "f" * 40)
+    with pytest.raises(RuntimeError):
+        await side_tournament.update_side_answers_code_review("side_1", "hk", "maths", "clean", None, "e" * 40, db)

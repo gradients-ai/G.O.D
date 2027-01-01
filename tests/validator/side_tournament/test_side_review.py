@@ -86,7 +86,24 @@ def store(monkeypatch):
     async def participants(tournament_id, psql_db):
         return [TournamentParticipant(tournament_id=tournament_id, hotkey="ok", github_token="ghp_secret")]
 
+    db.stage_rows = []
+    db.stage_writes = []
+
+    async def get_answers(tournament_id, psql_db, stage=None, hotkey=None):
+        return [
+            dict(row)
+            for row in db.stage_rows
+            if (stage is None or row["stage"] == stage) and (hotkey is None or row["hotkey"] == hotkey)
+        ]
+
+    async def update_stage(tournament_id, hotkey, stage, status, reason, commit, psql_db):
+        db.stage_writes.append((hotkey, stage, status, commit))
+        row = next(r for r in db.stage_rows if r["hotkey"] == hotkey and r["stage"] == stage)
+        row.update(code_review=status, code_review_reason=reason, code_review_commit=commit)
+
     monkeypatch.setattr(review, "get_side_submissions", get)
+    monkeypatch.setattr(review, "get_side_submission_answers", get_answers)
+    monkeypatch.setattr(review, "update_side_answers_code_review", update_stage)
     monkeypatch.setattr(review, "get_tournament_participants", participants)
     monkeypatch.setattr(review, "update_side_submission_code_review", update)
     monkeypatch.setattr(review, "send_to_discord", send)
@@ -162,7 +179,12 @@ def test_the_side_prompt_is_not_a_round_2_prompt_and_the_main_one_is_unchanged()
         main = cr._user_prompt_template(CONFIG, tournament_type.value)
         assert main is CONFIG["user_prompt_template"]
         assert main.startswith("Review ./challenger for a {tournament_type} round-2 entrant.\n")
-    assert side.replace("entrant (reviewed before round 1)", "round-2 entrant") == CONFIG["user_prompt_template"]
+    stage_line = "Stage: {side_stage}. The job's answers file at ANSWERS_PATH is {side_answers_file}.\n"
+    assert stage_line in side
+    assert (
+        side.replace(stage_line, "").replace("entrant (reviewed before round 1)", "round-2 entrant")
+        == (CONFIG["user_prompt_template"])
+    )
 
 
 async def test_the_miners_github_token_reaches_the_reviewer(store):
@@ -190,3 +212,169 @@ async def test_an_unreadable_repo_is_held_with_a_clear_reason(store, token, deta
     result = await review.review_side_submissions("t1", None, reviewer=reviewer)
 
     assert result.held["bad"].startswith("Private repo, no read access")
+
+
+# --- Cascade: one review per stage commit ----------------------------------------------------------------------------
+
+A, B = "a" * 40, "b" * 40
+
+
+def _stage_rows(db, hotkey, commits):
+    """side_submission_answers rows of one miner: stage -> its own commit (None: the entry's)."""
+    for stage, commit in commits.items():
+        db.stage_rows.append({"hotkey": hotkey, "stage": stage, "commit_hash": commit, "code_review": None})
+
+
+def _cascade(store, hotkeys=("ok",)):
+    for hotkey in list(store.rows):
+        if hotkey not in hotkeys:
+            del store.rows[hotkey]
+
+
+def _stage_reviewer(calls, verdicts=None):
+    async def reviewer(participant, tournament_type, side_stage=None):
+        calls.append((participant.hotkey, participant.training_commit_hash, side_stage))
+        return (verdicts or {}).get(
+            participant.training_commit_hash, IntegrityVerdict(flagged=False, needs_review=False, confidence=0.9, reason="fine")
+        )
+
+    return reviewer
+
+
+async def test_a_commit_already_reviewed_is_not_reviewed_again_for_a_stage(store):
+    _cascade(store)
+    store.rows["ok"].update(code_review="clean", code_review_reason="fine")  # the entry's commit A, reviewed
+    _stage_rows(store, "ok", {"if": None, "maths": A, "code": None})
+    calls = []
+
+    results = await review.review_side_stages("t1", object(), "http://discord", _stage_reviewer(calls))
+
+    assert calls == [] and store.sent == []
+    assert {stage: result.allowed for stage, result in results.items()} == {"if": ["ok"], "maths": ["ok"], "code": ["ok"]}
+    assert sorted(store.stage_writes) == [("ok", s, "clean", A) for s in ("code", "if", "maths")]
+    assert all(review.stage_review_passed(store.rows["ok"], row) for row in store.stage_rows)
+
+
+async def test_a_new_stage_commit_is_reviewed_once_and_named(store):
+    _cascade(store)
+    store.rows["ok"].update(code_review="clean")
+    _stage_rows(store, "ok", {"if": None, "maths": B, "code": B})
+    calls = []
+    flagged = IntegrityVerdict(flagged=True, needs_review=False, confidence=0.9, reason="reads the other stage's file")
+
+    results = await review.review_side_stages("t1", object(), "http://discord", _stage_reviewer(calls, {B: flagged}))
+
+    # B is reviewed once (for maths, the first stage using it); code takes that verdict
+    assert calls == [("ok", B, "maths")]
+    assert results["if"].allowed == ["ok"]
+    assert "reads the other stage" in results["maths"].held["ok"]
+    assert results["code"].held["ok"].startswith("same commit as the maths stage")
+    assert len(store.sent) == 1
+    assert "round 2 (maths stage" in store.sent[0] and "--side --round 2 agree t1 ok" in store.sent[0]
+    maths = next(r for r in store.stage_rows if r["stage"] == "maths")
+    assert not review.stage_review_passed(store.rows["ok"], maths)
+
+    # run again: nothing is reviewed again, nobody is told again
+    again = await review.review_side_stages("t1", object(), "http://discord", _stage_reviewer(calls, {B: flagged}))
+    assert calls == [("ok", B, "maths")] and len(store.sent) == 1 and "ok" in again["code"].held
+
+
+async def test_the_final_stage_commit_notification_names_the_final(store):
+    _cascade(store)
+    store.rows["ok"].update(code_review="clean")
+    _stage_rows(store, "ok", {"code": B})
+    unsure = IntegrityVerdict(flagged=False, needs_review=True, confidence=0.4, reason="opaque")
+
+    await review.review_side_stage("t1", "code", object(), "http://discord", _stage_reviewer([], {B: unsure}))
+
+    assert "the final (round 4)" in store.sent[0] and "--round 4" in store.sent[0] and "code stage commit" in store.sent[0]
+
+
+async def test_a_stage_commit_changed_after_review_is_reviewed_again(store):
+    _cascade(store)
+    store.rows["ok"].update(code_review="clean")
+    _stage_rows(store, "ok", {"code": None})
+    store.stage_rows[0].update(code_review="clean", code_review_commit=A)
+    store.stage_rows[0]["commit_hash"] = B  # the stage now trains from another commit
+    calls = []
+
+    assert not review.stage_review_passed(store.rows["ok"], store.stage_rows[0])
+    await review.review_side_stage("t1", "code", object(), None, _stage_reviewer(calls))
+
+    assert calls == [("ok", B, "code")] and review.stage_review_passed(store.rows["ok"], store.stage_rows[0])
+
+
+async def test_the_entry_review_reuses_a_stage_review_of_its_commit(store):
+    _cascade(store)
+    _stage_rows(store, "ok", {"if": None})
+    await review.review_side_stage("t1", "if", object(), None, _stage_reviewer(calls := []))
+    assert calls == [("ok", A, "if")]
+
+    result = await review.review_side_submissions("t1", object(), None, _reviewer(entry_calls := []))
+
+    assert entry_calls == [] and result.allowed == ["ok"]
+    assert store.rows["ok"]["code_review"] == "clean" and "same commit as the if stage" in store.rows["ok"]["code_review_reason"]
+
+
+async def test_a_copy_check_hold_on_the_entry_is_not_a_review_of_the_commit(store):
+    _cascade(store)
+    store.rows["ok"].update(code_review="needs_review", code_review_reason="maths: copy check: 60% near-copies of x")
+    _stage_rows(store, "ok", {"if": None})
+    calls = []
+
+    result = await review.review_side_stage("t1", "if", object(), None, _stage_reviewer(calls))
+
+    assert calls == [] and result.allowed == ["ok"]  # the commit's review was clean: the hold only replaces clean
+    assert not review.stage_review_passed(store.rows["ok"], store.stage_rows[0])  # but the entry is still held
+
+
+async def test_rejected_entries_and_stage_files_are_not_reviewed(store):
+    _cascade(store, ("ok", "bad"))
+    store.rows["bad"].update(rejected_at="2027-01-01")
+    _stage_rows(store, "ok", {"if": B})
+    _stage_rows(store, "bad", {"if": B})
+    store.stage_rows[0]["rejected_at"] = "2027-01-01"
+    calls = []
+
+    result = await review.review_side_stage("t1", "if", object(), None, _stage_reviewer(calls))
+
+    assert calls == [] and result == review.SideReviewResult()
+
+
+def test_the_side_prompt_names_the_stage_and_its_answers_file():
+    side = cr._user_prompt_template(CONFIG, TournamentType.AFFINE_ANSWERS.value)
+    for stage, where, kind in (
+        ("if", "round 1", "IF responses"),
+        ("maths", "round 2", "maths answers"),
+        ("code", "the final", "code solutions"),
+    ):
+        text = side.format(tournament_type="affine_answers", requested_datasets="none", **cr.side_stage_prompt_values(stage))
+        assert f"Stage: {stage} ({where}; SIDE_STAGE={stage})" in text
+        assert f"the {stage} stage's answers file ({kind}), not any other stage's" in text
+    legacy = side.format(tournament_type="affine_answers", requested_datasets="none", **cr.side_stage_prompt_values(None))
+    assert "single-stage" in legacy
+    assert "SIDE_STAGE" in CONFIG["side_rules"] and "round 1 IF, round 2 maths, the final code" in CONFIG["side_rules"]
+    # the main tournaments' prompt ignores the stage fields
+    main = cr._user_prompt_template(CONFIG, TournamentType.TEXT.value)
+    assert main.format(tournament_type="text", requested_datasets="none", **cr.side_stage_prompt_values("if")) == main.format(
+        tournament_type="text", requested_datasets="none"
+    )
+
+
+async def test_run_claude_puts_the_stage_in_the_prompt(monkeypatch):
+    seen = {}
+
+    class Options:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    async def fake_review_query(query, result_message, prompt, options, **kwargs):
+        seen["prompt"] = prompt
+        return json.dumps({"verdict": "clean", "confidence": 0.9, "reason": "ok"})
+
+    monkeypatch.setattr(cr, "_import_claude_sdk", lambda: (Options, object, object))
+    monkeypatch.setattr(cr, "run_review_query", fake_review_query)
+    monkeypatch.setattr(cr, "agent_env", lambda: {})
+    monkeypatch.setattr(cr, "confine_to_cwd_hooks", lambda cwd: {})
+    await cr._run_claude(cr.Path("."), TournamentType.AFFINE_ANSWERS.value, [], side_stage="code")
+    assert "Stage: code (the final; SIDE_STAGE=code)" in seen["prompt"]

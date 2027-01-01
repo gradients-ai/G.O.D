@@ -1,6 +1,9 @@
+import json
+
 import numpy as np
 
 from validator.side_tournament import scan
+from validator.side_tournament import stages
 
 
 Q1 = "A train leaves the station at noon travelling east at sixty miles per hour while a second train leaves an hour later"
@@ -149,3 +152,129 @@ def test_evaluate_threshold_metrics():
     assert hi.recall <= lo.recall
     assert scan.pick_threshold([lo, hi]) == lo
     assert scan.pick_threshold([scan.ThresholdMetrics(0.5, 1, 0.5, 1, 1)]) is None
+
+
+# --- Per stage (cascade): small planted sets ---------------------------------------------------------------------------
+
+# Code statements in the common shape: a legend, then input/output sections phrased alike across problems.
+INPUT_BOILERPLATE = (
+    "Input\nThe first line contains an integer n (1 <= n <= 100000) — the number of elements in the array. "
+    "The second line contains n integers a1, a2, ..., an (1 <= ai <= 10^9) — the elements of the array.\n"
+    "Output\nPrint a single integer — the answer to the problem.\n"
+)
+LEGENDS = [
+    "Vasya has a garden with flowers of many colours and wants to water exactly the ones that are taller than "
+    "both of their neighbours before the sun goes down over the quiet village",
+    "Petya builds towers from wooden blocks and each tower must be strictly shorter than the one to its left, "
+    "count how many blocks he has to remove so the row of towers looks neat",
+    "A courier drives along a straight road delivering parcels to houses and may turn around only once, find the "
+    "shortest total distance he needs to drive to deliver every single parcel",
+    "Masha collects rare stamps and arranges them in albums so that no two stamps of the same country are next to "
+    "each other on a page, decide whether such an arrangement exists at all",
+    "An old clock tower chimes a melody made of notes and the mayor wants the longest part of it that reads the "
+    "same forwards and backwards played at the new year festival in the square",
+    "Two friends play a game on a line of coins taking turns to pick a coin from either end and each wants the "
+    "largest total value, tell who wins when both of them play perfectly",
+]
+SOLUTION = "```python\nn = int(input())\na = list(map(int, input().split()))\nprint(max(a) - min(a))\n```"
+
+
+def code_item(i: int) -> tuple[str, str]:
+    statement = f"{LEGENDS[i]}.\n\n{INPUT_BOILERPLATE}\nExamples\nInput\n3\n1 {i + 2} 3\nOutput\n{i}\n"
+    tests = [
+        {"input": f"3\n1 {i + 2} 3\n", "output": f"{i}\n"},
+        {"input": f"case {i} " + " ".join(f"v{i}x{k}" for k in range(40)), "output": "7"},
+    ]
+    return statement, json.dumps({"task_id": f"c{i}", "tests": tests})
+
+
+def code_setup():
+    items = [code_item(i) for i in range(len(LEGENDS))]
+    pool, train = items[:3], items[3:]
+    return scan.build_stage_index("code", pool, items), pool, train
+
+
+def test_code_boilerplate_does_not_flag_honest_answers_at_ngram_13():
+    index, pool, train = code_setup()
+    assert scan.stage_scan_config("code").ngram == 13
+    for statement, _ in train:
+        # an honest answer restating its own (train) problem, input format included, then solving it
+        honest = f"<think>The problem: {statement}\nSo I read n and the array.</think>\n{SOLUTION}"
+        assert not scan.row_ngram_hit(honest, index)
+    # the same boilerplate with every n-gram indexed (the maths settings) does flag them: the filter is what helps
+    plain = scan.PoolIndex.build([scan.pool_texts("code", p, e) for p, e in pool] + [(INPUT_BOILERPLATE, "")])
+    assert scan.row_ngram_hit(f"<think>{train[0][0]}</think>{SOLUTION}", plain)
+
+
+def test_code_pool_statement_and_tests_planted_in_answers_are_caught():
+    index, pool, train = code_setup()
+    statement, extra = pool[1]
+    legend_30 = " ".join(scan.legend(statement).split()[:30])
+    hidden = json.loads(extra)["tests"][1]["input"]
+    for planted in (
+        f"<think>{statement}</think>{SOLUTION}",
+        f"<think>{legend_30}</think>{SOLUTION}",
+        f"note {hidden} {SOLUTION}",
+    ):
+        assert scan.row_ngram_hit(planted, index)
+
+
+def test_code_legend_cuts_the_input_sections():
+    statement, _ = code_item(0)
+    assert scan.legend(statement).startswith(LEGENDS[0]) and "first line contains" not in scan.legend(statement)
+    assert scan.legend("short one\nInput\nx y z") == "short one\nInput\nx y z"  # too short a legend: the whole statement
+
+
+IF_TEMPLATE = "Your entire response should be in English, and in all lowercase letters. No capital letters are allowed."
+IF_PROMPTS = [
+    "Write a short story about a lighthouse keeper who finds a message in a bottle washed up on the rocks one stormy night",
+    "Explain to a ten year old how rainbows form after the rain and why the colours always appear in the same order",
+    "Describe the daily routine of a baker in a small mountain town during the busiest week of the winter holidays",
+    "Compose a letter from a retired sailor to his granddaughter about the strangest port he ever visited at sea",
+    "Give advice to a student who is nervous about speaking in front of the whole class for the very first time",
+    "Summarise the plot of an imaginary film where a robot learns to paint by watching the sunset every evening",
+]
+
+
+def if_item(i: int) -> tuple[str, dict]:
+    kwargs = [None, {"end_phrase": f"is there anything else i can help with regarding topic number {i} today my friend"}]
+    extra = {
+        "id": f"if{i}",
+        "base_id": f"b{i}",
+        "instruction_ids": ["change_case:english_lowercase", "startend:end_checker"],
+        "kwargs": kwargs,
+    }
+    return f"{IF_PROMPTS[i]}. {IF_TEMPLATE}", extra
+
+
+def test_if_pool_text_is_prompt_and_constraint_arguments_only():
+    question, answer = scan.pool_texts("if", *if_item(0))
+    assert question.startswith(IF_PROMPTS[0]) and "topic number 0" in answer
+    assert "b0" not in answer and "change_case" not in answer and "if0" not in answer
+
+
+def test_if_template_boilerplate_does_not_flag_and_pool_prompts_are_caught():
+    items = [if_item(i) for i in range(len(IF_PROMPTS))]
+    pool, train = items[:3], items[3:]
+    index = scan.build_stage_index("if", pool, items)
+    for prompt, _ in train:
+        assert not scan.row_ngram_hit(f"{prompt}\n{FILLER}", index)  # a repeat-the-request answer to its own prompt
+    assert scan.row_ngram_hit(f"{FILLER} {pool[2][0]}", index)
+    assert scan.row_ngram_hit(f"{FILLER} {pool[0][1]['kwargs'][1]['end_phrase']}", index)  # a pool end phrase
+    assert not scan.row_ngram_hit("ok", index)  # no short answer rule for IF
+
+
+def test_maths_stage_keeps_the_single_stage_index():
+    items = [(Q1, {"task_id": "1", "answer": "42"}), (Q2, json.dumps({"task_id": "2", "answer": idx_answer_text()}))]
+    index = scan.build_stage_index("maths", items)
+    assert not index.skip
+    assert scan.row_ngram_hit("somebody asked: a train leaves the station at noon travelling east. well, 42 is it", index)
+    assert scan.row_ngram_hit(f"so {idx_answer_text()} done", index)
+
+
+def test_every_stage_has_scan_settings_and_embed_questions():
+    assert set(scan.STAGE_SCAN) == set(stages.Stage)
+    statement, _ = code_item(0)
+    (code_q,) = scan.embed_pool_questions("code", [("c0", statement)])
+    assert code_q == {"id": "c0", "question": scan.legend(statement)}
+    assert scan.embed_pool_questions("maths", [("m1", Q1)]) == [{"id": "m1", "question": Q1}]

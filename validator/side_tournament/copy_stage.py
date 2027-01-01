@@ -11,6 +11,10 @@ unreviewed). After it, the hold only replaces a passing review ('clean'); a mine
 and the copy result is recorded in copy_check next to it. Only the later commit is held in a pair, both on a tie.
 
 The "ran" marker is copy_checked_at on the checked submissions, written in the same transaction as the holds.
+
+Cascade (build plan C10): run_stage_copy_check checks one stage's answers files (side_submission_answers rows) with that
+stage's constants, before round 1; the marker and the result are on the stage rows (record_side_answers_copy_check), a
+hold is on the entry, its reason names the stage. The rollout comparison runs for maths only.
 """
 
 from collections.abc import Awaitable
@@ -20,11 +24,13 @@ from datetime import datetime
 
 from core.logging import get_logger
 from validator.db.database import PSQLDB
+from validator.db.sql.side_tournament import record_side_answers_copy_check
 from validator.db.sql.side_tournament import record_side_copy_check
 from validator.side_tournament import clean
 from validator.side_tournament import copy_check
 from validator.side_tournament import reveal
 from validator.side_tournament import review
+from validator.side_tournament import stages
 
 
 logger = get_logger(__name__)
@@ -36,12 +42,12 @@ def already_run(live: list[dict]) -> bool:
     return any(s.get("copy_checked_at") for s in live)
 
 
-def _compact(rows: list[dict]) -> list[dict]:
+def _compact(rows: list[dict], min_words: int = copy_check.MIN_WORDS) -> list[dict]:
     """Only what copy_check reads: id and completion, and only completions long enough to be compared."""
     return [
         {"id": row["id"], "completion": row["completion"]}
         for row in rows
-        if len(copy_check.normalise(row.get("completion") or "")) >= copy_check.MIN_WORDS
+        if len(copy_check.normalise(row.get("completion") or "")) >= min_words
     ]
 
 
@@ -135,4 +141,88 @@ async def run_copy_check(
                 "the status is kept, the flag is in copy_check"
             )
     logger.info(f"Side tournament {tournament_id}: copy check done, {len(pairs)} pair flags, {len(holds)} flagged miners")
+    return applied
+
+
+LoadAnswers = Callable[[str], Awaitable[list[dict]]]  # hotkey -> that miner's cleaned answers of the stage
+
+
+async def run_stage_copy_check(
+    tournament_id: str,
+    stage: stages.Stage | str,
+    entries: list[dict],
+    stage_rows: list[dict],
+    db: PSQLDB,
+    load_answers: LoadAnswers,
+    load_rollout_chunks: Callable[[set[str]], Awaitable[Iterator[dict[str, list[str]]]]] | None = None,
+    question_texts: dict[str, str] | None = None,
+    discord_url: str | None = None,
+) -> dict[str, str] | None:
+    """One stage's copy check (cascade), before round 1. entries: the live side_submissions rows; stage_rows: the
+    stage's side_submission_answers rows. Checks the miners whose entry is not excluded and whose stage file is cleaned
+    and scanned and not rejected; stores the result on the stage rows and holds the flagged entries (only where the
+    review passed them). Returns the holds placed (hotkey -> reason), None when the stage's check already ran or there is
+    nobody to check. question_texts (question id -> text) keeps honest restatements of a question from matching.
+    load_rollout_chunks is read for maths only. Raises when answers or rollouts cannot be read (retried next cycle)."""
+    stage = stages.as_stage(stage)
+    cfg = copy_check.stage_copy_config(stage)
+    if any(row.get("copy_checked_at") for row in stage_rows):
+        return None
+    status = {e["hotkey"]: e.get("code_review") for e in entries if not e.get("rejected_at")}
+    committed_at = {e["hotkey"]: e["committed_at"] for e in entries if e.get("committed_at")}
+    checked = [
+        row["hotkey"]
+        for row in stage_rows
+        if row["hotkey"] in status
+        and status[row["hotkey"]] not in review.EXCLUDED
+        and row.get("scanned_at")
+        and not row.get("rejected_at")
+    ]
+    if not checked:
+        return None
+    answers: dict[str, list[dict]] = {}
+    for hotkey in checked:
+        rows = await load_answers(hotkey)
+        answers[hotkey] = _compact(rows, cfg.min_words)
+        del rows
+    for row in stage_rows:  # a stage file's own commit time, when it has one, orders the pair
+        if row["hotkey"] in answers and row.get("committed_at"):
+            committed_at[row["hotkey"]] = row["committed_at"]
+
+    pairs = copy_check.find_copy_pairs(answers, committed_at, stage=stage, question_texts=question_texts)
+    rollouts: list[copy_check.RolloutFlag] = []
+    if cfg.rollout_check and load_rollout_chunks is not None:
+        rollouts = _check_rollouts(answers, await load_rollout_chunks({str(r["id"]) for rows in answers.values() for r in rows}))
+    holds = _holds(pairs, rollouts)
+    results = {
+        hotkey: {
+            "stage": stage.value,
+            "pairs": [p.model_dump() for p in pairs if hotkey in (p.earlier, p.later)],
+            "rollouts": next((r.model_dump() for r in rollouts if r.hotkey == hotkey), None),
+            "held": holds.get(hotkey),
+        }
+        for hotkey in answers
+    }
+    await record_side_answers_copy_check(tournament_id, stage.value, results, holds, db)
+
+    applied = {h: r for h, r in holds.items() if status.get(h) == "clean"}
+    round_number = stages.spec(stage).round_number
+    for hotkey, reason in holds.items():
+        if hotkey in applied:
+            logger.warning(f"Side tournament {tournament_id}: {hotkey} is held by the {stage.value} copy check: {reason}")
+            await review._notify(
+                tournament_id,
+                hotkey,
+                "needs_review",
+                f"{stage.value}: {reason}",
+                discord_url,
+                f"Side tournament copy check ({stage.value} answers)",
+                round_number=round_number,
+            )
+        else:
+            logger.warning(
+                f"Side tournament {tournament_id}: the {stage.value} copy check flagged {hotkey} ({reason}) but its review "
+                f"is {status.get(hotkey)}; the status is kept, the flag is in copy_check"
+            )
+    logger.info(f"Side tournament {tournament_id}: {stage.value} copy check done, {len(pairs)} pair flags, {len(holds)} held")
     return applied

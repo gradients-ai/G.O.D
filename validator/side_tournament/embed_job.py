@@ -22,13 +22,18 @@ from core.constants.credentials import BUCKET_NAME
 from core.logging import get_logger
 from validator.db.database import PSQLDB
 from validator.evaluation import constants as vcst
+from validator.side_tournament import stages
 from validator.side_tournament.scan import EMBED_THRESHOLD
+from validator.side_tournament.scan import stage_scan_config
 
 
 logger = get_logger(__name__)
 
 SCAN_ROUND_NUMBER = 0  # the scan's ledger rows live in round 0, which no real round uses
-SCAN_SHARD = 0
+SCAN_SHARD = 0  # the single-stage scan (stage None) and the maths stage
+# One ledger row per (entrant, stage): every stage's file is scanned before round 1, so one shared row would let a stage's
+# scan re-attach to, or overwrite, another stage's pod and result.
+SCAN_SHARDS: dict[stages.Stage, int] = {stages.Stage.MATHS: SCAN_SHARD, stages.Stage.IF: 1, stages.Stage.CODE: 2}
 
 Launch = Callable[..., Awaitable[dict]]
 Upload = Callable[[str, object], Awaitable[str]]
@@ -36,6 +41,12 @@ Upload = Callable[[str, object], Awaitable[str]]
 
 class EmbedJobError(RuntimeError):
     """The scan pod did not give a usable result. Mapped to EmbeddingScanUnavailable by the driver."""
+
+
+def scan_ledger_key(tournament_id: str, hotkey: str, stage: stages.Stage | str | None = None) -> tuple[str, int, str, int]:
+    """The side_eval_shards key of a miner's embedding scan of one stage's answers: (tid, 0, hotkey, the stage's shard)."""
+    shard = SCAN_SHARD if stage is None else SCAN_SHARDS[stages.as_stage(stage)]
+    return (tournament_id, SCAN_ROUND_NUMBER, hotkey, shard)
 
 
 def _digest(model: str, threshold: float, pool_questions: list[dict], rows: list[dict]) -> str:
@@ -84,16 +95,22 @@ async def run_embedding_scan(
     launch: Launch | None = None,
     upload: Upload = upload_json,
     model: str | None = None,
-    threshold: float = EMBED_THRESHOLD,
+    threshold: float | None = None,
+    stage: stages.Stage | str | None = None,
 ) -> list[str]:
-    """Ids of rows that embed near a pool question, from one scan pod. Raises EmbedJobError (retry later, never a verdict)."""
+    """Ids of rows that embed near a pool question, from one scan pod. Raises EmbedJobError (retry later, never a verdict).
+
+    stage: the cascade stage whose answers these are (its own ledger row, scan_ledger_key, and its threshold,
+    scan.STAGE_SCAN); None is the single-stage scan. threshold overrides the stage's."""
     if launch is None:
         from validator.evaluation.docker_evaluation import run_embedding_scan_basilica as launch
     if model is None:
         from ops.tools.side_tournament.scan_embed import EMBED_MODEL_NAME as model
+    if threshold is None:
+        threshold = EMBED_THRESHOLD if stage is None else stage_scan_config(stage).embed_threshold
     if not rows:
         return []
-    key = (tournament_id, SCAN_ROUND_NUMBER, hotkey, SCAN_SHARD)
+    key = scan_ledger_key(tournament_id, hotkey, stage)
     gpus = vcst.SIDE_EMBED_SCAN_GPU_COUNT
     set_hash = _digest(model, threshold, pool_questions, rows)
     row = await side_sql.get_side_eval_shard(*key, psql_db)
@@ -112,7 +129,8 @@ async def run_embedding_scan(
         raise EmbedJobError("no eval GPU capacity now")
 
     try:
-        name = f"{tournament_id}/{set_hash[:16]}"
+        suffix = "" if stage is None else f"-{stages.as_stage(stage).value}"
+        name = f"{tournament_id}{suffix}/{set_hash[:16]}"
         job = {
             "pool_url": await upload(f"{name}_pool", pool_questions),
             "answers": {hotkey: await upload(f"{name}_answers", rows)},
@@ -123,7 +141,7 @@ async def run_embedding_scan(
         async def persist(_label: str, deployment: str) -> None:
             await side_sql.set_side_eval_shard_deployment(*key, deployment, psql_db)
 
-        result = await launch(json.dumps(job), f"side-embed-scan-{tournament_id[:8]}", deployment_id, persist)
+        result = await launch(json.dumps(job), f"side-embed-scan-{tournament_id[:8]}{suffix}", deployment_id, persist)
         flagged = flagged_ids_from_result(result, hotkey, rows)
     except Exception as e:
         await side_sql.release_side_eval_shard(*key, psql_db)  # the next cycle starts afresh

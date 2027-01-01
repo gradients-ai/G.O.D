@@ -7,15 +7,25 @@ pair's similarity is the id's similarity. Identical signatures of one miner and 
 
 Rows are not compared all against all. MinHash LSH banding picks candidate row pairs (same id, different miners) and only those
 are verified with the full signature, so time and memory stay roughly linear in the number of rows; see find_copy_pairs.
+
+Cascade stages (build plan C10): every stage's answers file is checked on its own, before round 1, with the stage's
+constants (STAGE_COPY, stage_copy_config) and, where the caller gives them, the stage's question texts: shingles of a row's
+own question are not counted, so honest answers that restate their question (an IF "repeat the request" constraint, a
+code answer that restates the problem's input format) do not look alike. The rollout check runs for maths only: only
+Affine has public rollouts.
 """
 
 import hashlib
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import combinations
 
 import numpy as np
 from pydantic import BaseModel
+
+from validator.side_tournament import stages
 
 
 SHINGLE_WORDS = 8
@@ -37,6 +47,31 @@ _MASK = (1 << 64) - 1
 _NON_WORD = re.compile(r"[^\w\s]|_", re.UNICODE)
 
 
+@dataclass(frozen=True)
+class StageCopyConfig:
+    min_words: int  # shorter completions are skipped
+    similarity_threshold: float
+    pair_share_threshold: float
+    min_shared_ids: int
+    rollout_check: bool  # compare with public rollouts (only Affine, the maths stage, has them)
+
+
+# Per-stage constants. NOT tuned on real answers yet: defaults checked only on the planted sets of
+# tests/validator/side_tournament/test_copy_check.py. maths keeps the single-stage values. if: IF responses are often short
+# ("answer in fewer than 40 words"), so shorter ones are compared. code: easy problems have one natural solution, so two
+# honest miners' solutions are often near-identical; only closer copies count and a larger share of ids must be copies.
+STAGE_COPY: dict[stages.Stage, StageCopyConfig] = {
+    stages.Stage.MATHS: StageCopyConfig(MIN_WORDS, SIMILARITY_THRESHOLD, PAIR_SHARE_THRESHOLD, MIN_SHARED_IDS, True),
+    stages.Stage.IF: StageCopyConfig(12, SIMILARITY_THRESHOLD, PAIR_SHARE_THRESHOLD, MIN_SHARED_IDS, False),
+    stages.Stage.CODE: StageCopyConfig(30, 0.9, 0.5, MIN_SHARED_IDS, False),
+}
+LEGACY_COPY = STAGE_COPY[stages.Stage.MATHS]  # the single-stage check (stage None)
+
+
+def stage_copy_config(stage: stages.Stage | str | None) -> StageCopyConfig:
+    return LEGACY_COPY if stage is None else STAGE_COPY[stages.as_stage(stage)]
+
+
 def _coefficients() -> tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(_SEED)
     a = rng.integers(1, 2**63, size=SIGNATURE_SIZE, dtype=np.uint64) | np.uint64(1)
@@ -51,17 +86,26 @@ def normalise(text: str) -> list[str]:
     return _NON_WORD.sub(" ", text.lower()).split()
 
 
-def signature(text: str) -> np.ndarray | None:
-    """MinHash signature of the text's word 8-grams, or None when the text has fewer than MIN_WORDS words."""
-    words = normalise(text)
-    if len(words) < MIN_WORDS:
-        return None
+def _shingle_hashes(words: list[str]) -> set[int]:
     grams = {" ".join(words[i : i + SHINGLE_WORDS]) for i in range(len(words) - SHINGLE_WORDS + 1)}
-    hashes = np.fromiter(
-        (int.from_bytes(hashlib.blake2b(g.encode(), digest_size=8).digest(), "little") for g in grams),
-        dtype=np.uint64,
-        count=len(grams),
-    )
+    return {int.from_bytes(hashlib.blake2b(g.encode(), digest_size=8).digest(), "little") for g in grams}
+
+
+def question_shingles(text: str) -> frozenset[int]:
+    """The shingle hashes of a question's text: not counted in its answers' signatures (signature's skip)."""
+    return frozenset(_shingle_hashes(normalise(text)))
+
+
+def signature(text: str, min_words: int = MIN_WORDS, skip: frozenset[int] = frozenset()) -> np.ndarray | None:
+    """MinHash signature of the text's word 8-grams but those in skip (its question's), or None when the text has fewer
+    than min_words words or no shingle is left."""
+    words = normalise(text)
+    if len(words) < min_words:
+        return None
+    grams = _shingle_hashes(words) - skip if skip else _shingle_hashes(words)
+    if not grams:
+        return None
+    hashes = np.fromiter(grams, dtype=np.uint64, count=len(grams))
     with np.errstate(over="ignore"):  # uint64 arithmetic wraps mod 2**64 by design
         return (hashes[:, None] * _A[None, :] + _B[None, :]).min(axis=0)
 
@@ -88,8 +132,26 @@ class RolloutFlag(BaseModel):
     flagged: bool
 
 
-def _signatures(answers: dict[str, list[dict]]) -> tuple[list[str], list[str], np.ndarray, np.ndarray, np.ndarray]:
+class _QuestionSkip:
+    """Per question id, the shingles of its question text (computed once per id; empty without texts)."""
+
+    def __init__(self, question_texts: Mapping[str, str] | None):
+        self.texts = question_texts or {}
+        self.cache: dict[str, frozenset[int]] = {}
+
+    def __call__(self, qid: str) -> frozenset[int]:
+        if qid not in self.texts:
+            return frozenset()
+        if qid not in self.cache:
+            self.cache[qid] = question_shingles(self.texts[qid])
+        return self.cache[qid]
+
+
+def _signatures(
+    answers: dict[str, list[dict]], min_words: int = MIN_WORDS, question_texts: Mapping[str, str] | None = None
+) -> tuple[list[str], list[str], np.ndarray, np.ndarray, np.ndarray]:
     """Every distinct (miner, id, signature) row: (hotkeys, qids, sigs (N, SIGNATURE_SIZE), owner (N,), qid index (N,))."""
+    skip = _QuestionSkip(question_texts)
     hotkeys = sorted(answers)
     qid_index: dict[str, int] = {}
     sigs: list[np.ndarray] = []
@@ -98,10 +160,10 @@ def _signatures(answers: dict[str, list[dict]]) -> tuple[list[str], list[str], n
     for m, hotkey in enumerate(hotkeys):
         seen: set[tuple[str, bytes]] = set()
         for row in answers[hotkey]:
-            sig = signature(row.get("completion") or "")
+            qid = str(row["id"])
+            sig = signature(row.get("completion") or "", min_words, skip(qid))
             if sig is None:
                 continue
-            qid = str(row["id"])
             key = (qid, sig.tobytes())
             if key in seen:
                 continue
@@ -170,12 +232,21 @@ def _order(a: str, b: str, committed_at: dict[str, datetime]) -> tuple[str, str,
 def find_copy_pairs(
     answers: dict[str, list[dict]],
     committed_at: dict[str, datetime],
-    threshold: float = SIMILARITY_THRESHOLD,
-    share_threshold: float = PAIR_SHARE_THRESHOLD,
-    min_shared_ids: int = MIN_SHARED_IDS,
+    threshold: float | None = None,
+    share_threshold: float | None = None,
+    min_shared_ids: int | None = None,
+    stage: stages.Stage | str | None = None,
+    question_texts: Mapping[str, str] | None = None,
 ) -> list[PairFlag]:
-    """Flag miner pairs whose answers are near-copies on more than share_threshold of the ids both answered."""
-    hotkeys, qids, sigs, owner, qid_of = _signatures(answers)
+    """Flag miner pairs whose answers are near-copies on more than share_threshold of the ids both answered.
+
+    stage picks the constants (stage_copy_config; None: the single-stage ones); explicit values override them.
+    question_texts (question id -> its question text) removes each question's own shingles from its answers."""
+    cfg = stage_copy_config(stage)
+    threshold = cfg.similarity_threshold if threshold is None else threshold
+    share_threshold = cfg.pair_share_threshold if share_threshold is None else share_threshold
+    min_shared_ids = cfg.min_shared_ids if min_shared_ids is None else min_shared_ids
+    hotkeys, qids, sigs, owner, qid_of = _signatures(answers, cfg.min_words, question_texts)
     n = len(hotkeys)
     shared = np.zeros((n, n), dtype=np.int64)
     copies = np.zeros((n, n), dtype=np.int64)
@@ -243,8 +314,12 @@ def check_against_rollouts(
     rollouts: dict[str, list[str]],
     threshold: float = SIMILARITY_THRESHOLD,
     share_threshold: float = ROLLOUT_SHARE_THRESHOLD,
+    stage: stages.Stage | str | None = None,
 ) -> list[RolloutFlag]:
-    """Per miner, the share of its rows that near-copy any public rollout of the same id (best match over the rollouts)."""
+    """Per miner, the share of its rows that near-copy any public rollout of the same id (best match over the rollouts).
+    Maths (and the single-stage check) only: ValueError for a stage without public rollouts."""
+    if not stage_copy_config(stage).rollout_check:
+        raise ValueError(f"The {stages.as_stage(stage).value} stage has no public rollouts to compare with")
     ref_sigs: dict[str, np.ndarray] = {}
     for qid, texts in rollouts.items():
         sigs = [s for s in (signature(t) for t in texts) if s is not None]

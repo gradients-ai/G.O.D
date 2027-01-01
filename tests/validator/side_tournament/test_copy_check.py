@@ -3,6 +3,10 @@ import time
 from datetime import datetime
 from datetime import timedelta
 
+import pytest
+
+from validator.side_tournament import copy_check
+from validator.side_tournament import copy_stage
 from validator.side_tournament.copy_check import check_against_rollouts
 from validator.side_tournament.copy_check import find_copy_pairs
 
@@ -143,3 +147,129 @@ def test_scales_to_many_rows_and_a_flooding_miner():
     elapsed = time.perf_counter() - t
     assert [(f.earlier, f.later) for f in flags] == [("m0", "flood")]
     assert elapsed < 10, elapsed
+
+
+# --- Per stage (cascade): small planted sets -----------------------------------------------------------------------
+
+
+def test_every_stage_has_copy_constants_and_only_maths_checks_rollouts():
+    assert set(copy_check.STAGE_COPY) == set(copy_check.stages.Stage)
+    assert copy_check.stage_copy_config("maths") == copy_check.stage_copy_config(None)  # the single-stage values
+    assert [s.value for s, c in copy_check.STAGE_COPY.items() if c.rollout_check] == ["maths"]
+    for stage in ("if", "code"):
+        with pytest.raises(ValueError):
+            check_against_rollouts({"a": _answers(1)}, {"0": ["x"]}, stage=stage)
+
+
+def test_if_short_responses_copied_are_caught_and_honest_ones_are_not():
+    copied = _answers(1, n=100)
+    short = [{"id": r["id"], "completion": " ".join(r["completion"].split()[:14])} for r in copied]  # 14-word responses
+    other = [{"id": r["id"], "completion": " ".join(r["completion"].split()[:14])} for r in _answers(2, n=100)]
+    answers = {"a": short, "b": _tweak(short), "c": other}
+    assert find_copy_pairs(answers, {}) == []  # the single-stage check skips them (MIN_WORDS 20)
+    flags = find_copy_pairs(answers, {"a": T0}, stage="if")
+    assert [(f.earlier, f.later) for f in flags] == [("a", "b")]
+
+
+def test_if_repeat_the_request_answers_do_not_look_like_copies():
+    rng = random.Random(4)
+    prompts = {str(i): _text(rng, 60) for i in range(100)}
+    # every honest miner repeats the request first (an IF constraint), then answers in its own words
+    answers = {h: [{"id": q, "completion": f"{p} {_text(rng, 5)}"} for q, p in prompts.items()] for h in "abc"}
+    assert find_copy_pairs(answers, {}, stage="if", question_texts=prompts) == []
+    assert find_copy_pairs(answers, {}, stage="if") != []  # without the question's shingles removed they would
+
+
+def test_code_honest_solutions_of_easy_problems_are_not_a_copy_and_a_copier_is():
+    rng = random.Random(8)
+    n = 100
+    canonical = {str(i): "n = int(input()) " + _text(rng, 40) for i in range(n)}  # the one natural solution
+    honest = {}
+    for h, seed in (("a", 10), ("b", 11), ("c", 12)):
+        r = random.Random(seed)
+        # 40% of the problems are easy: every honest miner writes the same solution; the rest are their own
+        honest[h] = [{"id": q, "completion": canonical[q] if int(q) < 40 else _text(r, 60)} for q in canonical]
+    assert find_copy_pairs(honest, {}) != []  # the single-stage constants would flag honest code miners
+    assert find_copy_pairs(honest, {}, stage="code") == []
+    answers = {**honest, "copier": _tweak(honest["b"])}
+    flags = find_copy_pairs(answers, {"b": T0, "copier": T0 + timedelta(hours=2)}, stage="code")
+    assert [(f.earlier, f.later) for f in flags] == [("b", "copier")]
+
+
+class _StageStore:
+    def __init__(self, monkeypatch):
+        self.recorded = []
+        self.sent = []
+
+        async def record(tid, stage, results, holds, db):
+            self.recorded.append((stage, results, holds))
+
+        async def notify(*a, **k):
+            self.sent.append((a, k))
+
+        monkeypatch.setattr(copy_stage, "record_side_answers_copy_check", record)
+        monkeypatch.setattr(copy_stage.review, "_notify", notify)
+
+
+def _entries(*hotkeys, status="clean"):
+    return [{"hotkey": h, "code_review": status, "committed_at": T0 + timedelta(hours=i)} for i, h in enumerate(hotkeys)]
+
+
+def _rows(*hotkeys, **extra):
+    return [{"hotkey": h, "scanned_at": T0, **extra} for h in hotkeys]
+
+
+async def test_stage_copy_check_holds_the_later_copier_and_names_the_round(monkeypatch):
+    store = _StageStore(monkeypatch)
+    short = [{"id": r["id"], "completion": " ".join(r["completion"].split()[:14])} for r in _answers(1, n=100)]
+    files = {"a": short, "b": _tweak(short), "c": _answers(2, n=100)}
+
+    async def load(hotkey):
+        return files[hotkey]
+
+    async def rollouts(ids):
+        raise AssertionError("no rollouts outside maths")
+
+    holds = await copy_stage.run_stage_copy_check(
+        "t1", "if", _entries("a", "b", "c"), _rows("a", "b", "c"), object(), load, rollouts
+    )
+
+    assert list(holds) == ["b"] and "near-copies of a" in holds["b"]
+    ((stage, results, stored_holds),) = store.recorded
+    assert stage == "if" and set(results) == {"a", "b", "c"} and results["b"]["stage"] == "if"
+    assert stored_holds == holds
+    ((args, kwargs),) = store.sent
+    assert kwargs["round_number"] == 1 and args[3].startswith("if: copy check")
+
+
+async def test_stage_copy_check_runs_once_and_skips_unscanned_or_excluded(monkeypatch):
+    store = _StageStore(monkeypatch)
+    loaded = []
+
+    async def load(hotkey):
+        loaded.append(hotkey)
+        return _answers(1)
+
+    done = _rows("a", "b", copy_checked_at=T0)
+    assert await copy_stage.run_stage_copy_check("t1", "code", _entries("a", "b"), done, object(), load) is None
+    entries = _entries("a", "b") + [{"hotkey": "x", "code_review": "accepted"}]
+    rows = _rows("a", "x") + [{"hotkey": "b", "scanned_at": None}]
+    assert await copy_stage.run_stage_copy_check("t1", "code", entries, rows, object(), load) == {}
+    assert loaded == ["a"] and store.recorded[0][0] == "code"
+
+
+async def test_maths_stage_copy_check_compares_rollouts(monkeypatch):
+    store = _StageStore(monkeypatch)
+    rng = random.Random(9)
+    refs = {str(i): [_text(rng)] for i in range(100)}
+    files = {"a": [{"id": q, "completion": t[0]} for q, t in refs.items()], "b": _answers(2, n=100)}
+
+    async def load(hotkey):
+        return files[hotkey]
+
+    async def rollouts(ids):
+        return iter([refs])
+
+    holds = await copy_stage.run_stage_copy_check("t1", "maths", _entries("a", "b"), _rows("a", "b"), object(), load, rollouts)
+    assert list(holds) == ["a"] and "public Affine rollouts" in holds["a"]
+    assert store.recorded[0][1]["a"]["rollouts"]["flagged"] is True

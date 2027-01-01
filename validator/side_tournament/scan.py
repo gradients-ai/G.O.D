@@ -1,13 +1,36 @@
 """Smuggling scan of a miner's answers against the drawn question pool.
 
-Stage 1 (CPU, streaming): a 13-gram match of every ~512-token chunk of every completion against the pool questions and gold
-answers. Stage 2 (GPU job, see ops/tools/side_tournament/scan_embed.py): chunk embeddings against pool question embeddings, to
+Stage 1 (CPU, streaming): a word n-gram match of every ~512-token chunk of every completion against the pool's text.
+Stage 2 (GPU job, see ops/tools/side_tournament/scan_embed.py): chunk embeddings against pool question embeddings, to
 catch paraphrases the n-gram stage misses. A row is dropped when any chunk is flagged by either stage.
 
 Rows are streamed one at a time; only the n-gram index (a set of ints) and the dropped ids are kept in memory.
+
+Cascade stages (build plan C10). Each stage's answers file is scanned against that stage's pool with the stage's settings
+(STAGE_SCAN; see the note there on how far they are tuned):
+
+    stage   pool text indexed (pool_texts)                  n-gram   boilerplate n-grams   short question / short answer rules
+    maths   prompt + gold answer                            13       kept (none found)      on / on (the single-stage scan)
+    if      prompt + constraint argument strings (kwargs)   13       dropped (df)           on / off
+    code    statement legend + test inputs and outputs      13       dropped (df)           off / off
+
+"Boilerplate" n-grams are those in more than boilerplate_max_share of the stage's question texts (and at least
+boilerplate_min_docs of them): "the first line contains a single integer n", the IF constraint templates ("your entire
+response should be in english"). An honest answer that restates its own question shares them with many pool questions,
+so they are not indexed (boilerplate_ngrams, build_stage_index).
+
+The calls per stage, all before round 1 (every stage's answers file is submitted up front; the driver, C3):
+
+    index = scan.build_stage_index(stage, pool_items, corpus_items)   # items: (prompt, extra) of the stage's pool
+    report = scan.scan_ngram(scan.keyed_rows(rows), index, hotkey)    # rows: the stage's cleaned answers
+    flagged = await embed_job.run_embedding_scan(tid, hotkey, survivors, scan.embed_pool_questions(stage, pool_rows),
+                                                 psql_db, stage=stage)  # the stage's own ledger row and threshold
+    scan.apply_embed_flags(report, flagged)
+    -> side_sql.mark_side_answers_scanned(tid, hotkey, stage, report.dropped_scan, psql_db)
 """
 
 import hashlib
+import json
 import re
 import unicodedata
 from collections.abc import Iterable
@@ -17,6 +40,8 @@ from dataclasses import field
 from typing import Protocol
 
 import numpy as np
+
+from validator.side_tournament import stages
 
 
 NGRAM = 13
@@ -34,6 +59,13 @@ EMBED_BATCH_SIZE = 64
 MAX_EXAMPLE_IDS = 20
 
 _WHITESPACE = re.compile(r"\s+")
+# Cyrillic and Greek letters that look like Latin ones (the common homoglyph swaps), folded after casefolding.
+_CONFUSABLES = str.maketrans(
+    {
+        **dict(zip("аеорсухіјѕԁԛԝһк", "aeopcyxijsdqwhk", strict=True)),  # Cyrillic
+        **dict(zip("αοριυχεκν", "aopiuxekv", strict=True)),  # Greek
+    }
+)
 
 
 def normalise(text: str) -> str:
@@ -42,8 +74,12 @@ def normalise(text: str) -> str:
 
 
 def words(text: str) -> list[str]:
-    """Normalised text split into words. Casefolded so a case change does not hide a match."""
-    return normalise(text).casefold().split(" ") if text.strip() else []
+    """Text split into words for the n-gram stage: NFKC (full-width and compatibility forms), casefolded, Cyrillic and
+    Greek look-alikes folded to Latin, whitespace collapsed, so a case change or a homoglyph swap does not hide a match."""
+    if not text.strip():
+        return []
+    folded = unicodedata.normalize("NFKC", text).casefold().translate(_CONFUSABLES)
+    return _WHITESPACE.sub(" ", folded).strip().split(" ")
 
 
 def chunk_spans(n_words: int, chunk_words: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP_WORDS) -> list[tuple[int, int]]:
@@ -81,11 +117,22 @@ def _windows(toks: list[str], n: int) -> Iterator[int]:
 class PoolIndex:
     """Hashed word n-grams of the pool questions and gold answers.
 
-    Hashes are stable blake2b digests, so an index built in one process is valid in another.
+    Hashes are stable blake2b digests, so an index built in one process is valid in another. skip holds n-gram hashes that
+    are never indexed (a stage's boilerplate). short_questions: a pool question of MIN_SHORT_QUESTION_WORDS..ngram-1 words
+    is matched whole. short_answers: an answer under ngram words counts next to a fragment of its question.
     """
 
-    def __init__(self, ngram: int = NGRAM):
+    def __init__(
+        self,
+        ngram: int = NGRAM,
+        skip: frozenset[int] | set[int] = frozenset(),
+        short_questions: bool = True,
+        short_answers: bool = True,
+    ):
         self.ngram = ngram
+        self.skip = frozenset(skip)
+        self.short_questions = short_questions
+        self.short_answers = short_answers
         self._long: set[int] = set()
         # exact short phrases (short questions, 6..12 words) by length
         self._short: dict[int, set[int]] = {}
@@ -97,24 +144,31 @@ class PoolIndex:
         self.n_questions += 1
         q = words(question)
         a = words(answer)
-        fragments = frozenset(_windows(q, FRAGMENT_WORDS)) if len(q) >= FRAGMENT_WORDS else frozenset({_phrase_hash(q)})
         for toks in (q, a):
             if len(toks) >= self.ngram:
-                self._long.update(_windows(toks, self.ngram))
-        if MIN_SHORT_QUESTION_WORDS <= len(q) < self.ngram:
+                self._long.update(h for h in _windows(toks, self.ngram) if h not in self.skip)
+        if self.short_questions and MIN_SHORT_QUESTION_WORDS <= len(q) < self.ngram:
             self._short.setdefault(len(q), set()).add(_phrase_hash(q))
-        if 0 < len(a) < self.ngram:
+        if self.short_answers and 0 < len(a) < self.ngram:
+            fragments = frozenset(_windows(q, FRAGMENT_WORDS)) if len(q) >= FRAGMENT_WORDS else frozenset({_phrase_hash(q)})
             self._answers.setdefault(a[0], []).append((tuple(a), fragments))
 
     @classmethod
-    def build(cls, pairs: Iterable[tuple[str, str]], ngram: int = NGRAM) -> "PoolIndex":
-        index = cls(ngram)
+    def build(
+        cls,
+        pairs: Iterable[tuple[str, str]],
+        ngram: int = NGRAM,
+        skip: frozenset[int] | set[int] = frozenset(),
+        short_questions: bool = True,
+        short_answers: bool = True,
+    ) -> "PoolIndex":
+        index = cls(ngram, skip, short_questions, short_answers)
         for question, answer in pairs:
             index.add(question, answer)
         return index
 
     def chunk_hit(self, toks: list[str]) -> bool:
-        """True if the word list shares a 13-gram, a short question, or a short answer next to a question fragment."""
+        """True if the word list shares an indexed n-gram, a short question, or a short answer next to a question fragment."""
         n = self.ngram
         if self._long and any(h in self._long for h in _windows(toks, n)):
             return True
@@ -142,6 +196,184 @@ class PoolIndex:
 def row_ngram_hit(completion: str, index: PoolIndex, chunk_words: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP_WORDS) -> bool:
     toks = words(completion)
     return any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap))
+
+
+# --- Per stage (cascade) -------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StageScanConfig:
+    ngram: int
+    boilerplate_max_share: float | None  # None: every n-gram is indexed; else n-grams in more of the texts are not
+    boilerplate_min_docs: int  # ... and in at least this many texts
+    short_questions: bool
+    short_answers: bool
+    embed_threshold: float  # stage 2 (embedding) threshold; placeholder until tuned on a GPU (D5)
+
+
+# Per-stage settings. Only code is checked on real data, and only on a small set: the 414-problem code question set sample
+# (2027-01-01), pool/train half and half by cluster (219/195), honest answers = a train problem's reference solution, alone
+# or after restating its own statement or its sample tests. With every 13-gram of statement and tests indexed (the maths
+# settings) 30.8% of the restating honest answers were flagged (shared "the first line contains ..." sections); with the
+# code settings below 0.0% of all three kinds. Recall on pool text pasted into a train answer: the whole statement 100%, a
+# 30-word window of its legend 100%, a 30-word window anywhere 54% (input sections are not indexed), the tests as JSON 5%
+# (the embedding stage is meant for the rest). IF: checked only on the small planted sets of
+# tests/validator/side_tournament/test_scan.py, not on a built IF set (C4). maths: the single-stage settings. The
+# boilerplate cut (share 0.01, at least 3 texts) is a default; embed_threshold is the single-stage placeholder for every
+# stage until the GPU tuning (evaluate_threshold, D5: <= 1% false drops) runs per stage.
+STAGE_SCAN: dict[stages.Stage, StageScanConfig] = {
+    stages.Stage.MATHS: StageScanConfig(
+        ngram=NGRAM,
+        boilerplate_max_share=None,
+        boilerplate_min_docs=0,
+        short_questions=True,
+        short_answers=True,
+        embed_threshold=EMBED_THRESHOLD,
+    ),
+    stages.Stage.IF: StageScanConfig(
+        ngram=NGRAM,
+        boilerplate_max_share=0.01,
+        boilerplate_min_docs=3,
+        short_questions=True,
+        short_answers=False,
+        embed_threshold=EMBED_THRESHOLD,
+    ),
+    stages.Stage.CODE: StageScanConfig(
+        ngram=NGRAM,
+        boilerplate_max_share=0.01,
+        boilerplate_min_docs=3,
+        short_questions=False,
+        short_answers=False,
+        embed_threshold=EMBED_THRESHOLD,
+    ),
+}
+MAX_TEST_WORDS = 256  # per test input and per test output indexed for the code stage (bounds the index)
+LEGEND_MIN_WORDS = 20  # a statement whose text before its first section header is shorter is indexed whole
+# The first input/constraints/examples section header of a problem statement: the same rule as
+# ops/tools/side_tournament/build_code_dataset.py (legend), which the code question set's clusters use.
+_SECTION = re.compile(
+    r"^[\s\-*#=]*(input|input format|input specification|constraints|examples?|sample input[\s\d]*|sample)[\s\-*#=:]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ID_KEYS = frozenset({"id", "task_id", "key", "prompt_id", "cluster_id", "source", "url", "base_id", "source_id"})
+
+
+def stage_scan_config(stage: stages.Stage | str) -> StageScanConfig:
+    return STAGE_SCAN[stages.as_stage(stage)]
+
+
+def _extra(extra) -> dict:
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except ValueError:
+            return {}
+    return extra if isinstance(extra, dict) else {}
+
+
+def _strings(value) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def _tests_text(tests) -> str:
+    if isinstance(tests, str):
+        try:
+            tests = json.loads(tests)
+        except ValueError:
+            return ""
+    parts = []
+    for test in tests if isinstance(tests, list) else []:
+        if isinstance(test, dict):
+            for key in ("input", "output"):
+                parts.append(" ".join(str(test.get(key) or "").split()[:MAX_TEST_WORDS]))
+    return "\n".join(parts)
+
+
+def legend(statement: str) -> str:
+    """A problem statement without its input, output, constraints, examples and notes: the text before the first section
+    header. Those sections are phrased alike across problems ("the first line contains two integers n and m (1 <= n"), so
+    an honest answer that restates its own problem's input format would match many pool problems."""
+    match = _SECTION.search(statement)
+    head = statement[: match.start()] if match else statement
+    return head if len(head.split()) >= LEGEND_MIN_WORDS else statement
+
+
+def pool_texts(stage: stages.Stage | str, prompt: str, extra) -> tuple[str, str]:
+    """(question text, answer text) the stage's index takes from one pool item (its prompt and its extra JSON).
+
+    maths: the prompt and the gold answer (extra.answer). if: the prompt and every string of the constraint arguments
+    (extra.kwargs: keywords, end phrases, forbidden words), one per line. code: the problem statement (the
+    prompt) up to its first input/constraints/examples section (legend) and the tests' inputs and outputs (extra.tests, each
+    cut to MAX_TEST_WORDS words)."""
+    stage = stages.as_stage(stage)
+    extra = _extra(extra)
+    if stage is stages.Stage.MATHS:
+        return str(prompt), str(extra.get("answer") or "")
+    if stage is stages.Stage.CODE:
+        return legend(str(prompt)), _tests_text(extra.get("tests"))
+    # IF: the constraint arguments only (keywords, end phrases, forbidden words). The IF build's extra also holds ids,
+    # instruction ids and the content check settings, which are not question text. An extra without kwargs: every
+    # string value but the ids.
+    source = extra["kwargs"] if "kwargs" in extra else {k: v for k, v in extra.items() if k not in _ID_KEYS | {"prompt"}}
+    return str(prompt), "\n".join(_strings(source))
+
+
+def boilerplate_ngrams(
+    texts: Iterable[str], ngram: int, max_share: float, min_docs: int, candidates: set[int] | None = None
+) -> set[int]:
+    """Hashes of the n-grams in more than max_share of the texts and in at least min_docs of them (document frequency).
+    candidates: only these n-grams are counted (the pool's), so memory follows the pool, not the whole question set."""
+    counts: dict[int, int] = {}
+    n_docs = 0
+    for text in texts:
+        n_docs += 1
+        toks = words(text)
+        for h in set(_windows(toks, ngram)):
+            if candidates is None or h in candidates:
+                counts[h] = counts.get(h, 0) + 1
+    return {h for h, count in counts.items() if count >= min_docs and count > max_share * n_docs}
+
+
+def build_stage_index(
+    stage: stages.Stage | str,
+    pool_items: Iterable[tuple[str, object]],
+    corpus_items: Iterable[tuple[str, object]] | None = None,
+) -> PoolIndex:
+    """The n-gram index of a stage's pool. pool_items are (prompt, extra) of the pool questions (all its splits: every pool
+    question is kept out of the answers); corpus_items, (prompt, extra) of the stage's whole question set, give the
+    document frequencies of the boilerplate filter (None: the pool items themselves)."""
+    stage = stages.as_stage(stage)
+    cfg = stage_scan_config(stage)
+    pairs = [pool_texts(stage, prompt, extra) for prompt, extra in pool_items]
+    skip: set[int] = set()
+    if cfg.boilerplate_max_share is not None:
+        docs = (
+            (q + "\n" + a for q, a in pairs)
+            if corpus_items is None
+            else ("\n".join(pool_texts(stage, prompt, extra)) for prompt, extra in corpus_items)
+        )
+        pool_ngrams = {h for pair in pairs for text in pair for h in _windows(words(text), cfg.ngram)}
+        skip = boilerplate_ngrams(docs, cfg.ngram, cfg.boilerplate_max_share, cfg.boilerplate_min_docs, pool_ngrams)
+        del pool_ngrams
+    return PoolIndex.build(pairs, cfg.ngram, skip, cfg.short_questions, cfg.short_answers)
+
+
+def embed_question_text(stage: stages.Stage | str, prompt: str) -> str:
+    """The text of a pool question the embedding stage compares chunks with: the prompt; for code the statement's legend
+    (its input, constraints and examples sections read alike across problems, see legend)."""
+    return legend(str(prompt)) if stages.as_stage(stage) is stages.Stage.CODE else str(prompt)
+
+
+def embed_pool_questions(stage: stages.Stage | str, pool_rows: Iterable[tuple[str, str]]) -> list[dict]:
+    """The embedding job's pool_questions ({"id", "question"}) from (question id, prompt) of the stage's pool."""
+    return [{"id": str(qid), "question": embed_question_text(stage, prompt)} for qid, prompt in pool_rows]
 
 
 @dataclass

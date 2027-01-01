@@ -28,8 +28,9 @@ async def insert_side_submission(
     """Record an entrant's committed hash. False when the entrant already committed (the first commit stands).
 
     Single-stage entry: answers_sha256 (and answers_url) on side_submissions. Cascade entry: stage_answers maps each stage
-    to {"answers_sha256", "answers_url"} and is stored in side_submission_answers, in the same transaction as the entry
-    (answers_sha256 may then be None). The per-stage rows are written only with a new entry: the first commit stands."""
+    to {"answers_sha256", "answers_url", optional "commit_hash": the stage's own commit of the repo} and is stored in
+    side_submission_answers, in the same transaction as the entry (answers_sha256 may then be None). The per-stage rows
+    are written only with a new entry: the first commit stands."""
     if stage_answers is not None:
         return await _insert_cascade_submission(tournament_id, hotkey, repo, commit_hash, answers_sha256, stage_answers, psql_db)
     async with await psql_db.connection() as connection:
@@ -839,7 +840,16 @@ async def _insert_cascade_submission(
     for stage, answers in stage_answers.items():
         if not answers.get("answers_sha256"):
             raise ValueError(f"Stage {stage!r} of {hotkey} has no answers_sha256")
-        rows.append((tournament_id, hotkey, _stage(stage), answers["answers_sha256"], answers.get("answers_url")))
+        rows.append(
+            (
+                tournament_id,
+                hotkey,
+                _stage(stage),
+                answers["answers_sha256"],
+                answers.get("answers_url"),
+                answers.get("commit_hash"),
+            )
+        )
     if not rows:
         raise ValueError(f"A cascade submission of {hotkey} needs at least one stage's answers")
     async with await psql_db.connection() as connection:
@@ -861,8 +871,9 @@ async def _insert_cascade_submission(
                 return False
             await connection.executemany(
                 f"""
-                INSERT INTO {cst.SIDE_SUBMISSION_ANSWERS_TABLE} (tournament_id, hotkey, stage, answers_sha256, answers_url)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO {cst.SIDE_SUBMISSION_ANSWERS_TABLE}
+                    (tournament_id, hotkey, stage, answers_sha256, answers_url, commit_hash)
+                VALUES ($1, $2, $3, $4, $5, $6)
                 """,
                 rows,
             )
@@ -1010,6 +1021,25 @@ async def record_side_answers_copy_check(
                     hotkey,
                     f"{stage}: {reason}",
                 )
+
+
+# --- Cascade: the code review per stage (C10) ------------------------------------------------------------------------
+# A stage file's commit (commit_hash, NULL: the entry's) is reviewed once per miner and commit; code_review_commit is the
+# commit the stage row's code_review is for.
+
+
+async def update_side_answers_code_review(
+    tournament_id: str, hotkey: str, stage: str, status: str, reason: str | None, commit_hash: str | None, psql_db: PSQLDB
+) -> None:
+    if not await _update_side_answers(
+        tournament_id,
+        hotkey,
+        stage,
+        "code_review = $4, code_review_reason = $5, code_review_commit = $6",
+        (status, reason, commit_hash),
+        psql_db,
+    ):
+        raise RuntimeError(f"Failed to persist the {stage} code_review={status} of {hotkey} in {tournament_id}")
 
 
 # --- Cascade: round results and the relay (side_round_results) ----------------------------------------------------------

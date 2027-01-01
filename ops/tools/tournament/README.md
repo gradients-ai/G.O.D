@@ -9,7 +9,7 @@ Manual tournament control and inspection. Each tool states its usage in its modu
 | `approve_task_failure_review.py` | Lists and approves tasks held for review because more than half their trainings failed. |
 | `backfill_boss_head_to_heads.py` | Stores the boss head-to-heads of completed tournaments that have none. Dry run by default; `--apply` writes. |
 | `backfill_third_place.py` | Sets third place on completed tournaments that record only first and second. |
-| `code_review.py` | Shows or resolves a round 2 challenger code review (`show`, `agree`, `skip`). |
+| `code_review.py` | Shows or resolves a round 2 challenger code review (`show`, `agree`, `skip`); `--side` acts on affine answers side tournament entrants, `--side --round <n>` on the review of the commit a cascade round's stage trains from (1 IF, 2 maths, 4 the final's code), resolving every held review of the same miner and commit. |
 | `complete_tournament.py` | Marks a finished tournament `completed`. |
 | `dedup_check.py` | Runs the duplicate-submission check on two repositories locally. Writes nothing. |
 | `dedup_dryrun.py` | Runs the duplicate-submission check over a tournament's participants. Read-only. |
