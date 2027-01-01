@@ -205,7 +205,12 @@ async def run_evaluation_basilica_text(
         if require_full_weights:
             raise ValueError("require_full_weights is only enforced by the absolute GRPO evaluator")
         return await run_evaluation_basilica_grpo(
-            dataset, models, original_model, dataset_type, file_format, num_gpus,
+            dataset,
+            models,
+            original_model,
+            dataset_type,
+            file_format,
+            num_gpus,
             task_id=task_id,
             psql_db=psql_db,
             deployment_ids_by_repo=deployment_ids_by_repo,
@@ -555,6 +560,7 @@ async def run_evaluation_basilica_grpo_absolute(
     require_full_weights: bool = False,
     seed_key: str | None = None,
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
+    time_limit: bool = True,
 ) -> DockerEvaluationResults:
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
@@ -568,6 +574,9 @@ async def run_evaluation_basilica_grpo_absolute(
     run with no task id, pass their own.
     deployment_id_persister (repo, deployment id), with deployment_ids_by_repo as the resume input, lets a caller without a
     task row (the side tournament's shards) store and re-attach deployments itself.
+    time_limit False (the side tournament's shards): no wall-clock limit anywhere: the evaluator's generation time limit
+    is off (GRPO_EVAL_NO_TIME_LIMIT=1), the pod gets no max duration or TTL and the result is polled for as long as the
+    deployment answers; only a deployment that stops answering (consecutive failed polls) or ends ends the eval.
 
     Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
     (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
@@ -614,6 +623,8 @@ async def run_evaluation_basilica_grpo_absolute(
         base_env["FILE_FORMAT"] = FileFormat.JSON.value
         base_env["DATASET_URL"] = code_plan.dataset_url
         base_env[docker_cst.GRPO_GENERATE_ONLY_ENV] = "1"
+    if not time_limit:
+        base_env[docker_cst.GRPO_EVAL_NO_TIME_LIMIT_ENV] = "1"
 
     def build_env_for_repo(repo: str) -> dict[str, str]:
         return {**base_env, "MODELS": repo}
@@ -639,6 +650,7 @@ async def run_evaluation_basilica_grpo_absolute(
         persist_deployment_ids=True,
         reserve_deployment_id=True,
         requeue_infra_errors=True,
+        time_limit=time_limit,
         **({"deployment_id_persister": deployment_id_persister} if deployment_id_persister is not None else {}),
     )
 

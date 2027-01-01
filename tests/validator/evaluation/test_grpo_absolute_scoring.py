@@ -330,6 +330,22 @@ def test_generation_output_written_by_the_process_is_read_back(monkeypatch):
     assert grpo_absolute.generate_in_subprocess(job) == _output(SAMPLES)
 
 
+def test_without_a_time_limit_the_generation_has_no_deadline_and_is_never_killed(monkeypatch):
+    def fake_run(command, timeout_seconds):
+        Path(command[-1]).write_text(_output(SAMPLES).model_dump_json())
+        assert timeout_seconds is None
+        assert json.loads(Path(command[-2]).read_text())["deadline_unix"] is None
+        return 0
+
+    monkeypatch.setenv(core_cst.GRPO_EVAL_NO_TIME_LIMIT_ENV, "1")
+    monkeypatch.setattr(grpo_absolute, "run_process_tree", fake_run)
+    job = GrpoGenerationJob(
+        repo=REPO, original_model=BASE, prompts=["Q0", "Q1"], seed_key="t", settings=grpo_absolute.generation_settings()
+    )
+
+    assert grpo_absolute.generate_in_subprocess(job) == _output(SAMPLES)
+
+
 def test_self_test_fails_before_any_model_when_a_function_cannot_run():
     dataset_type = _dataset_type(("def broken(completions, **kwargs):\n    import not_a_module\n    return []\n", 1.0))
     rows = rows_from_records(RECORDS, dataset_type)

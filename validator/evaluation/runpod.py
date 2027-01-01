@@ -97,8 +97,7 @@ def _is_not_found(exc: Exception) -> bool:
     except Exception:
         return False
     return any(
-        item.get("code") == "resource_not_exists"
-        or "not found" in str(item.get("msg", "")).lower()
+        item.get("code") == "resource_not_exists" or "not found" in str(item.get("msg", "")).lower()
         for item in detail
         if isinstance(item, dict)
     )
@@ -167,7 +166,9 @@ def _build_service_plan(
     gpu_count: int,
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     instance_types: list[str] | None = None,
+    time_limit: bool = True,
 ) -> dict:
+    """The dstack service plan. time_limit False: no max duration ("off"), the run lasts until it ends or is deleted."""
     configuration: dict = {
         "type": "service",
         "name": run_name,
@@ -188,7 +189,7 @@ def _build_service_plan(
             # rejects otherwise-matching Runpod offers with larger disks.
             "disk": {"size": {"min": os.getenv("EVAL_RUNPOD_DISK_SIZE", "150GB")}},
         },
-        "max_duration": vcst.EVAL_RUNPOD_MAX_DURATION_SECONDS,
+        "max_duration": vcst.EVAL_RUNPOD_MAX_DURATION_SECONDS if time_limit else "off",
     }
     regions = [part.strip() for part in os.getenv("EVAL_RUNPOD_REGIONS", "").split(",") if part.strip()]
     if regions:
@@ -343,6 +344,7 @@ async def _create_or_recover_run(
     gpu_count: int,
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     instance_types: list[str] | None = None,
+    time_limit: bool = True,
 ) -> RunpodDeployment:
     control_token = env["EVAL_RUNNER_CONTROL_TOKEN"]
     if "public_sglang" in source and not env.get("SWE_INFINITE_MODEL_BASE_URL"):
@@ -350,15 +352,12 @@ async def _create_or_recover_run(
         template = os.getenv("EVAL_RUNPOD_SERVICE_URL_TEMPLATE")
         if gateway and not template:
             raise RuntimeError(
-                "EVAL_RUNPOD_SERVICE_URL_TEMPLATE is required for SWE Infinite when "
-                "EVAL_RUNPOD_GATEWAY is configured"
+                "EVAL_RUNPOD_SERVICE_URL_TEMPLATE is required for SWE Infinite when EVAL_RUNPOD_GATEWAY is configured"
             )
         if template:
             public_service_url = template.format(run_name=run_name).rstrip("/")
         else:
-            public_service_url = (
-                f"{client.config.url}/proxy/services/{client.config.project}/{run_name}"
-            )
+            public_service_url = f"{client.config.url}/proxy/services/{client.config.project}/{run_name}"
         env = {**env, "SWE_INFINITE_MODEL_BASE_URL": f"{public_service_url}/v1"}
     try:
         run = await client.apply_run(
@@ -370,6 +369,7 @@ async def _create_or_recover_run(
                 gpu_count=gpu_count,
                 gpu_models=gpu_models,
                 instance_types=instance_types,
+                time_limit=time_limit,
             )
         )
     except Exception as apply_exc:
@@ -439,8 +439,7 @@ async def _wait_ready(
             await _fetch_logs(client, deployment, ctx.eval_logger, ctx.repo)
             await asyncio.sleep(5)
     raise DeploymentNotReadyError(
-        f"Runpod deployment {deployment.deployment_id} was not ready within "
-        f"{vcst.EVAL_DEPLOYMENT_READY_TIMEOUT_SECONDS}s"
+        f"Runpod deployment {deployment.deployment_id} was not ready within {vcst.EVAL_DEPLOYMENT_READY_TIMEOUT_SECONDS}s"
     )
 
 
@@ -449,11 +448,13 @@ async def _poll_result(
     deployment: RunpodDeployment,
     ctx: _BasilicaEvalContext,
 ) -> dict | str:
-    deadline = time.monotonic() + vcst.EVAL_BASILICA_MAX_POLL_SECONDS
+    """The run's result. ctx.time_limit False: no overall limit; polled until a result, the run's end or
+    EVAL_BASILICA_MAX_CONSECUTIVE_POLL_FAILURES failed polls in a row (the deployment is dead)."""
+    deadline = time.monotonic() + vcst.EVAL_BASILICA_MAX_POLL_SECONDS if ctx.time_limit else None
     failures = 0
     headers = {"Authorization": f"Bearer {deployment.control_token}"}
     async with httpx.AsyncClient(timeout=30.0) as http:
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             await _fetch_logs(client, deployment, ctx.eval_logger, ctx.repo)
             try:
                 run = await client.get_run(deployment.run_name)
@@ -547,6 +548,7 @@ async def _run_single_runpod_eval_repo(
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None,
     reserve_deployment_id: bool,
     requeue_infra_errors: bool = False,
+    time_limit: bool = True,
 ) -> dict | str:
     eval_id = str(uuid.uuid4())
     if not local_logging:
@@ -570,6 +572,7 @@ async def _run_single_runpod_eval_repo(
         deleted_deployment_names=set(),
         log_eval_step=lambda step, **fields: _log_eval_step(eval_logger, step, backend="runpod", **fields),
         requeue_infra_errors=requeue_infra_errors,
+        time_limit=time_limit,
     )
     client = DstackClient()
     requested_gpus = max(1, gpu_count or 1)
@@ -603,9 +606,7 @@ async def _run_single_runpod_eval_repo(
                     "resume_completed" if isinstance(result, dict) else "resume_failed",
                 )
                 if not deleted:
-                    raise EvaluationRetryableError(
-                        f"Could not verify Runpod cleanup for {deployment.deployment_id}"
-                    )
+                    raise EvaluationRetryableError(f"Could not verify Runpod cleanup for {deployment.deployment_id}")
                 if isinstance(result, dict):
                     await _finish_evaluation_cost_run(
                         run_key=resume_cost_key,
@@ -636,16 +637,13 @@ async def _run_single_runpod_eval_repo(
                     )
                 if not deleted:
                     raise EvaluationRetryableError(
-                        f"Could not verify Runpod cleanup for cancelled deployment "
-                        f"{deployment.deployment_id}"
+                        f"Could not verify Runpod cleanup for cancelled deployment {deployment.deployment_id}"
                     )
                 raise
             except Exception as exc:
                 deleted = await _cleanup_run(client, deployment, ctx, "resume_exception")
                 if not deleted:
-                    raise EvaluationRetryableError(
-                        f"Could not verify Runpod cleanup for {deployment.deployment_id}"
-                    ) from exc
+                    raise EvaluationRetryableError(f"Could not verify Runpod cleanup for {deployment.deployment_id}") from exc
                 if isinstance(exc, EvaluationCapacityUnavailable):
                     await _release_reserved_gpus(
                         task_id=task_id,
@@ -754,6 +752,7 @@ async def _run_single_runpod_eval_repo(
                 gpu_count=requested_gpus,
                 gpu_models=gpu_models,
                 instance_types=instance_types,
+                time_limit=time_limit,
             )
             deployment = await _wait_ready(client, deployment, ctx)
             update_environment_logger_labels(
@@ -803,18 +802,14 @@ async def _run_single_runpod_eval_repo(
                     )
                 )
             if not deleted:
-                raise EvaluationRetryableError(
-                    f"Could not verify Runpod cleanup for cancelled deployment {deployment_id}"
-                )
+                raise EvaluationRetryableError(f"Could not verify Runpod cleanup for cancelled deployment {deployment_id}")
             raise
         except EvaluationCapacityUnavailable as exc:
             deleted = True
             if deployment is not None:
                 deleted = await _cleanup_run(client, deployment, ctx, "no_offers")
             if not deleted:
-                raise EvaluationRetryableError(
-                    f"Could not verify Runpod cleanup for {deployment_id}"
-                ) from exc
+                raise EvaluationRetryableError(f"Could not verify Runpod cleanup for {deployment_id}") from exc
             await _finish_evaluation_cost_run(
                 run_key=cost_key,
                 success=False,
@@ -834,9 +829,7 @@ async def _run_single_runpod_eval_repo(
             if deployment is not None:
                 deleted = await _cleanup_run(client, deployment, ctx, "attempt_exception")
                 if not deleted:
-                    raise EvaluationRetryableError(
-                        f"Could not verify Runpod cleanup for {deployment_id}"
-                    ) from exc
+                    raise EvaluationRetryableError(f"Could not verify Runpod cleanup for {deployment_id}") from exc
             await _release_reserved_gpus(
                 task_id=task_id,
                 psql_db=psql_db,
@@ -910,6 +903,7 @@ async def run_runpod_eval_repos(
     gpu_models: list[str] = vcst.BASILICA_GPU_MODELS,
     runpod_instance_types: list[str] | None = None,
     requeue_infra_errors: bool = False,
+    time_limit: bool = True,
     **_ignored,
 ) -> dict[str, dict | str | EvaluationRetryableError]:
     deployment_ids_by_repo = deployment_ids_by_repo or {}
@@ -941,6 +935,7 @@ async def run_runpod_eval_repos(
             deployment_id_persister=effective_persister,
             reserve_deployment_id=reserve_deployment_id,
             requeue_infra_errors=requeue_infra_errors,
+            time_limit=time_limit,
         )
 
     results: list[dict | str | BaseException]

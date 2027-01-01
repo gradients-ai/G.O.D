@@ -1,7 +1,13 @@
 """Sharded GRPO absolute evals of the Cascade tournament: the final's 2,000 questions (optionally a round's) as
 N eval jobs of at most 500 questions, each dispatched through the existing absolute GRPO eval
-(docker_evaluation.run_evaluation_basilica_grpo_absolute: Runpod or Basilica, 2 GPUs data parallel, the 4 h pod limit,
-k=4 and the current decoding, D9), and combined by question id (evals.combine_shards).
+(docker_evaluation.run_evaluation_basilica_grpo_absolute: Runpod or Basilica, 2 GPUs data parallel, k=4 and the current
+decoding, D9), and combined by question id (evals.combine_shards).
+
+No wall-clock limit stops a shard (time_limit=False, WanderingWeights 2027-01-01: a benchmark is never stopped before it
+is done): the evaluator's generation time limit is off, the pod gets no max duration or TTL, and the result is polled for
+as long as the deployment answers. A shard ends only when its result is in, its run ends, or the deployment stops
+answering (EVAL_BASILICA_MAX_CONSECUTIVE_POLL_FAILURES failed polls in a row: dead). The per-sample token cap and the
+code tests' per-program limits are the benchmark's own rules and stay.
 
 The shard files are cut from a prepared test file (the task's, already in the evaluator's columns), one record per
 question id, so each shard is byte for byte the rows the unsharded eval would read. A shard job runs with no task id:
@@ -166,8 +172,9 @@ def grpo_dataset_type(task: GrpoRawTask) -> GrpoDatasetType:
 
 
 def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str, ledger: ShardLedger | None = None) -> ShardDispatch:
-    """One absolute GRPO eval job of the repo on the shard file, full weights only, through the existing dispatch.
-    With a ledger the job's deployment id is stored on the shard's row and a given deployment id is resumed."""
+    """One absolute GRPO eval job of the repo on the shard file, full weights only, through the existing dispatch, with no
+    wall-clock limit (time_limit=False). With a ledger the job's deployment id is stored on the shard's row and a given
+    deployment id is resumed."""
     from validator.evaluation.docker_evaluation import run_evaluation_basilica_grpo_absolute
 
     async def dispatch(shard: int, dataset_url: str, deployment_id: str | None = None) -> DockerEvaluationResults:
@@ -191,6 +198,7 @@ def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str, ledger: ShardL
             psql_db=None,
             require_full_weights=True,
             seed_key=f"{seed_key}:shard{shard}",
+            time_limit=False,
             **extra,
         )
 
