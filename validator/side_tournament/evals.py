@@ -34,11 +34,11 @@ from core.logging import get_logger
 from validator.db.database import PSQLDB
 from validator.db.sql.submissions_and_scoring import get_per_example_losses_for_task
 from validator.db.sql.tasks import get_nodes_assigned_to_task
+from validator.side_tournament.stages import SIDE_FINAL_ROUND_NUMBER  # noqa: F401 - re-exported, the one definition
 
 
 logger = get_logger(__name__)
 
-SIDE_FINAL_ROUND_NUMBER = 4
 MAX_SHARD_QUESTIONS = 500
 
 

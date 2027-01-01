@@ -1,7 +1,13 @@
-"""Draw of the question pool of an Affine answers side tournament.
+"""Draw of the question pools of an Affine answers side tournament.
 
 Pure and deterministic: the same candidates and seed always give the same draw. The seed is chosen by the validator after
 the miners' answers are revealed, so the draw cannot be known when answers are written.
+
+Two shapes:
+  legacy single stage   draw_pool(candidates, seed): one maths pool of POOL_SIZE split r1/r2/r3/final/spare.
+  cascade               draw_stage_pool(candidates, seed, stage): one pool per stage (stages.stage_split_sizes: the
+                        round's split and spare), each from the stage's own question set with its own seed
+                        derive_seed(secret, tournament_id, stage), all from one secret made after the deadline.
 """
 
 import hashlib
@@ -9,10 +15,12 @@ import random
 import secrets
 from dataclasses import dataclass
 
+from validator.side_tournament import stages
+from validator.side_tournament.stages import SPARE_SPLIT
+
 
 POOL_SIZE = 5000
 ROUND_SPLIT_SIZES: dict[str, int] = {"r1": 500, "r2": 500, "r3": 500, "final": 2000}
-SPARE_SPLIT = "spare"
 POOL_SPLITS = (*ROUND_SPLIT_SIZES, SPARE_SPLIT)
 POOL_SEED_LABEL = "side-pool"
 
@@ -33,31 +41,49 @@ def make_seed() -> str:
     return secrets.token_hex(32)
 
 
-def derive_seed(secret: str, tournament_id: str) -> str:
-    """The stored per-tournament seed: sha256 of the secret and the tournament id."""
-    return hashlib.sha256(f"{secret}:{tournament_id}".encode()).hexdigest()
+def derive_seed(secret: str, tournament_id: str, stage: stages.Stage | str | None = None) -> str:
+    """The stored seed: sha256 of the secret, the tournament id and (cascade) the stage, so one secret gives each stage
+    its own draw. stage None is the legacy single-stage seed (sha256 of secret:tournament_id), unchanged."""
+    label = f"{secret}:{tournament_id}" if stage is None else f"{secret}:{tournament_id}:{stages.as_stage(stage).value}"
+    return hashlib.sha256(label.encode()).hexdigest()
 
 
 def derive_rng(seed: str) -> random.Random:
     return random.Random(f"{POOL_SEED_LABEL}:{seed}")
 
 
-def draw_pool(candidates: list[Candidate], seed: str, pool_size: int = POOL_SIZE) -> dict[str, list[str]]:
-    """Draw pool_size ids and split them into r1/r2/r3/final/spare (spare is the remainder). Splits are disjoint."""
-    fixed = sum(ROUND_SPLIT_SIZES.values())
-    if pool_size < fixed:
-        raise ValueError(f"pool_size {pool_size} is smaller than the fixed splits ({fixed})")
+def draw_pool(
+    candidates: list[Candidate], seed: str, pool_size: int | None = None, sizes: dict[str, int] | None = None
+) -> dict[str, list[str]]:
+    """Draw ids and split them; splits are disjoint and come in the order of sizes.
+
+    sizes None (legacy): pool_size (default POOL_SIZE) ids into r1/r2/r3/final (ROUND_SPLIT_SIZES) and spare, the remainder.
+    sizes given (a stage pool, stages.stage_split_sizes): exactly sum(sizes) ids, each split its size; pool_size unused.
+    """
+    if sizes is None:
+        pool_size = POOL_SIZE if pool_size is None else pool_size
+        fixed = sum(ROUND_SPLIT_SIZES.values())
+        if pool_size < fixed:
+            raise ValueError(f"pool_size {pool_size} is smaller than the fixed splits ({fixed})")
+        sizes = {**ROUND_SPLIT_SIZES, SPARE_SPLIT: pool_size - fixed}
+    if set(sizes) - set(POOL_SPLITS) or any(size < 0 for size in sizes.values()):
+        raise ValueError(f"Bad pool split sizes {sizes} (splits: {POOL_SPLITS}, sizes >= 0)")
+    total = sum(sizes.values())
     ids = sorted({c.id for c in candidates})
-    if len(ids) < pool_size:
-        raise InsufficientCandidatesError(f"Need {pool_size} distinct candidate questions, got {len(ids)}")
-    drawn = derive_rng(seed).sample(ids, pool_size)
+    if len(ids) < total:
+        raise InsufficientCandidatesError(f"Need {total} distinct candidate questions, got {len(ids)}")
+    drawn = derive_rng(seed).sample(ids, total)
     splits: dict[str, list[str]] = {}
     start = 0
-    for name, size in ROUND_SPLIT_SIZES.items():
+    for name, size in sizes.items():
         splits[name] = drawn[start : start + size]
         start += size
-    splits[SPARE_SPLIT] = drawn[start:]
     return splits
+
+
+def draw_stage_pool(candidates: list[Candidate], seed: str, stage: stages.Stage | str) -> dict[str, list[str]]:
+    """A cascade stage's pool: stages.stage_split_sizes(stage) drawn from that stage's own candidates and seed."""
+    return draw_pool(candidates, seed, sizes=stages.stage_split_sizes(stage))
 
 
 def pool_ids(splits: dict[str, list[str]]) -> set[str]:

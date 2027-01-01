@@ -42,8 +42,10 @@ from validator.db.sql.side_tournament import record_side_round_eval_set
 from validator.evaluation.dataset_configs import get_default_dataset_config
 from validator.infrastructure.cache import delete_dataset_from_cache
 from validator.side_tournament.evals import question_set_sha256
+from validator.side_tournament.round_test_set import pool_stage
 from validator.side_tournament.round_test_set import side_round_split
 from validator.side_tournament.round_test_set import test_question_ids
+from validator.side_tournament.stages import question_id_key
 from validator.tasks.datasets.affine_grpo_data import fresh_affine_grpo_task_data
 from validator.tasks.datasets.calibration import ROW_HASH_COLUMN
 from validator.tasks.datasets.calibration import CalibrationUnavailableError
@@ -979,15 +981,21 @@ async def prepare_text_task(
             )
             if side_round is not None:
                 round_number, pool = side_round
+                stage = pool_stage(round_number, pool)
                 train_ds, test_ds = side_round_split(
-                    train_ds, test_ds, round_number, pool, affine_data.build_id if affine_data is not None else None
+                    train_ds,
+                    test_ds,
+                    round_number,
+                    pool,
+                    affine_data.build_id if affine_data is not None else None,
+                    stage=stage,
                 )
                 logger.info(
-                    f"Task {task.task_id}: side tournament round {round_number}, {len(test_ds)} test questions, "
+                    f"Task {task.task_id}: side tournament round {round_number} ({stage}), {len(test_ds)} test questions, "
                     f"{len(train_ds)} train rows after dropping the pool"
                 )
                 # The order the per-question vectors come back in (side_tournament.evals reads them by question id).
-                round_question_ids = test_question_ids(test_ds)
+                round_question_ids = test_question_ids(test_ds, question_id_key(stage))
                 await record_side_round_eval_set(
                     str(task.task_id), round_question_ids, question_set_sha256([round_question_ids]), psql_db
                 )

@@ -8,7 +8,23 @@ from validator.db.sql import side_tournament
 
 MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224120000_side_tournament.sql"
 SHARDS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224160000_side_eval_shards.sql"
+CASCADE_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224230000_side_cascade_stages.sql"
+# Every side tournament migration, in the order dbmate applies them.
+SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20261224*_side_*.sql"))
 TABLES = ("side_submissions", "side_pool", "side_evals", "side_benchmarks")
+ALL_SIDE_TABLES = (
+    "side_round_results",
+    "side_submission_answers",
+    "side_payouts",
+    "side_final_verdicts",
+    "side_final_candidates",
+    "side_eval_shards",
+    "side_eval_sets",
+    "side_benchmarks",
+    "side_evals",
+    "side_pool",
+    "side_submissions",
+)
 
 
 def test_the_module_exposes_its_helpers():
@@ -48,6 +64,73 @@ def test_the_shards_migration_adds_and_drops_its_table_and_columns():
         assert f"DROP COLUMN IF EXISTS {column}" in down
 
 
+def test_the_cascade_migration_is_the_last_side_migration_and_a_full_pair():
+    assert SIDE_MIGRATIONS[-1] == CASCADE_MIGRATION
+    up, down = CASCADE_MIGRATION.read_text().split("-- migrate:down")
+    assert up.startswith("-- migrate:up")
+    for table in ("side_submission_answers", "side_round_results"):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in up
+        assert f"DROP TABLE IF EXISTS {table};" in down
+    assert "ADD PRIMARY KEY (tournament_id, stage, question_id)" in up
+    assert "ADD PRIMARY KEY (tournament_id, question_id)" in down
+    # The stage CHECKs name exactly the registry's stages.
+    from validator.side_tournament.stages import STAGE_NAMES
+
+    check = "CHECK (stage IN (" + ", ".join(f"'{name}'" for name in STAGE_NAMES) + "))"
+    assert up.count(check) == 3
+    assert "next_submit_deadline" not in up  # one upfront submission: no per-stage windows
+
+
+def test_the_cascade_helpers_are_exposed():
+    names = {name for name, member in inspect.getmembers(side_tournament, inspect.iscoroutinefunction)}
+    assert {
+        "get_side_submission_answers",
+        "update_side_answers_url",
+        "mark_side_answers_rejected",
+        "mark_side_answers_revealed",
+        "mark_side_answers_cleaned",
+        "mark_side_answers_scanned",
+        "record_side_answers_copy_check",
+        "start_side_round",
+        "get_side_round_result",
+        "get_side_round_results",
+        "publish_side_round_result",
+    } <= names
+
+
+def test_next_start_model_is_the_winner_or_the_carried_forward_start():
+    start = {"start_model_repo": "base", "start_model_revision": "r0", "published_at": "t"}
+    assert side_tournament.next_start_model({**start, "carried_forward": False, "winner_repo": "w", "winner_revision": "r1"}) == (
+        "w",
+        "r1",
+    )
+    assert side_tournament.next_start_model({**start, "carried_forward": True, "winner_repo": None}) == ("base", "r0")
+
+    with pytest.raises(ValueError):
+        side_tournament.next_start_model({**start, "published_at": None})
+
+
+async def test_a_round_outcome_the_check_refuses_is_refused_before_the_database():
+
+    for winner_hotkey, winner_repo, boss in (("hk", None, False), (None, "repo", False), (None, None, True)):
+        with pytest.raises(ValueError):
+            await side_tournament.publish_side_round_result("t", 1, None, winner_hotkey, winner_repo, winner_is_boss=boss)
+
+
+async def test_unknown_stages_are_refused_before_the_database():
+
+    with pytest.raises(ValueError):
+        await side_tournament.insert_side_pool("t", "seed", None, [("q1", "r1")], None, stage="r1")
+    with pytest.raises(ValueError):
+        await side_tournament.get_side_pool("t", None, stage="sql")
+    with pytest.raises(ValueError):
+        await side_tournament.insert_side_submission(
+            "t", "hk", "repo", "c", None, None, stage_answers={"if": {"answers_sha256": ""}}
+        )
+    with pytest.raises(ValueError):
+        await side_tournament.insert_side_submission("t", "hk", "repo", "c", None, None, stage_answers={})
+
+
 # Round trip on a throwaway local Postgres (skipped when its binaries are missing).
 import shutil  # noqa: E402
 from uuid import uuid4  # noqa: E402
@@ -77,15 +160,14 @@ def cluster():
 async def connection(cluster):
     connection = await cluster.connect()
     await connection.execute(
-        "DROP TABLE IF EXISTS side_eval_sets, side_benchmarks, side_evals, side_pool, side_submissions, "
-        "tournament_tasks, tournament_rounds, tournaments"
+        f"DROP TABLE IF EXISTS {', '.join(ALL_SIDE_TABLES)}, tournament_tasks, tournament_rounds, tournaments CASCADE"
     )
     await connection.execute("CREATE TABLE tournaments (tournament_id text PRIMARY KEY)")
     await connection.execute("CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, tournament_id text, round_number int)")
     await connection.execute("CREATE TABLE tournament_tasks (tournament_id text, round_id text, task_id uuid)")
     await connection.execute("INSERT INTO tournaments VALUES ('side_1')")
-    await connection.execute(_section("up"))
-    await connection.execute(_section("up", SHARDS_MIGRATION))
+    for migration in SIDE_MIGRATIONS:
+        await connection.execute(_section("up", migration))
     yield connection
     await connection.close()
 
@@ -135,9 +217,158 @@ async def test_helpers_round_trip(connection: asyncpg.Connection):
 
 
 async def test_the_migration_is_reversible(connection: asyncpg.Connection):
-    await connection.execute(_section("down", SHARDS_MIGRATION))
-    assert await connection.fetchval("SELECT to_regclass('side_eval_sets')") is None
-    await connection.execute(_section("down"))
+    for migration in reversed(SIDE_MIGRATIONS):
+        await connection.execute(_section("down", migration))
+        if migration == SHARDS_MIGRATION:
+            assert await connection.fetchval("SELECT to_regclass('side_eval_sets')") is None
 
-    for table in TABLES:
+    for table in ALL_SIDE_TABLES:
         assert await connection.fetchval("SELECT to_regclass($1)", table) is None
+
+
+async def test_two_stages_of_one_tournament_do_not_see_each_others_pool(connection: asyncpg.Connection):
+    db = _Db(connection)
+    # The same question id in two stages' pools is two rows; a legacy insert is stage maths.
+    await side_tournament.insert_side_pool("side_1", "seed_m", 8, [("q1", "r2"), ("q2", "spare")], db)
+    await side_tournament.insert_side_pool(
+        "side_1", "seed_i", None, [("q1", "r1"), ("q3", "spare")], db, stage="if", source_ref="if/v1"
+    )
+    await side_tournament.insert_side_pool("side_1", "seed_c", None, [("c1", "final")], db, stage="code", source_ref="code/v1")
+    # A re-insert keeps the stored rows (first draw stands).
+    await side_tournament.insert_side_pool("side_1", "other", None, [("q1", "spare")], db, stage="if")
+
+    assert [(r["question_id"], r["split"], r["seed"]) for r in await side_tournament.get_side_pool("side_1", db, stage="if")] == [
+        ("q1", "r1", "seed_i"),
+        ("q3", "spare", "seed_i"),
+    ]
+    maths = await side_tournament.get_side_pool("side_1", db, stage="maths")
+    assert [(r["question_id"], r["build_id"], r["source_ref"]) for r in maths] == [("q1", 8, None), ("q2", 8, None)]
+    assert len(await side_tournament.get_side_pool("side_1", db)) == 5
+    assert await side_tournament.get_side_pool_drawn_at("side_1", db, stage="code") is not None
+    assert await side_tournament.get_side_pool_drawn_at("side_1", db, stage="maths") is not None
+
+    for round_number, stage in ((1, "if"), (2, "maths"), (4, "code")):
+        task_id = str(uuid4())
+        round_id = f"side_1_round_{round_number:03d}"
+        await connection.execute("INSERT INTO tournament_rounds VALUES ($1, 'side_1', $2)", round_id, round_number)
+        await connection.execute("INSERT INTO tournament_tasks VALUES ('side_1', $1, $2)", round_id, task_id)
+        number, rows = await side_tournament.get_side_round_pool_for_task(task_id, db)
+        assert number == round_number and rows and {row["stage"] for row in rows} == {stage}
+
+    # Round 3 is held by no stage: no rows.
+    await connection.execute("INSERT INTO tournament_rounds VALUES ('side_1_round_003', 'side_1', 3)")
+    task_id = str(uuid4())
+    await connection.execute("INSERT INTO tournament_tasks VALUES ('side_1', 'side_1_round_003', $1)", task_id)
+    assert await side_tournament.get_side_round_pool_for_task(task_id, db) == (3, [])
+
+    with pytest.raises(asyncpg.CheckViolationError):
+        await connection.execute(
+            "INSERT INTO side_pool (tournament_id, question_id, seed, split, stage) VALUES ('side_1', 'x', 's', 'r1', 'r3')"
+        )
+
+
+async def test_per_stage_answers_round_trip(connection: asyncpg.Connection):
+    db = _Db(connection)
+    answers = {"if": {"answers_sha256": "a" * 64, "answers_url": "https://x/if"}, "code": {"answers_sha256": "c" * 64}}
+    assert await side_tournament.insert_side_submission("side_1", "hk", "repo", "c" * 40, None, db, stage_answers=answers)
+    # The first commit stands: neither the entry nor its stage rows change.
+    again = {"if": {"answers_sha256": "b" * 64}, "maths": {"answers_sha256": "d" * 64}}
+    assert not await side_tournament.insert_side_submission("side_1", "hk", "repo2", "d" * 40, None, db, stage_answers=again)
+    assert (await side_tournament.get_side_submission("side_1", "hk", db))["answers_sha256"] is None
+
+    rows = await side_tournament.get_side_submission_answers("side_1", db)
+    assert [(r["stage"], r["answers_sha256"]) for r in rows] == [("code", "c" * 64), ("if", "a" * 64)]
+
+    assert await side_tournament.update_side_answers_url("side_1", "hk", "code", "https://x/code", db)
+    assert await side_tournament.mark_side_answers_revealed("side_1", "hk", "if", "side/side_1/if/hk/raw.json", 10, db)
+    assert not await side_tournament.update_side_answers_url("side_1", "hk", "if", "https://moved", db)  # revealed
+    assert await side_tournament.mark_side_answers_cleaned("side_1", "hk", "if", 2, 1, db, rows_scored=7, mean_row_score=0.5)
+    assert await side_tournament.mark_side_answers_scanned("side_1", "hk", "if", 3, db)
+    assert not await side_tournament.mark_side_answers_scanned("side_1", "hk", "maths", 3, db)  # no maths file
+    await side_tournament.update_side_submission_code_review("side_1", "hk", "clean", None, db)
+    await side_tournament.record_side_answers_copy_check("side_1", "if", {"hk": {"pairs": []}}, {"hk": "copies"}, db)
+    assert await side_tournament.mark_side_answers_rejected("side_1", "hk", "code", "bad file", db)
+
+    (if_row,) = await side_tournament.get_side_submission_answers("side_1", db, stage="if", hotkey="hk")
+    assert (if_row["rows_submitted"], if_row["rows_dropped_pool"], if_row["rows_dropped_clean"], if_row["rows_dropped_scan"]) == (
+        10,
+        2,
+        1,
+        3,
+    )
+    assert (if_row["rows_scored"], if_row["mean_row_score"], if_row["copy_check"]) == (7, 0.5, {"pairs": []})
+    assert if_row["cleaned_at"] and if_row["scanned_at"] and if_row["copy_checked_at"] and not if_row["rejected_at"]
+    (code_row,) = await side_tournament.get_side_submission_answers("side_1", db, stage="code")
+    assert code_row["answers_url"] == "https://x/code" and code_row["rejected_reason"] == "bad file"
+    entry = await side_tournament.get_side_submission("side_1", "hk", db)
+    assert entry["code_review"] == "needs_review" and entry["code_review_reason"] == "if: copies"
+    assert entry["rejected_at"] is None  # a stage file's rejection is not the entry's
+
+    # A legacy entry (single stage) still works next to it.
+    assert await side_tournament.insert_side_submission("side_1", "hk2", "repo", "e" * 40, "f" * 64, db)
+    assert await side_tournament.get_side_submission_answers("side_1", db, hotkey="hk2") == []
+
+
+async def test_round_results_relay(connection: asyncpg.Connection):
+    db = _Db(connection)
+    row = await side_tournament.start_side_round("side_1", 1, "if", "base/model", db, start_model_revision="r0")
+    assert (row["stage"], row["start_model_repo"], row["published_at"]) == ("if", "base/model", None)
+    # The first start stands.
+    assert (await side_tournament.start_side_round("side_1", 1, "if", "other", db))["start_model_repo"] == "base/model"
+    assert not await side_tournament.publish_side_round_result("side_1", 2, db, "hk", "repo")  # no start row
+
+    gates = {"maths": {"challenger_mean": 0.5, "boss_mean": 0.4}}
+    assert await side_tournament.publish_side_round_result(
+        "side_1",
+        1,
+        db,
+        "hk",
+        "hk/r1",
+        "rev1",
+        advanced_hotkeys=["hk", "boss"],
+        gates=gates,
+        gates_passed=True,
+        candidates_tried=[{"hotkey": "hk", "passed": True}],
+    )
+    assert not await side_tournament.publish_side_round_result("side_1", 1, db, None, None)  # published once
+    r1 = await side_tournament.get_side_round_result("side_1", 1, db)
+    assert r1["gates"] == gates and r1["advanced_hotkeys"] == ["hk", "boss"] and r1["candidates_tried"][0]["hotkey"] == "hk"
+    assert side_tournament.next_start_model(r1) == ("hk/r1", "rev1")
+
+    await side_tournament.start_side_round("side_1", 2, "maths", "hk/r1", db)
+    assert await side_tournament.publish_side_round_result("side_1", 2, db, None, None, gates_passed=False)
+    r2 = await side_tournament.get_side_round_result("side_1", 2, db)
+    assert r2["carried_forward"] and side_tournament.next_start_model(r2) == ("hk/r1", None)
+
+    await side_tournament.start_side_round("side_1", 4, "code", "hk/r1", db)
+    assert await side_tournament.publish_side_round_result("side_1", 4, db, "boss_hk", "boss/final", winner_is_boss=True)
+    assert [r["round_number"] for r in await side_tournament.get_side_round_results("side_1", db)] == [1, 2, 4]
+
+    with pytest.raises(asyncpg.UniqueViolationError):  # one round per stage
+        await side_tournament.start_side_round("side_1", 3, "code", "x", db)
+    await connection.execute("INSERT INTO tournaments VALUES ('side_2')")
+    with pytest.raises(asyncpg.CheckViolationError):  # published without an outcome
+        await connection.execute(
+            "INSERT INTO side_round_results (tournament_id, round_number, stage, start_model_repo, published_at) "
+            "VALUES ('side_2', 1, 'if', 'x', NOW())"
+        )
+
+
+async def test_the_cascade_migration_down_keeps_the_single_stage_data(connection: asyncpg.Connection):
+    db = _Db(connection)
+    await side_tournament.insert_side_pool("side_1", "s", 8, [("q1", "r1")], db)
+    await side_tournament.insert_side_pool("side_1", "s", None, [("q1", "r1")], db, stage="if")
+    assert await side_tournament.insert_side_submission("side_1", "legacy", "repo", "c" * 40, "a" * 64, db)
+    await side_tournament.insert_side_submission(
+        "side_1", "cascade", "repo", "c" * 40, None, db, stage_answers={"if": {"answers_sha256": "b" * 64}}
+    )
+    await side_tournament.start_side_round("side_1", 1, "if", "base", db)
+
+    await connection.execute(_section("down", CASCADE_MIGRATION))
+    assert await connection.fetchval("SELECT to_regclass('side_round_results')") is None
+    assert await connection.fetchval("SELECT to_regclass('side_submission_answers')") is None
+    assert [tuple(r) for r in await connection.fetch("SELECT question_id, build_id FROM side_pool")] == [("q1", 8)]
+    assert [r["hotkey"] for r in await connection.fetch("SELECT hotkey FROM side_submissions")] == ["legacy"]
+
+    await connection.execute(_section("up", CASCADE_MIGRATION))  # up again over the kept data
+    assert [(r["question_id"], r["stage"]) for r in await side_tournament.get_side_pool("side_1", db)] == [("q1", "maths")]

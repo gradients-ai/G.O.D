@@ -4,9 +4,15 @@ from asyncpg.connection import Connection
 
 import validator.db.constants as cst
 from validator.db.database import PSQLDB
+from validator.side_tournament.stages import DEFAULT_STAGE
+from validator.side_tournament.stages import POOL_SPLITS
+from validator.side_tournament.stages import as_stage
+from validator.side_tournament.stages import round_split_name
 
 
-POOL_SPLITS = ("r1", "r2", "r3", "final", "spare")
+def _stage(stage) -> str:
+    """A stage name for the stage columns; raises stages.UnknownStageError (a ValueError) for anything else."""
+    return as_stage(stage).value
 
 
 async def insert_side_submission(
@@ -14,11 +20,18 @@ async def insert_side_submission(
     hotkey: str,
     repo: str,
     commit_hash: str,
-    answers_sha256: str,
+    answers_sha256: str | None,
     psql_db: PSQLDB,
     answers_url: str | None = None,
+    stage_answers: dict[str, dict] | None = None,
 ) -> bool:
-    """Record an entrant's committed hash. False when the entrant already committed (the first commit stands)."""
+    """Record an entrant's committed hash. False when the entrant already committed (the first commit stands).
+
+    Single-stage entry: answers_sha256 (and answers_url) on side_submissions. Cascade entry: stage_answers maps each stage
+    to {"answers_sha256", "answers_url"} and is stored in side_submission_answers, in the same transaction as the entry
+    (answers_sha256 may then be None). The per-stage rows are written only with a new entry: the first commit stands."""
+    if stage_answers is not None:
+        return await _insert_cascade_submission(tournament_id, hotkey, repo, commit_hash, answers_sha256, stage_answers, psql_db)
     async with await psql_db.connection() as connection:
         connection: Connection
         result = await connection.execute(
@@ -116,8 +129,20 @@ async def get_side_submission(tournament_id: str, hotkey: str, psql_db: PSQLDB) 
         return dict(row) if row else None
 
 
-async def insert_side_pool(tournament_id: str, seed: str, build_id: int, rows: list[tuple[str, str]], psql_db: PSQLDB) -> None:
-    """Store the drawn pool; rows are (question_id, split). Existing questions are kept."""
+async def insert_side_pool(
+    tournament_id: str,
+    seed: str,
+    build_id: int | None,
+    rows: list[tuple[str, str]],
+    psql_db: PSQLDB,
+    stage: str = DEFAULT_STAGE.value,
+    source_ref: str | None = None,
+) -> None:
+    """Store a drawn pool; rows are (question_id, split). Existing questions of the stage are kept.
+
+    stage: the pool's stage (default 'maths': the single-stage pool). build_id is the Affine build a maths pool was drawn
+    from (None for IF and code); source_ref names the frozen stage file set an IF or code pool was drawn from."""
+    stage = _stage(stage)
     for _, split in rows:
         if split not in POOL_SPLITS:
             raise ValueError(f"Unknown pool split {split!r}")
@@ -125,32 +150,38 @@ async def insert_side_pool(tournament_id: str, seed: str, build_id: int, rows: l
         connection: Connection
         await connection.executemany(
             f"""
-            INSERT INTO {cst.SIDE_POOL_TABLE} (tournament_id, question_id, seed, build_id, split)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (tournament_id, question_id) DO NOTHING
+            INSERT INTO {cst.SIDE_POOL_TABLE} (tournament_id, question_id, seed, build_id, split, stage, source_ref)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (tournament_id, stage, question_id) DO NOTHING
             """,
-            [(tournament_id, question_id, seed, build_id, split) for question_id, split in rows],
+            [(tournament_id, question_id, seed, build_id, split, stage, source_ref) for question_id, split in rows],
         )
 
 
-async def get_side_pool(tournament_id: str, psql_db: PSQLDB, split: str | None = None) -> list[dict]:
+async def get_side_pool(tournament_id: str, psql_db: PSQLDB, split: str | None = None, stage: str | None = None) -> list[dict]:
+    """The tournament's pool rows, by question id; split and stage filter them (stage None: every stage's rows, which in
+    a cascade mixes question sets: pass the stage)."""
+    stage = _stage(stage) if stage is not None else None
     async with await psql_db.connection() as connection:
         connection: Connection
         rows = await connection.fetch(
             f"""
             SELECT * FROM {cst.SIDE_POOL_TABLE}
-            WHERE tournament_id = $1 AND ($2::TEXT IS NULL OR split = $2)
-            ORDER BY question_id
+            WHERE tournament_id = $1 AND ($2::TEXT IS NULL OR split = $2) AND ($3::TEXT IS NULL OR stage = $3)
+            ORDER BY question_id, stage
             """,
             tournament_id,
             split,
+            stage,
         )
         return [dict(row) for row in rows]
 
 
 async def get_side_round_pool_for_task(task_id: str, psql_db: PSQLDB) -> tuple[int, list[dict]] | None:
-    """(round number, every pool row of its tournament) for a task registered on a side tournament round; None when the
-    task is on no tournament round yet. The rows are dicts with question_id, split and build_id, ordered by question id."""
+    """(round number, the pool rows of the stage whose pool holds the round's split) for a task registered on a side
+    tournament round; None when the task is on no tournament round yet. Single-stage tournaments have one stage (maths),
+    so that is every pool row. The rows are dicts with question_id, split, build_id, stage and source_ref, ordered by
+    question id; another stage's rows are never returned (no rows when no stage holds the round's split)."""
     async with await psql_db.connection() as connection:
         connection: Connection
         round_row = await connection.fetchrow(
@@ -166,11 +197,13 @@ async def get_side_round_pool_for_task(task_id: str, psql_db: PSQLDB) -> tuple[i
             return None
         rows = await connection.fetch(
             f"""
-            SELECT question_id, split, build_id FROM {cst.SIDE_POOL_TABLE}
+            SELECT question_id, split, build_id, stage, source_ref FROM {cst.SIDE_POOL_TABLE}
             WHERE tournament_id = $1
-            ORDER BY question_id
+              AND stage IN (SELECT stage FROM {cst.SIDE_POOL_TABLE} WHERE tournament_id = $1 AND split = $2)
+            ORDER BY question_id, stage
             """,
             round_row[cst.TOURNAMENT_ID],
+            round_split_name(round_row[cst.ROUND_NUMBER]),
         )
         return round_row[cst.ROUND_NUMBER], [dict(row) for row in rows]
 
@@ -736,12 +769,18 @@ async def record_side_copy_check(tournament_id: str, results: dict[str, dict], h
                 )
 
 
-async def get_side_pool_drawn_at(tournament_id: str, psql_db: PSQLDB):
-    """When the pool was drawn (None when it has not been)."""
+async def get_side_pool_drawn_at(tournament_id: str, psql_db: PSQLDB, stage: str | None = None):
+    """When the pool (stage None: the first of any stage's pools; else that stage's) was drawn (None when it has not been)."""
+    stage = _stage(stage) if stage is not None else None
     async with await psql_db.connection() as connection:
         connection: Connection
         return await connection.fetchval(
-            f"SELECT MIN(created_at) FROM {cst.SIDE_POOL_TABLE} WHERE tournament_id = $1", tournament_id
+            f"""
+            SELECT MIN(created_at) FROM {cst.SIDE_POOL_TABLE}
+            WHERE tournament_id = $1 AND ($2::TEXT IS NULL OR stage = $2)
+            """,
+            tournament_id,
+            stage,
         )
 
 
@@ -778,3 +817,317 @@ async def is_side_final_task(task_id: str, final_round_number: int, psql_db: PSQ
                 final_round_number,
             )
         )
+
+
+# --- Cascade: one answers file per entrant and stage (side_submission_answers) ------------------------------------------
+# A cascade entry is one side_submissions row (repo, commit, code review, entry-level rejection) plus one row here per
+# stage. Each stage's file goes through its own reveal, clean, scan and copy check; a rejected stage file (rejected_at
+# here) does not reject the entry (side_submissions.rejected_at does). Wrong answers are kept and scored in the cleaned
+# file (stages.ANSWER_ROW_SCORE_KEY); only their count and mean are stored here.
+
+
+async def _insert_cascade_submission(
+    tournament_id: str,
+    hotkey: str,
+    repo: str,
+    commit_hash: str,
+    answers_sha256: str | None,
+    stage_answers: dict[str, dict],
+    psql_db: PSQLDB,
+) -> bool:
+    rows = []
+    for stage, answers in stage_answers.items():
+        if not answers.get("answers_sha256"):
+            raise ValueError(f"Stage {stage!r} of {hotkey} has no answers_sha256")
+        rows.append((tournament_id, hotkey, _stage(stage), answers["answers_sha256"], answers.get("answers_url")))
+    if not rows:
+        raise ValueError(f"A cascade submission of {hotkey} needs at least one stage's answers")
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            result = await connection.execute(
+                f"""
+                INSERT INTO {cst.SIDE_SUBMISSIONS_TABLE} (tournament_id, hotkey, repo, commit_hash, answers_sha256)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (tournament_id, hotkey) DO NOTHING
+                """,
+                tournament_id,
+                hotkey,
+                repo,
+                commit_hash,
+                answers_sha256,
+            )
+            if not result.endswith(" 1"):
+                return False
+            await connection.executemany(
+                f"""
+                INSERT INTO {cst.SIDE_SUBMISSION_ANSWERS_TABLE} (tournament_id, hotkey, stage, answers_sha256, answers_url)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                rows,
+            )
+            return True
+
+
+async def get_side_submission_answers(
+    tournament_id: str, psql_db: PSQLDB, stage: str | None = None, hotkey: str | None = None
+) -> list[dict]:
+    """The per-stage answers rows of a cascade tournament (filtered by stage and hotkey), by hotkey then stage."""
+    stage = _stage(stage) if stage is not None else None
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT * FROM {cst.SIDE_SUBMISSION_ANSWERS_TABLE}
+            WHERE tournament_id = $1 AND ($2::TEXT IS NULL OR stage = $2) AND ($3::TEXT IS NULL OR hotkey = $3)
+            ORDER BY hotkey, stage
+            """,
+            tournament_id,
+            stage,
+            hotkey,
+        )
+        return [_json_columns(row, ("copy_check",)) for row in rows]
+
+
+def _json_columns(row, columns: tuple[str, ...]) -> dict | None:
+    """A record as a dict with its JSONB columns decoded (asyncpg returns them as strings without a codec)."""
+    if row is None:
+        return None
+    out = dict(row)
+    for column in columns:
+        if isinstance(out.get(column), str):
+            out[column] = json.loads(out[column])
+    return out
+
+
+async def _update_side_answers(
+    tournament_id: str, hotkey: str, stage: str, assignments: str, values: tuple, psql_db: PSQLDB, where: str = ""
+) -> bool:
+    """UPDATE one (entrant, stage) row; assignments refer to values as $4, $5, ... True when a row was updated."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        result = await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_SUBMISSION_ANSWERS_TABLE} SET {assignments}
+            WHERE tournament_id = $1 AND hotkey = $2 AND stage = $3 {where}
+            """,
+            tournament_id,
+            hotkey,
+            _stage(stage),
+            *values,
+        )
+        return result == "UPDATE 1"
+
+
+async def update_side_answers_url(tournament_id: str, hotkey: str, stage: str, answers_url: str, psql_db: PSQLDB) -> bool:
+    """Move a stage's answers file (the url is not bound by the hash) until it is revealed or rejected."""
+    return await _update_side_answers(
+        tournament_id,
+        hotkey,
+        stage,
+        "answers_url = $4",
+        (answers_url,),
+        psql_db,
+        where="AND revealed_at IS NULL AND rejected_at IS NULL",
+    )
+
+
+async def mark_side_answers_rejected(tournament_id: str, hotkey: str, stage: str, reason: str, psql_db: PSQLDB) -> bool:
+    """Reject one stage's answers file (the entry itself stays in)."""
+    return await _update_side_answers(
+        tournament_id, hotkey, stage, "rejected_reason = $4, rejected_at = NOW()", (reason[:500],), psql_db
+    )
+
+
+async def mark_side_answers_revealed(
+    tournament_id: str, hotkey: str, stage: str, answers_object_key: str, rows_submitted: int, psql_db: PSQLDB
+) -> bool:
+    return await _update_side_answers(
+        tournament_id,
+        hotkey,
+        stage,
+        "answers_object_key = $4, revealed_at = NOW(), rows_submitted = $5",
+        (answers_object_key, rows_submitted),
+        psql_db,
+    )
+
+
+async def mark_side_answers_cleaned(
+    tournament_id: str,
+    hotkey: str,
+    stage: str,
+    rows_dropped_pool: int,
+    rows_dropped_clean: int,
+    psql_db: PSQLDB,
+    rows_scored: int | None = None,
+    mean_row_score: float | None = None,
+) -> bool:
+    """The stage's cleaned file is stored: pool-id rows and rows clean rejects are dropped; wrong answers are kept with
+    their grader score (rows_scored of them scored, mean_row_score their mean; None while no grader runs)."""
+    return await _update_side_answers(
+        tournament_id,
+        hotkey,
+        stage,
+        "cleaned_at = NOW(), rows_dropped_pool = $4, rows_dropped_clean = $5, rows_scored = $6, mean_row_score = $7",
+        (rows_dropped_pool, rows_dropped_clean, rows_scored, mean_row_score),
+        psql_db,
+    )
+
+
+async def mark_side_answers_scanned(tournament_id: str, hotkey: str, stage: str, rows_dropped_scan: int, psql_db: PSQLDB) -> bool:
+    return await _update_side_answers(
+        tournament_id, hotkey, stage, "scanned_at = NOW(), rows_dropped_scan = $4", (rows_dropped_scan,), psql_db
+    )
+
+
+async def record_side_answers_copy_check(
+    tournament_id: str, stage: str, results: dict[str, dict], holds: dict[str, str], psql_db: PSQLDB
+) -> None:
+    """Store a stage's copy check result per checked miner (hotkey -> JSON-able dict) and mark it run, in one transaction.
+    holds (hotkey -> reason) puts the entry on code_review = needs_review, only where the review passed it ('clean')."""
+    stage = _stage(stage)
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        async with connection.transaction():
+            for hotkey, result in results.items():
+                await connection.execute(
+                    f"""
+                    UPDATE {cst.SIDE_SUBMISSION_ANSWERS_TABLE} SET copy_checked_at = NOW(), copy_check = $4::JSONB
+                    WHERE tournament_id = $1 AND hotkey = $2 AND stage = $3
+                    """,
+                    tournament_id,
+                    hotkey,
+                    stage,
+                    json.dumps(result),
+                )
+            for hotkey, reason in holds.items():
+                await connection.execute(
+                    f"""
+                    UPDATE {cst.SIDE_SUBMISSIONS_TABLE} SET code_review = 'needs_review', code_review_reason = $3
+                    WHERE tournament_id = $1 AND hotkey = $2 AND code_review = 'clean'
+                    """,
+                    tournament_id,
+                    hotkey,
+                    f"{stage}: {reason}",
+                )
+
+
+# --- Cascade: round results and the relay (side_round_results) ----------------------------------------------------------
+# One row per cascade round. start_side_round stores the start model every player of the round starts from (the first
+# stored start stands); publish_side_round_result stores the outcome once. The next round starts from the winner's
+# repo@revision, or from this round's start model when it was carried forward (next_start_model).
+_ROUND_RESULT_JSON = ("gates", "candidates_tried")
+
+
+async def start_side_round(
+    tournament_id: str,
+    round_number: int,
+    stage: str,
+    start_model_repo: str,
+    psql_db: PSQLDB,
+    start_model_revision: str | None = None,
+) -> dict:
+    """Store the round's start model unless one is stored; returns the stored row (the first start stands)."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            INSERT INTO {cst.SIDE_ROUND_RESULTS_TABLE}
+                (tournament_id, round_number, stage, start_model_repo, start_model_revision)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (tournament_id, round_number) DO NOTHING
+            """,
+            tournament_id,
+            round_number,
+            _stage(stage),
+            start_model_repo,
+            start_model_revision,
+        )
+        row = await connection.fetchrow(
+            f"SELECT * FROM {cst.SIDE_ROUND_RESULTS_TABLE} WHERE tournament_id = $1 AND round_number = $2",
+            tournament_id,
+            round_number,
+        )
+        return _json_columns(row, _ROUND_RESULT_JSON)
+
+
+async def get_side_round_result(tournament_id: str, round_number: int, psql_db: PSQLDB) -> dict | None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        row = await connection.fetchrow(
+            f"SELECT * FROM {cst.SIDE_ROUND_RESULTS_TABLE} WHERE tournament_id = $1 AND round_number = $2",
+            tournament_id,
+            round_number,
+        )
+        return _json_columns(row, _ROUND_RESULT_JSON)
+
+
+async def get_side_round_results(tournament_id: str, psql_db: PSQLDB) -> list[dict]:
+    """Every round result of the tournament, by round number."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"SELECT * FROM {cst.SIDE_ROUND_RESULTS_TABLE} WHERE tournament_id = $1 ORDER BY round_number",
+            tournament_id,
+        )
+        return [_json_columns(row, _ROUND_RESULT_JSON) for row in rows]
+
+
+def _round_outcome(winner_hotkey: str | None, winner_repo: str | None, winner_is_boss: bool) -> bool:
+    """carried_forward for a round outcome; raises ValueError for one side_round_results' CHECK would refuse."""
+    if (winner_hotkey is None) != (winner_repo is None):
+        raise ValueError("A round winner needs both its hotkey and its repo; carried forward needs neither")
+    carried_forward = winner_repo is None
+    if carried_forward and winner_is_boss:
+        raise ValueError("A carried-forward round has no winner, so not the boss")
+    return carried_forward
+
+
+async def publish_side_round_result(
+    tournament_id: str,
+    round_number: int,
+    psql_db: PSQLDB,
+    winner_hotkey: str | None,
+    winner_repo: str | None,
+    winner_revision: str | None = None,
+    winner_is_boss: bool = False,
+    advanced_hotkeys: list[str] | None = None,
+    gates: dict | None = None,
+    gates_passed: bool | None = None,
+    candidates_tried: list | None = None,
+) -> bool:
+    """Publish the round's outcome, once: a winner (hotkey and repo; the boss may win) or, with both None, carried forward
+    (nobody passed the gates). False when the round has no start row or is already published (nothing is written)."""
+    carried_forward = _round_outcome(winner_hotkey, winner_repo, winner_is_boss)
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        result = await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_ROUND_RESULTS_TABLE}
+            SET winner_hotkey = $3, winner_repo = $4, winner_revision = $5, winner_is_boss = $6, carried_forward = $7,
+                advanced_hotkeys = $8, gates = $9::JSONB, gates_passed = $10, candidates_tried = $11::JSONB,
+                published_at = NOW(), updated_at = NOW()
+            WHERE tournament_id = $1 AND round_number = $2 AND published_at IS NULL
+            """,
+            tournament_id,
+            round_number,
+            winner_hotkey,
+            winner_repo,
+            winner_revision,
+            winner_is_boss,
+            carried_forward,
+            advanced_hotkeys,
+            json.dumps(gates) if gates is not None else None,
+            gates_passed,
+            json.dumps(candidates_tried) if candidates_tried is not None else None,
+        )
+        return result == "UPDATE 1"
+
+
+def next_start_model(result: dict) -> tuple[str, str | None]:
+    """(repo, revision) the round after a published result starts from: the winner's, or the carried-forward start."""
+    if result.get("published_at") is None:
+        raise ValueError(f"Round {result.get('round_number')} of {result.get('tournament_id')} is not published yet")
+    if result["carried_forward"]:
+        return result["start_model_repo"], result.get("start_model_revision")
+    return result["winner_repo"], result.get("winner_revision")

@@ -153,6 +153,7 @@ task dbup
 | `20261224180000_side_final.sql` | Create `side_final_candidates` (finalist lower bounds and gates), `side_final_verdicts` and `side_payouts` for the side tournament final. |
 | `20261224190000_side_submissions_stages.sql` | Add `cleaned_at` and `scanned_at` to `side_submissions`, the stage markers of the side tournament driver. |
 | `20261224220000_side_final_champion_payouts.sql` | Add `week_one`, `champion_hotkey` and `champion_tournament_id` to `side_final_verdicts`; key `side_payouts` on `(tournament_id, place)` for a 1st and a 2nd row. |
+| `20261224230000_side_cascade_stages.sql` | Side tournament cascade: create `side_submission_answers` (one answers file per entrant and stage) and `side_round_results` (start model, winner or carried forward, gates per round); add `stage` and `source_ref` to `side_pool`, keyed on `(tournament_id, stage, question_id)`. |
 
 ## See also
 

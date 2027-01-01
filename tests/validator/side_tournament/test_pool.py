@@ -1,6 +1,9 @@
+import hashlib
+
 import pytest
 
 from validator.side_tournament import pool
+from validator.side_tournament import stages
 
 
 def _cands(n):
@@ -49,4 +52,62 @@ def test_seed_helpers():
 def test_splits_match_db_helper():
     from validator.db.sql import side_tournament as sql
 
-    assert tuple(pool.POOL_SPLITS) == tuple(sql.POOL_SPLITS)
+    assert tuple(pool.POOL_SPLITS) == tuple(sql.POOL_SPLITS) == tuple(stages.POOL_SPLITS)
+
+
+# --- Cascade: one pool per stage, each with its own seed ----------------------------------------------------------------
+
+
+@pytest.fixture
+def no_split_overrides(monkeypatch):
+    for stage in stages.Stage:
+        monkeypatch.delenv(f"SIDE_POOL_SPLITS_{stage.value.upper()}", raising=False)
+
+
+def test_per_stage_seeds_differ_and_the_legacy_seed_is_unchanged():
+    seeds = {stage: pool.derive_seed("secret", "t1", stage) for stage in stages.STAGE_NAMES}
+    assert len(set(seeds.values())) == 3
+    assert pool.derive_seed("secret", "t1", stages.Stage.IF) == seeds["if"] == pool.derive_seed("secret", "t1", "IF")
+    assert pool.derive_seed("secret", "t2", "if") != seeds["if"]
+    assert pool.derive_seed("other", "t1", "if") != seeds["if"]
+    legacy = pool.derive_seed("secret", "t1")
+    assert legacy not in seeds.values()
+    assert legacy == hashlib.sha256(b"secret:t1").hexdigest()
+    with pytest.raises(stages.UnknownStageError):
+        pool.derive_seed("secret", "t1", "r3")
+
+
+def test_stage_pools_have_their_stage_sizes_and_disjoint_splits(no_split_overrides):
+    for stage in stages.STAGE_NAMES:
+        splits = pool.draw_stage_pool(_cands(3000), pool.derive_seed("s", "t", stage), stage)
+        assert {k: len(v) for k, v in splits.items()} == stages.stage_split_sizes(stage)
+        assert list(splits)[0] == stages.spec(stage).split
+        ids = [i for v in splits.values() for i in v]
+        assert len(ids) == len(set(ids)) == stages.spec(stage).pool_size
+    assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "code").items()} == {"final": 500, "spare": 500}
+    assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "if").items()} == {"r1": 500, "spare": 1500}
+
+
+def test_stage_draw_is_deterministic_and_differs_per_stage_seed(no_split_overrides):
+    cands = _cands(3000)
+    seed_if, seed_code = pool.derive_seed("x", "t", "if"), pool.derive_seed("x", "t", "code")
+    a = pool.draw_stage_pool(cands, seed_if, "if")
+    assert a == pool.draw_stage_pool(list(reversed(cands)), seed_if, "if")
+    # Same candidates, another stage's seed: another draw.
+    assert set(pool.draw_stage_pool(cands, seed_code, "if")["r1"]) != set(a["r1"])
+
+
+def test_stage_sizes_follow_the_override(monkeypatch):
+    monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=100,spare=20")
+    splits = pool.draw_stage_pool(_cands(120), "s", "code")
+    assert {k: len(v) for k, v in splits.items()} == {"final": 100, "spare": 20}
+    with pytest.raises(pool.InsufficientCandidatesError):
+        pool.draw_stage_pool(_cands(119), "s", "code")
+
+
+def test_explicit_sizes_are_checked():
+    assert {k: len(v) for k, v in pool.draw_pool(_cands(10), "s", sizes={"r2": 3, "spare": 0}).items()} == {"r2": 3, "spare": 0}
+    with pytest.raises(ValueError):
+        pool.draw_pool(_cands(10), "s", sizes={"r9": 3})
+    with pytest.raises(ValueError):
+        pool.draw_pool(_cands(10), "s", sizes={"r1": -1})

@@ -91,6 +91,8 @@ SIDE_EVALS_TABLE = "side_evals"
 SIDE_EVAL_SETS_TABLE = "side_eval_sets"
 SIDE_EVAL_SHARDS_TABLE = "side_eval_shards"
 SIDE_BENCHMARKS_TABLE = "side_benchmarks"
+SIDE_SUBMISSION_ANSWERS_TABLE = "side_submission_answers"  # cascade: one answers file per entrant and stage
+SIDE_ROUND_RESULTS_TABLE = "side_round_results"  # cascade: start model, winner or carried forward, gates per round
 
 # PvP Pair Results Table Columns
 PVP_HOTKEY_A = "hotkey_a"
