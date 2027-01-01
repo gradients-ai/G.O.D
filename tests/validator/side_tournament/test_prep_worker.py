@@ -198,3 +198,50 @@ def test_the_worker_exit_codes_say_reject_or_retry(tmp_path):
     code, result, _ = _run_worker(tmp_path, good, "code", {"q"}, set(), extras, env=env)
     assert (code, result["error"]) == (prep_worker.EXIT_GRADER_UNAVAILABLE, "grader_unavailable")
     assert not os.path.exists(good + ".cleaned.json")
+
+
+CAP = clean.MAX_ANSWERS_ROW_CHARS
+
+
+def _huge_row_file(tmp_path, over: int = 1000, rows_after: int = 3):
+    """A JSON list with one small row, a row of CAP + over characters of distinct words, and small rows after it."""
+    words = " ".join(f"w{i}" for i in range(CAP // 6))[: CAP + over]
+    rows = [{"id": "t", "completion": "a"}, {"id": "t", "completion": words}] + [{"id": "t", "completion": "b"}] * rows_after
+    return _write(tmp_path / "huge.json", json.dumps(rows)), len(json.dumps(rows[1]))
+
+
+@pytest.mark.parametrize("read_bytes", [1 << 20, 4096])
+def test_a_row_over_the_row_cap_is_a_format_error_while_it_is_read(tmp_path, read_bytes):
+    path, size = _huge_row_file(tmp_path)
+    assert size > CAP
+    seen = []
+    with pytest.raises(clean.AnswersFormatError, match=f"over the cap of {CAP} characters of JSON text per row"):
+        for item in prep_worker.iter_json_list(path, read_bytes=read_bytes):
+            seen.append(item)
+    assert seen == [{"id": "t", "completion": "a"}]  # the huge row never reaches the caller
+
+
+def test_a_row_at_the_row_cap_is_read(tmp_path):
+    row = {"id": "t", "completion": ""}
+    row["completion"] = "x" * (CAP - len(json.dumps(row)))
+    assert len(json.dumps(row)) == CAP
+    path = _write(tmp_path / "at.json", json.dumps([row, {"id": "u", "completion": "y"}]))
+    assert [item["id"] for item in prep_worker.iter_json_list(path, read_bytes=4096)] == ["t", "u"]
+
+
+def test_a_huge_row_never_reaches_the_clean_and_the_file_is_rejected(tmp_path, monkeypatch):
+    path, _ = _huge_row_file(tmp_path)
+    extras = _write_extras(tmp_path / "extras.jsonl", {"t": {"answer": "a"}})
+    cleaned = []
+    real = clean.clean_answers
+    monkeypatch.setattr(clean, "clean_answers", lambda rows, *a: cleaned.extend(rows) or real(rows, *a))
+    with pytest.raises(clean.AnswersFormatError, match="characters of JSON text per row"):
+        prep_worker.clean_and_grade(path, {"t"}, set(), "if", extras, grader=_stub)
+    assert all(len(row["completion"]) < CAP for row in cleaned)
+    assert sorted(os.listdir(tmp_path)) == ["extras.jsonl", "huge.json"]  # nothing written
+
+
+def test_the_row_cap_is_the_documented_one():
+    assert CAP == 1_000_000
+    doc = open(os.path.join(REPO_ROOT, "docs/miner_cascade.md"), encoding="utf-8").read()
+    assert "1,000,000 characters of JSON text per row" in doc

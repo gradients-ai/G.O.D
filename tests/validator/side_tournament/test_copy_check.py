@@ -292,3 +292,80 @@ def test_compacted_rows_keep_no_text_and_give_the_same_flags():
 def test_compacting_a_file_over_the_row_cap_fails():
     with pytest.raises(ValueError, match="over the cap of 5 rows per stage"):
         copy_stage.compact_rows(iter(_answers(1, n=6)), max_rows=5)
+
+
+# --- Bounds on one row and one file -------------------------------------------------------------------------------------
+
+
+def test_the_signature_is_the_same_minimum_a_chunk_of_shingles_at_a_time():
+    import numpy as np
+
+    rng = random.Random(3)
+    text = " ".join(f"w{rng.randint(0, 9999)}" for _ in range(3 * copy_check._SIGNATURE_CHUNK))
+    grams = copy_check._shingle_hashes(copy_check.normalise(text))
+    assert len(grams) > 2 * copy_check._SIGNATURE_CHUNK
+    hashes = np.fromiter(grams, dtype=np.uint64, count=len(grams))
+    with np.errstate(over="ignore"):
+        whole = (hashes[:, None] * copy_check._A[None, :] + copy_check._B[None, :]).min(axis=0)
+    assert (copy_check.signature(text) == whole).all()
+
+
+def test_a_row_over_the_row_cap_is_refused_before_it_is_signed(monkeypatch, tmp_path):
+    import json
+
+    from validator.side_tournament import clean
+    from validator.side_tournament import scan
+
+    signed = []
+    real = copy_check.signature
+    monkeypatch.setattr(copy_check, "signature", lambda text, *a, **k: signed.append(len(text)) or real(text, *a, **k))
+    huge = " ".join(f"w{i}" for i in range(clean.MAX_ANSWERS_ROW_CHARS // 6))[: clean.MAX_ANSWERS_ROW_CHARS + 10]
+    rows = [{"id": "q1", "completion": " ".join(f"a{i}" for i in range(40))}, {"id": "q2", "completion": huge}]
+    with pytest.raises(clean.AnswersFormatError, match="characters of JSON text per row"):
+        copy_stage.compact_rows(rows)  # a list: the completion's length is checked before signature
+    assert signed == [len(rows[0]["completion"])]
+    path = tmp_path / "cleaned.json"
+    path.write_text(json.dumps(rows))
+    signed.clear()
+    with pytest.raises(clean.AnswersFormatError, match="characters of JSON text per row"):
+        copy_stage.compact_rows(scan.RowsFile(str(path)))  # a file on disk: refused while it is read
+    assert all(n < clean.MAX_ANSWERS_ROW_CHARS for n in signed)
+
+
+def test_compacting_a_file_stops_at_its_deadline():
+    from validator.side_tournament import clean
+
+    rows = [{"id": f"q{i}", "completion": " ".join(f"a{i}x{k}" for k in range(40))} for i in range(50)]
+    with pytest.raises(clean.AnswersTooSlow, match="time budget"):
+        copy_stage.compact_rows(rows, deadline=time.monotonic() - 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, permanent",
+    [(OSError("bucket read failed"), False), (MemoryError(), False), ("huge", True)],
+)
+async def test_a_file_the_check_cannot_read_raises_for_that_file_only(monkeypatch, failure, permanent):
+    from datetime import timezone
+
+    rows = {h: [{"id": f"q{i}", "completion": " ".join(f"{h}{i}x{k}" for k in range(40))} for i in range(5)] for h in "ab"}
+    entries = [{"hotkey": h, "committed_at": datetime(2027, 1, 1, tzinfo=timezone.utc)} for h in "ab"]
+    stage_rows = [{"hotkey": h, "scanned_at": datetime(2027, 1, 1), "rejected_at": None} for h in "ab"]
+
+    async def load(hotkey):
+        if hotkey == "b":
+            if failure == "huge":
+                return [{"id": "q1", "completion": "x " * 600_000}]
+            raise failure
+        return rows[hotkey]
+
+    recorded = []
+
+    async def record(*args):
+        recorded.append(args)
+
+    monkeypatch.setattr(copy_stage, "record_side_answers_copy_check", record)
+    with pytest.raises(copy_stage.CopyFileFailed) as raised:
+        await copy_stage.run_stage_copy_check("t", "if", entries, stage_rows, None, load, file_budget_s=60)
+    assert raised.value.hotkey == "b" and raised.value.permanent is permanent
+    assert not recorded  # nothing is stored as checked while a file is missing from the check

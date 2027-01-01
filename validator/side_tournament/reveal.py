@@ -24,6 +24,7 @@ import validator.infrastructure.service_constants as service_cst
 from core.logging import get_logger
 from validator.db.database import PSQLDB
 from validator.infrastructure.minio_client import async_minio_client
+from validator.side_tournament import clean
 from validator.side_tournament import contamination
 from validator.side_tournament import repo_answers
 from validator.side_tournament.prep_worker import iter_json_list
@@ -81,7 +82,8 @@ async def read_rows(object_key: str) -> list:
     the file's bytes or text as well."""
     with tempfile.TemporaryDirectory() as scratch:
         path = await download_to(object_key, os.path.join(scratch, "rows.json"))
-        return await asyncio.to_thread(lambda: list(iter_json_list(path, max_bytes=NO_CAP)))
+        max_item_chars = clean.MAX_ANSWERS_ROW_CHARS + clean.STORED_ROW_SLACK_CHARS  # a stored file: rows passed the cap
+        return await asyncio.to_thread(lambda: list(iter_json_list(path, max_bytes=NO_CAP, max_item_chars=max_item_chars)))
 
 
 async def reveal_entry_answers(tournament_id: str, submission: dict, github_token: str | None, psql_db: PSQLDB) -> str:

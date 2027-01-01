@@ -3,7 +3,8 @@
     python -m validator.side_tournament.prep_worker --raw RAW --stage STAGE --train-ids TRAIN --pool-ids POOL \\
         --extras EXTRAS [--out OUT]
 
-RAW is the miner's revealed answers file (a JSON list of {"id", "completion"}, at most clean.MAX_ANSWERS_BYTES). TRAIN and
+RAW is the miner's revealed answers file (a JSON list of {"id", "completion"}, at most clean.MAX_ANSWERS_BYTES, each row at
+most clean.MAX_ANSWERS_ROW_CHARS characters of JSON text). TRAIN and
 POOL hold one question id per line: the stage's train ids and its drawn pool ids. EXTRAS is JSON Lines, one
 {"id": question id, "extra": pool.Candidate.grading_extra()} per question (the driver's run.question_extras). OUT
 (default RAW + ".cleaned.json") gets the cleaned rows as a JSON list, each with its "score" when graded: the file
@@ -50,10 +51,17 @@ class PrepReports:
         return {"clean": asdict(self.clean), "grade": {**asdict(self.grade), "mean_score": self.grade.mean_score}}
 
 
-def iter_json_list(path: str, read_bytes: int = READ_BYTES, max_bytes: int = clean.MAX_ANSWERS_BYTES) -> Iterator[object]:
+def iter_json_list(
+    path: str,
+    read_bytes: int = READ_BYTES,
+    max_bytes: int = clean.MAX_ANSWERS_BYTES,
+    max_item_chars: int = clean.MAX_ANSWERS_ROW_CHARS,
+) -> Iterator[object]:
     """The items of the JSON list in path, one at a time, reading read_bytes at a time (an item longer than that is read
     in as many reads as it needs). clean.AnswersFormatError when the file is over max_bytes, not UTF-8, or not a JSON
-    list, as clean.parse_answers would say."""
+    list, as clean.parse_answers would say, or when an item's JSON text is over max_item_chars: that is found while the
+    item is still being read (at most about max_item_chars + read_bytes characters are held), before it is parsed into
+    objects, so no caller ever sees an item over the cap."""
     size = os.path.getsize(path)
     if size > max_bytes:
         raise clean.AnswersFormatError(f"answers file is {size} bytes, over the cap of {max_bytes}")
@@ -112,6 +120,11 @@ def iter_json_list(path: str, read_bytes: int = READ_BYTES, max_bytes: int = cle
                 except RecursionError as e:
                     raise clean.AnswersFormatError(f"answers file is not valid JSON: {e}") from e
                 except json.JSONDecodeError as e:
+                    if len(buffer) - position > max_item_chars:
+                        # Complete items would have parsed: this one is over the cap (or broken past it). Read no further.
+                        raise clean.AnswersFormatError(
+                            f"answers file {clean.row_too_long_reason(max_item_chars)} (or a row that is not valid JSON)"
+                        ) from e
                     # Perhaps the item runs past the buffer: read on (at least as much again) and retry.
                     if more(len(buffer) - position):
                         continue
@@ -121,6 +134,8 @@ def iter_json_list(path: str, read_bytes: int = READ_BYTES, max_bytes: int = cle
                     if more(len(buffer) - position):
                         continue
                 break
+            if end - position > max_item_chars:
+                raise clean.AnswersFormatError(f"answers file {clean.row_too_long_reason(max_item_chars)}")
             position = end
             yield item
 

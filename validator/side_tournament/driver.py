@@ -136,6 +136,16 @@ SIDE_REVIEW_HOLD_HOURS = review.Q7_REVIEW_HOLD_HOURS
 SIDE_ANSWERS_FILE_BUDGET_SECONDS = float(os.getenv("SIDE_ANSWERS_FILE_BUDGET_SECONDS", "5400"))
 # Stage files cleaned and graded (or scanned) at once: a slow file does not hold up the others.
 SIDE_PREP_CONCURRENCY = max(1, int(os.getenv("SIDE_PREP_CONCURRENCY", "4")))
+# Bounded retries of one stage file (process-local counts, as the Lium failure counts): a file on which the stage's grader
+# failed this many times (grade.GraderFailed: it crashed, ran past its bound or gave no result) while the same grader
+# graded another file of the stage, or that the copy check could not read this many times, is rejected with the reason.
+# Only that file: the stage's check and round 1 go on with the others. A grader that has graded no file of the stage is
+# retried until the stage grace (an outage is not a file's fault).
+SIDE_FILE_ATTEMPTS = 3
+_GRADER_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, hotkey) -> grader failures
+_GRADER_WORKED: set[tuple[str, str]] = set()  # (tournament, stage) whose grader graded a file in this process
+_COPY_FILE_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, hotkey) -> copy check read failures
+_COPY_STAGE_FAILURES: dict[tuple[str, str], int] = {}  # (tournament, stage) -> copy check failures not of one file
 # The final's time budget after round 2 is published (final_stage_hours): past it run_final_step is no longer called and an
 # operator concludes or fails the final (ops/tools/side_tournament/final_operator.py). It is the sum of the final's own
 # steps in their worst case, with a margin; env SIDE_FINAL_STAGE_HOURS overrides it. Bot estimates of the steps that have
@@ -632,6 +642,14 @@ async def _clean_one(run: _Run, row: dict) -> None:
         except clean.AnswersFormatError as e:
             await _reject_file(run, row, str(e))
             return
+        except grade.GraderFailed as e:
+            key = (tid, stage, hotkey)
+            _GRADER_FAILURES[key] = _GRADER_FAILURES.get(key, 0) + 1
+            if (tid, stage) in _GRADER_WORKED and _GRADER_FAILURES[key] >= SIDE_FILE_ATTEMPTS:
+                await _reject_file(run, row, f"the {stage} grader failed on this file {_GRADER_FAILURES[key]} times ({e})")
+                return
+            raise
+        _GRADER_WORKED.add((tid, stage))
         await reveal.upload_stage_file(tid, hotkey, stage, out_path)
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
     await side_sql.mark_side_answers_cleaned(
@@ -795,9 +813,16 @@ def _roster_complete(entries: dict[str, dict], files: list[dict], now: datetime,
     return not held or now >= drawn_at + timedelta(hours=SIDE_REVIEW_HOLD_HOURS)
 
 
-async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
+async def _copy_checks(
+    run: _Run, entries: dict[str, dict], now: datetime | None = None, grace_end: datetime | None = None
+) -> bool:
     """The copy check of each stage (copy_stage.run_stage_copy_check, the stage's constants), once, on that stage's
-    checked files. False when one could not run (retried)."""
+    checked files, each file within SIDE_ANSWERS_FILE_BUDGET_SECONDS. False when one could not run (retried). Failures
+    are bounded and fail closed for the file concerned only: a file the check cannot read (copy_stage.CopyFileFailed) is
+    rejected at once when it is at fault (a row over the cap, over the budget), else after SIDE_FILE_ATTEMPTS failures;
+    a check that fails otherwise (rollouts, the database) SIDE_FILE_ATTEMPTS times and past the stage grace (grace_end)
+    rejects the stage files it would have checked, which are then played without answers. Nobody plays unchecked
+    answers, and the round is never held for good."""
     tid = run.tournament_id
     for item in stages.CASCADE:
         stage = item.stage.value
@@ -825,9 +850,25 @@ async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
                     run.rollout_chunks,
                     question_texts=await run.question_texts(stage),
                     discord_url=run.config.discord_url,
+                    file_budget_s=SIDE_ANSWERS_FILE_BUDGET_SECONDS,
                 )
-        except Exception as e:  # noqa: BLE001 - answers or rollouts unreadable: nobody plays unchecked, retried next cycle
-            logger.warning(f"Side tournament {tid}: the {stage} copy check could not run, retrying later: {e}")
+        except copy_stage.CopyFileFailed as e:
+            key = (tid, stage, e.hotkey)
+            _COPY_FILE_FAILURES[key] = _COPY_FILE_FAILURES.get(key, 0) + 1
+            if e.permanent or _COPY_FILE_FAILURES[key] >= SIDE_FILE_ATTEMPTS:
+                row = next(r for r in rows if r["hotkey"] == e.hotkey)
+                await _reject_file(run, row, f"the copy check could not read the file: {e.reason}")
+            else:
+                logger.warning(f"Side tournament {tid}: the {stage} copy check could not read a file, retrying later: {e}")
+            return False  # the next cycle checks the stage again, without a rejected file
+        except Exception as e:  # noqa: BLE001 - rollouts or the database: nobody plays unchecked, retried next cycle
+            key = (tid, stage)
+            _COPY_STAGE_FAILURES[key] = _COPY_STAGE_FAILURES.get(key, 0) + 1
+            if _COPY_STAGE_FAILURES[key] >= SIDE_FILE_ATTEMPTS and now is not None and grace_end is not None and now >= grace_end:
+                for row in checked:
+                    await _reject_file(run, row, f"the {stage} copy check could not run in time ({type(e).__name__}: {e})")
+            else:
+                logger.warning(f"Side tournament {tid}: the {stage} copy check could not run, retrying later: {e}")
             return False
         entries.update(await _entries(run))  # a hold changes code_review, which the next stage's check reads
     return True
@@ -867,7 +908,7 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
         files = await _stage_files(run, entries)
 
     # No code review here: it runs after round 1 on its top 8 (_review_field).
-    if not await _copy_checks(run, entries):
+    if not await _copy_checks(run, entries, now, grace_end):
         return None
     # a benchmark hold (like the copy check) keeps the entry out of the roster
     await contamination.apply_benchmark_holds(tid, entries, await _stage_files(run, entries), run.db, run.config.discord_url)

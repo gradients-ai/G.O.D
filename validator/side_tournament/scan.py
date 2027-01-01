@@ -32,6 +32,7 @@ The calls per stage, all before round 1 (every stage's answers file is submitted
 """
 
 import hashlib
+import itertools
 import json
 import re
 import unicodedata
@@ -307,6 +308,7 @@ _BASE64_PIECE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{2,}={0,2}|[A-Za-z0-
 _BASE64_MIN_CHARS = 64
 # a run of at least 16 integers separated by commas (a byte or character-code list)
 _INT_RUN = re.compile(r"\d{1,7}(?:\s*,\s*\d{1,7}){15,}")
+_DIGITS = re.compile(r"\d+")
 MAX_DECODED_CHARS = 1 << 22  # per decoded text: a row cannot make the scan decode without bound
 
 
@@ -347,7 +349,8 @@ def _base64_texts(text: str) -> Iterator[str]:
 
 def _int_texts(text: str) -> Iterator[str]:
     for match in _INT_RUN.finditer(text):
-        codes = [int(value) for value in match.group(0).split(",")][:MAX_DECODED_CHARS]
+        # lazily: only the first MAX_DECODED_CHARS values are ever made ints
+        codes = [int(value.group(0)) for value in itertools.islice(_DIGITS.finditer(match.group(0)), MAX_DECODED_CHARS)]
         if all(code < 256 for code in codes):
             yield bytes(codes).decode("utf-8", errors="ignore")
         elif all(code < 0x110000 for code in codes):
@@ -655,9 +658,12 @@ class RowsFile:
     def __iter__(self) -> Iterator[dict]:
         import sys
 
+        from validator.side_tournament import clean
         from validator.side_tournament.prep_worker import iter_json_list
 
-        return iter(iter_json_list(self.path, max_bytes=sys.maxsize))
+        # A stored file: its rows passed the miner's row cap at reveal and clean, plus the fields the validator adds.
+        max_item_chars = clean.MAX_ANSWERS_ROW_CHARS + clean.STORED_ROW_SLACK_CHARS
+        return iter(iter_json_list(self.path, max_bytes=sys.maxsize, max_item_chars=max_item_chars))
 
 
 def keep_rows(rows: Iterable[dict], report: MinerScanReport) -> Iterator[dict]:

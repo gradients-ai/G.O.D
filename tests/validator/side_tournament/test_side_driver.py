@@ -23,6 +23,7 @@ import validator.db.sql.tasks as task_sql
 import validator.db.sql.tournaments as tournament_sql
 from core.models.tournament_models import TournamentType
 from validator.side_tournament import advance
+from validator.side_tournament import clean
 from validator.side_tournament import copy_stage
 from validator.side_tournament import driver
 from validator.side_tournament import enrol
@@ -154,6 +155,9 @@ class World:
 def world(monkeypatch):
     monkeypatch.setattr(driver, "ROUND_GATES", driver.gates_not_built)  # the real gates: test_side_gates.py
     monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 0.0)  # no wait unless a test sets one; the Q7 wait: test_side_review.py
+    for name in ("_GRADER_FAILURES", "_COPY_FILE_FAILURES", "_COPY_STAGE_FAILURES"):  # process-local retry counts
+        monkeypatch.setattr(driver, name, {})
+    monkeypatch.setattr(driver, "_GRADER_WORKED", set())
     w = World()
     w.clock = SimpleNamespace(now=AFTER)
     config = SimpleNamespace(psql_db=object(), discord_url=None, keypair=None)
@@ -953,6 +957,111 @@ async def test_copy_checks_run_once_across_cycles_and_unreadable_rollouts_hold_r
         "copy_check:if",
         "copy_check:maths",
     ]
+
+
+async def test_a_huge_single_row_rejects_its_file_before_any_signature_and_the_others_play(world, monkeypatch):
+    """One row over clean.MAX_ANSWERS_ROW_CHARS (distinct words, the copy check's worst case): the stage file is rejected
+    while it is read, the copy check never signs the row, and everyone (the same miner's other stages too) plays."""
+    signed: list[int] = []
+    real_signature = driver.copy_stage.copy_check.signature
+
+    def spy(text, *args, **kwargs):
+        signed.append(len(text))
+        return real_signature(text, *args, **kwargs)
+
+    monkeypatch.setattr(driver.copy_stage.copy_check, "signature", spy)
+    words = " ".join(f"w{i}" for i in range(clean.MAX_ANSWERS_ROW_CHARS // 7 + 1000))
+    assert len(words) > clean.MAX_ANSWERS_ROW_CHARS
+    long_rows = _long("maths", "b")
+    huge = long_rows[:3] + [{"id": long_rows[3]["id"], "completion": words}] + long_rows[4:]
+    world.add(A, {"maths": _long("maths", "a")})
+    world.add(B, answers={"maths": huge})
+    assert await _to_round_one(world) == "r1-created"
+    maths = world.files[(B, "maths")]
+    assert maths["rejected_at"] and clean.row_too_long_reason() in maths["rejected_reason"]
+    assert not maths["cleaned_at"] and not any(c == f"upload:maths:{B}" for c in world.calls)
+    assert signed and max(signed) < clean.MAX_ANSWERS_ROW_CHARS  # A's maths rows were signed, B's huge row never
+    assert world.files[(A, "maths")]["copy_checked_at"]
+    assert not world.files[(B, "if")]["rejected_at"] and not world.files[(A, "maths")]["rejected_at"]
+    assert set(world.created(1)) == {A, B}
+
+
+async def test_a_file_the_copy_check_cannot_read_is_rejected_after_bounded_retries_and_only_it(world, monkeypatch):
+    """A cleaned file the copy check cannot load (here: its download fails every time) is retried SIDE_FILE_ATTEMPTS
+    times, then only that file is rejected and round 1 starts; nobody plays unchecked answers meanwhile."""
+    world.add(A)
+    world.add(B)
+    real_download = driver.reveal.download_to
+    attempts = []
+
+    async def download(key, path):
+        if "side-copy-" in path and key == reveal.cleaned_object_key(TID, B, "if"):
+            attempts.append(key)
+            raise OSError("bucket read failed")
+        return await real_download(key, path)
+
+    monkeypatch.setattr(driver.reveal, "download_to", download)
+    assert await step(world) == "pool"
+    for _ in range(driver.SIDE_FILE_ATTEMPTS - 1):
+        assert await step(world) == "prepare"
+        assert not world.files[(B, "if")]["rejected_at"] and not any(c.startswith("create:") for c in world.calls)
+    assert await step(world) == "prepare"  # the last attempt rejects the file; the next cycle checks the rest
+    assert world.files[(B, "if")]["rejected_at"] and "copy check could not read" in world.files[(B, "if")]["rejected_reason"]
+    assert len(attempts) == driver.SIDE_FILE_ATTEMPTS
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B} and world.files[(A, "if")]["copy_checked_at"]
+    assert not world.files[(B, "maths")]["rejected_at"] and not world.files[(A, "if")]["rejected_at"]
+
+
+async def test_a_copy_check_that_cannot_run_rejects_its_stage_files_only_after_the_grace(world):
+    world.add(A, {"maths": _long("maths", "a")})
+    world.rollouts_fail = True
+    assert await step(world) == "pool"
+    for _ in range(driver.SIDE_FILE_ATTEMPTS + 1):
+        assert await step(world) == "prepare"  # before the grace: retried, nobody plays unchecked
+    assert not world.files[(A, "maths")]["rejected_at"]
+    world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
+    assert await step(world) == "prepare"
+    assert "copy check could not run in time" in world.files[(A, "maths")]["rejected_reason"]
+    assert await step(world) == "r1-created"  # fail closed for that stage's files; the round is not held for good
+    assert set(world.created(1)) == {A} and not world.files[(A, "if")]["rejected_at"]
+
+
+async def test_a_file_the_grader_keeps_failing_on_is_rejected_after_bounded_retries(world, monkeypatch):
+    """The grader crashes (grade.GraderFailed) on one file only, while it grades the others: that file is rejected after
+    SIDE_FILE_ATTEMPTS attempts instead of holding a slot until the stage grace."""
+    real = driver.clean_and_grade_file
+
+    async def crashes_on_b(stage, raw_path, *args, **kwargs):
+        if stage == "code" and b"poison" in open(raw_path, "rb").read():
+            raise grade.GraderFailed("the code grader ran past its bound")
+        return await real(stage, raw_path, *args, **kwargs)
+
+    monkeypatch.setattr(driver, "clean_and_grade_file", crashes_on_b)
+    poison = [{"id": f"{PREFIX['code']}{i}", "completion": f"poison {i}"} for i in range(5)]
+    world.add(A)
+    world.add(B, answers={"code": poison})
+    assert await step(world) == "pool"
+    for _ in range(driver.SIDE_FILE_ATTEMPTS - 1):
+        assert await step(world) == "prepare"
+        assert not world.files[(B, "code")]["rejected_at"]
+    result = await step(world)
+    code = world.files[(B, "code")]
+    assert code["rejected_at"] and f"failed on this file {driver.SIDE_FILE_ATTEMPTS} times" in code["rejected_reason"]
+    assert result == "r1-created" or await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B} and not world.files[(A, "code")]["rejected_at"]
+
+
+async def test_a_grader_that_fails_on_every_file_is_retried_not_charged_to_a_file(world, monkeypatch):
+    async def down(*args, **kwargs):
+        raise grade.GraderFailed("the code grader host is down")
+
+    monkeypatch.setattr(driver, "clean_and_grade_file", down)
+    world.add(A)
+    assert await step(world) == "pool"
+    for _ in range(driver.SIDE_FILE_ATTEMPTS + 2):
+        assert await step(world) == "prepare"
+    assert not any(row["rejected_at"] for row in world.files.values())  # an outage is no file's fault
 
 
 async def test_the_real_review_leaves_a_copy_hold_alone(monkeypatch):

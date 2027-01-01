@@ -42,6 +42,7 @@ ROLLOUT_SHARE_THRESHOLD = 0.3  # a miner is flagged when MORE than this share of
 LSH_BANDS = 21
 LSH_ROWS = 6
 _VERIFY_CHUNK = 200_000  # candidate pairs verified per numpy step, bounds the (chunk, SIGNATURE_SIZE) compare buffer
+_SIGNATURE_CHUNK = 8192  # shingles hashed per numpy step of signature: bounds its (chunk, SIGNATURE_SIZE) buffer to 8 MiB
 _SEED = 20261224
 _MASK = (1 << 64) - 1
 _NON_WORD = re.compile(r"[^\w\s]|_", re.UNICODE)
@@ -106,8 +107,12 @@ def signature(text: str, min_words: int = MIN_WORDS, skip: frozenset[int] = froz
     if not grams:
         return None
     hashes = np.fromiter(grams, dtype=np.uint64, count=len(grams))
+    out = np.full(SIGNATURE_SIZE, np.iinfo(np.uint64).max, dtype=np.uint64)
     with np.errstate(over="ignore"):  # uint64 arithmetic wraps mod 2**64 by design
-        return (hashes[:, None] * _A[None, :] + _B[None, :]).min(axis=0)
+        for start in range(0, len(hashes), _SIGNATURE_CHUNK):  # the same minimum, a chunk of shingles at a time
+            chunk = hashes[start : start + _SIGNATURE_CHUNK]
+            np.minimum(out, (chunk[:, None] * _A[None, :] + _B[None, :]).min(axis=0), out=out)
+    return out
 
 
 def similarity(sig_a: np.ndarray, sig_b: np.ndarray) -> float:

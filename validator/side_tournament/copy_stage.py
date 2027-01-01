@@ -19,6 +19,7 @@ holds (record_side_answers_copy_check).
 """
 
 import asyncio
+import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -43,22 +44,42 @@ HOLDABLE = frozenset({None, "clean"})
 ReadObject = Callable[[str], Awaitable[bytes]]
 
 
+class CopyFileFailed(RuntimeError):
+    """One miner's stage file could not be read into the copy check. permanent: the file itself is at fault (not an
+    answers file, a row over clean.MAX_ANSWERS_ROW_CHARS, more than clean.MAX_ANSWERS_ROWS rows, or past its time budget)
+    and is rejected at once; otherwise (a download or memory failure) the caller retries it a bounded number of times,
+    then rejects it. Either way only that file is rejected and the stage's check runs on the others."""
+
+    def __init__(self, hotkey: str, reason: str, permanent: bool):
+        super().__init__(f"{hotkey}: {reason}")
+        self.hotkey, self.reason, self.permanent = hotkey, reason, permanent
+
+
 def compact_rows(
     rows: Iterable[dict],
     min_words: int = copy_check.MIN_WORDS,
     question_texts: Mapping[str, str] | None = None,
     rollout_check: bool = False,
     max_rows: int = clean.MAX_ANSWERS_ROWS,
+    deadline: float | None = None,
+    max_row_chars: int = clean.MAX_ANSWERS_ROW_CHARS,
 ) -> list[dict]:
     """Only what copy_check reads, rows streamed: per row long enough to be compared its id and MinHash signature (with
     its question's shingles left out, as find_copy_pairs does) and, for the rollout check, its plain signature. No
-    completion text is kept: memory is about 1 KiB per row (2 KiB with rollouts), at most max_rows rows."""
+    completion text is kept: memory is about 1 KiB per row (2 KiB with rollouts), at most max_rows rows, and a row's
+    signature works on a bounded buffer (copy_check._SIGNATURE_CHUNK). clean.AnswersFormatError for more than max_rows
+    rows or a completion over max_row_chars (checked before it is signed; a scan.RowsFile already refuses such a row
+    while reading it); clean.AnswersTooSlow past deadline (time.monotonic())."""
     skip = copy_check.QuestionSkip(question_texts)
     out: list[dict] = []
     for index, row in enumerate(rows):
         if index >= max_rows:
-            raise ValueError(f"the cleaned file {clean.too_many_rows_reason(max_rows)}")
+            raise clean.AnswersFormatError(f"the cleaned file {clean.too_many_rows_reason(max_rows)}")
+        if deadline is not None and time.monotonic() > deadline:
+            raise clean.AnswersTooSlow(f"the copy check passed the file's time budget after {index} rows")
         text = row.get("completion") or ""
+        if len(text) > max_row_chars:
+            raise clean.AnswersFormatError(f"the cleaned file {clean.row_too_long_reason(max_row_chars)}")
         if len(copy_check.normalise(text)) < min_words:
             continue
         qid = str(row["id"])
@@ -122,14 +143,16 @@ async def run_stage_copy_check(
     load_rollout_chunks: Callable[[set[str]], Awaitable[Iterator[dict[str, list[str]]]]] | None = None,
     question_texts: dict[str, str] | None = None,
     discord_url: str | None = None,
+    file_budget_s: float | None = None,
 ) -> dict[str, str] | None:
     """One stage's copy check (cascade), before round 1. entries: the live side_submissions rows; stage_rows: the
     stage's side_submission_answers rows. Checks the miners whose entry is not excluded and whose stage file is cleaned
     and scanned and not rejected; stores the result on the stage rows and holds the flagged entries (only where the
     entry has no status yet or a clean one, HOLDABLE). Returns the holds placed (hotkey -> reason), None when the stage's
     check already ran or there is nobody to check. question_texts (question id -> text) keeps honest restatements of a
-    question from matching. load_rollout_chunks is read for maths only. Raises when answers or rollouts cannot be read
-    (retried next cycle)."""
+    question from matching. load_rollout_chunks is read for maths only. file_budget_s bounds the time spent on one
+    miner's file. CopyFileFailed when one miner's file cannot be read into the check (the caller rejects or retries that
+    file); other errors (rollouts or the database) raise as they are (retried next cycle)."""
     stage = stages.as_stage(stage)
     cfg = copy_check.stage_copy_config(stage)
     if any(row.get("copy_checked_at") for row in stage_rows):
@@ -149,8 +172,16 @@ async def run_stage_copy_check(
     answers: dict[str, list[dict]] = {}
     rollout_check = bool(cfg.rollout_check and load_rollout_chunks is not None)
     for hotkey in checked:
-        rows = await load_answers(hotkey)  # a list, or a scan.RowsFile streamed from disk
-        answers[hotkey] = await asyncio.to_thread(compact_rows, rows, cfg.min_words, question_texts, rollout_check)
+        deadline = time.monotonic() + file_budget_s if file_budget_s is not None else None
+        try:
+            rows = await load_answers(hotkey)  # a list, or a scan.RowsFile streamed from disk
+            answers[hotkey] = await asyncio.to_thread(
+                compact_rows, rows, cfg.min_words, question_texts, rollout_check, deadline=deadline
+            )
+        except clean.AnswersFormatError as e:  # AnswersTooSlow too: the file's own fault
+            raise CopyFileFailed(hotkey, str(e), permanent=True) from e
+        except Exception as e:  # noqa: BLE001 - a download or memory failure: retried a bounded number of times
+            raise CopyFileFailed(hotkey, f"{type(e).__name__}: {e}", permanent=False) from e
         del rows
     for row in stage_rows:  # a stage file's own commit time, when it has one, orders the pair
         if row["hotkey"] in answers and row.get("committed_at"):

@@ -15,6 +15,14 @@ MAX_ANSWERS_BYTES = 1024 * 1024 * 1024
 # row's tests run up to their time limit), the scan, and the copy check's memory (one 1 KiB signature per row and
 # entrant). Over it, the stage is rejected with a reason and played without answers.
 MAX_ANSWERS_ROWS = 100_000
+# MINER-FACING: at most this many characters of JSON text per answers row (the row object as written in the file, its
+# completion included). A longer row rejects its stage's files, read no further: the stage is played without answers.
+# It bounds what one row can cost every step that reads it whole (the parser, the clean, the scan's word lists and
+# decoders, the copy check's signature). A completion of 32,768 tokens is about 150,000 characters.
+MAX_ANSWERS_ROW_CHARS = 1_000_000
+# The stored files the validator writes (revealed, cleaned) carry a row a little longer than the miner's (the score
+# fields): their readers allow this much more.
+STORED_ROW_SLACK_CHARS = 4096
 BASE64_BLOB_MIN_CHARS = 200
 HEX_BLOB_MIN_CHARS = 200
 
@@ -44,6 +52,10 @@ class AnswersTooSlow(AnswersFormatError):
 
 def too_many_rows_reason(max_rows: int = MAX_ANSWERS_ROWS) -> str:
     return f"holds more than {max_rows} rows, over the cap of {max_rows} rows per stage"
+
+
+def row_too_long_reason(max_row_chars: int = MAX_ANSWERS_ROW_CHARS) -> str:
+    return f"has a row over the cap of {max_row_chars} characters of JSON text per row"
 
 
 @dataclass

@@ -354,3 +354,25 @@ def test_every_stage_has_scan_settings_and_embed_questions():
     (code_q,) = scan.embed_pool_questions("code", [("c0", statement)])
     assert code_q == {"id": "c0", "question": scan.legend(statement)}
     assert scan.embed_pool_questions("maths", [("m1", Q1)]) == [{"id": "m1", "question": Q1}]
+
+
+def test_a_long_integer_list_is_decoded_lazily_up_to_the_cap(monkeypatch):
+    monkeypatch.setattr(scan, "MAX_DECODED_CHARS", 20)
+    text = ",".join(["104", "105"] * 50_000)  # 100,000 values: only the first 20 become ints
+    assert list(scan._int_texts(text)) == ["hi" * 10]
+
+
+def test_a_stored_file_with_a_row_over_the_row_cap_is_refused_while_read(tmp_path):
+    import pytest
+
+    from validator.side_tournament import clean
+
+    limit = clean.MAX_ANSWERS_ROW_CHARS + clean.STORED_ROW_SLACK_CHARS
+    rows = [{"id": "a", "completion": "ok"}, {"id": "b", "completion": "x" * (limit + 1)}]
+    path = tmp_path / "cleaned.json"
+    path.write_text(json.dumps(rows))
+    seen = []
+    with pytest.raises(clean.AnswersFormatError, match="characters of JSON text per row"):
+        for row in scan.RowsFile(str(path)):
+            seen.append(row["id"])
+    assert seen == ["a"]

@@ -174,3 +174,16 @@ def test_the_row_cap_is_the_documented_one():
     assert clean.MAX_ANSWERS_ROWS == 100_000
     doc = open(os.path.join(os.path.dirname(__file__), "../../../docs/miner_cascade.md"), encoding="utf-8").read()
     assert "100,000 rows" in doc
+
+
+def test_a_row_over_the_row_cap_rejects_its_stage_and_is_read_no_further(tmp_path):
+    from validator.side_tournament import clean
+
+    words = " ".join(f"w{i}" for i in range(clean.MAX_ANSWERS_ROW_CHARS // 6))[: clean.MAX_ANSWERS_ROW_CHARS + 10]
+    write_answers(tmp_path, "maths", "a.json", _rows("a", 2) + [{"id": "a9", "completion": words}] + _rows("b", 2))
+    write_answers(tmp_path, "if", "a.json", _rows("i", 2))
+    listing = repo_answers.list_answers(tmp_path)
+    out = tmp_path / "out.json"
+    with pytest.raises(StageRejected, match="characters of JSON text per row"):
+        repo_answers.read_stage(listing.stages["maths"], str(out))
+    assert repo_answers.read_stage(listing.stages["if"]).rows == 2  # only that stage
