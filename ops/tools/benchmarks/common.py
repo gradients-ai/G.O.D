@@ -77,6 +77,7 @@ class BenchmarkConfig:
             "lcb": cst.LCB_PROBLEMS,
             "maths": cst.MATHS_PROBLEMS,
             "ifeval": cst.IFEVAL_PROMPTS,
+            "mmlu_pro": cst.MMLU_PRO_QUESTIONS,
         }
     )
     margins: dict[str, float] = field(
@@ -85,6 +86,7 @@ class BenchmarkConfig:
             "lcb": cst.LCB_MARGIN,
             "maths": cst.MATHS_MARGIN,
             "ifeval": cst.IFEVAL_MARGIN,
+            "mmlu_pro": cst.MMLU_PRO_MARGIN,
         }
     )
     tb2_runs: int = cst.TB2_RUNS_PER_TASK

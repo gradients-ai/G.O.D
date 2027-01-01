@@ -22,6 +22,7 @@ import pytest
 
 from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
+from ops.tools.benchmarks.constants import BENCHMARK_ALLOWANCES
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_BURN_SHARE
 from validator.side_tournament import final
@@ -166,9 +167,14 @@ class World:
             world.payouts = list(payouts)
             return True
 
-        async def scores(challenger_repo, boss_repo, config):
+        async def scores(tid, challenger_repo, boss_repo, config):
             world.gate_calls.append((challenger_repo, boss_repo))
-            return {name: {"challenger_mean": POINT + up, "boss_mean": POINT} for name, up in world.uplifts.items()}
+            return final.gates.GateRun(
+                round_number=final.SIDE_FINAL_ROUND_NUMBER,
+                benchmarks=list(world.uplifts),
+                per_benchmark={name: {"challenger_mean": POINT + up, "boss_mean": POINT} for name, up in world.uplifts.items()},
+                allowances={name: BENCHMARK_ALLOWANCES[name] for name in world.uplifts},
+            )
 
         side = final.side_sql
         monkeypatch.setattr(side, "get_side_final_verdict", get_verdict)
@@ -365,9 +371,46 @@ async def test_week_two_gate_that_cannot_run_is_retried_not_a_verdict(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_the_real_gate_pod_hook_is_not_built_yet():
-    with pytest.raises(NotImplementedError):
-        await final._benchmark_scores("c", "b", SimpleNamespace())
+async def test_week_two_gates_still_running_hold_the_final(monkeypatch):
+    world = _world({A: 0.9, BOSS: 0.5})
+    config = world.install(monkeypatch)
+
+    async def running(*_):
+        world.gate_calls.append("running")
+
+    monkeypatch.setattr(final, "_benchmark_scores", running)
+    results = await _drive(world, config)
+    assert results[-1] is False and world.verdict is None and world.candidates[A]["gates_passed"] is None
+    assert world.gate_calls  # asked again every step, never a verdict while pending
+
+
+@pytest.mark.asyncio
+async def test_the_final_gates_are_the_gates_module_challenger_against_the_boss(monkeypatch):
+    calls = []
+
+    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config):
+        calls.append((tid, round_number, start_repo, candidate_repo))
+        return None
+
+    monkeypatch.setattr(final.gates, "run_round_gates", run_round_gates)
+    assert await final._benchmark_scores(TID, "challenger", "boss", SimpleNamespace()) is None
+    assert await final._run_gates(TID, "challenger", "boss", SimpleNamespace()) is None
+    assert calls == [(TID, final.SIDE_FINAL_ROUND_NUMBER, "boss", "challenger")] * 2
+
+
+@pytest.mark.asyncio
+async def test_the_final_gate_fails_closed_on_a_benchmark_without_an_allowance(monkeypatch):
+    async def scores(*_):
+        return final.gates.GateRun(
+            round_number=final.SIDE_FINAL_ROUND_NUMBER,
+            benchmarks=["maths", "mmlu_pro"],
+            per_benchmark={name: {"challenger_mean": 0.6, "boss_mean": 0.5} for name in ("maths", "mmlu_pro")},
+            allowances={"maths": 0.02, "mmlu_pro": None},
+        )
+
+    monkeypatch.setattr(final, "_benchmark_scores", scores)
+    passed, view = await final._run_gates(TID, "challenger", "boss", SimpleNamespace())
+    assert passed is False and view["reason"] == "mmlu_pro has no allowance"
 
 
 @pytest.mark.asyncio

@@ -145,6 +145,7 @@ class World:
 
 @pytest.fixture
 def world(monkeypatch):
+    monkeypatch.setattr(driver, "ROUND_GATES", driver.gates_not_built)  # the real gates: test_side_gates.py
     w = World()
     w.clock = SimpleNamespace(now=AFTER)
     config = SimpleNamespace(psql_db=object(), discord_url=None, keypair=None)

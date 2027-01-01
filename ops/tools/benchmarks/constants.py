@@ -4,7 +4,7 @@
 TB2_RUNS_PER_TASK = 5
 # D6 default, waits on WanderingWeights
 TB2_MARGIN = 0.03  # 3 points
-# D6 default, waits on WanderingWeights
+# D6 default, waits on WanderingWeights. More than MathArena/aime_2025 holds (30 problems): a draw takes all 30.
 MATHS_PROBLEMS = 60
 # D6 default, waits on WanderingWeights
 MATHS_SAMPLES_PER_PROBLEM = 16
@@ -20,6 +20,10 @@ IFEVAL_PROMPTS = 300
 IFEVAL_MARGIN = 0.02
 # D6 default, waits on WanderingWeights
 TB2_TASKS = 30  # tasks drawn from the pool for one final
+# Bot default (2027-01-01): MMLU-Pro questions drawn per tournament (one eval shard of at most 500)
+MMLU_PRO_QUESTIONS = 500
+# Bot default: the margin the ops harness (run_benchmark_gates) records next to the lower bound
+MMLU_PRO_MARGIN = 0.02
 
 # Per benchmark: the paired 99% lower bound of (challenger - boss), recorded next to its margin. The bootstrap itself (99%,
 # seeded) is validator.side_tournament.advance.accuracy_gap_lower_bound. It is reported per benchmark; the final's pass/fail is
@@ -39,6 +43,36 @@ BENCHMARK_ALLOWANCES = {
     "ifeval": 0.02,  # measure: A/A noise not yet measured (placeholder, 2 points)
 }
 
+# --- The side tournament's gates on the GRPO eval path (validator/side_tournament/gates.py, build plan C7) ---------------
+# After rounds 1 and 2 (the round's winning candidate against the round's start model): gates.no_regression_rule (DP4:
+# no gate benchmark may fall by more than its allowance). In the final (the challenger against the boss): gates.uplift_rule
+# (D6: average uplift above 0, at most one regression, within its allowance) over the final's gate benchmarks. Items are
+# scored by the absolute GRPO evaluator (k samples per item at its own decoding,
+# validator.evaluation.constants.GRPO_EVAL_SAMPLES_PER_PROMPT), not by this harness's runners.
+#
+# The gate benchmarks per round (bot defaults, 2027-01-01, in stages.StageSpec.gate_benchmarks): R1 (IF) maths, lcb,
+# mmlu_pro (the general check is MMLU-Pro only; ifeval stays out, it is the trained skill); R2 (maths) ifeval, lcb,
+# mmlu_pro; the final (code) ifeval, maths, mmlu_pro, plus tb2 when GATE_TB2_ENABLED.
+#
+# D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
+# figure where one exists, else measured. A float here is that figure. None: NOT MEASURED YET (placeholder): the gate uses
+# the worst-case binomial noise of its own set (gates.noise_allowance: the sd of the difference of two means over n items
+# with k samples each at p = 0.5, rounded up to GATE_ALLOWANCE_STEP), e.g. 500 MMLU-Pro items at k = 4: 1.6 -> 2 points;
+# 30 AIME problems: 6.5 points. Replace each None with an A/A measurement on this eval path.
+GATE_ALLOWANCES: dict[str, float | None] = {
+    "tb2": BENCHMARK_ALLOWANCES["tb2"],  # derived from published run-to-run noise (see BENCHMARK_ALLOWANCES)
+    "ifeval": None,  # placeholder: binomial bound, no published run-to-run figure for this checker
+    "maths": None,  # placeholder: binomial bound
+    "lcb": None,  # placeholder: binomial bound
+    "mmlu_pro": None,  # placeholder: binomial bound (the MMLU-Pro paper's ~2 points is prompt sensitivity, not run-to-run)
+}
+GATE_NOISE_SDS = 1.0  # placeholder: allowance = this many noise sds (then rounded up): "just above the noise"
+GATE_ALLOWANCE_STEP = 0.005
+# Off until the TB2 runner (build plan C8) exists. On without a runner, TB2 fails the final's gate closed.
+GATE_TB2_ENABLED = False
+# Bot default: a gate eval of one model that fails this many times in one validator process fails the gate closed.
+GATE_EVAL_ATTEMPTS = 3
+
 # Item pools. Dataset ids are constants; nothing downloads at import time. None are verified from this box (no network).
 TB2_DATASET = "laude-institute/terminal-bench-2"  # tasks live in a git repo; the loader expects a list of task ids
 LCB_DATASET = "livecodebench/code_generation_lite"
@@ -46,12 +80,17 @@ LCB_RELEASE = "release_latest"  # D6 default: newest release window
 LCB_MIN_CONTEST_DATE = "2025-02-01"  # D6 default: only problems released after this date (contamination window)
 MATHS_DATASET = "MathArena/aime_2025"  # AIME-style, fields: problem, answer
 IFEVAL_DATASET = "google/IFEval"  # D6 default; allenai/IFBench_test is preferred but needs its own checker library
+# The IF gate's source (DG4 open: IFEval or IFBench test). Only IFEVAL_DATASET has a loader and checks.
+IF_GATE_DATASET = IFEVAL_DATASET
+MMLU_PRO_DATASET = "TIGER-Lab/MMLU-Pro"  # test split: 12,032 questions, fields question_id, question, options, answer
+MMLU_PRO_SPLIT = "test"
 
 # Generation.
 MATHS_TEMPERATURE = 0.6
 MATHS_MAX_TOKENS = 16_384
 LCB_MAX_TOKENS = 8_192
 IFEVAL_MAX_TOKENS = 2_048
+MMLU_PRO_MAX_TOKENS = 4_096
 LCB_TEST_TIMEOUT_S = 6.0
 TB2_CONCURRENCY = 4
 GENERATION_CONCURRENCY = 16

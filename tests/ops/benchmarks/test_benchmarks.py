@@ -263,3 +263,151 @@ def test_aa_noise_reports_spread():
     assert out["lb_std"] > 0 and out["lb_min"] <= out["lb_p01"] <= out["lb_mean"] < 0.01
     assert 0.0 <= out["false_fail_rate"] <= 1.0
     assert out == aa_noise(probs, samples_per_item=16, margin=0.02, trials=30, seed=1)
+
+
+# ---- the per-round gate rule (DP4)
+
+
+@pytest.mark.parametrize(
+    "uplifts, passed, reason, regressed",
+    [
+        (dict(lcb=0.05, maths=0.0, mmlu_pro=0.01), True, "passed", []),  # no drop
+        (dict(lcb=-0.02, maths=0.0, mmlu_pro=-0.01), True, "passed", []),  # drops inside (and at) the allowance
+        (dict(lcb=-0.03, maths=0.2, mmlu_pro=0.2), False, "lcb regress beyond the allowance", ["lcb"]),  # no averaging
+        (dict(lcb=-0.03, maths=-0.05, mmlu_pro=0.0), False, "lcb, maths regress beyond the allowance", ["lcb", "maths"]),
+    ],
+)
+def test_no_regression_rule_table(uplifts, passed, reason, regressed):
+    from ops.tools.benchmarks.gates import no_regression_rule
+
+    out = no_regression_rule(_scores(**uplifts), {"lcb": 0.02, "maths": 0.04, "mmlu_pro": 0.02})
+    assert (out.passed, out.reason, out.regressed) == (passed, reason, regressed)
+    assert out.dropped == sorted(name for name, uplift in uplifts.items() if uplift < 0)
+
+
+def test_no_regression_rule_fails_closed_on_missing_errored_or_unallowed_benchmarks():
+    from ops.tools.benchmarks.gates import no_regression_rule
+
+    allow = {"lcb": 0.02, "mmlu_pro": 0.02}
+    assert no_regression_rule(_scores(lcb=0.1), allow).reason == "mmlu_pro has no result"
+    errored = {**_scores(lcb=0.1), "mmlu_pro": {"error": "RuntimeError: no pool", "challenger_mean": 0.9, "boss_mean": 0.1}}
+    assert no_regression_rule(errored, allow).reason == "mmlu_pro has no result"
+    half = {**_scores(lcb=0.1), "mmlu_pro": {"challenger_mean": 0.5, "boss_mean": None}}
+    assert not no_regression_rule(half, allow).passed
+    assert (
+        no_regression_rule(_scores(lcb=0.1, mmlu_pro=0.1), {"lcb": 0.02, "mmlu_pro": None}).reason == "mmlu_pro has no allowance"
+    )
+    assert no_regression_rule(_scores(lcb=0.1), allow, benchmarks=("lcb", "tb2")).reason == "tb2 has no result"
+    assert no_regression_rule({}, {}).reason == "no benchmark"
+    assert no_regression_rule(_scores(lcb=0.1), allow, benchmarks=("lcb",)).passed  # only the listed benchmarks
+
+
+def test_noise_allowance_is_the_binomial_bound_rounded_up():
+    from ops.tools.benchmarks.gates import noise_allowance
+
+    assert noise_allowance(500, 4) == pytest.approx(0.02)  # 1.6 points -> 2
+    assert noise_allowance(30, 4) == pytest.approx(0.065)  # 6.45 points -> 6.5
+    assert noise_allowance(500, 4, sds=2.0) == pytest.approx(0.035)
+    with pytest.raises(ValueError):
+        noise_allowance(0, 4)
+
+
+# ---- MMLU-Pro
+
+
+def _mmlu_row(qid=70, answer="C", n=10, **extra):
+    return {
+        "question_id": qid,
+        "question": " Which is third? ",
+        "options": [f"option {i}" for i in range(n)],
+        "answer": answer,
+        "answer_index": "ABCDEFGHIJ".find(answer),
+        "category": "math",
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "completion, score",
+    [
+        ("<think>the answer is (A)? no</think>The answer is (C).", 1.0),  # reasoning before </think> is ignored
+        ("<think>The answer is (C)</think>The answer is (B).", 0.0),
+        ("Some reasoning. the answer is C", 1.0),  # no think tags: the whole text
+        ("the answer is (B) ... wait, the answer is (C)", 1.0),  # last match wins
+        ("</think>\\boxed{C}", 1.0),
+        ("</think>\\boxed{\\text{(C)}}", 1.0),
+        ("</think>Final Answer: C", 1.0),
+        ("</think>I think it is C.", 0.0),  # no answer phrase: the pronoun I is never an option, nothing is guessed
+        ("</think>The answer is (c)", 0.0),  # the letter must be a capital
+        ("</think>", 0.0),
+        ("</think>The answer is Clearly wrong", 0.0),  # C followed by letters is a word, not a letter
+    ],
+)
+def test_mmlu_pro_reward_reads_the_letter_after_think(completion, score):
+    from ops.tools.benchmarks.mmlu_pro import mmlu_pro_reward
+
+    assert mmlu_pro_reward([completion], extra_data=[{"answer": "C", "n_options": 10}]) == [score]
+
+
+def test_mmlu_pro_reward_rows_and_options():
+    import json
+
+    from ops.tools.benchmarks.mmlu_pro import mmlu_pro_reward
+
+    # a letter past the row's options scores 0; JSON text rows; a row without a gold letter scores 0
+    assert mmlu_pro_reward(["The answer is (E)"], extra_data=[{"answer": "E", "n_options": 4}]) == [0.0]
+    assert mmlu_pro_reward(["The answer is (E)"], extra_data=[json.dumps({"answer": "E", "n_options": 5})]) == [1.0]
+    assert mmlu_pro_reward(["The answer is (E)"], extra_data=[{"n_options": 5}]) == [0.0]
+    assert mmlu_pro_reward(["The answer is (A)", "x"], extra_data=None) == [0.0, 0.0]
+    chat = [[{"role": "assistant", "content": "The answer is (A)"}]]
+    assert mmlu_pro_reward(chat, extra_data=[{"answer": "A"}]) == [1.0]  # one row for every completion, 10 options
+
+
+def test_mmlu_pro_reward_source_runs_on_its_own():
+    """The reward ships as source (the evaluator execs it): it must not need this module's names."""
+    from ops.tools.benchmarks.mmlu_pro import mmlu_pro_reward_function
+
+    reward = mmlu_pro_reward_function()
+    namespace: dict = {}
+    exec(reward.reward_func, namespace)  # noqa: S102 - the repo's own source
+    assert namespace["mmlu_pro_reward"](["</think>The answer is (J)"], extra_data=[{"answer": "J"}]) == [1.0]
+
+
+def test_mmlu_pro_items_from_rows_and_the_scorer():
+    from ops.tools.benchmarks import mmlu_pro
+
+    item = mmlu_pro.item_from_row(_mmlu_row())
+    assert item.id == "70" and item.data == {"question": "Which is third?", "answer": "C", "n_options": 10, "category": "math"}
+    assert "Question: Which is third?" in item.prompt and "J. option 9" in item.prompt and "The answer is (X)" in item.prompt
+    assert mmlu_pro.item_from_row(_mmlu_row(answer="E", n=4)) is None  # gold letter outside the options
+    assert mmlu_pro.item_from_row(_mmlu_row(question="")) is None
+    assert mmlu_pro.item_from_row(_mmlu_row(n=1)) is None
+    assert mmlu_pro.score_completions(["The answer is (C)", "The answer is (D)"], "C") == 0.5
+    assert mmlu_pro.score_completions([], "C") == 0.0
+
+
+def test_mmlu_pro_loads_a_local_parquet_fixture(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ops.tools.benchmarks import mmlu_pro
+
+    rows = [_mmlu_row(qid=i, answer="ABCD"[i % 4], n=4 + i % 7) for i in range(12)] + [_mmlu_row(qid=99, answer="Z")]
+    path = tmp_path / "mmlu_pro.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    items = mmlu_pro.load_items_from_parquet(str(path), batch_size=5)
+    assert [item.id for item in items] == [str(i) for i in range(12)]  # the malformed row is dropped
+    assert items[5].data["n_options"] == 4 + 5 % 7
+
+
+async def test_mmlu_pro_runner_scores_greedy_completions():
+    from ops.tools.benchmarks import mmlu_pro
+
+    class Client:
+        async def complete(self, model_repo, prompt, *, n, temperature, max_tokens):
+            return ["<think>hmm</think>The answer is (C)." if model_repo == "good" else "The answer is (A)."]
+
+    items = [mmlu_pro.item_from_row(_mmlu_row(qid=i)) for i in range(3)]
+    config = BenchmarkConfig(client=Client())
+    assert await mmlu_pro.run("good", items, config) == [1.0, 1.0, 1.0]
+    assert await mmlu_pro.run("bad", items, config) == [0.0, 0.0, 0.0]

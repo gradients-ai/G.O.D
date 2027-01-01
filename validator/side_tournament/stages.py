@@ -81,7 +81,8 @@ class StageSpec:
     dataset_source: str  # "affine_build": the pinned content-service build; "stage_manifest": a frozen stage file set
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
-    gate_benchmarks: tuple[str, ...] = field(default=())  # default (C7): the other stages' benchmarks
+    # bot default (C7, 2027-01-01): the other stages' benchmarks and MMLU-Pro, never the stage's own skill (gates.py)
+    gate_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
     # each file's sha256); the task's train and test files by name (code: one questions file for both).
@@ -108,7 +109,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=4,
-        gate_benchmarks=("maths", "lcb"),
+        gate_benchmarks=("maths", "lcb", "mmlu_pro"),  # bot default: MMLU-Pro is the general check; not ifeval
         # TODO(dataset_version): set the version and manifest sha256 once the IF set (build_if_dataset.py) is uploaded
         # to side/datasets/if/<version>/; until then SIDE_DATASET_VERSION_IF / SIDE_DATASET_MANIFEST_SHA256_IF.
         dataset_version=None,
@@ -125,7 +126,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="affine_build",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
         keep_after=1,
-        gate_benchmarks=("ifeval", "lcb"),
+        gate_benchmarks=("ifeval", "lcb", "mmlu_pro"),  # bot default
     ),
     Stage.CODE: StageSpec(
         stage=Stage.CODE,
@@ -138,7 +139,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
-        gate_benchmarks=("ifeval", "maths"),
+        gate_benchmarks=("ifeval", "maths", "mmlu_pro"),  # bot default; gates.round_benchmarks adds tb2 when enabled
         # TODO(dataset_version): set the version and manifest sha256 once the code set (build_code_dataset.py) is
         # uploaded to side/datasets/code/<version>/; until then SIDE_DATASET_VERSION_CODE / SIDE_DATASET_MANIFEST_SHA256_CODE.
         dataset_version=None,

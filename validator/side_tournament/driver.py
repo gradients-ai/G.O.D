@@ -80,6 +80,7 @@ from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
 from validator.side_tournament import extensions
+from validator.side_tournament import gates
 from validator.side_tournament import grade
 from validator.side_tournament import pool
 from validator.side_tournament import reveal
@@ -177,7 +178,7 @@ async def gates_not_built(
     return GateOutcome(passed=True, gates={"status": "not_built", "note": "per-round gates (build plan C7) not built"}, ran=False)
 
 
-ROUND_GATES: RoundGates = gates_not_built  # C7 replaces it with gates.run_round_gates
+ROUND_GATES: RoundGates = gates.driver_round_gates  # C7: run_round_gates, then no_regression_rule
 
 
 async def _fetch_build(config: Config, build_id: int | None):

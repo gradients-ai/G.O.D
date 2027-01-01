@@ -16,7 +16,8 @@ holds, and returns True once the verdict is recorded (a later call returns True 
    per call), keeping the same questions, decoding and eval-set fingerprint for both;
 4. the challenger is paired against the boss with advance.final_beats_boss (99% lower bound of challenger - boss above 0);
 5. from week 2, a challenger that beat the boss goes through the benchmark gates (D6): ops.tools.benchmarks.gates.uplift_rule
-   over the per-benchmark scores of _benchmark_scores (the gate pod, D6b, not built yet);
+   over the per-benchmark scores of gates.run_round_gates (the final's gate benchmarks on the GRPO eval path, one step per
+   call; a benchmark that cannot run fails the gate closed);
 6. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
    tournaments' rule, 2nd place plus a bonus per task the overall challenger won against the boss, see place_payouts). Week 1: the
    challenger wins and becomes the champion, the boss's result is recorded as a baseline. Week 2+: a challenger that beat the
@@ -40,6 +41,7 @@ from validator.app.config import Config
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_BURN_SHARE
 from validator.side_tournament import evals
+from validator.side_tournament import gates
 from validator.side_tournament import rounds
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
@@ -257,22 +259,23 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
     return len(todo) == 1
 
 
-async def _benchmark_scores(challenger_repo: str, boss_repo: str, config: Config) -> dict[str, dict]:
-    """Per benchmark {challenger_mean, boss_mean} (or an error) of the two final models, the shape of
-    ops.tools.benchmarks.gates.GateResults.per_benchmark.
-
-    TODO(D6b): run the gates as a Runpod pod through the existing remote eval launch (as embed_job.py does with
-    docker_evaluation's remote launch), building an ops.tools.benchmarks.common.BenchmarkConfig inside the pod
-    (run_benchmark_gates needs one, not the validator Config), and return its per_benchmark. Until then the gate cannot run:
-    a week-2 final whose challenger beat the boss waits here, and the driver's operator alert fires after
-    SIDE_FINAL_STAGE_HOURS."""
-    raise NotImplementedError("the benchmark gate pod (D6b) is not built")
+async def _benchmark_scores(tournament_id: str, challenger_repo: str, boss_repo: str, config: Config) -> gates.GateRun | None:
+    """One step of the final's gates (gates.run_round_gates on the final's gate benchmarks, the challenger against the
+    boss): per benchmark {challenger_mean, boss_mean} or an error (fail closed). None while the gate evals run."""
+    return await gates.run_round_gates(tournament_id, SIDE_FINAL_ROUND_NUMBER, boss_repo, challenger_repo, config)
 
 
-async def _run_gates(challenger_repo: str, boss_repo: str, config: Config) -> tuple[bool, dict]:
+async def _run_gates(tournament_id: str, challenger_repo: str, boss_repo: str, config: Config) -> tuple[bool, dict] | None:
+    """The final gate (D6, uplift_rule) over the final's gate benchmarks; None while the gate evals still run."""
     from ops.tools.benchmarks.gates import uplift_rule
 
-    rule = uplift_rule(await _benchmark_scores(challenger_repo, boss_repo, config))
+    run = await _benchmark_scores(tournament_id, challenger_repo, boss_repo, config)
+    if run is None:
+        return None
+    allowances = {name: value for name, value in run.allowances.items() if value is not None}  # None: fails closed
+    rule = uplift_rule(run.per_benchmark, tuple(run.benchmarks), allowances)
+    if run.failed is not None:
+        rule = rule.model_copy(update={"passed": False, "reason": run.closed_reason()})
     return rule.passed, _gate_view(rule.model_dump())
 
 
@@ -385,10 +388,13 @@ async def run_final_step(
     if candidate["gates_passed"] is None:
         boss_repo = _repo(await task_sql.get_expected_repo_name(UUID(task_id), BOSS_HOTKEY, db))
         try:
-            passed, gates = await _run_gates(candidate["repo"], boss_repo, config)
+            outcome = await _run_gates(tournament_id, candidate["repo"], boss_repo, config)
         except Exception as error:  # a benchmark run that cannot finish is retried, never a verdict
             logger.error(f"Side final {tournament_id}: gates of {challenger[:8]} failed to run, will retry: {error}")
             return False
-        await side_sql.update_side_final_gates(tournament_id, challenger, passed, gates, db)
+        if outcome is None:  # the gate evals are still running
+            return False
+        passed, gate_view = outcome
+        await side_sql.update_side_final_gates(tournament_id, challenger, passed, gate_view, db)
         candidate = {**candidate, "gates_passed": passed}
     return await _conclude(tournament_id, challenger, runner_up, previous, bool(candidate["gates_passed"]), absent, config)
