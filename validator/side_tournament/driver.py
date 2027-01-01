@@ -293,9 +293,10 @@ async def load_extension_records(
         raise ValueError(f"The {stage.value} task was made from {task.ds}, the stage's question set is {files.source_ref}")
     train_ds, test_ds = await stage_data.load_stage_datasets(files)
     key = stages.question_id_key(stage)
-    rows = standardize_grpo_column_names(
-        question_rows(train_ds, test_ds, set(question_ids), "extension questions", key=key), task
-    )
+    # The stage files carry the raw "extra" column (stage_task); a task read back from the database names the standard
+    # column (extra_data) instead, which would leave "extra" unrenamed and the ids dropped from the records.
+    raw = task.model_copy(update={"extra_column": "extra"})
+    rows = standardize_grpo_column_names(question_rows(train_ds, test_ds, set(question_ids), "extension questions", key=key), raw)
     return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
 

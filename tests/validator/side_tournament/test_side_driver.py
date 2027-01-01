@@ -1297,6 +1297,11 @@ async def test_if_extension_records_come_from_the_tasks_stage_set(monkeypatch):
     with pytest.raises(ValueError, match="side-if:v0"):
         await driver.load_extension_records(None, task, ["i3"], stage="if")
 
+    # a task read back from the database names the standard extra column; the stage files still carry the raw "extra"
+    task = task.model_copy(update={"ds": "side-if:v1", "extra_column": STANDARD_GRPO_EXTRA_COLUMN})
+    records = await driver.load_extension_records(None, task, ["i3", "i9", "i1"], stage="if")
+    assert sorted(json.loads(r[STANDARD_GRPO_EXTRA_COLUMN])["id"] for r in records) == ["i1", "i3", "i9"]
+
 
 # --- The loop -------------------------------------------------------------------------------------------------------------
 
