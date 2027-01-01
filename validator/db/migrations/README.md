@@ -162,6 +162,7 @@ task dbup
 | `20261224234000_side_answers_stage_review.sql` | Side tournament cascade: add `commit_hash` (a stage's own commit) and its code review (`code_review`, `code_review_reason`, `code_review_commit`) to `side_submission_answers`. |
 | `20261224235000_side_benchmarks_round.sql` | Add `round_number` (default 4, the final) to `side_benchmarks` and to its primary key: a model's TB2 gate runs are stored per round. |
 | `20261224235500_side_pool_gate_splits.sql` | Let `side_pool.split` hold the held-out gate splits `gate_r2` and `gate_final`. |
+| `20270101090000_side_final_candidate_no_boss.sql` | Let `side_final_candidates.lower_bound` and `beats_boss` be NULL: the boss does not train in the Cascade final, so a finalist has no lower bound against it. |
 
 ## See also
 

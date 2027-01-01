@@ -5,11 +5,14 @@ driver_round_gates; in the final final._run_gates), ops.tools.benchmarks.gates.n
 by more than its allowance), on stages.StageSpec.gate_benchmarks (round_benchmarks; WanderingWeights, 2027-01-01): R1
 mmlu_pro; R2 heldout:if; the final heldout:if and maths (AIME).
 
-Boss benchmarks (the final only): a finalist that beat the boss on code and passed its regression gates runs
-StageSpec.boss_benchmarks (boss_benchmarks: ifeval, mmlu_pro, lcb, plus tb2 when GATE_TB2_ENABLED) against the boss
-reference model (final.boss_reference_repo), uplift_rule (D6). The boss's vector on each is its first stored measurement on
-that set, from any tournament (see Storage), so it is not evaluated again; only the finalist is. Both kinds run through
-run_round_gates (the final calls it twice: once per list).
+Crown benchmarks (the final only): a finalist that passed its regression gates runs StageSpec.boss_benchmarks
+(boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, plus tb2 when GATE_TB2_ENABLED and the 7th,
+CROWN_SEVENTH_BENCHMARK, once chosen) against the boss reference model (final.boss_reference_repo), decided by crown_rule:
+the main tournaments' crown rule (validator/tournament/crown.py), one absolutely scored head-to-head per benchmark. The
+boss's vector on each is its first stored measurement on that set, from any tournament (see Storage), so it is not
+evaluated again; only the finalist is. A week with no boss model (week 1) runs the challenger alone (start_repo None), so
+its vectors are stored and found as the boss's once it holds the crown. Both kinds run through run_round_gates (the final
+calls it twice: once per list).
 
 Code grading: lcb is graded by code_tests like the code pool. A gate eval goes through the same path as the final's code
 pool eval (sharded_eval.run_sharded_grpo_eval, run_evaluation_basilica_grpo_absolute), which splits any task graded by
@@ -39,8 +42,8 @@ Gate sets (build_gate_set): one seeded draw per public benchmark, the same in ev
 seed of GATE_SET_VERSION; benchmark_seed per benchmark), so every round, model and week sees the same items and set hash
 of a benchmark. Items come from the ops/tools/benchmarks loaders (GATE_LOADERS) and are written as GRPO eval records
 (prompt + extra_data JSON, extra_data carrying the question id under task_id) with the reward function that grades them:
-if_checks (IFEval, without the minimum-content check), code_tests (LiveCodeBench), math_answer (AIME), mmlu_pro_reward
-(MMLU-Pro).
+if_checks (IFEval, without the minimum-content check), code_tests (LiveCodeBench), math_answer (AIME and BeyondAIME),
+mmlu_pro_reward (MMLU-Pro).
 
 Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval_key(round, GATE_BENCHMARK_INDEX[name]) in
 side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items). Models are stored under
@@ -78,6 +81,7 @@ import validator.db.sql.side_tournament as side_sql
 import validator.evaluation.constants as vcst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
+from core.models.task_models import TaskType
 from ops.tools.benchmarks import constants as bcst
 from ops.tools.benchmarks import ifeval
 from ops.tools.benchmarks import lcb
@@ -99,6 +103,14 @@ from validator.tasks.models import GrpoRawTask
 from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.if_checks import if_constraints_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
+from validator.tournament.crown import CrownVerdict
+from validator.tournament.crown import HeadToHead
+from validator.tournament.crown import crown_verdict
+from validator.tournament.crown import grpo_head_to_head
+from validator.tournament.models import HeadToHeadOutcome
+from validator.tournament.thresholds import PASS_RATE_RULE
+from validator.tournament.thresholds import compare_paired_losses
+from validator.tournament.thresholds import compare_paired_losses_swapped
 
 
 logger = get_logger(__name__)
@@ -112,6 +124,7 @@ GATE_BENCHMARK_INDEX = {
     "lcb": 2,
     "mmlu_pro": 3,
     "tb2": 4,
+    "beyond_aime": 7,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
 GATE_LABEL_PREFIX = "gate:"
@@ -135,18 +148,21 @@ GATE_LOADERS: dict[str, ItemLoader] = {
     "ifeval": _load_ifeval,
     "lcb": lcb.load_items,
     "maths": maths.load_items,
+    "beyond_aime": maths.load_beyond_aime_items,
     "mmlu_pro": mmlu_pro.load_items,
 }
 GATE_SIZES = {
     "ifeval": bcst.IFEVAL_PROMPTS,
     "lcb": bcst.LCB_PROBLEMS,
     "maths": bcst.MATHS_PROBLEMS,
+    "beyond_aime": bcst.BEYOND_AIME_PROBLEMS,
     "mmlu_pro": bcst.MMLU_PRO_QUESTIONS,
 }
 GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
     "ifeval": if_constraints_reward_function,
     "lcb": code_tests_reward_function,
     "maths": math_answer_reward_function,
+    "beyond_aime": math_answer_reward_function,
     "mmlu_pro": mmlu_pro.mmlu_pro_reward_function,
 }
 
@@ -181,7 +197,7 @@ def _extra(benchmark: str, item: BenchmarkItem) -> dict:
         return {**base, "instruction_ids": list(data["instruction_ids"]), "kwargs": list(data["kwargs"]), "content": False}
     if benchmark == "lcb":
         return {**base, "tests": list(data["tests"])}
-    if benchmark == "maths":
+    if benchmark in ("maths", "beyond_aime"):
         return {**base, "answer": str(data["answer"])}
     if benchmark == "mmlu_pro":
         return {**base, "answer": data["answer"], "n_options": int(data["n_options"])}
@@ -319,7 +335,8 @@ def tournament_gate_seed(tournament_id: str) -> int:
 
 
 def public_gate_seed() -> int:
-    """The one seed of the public benchmarks' sets (ifeval, maths, lcb, mmlu_pro), the same in every tournament."""
+    """The one seed of the public benchmarks' sets (ifeval, maths, beyond_aime, lcb, mmlu_pro), the same in every
+    tournament."""
     return int.from_bytes(hashlib.sha256(f"{GATE_SEED_KEY}:public:v{GATE_SET_VERSION}".encode()).digest()[:8], "big")
 
 
@@ -329,12 +346,14 @@ def round_benchmarks(round_number: int) -> tuple[str, ...]:
 
 
 def boss_benchmarks(round_number: int) -> tuple[str, ...]:
-    """The benchmarks the final's challenger runs against the boss's stored scores: the stage's boss_benchmarks, plus tb2
-    in the final when GATE_TB2_ENABLED. Empty for a round without any."""
+    """The crown benchmarks the final's challenger runs against the boss's stored scores: the stage's boss_benchmarks, plus
+    in the final tb2 when GATE_TB2_ENABLED and CROWN_SEVENTH_BENCHMARK once set. Empty for a round without any."""
     item = stages.spec(stages.stage_of_round(round_number))
     names = tuple(item.boss_benchmarks)
-    if item.is_final and bcst.GATE_TB2_ENABLED and "tb2" not in names:
-        names += ("tb2",)
+    if item.is_final:
+        extra = ("tb2",) if bcst.GATE_TB2_ENABLED else ()
+        extra += (bcst.CROWN_SEVENTH_BENCHMARK,) if bcst.CROWN_SEVENTH_BENCHMARK else ()
+        names += tuple(name for name in extra if name not in names)
     return names
 
 
@@ -369,6 +388,9 @@ class GateRun(BaseModel):
     per_benchmark: dict[str, dict] = Field(default_factory=dict)
     allowances: dict[str, float | None] = Field(default_factory=dict)
     failed: str | None = None  # the benchmark that failed the gate closed, if one did
+    # per benchmark (challenger vector, boss vector) of per-item scores in [0, 1], paired item by item (the crown rule's
+    # input); never stored or published (exclude)
+    vectors: dict[str, tuple[list[float], list[float]]] = Field(default_factory=dict, exclude=True)
 
     def closed_reason(self) -> str | None:
         """Why the gate failed closed (the benchmark and its error), or None."""
@@ -553,6 +575,7 @@ def _tb2_row(challenger: dict, boss: dict, tasks: list[str], draw_seed: int, set
         return f"only {len(kept)} of {len(tasks)} TB2 tasks were scored for both models (infra failures)"
     c_vec, b_vec = [c_means[i] for i in kept], [b_means[i] for i in kept]
     return {
+        "_vectors": (c_vec, b_vec),
         "challenger_mean": sum(c_vec) / len(kept),
         "boss_mean": sum(b_vec) / len(kept),
         "lower_bound": accuracy_gap_lower_bound(c_vec, b_vec),
@@ -635,6 +658,8 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
     if missing:
         return "pending", lambda: _tb2_evaluate(tournament_id, round_number, key, tasks, draw_seed, set_hash, missing, db)
     labels = {role: label for role, (label, _, _) in models.items()}
+    if "boss" not in models:  # challenger only: its runs are stored for later boss lookups
+        return "row", {"n_items": len(tasks), "set_hash": set_hash, "seed": draw_seed, "challenger_model": labels["challenger"]}
     row = _tb2_row(found["challenger"], found["boss"], tasks, draw_seed, set_hash, labels)
     if isinstance(row, str):
         return "closed", row
@@ -645,7 +670,7 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
 async def run_round_gates(
     tournament_id: str,
     round_number: int,
-    start_repo: str,
+    start_repo: str | None,
     candidate_repo: str,
     config,
     benchmarks: tuple[str, ...] | None = None,
@@ -657,23 +682,25 @@ async def run_round_gates(
 
     On a public benchmark the boss role's vector is also looked up in other tournaments (its first stored vector on the
     same set, same label), so it is evaluated once and then reused every week; the challenger is always evaluated in
-    this tournament. A reused vector whose eval-set fingerprints differ from the challenger's is evaluated again here."""
+    this tournament. A reused vector whose eval-set fingerprints differ from the challenger's is evaluated again here.
+
+    start_repo None: the challenger only (the final's week 1, no boss yet): its vectors are evaluated and stored, so a
+    later week finds them as the boss's; each row holds the challenger's side only and nothing is compared."""
     db = config.psql_db
     names = list(round_benchmarks(round_number) if benchmarks is None else benchmarks)
     run = GateRun(round_number=round_number, benchmarks=names)
     if not names:
         run.per_benchmark["-"] = {"error": "the round has no gate benchmark"}
         return run
+    repos = [candidate_repo] if start_repo is None else [candidate_repo, start_repo]
     try:
-        start_rev, candidate_rev = await asyncio.gather(
-            sharded_eval.hub_revision(start_repo), sharded_eval.hub_revision(candidate_repo)
-        )
+        revisions = await asyncio.gather(*(sharded_eval.hub_revision(repo) for repo in repos))
     except Exception as error:  # noqa: BLE001 - hub error: retried next cycle
         logger.warning(f"Side gates {tournament_id} round {round_number}: cannot resolve the revisions yet: {error}")
         return None
     models = {
-        "challenger": (model_label(candidate_repo, candidate_rev), candidate_repo, candidate_rev),
-        "boss": (model_label(start_repo, start_rev), start_repo, start_rev),
+        role: (model_label(repo, revision), repo, revision)
+        for role, repo, revision in zip(("challenger", "boss"), repos, revisions)
     }
     seed, public_seed = tournament_gate_seed(tournament_id), public_gate_seed()
 
@@ -689,6 +716,9 @@ async def run_round_gates(
             if kind == "pending":
                 tb2_pending.append(value)
             else:
+                vectors = value.pop("_vectors", None)
+                if vectors is not None:
+                    run.vectors[name] = vectors
                 run.allowances[name] = gate_allowance(name, value["n_items"])
                 run.per_benchmark[name] = value
             continue
@@ -732,6 +762,17 @@ async def run_round_gates(
             pending.append((key, gate_set, plan, missing))
             continue
 
+        if "boss" not in models:  # challenger only: stored, nothing to compare
+            challenger, _, c_key, _ = found["challenger"]
+            run.per_benchmark[name] = {
+                "n_items": len(challenger),
+                "seed": gate_set.seed,
+                "set_hash": set_hash,
+                "eval_key": key,
+                "challenger_model": models["challenger"][0],
+                "challenger_vector_from_key": c_key,
+            }
+            continue
         (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
         if c_prints != b_prints:
             return _closed(run, name, "the two models were evaluated on different eval-set fingerprints")
@@ -751,11 +792,13 @@ async def run_round_gates(
             "boss_vector_from_tournament": b_tournament,
             "challenger_vector_from_key": c_key,
         }
+        run.vectors[name] = (list(challenger), list(boss))
         if gate_set.split is not None:
             run.per_benchmark[name]["split"] = gate_set.split
     if pending or tb2_pending:  # one step: every missing eval of every benchmark at once (shards wait for eval GPUs)
         await asyncio.gather(
-            *(_evaluate(tournament_id, *work, start_repo, db) for work in pending), *(start() for start in tb2_pending)
+            *(_evaluate(tournament_id, *work, start_repo or candidate_repo, db) for work in pending),
+            *(start() for start in tb2_pending),
         )
         return None
     return run
@@ -784,3 +827,54 @@ async def driver_round_gates(
         verdict = verdict.model_copy(update={"passed": False, "reason": run.closed_reason()})
     logger.info(f"Side gates {tournament_id} round {round_number} of {hotkey[:8]}: {verdict.reason}")
     return GateOutcome(passed=verdict.passed, gates={"rule": "no_regression", **gate_record(run, verdict.model_dump())})
+
+
+def crown_head_to_head(benchmark: str, challenger: list[float], boss: list[float]) -> HeadToHead:
+    """One crown benchmark decided as the main tournaments decide an absolutely scored GRPO task (crown.grpo_head_to_head):
+    the per-item scores (each the mean over the item's samples) paired item by item under thresholds.PASS_RATE_RULE on
+    1 - score, and with the sides swapped when the challenger did not win."""
+    c_losses, b_losses = [1.0 - value for value in challenger], [1.0 - value for value in boss]
+    paired = compare_paired_losses(b_losses, c_losses, rule=PASS_RATE_RULE) if challenger and boss else None
+    boss_takes = False
+    if paired is not None and paired.n_examples and not paired.challenger_won and not paired.is_draw:
+        boss_takes = compare_paired_losses_swapped(b_losses, c_losses, rule=PASS_RATE_RULE).challenger_won
+    c_mean = sum(challenger) / len(challenger) if challenger else None
+    b_mean = sum(boss) / len(boss) if boss else None
+    return grpo_head_to_head(benchmark, benchmark, b_mean, c_mean, paired, boss_takes)
+
+
+def crown_rule(run: GateRun) -> tuple[CrownVerdict, list[HeadToHead]]:
+    """The crown over run's benchmarks (crown.crown_verdict on one crown_head_to_head per benchmark): at most
+    CROWN_MAX_NON_WINS non-wins, none beyond the allowance and, with two, one strictly ahead. The rule is read on the
+    benchmarks run (crowned_if_complete: fewer than the main tournaments' seven while tb2 is off and the 7th is not chosen).
+    A benchmark with no vectors (an error row: it failed closed or was not run) is beyond: it rules the crown out."""
+    results = []
+    for name in run.benchmarks:
+        if name in run.vectors:
+            results.append(crown_head_to_head(name, *run.vectors[name]))
+            continue
+        error = (run.per_benchmark.get(name) or {}).get("error") or "no paired vectors"
+        results.append(
+            HeadToHead(task_id=name, label=name, task_type=TaskType.GRPOTASK, outcome=HeadToHeadOutcome.BEYOND, reason=error)
+        )
+    return crown_verdict(results), results
+
+
+def crown_record(verdict: CrownVerdict, results: list[HeadToHead]) -> dict:
+    """The crown as stored and published: per benchmark its outcome, the challenger's improvement over the boss (points of
+    score), the deficit and the reason; never a model's own score."""
+    per_benchmark = {
+        result.label: {
+            "outcome": result.outcome.value,
+            "improvement": result.improvement,
+            "deficit": result.deficit,
+            "reason": result.reason,
+        }
+        for result in results
+    }
+    return {
+        "crowned": verdict.crowned_if_complete,
+        "reason": verdict.reason,
+        "non_wins": verdict.non_wins,
+        "benchmarks": per_benchmark,
+    }

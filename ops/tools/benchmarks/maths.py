@@ -24,14 +24,21 @@ def score_completions(completions: list[str], gold_answer: str) -> float:
     return sum(scores) / len(completions)
 
 
-def load_items(dataset_id: str = cst.MATHS_DATASET, split: str = "train") -> list[BenchmarkItem]:
+def load_items(dataset_id: str = cst.MATHS_DATASET, split: str = "train", revision: str | None = None) -> list[BenchmarkItem]:
+    """Items of an AIME-style dataset (fields problem, answer). A row without an id column is keyed by its row index, so
+    pin the revision (the row order) where the dataset has no ids."""
     from datasets import load_dataset  # lazy: needs network and the datasets package
 
-    rows: Any = load_dataset(dataset_id, split=split)
+    rows: Any = load_dataset(dataset_id, split=split, revision=revision)
     return [
         BenchmarkItem(id=str(row.get("id", i)), prompt=row["problem"] + PROMPT_SUFFIX, data={"answer": str(row["answer"])})
         for i, row in enumerate(rows)
     ]
+
+
+def load_beyond_aime_items() -> list[BenchmarkItem]:
+    """BeyondAIME (cst.BEYOND_AIME_DATASET at its pinned revision): 100 problems with integer answers, keyed by row index."""
+    return load_items(cst.BEYOND_AIME_DATASET, split=cst.BEYOND_AIME_SPLIT, revision=cst.BEYOND_AIME_REVISION)
 
 
 async def run(model_repo: str, items: list[BenchmarkItem], config: BenchmarkConfig) -> list[float]:

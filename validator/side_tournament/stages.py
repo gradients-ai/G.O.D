@@ -3,10 +3,11 @@ factory and the checks read (build plan C1, with the decisions of 2027-01-01).
 
     round 1                IF      ('if')     cut 8 -> 4
     round 2                maths   ('maths')  cut 4 -> 1
-    final (round 4)        code    ('code')   the challenger against the boss, trained longer
+    final (round 4)        code    ('code')   the finalist only, trained longer; then the crown
 
 There is no round 3: the final keeps SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the final
-already use for the final task. The boss plays every round as an entrant. Each miner submits once, before round 1: one
+already use for the final task. The boss plays rounds 1 and 2 as an entrant; it does not train in the final, where the
+finalist meets its stored benchmark scores (the crown, final.py). Each miner submits once, before round 1: one
 repo (script) and one answers file per stage. Each stage has its own hidden pool, drawn after the deadline with its own
 seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question set; a stage's pool holds the split its
 round tests on (r1, r2 or final), a spare split for the top-ups of an undecided cut and, for the IF and maths stages, the
@@ -100,13 +101,13 @@ class StageSpec:
     question_id_key: str  # the key of the question id in a row's extra JSON
     dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
-    keep_after: int | None  # field left after the round's cut; None: the final (one verdict against the boss)
+    keep_after: int | None  # field left after the round's cut; None: the final (the finalist, then the crown)
     # Regression gates against the round's start model (gates.no_regression_rule), WanderingWeights, 2027-01-01: R1
     # MMLU-Pro; R2 the held-out IF slice; the final the held-out IF slice and maths (AIME). Never the stage's own skill.
     gate_benchmarks: tuple[str, ...] = field(default=())
-    # The final only: the benchmarks the finalist then runs against the boss's stored scores (gates.uplift_rule; the boss's
-    # vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks adds tb2
-    # when enabled.
+    # The final only: the crown benchmarks the finalist then runs against the boss's stored scores (gates.crown_rule; the
+    # boss's vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks
+    # adds tb2 when enabled and the 7th benchmark once chosen.
     boss_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
@@ -191,10 +192,11 @@ STAGES: dict[Stage, StageSpec] = {
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
         # WanderingWeights, 2027-01-01: regression checks on the held-out IF slice (gate_final) and maths (AIME) against
-        # the round's start model, then "the other benchmarks" against the boss's stored scores. The maths pool's
-        # gate_final split is still drawn (kept out of the train file) but no gate reads it.
+        # the round's start model, then the crown against the boss's stored scores: IFEval, AIME, BeyondAIME, LCB,
+        # MMLU-Pro (+ TB2 when enabled, + a 7th still open). The maths pool's gate_final split is still drawn (kept out of
+        # the train file) but no gate reads it.
         gate_benchmarks=("heldout:if", "maths"),
-        boss_benchmarks=("ifeval", "mmlu_pro", "lcb"),
+        boss_benchmarks=("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro"),
         # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",

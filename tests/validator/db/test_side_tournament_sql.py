@@ -12,6 +12,8 @@ CASCADE_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/2026122
 STAGE_REVIEW_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224234000_side_answers_stage_review.sql"
 HEAD_TO_HEADS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224233000_side_round_boss_head_to_heads.sql"
 BENCHMARKS_ROUND_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224235000_side_benchmarks_round.sql"
+GATE_SPLITS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20261224235500_side_pool_gate_splits.sql"
+NO_BOSS_MIGRATION = Path(__file__).parents[3] / "validator/db/migrations/20270101090000_side_final_candidate_no_boss.sql"
 # Every side tournament migration, in the order dbmate applies them.
 SIDE_MIGRATIONS = sorted((Path(__file__).parents[3] / "validator/db/migrations").glob("20261224*_side_*.sql"))
 TABLES = ("side_submissions", "side_pool", "side_evals", "side_benchmarks")
@@ -80,11 +82,12 @@ def test_the_benchmarks_round_migration_adds_round_number_to_the_key():
 
 def test_the_cascade_migration_is_a_full_pair_followed_by_the_head_to_heads_column():
     assert SIDE_MIGRATIONS.index(CASCADE_MIGRATION) > SIDE_MIGRATIONS.index(SHARDS_MIGRATION)
-    assert SIDE_MIGRATIONS[-4:] == [
+    assert SIDE_MIGRATIONS[-5:] == [
         CASCADE_MIGRATION,
         HEAD_TO_HEADS_MIGRATION,
         STAGE_REVIEW_MIGRATION,
         BENCHMARKS_ROUND_MIGRATION,
+        GATE_SPLITS_MIGRATION,
     ]
     up, down = HEAD_TO_HEADS_MIGRATION.read_text().split("-- migrate:down")
     assert up.startswith("-- migrate:up")
@@ -103,6 +106,18 @@ def test_the_cascade_migration_is_a_full_pair_followed_by_the_head_to_heads_colu
     check = "CHECK (stage IN (" + ", ".join(f"'{name}'" for name in STAGE_NAMES) + "))"
     assert up.count(check) == 3
     assert "next_submit_deadline" not in up  # one upfront submission: no per-stage windows
+
+
+def test_a_final_candidate_may_have_no_lower_bound_against_the_boss():
+    # the boss does not train in the final: a finalist's row has no lower bound and no beats_boss
+    up, down = NO_BOSS_MIGRATION.read_text().split("-- migrate:down")
+    assert up.startswith("-- migrate:up")
+    for column in ("lower_bound", "beats_boss"):
+        assert f"ALTER TABLE side_final_candidates ALTER COLUMN {column} DROP NOT NULL;" in up
+        assert f"ALTER TABLE side_final_candidates ALTER COLUMN {column} SET NOT NULL;" in down
+    source = inspect.getsource(side_tournament.insert_side_final_candidates)
+    assert 'row.get("lower_bound")' in source and 'row.get("beats_boss")' in source
+    assert "lower_bound DESC NULLS LAST" in inspect.getsource(side_tournament.get_side_final_candidates)
 
 
 def test_the_cascade_helpers_are_exposed():

@@ -24,8 +24,8 @@ from validator.tasks.rewards.math_answer import math_answer_reward_function
 
 
 # The gate machinery tests gate R1, R2 and the final on public benchmarks only (the prod lists, WanderingWeights,
-# 2027-01-01: R1 mmlu_pro, R2 heldout:if, the final heldout:if and maths, then ifeval, mmlu_pro and lcb against the boss;
-# tests marked prod_gates).
+# 2027-01-01: R1 mmlu_pro, R2 heldout:if, the final heldout:if and maths, then the crown against the boss on ifeval, maths,
+# beyond_aime, lcb and mmlu_pro; tests marked prod_gates).
 MACHINERY_BOSS_GATES = ("ifeval", "maths", "mmlu_pro")
 MACHINERY_GATES = {
     stages.Stage.IF: ("maths", "lcb", "mmlu_pro"),
@@ -63,6 +63,7 @@ def _pools() -> dict[str, list[BenchmarkItem]]:
         ],
         "lcb": [BenchmarkItem(f"lcb{i}", f"Print {i}.", {"tests": [{"input": "", "output": str(i)}]}) for i in range(POOL)],
         "maths": [BenchmarkItem(f"aime{i}", f"What is {i}+0?", {"answer": str(i)}) for i in range(POOL)],
+        "beyond_aime": [BenchmarkItem(f"{i}", f"What is {i}+1?", {"answer": str(i + 1)}) for i in range(POOL)],
         "mmlu_pro": [
             BenchmarkItem(f"{i}", f"Q{i}", {"question": f"Q{i}", "answer": "B", "n_options": 4, "category": None})
             for i in range(POOL)
@@ -199,14 +200,22 @@ async def _boss_done(store, boss, candidate, tid=TID):
 @pytest.mark.prod_gates
 def test_round_benchmarks_are_the_agreed_lists():
     # WanderingWeights, 2027-01-01: regression checks against the start model: R1 MMLU-Pro; R2 the held-out IF slice; the
-    # final the held-out IF slice and maths (AIME). Then the finalist runs ifeval, mmlu_pro and lcb against the boss.
+    # final the held-out IF slice and maths (AIME). Then the crown: the finalist against the boss's stored scores on IFEval,
+    # AIME, BeyondAIME, LCB and MMLU-Pro (TB2 behind GATE_TB2_ENABLED, the 7th still open).
     assert gates.round_benchmarks(1) == ("mmlu_pro",)
     assert gates.round_benchmarks(2) == ("heldout:if",)
     assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("heldout:if", "maths")
-    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "mmlu_pro", "lcb")
-    assert "lcb" in gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
+    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
     assert gates.boss_benchmarks(1) == gates.boss_benchmarks(2) == ()
-    assert bcst.GATE_TB2_ENABLED is False
+    assert bcst.GATE_TB2_ENABLED is False and bcst.CROWN_SEVENTH_BENCHMARK is None
+
+
+@pytest.mark.prod_gates
+def test_the_crown_takes_tb2_and_the_seventh_benchmark_once_set(monkeypatch):
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
+    monkeypatch.setattr(bcst, "CROWN_SEVENTH_BENCHMARK", "gpqa_diamond")
+    names = gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
+    assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "gpqa_diamond") and len(names) == 7
 
 
 @pytest.mark.prod_gates
@@ -776,6 +785,7 @@ async def test_the_final_regression_checks_are_held_out_if_and_maths_against_the
 
 TID2, TID3 = "tourn-gates-2", "tourn-gates-3"
 REF, REF2 = "org/champion-final", "org/champion-final-2"
+CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
 
 
 @pytest.fixture
@@ -802,16 +812,16 @@ async def test_the_boss_reference_is_evaluated_once_then_reused_in_later_tournam
     store = boss_store
     store.rates[(REF, "lcb")] = 0.3
     week2 = await _boss_done(store, REF, X)  # no stored vector of REF yet: evaluated once, here
-    assert week2.benchmarks == ["ifeval", "mmlu_pro", "lcb"] and week2.failed is None
+    assert week2.benchmarks == list(CROWN) and week2.failed is None
     ref = gates.model_label(REF, "rev-ref")
-    assert sorted(bench for _, label, bench, _ in store.eval_calls if label == ref) == ["ifeval", "lcb", "mmlu_pro"]
+    assert sorted(bench for _, label, bench, _ in store.eval_calls if label == ref) == sorted(CROWN)
     assert {row["boss_vector_from_tournament"] for row in week2.per_benchmark.values()} == {TID}
 
     before = len(store.eval_calls)
     week3 = await _boss_done(store, REF, Y, tid=TID2)  # the boss holds: only the new finalist is evaluated
     new = store.eval_calls[before:]
     assert {label for _, label, _, _ in new} == {gates.model_label(Y, "rev-y1")}
-    assert sorted(bench for _, _, bench, _ in new) == ["ifeval", "lcb", "mmlu_pro"]
+    assert sorted(bench for _, _, bench, _ in new) == sorted(CROWN)
     for name in week3.benchmarks:
         row = week3.per_benchmark[name]
         assert row["boss_vector_from_tournament"] == TID and row["set_hash"] == week2.per_benchmark[name]["set_hash"]
@@ -822,7 +832,7 @@ async def test_the_boss_reference_is_evaluated_once_then_reused_in_later_tournam
     before = len(store.eval_calls)
     await _boss_done(store, REF2, Y, tid=TID3)  # a new boss with no stored vector: evaluated once
     ref2 = gates.model_label(REF2, "rev-ref2")
-    assert sorted(bench for _, label, bench, _ in store.eval_calls[before:] if label == ref2) == ["ifeval", "lcb", "mmlu_pro"]
+    assert sorted(bench for _, label, bench, _ in store.eval_calls[before:] if label == ref2) == sorted(CROWN)
     again = len(store.eval_calls)
     await gates.run_round_gates(TID3, FINAL, REF2, Y, store.config, benchmarks=gates.boss_benchmarks(FINAL))
     assert len(store.eval_calls) == again
@@ -851,7 +861,7 @@ async def test_a_reused_boss_vector_on_another_eval_set_fingerprint_is_evaluated
     before = len(store.eval_calls)
     run = await _boss_done(store, REF, Y, tid=TID2)
     ref = gates.model_label(REF, "rev-ref")
-    assert sorted(bench for _, label, bench, _ in store.eval_calls[before:] if label == ref) == ["ifeval", "lcb", "mmlu_pro"]
+    assert sorted(bench for _, label, bench, _ in store.eval_calls[before:] if label == ref) == sorted(CROWN)
     assert run.failed is None and {row["boss_vector_from_tournament"] for row in run.per_benchmark.values()} == {TID2}
 
 
@@ -880,3 +890,113 @@ async def held_records(held, key):
     gate_set = await gates.build_heldout_gate_set(TID, 2, "heldout:if", held.config)
     assert json.loads(gate_set.records[0]["extra_data"]).keys() >= {"id"}
     return gate_set.records
+
+
+@pytest.mark.prod_gates
+async def test_week_one_stores_the_finalists_vectors_and_they_are_the_boss_s_next_week(boss_store):
+    store = boss_store
+    store.rates[(REF, "beyond_aime")] = 0.2
+    names = gates.boss_benchmarks(FINAL)
+    week1 = await _until_done(store, FINAL, None, REF, benchmarks=names)  # no boss: the finalist alone
+    assert week1.failed is None and week1.vectors == {} and week1.allowances == {}
+    ref = gates.model_label(REF, "rev-ref")
+    assert {label for _, label, _, _ in store.eval_calls} == {ref}
+    assert sorted(bench for _, _, bench, _ in store.eval_calls) == sorted(CROWN)
+    assert all("boss_mean" not in row and row["challenger_model"] == ref for row in week1.per_benchmark.values())
+
+    before = len(store.eval_calls)
+    week2 = await _boss_done(store, REF, X, tid=TID2)  # REF now holds: its stored week-1 vectors are the boss's
+    assert {label for _, label, _, _ in store.eval_calls[before:]} == {gates.model_label(X, "rev-x1")}
+    assert {row["boss_vector_from_tournament"] for row in week2.per_benchmark.values()} == {TID}
+    assert week2.per_benchmark["beyond_aime"]["boss_mean"] == 0.2
+    assert set(week2.vectors) == set(CROWN)
+    challenger, boss = week2.vectors["beyond_aime"]
+    assert len(challenger) == len(boss) == SIZE and sum(boss) / SIZE == 0.2
+
+
+def test_build_gate_set_draws_beyond_aime_as_maths_answer_records():
+    pools = _pools()
+    gate_set = gates.build_gate_set("beyond_aime", 7, {"beyond_aime": lambda: pools["beyond_aime"]})
+    assert gate_set.reward_function.reward_func == math_answer_reward_function().reward_func
+    extra = json.loads(gate_set.records[0]["extra_data"])
+    assert extra["benchmark"] == "beyond_aime" and extra["answer"] == str(int(extra["task_id"]) + 1)
+
+
+def test_the_beyond_aime_loader_reads_the_pinned_revision_and_keys_rows_by_index(monkeypatch):
+    import datasets
+
+    calls = []
+
+    def load_dataset(dataset_id, split=None, revision=None):
+        calls.append((dataset_id, split, revision))
+        return [{"problem": "Find k.", "answer": 3}, {"problem": "Find n.", "answer": 12}]
+
+    monkeypatch.setattr(datasets, "load_dataset", load_dataset)
+    from ops.tools.benchmarks import maths
+
+    items = maths.load_beyond_aime_items()
+    assert calls == [("ByteDance-Seed/BeyondAIME", "test", bcst.BEYOND_AIME_REVISION)]
+    assert [(item.id, item.data["answer"]) for item in items] == [("0", "3"), ("1", "12")]
+    assert items[0].prompt.startswith("Find k.") and "\\boxed{}" in items[0].prompt
+    assert gates.GATE_LOADERS["beyond_aime"] is maths.load_beyond_aime_items
+    assert gates.GATE_SIZES["beyond_aime"] == bcst.BEYOND_AIME_PROBLEMS == 100
+
+
+# ---- the crown rule (the main tournaments' crown.py on one paired head-to-head per benchmark)
+
+
+def _run_with(vectors: dict[str, tuple[list[float], list[float]]], errors: dict[str, str] | None = None) -> gates.GateRun:
+    names = list(vectors) + list(errors or {})
+    run = gates.GateRun(round_number=FINAL, benchmarks=names, vectors=vectors)
+    for name, error in (errors or {}).items():
+        run.per_benchmark[name] = {"error": error}
+    return run
+
+
+N_ITEMS = 400
+
+
+def _items(solved: int, offset: int = 0) -> list[float]:
+    """Per-item scores: items offset..offset+solved-1 solved (1.0), the rest not (0.0)."""
+    return [1.0 if offset <= i < offset + solved else 0.0 for i in range(N_ITEMS)]
+
+
+WIN = (_items(300), _items(200))  # the finalist solves every item the boss does, and 100 more
+LEVEL = (_items(200), _items(200))  # identical: a draw, level with the boss
+AHEAD = (_items(201), _items(200))  # one item more: strictly ahead, not a win
+LOSS = (_items(200), _items(300))  # the boss takes it on the paired test
+
+
+def test_crown_head_to_heads_are_the_main_tournaments_grpo_rule():
+    outcomes = {
+        name: gates.crown_head_to_head(name, *pair).outcome.value
+        for name, pair in {"win": WIN, "level": LEVEL, "ahead": AHEAD, "loss": LOSS}.items()
+    }
+    assert outcomes == {"win": "win", "level": "within_larger", "ahead": "within_smaller", "loss": "beyond"}
+
+
+@pytest.mark.parametrize(
+    "pairs,crowned",
+    [
+        ((WIN,) * 5, True),
+        ((WIN,) * 4 + (LEVEL,), True),  # one non-win within the allowance
+        ((WIN,) * 3 + (LEVEL, AHEAD), True),  # two non-wins, one strictly ahead
+        ((WIN,) * 3 + (LEVEL, LEVEL), False),  # two non-wins, neither ahead
+        ((WIN,) * 2 + (AHEAD, AHEAD, AHEAD), False),  # three non-wins
+        ((WIN,) * 4 + (LOSS,), False),  # a non-win beyond the allowance
+    ],
+)
+def test_the_crown_rule_over_the_benchmarks(pairs, crowned):
+    run = _run_with({name: pair for name, pair in zip(CROWN, pairs)})
+    verdict, results = gates.crown_rule(run)
+    assert verdict.crowned_if_complete is crowned and len(results) == len(CROWN)
+    record = gates.crown_record(verdict, results)
+    assert record["crowned"] is crowned and set(record["benchmarks"]) == set(CROWN)
+    assert all(set(row) == {"outcome", "improvement", "deficit", "reason"} for row in record["benchmarks"].values())
+
+
+def test_a_crown_benchmark_that_failed_closed_rules_the_crown_out():
+    run = _run_with({name: WIN for name in CROWN[:4]}, errors={"mmlu_pro": "the eval failed 3 times"})
+    verdict, results = gates.crown_rule(run)
+    assert verdict.crowned_if_complete is False and "mmlu_pro beyond" in verdict.reason
+    assert results[-1].reason == "the eval failed 3 times"

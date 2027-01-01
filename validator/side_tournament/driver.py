@@ -4,9 +4,10 @@ run every few minutes and again after a validator restart, and a step that alrea
 
 The cascade (stages.py, decisions of 2027-01-01): round 1 IF, round 2 maths, the final (round 4) code. Every entrant submits
 once, before round 1: one repo (script) and one answers file per stage (side_submission_answers). So every check runs before
-round 1, per stage where the data differs; there is no window between rounds. The boss (BOSS_HOTKEY) plays every round as an
-entrant, with no answers file. Relay: every player of a round, the boss included, starts from the same start model, the
-previous round's winner (side_round_results).
+round 1, per stage where the data differs; there is no window between rounds. The boss (BOSS_HOTKEY) plays rounds 1 and 2 as
+an entrant, with no answers file; it does not train in the final, where the finalist meets its stored benchmark scores (the
+crown, final.py). Relay: every player of a round, the boss included, starts from the same start model, the previous round's
+winner (side_round_results).
 
 Stages, in order (what in the database says the stage is done; the returned names are for logs and tests):
 
@@ -840,8 +841,8 @@ async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result
 
 
 async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
-    """The final (code): the challenger (round 2's advancer) and the boss, both from round 2's published start for the next
-    round (its winner, or its start carried forward)."""
+    """The final (code): the finalist (round 2's advancer) alone, from round 2's published start for the next round (its
+    winner, or its start carried forward), then the crown against the boss's stored scores (final.run_final_step)."""
     tid, db = run.tournament_id, run.db
     n = last["round_number"]
     cut = await _round_cut(run, n)  # settled and stored: reading it again only reads vectors

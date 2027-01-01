@@ -1,17 +1,17 @@
-"""Side tournament boss, final and verdict (validator/side_tournament/final.py) and the final's GPU tier.
+"""Side tournament boss, final, crown and verdict (validator/side_tournament/final.py) and the final's GPU tier.
 
-- The final is the cascade's code round: the challenger (round 2's winner of the cut) and the boss, both from the relay's
-  start model, the challenger with its code-stage answers file.
-- Week 1 (no previous champion): the boss is the text champion's script, a baseline only; the challenger wins whatever
-  the final shows, is paid 1st (the runner-up 2nd) and becomes the champion.
-- Week 2+: the boss is the previous champion's script at its commit; the challenger must beat it on the code set and
-  pass the uplift gate (D6). If it does, it is 1st and the old boss's owner 2nd at the base share. If not, the boss holds:
-  the boss's owner is 1st, the challenger 2nd with +5 points per task it won against the boss (rounds 1, 2 and the final,
-  decision of 2027-01-01, the main tournaments' rule), out of 1st's share.
+- The final is the cascade's code round for the finalist only (round 2's winner of the cut), from the relay's start model,
+  with its code-stage answers file. The boss does not train in the final.
+- Week 1 (no previous champion): no crown, no regression check. The finalist wins, is paid 1st (the runner-up 2nd), becomes
+  the champion, and its crown benchmark vectors are evaluated alone and stored (they are the boss's once it holds).
+- Week 2+: the finalist passes the regression checks against the final's start model, then the crown against the boss
+  reference's stored scores (gates.crown_rule: the main tournaments' crown.py, one paired head-to-head per benchmark).
+  Crowned: 1st, the old boss's owner 2nd at the base share. Not: the boss holds; its owner is 1st, the finalist 2nd with +5
+  points per task it won against the boss (rounds 1, 2 and the final = the crown), out of 1st's share.
 - The payout rows are shares of SIDE_PRIZE_SHARE (the burn share for now).
 - run_final_step advances one step per call and a recorded verdict is final (a second call changes nothing).
 - Only the final task (the Affine GRPO task on OWN_PREVIOUS_ROUND for 4 h) gets 8xH100; a 2 h round task keeps 2xH100.
-- The verdict text lists lower bounds and uplifts, never a model's own score.
+- The verdict text lists outcomes and differences against the boss, never a model's own score.
 """
 
 import random
@@ -22,7 +22,6 @@ import pytest
 
 from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
-from ops.tools.benchmarks.constants import BENCHMARK_ALLOWANCES
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_BURN_SHARE
 from validator.side_tournament import final
@@ -40,8 +39,9 @@ TASK_ID = str(uuid.uuid4())
 N = 400
 POINT = 0.123456
 PREVIOUS = {"tournament_id": PREV_TID, "champion_hotkey": C, "champion_tournament_id": PREV_TID}
-GOOD = {"tb2": 0.02, "lcb": 0.01, "maths": 0.03, "ifeval": 0.0}
-TWO_REGRESS = {"tb2": 0.1, "lcb": -0.01, "maths": -0.01, "ifeval": 0.0}
+CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro")
+A_REPO = f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{A[:8]}"
+CROWNED_MODEL = "org/c-crowned-final"
 
 
 def _vec(rate: float, seed: int) -> list[float]:
@@ -49,17 +49,27 @@ def _vec(rate: float, seed: int) -> list[float]:
     return [1.0 if rng.random() < rate else 0.0 for _ in range(N)]
 
 
+def _items(solved: int) -> list[float]:
+    return [1.0 if i < solved else 0.0 for i in range(N)]
+
+
+WIN = (_items(int(N * 0.75) + 1), _items(N // 2))  # challenger, boss: the finalist solves 25 points more, paired
+LEVEL = (_items(N // 2), _items(N // 2))  # identical to the boss: a non-win within the allowance, not ahead
+LOSS = (_items(N // 4), _items(N // 2))  # the boss takes it on the paired test: beyond the allowance
+
+
 class World:
     """In-memory stand-ins for every database and eval call run_final_step makes."""
 
-    def __init__(self, vectors: dict[str, list[float]], previous: dict | None, uplifts: dict[str, float] | None = None):
-        self.vectors = vectors
+    def __init__(self, previous: dict | None, crown: dict[str, tuple] | None = None):
+        self.vectors = {A: _vec(0.6, 1)}
         self.previous = previous
-        self.uplifts = uplifts or GOOD
-        self.gate_calls: list[tuple[str, str]] = []
+        self.crown = dict(crown or {name: WIN for name in CROWN})  # benchmark -> (challenger, boss) per-item scores
+        self.crown_errors: dict[str, str] = {}  # benchmark -> the error it failed closed with
+        self.gate_calls: list[tuple[str, str | None]] = []
         self.regression_calls: list[tuple[str, str]] = []
         self.regression_regress: dict[str, float] = {}  # benchmark -> drop of the challenger against the start model
-        self.previous_candidates: list[dict] = [{"hotkey": C, "repo": "org/c-crowned-final", "lower_bound": 0.1}]
+        self.previous_candidates: list[dict] = [{"hotkey": C, "repo": CROWNED_MODEL, "lower_bound": None}]
         self.created = 0
         self.participants: dict = {}
         self.task_created = False
@@ -136,6 +146,7 @@ class World:
             assert eval_key == final.SIDE_FINAL_ROUND_NUMBER
             world.ledgers.append((ledger.tournament_id, ledger.round_number, ledger.hotkey))
             hotkey = next(h for h in world.vectors if repo.endswith(h[:8]))
+            assert hotkey != BOSS
             world.evaluated.append(hotkey)
             return hotkey
 
@@ -152,11 +163,14 @@ class World:
             if tid != TID:
                 won = world.previous and tid == world.previous["champion_tournament_id"]
                 return list(world.previous_candidates) if won else []
-            return sorted(world.candidates.values(), key=lambda c: -c["lower_bound"])
+            return list(world.candidates.values())
 
         async def insert_candidates(tid, rows, _):
             for row in rows:
-                world.candidates.setdefault(row["hotkey"], {**row, "gates_passed": None, "gates": None})
+                world.candidates.setdefault(
+                    row["hotkey"],
+                    {"lower_bound": None, "beats_boss": None, **row, "gates_passed": None, "gates": None},
+                )
 
         async def update_gates(tid, hotkey, passed, gates, _):
             world.candidates[hotkey].update(gates_passed=passed, gates=gates)
@@ -176,12 +190,17 @@ class World:
 
         async def scores(tid, challenger_repo, boss_repo, config):
             world.gate_calls.append((challenger_repo, boss_repo))
-            return final.gates.GateRun(
-                round_number=final.SIDE_FINAL_ROUND_NUMBER,
-                benchmarks=list(world.uplifts),
-                per_benchmark={name: {"challenger_mean": POINT + up, "boss_mean": POINT} for name, up in world.uplifts.items()},
-                allowances={name: BENCHMARK_ALLOWANCES[name] for name in world.uplifts},
-            )
+            run = final.gates.GateRun(round_number=final.SIDE_FINAL_ROUND_NUMBER, benchmarks=list(world.crown))
+            for name, (challenger, boss) in world.crown.items():
+                if name in world.crown_errors:
+                    run.per_benchmark[name] = {"error": world.crown_errors[name]}
+                    run.failed = run.failed or name
+                elif boss_repo is None:  # the finalist alone: stored, nothing compared
+                    run.per_benchmark[name] = {"n_items": len(challenger)}
+                else:
+                    run.per_benchmark[name] = {"challenger_mean": POINT, "boss_mean": POINT}
+                    run.vectors[name] = (challenger, boss)
+            return run
 
         async def regression(tid, challenger_repo, start_repo, config):
             world.regression_calls.append((challenger_repo, start_repo))
@@ -275,12 +294,7 @@ def test_challenger_head_to_heads_count_only_its_own_rounds():
         out = asyncio.run(final.challenger_head_to_heads(TID, A, False, SimpleNamespace(psql_db=None)))
     finally:
         side.get_side_round_results = original
-    assert out == {1: True, 2: False, 4: False}  # the final's own comparison decides round 4
-
-
-def _world(rates: dict[str, float], previous: dict | None = PREVIOUS, uplifts: dict | None = None) -> World:
-    vectors = {A: _vec(rates[A], 1), BOSS: _vec(rates[BOSS], 3)}
-    return World(vectors, previous, uplifts)
+    assert out == {1: True, 2: False, 4: False}  # the final counts as won only with the crown
 
 
 FIRST, SECOND = EMISSION_BURN_SHARE * 0.95, EMISSION_BURN_SHARE * 0.05
@@ -313,101 +327,96 @@ def test_an_unfilled_place_is_not_paid():
 
 
 @pytest.mark.asyncio
-async def test_week_two_challenger_beating_the_boss_and_the_gate_wins(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+async def test_week_two_finalist_passing_the_regression_checks_and_the_crown_wins(monkeypatch):
+    world = World(PREVIOUS)
     config = world.install(monkeypatch)
     results = await _drive(world, config)
     assert results[-1] is True
     assert world.verdict["winner_hotkey"] == A and world.verdict["week_one"] is False
     assert (world.verdict["champion_hotkey"], world.verdict["champion_tournament_id"]) == (A, TID)
     assert world.payouts == [(1, A, pytest.approx(FIRST)), (2, C, pytest.approx(SECOND))]  # the old boss's owner 2nd
-    assert len(world.gate_calls) == 1
-    # the regression checks against the final's start model, then the boss benchmarks against the champion's crowned
-    # model (its stored first scores), not the boss retrained this week
-    assert world.regression_calls == [(f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{A[:8]}", START)]
-    assert world.gate_calls == [(world.regression_calls[0][0], "org/c-crowned-final")]
-    assert world.candidates[A]["gates"]["regression"]["passed"] is True
+    # the regression checks against the final's start model, then the crown against the champion's crowned model (its
+    # stored first scores)
+    assert world.regression_calls == [(A_REPO, START)]
+    assert world.gate_calls == [(A_REPO, CROWNED_MODEL)]
+    row = world.candidates[A]
+    assert row["gates"]["regression"]["passed"] is True and row["gates"]["crown"]["crowned"] is True
+    assert set(row["gates"]["crown"]["benchmarks"]) == set(CROWN)
+    assert row["lower_bound"] is None and row["beats_boss"] is None  # no boss trained in the final
 
 
 @pytest.mark.asyncio
-async def test_week_two_challenger_that_regresses_against_the_start_model_does_not_win(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+async def test_the_final_task_trains_the_finalist_only(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    assert await _step(config) is False
+    number, hotkeys, hours, start, answers = world.create_args
+    assert (number, hours, start) == (4, 4.0, START)
+    assert hotkeys == [A]  # the boss does not train in the final; the runner-up does not play
+    assert answers == {A: URLS[A]}
+    assert BOSS not in world.participants  # the final never adds the boss
+    results = await _drive(world, config)
+    assert results[-1] is True and world.evaluated == [A]  # the finalist on the code pool's final split, once
+    assert ("final", "code") in world.pool_stages
+
+
+@pytest.mark.asyncio
+async def test_week_two_finalist_that_regresses_against_the_start_model_does_not_win(monkeypatch):
+    world = World(PREVIOUS)
     world.regression_regress = {"maths": 0.2}
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
     assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] == C
-    assert world.gate_calls == []  # the boss benchmarks never run after a failed regression check
+    assert world.gate_calls == []  # the crown never runs after a failed regression check
     gates_row = world.candidates[A]["gates"]
     assert gates_row["passed"] is False and gates_row["regression"]["regressed"] == ["maths"]
     assert "regression check" in world.verdict["verdict_text"]
 
 
 @pytest.mark.asyncio
-async def test_the_boss_reference_falls_back_to_this_weeks_boss_without_a_crowned_model(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
-    world.previous_candidates = []  # e.g. a week-1 champion whose baseline boss did not train: no candidate row
+@pytest.mark.parametrize(
+    "pairs,crowned",
+    [
+        ((WIN, WIN, WIN, WIN, LEVEL), True),  # one non-win within 1%
+        ((WIN, WIN, WIN, LEVEL, LEVEL), False),  # two non-wins and neither strictly ahead
+        ((WIN, WIN, WIN, WIN, LOSS), False),  # the boss takes one on the paired test
+        ((WIN, WIN, LEVEL, LEVEL, LEVEL), False),  # three non-wins
+    ],
+)
+async def test_week_two_the_crown_is_the_main_tournaments_rule(monkeypatch, pairs, crowned):
+    world = World(PREVIOUS, crown=dict(zip(CROWN, pairs)))
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
-    assert world.gate_calls[0][1] == f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{BOSS[:8]}"
+    assert (world.verdict["winner_hotkey"] == A) is crowned
+    assert world.candidates[A]["gates_passed"] is crowned
+    assert world.candidates[A]["gates"]["crown"]["crowned"] is crowned
 
 
 @pytest.mark.asyncio
-async def test_week_two_boss_is_the_previous_champions_script_and_only_the_winner_plays(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
-    config = world.install(monkeypatch)
-    assert await _step(config) is False
-    number, hotkeys, hours, start, answers = world.create_args
-    assert (number, hours, start) == (4, 4.0, START)  # the boss and the challenger both from the relay's start model
-    assert hotkeys == [A, BOSS]  # the runner-up does not play the final
-    assert answers == {A: URLS[A]}  # only the challenger's code answers; the boss has none
-    boss = world.participants[BOSS]
-    assert (boss.training_repo, boss.training_commit_hash, boss.github_token, boss.tournament_id) == (
-        "c/script",
-        "abc123",
-        "t",
-        TID,
-    )
-
-
-@pytest.mark.asyncio
-async def test_week_two_boss_holds_when_it_is_better_and_its_owner_is_paid_first(monkeypatch):
-    world = _world({A: 0.3, BOSS: 0.8})
+async def test_a_crown_benchmark_that_fails_closed_leaves_the_boss_holding(monkeypatch):
+    world = World(PREVIOUS)
+    world.crown_errors = {"beyond_aime": "the eval of gate:x failed 3 times"}
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
     assert world.verdict["winner_hotkey"] is None
-    assert (world.verdict["champion_hotkey"], world.verdict["champion_tournament_id"]) == (C, PREV_TID)
-    assert [(p, h) for p, h, _ in world.payouts] == [(1, C), (2, A)]  # boss owner 1st, the challenger 2nd
-    assert [amount for _, _, amount in world.payouts] == pytest.approx([FIRST, SECOND])  # no task won against the boss
-    assert world.gate_calls == []
+    assert "beyond_aime failed closed" in world.candidates[A]["gates"]["reason"]
 
 
 @pytest.mark.asyncio
-async def test_a_holding_boss_pays_the_challenger_a_bonus_per_round_it_won_against_the_boss(monkeypatch):
-    world = _world({A: 0.3, BOSS: 0.8})
-    world.round_results = _h2h(r1=True, r2=True)  # A beat the boss in rounds 1 and 2, lost the final
+async def test_a_holding_boss_pays_the_finalist_a_bonus_per_round_it_won_against_the_boss(monkeypatch):
+    world = World(PREVIOUS, crown={name: LOSS for name in CROWN})
+    world.round_results = _h2h(r1=True, r2=True)  # A beat the boss in rounds 1 and 2, not the crown
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
     share = final.SIDE_PRIZE_SHARE
     assert world.payouts == [(1, C, pytest.approx(share * 0.85)), (2, A, pytest.approx(share * 0.15))]
     text = world.verdict["verdict_text"]
-    assert "round 1 won" in text and "round 2 won" in text and "final not won" in text
-    assert ("final", "code") in world.pool_stages  # the final is evaluated on the code pool's final split
-
-
-@pytest.mark.asyncio
-async def test_week_two_challenger_that_fails_the_uplift_gate_does_not_win(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5}, uplifts=TWO_REGRESS)
-    config = world.install(monkeypatch)
-    assert (await _drive(world, config))[-1] is True
-    assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] == C
-    assert "2 benchmarks regress" in world.verdict["verdict_text"]
-    assert world.candidates[A]["gates_passed"] is False
-    assert world.candidates[A]["gates"]["regressed"] == ["lcb", "maths"]
+    assert "round 1 won" in text and "round 2 won" in text and "final (crown) not won" in text
 
 
 @pytest.mark.asyncio
 async def test_week_two_gate_that_cannot_run_is_retried_not_a_verdict(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+    world = World(PREVIOUS)
     config = world.install(monkeypatch)
 
     async def not_built(*_):
@@ -420,7 +429,7 @@ async def test_week_two_gate_that_cannot_run_is_retried_not_a_verdict(monkeypatc
 
 @pytest.mark.asyncio
 async def test_week_two_gates_still_running_hold_the_final(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+    world = World(PREVIOUS)
     config = world.install(monkeypatch)
 
     async def running(*_):
@@ -433,7 +442,7 @@ async def test_week_two_gates_still_running_hold_the_final(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_final_gates_are_the_gates_module_challenger_against_the_boss(monkeypatch):
+async def test_the_final_gates_are_the_gates_module_regression_then_the_crown(monkeypatch):
     calls = []
 
     async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=None):
@@ -450,125 +459,106 @@ async def test_the_final_gates_are_the_gates_module_challenger_against_the_boss(
     monkeypatch.setattr(final.gates, "run_round_gates", run_round_gates)
     assert await final._benchmark_scores(TID, "challenger", "boss", SimpleNamespace()) is None
     assert await final._run_gates(TID, "challenger", "start", "boss", SimpleNamespace()) is None
-    boss = (TID, final.SIDE_FINAL_ROUND_NUMBER, "boss", "challenger", ("ifeval", "mmlu_pro", "lcb"))
-    assert calls == [boss, (TID, final.SIDE_FINAL_ROUND_NUMBER, "start", "challenger", None), boss]
+    assert await final._run_gates(TID, "challenger", None, None, SimpleNamespace()) is None  # week 1: no regression
+    boss = (TID, final.SIDE_FINAL_ROUND_NUMBER, "boss", "challenger", CROWN)
+    alone = (TID, final.SIDE_FINAL_ROUND_NUMBER, None, "challenger", CROWN)
+    assert calls == [boss, (TID, final.SIDE_FINAL_ROUND_NUMBER, "start", "challenger", None), boss, alone]
 
 
 @pytest.mark.asyncio
-async def test_the_final_gate_fails_closed_on_a_benchmark_without_an_allowance(monkeypatch):
-    async def scores(*_):
-        return final.gates.GateRun(
-            round_number=final.SIDE_FINAL_ROUND_NUMBER,
-            benchmarks=["maths", "mmlu_pro"],
-            per_benchmark={name: {"challenger_mean": 0.6, "boss_mean": 0.5} for name in ("maths", "mmlu_pro")},
-            allowances={"maths": 0.02, "mmlu_pro": None},
-        )
-
-    async def no_regression(*_):
-        return final.gates.GateRun(
-            round_number=final.SIDE_FINAL_ROUND_NUMBER,
-            benchmarks=["maths"],
-            per_benchmark={"maths": {"challenger_mean": 0.5, "boss_mean": 0.5}},
-            allowances={"maths": 0.02},
-        )
-
-    monkeypatch.setattr(final, "_benchmark_scores", scores)
-    monkeypatch.setattr(final, "_regression_scores", no_regression)
-    passed, view = await final._run_gates(TID, "challenger", "start", "boss", SimpleNamespace())
-    assert passed is False and view["reason"] == "mmlu_pro has no allowance"
-
-
-@pytest.mark.asyncio
-async def test_week_two_a_tie_leaves_the_boss_holding(monkeypatch):
-    world = _world({A: 0.5, BOSS: 0.5})
-    world.vectors[A] = list(world.vectors[BOSS])  # identical to the boss, question by question
-    config = world.install(monkeypatch)
-    assert (await _drive(world, config))[-1] is True
-    assert world.verdict["winner_hotkey"] is None
-    assert world.gate_calls == []
-
-
-@pytest.mark.asyncio
-async def test_week_two_challenger_whose_final_training_failed_leaves_the_boss_holding(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+async def test_week_two_finalist_whose_final_training_failed_leaves_the_boss_holding(monkeypatch):
+    world = World(PREVIOUS)
     config = world.install(monkeypatch)
     await _step(config)
     world.settle(**{A: "failure"})
     assert await _step(config) is True
     assert world.verdict["winner_hotkey"] is None and [h for _, h, _ in world.payouts] == [C, A]
-    assert world.evaluated == []
+    assert world.evaluated == [] and world.gate_calls == []
 
 
 @pytest.mark.asyncio
-async def test_week_two_boss_that_did_not_train_gives_no_verdict(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
-    config = world.install(monkeypatch)
-    await _step(config)
-    world.settle(**{BOSS: "failure"})
-    assert await _step(config) is False
-    assert world.verdict is None
-
-
-@pytest.mark.asyncio
-async def test_week_one_boss_is_a_baseline_and_the_round_three_winner_wins_even_when_worse(monkeypatch):
-    world = _world({A: 0.3, BOSS: 0.8}, previous=None)
+async def test_week_one_the_finalist_wins_and_its_benchmark_scores_are_stored_as_the_boss_s(monkeypatch):
+    world = World(None, crown={name: LOSS for name in CROWN})  # what it scores does not matter in week 1
     config = world.install(monkeypatch)
     assert (await _drive(world, config))[-1] is True
-    assert world.participants[BOSS].training_repo == "champ/repo"  # the text champion's script
     assert world.verdict["week_one"] is True and world.verdict["winner_hotkey"] == A
     assert (world.verdict["champion_hotkey"], world.verdict["champion_tournament_id"]) == (A, TID)
     assert [(p, h) for p, h, _ in world.payouts] == [(1, A), (2, B)]
-    assert world.gate_calls == []  # no gate in week 1
-    assert not world.candidates[A]["beats_boss"]  # the baseline is still recorded
-    assert sorted(world.evaluated) == sorted([A, BOSS])
+    assert world.regression_calls == []  # no regression check in week 1
+    assert world.gate_calls == [(A_REPO, None)]  # the finalist alone on the crown benchmarks: stored, nothing compared
+    gates_row = world.candidates[A]["gates"]
+    assert gates_row["crown"] is None and gates_row["stored"]["benchmarks"] == list(CROWN)
+    assert world.candidates[A]["repo"] == A_REPO  # next week's boss reference (boss_reference_repo)
     assert "Week 1" in world.verdict["verdict_text"]
 
 
 @pytest.mark.asyncio
-async def test_week_one_a_baseline_boss_that_did_not_train_does_not_block_the_verdict(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5}, previous=None)
+async def test_week_one_a_store_that_fails_closed_still_gives_the_verdict(monkeypatch):
+    world = World(None)
+    world.crown_errors = {"lcb": "no code grader"}
     config = world.install(monkeypatch)
-    await _step(config)
-    world.settle(**{BOSS: "failure"})
-    assert await _step(config) is True
-    assert world.verdict["winner_hotkey"] == A and world.evaluated == []
+    assert (await _drive(world, config))[-1] is True
+    assert world.verdict["winner_hotkey"] == A
+    assert "lcb failed closed" in world.candidates[A]["gates"]["stored"]["reason"]
 
 
 @pytest.mark.asyncio
-async def test_the_verdict_text_has_lower_bounds_and_uplifts_and_no_point_estimate(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+async def test_week_one_finalist_whose_training_failed_still_wins(monkeypatch):
+    world = World(None)
+    config = world.install(monkeypatch)
+    await _step(config)
+    world.settle(**{A: "failure"})
+    assert await _step(config) is True
+    assert world.verdict["winner_hotkey"] == A and world.evaluated == [] and world.gate_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_champion_without_a_final_model_is_no_boss_the_finalist_stores_its_scores(monkeypatch):
+    world = World(PREVIOUS, crown={name: LOSS for name in CROWN})
+    world.previous_candidates = []  # e.g. a week-1 champion whose final training failed
+    config = world.install(monkeypatch)
+    assert (await _drive(world, config))[-1] is True
+    assert world.regression_calls == [(A_REPO, START)] and world.gate_calls == [(A_REPO, None)]
+    assert world.verdict["winner_hotkey"] == A and [h for _, h, _ in world.payouts] == [A, C]
+
+
+@pytest.mark.asyncio
+async def test_the_boss_reference_is_the_champions_final_model():
+    assert await final.boss_reference_repo(None, SimpleNamespace(psql_db=None)) is None
+
+
+@pytest.mark.asyncio
+async def test_the_verdict_text_has_outcomes_and_differences_and_no_point_estimate(monkeypatch):
+    world = World(PREVIOUS, crown={**{name: WIN for name in CROWN}, "lcb": LEVEL})
     config = world.install(monkeypatch)
     await _drive(world, config)
     text = world.verdict["verdict_text"]
-    assert "lower bound" in text and "ifeval" in text and "allowance" in text and "average uplift" in text
+    assert all(name in text for name in CROWN) and "points vs the boss" in text and "within_larger" in text
     assert str(POINT) not in text
-    assert "mean" not in text
+    assert "mean" not in text.replace("mean gap", "")
 
 
 @pytest.mark.asyncio
 async def test_each_call_is_one_step_and_a_recorded_verdict_is_final(monkeypatch):
-    world = _world({A: 0.9, BOSS: 0.5})
+    world = World(PREVIOUS)
     config = world.install(monkeypatch)
     assert await _step(config) is False  # creates the task
     assert await _step(config) is False  # trains: nothing settled yet
     assert world.created == 1 and world.evaluated == []
     world.settle()
-    assert await _step(config) is False
-    assert len(world.evaluated) == 1  # one model per call
     results = await _drive(world, config)
     assert results[-1] is True
     first = dict(world.verdict)
     gate_calls, created, evaluated = list(world.gate_calls), world.created, list(world.evaluated)
     assert await _step(config) is True
     assert (world.verdict, world.gate_calls, world.created, world.evaluated) == (first, gate_calls, created, evaluated)
-    assert sorted(world.ledgers) == sorted((TID, 4, h) for h in world.evaluated)  # one ledger per model, round 4
-    assert sorted(world.evaluated) == sorted([A, BOSS])  # the boss and the challenger, each once
+    assert world.ledgers == [(TID, 4, A)]  # one ledger, round 4, the finalist only
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previous,expected", [(None, [(1, A)]), (PREVIOUS, [(1, A), (2, C)])])
 async def test_a_single_finalist_that_wins_leaves_2nd_to_the_old_boss_only(monkeypatch, previous, expected):
-    world = _world({A: 0.9, BOSS: 0.5}, previous=previous)
+    world = World(previous)
     config = world.install(monkeypatch)
     for _ in range(12):
         if await _step(config, [A]):

@@ -10,6 +10,8 @@ MATHS_PROBLEMS = 60
 MATHS_SAMPLES_PER_PROBLEM = 16
 # D6 default, waits on WanderingWeights
 MATHS_MARGIN = 0.02  # 2 points
+# WanderingWeights, 2027-01-01 (the crown's BeyondAIME): ByteDance-Seed/BeyondAIME holds 100 problems; a draw takes all.
+BEYOND_AIME_PROBLEMS = 100
 # D6 default, waits on WanderingWeights
 LCB_PROBLEMS = 100
 # D6 default, waits on WanderingWeights
@@ -52,8 +54,10 @@ BENCHMARK_ALLOWANCES = {
 #
 # The gate benchmarks per round (WanderingWeights, 2027-01-01): regression checks against the round's start model
 # (stages.StageSpec.gate_benchmarks): R1 mmlu_pro; R2 heldout:if (a held-out slice of the IF stage's own pool); the final
-# heldout:if and maths. Then the final's boss benchmarks (StageSpec.boss_benchmarks) against the boss's stored scores:
-# ifeval, mmlu_pro, lcb, plus tb2 when GATE_TB2_ENABLED.
+# heldout:if and maths. Then the crown (WanderingWeights, 2027-01-01): the finalist against the boss's stored scores on
+# the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro, plus tb2 when
+# GATE_TB2_ENABLED and CROWN_SEVENTH_BENCHMARK once chosen), each a paired head-to-head decided by the main tournaments'
+# crown rule (validator/tournament/crown.py). The allowances below are for the regression gates; the crown uses its own.
 #
 # D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
 # figure where one exists, else measured. A float here is that figure. None: NOT MEASURED YET (placeholder): the gate uses
@@ -64,6 +68,7 @@ GATE_ALLOWANCES: dict[str, float | None] = {
     "tb2": BENCHMARK_ALLOWANCES["tb2"],  # derived from published run-to-run noise (see BENCHMARK_ALLOWANCES)
     "ifeval": None,  # placeholder: binomial bound, no published run-to-run figure for this checker
     "maths": None,  # placeholder: binomial bound
+    "beyond_aime": None,  # placeholder: binomial bound
     "lcb": None,  # placeholder: binomial bound
     "mmlu_pro": None,  # placeholder: binomial bound (the MMLU-Pro paper's ~2 points is prompt sensitivity, not run-to-run)
     "heldout:if": None,  # placeholder: binomial bound (the IF stage's held-out gate slice)
@@ -74,6 +79,10 @@ GATE_ALLOWANCE_STEP = 0.005
 # Off by default: TB2 needs a rented GPU box (ops/tools/benchmarks/tb2_box.py). On, the final gates on tb2 through
 # validator.side_tournament.gates.TB2_RUNNER; on without a runner set there, TB2 fails the final's gate closed.
 GATE_TB2_ENABLED = False
+# TODO(WanderingWeights, open on 2027-01-01): the crown's 7th benchmark, IFBench ("allenai/IFBench_test", needs its own
+# checker library) or GPQA-Diamond. None until decided: the crown runs on the others. Once set it needs a loader, a size,
+# a reward and an index in validator/side_tournament/gates.py.
+CROWN_SEVENTH_BENCHMARK: str | None = None
 # Bot default: a gate eval of one model that fails this many times in one validator process fails the gate closed.
 GATE_EVAL_ATTEMPTS = 3
 
@@ -83,6 +92,11 @@ LCB_DATASET = "livecodebench/code_generation_lite"
 LCB_RELEASE = "release_latest"  # D6 default: newest release window
 LCB_MIN_CONTEST_DATE = "2025-02-01"  # D6 default: only problems released after this date (contamination window)
 MATHS_DATASET = "MathArena/aime_2025"  # AIME-style, fields: problem, answer
+# Verified 2027-01-01 (HF dataset API and datasets-server): one split "test", 100 rows, columns problem (string) and answer
+# (int64), no id column: an item's id is its row index, so the revision (the row order) is pinned.
+BEYOND_AIME_DATASET = "ByteDance-Seed/BeyondAIME"
+BEYOND_AIME_SPLIT = "test"
+BEYOND_AIME_REVISION = "c705198ae1043810b1e1693bd879250b51a7a523"
 IFEVAL_DATASET = "google/IFEval"  # D6 default; allenai/IFBench_test is preferred but needs its own checker library
 # The IF gate's source (DG4 open: IFEval or IFBench test). Only IFEVAL_DATASET has a loader and checks.
 IF_GATE_DATASET = IFEVAL_DATASET

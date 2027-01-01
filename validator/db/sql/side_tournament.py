@@ -637,7 +637,8 @@ SIDE_PAYOUTS_TABLE = "side_payouts"
 
 
 async def insert_side_final_candidates(tournament_id: str, rows: list[dict], psql_db: PSQLDB) -> None:
-    """One row per finalist (hotkey, repo, lower_bound, beats_boss); a row already there is kept as it is."""
+    """One row per finalist (hotkey, repo, lower_bound, beats_boss; the last two None when no boss trained in the final);
+    a row already there is kept as it is."""
     async with await psql_db.connection() as connection:
         connection: Connection
         async with connection.transaction():
@@ -651,8 +652,8 @@ async def insert_side_final_candidates(tournament_id: str, rows: list[dict], psq
                     tournament_id,
                     row["hotkey"],
                     row["repo"],
-                    row["lower_bound"],
-                    row["beats_boss"],
+                    row.get("lower_bound"),
+                    row.get("beats_boss"),
                 )
 
 
@@ -660,7 +661,7 @@ async def get_side_final_candidates(tournament_id: str, psql_db: PSQLDB) -> list
     async with await psql_db.connection() as connection:
         connection: Connection
         rows = await connection.fetch(
-            f"SELECT * FROM {SIDE_FINAL_CANDIDATES_TABLE} WHERE tournament_id = $1 ORDER BY lower_bound DESC, hotkey",
+            f"SELECT * FROM {SIDE_FINAL_CANDIDATES_TABLE} WHERE tournament_id = $1 ORDER BY lower_bound DESC NULLS LAST, hotkey",
             tournament_id,
         )
         return [dict(row) for row in rows]
