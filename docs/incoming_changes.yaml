@@ -643,3 +643,29 @@ changes:
     prs: [1598, 1600]
     docs: [docs/miner.md, docs/miner_text.md]
     shipped_on: null
+
+  - id: affine-answers-side-tournament
+    title: Affine answers side tournament
+    summary: >-
+      A new side tournament in three stages: instruction following, maths, then code. Before the start you submit
+      one training script plus your own answers file for each stage. After the start we draw a hidden question pool
+      per stage and remove it from the training data. Round 1 trains on instruction following and round 2 on maths,
+      and the final trains longer on code. Each round's winning model is everyone's start model for the next round.
+      The boss plays every round. Round 2 and the final must also not get worse on held-out questions of the
+      earlier stages, and the final on public benchmarks as well. Payout: 95/5 to 1st and 2nd, and the finalist gets
+      5 more points for each task won against the boss. Draft rules: https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_affine_answers.md
+    why: >-
+      Lets miners bring their own data for instruction following, maths and code while the test questions stay
+      hidden, builds one model across the stages, and checks that a gain in one stage is not paid for in another.
+    areas: [text]
+    status: in_progress
+    date: 2027-01-18
+    miner_action: >-
+      Optional. To enter, make your training script read the round's answers file from ANSWERS_PATH and the stage
+      (if, maths or code) from SIDE_STAGE, and make sure it trains full weights (adapters are refused) without
+      internet. For each stage you answer, set MINER_ANSWERS_SHA256_<STAGE> and MINER_ANSWERS_URL_<STAGE>, check the
+      file with the check_answers tool, and commit early. Every row is graded and kept with its score, right or
+      wrong; pool questions and smuggled content are dropped. Full rules (draft, being tested): https://github.com/gradients-ai/G.O.D/blob/teambot/affine-answers-tourn/docs/miner_affine_answers.md
+    prs: []
+    docs: []
+    shipped_on: null
