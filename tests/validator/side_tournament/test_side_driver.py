@@ -146,6 +146,7 @@ class World:
 @pytest.fixture
 def world(monkeypatch):
     monkeypatch.setattr(driver, "ROUND_GATES", driver.gates_not_built)  # the real gates: test_side_gates.py
+    monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 0.0)  # no wait unless a test sets one; the Q7 wait: test_side_review.py
     w = World()
     w.clock = SimpleNamespace(now=AFTER)
     config = SimpleNamespace(psql_db=object(), discord_url=None, keypair=None)

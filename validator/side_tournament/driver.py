@@ -112,7 +112,8 @@ SIDE_REVEAL_GRACE_HOURS = (
 SIDE_STAGE_GRACE_HOURS = (
     6.0  # D11 default, waits on WanderingWeights: a stage file not cleaned and scanned this long after the draw is rejected
 )
-SIDE_REVIEW_HOLD_HOURS = 0.0  # D11 default, waits on WanderingWeights: how long round 1 waits, after the draw, for a held review
+# Decision Q7 default (6 h), waits on WanderingWeights: round 1 waits this long after the draw for a held review.
+SIDE_REVIEW_HOLD_HOURS = review.Q7_REVIEW_HOLD_HOURS
 SIDE_FINAL_STAGE_HOURS = 12.0  # D11 default, waits on WanderingWeights: run_final_step is not called past this after R2
 # Whether an undecided cut may also use the stage pool's final split once the spare split is used up
 # (extensions.reserve_ids). In the cascade only the code stage has a final split, and it has no cut: off.

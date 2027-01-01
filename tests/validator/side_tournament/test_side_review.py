@@ -602,7 +602,6 @@ def test_decision_q7_default_holds_every_outcome_and_rejects_nothing(monkeypatch
     assert status == "accepted" and status in review.EXCLUDED and reason == review.AUTO_REJECTED + "ships a bank"
 
 
-@pytest.mark.xfail(reason="driver.py reads its own SIDE_REVIEW_HOLD_HOURS (0.0); wiring it to Q7 is outside W1-c", strict=False)
 def test_round_1_waits_the_q7_hold_hours():
     from validator.side_tournament import driver
 

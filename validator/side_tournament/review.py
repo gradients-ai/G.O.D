@@ -84,8 +84,7 @@ Q7_OUTCOMES = {
     "suspicious_profile": HOLD,  # the reviewer found nothing, but an answers file profile is suspicious
     "error": HOLD,  # the review crashed (clone refused, no API key, answers file unreadable, ...)
 }
-# Round 1 waits this long after the draw for an operator. The driver's roster check reads driver.SIDE_REVIEW_HOLD_HOURS
-# (0.0 today); it has to read this value (a one-line change in driver.py, outside W1-c; see the xfail test).
+# Round 1 waits this long after the draw for an operator (driver.SIDE_REVIEW_HOLD_HOURS is set from it).
 Q7_REVIEW_HOLD_HOURS = 6.0
 AUTO_REJECTED = "auto-rejected (decision Q7): "
 _OUTCOME_STATUS = {
