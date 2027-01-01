@@ -46,6 +46,7 @@ from validator.tasks.models import RawTask
 from validator.tasks.models import evaluation_errors_are_never_the_miners
 from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.requests import get_model_num_params
+from validator.tournament import classification as cls_cst
 
 
 logger = get_logger(__name__)
@@ -211,6 +212,17 @@ async def _hold_prep(original: AnyTypeRawTask, error: Exception, config: Config)
     await notify_evaluation_exception(config, task_id=task_id, task_type=original.task_type, context=context, error=error)
 
 
+def _classification_fetch_hold_is_over(task: AnyTypeRawTask, error: Exception) -> bool:
+    """A classification task's data fetch failure (content service down, a sha256 mismatch) is held like any other only
+    for CLASSIFICATION_PREP_FETCH_HOLD_HOURS from its creation; after that its prep fails, so round 3 replaces it and, if
+    its chunk keeps failing, plays the fallback instead of waiting for ever."""
+    if not isinstance(error, DataFetchError) or not cls_cst.is_classification_task(task) or task.created_at is None:
+        return False
+    created_at = task.created_at if task.created_at.tzinfo else task.created_at.replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - created_at
+    return age >= datetime.timedelta(hours=cls_cst.CLASSIFICATION_PREP_FETCH_HOLD_HOURS)
+
+
 async def _prep_task(task: AnyTypeRawTask, config: Config):
     with LogContext(task_id=str(task.task_id)):
         original = task.model_copy(deep=True)
@@ -234,7 +246,17 @@ async def _prep_task(task: AnyTypeRawTask, config: Config):
             await tasks_sql.update_task(task, config.psql_db)
             _PREP_FETCH_BACKOFF.pop(str(task.task_id), None)
         except (DataFetchError, ImportError) as e:  # ImportError: _is_prep_setup_fault
-            await _hold_prep(original, e, config)
+            if not _classification_fetch_hold_is_over(original, e):
+                await _hold_prep(original, e, config)
+                return
+            logger.error(
+                f"Classification task {task.task_id}: data prep could not fetch its chunk for "
+                f"{cls_cst.CLASSIFICATION_PREP_FETCH_HOLD_HOURS} h ({e}); failing prep so the round replaces it"
+            )
+            _PREP_FETCH_BACKOFF.pop(str(task.task_id), None)
+            task.status = TaskStatus.PREP_TASK_FAILURE
+            add_context_tag("status", task.status.value)
+            await tasks_sql.update_task(task, config.psql_db)
         except Exception as e:
             _PREP_FETCH_BACKOFF.pop(str(task.task_id), None)
             logger.error(f"Error during task prep: {e}", exc_info=True)

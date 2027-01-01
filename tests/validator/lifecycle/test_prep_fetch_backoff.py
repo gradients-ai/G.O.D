@@ -3,17 +3,20 @@ PENDING as it was, backs off and alerts once; any other prep failure still ends 
 
 import uuid
 from datetime import datetime
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskStatus
 from validator.lifecycle import constants as lifecycle_cst
 from validator.lifecycle import tasks as lifecycle_tasks
 from validator.tasks.datasets.fetch import DataFetchError
 from validator.tasks.datasets.preparation import NearDuplicateDatasetError
 from validator.tasks.models import InstructTextRawTask
+from validator.tournament import classification as cls_cst
 
 
 CONFIG = SimpleNamespace(psql_db="db", keypair=None)
@@ -161,3 +164,37 @@ async def test_a_missing_package_then_a_fix_preps_the_same_task(seams):
 
     assert seams.stored[-1].status in (TaskStatus.LOOKING_FOR_NODES, TaskStatus.AWAITING_MODEL_PREP)
     assert str(task.task_id) not in lifecycle_tasks._PREP_FETCH_BACKOFF
+
+
+def _classification_task(age_hours: float) -> InstructTextRawTask:
+    lineage, seed = cls_cst.round_three_lineage()
+    return _task().model_copy(
+        update={
+            "ds": cls_cst.classification_ds(lineage, "c0000"),
+            "model_id": seed,
+            "training_start_point": TrainingStartPoint.CONTINUOUS_SFT,
+            "created_at": datetime.utcnow() - timedelta(hours=age_hours),
+        }
+    )
+
+
+async def test_a_classification_fetch_failure_is_held_while_the_task_is_young(seams):
+    await lifecycle_tasks._prep_task(_classification_task(cls_cst.CLASSIFICATION_PREP_FETCH_HOLD_HOURS - 0.5), CONFIG)
+
+    assert seams.stored[-1].status == TaskStatus.PENDING
+
+
+async def test_a_classification_fetch_failure_past_the_hold_fails_prep_so_the_round_replaces_it(seams):
+    task = _classification_task(cls_cst.CLASSIFICATION_PREP_FETCH_HOLD_HOURS + 0.5)
+    seams.error = DataFetchError("downloaded file has sha256 ab, expected cd")
+
+    await lifecycle_tasks._prep_task(task, CONFIG)
+
+    assert seams.stored[-1].status == TaskStatus.PREP_TASK_FAILURE
+    assert str(task.task_id) not in lifecycle_tasks._PREP_FETCH_BACKOFF
+
+
+async def test_an_old_ordinary_task_is_still_held_on_a_fetch_failure(seams):
+    await lifecycle_tasks._prep_task(_task(), CONFIG)  # created in 2026
+
+    assert seams.stored[-1].status == TaskStatus.PENDING
