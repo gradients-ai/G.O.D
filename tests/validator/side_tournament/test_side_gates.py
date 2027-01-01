@@ -39,7 +39,6 @@ MACHINERY_GATES = {
 
 @pytest.fixture(autouse=True)
 def _machinery_gates(request, monkeypatch):
-    monkeypatch.setattr(gates, "_FAILED_BUILDS", {})
     if request.node.get_closest_marker("prod_gates"):
         return
     patched = dict(stages.STAGES)
@@ -173,7 +172,6 @@ class Store:
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.setattr(gates, "_SET_CACHE", {})
-    monkeypatch.setattr(gates, "_FAILED_EVALS", {})
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
     monkeypatch.setattr(gates, "TB2_RUNNER", None)
 
@@ -336,7 +334,6 @@ async def test_restart_mid_gate_resumes_with_the_missing_eval_only(store, monkey
     store.fail[X] = 3  # X's three evals fail in the first step; the start model's land
     assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
     monkeypatch.setattr(gates, "_SET_CACHE", {})  # a validator restart: nothing in memory
-    monkeypatch.setattr(gates, "_FAILED_EVALS", {})
     before = len(store.eval_calls)
     assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
     resumed = store.eval_calls[before:]
@@ -508,7 +505,7 @@ def tb2_store(store, monkeypatch):
                 benchmark=benchmark,
                 run_index=run_index,
                 score=score,
-                item_scores=list(item_scores),
+                item_scores=None if item_scores is None else list(item_scores),
                 details=json.loads(json.dumps(details)),
             )
         )
@@ -566,7 +563,6 @@ async def test_tb2_resumes_after_a_restart_with_the_missing_model_only(tb2_store
     store = tb2_store
     store.tb2.fail[X] = 1
     assert await _boss_step(store, BASE, X) is None
-    monkeypatch.setattr(gates, "_FAILED_EVALS", {})
     monkeypatch.setattr(gates, "_SET_CACHE", {})
     assert await _boss_step(store, BASE, X) is None
     assert [repo for repo, *_ in store.tb2.calls] == [X, BASE, X]
@@ -757,7 +753,6 @@ async def test_round_2_gates_on_the_held_out_if_slice_end_to_end(held, monkeypat
     assert len({seed for *_, seed in held.eval_calls}) == 1
 
     monkeypatch.setattr(gates, "_SET_CACHE", {})  # a validator restart between the step and the verdict
-    monkeypatch.setattr(gates, "_FAILED_EVALS", {})
     outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
     assert len(held.eval_calls) == 2  # nothing evaluated again: both vectors are stored
     assert outcome.ran and outcome.passed is False and outcome.gates["regressed"] == ["heldout:if"]
@@ -1050,3 +1045,167 @@ def test_a_crown_benchmark_with_an_incomplete_result_rules_the_crown_out(vectors
     verdict, results, missing = gates.crown_rule(run)
     assert verdict.crowned is False and set(missing) == {"ifbench"} and "incomplete" in missing["ifbench"]
     assert len(results) == 6
+
+
+# ---- park mode (the final from week 2), persistent attempts, background runs, TB2 verification
+
+
+async def _park_step(store, boss, candidate, tid=TID):
+    return await gates.run_round_gates(
+        tid, FINAL, boss, candidate, store.config, benchmarks=gates.boss_benchmarks(FINAL), park=True
+    )
+
+
+@pytest.fixture
+def alerts(monkeypatch):
+    sent = []
+
+    async def alert(config, message):
+        sent.append(message)
+
+    monkeypatch.setattr(gates, "alert_operators", alert)
+    return sent
+
+
+async def test_park_mode_never_closes_on_a_failing_boss_eval_it_alerts_then_parks(store, alerts, in_memory_benchmark_attempts):
+    store.fail[BASE] = 100  # the boss's eval keeps failing: that must never decide the crown
+    for _ in range(gates.GATE_PARK_AFTER + 3):
+        assert await _park_step(store, BASE, X) is None
+    boss = gates.model_label(BASE, "rev-base")
+    states = {label: d for (t, r, k, label), d in in_memory_benchmark_attempts.items() if label == boss}
+    assert states and all(d["failures"] == gates.GATE_PARK_AFTER and d["parked"] for d in states.values())
+    assert any("failed 3 times" in message for message in alerts)
+    assert any("PARKED" in message for message in alerts)
+    calls = len(store.eval_calls)
+    assert await _park_step(store, BASE, X) is None and len(store.eval_calls) == calls  # parked: no more tries
+    # an operator retry (final_operator retry) resets the counts: the boss is evaluated again and the crown can run
+    store.fail[BASE] = 0
+    assert await gates.reset_gate_attempts(TID, store.config.psql_db) > 0
+    run = None
+    for _ in range(4):
+        run = await _park_step(store, BASE, X)
+        if run is not None:
+            break
+    assert run is not None and run.failed is None and set(run.vectors) == set(run.benchmarks)
+
+
+async def test_park_mode_parks_on_a_condition_no_retry_mends(store, alerts, monkeypatch):
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)  # no TB2 runner configured
+    monkeypatch.setattr(gates, "tb2_runner", lambda: None)
+    for _ in range(3):
+        assert await _park_step(store, BASE, X) is None
+    assert len([m for m in alerts if "PARKED on tb2" in m]) == 1  # alerted once, not every cycle
+
+
+async def test_failure_counts_survive_a_restart_and_back_off(store, monkeypatch, in_memory_benchmark_attempts):
+    monkeypatch.setattr(gates, "GATE_RETRY_BASE_S", 3600.0)
+    store.fail[X] = 100
+    assert await _until_step(store) is None
+    calls = len(store.eval_calls)
+    monkeypatch.setattr(gates, "_SET_CACHE", {})  # a restart: nothing in memory but the database rows
+    monkeypatch.setattr(gates.benchmark_jobs, "_JOBS", {})
+    assert await _until_step(store) is None and len(store.eval_calls) == calls  # in its backoff: not tried again
+    rows = [d for (t, r, k, label), d in in_memory_benchmark_attempts.items() if label == gates.model_label(X, "rev-x1")]
+    assert rows and all(d["failures"] == 1 and d["next_retry_at"] for d in rows)
+    assert gates.retry_delay_s(1) == 3600.0 and gates.retry_delay_s(10) == gates.GATE_RETRY_MAX_S
+
+
+async def _until_step(store):
+    return await gates.run_round_gates(TID, 1, BASE, X, store.config)
+
+
+async def test_a_gate_eval_is_a_background_run_the_step_only_polls(store, monkeypatch):
+    import asyncio
+
+    release = asyncio.Event()
+    real = gates.sharded_eval.run_sharded_grpo_eval
+
+    async def slow(*args, **kwargs):
+        await release.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(gates.sharded_eval, "run_sharded_grpo_eval", slow)
+    monkeypatch.setattr(gates.benchmark_jobs, "GRACE_S", 0.0)
+    assert await _until_step(store) is None  # started, not waited on
+    assert await _until_step(store) is None  # still running: not started twice
+    assert len(gates.benchmark_jobs.running("gate:")) == 2 * len(gates.round_benchmarks(1))  # both models, each benchmark
+    release.set()
+    await asyncio.sleep(0.05)
+    run = await _until_step(store)  # the runs stored their vectors themselves: the step finds them
+    assert run is not None and run.failed is None and gates.benchmark_jobs.running() == []
+
+
+async def test_week_one_skips_tb2(tb2_store):
+    store = tb2_store
+    run = await _until_done(store, FINAL, None, X, benchmarks=gates.boss_benchmarks(FINAL))
+    assert run.failed is None and run.per_benchmark["tb2"] == {"skipped": gates.TB2_NO_BOSS_SKIP}
+    assert store.tb2.calls == []  # no rental for a run no later week would use
+
+
+class VerifyingTB2Runner(FakeTB2Runner):
+    """A Lium-like runner: its first node may lie; verify runs the slice on another node (the true rates)."""
+
+    def __init__(self):
+        super().__init__()
+        self.lie: dict[str, float] = {}  # repo -> the rate the first node reports
+        self.verify_calls = []
+
+    async def evaluate(self, repo, revision, task_ids, runs):
+        true = self.rates.get(repo, 0.4)
+        self.rates[repo] = self.lie.get(repo, true)
+        try:
+            evaluation = await super().evaluate(repo, revision, task_ids, runs)
+        finally:
+            self.rates[repo] = true
+        evaluation.node = {"executor_id": f"exec-{repo}", "host": "10.0.0.1"}
+        return evaluation
+
+    async def verify(self, repo, revision, task_ids, runs, first_run=0, exclude=None):
+        self.verify_calls.append((repo, tuple(task_ids), runs, first_run, exclude))
+        evaluation = await super().evaluate(repo, revision, task_ids, runs)
+        evaluation.node = {"executor_id": "other", "host": "10.0.0.2"}
+        return evaluation
+
+
+@pytest.fixture
+def verifying(tb2_store, monkeypatch):
+    runner = VerifyingTB2Runner()
+    monkeypatch.setattr(gates, "TB2_RUNNER", runner)
+    tb2_store.tb2 = runner
+    return tb2_store
+
+
+async def test_tb2_runs_are_verified_on_a_second_node_on_a_random_slice(verifying, alerts):
+    store = verifying
+    run = None
+    for _ in range(6):
+        run = await _park_step(store, BASE, X)
+        if run is not None:
+            break
+    assert run is not None and run.failed is None and "tb2" in run.vectors
+    assert len(store.tb2.verify_calls) == 2
+    for repo, slice_ids, runs, first_run, exclude in store.tb2.verify_calls:
+        assert len(slice_ids) == bcst.TB2_VERIFY_TASKS and runs == bcst.TB2_VERIFY_RUNS
+        assert first_run == gates.TB2_VERIFY_FIRST_RUN and exclude == {"executor_id": f"exec-{repo}", "host": "10.0.0.1"}
+    checks = [r for r in store.benchmarks if r["benchmark"] == gates.TB2_VERIFY_BENCHMARK]
+    assert {r["details"]["status"] for r in checks} == {gates.TB2_VERIFY_AGREES}
+
+
+async def test_a_node_that_reports_made_up_tb2_rewards_is_held_for_a_person(verifying, alerts):
+    store = verifying
+    store.tb2.rates[X], store.tb2.lie[X] = 0.0, 1.0  # the challenger's node reports passes it never had
+    for _ in range(6):
+        assert await _park_step(store, BASE, X) is None
+    held = [r for r in store.benchmarks if r["benchmark"] == gates.TB2_VERIFY_BENCHMARK and r["details"]["status"] == "held"]
+    assert [r["hotkey"] for r in held] == [gates.model_label(X, "rev-x1")]
+    assert any("PARKED on tb2" in m and "disagrees" in m for m in alerts)
+    non_park = await _boss_step(store, BASE, X)  # outside park mode the same is a closed gate
+    assert non_park.failed == "tb2" and "held for a person" in non_park.per_benchmark["tb2"]["error"]
+
+
+def test_the_tb2_slice_check():
+    assert gates.tb2_slice_agrees([1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 2 / 3, 1 / 3])[0] is True
+    assert gates.tb2_slice_agrees([1.0] * 8, [0.0] * 8)[0] is False
+    assert gates.tb2_slice_agrees([1.0, None, None, None], [1.0, 1.0, None, None])[0] is None
+    drawn = gates.draw_tb2_slice([f"t{i}" for i in range(30)], 8)
+    assert len(drawn) == 8 and drawn == sorted(drawn, key=lambda t: int(t[1:]))

@@ -96,8 +96,20 @@ CROWN_MISMATCH_MEAN_JUMP = 0.05
 CROWN_MISMATCH_HELDOUT_SHARE = 0.25
 CROWN_MISMATCH_SPIKE_JUMP = 0.10
 CROWN_MISMATCH_SPIKE_HELDOUT_MIN = 0.01
-# Bot default: a gate eval of one model that fails this many times in one validator process fails the gate closed.
+# Bot default: a gate eval of one model that fails this many times (counted in the database, validator/side_tournament/
+# gates.py attempt rows) fails a round's gate closed; in the final (park mode) the operators are alerted then, and the
+# eval is retried with backoff until gates.GATE_PARK_AFTER failures park it for an operator.
 GATE_EVAL_ATTEMPTS = 3
+# TB2 verification (validator/side_tournament/gates.py, bot defaults): the node that ran a model's TB2 is checked by running
+# TB2_VERIFY_TASKS of its tasks, drawn at random after its runs came back, TB2_VERIFY_RUNS times on a second, independently
+# rented node (one wave at 6 trials per GPU on 4 GPUs: 8 x 3 = 24 trials). The mean paired difference of the per-task
+# resolved rates must be within max(TB2_VERIFY_MIN_TOLERANCE, TB2_VERIFY_Z x its standard error), else the model's TB2 is
+# held for a person. Loose on purpose (TB2 trials are noisy): it catches a node that reports made-up rewards, not a small
+# shading.
+TB2_VERIFY_TASKS = 8
+TB2_VERIFY_RUNS = 3
+TB2_VERIFY_Z = 3.29
+TB2_VERIFY_MIN_TOLERANCE = 0.15
 
 # --- The crown benchmark runner (validator/side_tournament/lium.py, ops/tools/benchmarks/cascade_runner.py) -------------
 # Product owner, 2027-01-01: "use lium, it's cheaper for the benchmarks". "lium": the crown benchmarks are generated on a

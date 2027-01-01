@@ -1,7 +1,9 @@
 """The Cascade crown benchmarks on a rented Lium node (lium.io, the Bittensor GPU marketplace): a minimal Lium client, an SSH
 client for the node, and crown_benchmarks_step, which final.py runs before the crown (bcst.CROWN_RUNNER "lium").
 
-Flow of one finalist (crown_benchmarks_step, one step per call, state in a side_benchmarks status row, CROWN_STATUS_BENCHMARK):
+Flow of one model (crown_benchmarks_step, one step per call, state in a side_benchmarks status row, CROWN_STATUS_BENCHMARK;
+the finalist, and the boss when it has no stored vector from any tournament). The run itself is a background run
+(benchmark_jobs): a step starts and polls it and never waits on it.
   1. A CrownJob (ops/tools/benchmarks/cascade_runner.py) for the finalist on every crown benchmark with a GRPO gate set
      (bcst.CROWN_SAMPLES_PER_ITEM samples per item, the eval path's decoding), pinned to its hub revision and the hub's
      hash of every weight file; the job is also written to the content-service bucket (bucket_prefix).
@@ -10,9 +12,12 @@ Flow of one finalist (crown_benchmarks_step, one step per call, state in a side_
      refused, SpendCapExceeded), or re-attaches to the job's own pod when one is up (the pod is named after the job, so a
      validator restart picks its run up again), starts the public runner there in the background with no secret (no
      token, no env: ensure_models_public first makes sure every model it downloads is public), waits for it to exit and
-     reads back its results file. Without a key (or after LIUM_ATTEMPTS failed runs) the final parks: status
-     AWAITING_BENCHMARKS, until someone runs the runner on the job file and uploads results.json next to it (or calls
-     resume_from_bucket with another path).
+     reads back its results file (at most LIUM_RESULTS_MAX_BYTES), which goes to the bucket first, so a grading or
+     Runpod failure after it is retried from there and never rents again. A failed run is counted in the status row
+     (lium_failures: a restart keeps it) and retried after a backoff (gates.retry_delay_s). Without a key (or after
+     LIUM_ATTEMPTS failed runs) the final parks and the operators are alerted: status AWAITING_BENCHMARKS, until someone
+     runs the runner on the job file and uploads results.json next to it (or calls resume_from_bucket with another path),
+     or an operator retries (final_operator retry, reset_crown_status).
   3. The validator grades the raw generations itself (code_grader.grade_entry, the code grader's --network none container,
      as the eval path's generate-only runs), then re-runs a random slice of CROWN_VERIFY_ITEMS items per benchmark, drawn
      here after the results arrived, on Runpod through the existing eval launch path (sharded_eval.run_sharded_grpo_eval).
@@ -35,7 +40,10 @@ lium/sdk/client.py): base https://lium.io/api, the key in the X-API-KEY header.
 
 Only secure-tier nodes are rented (SECURE_TIER: flex may migrate between GPUs, spot can be reclaimed). The node's host can
 read what runs on it (the weights, the prompts); it cannot change what the validator grades without the Runpod slice
-noticing (slice_agrees).
+noticing (slice_agrees), nor the TB2 rewards it reports without the second node's slice noticing (gates TB2 verification,
+LiumTB2Runner.verify: another executor and another host). Everything read from a node is capped (SshBox._exec:
+LIUM_OUTPUT_MAX_BYTES, LIUM_RESULTS_MAX_BYTES, LIUM_STDERR_MAX_BYTES), and its ssh target must be a plain user, host and
+port (valid_ssh_target).
 
 No wall-clock limit ends a benchmark run (WanderingWeights 2027-01-01: "dont ever stop the benchmarks before they are
 done"). A rental (lium_rental) ends only when its run finished (results fetched, or the runner reported a failure) or the
@@ -60,7 +68,9 @@ import json
 import math
 import os
 import random
+import re
 import shlex
+import signal
 import tempfile
 import time
 import urllib.parse
@@ -70,6 +80,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 
 import httpx
@@ -146,28 +157,57 @@ class Executor(BaseModel):
         return ((self.specs or {}).get("gpu") or {}).get("driver", "")
 
 
+# Strict patterns for the ssh target from Lium's API (S11): nothing that ssh could read as an option or another target.
+SSH_USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+SSH_HOST_RE = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[?[0-9A-Fa-f:.]+\]?")
+
+
+def valid_ssh_target(user: str, host: str, port: int) -> bool:
+    """user a plain login name, host a hostname or an IP address (letters, digits, '.', '-', ':' only; never a leading
+    '-'), port 1-65535."""
+    return bool(SSH_USER_RE.fullmatch(user)) and bool(SSH_HOST_RE.fullmatch(host)) and 0 < port < 65536
+
+
 class Pod(BaseModel):
     id: str
     pod_name: str = ""
     status: str = ""
     price: float | None = None
     ssh_connect_cmd: str | None = None
+    executor_id: str | None = None  # the node rented (set at rent; Lium's pod listing may carry it as executor.id)
+    executor: dict | None = None
+
+    def node_id(self) -> str | None:
+        return self.executor_id or ((self.executor or {}).get("id") if isinstance(self.executor, dict) else None)
 
     def ssh_target(self) -> tuple[str, str, int] | None:
-        """(user, host, port) from "ssh user@host [-p N]"; None when absent or behind a jump host."""
+        """(user, host, port) from "ssh user@host [-p N]"; None when absent, behind a jump host, or not a strict plain
+        user, host and numeric port (valid_ssh_target)."""
         if not self.ssh_connect_cmd:
             return None
-        parts = shlex.split(self.ssh_connect_cmd)
+        try:
+            parts = shlex.split(self.ssh_connect_cmd)
+        except ValueError:
+            return None
         if not parts or parts[0] != "ssh" or "-J" in parts:
             return None
         parts = parts[1:]
-        target = next((part for part in parts if "@" in part), None)
-        if target is None:
+        # Only "user@host", "user@host -p N" or "-p N user@host": anything else (another option, a command) is refused.
+        if len(parts) == 1:
+            target, port_text = parts[0], "22"
+        elif len(parts) == 3 and parts[1] == "-p":
+            target, port_text = parts[0], parts[2]
+        elif len(parts) == 3 and parts[0] == "-p":
+            target, port_text = parts[2], parts[1]
+        else:
             return None
-        port = 22
-        if "-p" in parts and parts.index("-p") + 1 < len(parts) and parts[parts.index("-p") + 1].isdigit():
-            port = int(parts[parts.index("-p") + 1])
+        if "@" not in target or not port_text.isdigit():
+            return None
+        port = int(port_text)
         user, host = target.split("@", 1)
+        if not valid_ssh_target(user, host, port):
+            logger.error(f"Lium pod {self.id}: refusing the ssh target {self.ssh_connect_cmd[:100]!r}")
+            return None
         return user, host, port
 
 
@@ -246,13 +286,16 @@ class LiumClient:
         await self._request("DELETE", f"/pods/{pod_id}")
 
 
-def cheapest_secure_node(executors: list[Executor], gpu_type: str, gpu_count: int, max_usd_per_hour: float) -> Executor | None:
+def cheapest_secure_node(
+    executors: list[Executor], gpu_type: str, gpu_count: int, max_usd_per_hour: float, exclude: tuple[str, ...] = ()
+) -> Executor | None:
     """The cheapest free secure node with gpu_count GPUs of gpu_type whose price (the whole node, USD per hour) is within
-    max_usd_per_hour."""
+    max_usd_per_hour, other than the executors in exclude."""
     fits = [
         e
         for e in executors
         if e.tier == SECURE_TIER
+        and e.id not in exclude
         and gpu_type.upper() in e.machine_name.upper()
         and e.gpu_count == gpu_count
         and (e.available_gpu_count is None or e.available_gpu_count >= e.gpu_count)
@@ -289,9 +332,11 @@ class SshBox:
             "bash -s",
         ]
 
-    async def run(self, command: str, *, timeout_s: float, env: dict[str, str] | None = None) -> BoxResult:
+    async def run(
+        self, command: str, *, timeout_s: float, env: dict[str, str] | None = None, max_output_bytes: int | None = None
+    ) -> BoxResult:
         exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in (env or {}).items())
-        return await self._exec(exports + command, timeout_s)
+        return await self._exec(exports + command, timeout_s, max_output_bytes)
 
     async def put_text(self, path: str, content: str, *, timeout_s: float = 300) -> None:
         """Write content to path on the node (through the script itself: a quoted here-document)."""
@@ -305,22 +350,80 @@ class SshBox:
         if result.exit_code != 0:
             raise LiumError(f"could not write {path} on the node: {result.stderr[-300:]}")
 
-    async def _exec(self, script: str, timeout_s: float) -> BoxResult:
+    async def _exec(self, script: str, timeout_s: float, max_output_bytes: int | None = None) -> BoxResult:
+        """Run the script; stdout is read up to max_output_bytes (default LIUM_OUTPUT_MAX_BYTES: a node that sends more is
+        cut off and the call fails, so a hostile node cannot fill the validator's memory), stderr keeps only its last
+        LIUM_STDERR_MAX_BYTES."""
+        cap = LIUM_OUTPUT_MAX_BYTES if max_output_bytes is None else max_output_bytes
         process = await asyncio.create_subprocess_exec(
             *self._argv(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # its own process group: a kill reaches anything it started
         )
+
+        async def feed() -> None:
+            try:
+                process.stdin.write(script.encode())
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+
+        tasks = [
+            asyncio.ensure_future(read_capped(process.stdout, cap)),
+            asyncio.ensure_future(read_tail(process.stderr, LIUM_STDERR_MAX_BYTES)),
+            asyncio.ensure_future(feed()),
+        ]
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(script.encode()), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            process.kill()
+            stdout, stderr, _ = await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout_s)
             await process.wait()
+        except (asyncio.TimeoutError, OutputTooLarge) as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # read what is left and drop it: a paused pipe never sees its end, and wait() waits for it
+            await asyncio.wait_for(asyncio.gather(read_tail(process.stdout, 1), read_tail(process.stderr, 1)), 60)
+            await process.wait()
+            if isinstance(error, OutputTooLarge):
+                raise LiumError(f"ssh to {self.host}:{self.port}: {error}") from None
             raise LiumError(f"ssh to {self.host}:{self.port} timed out after {timeout_s} s") from None
         if process.returncode == 255:  # ssh's own failure (connection), not the script's
             raise LiumError(f"ssh to {self.host}:{self.port} failed: {stderr.decode(errors='replace')[-300:]}")
         return BoxResult(process.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace"))
+
+
+class OutputTooLarge(RuntimeError):
+    pass
+
+
+async def read_capped(stream, cap: int, chunk: int = 1 << 16) -> bytes:
+    """Everything the stream gives, or OutputTooLarge once it passes cap bytes."""
+    parts, total = [], 0
+    while True:
+        data = await stream.read(chunk)
+        if not data:
+            return b"".join(parts)
+        total += len(data)
+        if total > cap:
+            raise OutputTooLarge(f"the node sent more than {cap} bytes of output")
+        parts.append(data)
+
+
+async def read_tail(stream, keep: int, chunk: int = 1 << 16) -> bytes:
+    """The last keep bytes of the stream (the rest is read and dropped)."""
+    tail = b""
+    while True:
+        data = await stream.read(chunk)
+        if not data:
+            return tail
+        tail = (tail + data)[-keep:]
 
 
 # --- The crown benchmarks on Lium ---------------------------------------------------------------------------------------
@@ -344,6 +447,13 @@ LIUM_GPU_COUNT = 4
 LIUM_BOOT_TIMEOUT_S = 20 * 60  # rent -> the pod RUNNING with an ssh command
 LIUM_SETUP_TIMEOUT_S = 45 * 60  # clone + pip install on the node
 LIUM_FETCH_TIMEOUT_S = 15 * 60  # reading the results file back, once the runner exited
+# What the validator reads from a node (SshBox._exec), so a hostile node cannot fill its memory. Bot defaults: any command's
+# stdout at most LIUM_OUTPUT_MAX_BYTES (TB2's collect of one Harbor job is far below it), the crown runner's results file
+# at most LIUM_RESULTS_MAX_BYTES (est. well above an honest file: the generations of every crown item and sample), and
+# only the last LIUM_STDERR_MAX_BYTES of stderr are kept.
+LIUM_OUTPUT_MAX_BYTES = 64 << 20
+LIUM_RESULTS_MAX_BYTES = 512 << 20
+LIUM_STDERR_MAX_BYTES = 1 << 20
 # Bot estimate of one crown run, rent to delete, for the final's time budget alert only (driver.final_stage_hours).
 LIUM_RUN_ESTIMATE_S = LIUM_BOOT_TIMEOUT_S + LIUM_SETUP_TIMEOUT_S + bcst.CROWN_GENERATION_ESTIMATE_S + LIUM_FETCH_TIMEOUT_S
 LIUM_BOOT_POLL_S = 15
@@ -426,14 +536,16 @@ def lium_config(environ: dict[str, str] | None = None) -> LiumConfig | None:
     return LiumConfig(api_key, max_usd_per_hour, alert_usd, key_path, discord_url)
 
 
-async def rent_within_cap(client: LiumClient, max_usd_per_hour: float, name: str, public_key: str) -> tuple[Executor, str]:
-    """Rent the cheapest free secure LIUM_GPU_COUNT x LIUM_GPU_TYPE node priced within max_usd_per_hour; (node, pod id).
-    Lium's termination_hours backstop is MAX_TERMINATION_HOURS. SpendCapExceeded when no such node is within the limit
-    (nothing rented), LiumError when there is none at all."""
+async def rent_within_cap(
+    client: LiumClient, max_usd_per_hour: float, name: str, public_key: str, exclude: tuple[str, ...] = ()
+) -> tuple[Executor, str]:
+    """Rent the cheapest free secure LIUM_GPU_COUNT x LIUM_GPU_TYPE node priced within max_usd_per_hour, other than the
+    executors in exclude; (node, pod id). Lium's termination_hours backstop is MAX_TERMINATION_HOURS. SpendCapExceeded when
+    no such node is within the limit (nothing rented), LiumError when there is none at all."""
     executors = await client.executors()
-    node = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, max_usd_per_hour)
+    node = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, max_usd_per_hour, exclude)
     if node is None:
-        over = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, float("inf"))
+        over = cheapest_secure_node(executors, LIUM_GPU_TYPE, LIUM_GPU_COUNT, float("inf"), exclude)
         if over is not None:
             raise SpendCapExceeded(
                 f"the cheapest secure {LIUM_GPU_COUNT}x {LIUM_GPU_TYPE} costs ${over.price_per_hour:.2f}/h, above the "
@@ -534,12 +646,20 @@ async def watch_spend(
 
 @asynccontextmanager
 async def lium_rental(
-    client: LiumClient, cfg: LiumConfig, name: str, what: str, poll_s: float = LIUM_BOOT_POLL_S
+    client: LiumClient,
+    cfg: LiumConfig,
+    name: str,
+    what: str,
+    poll_s: float = LIUM_BOOT_POLL_S,
+    exclude: dict | None = None,
 ) -> AsyncIterator[Pod]:
     """A running pod named name: the live pod of that name when there is one (re-attached: its run goes on), else the
     cheapest node within the price limit, rented. Its spend is watched (watch_spend) while it is held. The pod is deleted
     when the body ends, done or failed; not when the body is cancelled (the validator stopping): a live run is left up for
-    the next run of the same name to re-attach to."""
+    the next run of the same name to re-attach to. exclude: a node ({executor_id, host}) this pod must not be: that
+    executor is never rented, and a pod on that host is refused (deleted, LiumError)."""
+    exclude = exclude or {}
+    rented_executor = None
     existing = next((pod for pod in await client.pods() if pod.pod_name == name and _pod_live(pod)), None)
     if existing is not None:
         pod_id, price = existing.id, existing.price
@@ -547,8 +667,9 @@ async def lium_rental(
     else:
         with open(cfg.ssh_key_path + ".pub") as handle:
             public_key = handle.read()
-        node, pod_id = await rent_within_cap(client, cfg.max_usd_per_hour, name, public_key)
-        price = node.price_per_hour
+        skip = tuple(value for value in (exclude.get("executor_id"),) if value)
+        node, pod_id = await rent_within_cap(client, cfg.max_usd_per_hour, name, public_key, skip)
+        price, rented_executor = node.price_per_hour, node.id
         try:
             await client.schedule_removal(pod_id, time.time() + MAX_TERMINATION_HOURS * 3600)
         except Exception as error:  # noqa: BLE001 - a backstop only: termination_hours still removes the pod
@@ -559,7 +680,15 @@ async def lium_rental(
     else:
         logger.warning(f"Lium pod {pod_id} ({name}): no price known, its spend is not watched")
     try:
-        yield await wait_running(client, pod_id, LIUM_BOOT_TIMEOUT_S, poll_s)
+        pod = await wait_running(client, pod_id, LIUM_BOOT_TIMEOUT_S, poll_s)
+        if rented_executor is not None:
+            pod = pod.model_copy(update={"executor_id": rented_executor})
+        if exclude and (
+            (exclude.get("executor_id") and pod.node_id() == exclude["executor_id"])
+            or (exclude.get("host") and pod.ssh_target()[1] == exclude["host"])
+        ):
+            raise LiumError(f"pod {pod_id} is on the node it must be independent of ({exclude})")
+        yield pod
     except asyncio.CancelledError:
         logger.warning(f"Lium pod {pod_id} ({name}): the validator stopped while it runs; left up to be re-attached")
         raise
@@ -645,10 +774,17 @@ async def run_job_on_lium(
         failed = await box.run(f"cat {out}/{FAILED_FILE} 2>/dev/null || true", timeout_s=60)
         if failed.stdout.strip():
             raise LiumError(f"the runner failed on pod {pod.id}: {failed.stdout.strip()[:500]}")
-        fetched = await box.run(f"test -f {out}/{DONE_FILE} && cat {out}/{RESULTS_FILE}", timeout_s=LIUM_FETCH_TIMEOUT_S)
+        fetched = await box.run(
+            f"test -f {out}/{DONE_FILE} && cat {out}/{RESULTS_FILE}",
+            timeout_s=LIUM_FETCH_TIMEOUT_S,
+            max_output_bytes=LIUM_RESULTS_MAX_BYTES,
+        )
         if fetched.exit_code != 0:
             raise LiumError(f"the runner left no results on pod {pod.id}")
-        return json.loads(fetched.stdout)
+        try:
+            return await asyncio.to_thread(json.loads, fetched.stdout)  # a large file: not on the event loop
+        except ValueError as error:
+            raise LiumError(f"the results file on pod {pod.id} is not JSON: {error}") from None
 
 
 # --- Public models only on the node ------------------------------------------------------------------------------------
@@ -731,6 +867,15 @@ def tb2_run_estimate_s() -> float:
     return LIUM_BOOT_TIMEOUT_S + tb2_box.SETUP_TIMEOUT_S + tb2_box.SERVE_TIMEOUT_S + trials
 
 
+def tb2_verify_estimate_s() -> float:
+    """Bot estimate of one TB2 verification rental (gates: TB2_VERIFY_TASKS x TB2_VERIFY_RUNS trials on a second node), for
+    the final's time budget alert only."""
+    concurrency = bcst.TB2_TASKS_PER_GPU * LIUM_GPU_COUNT
+    waves = math.ceil(bcst.TB2_VERIFY_TASKS * bcst.TB2_VERIFY_RUNS / concurrency)
+    trials = waves * (bcst.TB2_AGENT_TIMEOUT_S + tb2_box.TRIAL_OVERHEAD_S) + 1800.0
+    return LIUM_BOOT_TIMEOUT_S + tb2_box.SETUP_TIMEOUT_S + tb2_box.SERVE_TIMEOUT_S + trials
+
+
 def tb2_suite_url(environ: dict[str, str] | None = None) -> str | None:
     """The public TB2 suite URL from CASCADE_TB2_SUITE_URL, or None (unset, not https, or carrying a query string)."""
     environ = os.environ if environ is None else environ
@@ -744,8 +889,11 @@ def tb2_suite_url(environ: dict[str, str] | None = None) -> str | None:
     return url
 
 
-def tb2_pod_name(model_repo: str, revision: str) -> str:
-    return f"{POD_NAME_PREFIX}tb2-{hashlib.sha256(f'{model_repo}@{revision}'.encode()).hexdigest()[:12]}"
+def tb2_pod_name(model_repo: str, revision: str, task_ids: list[str]) -> str:
+    """The model's TB2 rental: named after the model and its task set, so a restart re-attaches to it and two finals with
+    the same boss (each its own set) never share a pod."""
+    digest = hashlib.sha256(json.dumps([f"{model_repo}@{revision}", sorted(task_ids)]).encode()).hexdigest()[:12]
+    return f"{POD_NAME_PREFIX}tb2-{digest}"
 
 
 class LiumTB2Runner:
@@ -770,14 +918,35 @@ class LiumTB2Runner:
         self._wait = wait
 
     async def evaluate(self, model_repo: str, revision: str, task_ids: list[str], runs: int, first_run: int = 0):
+        """The model's TB2 runs on a rental of its own (named tb2_pod_name); the evaluation's node is the rental's
+        {executor_id, host} (gates verifies the runs on another node)."""
+        name = tb2_pod_name(model_repo, revision, task_ids)
+        return await self._run(name, model_repo, revision, task_ids, runs, first_run, None)
+
+    async def verify(
+        self, model_repo: str, revision: str, task_ids: list[str], runs: int, first_run: int = 0, exclude: dict | None = None
+    ):
+        """gates' TB2 verification: the slice task_ids on a second, independent rental (never the executor or host in
+        exclude, the node of the runs it checks), named after the slice so a restart re-attaches to it."""
+        name = tb2_verify_pod_name(model_repo, revision, task_ids)
+        return await self._run(name, model_repo, revision, task_ids, runs, first_run, exclude or {})
+
+    async def _run(self, name, model_repo, revision, task_ids, runs, first_run, exclude):
         await ensure_model_public(model_repo, revision)  # before anything is rented: the node downloads with no token
         client = self._client or LiumClient(self._cfg.api_key)
-        name = tb2_pod_name(model_repo, revision)
-        async with lium_rental(client, self._cfg, name, f"TB2 of {model_repo}@{revision[:12]}", self._poll_s) as pod:
+        what = f"TB2 {'verification ' if exclude is not None else ''}of {model_repo}@{revision[:12]}"
+        async with lium_rental(client, self._cfg, name, what, self._poll_s, exclude=exclude) as pod:
             user, host, port = pod.ssh_target()
             box = self._box_factory(user, host, port, self._cfg.ssh_key_path)
             runner = tb2_box.TB2BoxRunner(box, suite_url=self._suite_url, wait=self._wait)
-            return await runner.evaluate(model_repo, revision, task_ids, runs, first_run)  # the pod is deleted next
+            evaluation = await runner.evaluate(model_repo, revision, task_ids, runs, first_run)  # the pod is deleted next
+            evaluation.node = {"executor_id": pod.node_id(), "host": host, "pod_id": pod.id}
+            return evaluation
+
+
+def tb2_verify_pod_name(model_repo: str, revision: str, task_ids: list[str]) -> str:
+    digest = hashlib.sha256(json.dumps([model_repo, revision, sorted(task_ids)]).encode()).hexdigest()[:12]
+    return f"{POD_NAME_PREFIX}tb2v-{digest}"
 
 
 def tb2_runner_from_env(environ: dict[str, str] | None = None) -> LiumTB2Runner | None:
@@ -833,17 +1002,13 @@ def parse_results(text: str, job: CrownJob) -> dict:
         results = json.loads(text)
     except ValueError as error:
         raise CrownResultsError(f"the results file is not JSON: {error}") from None
-    if not isinstance(results, dict) or results.get("job_sha256") != job_sha256(job):
-        raise CrownResultsError("the results file is not of this job")
-    if not isinstance(results.get("generations"), dict):
-        raise CrownResultsError("the results file has no generations")
-    return results
+    return check_results(results, job)
 
 
 async def read_bucket_results(bucket_path: str, job: CrownJob) -> dict | None:
     """The results file at bucket_path, when it is there (None: not yet) and is this job's (else CrownResultsError)."""
     text = await BUCKET.read_text(bucket_path)
-    return None if text is None else parse_results(text, job)
+    return None if text is None else await asyncio.to_thread(parse_results, text, job)
 
 
 # --- The job, the grading, the slice check -----------------------------------------------------------------------------
@@ -1056,8 +1221,6 @@ async def store_vectors(
 
 # --- The step ----------------------------------------------------------------------------------------------------------
 
-# (tournament, label) -> failed Lium runs in this process; LIUM_ATTEMPTS of them park the final. A restart forgets it.
-_FAILED_RUNS: dict[tuple[str, str], int] = {}
 # The Lium runner (tests replace it): (job, config) -> the results file's content.
 RUN_ON_LIUM: Callable[[CrownJob, LiumConfig], Awaitable[dict]] = run_job_on_lium
 
@@ -1074,9 +1237,19 @@ async def _set_status(tournament_id: str, round_number: int, label: str, details
     )
 
 
-async def _all_stored(tournament_id: str, round_number: int, label: str, benches: list[CrownBench], db) -> bool:
+async def _all_stored(
+    tournament_id: str, round_number: int, label: str, benches: list[CrownBench], db, other_tournaments: bool = False
+) -> bool:
+    """label has a vector on every bench's set: in this tournament, or (other_tournaments: the boss) its first stored
+    one from any tournament (gates._find_vector, as the crown looks it up)."""
     for bench in benches:
-        if await gates._label_vector(tournament_id, bench.key, label, bench.gate_set.set_hash, db) is None:
+        if other_tournaments:
+            found = await gates._find_vector(
+                tournament_id, round_number, bench.name, label, bench.gate_set.set_hash, db, other_tournaments=True
+            )
+        else:
+            found = await gates._label_vector(tournament_id, bench.key, label, bench.gate_set.set_hash, db)
+        if found is None:
             return False
     return True
 
@@ -1142,6 +1315,57 @@ async def _prepare(tournament_id: str, round_number: int, repo: str, original_mo
     return label, benches, job
 
 
+def check_results(results, job: CrownJob) -> dict:
+    """A results file's content (already parsed) when it is this job's (job_sha256), else CrownResultsError."""
+    if not isinstance(results, dict) or results.get("job_sha256") != job_sha256(job):
+        raise CrownResultsError("the results file is not of this job")
+    if not isinstance(results.get("generations"), dict):
+        raise CrownResultsError("the results file has no generations")
+    return results
+
+
+def _lium_job(tournament_id, round_number, job: CrownJob, cfg: LiumConfig, benches, base: dict, prefix: str, config):
+    """A background run: the job on Lium, its results kept in the bucket (so a grading or Runpod failure after it never
+    rents again), then graded and checked (_finish)."""
+
+    async def run() -> bool:
+        results = check_results(await RUN_ON_LIUM(job, cfg), job)
+        path = prefix + RESULTS_FILE
+        await BUCKET.write_text(path, await asyncio.to_thread(json.dumps, results))
+        status = {**base, "status": AWAITING_BENCHMARKS, "results_path": path, "from_lium": True}
+        await _set_status(tournament_id, round_number, job.models[0].label, status, config.psql_db)
+        return await _finish(tournament_id, round_number, job, results, benches, status, config)
+
+    return run
+
+
+def _bucket_job(tournament_id, round_number, job: CrownJob, benches, status: dict, path: str, config):
+    """A background run: the results file handed back at path (None: not there yet), graded and checked (_finish)."""
+
+    async def run() -> bool | None:
+        results = await read_bucket_results(path, job)
+        if results is None:
+            return None
+        return await _finish(tournament_id, round_number, job, results, benches, status, config)
+
+    return run
+
+
+async def _count_failure(tournament_id, round_number, label, status: dict, field: str, error, config) -> dict:
+    """One more failure in status[field], with the backoff (gates.retry_delay_s); persisted in the status row."""
+    failures = int(status.get(field) or 0) + 1
+    now = gates._now()
+    status = {
+        **status,
+        field: failures,
+        "last_error": f"{type(error).__name__}: {error}"[:500],
+        "next_retry_at": (now + timedelta(seconds=gates.retry_delay_s(failures))).isoformat(),
+    }
+    await _set_status(tournament_id, round_number, label, status, config.psql_db)
+    logger.error(f"Crown benchmarks {tournament_id} {label}: {field} {failures}: {error}")
+    return status
+
+
 async def crown_benchmarks_step(
     tournament_id: str,
     round_number: int,
@@ -1150,13 +1374,19 @@ async def crown_benchmarks_step(
     benchmarks,
     config,
     environ: dict[str, str] | None = None,
+    other_tournaments: bool = False,
 ) -> bool:
-    """One step of the finalist's crown benchmarks on Lium (the module docstring has the flow). True once its vectors are
-    stored (gates.run_round_gates then reuses them); False while they run, or while parked (AWAITING_BENCHMARKS) or
-    held (BENCHMARKS_HELD). Raises on a hub or bucket outage (the final retries the step)."""
+    """One step of a model's crown benchmarks on Lium (the module docstring has the flow). True once its vectors are
+    stored (gates.run_round_gates then reuses them; other_tournaments: the boss, whose first stored vectors from any
+    tournament count); False while they run (a background run, benchmark_jobs: the step never waits on it), while a failed
+    run waits for its retry, or while parked (AWAITING_BENCHMARKS) or held (BENCHMARKS_HELD). Failed Lium runs are counted
+    in the status row (a restart keeps the count); after LIUM_ATTEMPTS of them the final parks and the operators are
+    told. Raises on a hub or bucket outage (the final retries the step)."""
+    from validator.side_tournament import benchmark_jobs
+
     db = config.psql_db
     label, benches, job = await _prepare(tournament_id, round_number, challenger_repo, original_model, benchmarks)
-    if not benches or await _all_stored(tournament_id, round_number, label, benches, db):
+    if not benches or await _all_stored(tournament_id, round_number, label, benches, db, other_tournaments):
         return True
     prefix = bucket_prefix(tournament_id, label)
     status = await _status(tournament_id, round_number, label, db) or {}
@@ -1167,37 +1397,84 @@ async def crown_benchmarks_step(
         logger.warning(f"Crown benchmarks {tournament_id} {label}: held ({status.get('reason')}), waiting for a person")
         return False
     base = {"job_sha256": job_sha256(job), "job_path": prefix + JOB_OBJECT}
-    if state == AWAITING_BENCHMARKS:
-        path = status.get("results_path") or prefix + RESULTS_FILE
-        try:
-            results = await read_bucket_results(path, job)
-        except CrownResultsError as error:
-            logger.error(f"Crown benchmarks {tournament_id} {label}: the bucket results at {path} are unusable: {error}")
-            return False
-        if results is None:
-            return False
-        return await _finish(tournament_id, round_number, job, results, benches, {**base, **status}, config)
     if state == BENCHMARKS_DONE:  # done, but a vector is gone (a re-plan): run again
-        status = {}
+        status, state = {}, None
+    if status.get("next_retry_at") and not gates._due(status, gates._now()):
+        return False  # a failed run waits for its retry
+    if state == AWAITING_BENCHMARKS:
+        benchmark_jobs.discard(f"crown:{tournament_id}:{round_number}:{label}")  # its run ended: the status row has it
+        path = status.get("results_path") or prefix + RESULTS_FILE
+        polled = await benchmark_jobs.poll(
+            f"crown-finish:{tournament_id}:{round_number}:{label}",
+            _bucket_job(tournament_id, round_number, job, benches, {**base, **status}, path, config),
+        )
+        if polled.state == benchmark_jobs.FAILED:
+            if isinstance(polled.error, CrownResultsError):
+                logger.error(
+                    f"Crown benchmarks {tournament_id} {label}: the bucket results at {path} are unusable: {polled.error}"
+                )
+            else:
+                await _count_failure(tournament_id, round_number, label, status, "finish_failures", polled.error, config)
+            return False
+        return polled.state == benchmark_jobs.DONE and polled.result is True
 
     cfg = lium_config(environ)
-    if cfg is not None and _FAILED_RUNS.get((tournament_id, label), 0) < LIUM_ATTEMPTS:
-        try:
-            results = parse_results(json.dumps(await RUN_ON_LIUM(job, cfg)), job)
-        except Exception as error:  # noqa: BLE001 - counted; LIUM_ATTEMPTS of them park the final
-            count = _FAILED_RUNS[(tournament_id, label)] = _FAILED_RUNS.get((tournament_id, label), 0) + 1
-            logger.error(f"Crown benchmarks {tournament_id} {label}: Lium run failed ({count}/{LIUM_ATTEMPTS}): {error}")
-            return False
-        return await _finish(tournament_id, round_number, job, results, benches, base, config)
+    failures = int(status.get("lium_failures") or 0)
+    if cfg is not None and failures < LIUM_ATTEMPTS:
+        polled = await benchmark_jobs.poll(
+            f"crown:{tournament_id}:{round_number}:{label}",
+            _lium_job(tournament_id, round_number, job, cfg, benches, base, prefix, config),
+        )
+        if polled.state == benchmark_jobs.FAILED:
+            after = await _status(tournament_id, round_number, label, db) or status
+            if after.get("status") == AWAITING_BENCHMARKS and after.get("from_lium"):  # ran; grading or Runpod failed
+                await _count_failure(tournament_id, round_number, label, after, "finish_failures", polled.error, config)
+                return False
+            status = await _count_failure(
+                tournament_id, round_number, label, {**base, **status}, "lium_failures", polled.error, config
+            )
+            if status["lium_failures"] < LIUM_ATTEMPTS:
+                return False
+            why = f"the Lium run failed {LIUM_ATTEMPTS} times, last: {status['last_error']}"
+        else:
+            return polled.state == benchmark_jobs.DONE and polled.result is True
+    else:
+        why = "no Lium settings" if cfg is None else f"the Lium run failed {failures} times"
     await BUCKET.write_text(prefix + JOB_OBJECT, job.model_dump_json())
-    await _set_status(
-        tournament_id, round_number, label, {**base, "status": AWAITING_BENCHMARKS, "results_path": prefix + RESULTS_FILE}, db
+    parked = {**status, **base, "status": AWAITING_BENCHMARKS, "results_path": prefix + RESULTS_FILE, "alerted": True}
+    parked.pop("next_retry_at", None)
+    await _set_status(tournament_id, round_number, label, parked, db)
+    message = (
+        f"Crown benchmarks {tournament_id} {label}: {AWAITING_BENCHMARKS} ({why}). The final waits; a missing result never "
+        f"decides the crown. Run ops/tools/benchmarks/cascade_runner.py on {prefix + JOB_OBJECT} and upload {RESULTS_FILE} "
+        f"to {prefix + RESULTS_FILE}, or: python -m ops.tools.side_tournament.final_operator show|retry|conclude|fail "
+        f"{tournament_id}"
     )
-    logger.warning(
-        f"Crown benchmarks {tournament_id} {label}: {AWAITING_BENCHMARKS}: run ops/tools/benchmarks/cascade_runner.py on "
-        f"{prefix + JOB_OBJECT} and upload {RESULTS_FILE} to {prefix + RESULTS_FILE}"
-    )
+    if status.get("alerted"):
+        logger.warning(message)
+    else:
+        await gates.alert_operators(config, message)
     return False
+
+
+async def crown_state(tournament_id: str, round_number: int, repo: str, db) -> str | None:
+    """The status of repo's crown run at its hub head (AWAITING_BENCHMARKS, BENCHMARKS_HELD, ...), None when none."""
+    label = gates.model_label(repo, await sharded_eval.hub_revision(repo))
+    return (await _status(tournament_id, round_number, label, db) or {}).get("status")
+
+
+async def reset_crown_status(tournament_id: str, round_number: int, db) -> list[str]:
+    """An operator retry: every held or parked crown run of the round starts over (no failure count, no backoff); the
+    labels reset."""
+    rows = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=CROWN_STATUS_BENCHMARK, round_number=round_number)
+    reset = []
+    for row in rows:
+        details = row.get("details") or {}
+        if details.get("status") == BENCHMARKS_DONE:
+            continue
+        await _set_status(tournament_id, round_number, row["hotkey"], {"reset_at": gates._now().isoformat()}, db)
+        reset.append(row["hotkey"])
+    return reset
 
 
 async def resume_from_bucket(

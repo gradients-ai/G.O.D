@@ -1,19 +1,26 @@
-"""Conclude or fail a Cascade final that cannot finish (the driver alerts once it runs past its time budget,
-validator/side_tournament/driver.py final_stage_hours; the final keeps running, nothing stops it for time).
+"""Retry, conclude or fail a Cascade final that cannot finish (the driver alerts once it runs past its time budget,
+validator/side_tournament/driver.py final_stage_hours; the final keeps running, nothing stops it for time), or one that is
+parked because a benchmark has no result (gates park mode, lium awaiting_benchmarks or a held check: the operators get an
+alert).
 
 Usage:
     python -m ops.tools.side_tournament.final_operator show     <tournament_id>
     python -m ops.tools.side_tournament.final_operator conclude <tournament_id>
     python -m ops.tools.side_tournament.final_operator fail     <tournament_id> --reason TEXT
+    python -m ops.tools.side_tournament.final_operator retry    <tournament_id> [--tb2]
 
 show: the final's state (verdict, finalists, the evaluated ones best first, each candidate's gates and crown hold, and
-its live benchmark runs: final.live_benchmark_runs).
+its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows with failures or parked, and the crown
+runner's and TB2 verification's status rows).
+retry: start the parked benchmarks again (final.retry_final_benchmarks): every failure count and backoff reset, held or
+parked crown runs restarted; --tb2 also drops the final's TB2 runs and verifications so TB2 runs again on new rentals
+(after a held TB2 verification, too few scored tasks or different tooling).
 conclude: record the verdict from what the final holds now (final.conclude_final_by_operator): the evaluated finalist with
 the better mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
 hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no finalist was evaluated (use fail).
 fail: record a verdict with no winner and no payout rows (final.fail_final_by_operator): the Cascade pool burns for this
 edition and the sitting champion holds.
-conclude and fail are both refused while any benchmark run of the final is live (a Runpod shard eval of the tournament
+conclude, fail and retry are all refused while any benchmark run of the final is live (a Runpod shard eval of the tournament
 still running, or a live Cascade pod on Lium): a benchmark is never stopped before it is done. Wait for it to finish or
 die (the node is then deleted by the validator), then run the command again.
 
@@ -32,7 +39,7 @@ from types import SimpleNamespace
 from ops.tools.tournament.code_review import _database_url
 
 
-async def run(command: str, tournament_id: str, reason: str, db) -> str:
+async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool = False) -> str:
     import validator.db.sql.side_tournament as side_sql
     from validator.side_tournament import final
     from validator.side_tournament import stages
@@ -43,6 +50,11 @@ async def run(command: str, tournament_id: str, reason: str, db) -> str:
     if command == "show":
         return json.dumps(await final.final_state(tournament_id, finalists, db), indent=2, default=str)
     config = SimpleNamespace(psql_db=db)
+    if command == "retry":
+        try:
+            return await final.retry_final_benchmarks(tournament_id, config, rerun_tb2=rerun_tb2)
+        except final.FinalOperatorError as error:
+            raise SystemExit(f"Not done: {error}") from None
     try:
         if command == "conclude":
             if not finalists:
@@ -59,17 +71,18 @@ async def run(command: str, tournament_id: str, reason: str, db) -> str:
 async def main() -> None:
     from validator.db.database import PSQLDB
 
-    parser = argparse.ArgumentParser(description="Conclude or fail a Cascade final that cannot finish (no live benchmark run).")
-    parser.add_argument("command", choices=("show", "conclude", "fail"))
+    parser = argparse.ArgumentParser(description="Retry, conclude or fail a Cascade final (no live benchmark run).")
+    parser.add_argument("command", choices=("show", "conclude", "fail", "retry"))
     parser.add_argument("tournament_id")
     parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict)")
+    parser.add_argument("--tb2", action="store_true", help="retry: also run the final's TB2 again (drops its TB2 runs)")
     args = parser.parse_args()
     if args.command == "fail" and not args.reason.strip():
         parser.error("fail needs --reason")
     db = PSQLDB(from_env=False, connection_string=_database_url())
     await db.connect()
     try:
-        print(await run(args.command, args.tournament_id, args.reason.strip(), db))
+        print(await run(args.command, args.tournament_id, args.reason.strip(), db, rerun_tb2=args.tb2))
     finally:
         await db.close()
 

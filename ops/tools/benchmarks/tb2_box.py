@@ -166,6 +166,7 @@ class TB2Evaluation:
     runs: list[list[float | None]]
     tooling: dict
     trials: list[list[Trial]] = field(default_factory=list)
+    node: dict | None = None  # where it ran, when the caller records it (lium.LiumTB2Runner: executor and host)
 
     def run_score(self, run_index: int) -> float:
         """Pass rate of one run over its scored tasks (C67 reports it over 87 scored tasks)."""

@@ -1450,8 +1450,14 @@ def test_the_final_budget_covers_every_step(monkeypatch):
     without_tb2 = driver.final_stage_hours({})
     assert without_tb2 >= parts > 12
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
-    assert driver.final_stage_hours({}) >= without_tb2 + driver.tb2_hours()
+    # TB2 (both models at once, then each one's verification) runs alongside the crown runner: the longer branch counts
+    crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600 + driver.SIDE_FINAL_VERIFY_HOURS
+    with_tb2 = driver.final_stage_hours({})
+    assert with_tb2 >= parts - crown + max(crown, driver.tb2_hours()) and with_tb2 == 35.83
+    assert driver.tb2_hours() == (lium.tb2_run_estimate_s() + lium.tb2_verify_estimate_s()) / 3600
     assert driver.final_stage_hours({"SIDE_FINAL_STAGE_HOURS": "50"}) == 50.0
+    for bad in ("x", "-3", "0", "nan"):  # a bad override is logged and the computed budget used
+        assert driver.final_stage_hours({"SIDE_FINAL_STAGE_HOURS": bad}) == with_tb2
 
 
 async def test_round_keep_is_the_cascade_cut():

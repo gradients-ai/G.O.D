@@ -497,6 +497,61 @@ async def get_side_benchmarks(
         return out
 
 
+async def delete_side_benchmarks(
+    tournament_id: str, benchmark: str, psql_db: PSQLDB, round_number: int | None = None, hotkey: str | None = None
+) -> int:
+    """Delete a tournament's rows of one benchmark (of one round and one model when given); the number deleted."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        status = await connection.execute(
+            f"""
+            DELETE FROM {cst.SIDE_BENCHMARKS_TABLE}
+            WHERE tournament_id = $1 AND benchmark = $2 AND ($3::SMALLINT IS NULL OR round_number = $3)
+                AND ($4::TEXT IS NULL OR hotkey = $4)
+            """,
+            tournament_id,
+            benchmark,
+            round_number,
+            hotkey,
+        )
+        return int(status.split()[-1]) if status else 0
+
+
+# The persistent attempt state of the gate evals and benchmark runs (validator/side_tournament/gates.py, attempt rows):
+# side_benchmarks rows of this benchmark name, hotkey = the model label (or gates.ANY_LABEL), run_index = the gate eval key.
+SIDE_GATE_ATTEMPTS_BENCHMARK = "gate_attempts"
+
+
+async def get_side_gate_attempts(tournament_id: str, psql_db: PSQLDB, round_number: int | None = None) -> list[dict]:
+    """The tournament's attempt rows: {round_number, key, label, details}, of every round unless round_number is given."""
+    rows = await get_side_benchmarks(tournament_id, psql_db, benchmark=SIDE_GATE_ATTEMPTS_BENCHMARK, round_number=round_number)
+    return [
+        {
+            "round_number": row["round_number"],
+            "key": row["run_index"],
+            "label": row["hotkey"],
+            "details": row.get("details") or {},
+        }
+        for row in rows
+    ]
+
+
+async def set_side_gate_attempt(
+    tournament_id: str, round_number: int, key: int, label: str, details: dict, psql_db: PSQLDB
+) -> None:
+    """Write one attempt row (replacing it)."""
+    await insert_side_benchmark(
+        tournament_id,
+        label,
+        SIDE_GATE_ATTEMPTS_BENCHMARK,
+        float(details.get("failures") or 0),
+        psql_db,
+        run_index=key,
+        details=details,
+        round_number=round_number,
+    )
+
+
 async def update_side_submission_code_review(
     tournament_id: str, hotkey: str, status: str, reason: str | None, psql_db: PSQLDB
 ) -> None:

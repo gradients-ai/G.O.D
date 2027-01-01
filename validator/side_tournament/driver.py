@@ -57,6 +57,7 @@ blocks the others.
 
 import asyncio
 import json
+import math
 import os
 import tempfile
 import time
@@ -1170,22 +1171,31 @@ async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
 
 
 def tb2_hours() -> float:
-    """Bot estimate of the TB2 crown runs on Lium: one rental per model (lium.tb2_run_estimate_s), the challenger's and the
-    boss reference's one after the other (gates._tb2_evaluate: never two models on one box)."""
+    """Bot estimate of the TB2 crown runs on Lium: each model on a rental of its own, the challenger's and the boss
+    reference's at once (background runs, gates._tb2_step), then each one's verification on a second rental
+    (lium.tb2_verify_estimate_s)."""
     from validator.side_tournament import lium
 
-    return 2 * lium.tb2_run_estimate_s() / 3600
+    return (lium.tb2_run_estimate_s() + lium.tb2_verify_estimate_s()) / 3600
 
 
 def final_stage_hours(environ: dict[str, str] | None = None) -> float:
-    """The final's time budget in hours (SIDE_FINAL_STAGE_HOURS when set), an alert threshold only: the finalists' training
-    one after the other (FINAL_FIELD x SIDE_FINAL_HOURS), the code eval, the regression gates, every Lium attempt of the
-    crown benchmarks at its estimate (lium.LIUM_RUN_ESTIMATE_S), the Runpod slice and TB2 when it runs, times
-    SIDE_FINAL_BUDGET_MARGIN."""
+    """The final's time budget in hours (SIDE_FINAL_STAGE_HOURS when set, a positive number), an alert threshold only: the
+    finalists' training one after the other (FINAL_FIELD x SIDE_FINAL_HOURS), the code eval, the regression gates, then
+    the crown benchmarks, whose two branches run at once: every Lium attempt of the crown runner at its estimate
+    (lium.LIUM_RUN_ESTIMATE_S) and the Runpod slice, and TB2 when it runs (tb2_hours); the longer counts. Times
+    SIDE_FINAL_BUDGET_MARGIN. A retry after a failure (gates.retry_delay_s) and a parked benchmark are not in it: those
+    alert on their own."""
     environ = os.environ if environ is None else environ
     override = (environ.get(SIDE_FINAL_STAGE_HOURS_ENV) or "").strip()
     if override:
-        return float(override)
+        try:
+            value = float(override)
+        except ValueError:
+            value = float("nan")
+        if math.isfinite(value) and value > 0:
+            return value
+        logger.error(f"{SIDE_FINAL_STAGE_HOURS_ENV}={override!r} is not a positive number of hours: the computed budget is used")
     from ops.tools.benchmarks import constants as bcst
     from validator.side_tournament import lium
     from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
@@ -1193,7 +1203,7 @@ def final_stage_hours(environ: dict[str, str] | None = None) -> float:
     training = stages.FINAL_FIELD * SIDE_FINAL_HOURS
     crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600 + SIDE_FINAL_VERIFY_HOURS
     tb2 = tb2_hours() if bcst.GATE_TB2_ENABLED else 0.0
-    steps = training + SIDE_FINAL_EVAL_HOURS + SIDE_FINAL_GATE_HOURS + crown + tb2
+    steps = training + SIDE_FINAL_EVAL_HOURS + SIDE_FINAL_GATE_HOURS + max(crown, tb2)
     return round(steps * SIDE_FINAL_BUDGET_MARGIN, 2)
 
 

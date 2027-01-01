@@ -100,7 +100,7 @@ class FakeBox:
         self.results, self.fail, self.scripts, self.envs, self.files = results, fail, [], [], {}
         self.running_waits, self.dead, self.unreachable = running_waits, dead, unreachable
 
-    async def run(self, script, timeout_s=0, env=None):
+    async def run(self, script, timeout_s=0, env=None, max_output_bytes=None):
         self.scripts.append(script)
         self.envs.append(env)
         if "TB2BOX wait" in script:
@@ -432,7 +432,6 @@ def step_env(monkeypatch):
     monkeypatch.setattr(lium, "_all_stored", all_stored)
     monkeypatch.setattr(lium, "_finish", finish)
     monkeypatch.setattr(lium, "RUN_ON_LIUM", run_on_lium)
-    monkeypatch.setattr(lium, "_FAILED_RUNS", {})
     return SimpleNamespace(job=job, bucket=bucket, statuses=statuses, finished=finished, runs=runs)
 
 
@@ -467,12 +466,15 @@ async def test_failed_rentals_park_after_the_attempts(step_env, tmp_path):
     (tmp_path / "key.pub").write_text("y")
     env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
     args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
-    for _ in range(lium.LIUM_ATTEMPTS):
+    assert await lium.crown_benchmarks_step(*args, environ=env) is False
+    assert step_env.statuses["org/fin"]["lium_failures"] == 1  # counted in the database: a restart keeps it
+    assert step_env.statuses["org/fin"].get("status") is None
+    for _ in range(lium.LIUM_ATTEMPTS - 1):
         assert await lium.crown_benchmarks_step(*args, environ=env) is False
     assert len(step_env.runs) == lium.LIUM_ATTEMPTS
-    assert "org/fin" not in step_env.statuses
+    assert step_env.statuses["org/fin"]["status"] == lium.AWAITING_BENCHMARKS and step_env.statuses["org/fin"]["alerted"]
     assert await lium.crown_benchmarks_step(*args, environ=env) is False
-    assert step_env.statuses["org/fin"]["status"] == lium.AWAITING_BENCHMARKS
+    assert len(step_env.runs) == lium.LIUM_ATTEMPTS  # parked: no more rentals
 
 
 async def test_held_stays_held(step_env):
@@ -620,7 +622,12 @@ async def test_tb2_on_lium_rents_nothing_for_a_private_model(tmp_path, monkeypat
 
 async def test_tb2_on_lium_re_attaches_to_the_model_s_live_pod(tmp_path, tb2_fake):
     calls = []
-    live = {"id": "pod9", "pod_name": lium.tb2_pod_name("org/fin", "r1"), "status": "RUNNING", "ssh_connect_cmd": "ssh root@h"}
+    live = {
+        "id": "pod9",
+        "pod_name": lium.tb2_pod_name("org/fin", "r1", ["task-a"]),
+        "status": "RUNNING",
+        "ssh_connect_cmd": "ssh root@h",
+    }
     runner_ = lium.LiumTB2Runner(_cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0)], calls, pods=[live]), lambda *a: 0, 0)
     await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
     assert not [c for c in calls if c[0] == "POST"] and ("DELETE", "/api/pods/pod9") in calls
@@ -629,3 +636,143 @@ async def test_tb2_on_lium_re_attaches_to_the_model_s_live_pod(tmp_path, tb2_fak
 def test_the_crown_job_has_no_generation_time_limit():
     assert _job().generation_timeout_s is None
     assert "generation_timeout_s" not in Path(lium.__file__).read_text()
+
+
+# --- ssh target, output caps, independent nodes, persistent crown attempts -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd, target",
+    [
+        ("ssh root@1.2.3.4 -p 2200", ("root", "1.2.3.4", 2200)),
+        ("ssh root@node-7.lium.io", ("root", "node-7.lium.io", 22)),
+        ("ssh -oProxyCommand=x@y root@h", None),
+        ("ssh -p 2200 root@h", ("root", "h", 2200)),
+        ("ssh -oProxyCommand=evil@h", None),
+        ("ssh root@-oProxyCommand=evil -p 22", None),
+        ("ssh -x@h", None),
+        ("ssh root@h;rm -p 22", None),
+        ("ssh root@h -p 22x", None),
+        ("ssh root@h -p", None),
+        ("ssh root@h -p 70000", None),
+        ("ssh ro ot@h", None),
+        ("ssh 'root@h h'", None),
+        ("ssh root@h -J jump", None),
+    ],
+)
+def test_the_ssh_target_is_checked_against_strict_patterns(cmd, target):
+    assert lium.Pod(id="p", ssh_connect_cmd=cmd).ssh_target() == target
+
+
+async def test_ssh_output_of_a_node_is_capped(tmp_path, monkeypatch):
+    box = lium.SshBox("root", "h", 22, str(tmp_path / "key"))
+    monkeypatch.setattr(box, "_argv", lambda: ["bash", "-s"])  # the script runs here instead of on a node
+    ok = await box.run("head -c 1000 /dev/zero | tr '\\0' a", timeout_s=30, max_output_bytes=4096)
+    assert ok.exit_code == 0 and ok.stdout == "a" * 1000
+    with pytest.raises(lium.LiumError, match="more than 4096 bytes"):
+        await box.run("head -c 100000000 /dev/zero", timeout_s=30, max_output_bytes=4096)
+    noisy = await box.run("head -c 3000000 /dev/zero >&2; echo done", timeout_s=30)
+    assert noisy.stdout == "done\n" and len(noisy.stderr) == lium.LIUM_STDERR_MAX_BYTES
+
+
+async def test_read_capped_and_tail():
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"x" * 10)
+    stream.feed_eof()
+    assert await lium.read_capped(stream, 10) == b"x" * 10
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"x" * 11)
+    stream.feed_eof()
+    with pytest.raises(lium.OutputTooLarge):
+        await lium.read_capped(stream, 10)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"abcdef")
+    stream.feed_eof()
+    assert await lium.read_tail(stream, 3) == b"def"
+
+
+def test_the_cheapest_node_skips_excluded_executors():
+    executors = [lium.Executor.model_validate(_executor("a", 1.0)), lium.Executor.model_validate(_executor("b", 2.0))]
+    assert lium.cheapest_secure_node(executors, "H100", 4, 100.0).id == "a"
+    assert lium.cheapest_secure_node(executors, "H100", 4, 100.0, exclude=("a",)).id == "b"
+
+
+async def test_a_tb2_verification_rents_another_node_and_refuses_the_same_host(tmp_path, tb2_fake):
+    calls = []
+    runner_ = lium.LiumTB2Runner(
+        _cfg(tmp_path), SUITE_URL, _client([_executor("e", 1.0), _executor("f", 2.0)], calls), lambda *a: object(), 0
+    )
+    first = await runner_.evaluate("org/fin", "r1", ["task-a"], 1)
+    assert first.node == {"executor_id": "e", "host": "h", "pod_id": "pod1"}
+    calls.clear()
+    with pytest.raises(lium.LiumError, match="independent"):  # the fake's only pod is on host h again
+        await runner_.verify("org/fin", "r1", ["task-a"], 1, exclude={"executor_id": "e", "host": "h"})
+    assert ("POST", "/api/executors/f/rent") in calls and ("POST", "/api/executors/e/rent") not in calls
+    assert ("DELETE", "/api/pods/pod1") in calls  # the refused pod is deleted
+    calls.clear()
+    second = await runner_.verify("org/fin", "r1", ["task-a"], 1, exclude={"executor_id": "e", "host": "other"})
+    assert second.node["executor_id"] == "f" and ("POST", "/api/executors/f/rent") in calls
+    assert lium.tb2_verify_pod_name("org/fin", "r1", ["task-a"]) != lium.tb2_pod_name("org/fin", "r1", ["task-a"])
+    assert lium.tb2_pod_name("org/fin", "r1", ["task-a"]) != lium.tb2_pod_name("org/fin", "r1", ["task-b"])
+
+
+async def test_a_crown_run_is_a_background_run_and_its_results_are_kept_before_grading(step_env, tmp_path, monkeypatch):
+    (tmp_path / "key").write_text("x")
+    (tmp_path / "key.pub").write_text("y")
+    env = {**ENV, "CASCADE_LIUM_SSH_KEY": str(tmp_path / "key")}
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    release = asyncio.Event()
+    results = {"job_sha256": runner.job_sha256(step_env.job), "generations": {}}
+
+    async def slow_run(job, cfg):
+        step_env.runs.append(cfg)
+        await release.wait()
+        return results
+
+    grading = {"fail": True}
+
+    async def finish(t, r, j, res, benches, st, config, grader=None):
+        if grading["fail"]:
+            raise RuntimeError("runpod slice failed")
+        step_env.finished.append(res)
+        return True
+
+    monkeypatch.setattr(lium, "RUN_ON_LIUM", slow_run)
+    monkeypatch.setattr(lium, "_finish", finish)
+    from validator.side_tournament import benchmark_jobs
+
+    monkeypatch.setattr(benchmark_jobs, "GRACE_S", 0.0)
+    assert await lium.crown_benchmarks_step(*args, environ=env) is False  # started, the step does not wait
+    await asyncio.sleep(0)
+    assert await lium.crown_benchmarks_step(*args, environ=env) is False
+    assert len(step_env.runs) == 1  # one run, not one per step
+    release.set()
+    await asyncio.sleep(0.05)
+    monkeypatch.setattr(benchmark_jobs, "GRACE_S", 30.0)
+    assert await lium.crown_benchmarks_step(*args, environ=env) is False  # grading failed after the run
+    status = step_env.statuses["org/fin"]
+    assert status["status"] == lium.AWAITING_BENCHMARKS and status["from_lium"] and status["finish_failures"] == 1
+    assert json.loads(step_env.bucket.files[status["results_path"]]) == results  # kept: no second rental for a retry
+    grading["fail"] = False
+    assert await lium.crown_benchmarks_step(*args, environ=env) is True
+    assert len(step_env.runs) == 1 and step_env.finished == [results]
+
+
+async def test_an_operator_retry_restarts_held_and_parked_crown_runs(monkeypatch):
+    rows = [
+        {"hotkey": "a", "details": {"status": lium.BENCHMARKS_HELD}},
+        {"hotkey": "b", "details": {"status": lium.AWAITING_BENCHMARKS, "lium_failures": 2}},
+        {"hotkey": "c", "details": {"status": lium.BENCHMARKS_DONE}},
+    ]
+    written = {}
+
+    async def get(tid, db, benchmark=None, round_number=None):
+        return rows
+
+    async def put(tid, r, label, details, db):
+        written[label] = details
+
+    monkeypatch.setattr(lium.side_sql, "get_side_benchmarks", get)
+    monkeypatch.setattr(lium, "_set_status", put)
+    assert await lium.reset_crown_status("t1", 3, None) == ["a", "b"]
+    assert set(written) == {"a", "b"} and all("status" not in d and "lium_failures" not in d for d in written.values())

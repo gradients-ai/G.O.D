@@ -29,14 +29,22 @@ and evaluated through the stage's round task (its prompt, extra and system promp
 an earlier stage. Its allowance is the binomial placeholder (GATE_ALLOWANCES None) until a figure is set.
 
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through tb2_runner (TB2_RUNNER when set, else the
-validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; neither fails tb2 closed). Its set is a seeded draw of
-TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed, tournament_gate_seed: tb2's set stays
-per tournament), each run TB2_RUNS_PER_TASK times per model. A model's runs are stored in side_benchmarks (round_number,
-hotkey = the model label, one row per run, item_scores per task with None for an infra failure, details: set hash, task
-ids, tooling) and reused from any round of the tournament with the same set hash and label (never from another
-tournament: the box's tooling may differ week to week). Per task the score is the resolved rate over its scored runs; a
-task not scored for either model is left out for both, and fewer than TB2_MIN_SCORED_FRACTION of the tasks scored, or two
-models run on different tooling (box GPU type, pins, agent cap), fails closed.
+validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; without either TB2 has no result). Its set is a
+seeded draw of TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed, tournament_gate_seed:
+tb2's set stays per tournament), each run TB2_RUNS_PER_TASK times per model. A model's runs are stored in side_benchmarks
+(round_number, hotkey = the model label, one row per run, item_scores per task with None for an infra failure, details:
+set hash, task ids, tooling, the node) and reused from any round of the tournament with the same set hash and label (never
+from another tournament: the set is the tournament's own and the box's tooling may differ week to week). So the boss is
+run on TB2 in every final it defends, and a challenger-only run (week 1: no boss) skips TB2 (its runs would never be
+used). Per task the score is the resolved rate over its scored runs; a task not scored for either model is left out for
+both, and fewer than TB2_MIN_SCORED_FRACTION of the tasks scored, or two models run on different tooling (box GPU type,
+pins, agent cap), gives no result.
+
+TB2 verification (a runner with verify, lium.LiumTB2Runner): the node that ran a model's TB2 reports its rewards, and its
+host may be a miner. Once a model's runs are stored, TB2_VERIFY_TASKS of its tasks, drawn here at random (SystemRandom)
+after the runs came back and never told to the node, are run again TB2_VERIFY_RUNS times on a second, independently rented
+node (another executor and host). tb2_slice_agrees compares the per-task resolved rates of the two nodes; a disagreement
+beyond TB2_VERIFY_MIN_TOLERANCE / TB2_VERIFY_Z holds that model's TB2 (status row TB2_VERIFY_BENCHMARK, held) for a person.
 
 Gate sets (build_gate_set): one seeded draw per public benchmark, the same in every tournament (public_gate_seed, a fixed
 seed of GATE_SET_VERSION; benchmark_seed per benchmark), so every round, model and week sees the same items and set hash
@@ -59,20 +67,35 @@ the one a new eval would give; a held-out set's key is (tournament, benchmark, s
 fingerprints differ from the challenger's (the fingerprint includes the original model's chat template) is not paired:
 the boss is evaluated again in this tournament.
 
-run_round_gates is idempotent and does one step per call (plan the missing sets and evaluate, all at once, the models
-missing on any set), and returns None until every set holds both vectors. It FAILS CLOSED: a benchmark with no GRPO gate,
-a set that cannot be built, or a model whose eval failed GATE_EVAL_ATTEMPTS times in this process gives that benchmark an
-error row (the benchmarks not reached are marked not run), and both rules fail on an error row. A hub error resolving a
-revision is retried.
+run_round_gates is idempotent and does one step per call: it plans the missing sets and starts, as background runs
+(benchmark_jobs: the step never waits on one), every missing eval of every model, and returns None until every set holds
+both vectors. A failed eval or run is counted in the database (attempt rows, side_sql.get_side_gate_attempts: a restart
+keeps the count) and retried after a backoff (retry_delay_s). What happens when a benchmark cannot give a result depends on
+the caller:
+- park False (the rounds' regression gates, the week-1 challenger-only run): it FAILS CLOSED. A benchmark with no GRPO
+  gate, a set that cannot be built, or a model whose eval failed GATE_EVAL_ATTEMPTS times gives that benchmark an error row
+  (the benchmarks not reached are marked not run), and both rules fail on an error row.
+- park True (the final from week 2: its regression checks and the crown): a missing result never decides anything, for
+  either side. The benchmark is retried with backoff; the operators are alerted (alert_operators: the log and the
+  validator's webhook) once its eval failed GATE_EVAL_ATTEMPTS times; after GATE_PARK_AFTER failures, or on a condition no
+  retry mends (no runner, different fingerprints or tooling, a held TB2 verification), it is parked: no run, an alert, and
+  run_round_gates keeps returning None. The final waits until the result exists or an operator decides
+  (ops/tools/side_tournament/final_operator.py retry, conclude or fail).
+A hub error resolving a revision is retried.
 """
 
 import asyncio
 import hashlib
 import json
+import math
+import os
+import random
 import uuid
+from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 
 from pydantic import BaseModel
@@ -95,6 +118,7 @@ from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import select_items
 from ops.tools.benchmarks.gates import no_regression_rule
 from ops.tools.benchmarks.gates import noise_allowance
+from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
@@ -422,10 +446,136 @@ class GateRun(BaseModel):
         return f"{self.failed} failed closed: {self.per_benchmark.get(self.failed, {}).get('error')}"
 
 
-# (tournament, gate key, label) -> failed evals in this process. A restart forgets it: more retries, never a pass.
-_FAILED_EVALS: dict[tuple[str, int, str], int] = {}
-# (tournament, gate key) -> failed gate-set builds in this process (an outage, not a GateSetError).
-_FAILED_BUILDS: dict[tuple[str, int], int] = {}
+# --- Attempts: persistent failure counts, backoff, parking and operator alerts ------------------------------------------
+# Every failed eval or run is counted in an attempt row (side_sql.get_side_gate_attempts / set_side_gate_attempt: the
+# round, the gate eval key, the model label), so a validator restart keeps the counts and the backoff. Bot defaults:
+GATE_RETRY_BASE_S = 600.0  # the wait after a first failure; doubled after each further one
+GATE_RETRY_MAX_S = 4 * 3600.0  # the longest wait between two tries
+GATE_PARK_AFTER = 6  # park mode: after this many failures the benchmark is parked (no more tries until an operator retry)
+BUILD_LABEL = "gate:*build"  # the attempt row of a gate set's build (not of one model)
+PARK_LABEL = "gate:*parked"  # the record (and alert) of a benchmark parked on a condition no retry mends
+VERIFY_SUFFIX = "#verify"  # a model's TB2 verification has its own attempt row: <label>#verify
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def retry_delay_s(failures: int) -> float:
+    """The wait before the next try after failures failures: GATE_RETRY_BASE_S doubled per failure, at most GATE_RETRY_MAX_S."""
+    return min(GATE_RETRY_MAX_S, GATE_RETRY_BASE_S * 2 ** max(0, failures - 1))
+
+
+def _due(state: dict | None, now: datetime) -> bool:
+    at = (state or {}).get("next_retry_at")
+    return not at or now >= datetime.fromisoformat(at)
+
+
+async def _attempts(tournament_id: str, round_number: int, db) -> dict[tuple[int, str], dict]:
+    rows = await side_sql.get_side_gate_attempts(tournament_id, db, round_number=round_number)
+    return {(int(row["key"]), row["label"]): dict(row["details"] or {}) for row in rows}
+
+
+async def alert_operators(config, message: str) -> None:
+    """Log the message and send it to the validator's webhook (config.discord_url, else env DISCORD_WEBHOOK) when one is
+    set; a failed send is only logged."""
+    logger.error(message)
+    url = getattr(config, "discord_url", None) or (os.environ.get("DISCORD_WEBHOOK") or "").strip() or None
+    if not url:
+        return
+    from validator.tournament.notifications import send_to_discord
+
+    try:
+        await send_to_discord(url, message)
+    except Exception as error:  # noqa: BLE001 - the log line is the record
+        logger.error(f"Failed to send the Cascade benchmark alert: {error}")
+
+
+async def record_failure(
+    tournament_id: str,
+    round_number: int,
+    key: int,
+    label: str,
+    error: BaseException | str,
+    config,
+    park: bool,
+    what: str,
+    attempts: dict[tuple[int, str], dict],
+) -> dict:
+    """Count one failure of what (attempt row (key, label)), set its backoff and, in park mode, alert the operators once
+    it failed GATE_EVAL_ATTEMPTS times and park it after GATE_PARK_AFTER. Updates attempts in place; the new state."""
+    state = dict(attempts.get((key, label)) or {})
+    failures = int(state.get("failures") or 0) + 1
+    now = _now()
+    state.update(
+        failures=failures,
+        last_error=f"{type(error).__name__ if isinstance(error, BaseException) else 'Error'}: {error}"[:500],
+        last_failure_at=now.isoformat(),
+        next_retry_at=(now + timedelta(seconds=retry_delay_s(failures))).isoformat(),
+    )
+    logger.warning(f"Cascade {tournament_id} key {key}: {what} failed ({failures}): {error}")
+    if park and failures >= GATE_PARK_AFTER:
+        state["parked"] = f"{what} failed {failures} times (last: {state['last_error']})"
+    await side_sql.set_side_gate_attempt(tournament_id, round_number, key, label, state, config.psql_db)
+    attempts[(key, label)] = state
+    if park and failures == bcst.GATE_EVAL_ATTEMPTS:
+        await alert_operators(
+            config,
+            f"Cascade {tournament_id}: {what} failed {failures} times (last: {state['last_error']}). The final waits and "
+            f"retries it (next in {retry_delay_s(failures) / 60:.0f} min, parked after {GATE_PARK_AFTER} failures); a "
+            "missing result never decides the crown. Operators: python -m ops.tools.side_tournament.final_operator "
+            f"show|retry|conclude|fail {tournament_id}",
+        )
+    return state
+
+
+async def _park(tournament_id: str, round_number: int, key: int, benchmark: str, reason: str, config, attempts) -> None:
+    """Record that benchmark is parked (park mode) and alert the operators, once per reason."""
+    state = attempts.get((key, PARK_LABEL)) or {}
+    if state.get("parked") == reason:
+        return
+    state = {"parked": reason, "benchmark": benchmark, "parked_at": _now().isoformat()}
+    await side_sql.set_side_gate_attempt(tournament_id, round_number, key, PARK_LABEL, state, config.psql_db)
+    attempts[(key, PARK_LABEL)] = state
+    await alert_operators(
+        config,
+        f"Cascade {tournament_id}: the final is PARKED on {benchmark}: {reason}. No result, so nothing is decided on it; "
+        "an operator decides: python -m ops.tools.side_tournament.final_operator show|retry|conclude|fail "
+        f"{tournament_id}",
+    )
+
+
+def _attempt_gate(state: dict | None, park: bool, now: datetime, what: str) -> tuple[str, str | None]:
+    """Whether to start what now: ("go", None), ("wait", None) in its backoff, or ("closed", reason): failed
+    GATE_EVAL_ATTEMPTS times (park False) or parked (park True)."""
+    state = state or {}
+    failures = int(state.get("failures") or 0)
+    if not park and failures >= bcst.GATE_EVAL_ATTEMPTS:
+        return "closed", f"{what} failed {bcst.GATE_EVAL_ATTEMPTS} times"
+    if park and state.get("parked"):
+        return "closed", str(state["parked"])
+    if failures and not _due(state, now):
+        return "wait", None
+    return "go", None
+
+
+async def reset_gate_attempts(tournament_id: str, db) -> int:
+    """An operator retry: every attempt row of the tournament back to no failure, no backoff, not parked; the number reset."""
+    rows = await side_sql.get_side_gate_attempts(tournament_id, db)
+    for row in rows:
+        details = {"failures": 0, "reset_at": _now().isoformat()}
+        await side_sql.set_side_gate_attempt(tournament_id, row["round_number"], row["key"], row["label"], details, db)
+    return len(rows)
+
+
+@dataclass
+class _Job:
+    """A background run (benchmark_jobs) and the attempt row its failure is counted in."""
+
+    key: int
+    label: str
+    what: str
+    start: Callable[[], Awaitable[object]]
 
 
 def _gate_task(tournament_id: str, benchmark: str, gate_set: GateSet, original_model: str) -> GrpoRawTask:
@@ -500,23 +650,22 @@ def _pinned(revision: str):
     return resolve
 
 
-async def _evaluate(
+def _eval_job(
     tournament_id: str,
     key: int,
     gate_set: GateSet,
     plan: list[list[str]],
-    models: dict[str, tuple[str, str]],
+    label: str,
+    repo: str,
+    revision: str,
     start_repo: str,
     db,
-) -> None:
-    """Evaluate each label's model (label -> (repo, revision)) on the gate set, all at once, storing each that combines.
-    A failure is counted (GATE_EVAL_ATTEMPTS) and retried on the next call."""
+):
+    """A background run: evaluate label's model (repo at revision) on the gate set and store its vector."""
     task = gate_set.task or _gate_task(tournament_id, gate_set.benchmark, gate_set, start_repo)
-    set_hash = evals.question_set_sha256(plan)
-    seed_key = _seed_key(tournament_id, gate_set.benchmark, set_hash)
+    seed_key = _seed_key(tournament_id, gate_set.benchmark, evals.question_set_sha256(plan))
 
-    async def one(label: str, repo: str, revision: str) -> None:
-        ledger = sharded_eval.ShardLedger(tournament_id, key, label, db)
+    async def run() -> None:
         combined = await sharded_eval.run_sharded_grpo_eval(
             task,
             repo,
@@ -524,17 +673,12 @@ async def _evaluate(
             gate_set.records,
             seed_key=seed_key,
             resolve_revision=_pinned(revision),
-            ledger=ledger,
+            ledger=sharded_eval.ShardLedger(tournament_id, key, label, db),
             eval_key=key,  # a held-out IF gate's records carry extra.id
         )
         await sharded_eval.store_sharded_eval(tournament_id, key, label, combined, db)
 
-    labels = list(models)
-    results = await asyncio.gather(*(one(label, *models[label]) for label in labels), return_exceptions=True)
-    for label, result in zip(labels, results):
-        if isinstance(result, BaseException):
-            count = _FAILED_EVALS[(tournament_id, key, label)] = _FAILED_EVALS.get((tournament_id, key, label), 0) + 1
-            logger.warning(f"Side gates {tournament_id} key {key}: eval of {label} failed ({count}): {result}")
+    return run
 
 
 def _closed(run: GateRun, benchmark: str, error: str) -> GateRun:
@@ -562,7 +706,7 @@ def tb2_task_set(seed: int) -> tuple[int, list[str], str]:
 
 
 def _tb2_stored(rows: list[dict], label: str, set_hash: str, round_number: int) -> dict | None:
-    """label's stored TB2 runs on the set: {runs, tooling, round} from this round if there, else another round's."""
+    """label's stored TB2 runs on the set: {runs, tooling, round, node} from this round if there, else another round's."""
     by_round: dict[int, dict[int, dict]] = {}
     for row in rows:
         details = row.get("details") or {}
@@ -576,6 +720,7 @@ def _tb2_stored(rows: list[dict], label: str, set_hash: str, round_number: int) 
                 "runs": [list(row["item_scores"]) for row in ordered],
                 "tooling": ordered[0]["details"].get("tooling"),
                 "round": number,
+                "node": ordered[0]["details"].get("node"),
             }
     return None
 
@@ -589,7 +734,7 @@ def _task_means(runs: list[list[float | None]]) -> list[float | None]:
 
 
 def _tb2_row(challenger: dict, boss: dict, tasks: list[str], draw_seed: int, set_hash: str, labels: dict) -> dict | str:
-    """The tb2 per-benchmark row from both models' stored runs, or the reason it fails closed."""
+    """The tb2 per-benchmark row from both models' stored runs, or the reason there is no result."""
     if challenger["tooling"] != boss["tooling"]:
         return "the two models were run on different TB2 tooling (box, pins or agent cap)"
     c_means, b_means = _task_means(challenger["runs"]), _task_means(boss["runs"])
@@ -616,52 +761,122 @@ def _tb2_row(challenger: dict, boss: dict, tasks: list[str], draw_seed: int, set
     }
 
 
-async def _tb2_evaluate(
-    tournament_id: str,
-    round_number: int,
-    key: int,
-    tasks: list[str],
-    draw_seed: int,
-    set_hash: str,
-    models: dict[str, tuple[str, str]],
-    db,
-) -> None:
-    """Run each missing model (label -> (repo, revision)) on the TB2 box, one after the other (the runner never shares its
-    GPUs), storing one side_benchmarks row per run. A failure is counted (GATE_EVAL_ATTEMPTS) and retried next call."""
-    for label, (repo, revision) in models.items():
-        try:
-            evaluation = await tb2_runner().evaluate(repo, revision, tasks, bcst.TB2_RUNS_PER_TASK)
-            if evaluation.task_ids != tasks or len(evaluation.runs) != bcst.TB2_RUNS_PER_TASK:
-                raise tb2_box.TB2BoxError("the runner returned another task list or run count")
-            details = {
-                "set_hash": set_hash,
-                "seed": draw_seed,
-                "task_ids": tasks,
-                "repo": repo,
-                "revision": revision,
-                "tooling": evaluation.tooling,
-                "median_output_tok_s": evaluation.median_tok_s(),
-            }
-            for run_index, scores in enumerate(evaluation.runs):
-                await side_sql.insert_side_benchmark(
-                    tournament_id,
-                    label,
-                    TB2_BENCHMARK,
-                    evaluation.run_score(run_index),
-                    db,
-                    run_index=run_index,
-                    item_scores=scores,
-                    details=details,
-                    round_number=round_number,
-                )
-        except Exception as error:  # noqa: BLE001 - counted; fails closed after GATE_EVAL_ATTEMPTS
-            count = _FAILED_EVALS[(tournament_id, key, label)] = _FAILED_EVALS.get((tournament_id, key, label), 0) + 1
-            logger.warning(f"Side gates {tournament_id} tb2: run of {label} failed ({count}): {error}")
+def _tb2_run_job(runner, tournament_id: str, round_number: int, tasks, draw_seed: int, set_hash: str, label, repo, revision, db):
+    """A background run: label's model on the TB2 runner, one side_benchmarks row per run (details carry the node)."""
+
+    async def run() -> None:
+        evaluation = await runner.evaluate(repo, revision, tasks, bcst.TB2_RUNS_PER_TASK)
+        if evaluation.task_ids != tasks or len(evaluation.runs) != bcst.TB2_RUNS_PER_TASK:
+            raise tb2_box.TB2BoxError("the runner returned another task list or run count")
+        details = {
+            "set_hash": set_hash,
+            "seed": draw_seed,
+            "task_ids": tasks,
+            "repo": repo,
+            "revision": revision,
+            "tooling": evaluation.tooling,
+            "median_output_tok_s": evaluation.median_tok_s(),
+            "node": getattr(evaluation, "node", None),
+        }
+        for run_index, scores in enumerate(evaluation.runs):
+            await side_sql.insert_side_benchmark(
+                tournament_id,
+                label,
+                TB2_BENCHMARK,
+                evaluation.run_score(run_index),
+                db,
+                run_index=run_index,
+                item_scores=scores,
+                details=details,
+                round_number=round_number,
+            )
+
+    return run
 
 
-async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: int, db):
-    """tb2's part of one gate step: ("row", row), ("closed", reason) or ("pending", a function giving the run to await)."""
-    if tb2_runner() is None:
+# --- TB2 verification on a second node ---------------------------------------------------------------------------------
+
+TB2_VERIFY_BENCHMARK = "tb2_verify"  # side_benchmarks status row of a model's TB2 verification (hotkey = the label)
+TB2_VERIFY_PENDING, TB2_VERIFY_AGREES, TB2_VERIFY_HELD = "pending", "agrees", "held"
+# The verification's runs use run indexes from here, so their Harbor job names never meet the first node's.
+TB2_VERIFY_FIRST_RUN = 100
+
+
+def _verifies(runner) -> bool:
+    """The runner's results come from a node the validator does not trust (lium.LiumTB2Runner): they are verified."""
+    return callable(getattr(runner, "verify", None))
+
+
+def draw_tb2_slice(task_ids: list[str], n: int | None = None, rng=None) -> list[str]:
+    """n tasks at random (a system RNG: nothing the node could predict), in set order."""
+    n = bcst.TB2_VERIFY_TASKS if n is None else n
+    rng = rng or random.SystemRandom()
+    picked = set(rng.sample(list(task_ids), min(n, len(task_ids))))
+    return [task for task in task_ids if task in picked]
+
+
+def tb2_slice_agrees(node: list[float | None], verify: list[float | None]) -> tuple[bool | None, str]:
+    """Per slice task the first node's and the second node's resolved rates (None: not scored). (True, why) when the mean
+    difference (node - second) is within max(TB2_VERIFY_MIN_TOLERANCE, TB2_VERIFY_Z x its standard error); (False, why)
+    beyond it; (None, why) when fewer than TB2_MIN_SCORED_FRACTION of the slice was scored on both (no verdict: run it
+    again)."""
+    pairs = [(a, b) for a, b in zip(node, verify) if a is not None and b is not None]
+    if not node or len(pairs) < bcst.TB2_MIN_SCORED_FRACTION * len(node):
+        return None, f"only {len(pairs)} of {len(node)} slice tasks were scored on both nodes"
+    diffs = [a - b for a, b in pairs]
+    mean = sum(diffs) / len(diffs)
+    var = sum((d - mean) ** 2 for d in diffs) / (len(diffs) - 1) if len(diffs) > 1 else 0.0
+    tolerance = max(bcst.TB2_VERIFY_MIN_TOLERANCE, bcst.TB2_VERIFY_Z * math.sqrt(var / len(diffs)))
+    text = f"the node is {mean:+.3f} off the second node on {len(diffs)} slice tasks (tolerance {tolerance:.3f})"
+    return abs(mean) <= tolerance, text
+
+
+def _tb2_verification(rows: list[dict], label: str, set_hash: str, runs_round: int) -> dict | None:
+    row = next((r for r in rows if r["hotkey"] == label and r["round_number"] == runs_round), None)
+    details = (row or {}).get("details") or {}
+    return details if details.get("set_hash") == set_hash else None
+
+
+async def _set_tb2_verification(tournament_id: str, runs_round: int, label: str, details: dict, db) -> None:
+    await side_sql.insert_side_benchmark(
+        tournament_id, label, TB2_VERIFY_BENCHMARK, 0.0, db, details=details, round_number=runs_round
+    )
+
+
+def _tb2_verify_job(runner, tournament_id: str, runs_round: int, tasks, stored: dict, status: dict, repo, revision, label, db):
+    """A background run: the slice again on a second node (runner.verify, never the first node), compared
+    (tb2_slice_agrees) and stored as agrees or held."""
+
+    async def run() -> None:
+        slice_ids = list(status["slice"])
+        evaluation = await runner.verify(
+            repo, revision, slice_ids, bcst.TB2_VERIFY_RUNS, first_run=TB2_VERIFY_FIRST_RUN, exclude=stored.get("node")
+        )
+        if list(evaluation.task_ids) != slice_ids:
+            raise tb2_box.TB2BoxError("the verification returned another task list")
+        means = _task_means(stored["runs"])
+        node = [means[tasks.index(task)] for task in slice_ids]
+        agrees, reason = tb2_slice_agrees(node, _task_means(evaluation.runs))
+        if agrees is None:
+            raise tb2_box.TB2BoxError(f"TB2 verification without a verdict: {reason}")
+        done = {
+            **status,
+            "status": TB2_VERIFY_AGREES if agrees else TB2_VERIFY_HELD,
+            "reason": reason,
+            "verify_node": getattr(evaluation, "node", None),
+            "verify_runs": evaluation.runs,
+        }
+        await _set_tb2_verification(tournament_id, runs_round, label, done, db)
+        (logger.info if agrees else logger.error)(f"TB2 verification {tournament_id} {label}: {reason}")
+
+    return run
+
+
+async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: int, config, attempts, park: bool, now):
+    """tb2's part of one gate step: ("row", row), ("closed", reason), ("pending", jobs) or ("waiting", None)."""
+    db = config.psql_db
+    runner = tb2_runner()
+    if runner is None:
         return "closed", (
             "no TB2 runner is configured (lium.tb2_runner_from_env: the Lium settings and CASCADE_TB2_SUITE_URL, a public "
             "URL of the TB2 task files)"
@@ -669,28 +884,145 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
     key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[TB2_BENCHMARK])
     try:
         draw_seed, tasks, set_hash = tb2_task_set(seed)
-    except Exception as error:  # noqa: BLE001 - fail closed
+    except Exception as error:  # noqa: BLE001 - no set: no result
         return "closed", f"{type(error).__name__}: {error}"
     rows = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=TB2_BENCHMARK)
-    found, missing = {}, {}
+    verifying = _verifies(runner)
+    checks = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=TB2_VERIFY_BENCHMARK) if verifying else []
+    found, jobs, waiting = {}, {}, False
     for role, (label, repo, revision) in models.items():
         stored = _tb2_stored(rows, label, set_hash, round_number)
-        if stored is not None:
-            found[role] = stored
-        elif label not in missing:
-            if _FAILED_EVALS.get((tournament_id, key, label), 0) >= bcst.GATE_EVAL_ATTEMPTS:
-                return "closed", f"the TB2 run of {label} failed {bcst.GATE_EVAL_ATTEMPTS} times"
-            missing[label] = (repo, revision)
-    if missing:
-        return "pending", lambda: _tb2_evaluate(tournament_id, round_number, key, tasks, draw_seed, set_hash, missing, db)
+        what = f"the TB2 run of {label}"
+        if stored is None:
+            gate, reason = _attempt_gate(attempts.get((key, label)), park, now, what)
+            if gate == "closed":
+                return "closed", reason
+            if gate == "wait":
+                waiting = True
+            else:
+                job = _tb2_run_job(runner, tournament_id, round_number, tasks, draw_seed, set_hash, label, repo, revision, db)
+                jobs[f"tb2:{tournament_id}:{round_number}:{label}"] = _Job(key, label, what, job)
+            continue
+        if verifying:
+            status = _tb2_verification(checks, label, set_hash, stored["round"])
+            if status is not None and status.get("status") == TB2_VERIFY_HELD:
+                return "closed", f"the TB2 verification of {label} disagrees, held for a person: {status.get('reason')}"
+            if status is None or status.get("status") != TB2_VERIFY_AGREES:
+                what = f"the TB2 verification of {label}"
+                gate, reason = _attempt_gate(attempts.get((key, label + VERIFY_SUFFIX)), park, now, what)
+                if gate == "closed":
+                    return "closed", reason
+                if gate == "wait":
+                    waiting = True
+                    continue
+                if status is None:  # drawn once, after the runs came back, never told to the first node
+                    status = {"status": TB2_VERIFY_PENDING, "set_hash": set_hash, "slice": draw_tb2_slice(tasks)}
+                    await _set_tb2_verification(tournament_id, stored["round"], label, status, db)
+                job = _tb2_verify_job(runner, tournament_id, stored["round"], tasks, stored, status, repo, revision, label, db)
+                jobs[f"tb2-verify:{tournament_id}:{stored['round']}:{label}"] = _Job(key, label + VERIFY_SUFFIX, what, job)
+                continue
+        found[role] = stored
+    if jobs:
+        return "pending", jobs
+    if waiting:
+        return "waiting", None
     labels = {role: label for role, (label, _, _) in models.items()}
-    if "boss" not in models:  # challenger only: its runs are stored for later boss lookups
+    if "boss" not in models:  # challenger only (run_round_gates skips TB2 then; kept for a direct call)
         return "row", {"n_items": len(tasks), "set_hash": set_hash, "seed": draw_seed, "challenger_model": labels["challenger"]}
     row = _tb2_row(found["challenger"], found["boss"], tasks, draw_seed, set_hash, labels)
     if isinstance(row, str):
         return "closed", row
     row["eval_key"] = key
     return "row", row
+
+
+async def _grpo_step(tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now):
+    """One GRPO gate benchmark's part of a step: ("row", (row, vectors)), ("closed", reason), ("pending", jobs) or
+    ("waiting", None)."""
+    db = config.psql_db
+    key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
+    what = f"the {name} gate set"
+    gate, reason = _attempt_gate(attempts.get((key, BUILD_LABEL)), park, now, what)
+    if gate == "closed":
+        return "closed", reason
+    if gate == "wait":
+        return "waiting", None
+    try:
+        gate_set = await _round_gate_set(tournament_id, round_number, name, public_gate_seed(), config)
+    except Exception as error:  # noqa: BLE001 - counted: an outage is retried; park False: a GateSetError fails closed
+        if not park and isinstance(error, GateSetError):
+            return "closed", f"{type(error).__name__}: {error}"
+        state = await record_failure(tournament_id, round_number, key, BUILD_LABEL, error, config, park, what, attempts)
+        if not park and state["failures"] >= bcst.GATE_EVAL_ATTEMPTS:
+            return "closed", f"{type(error).__name__}: {error} ({state['failures']} tries)"
+        return "waiting", None
+    sets = await side_sql.get_side_eval_sets(tournament_id, key, db)
+    plan = _stored_plan(sets)
+    if not sets or (plan != gate_set.plan and not await side_sql.get_side_evals(tournament_id, key, db)):
+        await sharded_eval.plan_sharded_eval(tournament_id, key, gate_set.question_ids, db)
+        plan = gate_set.plan
+    set_hash = evals.question_set_sha256(plan)
+
+    found, missing = {}, {}
+    for role, (label, repo, revision) in models.items():
+        vector = await _find_vector(tournament_id, round_number, name, label, set_hash, db, other_tournaments=role == "boss")
+        if vector is not None:
+            found[role] = vector
+        elif label not in missing:
+            missing[label] = (repo, revision)
+    reused = found.get("boss")
+    if reused is not None and "challenger" in found and reused[3] != tournament_id and found["challenger"][1] != reused[1]:
+        # a stored boss vector from another eval set (e.g. another chat template): the boss is evaluated here once
+        label, repo, revision = models["boss"]
+        missing[label] = (repo, revision)
+    if missing:
+        jobs = {}
+        for label, (repo, revision) in missing.items():
+            what = f"the {name} eval of {label}"
+            gate, reason = _attempt_gate(attempts.get((key, label)), park, now, f"the eval of {label}")
+            if gate == "closed":
+                return "closed", reason
+            if gate == "wait":
+                continue
+            job = _eval_job(tournament_id, key, gate_set, plan, label, repo, revision, start_repo, db)
+            jobs[f"gate:{tournament_id}:{key}:{label}"] = _Job(key, label, what, job)
+        return ("pending", jobs) if jobs else ("waiting", None)
+
+    if "boss" not in models:  # challenger only: stored, nothing to compare
+        challenger, _, c_key, _ = found["challenger"]
+        row = {
+            "n_items": len(challenger),
+            "seed": gate_set.seed,
+            "set_hash": set_hash,
+            "eval_key": key,
+            "challenger_model": models["challenger"][0],
+            "challenger_vector_from_key": c_key,
+        }
+        return "row", (row, None)
+    (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
+    if c_prints != b_prints:
+        return "closed", "the two models were evaluated on different eval-set fingerprints"
+    n_items = len(challenger)
+    row = {
+        "challenger_mean": sum(challenger) / n_items,
+        "boss_mean": sum(boss) / n_items,
+        "lower_bound": accuracy_gap_lower_bound(challenger, boss),
+        "n_items": n_items,
+        "seed": gate_set.seed,
+        "set_hash": set_hash,
+        "eval_key": key,
+        "challenger_model": models["challenger"][0],
+        "boss_model": models["boss"][0],
+        "boss_vector_from_key": b_key,
+        "boss_vector_from_tournament": b_tournament,
+        "challenger_vector_from_key": c_key,
+    }
+    if gate_set.split is not None:
+        row["split"] = gate_set.split
+    return "row", (row, (list(challenger), list(boss)))
+
+
+TB2_NO_BOSS_SKIP = "skipped: no boss to compare with, and a TB2 set is the tournament's own (never reused in another week)"
 
 
 async def run_round_gates(
@@ -700,18 +1032,23 @@ async def run_round_gates(
     candidate_repo: str,
     config,
     benchmarks: tuple[str, ...] | None = None,
+    park: bool = False,
 ) -> GateRun | None:
     """One step of the gates of candidate_repo (the challenger) against start_repo (the boss role: the round's start
     model, or in the final's boss pass the boss reference model) on benchmarks (None: round_number's regression gates,
-    round_benchmarks). None while a step ran or is still needed (call again); the GateRun once every benchmark has both
-    vectors or one failed closed. Idempotent: everything is read from the database.
+    round_benchmarks). None while a run is running or still needed (call again); the GateRun once every benchmark has both
+    vectors or (park False) one failed closed. Idempotent: everything is read from the database, and every eval or run is
+    a background run (benchmark_jobs) the step only starts and polls. park: see the module docstring (the final from week
+    2: a benchmark without a result is retried, then parked for an operator, never closed).
 
     On a public benchmark the boss role's vector is also looked up in other tournaments (its first stored vector on the
     same set, same label), so it is evaluated once and then reused every week; the challenger is always evaluated in
-    this tournament. A reused vector whose eval-set fingerprints differ from the challenger's is evaluated again here.
+    this tournament. A reused vector whose eval-set fingerprints differ from the challenger's is evaluated again here. A
+    boss with no valid vector (its eval failed in an earlier week) is evaluated in this tournament.
 
     start_repo None: the challenger only (the final's week 1, no boss yet): its vectors are evaluated and stored, so a
-    later week finds them as the boss's; each row holds the challenger's side only and nothing is compared."""
+    later week finds them as the boss's; each row holds the challenger's side only and nothing is compared. TB2 is skipped
+    then (TB2_NO_BOSS_SKIP)."""
     db = config.psql_db
     names = list(round_benchmarks(round_number) if benchmarks is None else benchmarks)
     run = GateRun(round_number=round_number, benchmarks=names)
@@ -728,104 +1065,64 @@ async def run_round_gates(
         role: (model_label(repo, revision), repo, revision)
         for role, repo, revision in zip(("challenger", "boss"), repos, revisions)
     }
-    seed, public_seed = tournament_gate_seed(tournament_id), public_gate_seed()
-
-    pending: list[tuple[int, GateSet, list[list[str]], dict[str, tuple[str, str]]]] = []
-    tb2_pending = []
+    now = _now()
+    attempts = await _attempts(tournament_id, round_number, db)
+    jobs: dict[str, _Job] = {}
+    parked: dict[str, str] = {}
+    waiting = False
     for name in names:
         if name not in GATE_BENCHMARK_INDEX:
-            return _closed(run, name, f"{name} is not a gate benchmark")
-        if name == TB2_BENCHMARK:
-            kind, value = await _tb2_step(tournament_id, round_number, models, seed, db)
-            if kind == "closed":
-                return _closed(run, name, value)
-            if kind == "pending":
-                tb2_pending.append(value)
-            else:
+            kind, value = "closed", f"{name} is not a gate benchmark"
+        elif name == TB2_BENCHMARK and start_repo is None:
+            run.per_benchmark[name] = {"skipped": TB2_NO_BOSS_SKIP}
+            continue
+        elif name == TB2_BENCHMARK:
+            kind, value = await _tb2_step(
+                tournament_id, round_number, models, tournament_gate_seed(tournament_id), config, attempts, park, now
+            )
+            if kind == "row":
                 vectors = value.pop("_vectors", None)
                 if vectors is not None:
                     run.vectors[name] = vectors
                 run.allowances[name] = gate_allowance(name, value["n_items"])
                 run.per_benchmark[name] = value
-            continue
-        key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
-        try:
-            gate_set = await _round_gate_set(tournament_id, round_number, name, public_seed, config)
-        except GateSetError as error:  # fail closed: a set that cannot be built does not pass
-            return _closed(run, name, f"{type(error).__name__}: {error}")
-        except Exception as error:  # noqa: BLE001 - an outage (bucket, content service): retried, closed after a few tries
-            failures = _FAILED_BUILDS.get((tournament_id, key), 0) + 1
-            _FAILED_BUILDS[(tournament_id, key)] = failures
-            if failures >= bcst.GATE_EVAL_ATTEMPTS:
-                return _closed(run, name, f"{type(error).__name__}: {error} ({failures} tries)")
-            logger.warning(f"Side gate {name} set for {tournament_id} round {round_number} not built ({failures}): {error}")
-            return None
-        sets = await side_sql.get_side_eval_sets(tournament_id, key, db)
-        plan = _stored_plan(sets)
-        if not sets or (plan != gate_set.plan and not await side_sql.get_side_evals(tournament_id, key, db)):
-            await sharded_eval.plan_sharded_eval(tournament_id, key, gate_set.question_ids, db)
-            plan = gate_set.plan
-        set_hash = evals.question_set_sha256(plan)
-
-        found, missing = {}, {}
-        for role, (label, repo, revision) in models.items():
-            vector = await _find_vector(tournament_id, round_number, name, label, set_hash, db, other_tournaments=role == "boss")
-            if vector is not None:
-                found[role] = vector
-            elif label not in missing:
-                if _FAILED_EVALS.get((tournament_id, key, label), 0) >= bcst.GATE_EVAL_ATTEMPTS:
-                    return _closed(run, name, f"the eval of {label} failed {bcst.GATE_EVAL_ATTEMPTS} times")
-                missing[label] = (repo, revision)
-        reused = found.get("boss")
-        if (
-            reused is not None and "challenger" in found and reused[3] != tournament_id and found["challenger"][1] != reused[1]
-        ):  # a stored boss vector from another eval set (e.g. another chat template): the boss is evaluated here once
-            label, repo, revision = models["boss"]
-            if _FAILED_EVALS.get((tournament_id, key, label), 0) >= bcst.GATE_EVAL_ATTEMPTS:
-                return _closed(run, name, f"the eval of {label} failed {bcst.GATE_EVAL_ATTEMPTS} times")
-            missing[label] = (repo, revision)
-        if missing:
-            pending.append((key, gate_set, plan, missing))
-            continue
-
-        if "boss" not in models:  # challenger only: stored, nothing to compare
-            challenger, _, c_key, _ = found["challenger"]
-            run.per_benchmark[name] = {
-                "n_items": len(challenger),
-                "seed": gate_set.seed,
-                "set_hash": set_hash,
-                "eval_key": key,
-                "challenger_model": models["challenger"][0],
-                "challenger_vector_from_key": c_key,
-            }
-            continue
-        (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
-        if c_prints != b_prints:
-            return _closed(run, name, "the two models were evaluated on different eval-set fingerprints")
-        n_items = len(challenger)
-        run.allowances[name] = gate_allowance(name, n_items)
-        run.per_benchmark[name] = {
-            "challenger_mean": sum(challenger) / n_items,
-            "boss_mean": sum(boss) / n_items,
-            "lower_bound": accuracy_gap_lower_bound(challenger, boss),
-            "n_items": n_items,
-            "seed": gate_set.seed,
-            "set_hash": set_hash,
-            "eval_key": key,
-            "challenger_model": models["challenger"][0],
-            "boss_model": models["boss"][0],
-            "boss_vector_from_key": b_key,
-            "boss_vector_from_tournament": b_tournament,
-            "challenger_vector_from_key": c_key,
-        }
-        run.vectors[name] = (list(challenger), list(boss))
-        if gate_set.split is not None:
-            run.per_benchmark[name]["split"] = gate_set.split
-    if pending or tb2_pending:  # one step: every missing eval of every benchmark at once (shards wait for eval GPUs)
-        await asyncio.gather(
-            *(_evaluate(tournament_id, *work, start_repo or candidate_repo, db) for work in pending),
-            *(start() for start in tb2_pending),
+        else:
+            kind, value = await _grpo_step(
+                tournament_id, round_number, name, models, start_repo or candidate_repo, config, attempts, park, now
+            )
+            if kind == "row":
+                row, vectors = value
+                run.per_benchmark[name] = row
+                if vectors is not None:
+                    run.vectors[name] = vectors
+                    run.allowances[name] = gate_allowance(name, row["n_items"])
+        if kind == "closed":
+            if not park:
+                return _closed(run, name, value)
+            parked[name] = value
+        elif kind == "pending":
+            jobs.update(value)
+        elif kind == "waiting":
+            waiting = True
+    if jobs:  # one step: every missing eval of every benchmark at once, in the background (shards wait for eval GPUs)
+        polls = await benchmark_jobs.poll_all({job_key: job.start for job_key, job in jobs.items()})
+        for job_key, polled in polls.items():
+            if polled.state == benchmark_jobs.FAILED:
+                job = jobs[job_key]
+                await record_failure(
+                    tournament_id, round_number, job.key, job.label, polled.error, config, park, job.what, attempts
+                )
+    for name, reason in parked.items():
+        await _park(
+            tournament_id,
+            round_number,
+            stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX.get(name, 0)),
+            name,
+            reason,
+            config,
+            attempts,
         )
+    if jobs or parked or waiting:
         return None
     return run
 

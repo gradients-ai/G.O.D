@@ -62,20 +62,43 @@ async def test_the_crown_waits_for_the_lium_runner(monkeypatch):
     from ops.tools.benchmarks import constants as bcst
     from validator.side_tournament import lium
 
-    calls = []
+    calls, gate_calls = [], []
 
     async def step(*args, **kwargs):
-        calls.append(args)
+        calls.append((args, kwargs))
         return False
 
-    async def gates_run(*args, **kwargs):
-        raise AssertionError("the gates run before the Lium vectors are stored")
+    async def gates_run(*args, benchmarks=None, park=False, **kwargs):
+        gate_calls.append((benchmarks, park))
+        return None
 
     monkeypatch.setattr(bcst, "CROWN_RUNNER", "lium")
     monkeypatch.setattr(lium, "crown_benchmarks_step", step)
     monkeypatch.setattr(final.gates, "run_round_gates", gates_run)
     assert await final._benchmark_scores(TID, "challenger", "boss", SimpleNamespace()) is None
-    assert calls[0][2:4] == ("challenger", "boss")
+    assert calls[0][0][2:4] == ("challenger", "boss") and not calls[0][1]
+    # the boss too: measured again on this final when it has no stored vector from any tournament
+    assert calls[1][0][2:4] == ("boss", "boss") and calls[1][1] == {"other_tournaments": True}
+    assert gate_calls == [(("tb2",), True)]  # only TB2 meanwhile (its own rentals), in park mode
+
+
+async def test_week_one_does_not_wait_for_a_parked_crown_runner(monkeypatch):
+    from ops.tools.benchmarks import constants as bcst
+    from validator.side_tournament import lium
+
+    async def step(*args, **kwargs):
+        return False
+
+    async def state(*args):
+        return lium.AWAITING_BENCHMARKS
+
+    monkeypatch.setattr(bcst, "CROWN_RUNNER", "lium")
+    monkeypatch.setattr(lium, "crown_benchmarks_step", step)
+    monkeypatch.setattr(lium, "crown_state", state)
+    run = await final._benchmark_scores(TID, "challenger", None, SimpleNamespace(psql_db=None))
+    assert run is not None and run.failed and "measured on its first final" in run.closed_reason()
+    passed, view = await final._run_gates(TID, "challenger", None, None, SimpleNamespace(psql_db=None))
+    assert passed is True and "measured on its first final" in view["stored"]["reason"]
 
 
 def _vec(rate: float, seed: int) -> list[float]:
@@ -120,6 +143,7 @@ class World:
         self.pool_stages: list = []
         self.running_shards: list[dict] = []  # side_eval_shards rows still running
         self.live_pods: list = []  # live Cascade pods on Lium
+        self.benchmark_rows: list[dict] = []  # side_benchmarks rows (crown runner status, TB2 runs and verifications)
 
     def install(self, monkeypatch):
         db = SimpleNamespace()
@@ -261,7 +285,17 @@ class World:
 
         from validator.side_tournament import lium
 
+        async def benchmarks(tid, _, benchmark=None, round_number=None):
+            return [row for row in world.benchmark_rows if benchmark is None or row["benchmark"] == benchmark]
+
+        async def delete_benchmarks(tid, benchmark, _, round_number=None, hotkey=None):
+            before = len(world.benchmark_rows)
+            world.benchmark_rows = [row for row in world.benchmark_rows if row["benchmark"] != benchmark]
+            return before - len(world.benchmark_rows)
+
         side = final.side_sql
+        monkeypatch.setattr(side, "get_side_benchmarks", benchmarks)
+        monkeypatch.setattr(side, "delete_side_benchmarks", delete_benchmarks)
         monkeypatch.setattr(side, "get_running_side_eval_shards", running_shards)
         monkeypatch.setattr(lium, "live_cascade_pods", live_pods)
         monkeypatch.setattr(side, "get_side_final_verdict", get_verdict)
@@ -435,27 +469,36 @@ async def test_week_two_the_crown_is_the_main_tournaments_rule(monkeypatch, pair
 
 
 @pytest.mark.asyncio
-async def test_a_crown_benchmark_that_fails_closed_leaves_the_boss_holding(monkeypatch):
+async def test_a_crown_benchmark_without_a_result_parks_the_final_it_never_decides(monkeypatch):
     world = World(PREVIOUS)
     world.crown_errors = {"beyond_aime": "the eval of gate:x failed 3 times"}
     config = world.install(monkeypatch)
-    assert (await _drive(world, config))[-1] is True
-    assert world.verdict["winner_hotkey"] is None
-    assert "beyond_aime failed closed" in world.candidates[A]["gates"]["reason"]
-    crown = world.candidates[A]["gates"]["crown"]
-    assert crown["crowned"] is False and crown["benchmarks"]["beyond_aime"]["outcome"] == final.gates.CROWN_NOT_RUN
+    assert (await _drive(world, config))[-1] is False  # no verdict: the boss does not hold on a missing result
+    assert world.verdict is None and world.candidates[A]["gates_passed"] is None
 
 
 @pytest.mark.asyncio
-async def test_a_crown_benchmark_without_a_result_is_never_a_win_for_the_challenger(monkeypatch):
-    # Six wins and TB2 without a result (e.g. no TB2 runner): fail closed, the boss holds; TB2 earns no 2nd-place bonus.
+async def test_a_missing_tb2_result_never_decides_the_crown(monkeypatch):
     world = World(PREVIOUS)
     world.crown_errors = {"tb2": "no TB2 runner is configured"}
     config = world.install(monkeypatch)
-    assert (await _drive(world, config))[-1] is True
-    assert world.verdict["winner_hotkey"] is None and world.candidates[A]["gates_passed"] is False
-    assert final.crown_wins(world.candidates[A]["gates"]) == {**{name: True for name in CROWN if name != "tb2"}, "tb2": False}
-    assert "Crown benchmarks the challenger won against the boss: 6 of 7" in world.verdict["verdict_text"]
+    assert (await _drive(world, config))[-1] is False
+    assert world.verdict is None and world.candidates[A]["gates_passed"] is None
+    world.crown_errors = {}  # the result arrives (e.g. the runner configured, an operator retry): the crown is decided
+    assert (await _drive(world, config))[-1] is True and world.verdict["winner_hotkey"] == A
+
+
+@pytest.mark.asyncio
+async def test_regression_checks_without_a_result_park_the_final(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+
+    async def regression(tid, challenger_repo, start_repo, config):
+        run = final.gates.GateRun(round_number=final.SIDE_FINAL_ROUND_NUMBER, benchmarks=["heldout:if", "maths"])
+        return final.gates._closed(run, "maths", "the eval of gate:x failed 3 times")
+
+    monkeypatch.setattr(final, "_regression_scores", regression)
+    assert (await _drive(world, config))[-1] is False and world.verdict is None
 
 
 @pytest.mark.asyncio
@@ -509,10 +552,11 @@ async def test_week_two_gates_still_running_hold_the_final(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_final_gates_are_the_gates_module_regression_then_the_crown(monkeypatch):
-    calls = []
+    calls, parks = [], []
 
-    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=None):
+    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=None, park=False):
         calls.append((tid, round_number, start_repo, candidate_repo, benchmarks))
+        parks.append(park)
         if benchmarks is None:  # the regression pass: passes
             return final.gates.GateRun(
                 round_number=round_number,
@@ -529,6 +573,7 @@ async def test_the_final_gates_are_the_gates_module_regression_then_the_crown(mo
     boss = (TID, final.SIDE_FINAL_ROUND_NUMBER, "boss", "challenger", CROWN)
     alone = (TID, final.SIDE_FINAL_ROUND_NUMBER, None, "challenger", CROWN)
     assert calls == [boss, (TID, final.SIDE_FINAL_ROUND_NUMBER, "start", "challenger", None), boss, alone]
+    assert parks == [True, True, True, False]  # from week 2 a missing result parks; week 1 records it
 
 
 @pytest.mark.asyncio
@@ -582,13 +627,15 @@ async def test_week_one_a_store_that_fails_closed_still_gives_the_verdict(monkey
 
 
 @pytest.mark.asyncio
-async def test_week_one_finalist_whose_training_failed_still_wins(monkeypatch):
+async def test_week_one_with_every_final_training_failed_has_no_winner_and_burns(monkeypatch):
     world = World(None)
     config = world.install(monkeypatch)
     await _step(config)
     world.settle(**{A: "failure", B: "failure"})
     assert await _step(config) is True
-    assert world.verdict["winner_hotkey"] == A and world.evaluated == [] and world.gate_calls == []
+    assert world.verdict["winner_hotkey"] is None and world.verdict["champion_hotkey"] is None
+    assert world.payouts == [] and world.verdict["week_one"] is True
+    assert world.evaluated == [] and world.gate_calls == []
 
 
 @pytest.mark.asyncio
@@ -882,3 +929,36 @@ async def test_the_operator_cli_concludes_and_leaves_the_completion_to_the_sign_
     assert "waits for the sign-off" in out and statuses == [] and world.verdict  # the sign-off completes it
     with pytest.raises(SystemExit, match="already recorded"):
         await final_operator.run("fail", TID, "x", config.psql_db)
+
+
+@pytest.mark.asyncio
+async def test_an_operator_retry_resets_parked_benchmarks_and_can_rerun_tb2(monkeypatch, in_memory_benchmark_attempts):
+    from validator.side_tournament import lium
+
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")] = {"failures": 6, "parked": "failed 6 times"}
+    world.benchmark_rows = [
+        {"benchmark": lium.CROWN_STATUS_BENCHMARK, "hotkey": "gate:x@r", "details": {"status": lium.BENCHMARKS_HELD}},
+        {"benchmark": "tb2", "hotkey": "gate:x@r", "details": {}},
+        {"benchmark": "tb2_verify", "hotkey": "gate:x@r", "details": {"status": "held"}},
+    ]
+    shown = await final.final_state(TID, [A, B], config.psql_db)
+    assert shown["benchmark_attempts"][0]["parked"] and {r["benchmark"] for r in shown["benchmark_status"]} == {
+        lium.CROWN_STATUS_BENCHMARK,
+        "tb2_verify",
+    }
+    written = {}
+
+    async def set_status(tid, r, label, details, db):
+        written[label] = details
+
+    monkeypatch.setattr(lium, "_set_status", set_status)
+    world.live_pods = [SimpleNamespace(id="pod1", pod_name="cascade-tb2-x", status="RUNNING")]
+    with pytest.raises(final.FinalOperatorError, match="live"):
+        await final.retry_final_benchmarks(TID, config)
+    world.live_pods = []
+    text = await final.retry_final_benchmarks(TID, config, rerun_tb2=True)
+    assert "2 TB2 rows dropped" in text and written == {"gate:x@r": written["gate:x@r"]}
+    assert in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")]["failures"] == 0
+    assert "parked" not in in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")]
