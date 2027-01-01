@@ -379,18 +379,21 @@ Source: [`boss_rank_shares.py`](../validator/tournament/boss_rank_shares.py), [`
 
 Shares are fractions of the subnet's miner emission. They are fixed: participation does not move them.
 
-| Tournament | Share |
-| --- | --- |
-| Text | 0.375 |
-| Image | 0 (paused) |
-| Compression | 0.325 |
-| Burned | 0.30 |
+| Tournament | Share from 18 January 2027 | Share from 21 December 2026 |
+| --- | --- | --- |
+| Text | 0.25 | 0.375 |
+| Image | 0 (paused) | 0 (paused) |
+| Compression | 0.20 | 0.325 |
+| Cascade | 0.20 | 0 |
+| Burned | 0.35 | 0.30 |
 
-The burned share is set as weight on the burn hotkey, with every share that is not paid out.
+The burned share is set as weight on the burn hotkey, with every share that is not paid out. The Cascade share pays the latest completed Cascade tournament's verdict ([Payout](miner_cascade.md#payout)); with no verdict it is burned.
 
-**When these shares start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from 21 December 2026. Until both have completed, every tournament's share, the image champion's included, is the one in [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026), and nothing is burned. The date the validator code is deployed changes nothing.
+**When the shares of 18 January 2027 start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from Monday 18 January 2027, 00:00 UTC ([`EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM`](../validator/scoring/constants.py)). Until then the shares of 21 December 2026 are paid and the Cascade share is 0.
 
-Source: [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
+**When the shares of 21 December 2026 start.** They are paid once the latest completed text tournament and the latest completed compression tournament were both created from 21 December 2026. Until both have completed, every tournament's share, the image champion's included, is the one in [Tournaments created before 21 December 2026](#tournaments-created-before-21-december-2026), and nothing is burned. The date the validator code is deployed changes nothing.
+
+Source: [`cascade_split_active`](../validator/scoring/emission_balance.py), [`fixed_split_active`](../validator/scoring/emission_balance.py), [`get_tournament_burn_details`](../validator/scoring/weights.py).
 
 ### Split over the paid places
 

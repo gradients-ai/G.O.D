@@ -373,11 +373,11 @@ Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a
 | The challenger beats the boss | the challenger | the old champion, 5% |
 | The boss holds | the champion who owns the boss | the challenger, 5% + 5 per task beaten |
 
-- An unfilled place is not paid.
-- The prize is funded from the burn share for now; its size is TBD.
-- The validator records the payouts. Weight setting does not read them yet (planned), so nothing is paid on chain until it does.
+- The prize is the Cascade share of the miner emission, 0.20 ([Share per tournament](miner.md#share-per-tournament)), paid from the moment the tournament completes until the next Cascade tournament completes. The percentages above are of that share.
+- It is paid once the latest completed text and compression tournaments were both created from Monday 18 January 2027, and only for a Cascade tournament created from that date.
+- An unfilled place is not paid; its share is burned. A week whose Cascade tournament completes with no verdict burns the whole share.
 
-Source: [`place_payouts`](../validator/side_tournament/final.py).
+Source: [`place_payouts`](../validator/side_tournament/final.py), [`get_cascade_tournament_weights_from_data`](../validator/scoring/tournaments.py).
 
 ## Fair play and review
 
