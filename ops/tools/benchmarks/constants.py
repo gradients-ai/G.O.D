@@ -143,6 +143,16 @@ CROWN_VERIFY_MIN_TOLERANCE = 0.03
 TB2_DATASET = "laude-institute/terminal-bench-2"  # tasks live in a git repo; the loader expects a list of task ids
 LCB_DATASET = "livecodebench/code_generation_lite"
 LCB_RELEASE = "release_latest"  # D6 default: newest release window
+# The repo's loader script (code_generation_lite.py) is never run: lcb.load_items reads its jsonl files at this revision.
+# Pinned 2027-01-01 to the head of main (HF dataset API, last modified 2025-06-05), the revision the committed benchmark
+# hash file was built from. LCB_RELEASE_FILES is the script's ALLOWED_FILES entry of each release at this revision
+# (release_latest = release_v6 = test.jsonl .. test6.jsonl). A new LCB release means a new revision, files and hash file.
+LCB_REVISION = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505"
+LCB_RELEASE_FILES = {
+    "release_v5": ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl"),
+    "release_v6": ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl"),
+    "release_latest": ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl"),
+}
 LCB_MIN_CONTEST_DATE = "2025-02-01"  # D6 default: only problems released after this date (contamination window)
 MATHS_DATASET = "MathArena/aime_2025"  # AIME-style, fields: problem, answer
 # Verified 2027-01-01 (HF dataset API and datasets-server): one split "test", 100 rows, columns problem (string) and answer

@@ -35,6 +35,35 @@ def test_lcb_extract_and_run():
     assert lcb.score_completion("```python\nraise SystemExit(1)\n```", tests) == 0.0
 
 
+def test_lcb_load_items_reads_the_pinned_jsonl_files_and_never_runs_the_repo_script(tmp_path, monkeypatch):
+    import json
+
+    import huggingface_hub
+
+    def row(qid, date, tests):
+        return {"question_id": qid, "contest_date": date, "question_content": qid, "public_test_cases": json.dumps(tests)}
+
+    stdin = [{"testtype": "stdin", "input": "1\n", "output": "2\n"}]
+    files = {name: [] for name in lcb.cst.LCB_RELEASE_FILES["release_latest"]}
+    files["test.jsonl"] = [row("old", "2024-01-01T00:00:00", stdin)]
+    files["test6.jsonl"] = [row("new", "2025-03-01T00:00:00", stdin), row("fn", "2025-03-01", [{"testtype": "functional"}])]
+    calls = []
+
+    def fake_download(repo_id, filename, repo_type, revision):
+        calls.append((repo_id, filename, repo_type, revision))
+        path = tmp_path / filename
+        path.write_text("".join(json.dumps(r) + "\n" for r in files[filename]))
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    items = lcb.load_items()
+    assert [i.id for i in items] == ["new"]
+    assert items[0].data == {"tests": [{"input": "1\n", "output": "2\n"}]}
+    assert {c[3] for c in calls} == {lcb.cst.LCB_REVISION} and {c[2] for c in calls} == {"dataset"}
+    assert [c[1] for c in calls] == list(lcb.cst.LCB_RELEASE_FILES["release_latest"])
+    assert not any(c[1].endswith(".py") for c in calls)
+
+
 def test_lcb_timeout():
     assert lcb.run_tests("while True: pass", [{"input": "", "output": ""}], timeout_s=1.0) is False
 

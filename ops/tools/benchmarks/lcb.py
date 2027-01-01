@@ -9,6 +9,7 @@ Only stdin-style problems are used (functional-signature problems are dropped at
 import asyncio
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from ops.tools.benchmarks import constants as cst
@@ -43,28 +44,41 @@ def score_completion(completion: str, tests: list[dict[str, str]]) -> float:
     return 1.0 if code is not None and run_tests(code, tests) else 0.0
 
 
-def load_items(
-    dataset_id: str = cst.LCB_DATASET, release: str = cst.LCB_RELEASE, min_date: str = cst.LCB_MIN_CONTEST_DATE
-) -> list[BenchmarkItem]:
-    from datasets import load_dataset  # lazy: needs network and the datasets package
+def _rows(path: str) -> Iterator[dict[str, Any]]:
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                yield json.loads(line)
 
-    rows: Any = load_dataset(dataset_id, version_tag=release, split="test", trust_remote_code=True)
-    items = []
-    for row in rows:
-        if str(row["contest_date"])[:10] < min_date:
-            continue
-        tests = [t for t in json.loads(row["public_test_cases"]) if t.get("testtype") == "stdin"]
-        if not tests:
-            continue
-        items.append(
-            BenchmarkItem(
-                id=str(row["question_id"]),
-                prompt=row["question_content"]
-                + "\n\nWrite a Python program reading stdin and writing stdout, in one ```python block.",
-                data={"tests": [{"input": t["input"], "output": t["output"]} for t in tests]},
-            )
-        )
-    return items
+
+def item_of(row: dict[str, Any], min_date: str) -> BenchmarkItem | None:
+    """A stdin-style problem released on or after min_date, with its public stdin tests; None otherwise."""
+    if str(row["contest_date"])[:10] < min_date:
+        return None
+    tests = [t for t in json.loads(row["public_test_cases"]) if t.get("testtype") == "stdin"]
+    if not tests:
+        return None
+    return BenchmarkItem(
+        id=str(row["question_id"]),
+        prompt=row["question_content"] + "\n\nWrite a Python program reading stdin and writing stdout, in one ```python block.",
+        data={"tests": [{"input": t["input"], "output": t["output"]} for t in tests]},
+    )
+
+
+def load_items(
+    dataset_id: str = cst.LCB_DATASET,
+    release: str = cst.LCB_RELEASE,
+    min_date: str = cst.LCB_MIN_CONTEST_DATE,
+    revision: str = cst.LCB_REVISION,
+) -> list[BenchmarkItem]:
+    """The release's jsonl files read directly at the pinned revision (the repo's loader script is never run), in the
+    script's file and line order."""
+    from huggingface_hub import hf_hub_download  # lazy: needs network
+
+    files = cst.LCB_RELEASE_FILES[release]
+    paths = [hf_hub_download(dataset_id, name, repo_type="dataset", revision=revision) for name in files]
+    items = (item_of(row, min_date) for path in paths for row in _rows(path))
+    return [item for item in items if item is not None]
 
 
 async def run(model_repo: str, items: list[BenchmarkItem], config: BenchmarkConfig) -> list[float]:
