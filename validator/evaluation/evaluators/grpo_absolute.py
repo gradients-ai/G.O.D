@@ -3,7 +3,9 @@
 Env: as evaluators/grpo.py (DATASET or DATASET_URL, ORIGINAL_MODEL, DATASET_TYPE, FILE_FORMAT, MODELS), plus
 GRPO_EVAL_SEED_KEY (the first part of every sampling seed; the task id), GRPO_SCORE_BASE_MODEL ("1" also scores
 ORIGINAL_MODEL, written under GRPO_BASE_REFERENCE_RESULT_KEY) and GRPO_REQUIRE_FULL_WEIGHTS ("1": a LoRA adapter is the
-repo's failed evaluation, never merged into ORIGINAL_MODEL).
+repo's failed evaluation, never merged into ORIGINAL_MODEL) and GRPO_GENERATE_ONLY ("1", code tasks: no reward function
+runs here; each repo's entry is its sampled answers, code_grading.CodeGeneration, which the code grader grades outside the
+pod through score_generation, the scoring below).
 
 Per repo: GRPO_EVAL_SAMPLES_PER_PROMPT samples of every test prompt (single_grpo_absolute.py, one process per repo), the
 text after each sample's last </think> (or the whole sample) graded by every reward function in worker processes, then
@@ -46,7 +48,10 @@ import core.constants as core_cst
 import validator.evaluation.constants as vcst
 from core.logging import get_logger
 from core.models.dataset_models import GrpoDatasetType
+from core.models.grpo_eval_models import GrpoGenerationSettings
 from core.models.reward_models import RewardFunction
+from validator.evaluation.code_grading import encode_generation
+from validator.evaluation.code_grading import generation_from_output
 from validator.evaluation.errors import EVALUATION_ERROR_RESULT_KEY
 from validator.evaluation.errors import evaluation_error_result
 from validator.evaluation.evaluators.quant import load_results
@@ -201,6 +206,46 @@ def evaluate_repo(
     generation failure the submission caused) or an evaluation-error entry (not the miner's fault: an outage, our own
     fault, or the task's reward functions failing on this repo's answers)."""
     settings = generation_settings()
+    outcome = _generate(repo, original_model, rows, dataset_type, seed_key, settings, generate, require_full_weights)
+    if not isinstance(outcome, GrpoGenerationOutput):
+        return outcome
+    return score_generation(repo, rows, dataset_type, loaded, settings, outcome, grade)
+
+
+def generate_repo(
+    repo: str,
+    original_model: str,
+    rows: list[GrpoEvalRow],
+    dataset_type: GrpoDatasetType,
+    seed_key: str,
+    generate: Generate,
+    require_full_weights: bool = False,
+) -> dict | str:
+    """The repo's results-file entry on a generate-only run (GRPO_GENERATE_ONLY=1, code tasks): its CodeGeneration
+    (code_grading.encode_generation), or the failure string or evaluation-error entry evaluate_repo would give. Nothing
+    is graded."""
+    settings = generation_settings()
+    outcome = _generate(repo, original_model, rows, dataset_type, seed_key, settings, generate, require_full_weights)
+    if not isinstance(outcome, GrpoGenerationOutput):
+        return outcome
+    if len(outcome.samples) != len(rows) or any(len(samples) != settings.samples_per_prompt for samples in outcome.samples):
+        return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of samples for {repo}"}
+    generation = generation_from_output(repo, seed_key, settings, [row.prompt for row in rows], outcome)
+    logger.info(f"{repo}: generated {len(rows)} prompts x {settings.samples_per_prompt}; grading is left to the code grader")
+    return encode_generation(generation)
+
+
+def _generate(
+    repo: str,
+    original_model: str,
+    rows: list[GrpoEvalRow],
+    dataset_type: GrpoDatasetType,
+    seed_key: str,
+    settings: GrpoGenerationSettings,
+    generate: Generate,
+    require_full_weights: bool,
+) -> GrpoGenerationOutput | dict | str:
+    """The generation's output, or the repo's entry for a failed generation."""
     job = GrpoGenerationJob(
         repo=repo,
         original_model=original_model,
@@ -216,7 +261,20 @@ def evaluate_repo(
             f"Generation for {repo} failed ({'evaluation error' if outcome.evaluation_error else 'scored'}): {outcome.error}"
         )
         return {EVALUATION_ERROR_RESULT_KEY: outcome.error} if outcome.evaluation_error else outcome.error
+    return outcome
 
+
+def score_generation(
+    repo: str,
+    rows: list[GrpoEvalRow],
+    dataset_type: GrpoDatasetType,
+    loaded: list[LoadedRewardFunction],
+    settings: GrpoGenerationSettings,
+    outcome: GrpoGenerationOutput,
+    grade: Grade,
+) -> dict:
+    """A generation graded into the repo's entry: a GrpoEvalSuccess dump, or an evaluation-error entry. The same whether
+    it runs on the pod (evaluate_repo) or in the code grader (evaluators/code_grading.py) on a CodeGeneration."""
     expected = settings.samples_per_prompt
     if len(outcome.samples) != len(rows) or any(len(samples) != expected for samples in outcome.samples):
         return {EVALUATION_ERROR_RESULT_KEY: f"generation returned the wrong number of samples for {repo}"}
@@ -341,6 +399,40 @@ def _targets(repos: list[str], original_model: str, score_base: bool) -> list[tu
     return targets
 
 
+def _generate_only(
+    repos: list[str],
+    original_model: str,
+    score_base: bool,
+    rows: list[GrpoEvalRow],
+    dataset_type: GrpoDatasetType,
+    seed_key: str,
+    require_full_weights: bool,
+) -> None:
+    """GRPO_GENERATE_ONLY=1: each target's generation (generate_repo) written as its entry; no reward function runs, so
+    there is no self-test (the code grader runs it on the full rows)."""
+    results = load_results()
+    for key, model in _targets(repos, original_model, score_base):
+        if key in results:
+            logger.info(f"Skipping {model} as it's already generated")
+            continue
+        try:
+            results[key] = generate_repo(
+                model, original_model, rows, dataset_type, seed_key, generate_in_subprocess, require_full_weights
+            )
+        except Exception as e:
+            logger.error(f"Error generating for {model}: {e}", exc_info=True)
+            results[key] = evaluation_error_result(e)
+        save_results(results)
+    if score_base and original_model in repos and original_model in results:
+        results[vcst.GRPO_BASE_REFERENCE_RESULT_KEY] = results[original_model]
+        save_results(results)
+    try:
+        record_base_model_params(original_model)
+    except Exception as e:
+        logger.error(f"Error recording base model size: {e}")
+    logger.info("=== GRPO ABSOLUTE GENERATION (generate only) COMPLETED ===")
+
+
 def main() -> None:
     logger.info("=== GRPO ABSOLUTE EVALUATION SCRIPT STARTING ===")
     dataset = os.environ.get("DATASET")
@@ -351,6 +443,7 @@ def main() -> None:
     seed_key = os.environ.get(core_cst.GRPO_EVAL_SEED_KEY_ENV, "")
     score_base = os.environ.get(core_cst.GRPO_SCORE_BASE_MODEL_ENV, "").strip() == "1"
     require_full_weights = os.environ.get(core_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV, "").strip() == "1"
+    generate_only = os.environ.get(core_cst.GRPO_GENERATE_ONLY_ENV, "").strip() == "1"
     if not dataset and dataset_url:
         dataset = _download_dataset(dataset_url)
 
@@ -372,6 +465,10 @@ def main() -> None:
         # The graded programs run on this machine: the downloaded test set (expected outputs included, at a path the
         # public code names) must not be there for them to read. The rows are in memory from here on.
         os.remove(dataset)
+
+    if generate_only:
+        _generate_only(repos, original_model, score_base, rows, dataset_type, seed_key, require_full_weights)
+        return
 
     # Uncaught on failure: the container exits non-zero before any model is loaded.
     loaded = self_test(dataset_type.reward_functions, rows, dataset_type, processes=1)

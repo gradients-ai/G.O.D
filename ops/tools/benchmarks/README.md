@@ -17,7 +17,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 ## What runs where
 - Anywhere (tested): scorers, gate math, selection, orchestration with a mock client, the OpenAI-compatible client against a mock transport.
 - Needs a GPU box: serving both models (vLLM, `OpenAICompatClient({repo: base_url})`).
-- Needs a rented box with Docker + network: TB2, through `tb2_box.TB2BoxRunner`. LCB programs get network, pid and user namespaces from `unshare` where it works; set `SIDE_CODE_REQUIRE_ISOLATION=1` to refuse to grade without them. They can still read world-readable files.
+- Needs a rented box with Docker + network: TB2, through `tb2_box.TB2BoxRunner`. LCB programs get network, pid and user namespaces from `unshare` where it works; set `SIDE_CODE_REQUIRE_ISOLATION=1` to refuse to grade unless programs have no network. The side tournament's LCB gate grades through the code grader instead ([code tasks](../../../validator/evaluation/README.md#code-tasks)). They can still read world-readable files.
 
 ## Stubbed or unverified
 - `tb2_box.py` has only run against a fake box; its first real run is the one TB2 task of test run T-CASCADE. Dataset ids and column names (`constants.py`) were not checked against the hub; loaders import `datasets` lazily and are untested.

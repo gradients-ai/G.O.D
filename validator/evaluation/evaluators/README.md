@@ -6,10 +6,11 @@ Evaluator entrypoints, one per task type. They run inside the evaluator images.
 
 | Path | Purpose |
 | --- | --- |
+| `code_grading.py` | The code grader's entrypoint: grades one repo's generation of a code task in a `--network none` container, job on stdin, output on stdout. |
 | `diffusion.py` | Image evaluation: prediction error on shared test cases, with captioned and empty-caption losses. |
 | `dpo.py` | DPO evaluation. |
 | `grpo.py` | GRPO within-batch evaluation: TRL generation, scores normalised across the repos of a batch. |
-| `grpo_absolute.py` | GRPO absolute scoring: the self-test, generation in a subprocess under a timeout, grading in worker processes and each repo's result. No torch or vLLM. |
+| `grpo_absolute.py` | GRPO absolute scoring: the self-test, generation in a subprocess under a timeout, grading in worker processes and each repo's result; generation alone under `GRPO_GENERATE_ONLY=1` (code tasks). No torch or vLLM. |
 | `grpo_engine_shard.py` | One data-parallel vLLM engine of a GRPO absolute-scoring generation, on the one GPU its process sees. |
 | `instruct_text.py` | Instruct and chat text evaluation. Each result carries the eval-set fingerprint and, with CUDA, the GPU it ran on. |
 | `quant.py` | Compression task evaluation: checks the GPU, scores each repo and records scored fails. |

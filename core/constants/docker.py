@@ -56,6 +56,9 @@ GRPO_SCORE_BASE_MODEL_ENV = "GRPO_SCORE_BASE_MODEL"
 # side tournament round tasks (OWN_PREVIOUS_ROUND), where each miner trains from its own previous output, so the task's
 # original model is not the base an adapter was trained on.
 GRPO_REQUIRE_FULL_WEIGHTS_ENV = "GRPO_REQUIRE_FULL_WEIGHTS"
+# "1": generate only, grade nothing. Set by the dispatcher for a task graded by the code tests reward: each repo's entry is
+# its sampled answers (validator/evaluation/code_grading.py), graded afterwards by the code grader outside the pod.
+GRPO_GENERATE_ONLY_ENV = "GRPO_GENERATE_ONLY"
 # Written last by the decode job, so its presence marks a complete upload.
 DECODED_MODEL_INDEX_NAME = "index.json"
 

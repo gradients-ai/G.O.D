@@ -23,6 +23,9 @@ from core.models.quant_models import QuantFormat
 from core.models.quant_models import QuantReferenceScore
 from validator.db.database import PSQLDB
 from validator.evaluation.basilica_deployments import create_basilica_eval_runner_source
+from validator.evaluation.code_grader import code_grading_runner
+from validator.evaluation.code_grader import grade_pod_results
+from validator.evaluation.code_grader import plan_code_generation
 from validator.evaluation.db_utils import load_eval_pair_state_for_models
 from validator.evaluation.errors import EvaluationInfraError
 from validator.evaluation.errors import RepoEvaluationFailed
@@ -37,7 +40,6 @@ from validator.infrastructure.minio_client import async_minio_client
 from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.models import grpo_requires_absolute_scoring
 from validator.tasks.models import refuse_within_batch_grpo
-from validator.tasks.rewards.code_tests import REQUIRE_ISOLATION_ENV as CODE_REQUIRE_ISOLATION_ENV
 from validator.tasks.rewards.code_tests import uses_code_tests_reward
 
 
@@ -557,8 +559,11 @@ async def run_evaluation_basilica_grpo_absolute(
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
     require_full_weights sets GRPO_REQUIRE_FULL_WEIGHTS=1: a LoRA adapter is the repo's failed evaluation, never merged.
-    A task graded by the code tests reward gets SIDE_CODE_REQUIRE_ISOLATION=1: the reward raises (an evaluation error,
-    never a score) unless the programs it runs have no network on the pod.
+    A task graded by the code tests reward is split (code_grading.py): the pod gets the test rows' prompts alone and
+    GRPO_GENERATE_ONLY=1, and each repo's generation is graded by the code grader (code_grader.py, a `--network none`
+    container on a CPU host) into the result the pod would have written. No grader configured, a test file that cannot
+    be read or uploaded, or any grading failure is an evaluation error for the repo, never a score; with no grader
+    configured no pod starts.
     seed_key (default: the task id) is the first part of every sampling seed; the side tournament's sharded evals, which
     run with no task id, pass their own.
     deployment_id_persister (repo, deployment id), with deployment_ids_by_repo as the resume input, lets a caller without a
@@ -583,6 +588,16 @@ async def run_evaluation_basilica_grpo_absolute(
     for repo, dep_info in db_deployment_ids_by_repo.items():
         deployment_ids_by_repo.setdefault(repo, dep_info)
 
+    code_plan = None
+    if uses_code_tests_reward(dataset_type.reward_functions):
+        try:
+            code_runner = code_grading_runner()
+            code_plan = await plan_code_generation(dataset, dataset_type)
+        except Exception as e:
+            error = as_infra_error(e, "Code task evaluation could not start")
+            logger.error(f"Task {task_id}: {error}; no pod started")
+            return DockerEvaluationResults(results={repo: error for repo in models}, base_model_params_count=0)
+
     command = ["python", "-m", "validator.evaluation.evaluators.grpo_absolute"]
     base_env = {
         "ORIGINAL_MODEL": original_model,
@@ -594,8 +609,11 @@ async def run_evaluation_basilica_grpo_absolute(
     }
     if require_full_weights:
         base_env[docker_cst.GRPO_REQUIRE_FULL_WEIGHTS_ENV] = "1"
-    if uses_code_tests_reward(dataset_type.reward_functions):
-        base_env[CODE_REQUIRE_ISOLATION_ENV] = "1"
+    if code_plan is not None:
+        base_env["DATASET_TYPE"] = code_plan.dataset_type.model_dump_json()
+        base_env["FILE_FORMAT"] = FileFormat.JSON.value
+        base_env["DATASET_URL"] = code_plan.dataset_url
+        base_env[docker_cst.GRPO_GENERATE_ONLY_ENV] = "1"
 
     def build_env_for_repo(repo: str) -> dict[str, str]:
         return {**base_env, "MODELS": repo}
@@ -629,6 +647,8 @@ async def run_evaluation_basilica_grpo_absolute(
         # for a repo whose own entry is missing.
         if isinstance(raw_result, dict):
             raw_result.pop(vcst.GRPO_BASE_REFERENCE_RESULT_KEY, None)
+    if code_plan is not None:
+        await grade_pod_results(models, repo_results, code_plan.rows, dataset_type, code_runner)
     evaluation_results = _collect_quant_repo_evaluation_results(models, repo_results)
     return require_grpo_absolute_outputs(process_evaluation_results(evaluation_results, is_image=False))
 

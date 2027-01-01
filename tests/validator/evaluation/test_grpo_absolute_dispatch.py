@@ -11,6 +11,7 @@ from core.models.dataset_models import FileFormat
 from core.models.dataset_models import GrpoDatasetType
 from core.models.payload_models import EvaluationResultText
 from core.models.reward_models import RewardFunction
+from validator.evaluation import code_grader
 from validator.evaluation import docker_evaluation
 from validator.evaluation import local_evaluation
 from validator.evaluation import runpod
@@ -450,14 +451,31 @@ async def test_the_seed_key_is_the_task_id_unless_one_is_given(monkeypatch, seed
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_code_reward", [False, True])
-async def test_a_code_tests_task_requires_network_isolation_on_the_pod(monkeypatch, with_code_reward):
+async def test_a_code_tests_task_never_runs_programs_on_the_pod(monkeypatch, with_code_reward):
+    """The pod of a code task only generates (test_code_grading.py covers the split); any other task's env is unchanged."""
     functions = [math_answer_reward_function()] + ([code_tests_reward_function()] if with_code_reward else [])
     dataset_type = GrpoDatasetType(field_prompt="prompt", extra_column="extra_data", reward_functions=functions)
     raw = dict()
     raw[REPO] = dict([(REPO, _complete_result(0.75))])
     raw[OTHER] = dict([(OTHER, _complete_result(0.25))])
+    monkeypatch.setattr(docker_evaluation, "code_grading_runner", lambda: object())
+
+    async def fake_plan(dataset, task_dataset_type):
+        return code_grader.CodeGenerationPlan(
+            rows=[],
+            dataset_url="https://bucket.example/prompts.json",
+            dataset_type=task_dataset_type.model_copy(update={"extra_column": None}),
+        )
+
+    async def no_grading(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(docker_evaluation, "plan_code_generation", fake_plan)
+    monkeypatch.setattr(docker_evaluation, "grade_pod_results", no_grading)
 
     _, captured, _, _ = await _dispatch(monkeypatch, raw, dataset_type=dataset_type, absolute_scoring=True)
 
     env = captured["build_env_for_repo"](REPO)
-    assert (env.get(CODE_REQUIRE_ISOLATION_ENV) == "1") is with_code_reward
+    assert CODE_REQUIRE_ISOLATION_ENV not in env
+    assert (env.get(docker_cst.GRPO_GENERATE_ONLY_ENV) == "1") is with_code_reward
+    assert (env["DATASET_URL"] == DATASET) is not with_code_reward

@@ -17,6 +17,8 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `dataset_configs.py` | Picks a dataset's default config name. |
 | `dataset_utils.py` | Builds the placeholder train dataset an evaluation run needs. |
 | `db_utils.py` | Evaluation helpers that need the database. |
+| `code_grader.py` | The code grader runner (`docker run --network none` on the host `SIDE_CODE_GRADER_*` names) and the dispatch's grading of a code task's generations. |
+| `code_grading.py` | A code task's split: the pod's prompt-only test file, the generation it returns, the grading job and output. No torch or vLLM. |
 | `denoising_mse.py` | Shared flow-prediction cases and the L2 error for image evaluation. |
 | `docker_evaluation.py` | Remote evaluation dispatch per task type, and presigned URLs for decoded models. |
 | `errors.py` | Failure classes, `is_infra_error` and `describe_error`. Standard library only. |
@@ -72,6 +74,7 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | `eval_set_fingerprint` | Reward function source hashes and weights, the generation settings, the system prompt, the chat template hash and every row's prompt and raw extra data. |
 | `grpo` | `GrpoEvalReport`: prompts, samples per prompt, the capped rate (samples that stopped at the token cap), `loop_rate` (samples stopped by the loop rule), `unfinished_rate` (samples unfinished at the time limit), `capped_while_thinking_rate` (samples that hit the cap with no `</think>`), the clipped-reward rate and the generation settings. |
 | Base model | `GRPO_SCORE_BASE_MODEL=1` also scores the original model, under `GRPO_BASE_REFERENCE_RESULT_KEY`. The dispatcher does not set it. |
+| Code tasks | A task graded by the code tests reward is generated on the pod and graded outside it; see [code tasks](#code-tasks). |
 
 | Outcome | Handling |
 | --- | --- |
@@ -83,6 +86,16 @@ Evaluation of trained submissions: dispatch to remote GPUs, the evaluators, mode
 | A sample that ends for any reason other than a stop token or the token cap (an engine error or abort) | Evaluation error (`EvaluationInfraError`) |
 | A grading worker that dies, or grading that runs past its wall-clock bound | Evaluation error (`EvaluationInfraError`) |
 | A failed deployment, a missing result, a result without the vector, the fingerprint or the `grpo` report, a hub outage, a generation error, an engine that finished no sample by the time limit, a generation process killed past it | Evaluation error (`EvaluationInfraError`) |
+
+### Code tasks
+
+The code tests reward runs the models' programs, and a Runpod pod cannot cut their network, so a code task (`uses_code_tests_reward`) is split in two, on the remote and the local path alike (`code_grading.py`):
+
+1. The dispatcher reads the test file and gives the pod a prompt-only copy (no extra column: no tests, no expected outputs) and `GRPO_GENERATE_ONLY=1`. The pod runs no reward function and no self-test; each repo's entry is its generation: per sample the answer text, whether it closed its reasoning, the cap, loop and time-limit flags and the seed, gzipped under `code_generation`.
+2. The code grader (`code_grader.py`) grades each generation, with the full rows, in a `docker run --network none` container on the host `SIDE_CODE_GRADER_*` names ([developer guide](../../docs/developer.md)), running `evaluators/code_grading.py`. The job goes in on stdin, so the rows are never written on that host; the container runs as root with every capability but SETUID, SETGID and KILL dropped, and code_tests drops every program to nobody in a temporary directory. The grader sets `SIDE_CODE_REQUIRE_ISOLATION=1`: the reward's check passes through the container's own empty network.
+3. The grader runs the self-test and the same scoring as the pod (`grpo_absolute.score_generation`), with the same eval-set fingerprint, bounded by `code_grading.grading_timeout_seconds` (the 12 s per-sample worst case x 1.25 over its CPUs, at least `GRPO_EVAL_GRADING_TIMEOUT_SECONDS`).
+
+No grader configured, a test file that cannot be read or uploaded (no pod starts then), a generation that is not the repo's, its rows' or its seeds', a container that fails, runs past its bound or writes no result, and any entry from the pod that is not a generation (an image without generate-only) are evaluation errors (`EvaluationInfraError`), never a score. A repo's failed evaluation from the pod (an unusable submission) stays the miner's.
 
 The task-type string the backends see is `GRPO_ABSOLUTE_EVAL_TASK_TYPE`, so Runpod runs the repos in parallel.
 

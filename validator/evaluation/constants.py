@@ -90,6 +90,27 @@ GRPO_EVAL_GRADING_TIMEOUT_SECONDS = 600
 # 6,000 s on Basilica's 4. A miner's model that writes slow programs then gets an evaluation error, not a zero. Honest
 # answers are far from it: a trivial program costs about 70 ms in its namespaces (measured on a 2026 8-CPU box), so
 # 2,000 samples x 10 tests is about 1,400 program-seconds plus the programs' own work, 175 s on 8 CPUs.
+# Code tasks are not graded on the pod (it cannot cut the programs' network): the code grader grades them in a
+# `--network none` container on a CPU host (validator/evaluation/code_grader.py), with a time bound that scales with its
+# CPUs: the worst case (every sample at its 12 s budget) x CODE_GRADING_HEADROOM / CPUs, never under
+# GRPO_EVAL_GRADING_TIMEOUT_SECONDS.
+CODE_GRADING_HEADROOM = 1.25
+# Added to the grading bound for the whole container run: start, image pull when the host lacks it, the self-test.
+CODE_GRADING_START_SLACK_SECONDS = 1800
+# The code grader host (docs/developer.md). SIDE_CODE_GRADER_BACKEND=docker enables it; unset, a code task is an
+# evaluation error before any pod starts. SIDE_CODE_GRADER_DOCKER_HOST is the docker daemon to run on (DOCKER_HOST syntax,
+# e.g. ssh://grader@10.0.0.5; unset: the local daemon), SIDE_CODE_GRADER_CPUS the CPUs each grading container gets,
+# SIDE_CODE_GRADER_IMAGE its image (default: the GRPO evaluator image), SIDE_CODE_GRADER_MEMORY its memory limit (docker
+# syntax, optional) and SIDE_CODE_GRADER_CONCURRENCY how many containers this validator runs there at once (default 1).
+CODE_GRADER_BACKEND_ENV = "SIDE_CODE_GRADER_BACKEND"
+CODE_GRADER_DOCKER_HOST_ENV = "SIDE_CODE_GRADER_DOCKER_HOST"
+CODE_GRADER_CPUS_ENV = "SIDE_CODE_GRADER_CPUS"
+CODE_GRADER_IMAGE_ENV = "SIDE_CODE_GRADER_IMAGE"
+CODE_GRADER_MEMORY_ENV = "SIDE_CODE_GRADER_MEMORY"
+CODE_GRADER_CONCURRENCY_ENV = "SIDE_CODE_GRADER_CONCURRENCY"
+CODE_GRADER_DOCKER_BACKEND = "docker"
+# Most processes in one grading container (docker --pids-limit): the workers, their programs and the programs' children.
+CODE_GRADER_PIDS_LIMIT = 8192
 # Wall-clock time limit of one repo's generation (model download, LoRA merge, vLLM load, 500 prompts x 4 samples of up
 # to GRPO_EVAL_MAX_NEW_TOKENS tokens), counted from the start of its generation subprocess. The time is the model's: at
 # the limit every engine aborts its unfinished samples, which score 0 like a sample that hits the token cap, and the

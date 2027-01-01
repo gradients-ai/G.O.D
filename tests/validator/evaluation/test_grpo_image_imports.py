@@ -22,6 +22,8 @@ FORBIDDEN_IMPORTS = (
 IMPORT_SCRIPT = f"""
 import sys
 import validator.evaluation.evaluators.grpo_absolute
+import validator.evaluation.evaluators.code_grading
+import validator.evaluation.code_grading
 import validator.evaluation.grpo_generation
 import validator.evaluation.grpo_loops
 import validator.evaluation.grpo_rewards

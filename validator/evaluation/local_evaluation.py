@@ -4,6 +4,8 @@ import json
 import os
 import shutil
 import tarfile
+import tempfile
+from pathlib import Path
 
 import docker
 from docker.types import Mount
@@ -24,7 +26,11 @@ from core.models.dataset_models import InstructTextDatasetType
 from core.models.image_models import ImageModelType
 from core.models.image_models import ImageTrainingMode
 from core.models.payload_models import DockerEvaluationResults
+from validator.evaluation.code_grader import code_grading_runner
+from validator.evaluation.code_grader import grade_entry
+from validator.evaluation.code_grading import generation_records
 from validator.evaluation.errors import as_infra_error
+from validator.evaluation.grpo_generation import load_rows
 from validator.evaluation.result_processing import normalize_rewards_and_compute_loss
 from validator.evaluation.result_processing import process_evaluation_results
 from validator.evaluation.result_processing import require_grpo_absolute_outputs
@@ -32,6 +38,7 @@ from validator.tasks.datasets.constants import CONTAINER_EVAL_RESULTS_PATH
 from validator.tasks.datasets.preparation import unzip_to_temp_path
 from validator.tasks.models import grpo_requires_absolute_scoring
 from validator.tasks.models import refuse_within_batch_grpo
+from validator.tasks.rewards.code_tests import uses_code_tests_reward
 
 
 logger = get_logger(__name__)
@@ -316,7 +323,61 @@ async def _run_evaluation_docker_grpo_absolute(
     score_base_model: bool,
 ) -> DockerEvaluationResults:
     """One container per repo. The container reaches the hub itself (LoRA detection and the finetune check need it), so
-    it has network. A container that exits non-zero is an evaluation error for its repo, never retried in a loop."""
+    it has network. A container that exits non-zero is an evaluation error for its repo, never retried in a loop.
+
+    A code task is split as on the remote path (code_grading.py): the container gets a prompt-only copy of the test file
+    (never the file itself, whose tests its programs could read) and GRPO_GENERATE_ONLY=1, and each repo's generation is
+    graded by the code grader (code_grader.py). No grader configured is an evaluation error for every repo."""
+    code_rows = None
+    code_dir = None
+    grade = None
+    if uses_code_tests_reward(dataset_type.reward_functions):
+        try:
+            code_runner = code_grading_runner()
+            code_rows = load_rows(Path(dataset), dataset_type)
+            if not code_rows:
+                raise ValueError(f"test set {dataset} has no rows")
+        except Exception as e:
+            error = as_infra_error(e, "Code task evaluation could not start")
+            logger.error(f"{error}; no container started")
+            return DockerEvaluationResults(results={repo: error for repo in models}, base_model_params_count=0)
+        records, pod_dataset_type = generation_records(code_rows, dataset_type)
+        code_dir = tempfile.mkdtemp(prefix="code-generation-")
+        dataset = os.path.join(code_dir, "prompts.json")
+        with open(dataset, "w", encoding="utf-8") as handle:
+            json.dump(records, handle, ensure_ascii=False)
+
+        async def grade(repo: str, entry: object) -> object:
+            return await grade_entry(repo, entry, code_rows, dataset_type, code_runner)
+
+    try:
+        return await _run_grpo_absolute_containers(
+            dataset,
+            models,
+            original_model,
+            pod_dataset_type if code_rows is not None else dataset_type,
+            FileFormat.JSON if code_rows is not None else file_format,
+            gpu_ids,
+            seed_key,
+            score_base_model,
+            grade=grade,
+        )
+    finally:
+        if code_dir is not None:
+            shutil.rmtree(code_dir, ignore_errors=True)
+
+
+async def _run_grpo_absolute_containers(
+    dataset: str,
+    models: list[str],
+    original_model: str,
+    dataset_type: GrpoDatasetType,
+    file_format: FileFormat,
+    gpu_ids: list[int],
+    seed_key: str | None,
+    score_base_model: bool,
+    grade=None,
+) -> DockerEvaluationResults:
     dataset_filename = os.path.basename(dataset)
     dataset_dir = os.path.dirname(os.path.abspath(dataset))
     base_environment = {
@@ -327,6 +388,8 @@ async def _run_evaluation_docker_grpo_absolute(
         docker_cst.GRPO_EVAL_SEED_KEY_ENV: seed_key or "",
         **vcst.HF_CONTAINER_ENV,
     }
+    if grade is not None:
+        base_environment[docker_cst.GRPO_GENERATE_ONLY_ENV] = "1"
     if score_base_model:
         base_environment[docker_cst.GRPO_SCORE_BASE_MODEL_ENV] = "1"
     volume_bindings = {
@@ -359,10 +422,10 @@ async def _run_evaluation_docker_grpo_absolute(
             eval_results = await get_evaluation_results(container)
             if repo not in eval_results:
                 raise RuntimeError(f"GRPO absolute evaluator wrote no result for {repo}")
-            evaluation_results[repo] = eval_results[repo]
+            evaluation_results[repo] = eval_results[repo] if grade is None else await grade(repo, eval_results[repo])
             if "model_params_count" in eval_results and "model_params_count" not in evaluation_results:
                 evaluation_results["model_params_count"] = eval_results["model_params_count"]
-            if vcst.GRPO_BASE_REFERENCE_RESULT_KEY in eval_results:
+            if vcst.GRPO_BASE_REFERENCE_RESULT_KEY in eval_results and grade is None:
                 logger.info(f"Base model result: {eval_results[vcst.GRPO_BASE_REFERENCE_RESULT_KEY]}")
         except Exception as e:
             logger.error(f"GRPO absolute evaluation of {repo} failed: {e}", exc_info=True)
