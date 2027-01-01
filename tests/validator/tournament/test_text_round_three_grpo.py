@@ -298,7 +298,8 @@ class TestTheBossTrainsWithTheRound:
         ]
         try:
             await connection.execute(_GATE_SCHEMA)
-            await connection.execute("INSERT INTO tournament_rounds VALUES ('r3', 'group', FALSE)")
+            await connection.execute("INSERT INTO tournaments VALUES ('t', 'text')")
+            await connection.execute("INSERT INTO tournament_rounds VALUES ('r3', 't', 'group', FALSE)")
             await connection.execute(
                 "INSERT INTO tasks VALUES ($1, $2), ($3, $4)",
                 grpo.task_id, TaskType.GRPOTASK.value, instruct, TaskType.INSTRUCTTEXTTASK.value,
@@ -306,7 +307,8 @@ class TestTheBossTrainsWithTheRound:
             await connection.execute("INSERT INTO tournament_tasks VALUES ($1, 'r3'), ($2, 'r3')", grpo.task_id, instruct)
             db = _Db(connection)
 
-            # No seed row, no boss round, no knockout: the round's GRPO task still counts, another group task does not.
+            # No seed row, no boss round, no knockout: the round's GRPO task still counts, another group task the boss does
+            # not train does not.
             assert await tournament_performance.is_paired_comparison_task(grpo.task_id, db) is True
             assert await tournament_performance.is_paired_comparison_task(instruct, db) is False
             assert await tournament_performance.is_paired_comparison_task(uuid4(), db) is False  # an organic GRPO task
@@ -325,10 +327,11 @@ class TestTheBossTrainsWithTheRound:
 
 
 _GATE_SCHEMA = """
-DROP TABLE IF EXISTS tournament_rounds, tournament_tasks, tournament_seed_tasks, tasks;
-CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, round_type text, is_final_round boolean);
+DROP TABLE IF EXISTS tournaments, tournament_rounds, tournament_tasks, tournament_seed_tasks, tasks, task_nodes;
+CREATE TABLE tournaments (tournament_id text PRIMARY KEY, tournament_type text);
+CREATE TABLE tournament_rounds (round_id text PRIMARY KEY, tournament_id text, round_type text, is_final_round boolean);
 CREATE TABLE tasks (task_id uuid PRIMARY KEY, task_type text);
 CREATE TABLE tournament_tasks (task_id uuid, round_id text);
 CREATE TABLE tournament_seed_tasks (task_id uuid, role text);
+CREATE TABLE task_nodes (task_id uuid, hotkey text);
 """
-

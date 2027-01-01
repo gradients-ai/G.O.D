@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import numpy as np
 import pytest
 
 import validator.tournament.task_creator as task_creator
@@ -23,12 +24,23 @@ import validator.tournament.tournament_manager as tm
 from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskStatus
 from core.models.task_models import TaskType
+from core.models.tournament_models import TournamentType
+from tests.validator.tournament.test_compression_rounds import _Db
+from tests.validator.tournament.test_compression_rounds import cluster  # noqa: F401  (fixture)
+from tests.validator.tournament.test_text_round_three_grpo import _GATE_SCHEMA
+from validator.db import constants as db_cst
 from validator.db.sql import tasks as task_sql
+from validator.db.sql import tournament_performance
 from validator.db.sql import tournament_seeds as seeds_sql
+from validator.db.sql.submissions_and_scoring import StoredLosses
+from validator.scoring import tasks as scoring_tasks
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
+from validator.scoring.models import MinerResultsText
 from validator.tasks.datasets import classification_data
 from validator.tasks.synthetics import classification as cls_task
 from validator.tournament import classification as cls_cst
+from validator.tournament import round_results
+from validator.tournament.crown import HeadToHeadOutcome
 from validator.tournament.models import ContinuousSftState
 from validator.tournament.models import GpuRequirement
 from validator.tournament.models import Group
@@ -40,6 +52,7 @@ from validator.tournament.models import SeedStatus
 from validator.tournament.models import TournamentRoundData
 from validator.tournament.models import TournamentSeedTask
 from validator.tournament.models import TournamentTask
+from validator.tournament.task_reads import TaskReads
 
 
 TID = "tourn_text_cls"
@@ -331,3 +344,116 @@ class TestTheReplacement:
 
         assert r3.fallback.await_count == 2 and r3.records == []
         assert sorted(r3.assigned[str(new_id)]) == sorted([*MINERS, EMISSION_BURN_HOTKEY])
+
+
+class _Connection:
+    def __init__(self, calls: list) -> None:
+        self.calls = calls
+
+    async def fetchval(self, query, *params):
+        self.calls.append((query, params))
+        return True
+
+
+class _FakeDb:
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    async def connection(self):
+        outer = self
+
+        class Context:
+            async def __aenter__(self_inner):
+                return _Connection(outer.calls)
+
+            async def __aexit__(self_inner, *exc):
+                return False
+
+        return Context()
+
+
+class TestTheHeadToHeadVectors:
+    """Round 3's task (classification or fallback) is boss-trained, so its per-example losses are requested and stored for
+    every player and the crown's head-to-head on it pairs; without them the challenger could never win it."""
+
+    async def test_the_gate_counts_a_text_round_task_the_boss_is_assigned_to(self):
+        db = _FakeDb()
+
+        assert await tournament_performance.is_paired_comparison_task("task", db)
+
+        query, params = db.calls[0]
+        assert db_cst.TASK_NODES_TABLE in query and db_cst.TOURNAMENTS_TABLE in query
+        assert params[4] == TournamentType.TEXT.value and params[5] == EMISSION_BURN_HOTKEY
+
+    async def test_the_gate_on_postgres(self, cluster):  # noqa: F811
+        classification, fallback, unentered, image = uuid4(), uuid4(), uuid4(), uuid4()
+        connection = await cluster.connect()
+        try:
+            await connection.execute(_GATE_SCHEMA)
+            await connection.execute("INSERT INTO tournaments VALUES ('t', 'text'), ('i', 'image')")
+            await connection.execute(
+                "INSERT INTO tournament_rounds VALUES ('r3', 't', 'group', FALSE), ('i1', 'i', 'group', FALSE)"
+            )
+            for task_id in (classification, fallback, unentered, image):
+                await connection.execute("INSERT INTO tasks VALUES ($1, $2)", task_id, TaskType.INSTRUCTTEXTTASK.value)
+            await connection.execute(
+                "INSERT INTO tournament_tasks VALUES ($1, 'r3'), ($2, 'r3'), ($3, 'r3'), ($4, 'i1')",
+                classification, fallback, unentered, image,
+            )  # fmt: skip
+            for task_id in (classification, fallback, unentered, image):
+                await connection.execute("INSERT INTO task_nodes VALUES ($1, 'miner_a')", task_id)
+            for task_id in (classification, fallback, image):
+                await connection.execute("INSERT INTO task_nodes VALUES ($1, $2)", task_id, EMISSION_BURN_HOTKEY)
+            db = _Db(connection)
+
+            assert await tournament_performance.is_paired_comparison_task(classification, db) is True
+            assert await tournament_performance.is_paired_comparison_task(fallback, db) is True
+            assert await tournament_performance.is_paired_comparison_task(unentered, db) is False  # boss not assigned
+            assert await tournament_performance.is_paired_comparison_task(image, db) is False  # not a text tournament
+        finally:
+            await connection.close()
+
+    async def test_the_evaluation_asks_for_the_vectors(self, monkeypatch):
+        r3 = Round3(monkeypatch)
+        await r3.create()
+        task = r3.round_task()
+        gate = AsyncMock(return_value=True)
+        monkeypatch.setattr(scoring_tasks, "is_paired_comparison_task", gate)
+
+        assert await scoring_tasks._emits_per_example_losses(task, SimpleNamespace(psql_db=None))
+        gate.assert_awaited_once_with(task.task_id, None)
+
+    async def test_the_vectors_are_stored_and_the_challenger_can_win(self, monkeypatch):
+        r3 = Round3(monkeypatch)
+        await r3.create()
+        task = r3.round_task()
+        stored: dict[str, StoredLosses] = {}
+
+        async def keep(task_id, hotkey, test_loss, synth_loss, psql_db, per_example_losses=None, eval_set_fingerprint=None, **_):
+            if per_example_losses is not None:
+                stored[hotkey] = StoredLosses(losses=list(per_example_losses), fingerprint=eval_set_fingerprint)
+
+        monkeypatch.setattr(scoring_tasks, "is_paired_comparison_task", AsyncMock(return_value=True))
+        monkeypatch.setattr(scoring_tasks, "set_task_node_losses", keep)
+        rng = np.random.default_rng(3)
+        rows = 2_000
+        results = [
+            MinerResultsText(
+                hotkey=hotkey,
+                test_loss=float(losses.mean()),
+                synth_loss=float(losses.mean()),
+                is_finetune=True,
+                task_type=TaskType.INSTRUCTTEXTTASK,
+                per_example_losses=list(losses),
+                eval_set_fingerprint="chunk-test-fingerprint",
+            )
+            for hotkey, losses in ((EMISSION_BURN_HOTKEY, rng.uniform(0.4, 0.6, rows)), (MINERS[0], rng.uniform(0.2, 0.4, rows)))
+        ]
+
+        await scoring_tasks._persist_raw_task_results(task, results, None)
+
+        assert set(stored) == {EMISSION_BURN_HOTKEY, MINERS[0]} and all(len(row.losses) == rows for row in stored.values())
+        reads = TaskReads(results=results, statuses={}, losses=stored, eval_gpus={}, references={})
+        head_to_head = await round_results.text_task_head_to_head(task.task_id, "round 3", task, MINERS[0], None, reads)
+        assert head_to_head.paired is not None and head_to_head.paired.n_examples == rows
+        assert head_to_head.outcome == HeadToHeadOutcome.WIN

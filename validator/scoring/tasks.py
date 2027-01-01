@@ -862,12 +862,7 @@ async def _evaluate_submissions(
         # Per-example loss vectors are only read by the head-to-head comparisons (boss and knockout
         # rounds), and computing them costs an extra pass over the eval set - four extra forward
         # passes per pair for DPO - so only ask for them where they are used.
-        emit_per_example_losses = (
-            task.task_type in (*t_cst.PAIRED_BOSS_ROUND_TASK_TYPES, *t_cst.QUANT_PAIRED_TASK_TYPES)
-            and config is not None
-            and task.task_id is not None
-            and await is_paired_comparison_task(task.task_id, config.psql_db)
-        )
+        emit_per_example_losses = await _emits_per_example_losses(task, config)
         if emit_per_example_losses:
             logger.info(f"Head-to-head task {task.task_id}: requesting per-example losses for the paired comparison")
 
@@ -984,6 +979,16 @@ async def _update_scores(task: AnyTypeRawTask, task_results: list[MinerResultsTe
             if result.submission:
                 result.submission.score = result.score
                 await add_submission(result.submission, psql_db)
+
+
+async def _emits_per_example_losses(task: AnyTypeRawTask, config) -> bool:
+    """Whether the evaluation of a text or quant task asks for per-example losses: only a head-to-head task reads them."""
+    return (
+        task.task_type in (*t_cst.PAIRED_BOSS_ROUND_TASK_TYPES, *t_cst.QUANT_PAIRED_TASK_TYPES)
+        and config is not None
+        and task.task_id is not None
+        and await is_paired_comparison_task(task.task_id, config.psql_db)
+    )
 
 
 async def _persist_raw_task_results(
