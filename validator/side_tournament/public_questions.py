@@ -1,23 +1,27 @@
 """The public question set of a Cascade stage, served by GET /v1/cascade/questions?stage=if|maths|code.
 
 Only the stage's train file is public: every row of it, whatever week it is (the weekly pool is drawn after the entry
-deadline, so no row is known to be in it when it is served). Never served: the IF and maths test files (their questions are
-pool candidates only), the pool, its gate splits, the code pool audit, and the maths rollouts and SFT traces (the round
-task's train file carries them). A code row keeps only its sample tests: the rest of its tests grade the final.
+deadline, so no row is known to be in it when it is served). Never served: the IF and maths test files (the held-out
+questions: a train row whose id is also in the test file is left out too, so no held-out id can appear), the pool, its gate
+splits, the code pool audit, and the maths rollouts and SFT traces (the round task's train file carries them). A code row
+keeps only its sample tests: the rest of its tests grade the final. Code has one questions file (train and test are the
+same file), so its whole file is its training set.
 
 A row is {"id", "prompt", "extra"}: id is the stage's question id (stages.question_id_key: extra.id for IF, extra.task_id
 for maths and code), the id an answers row must use; extra is the row's extra JSON (IF: the constraints; maths: the gold
 answer; code: source, url and the sample tests).
 
 The set is frozen (stages.stage_dataset pins it by its manifest's sha256), so the projected file is built once per stage and
-version: the train file is downloaded, checked against its pinned sha256 and projected line by line into a cache file
-(memory stays flat; the maths train file is over 1 GB). Later requests serve that file."""
+version: the train file (and, for IF and maths, the test file) is downloaded, checked against its pinned sha256 and
+projected line by line into a cache file (memory stays flat; the maths train file is over 1 GB). Later requests serve that
+file."""
 
 import asyncio
 import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from core.logging import get_logger
@@ -30,7 +34,7 @@ from validator.tasks.datasets.fetch import DataFetchError
 logger = get_logger(__name__)
 
 CACHE_DIR_ENV = "SIDE_PUBLIC_QUESTIONS_DIR"
-PROJECTION_VERSION = 1  # bump when public_row changes: the cache file name and the ETag carry it
+PROJECTION_VERSION = 2  # bump when public_row changes: the cache file name and the ETag carry it
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,14 @@ def public_row(stage: stages.Stage, row: dict) -> dict | None:
     return {"id": str(qid), "prompt": row.get("prompt"), "extra": extra}
 
 
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _json_lines(path: str):
     """The rows of a JSON lines file (also read: a JSON array written one row per line)."""
     with open(path, "rb") as f:
@@ -76,15 +88,34 @@ def _json_lines(path: str):
                 yield json.loads(line)
 
 
-def project_file(stage: stages.Stage, version: str, train_path: str, expected_sha256: str, out_path: str) -> int:
+def heldout_ids(stage: stages.Stage, test_path: str, expected_sha256: str) -> set[str]:
+    """The question ids of a stage's test file (the held-out questions), after checking it against its pinned sha256."""
+    actual = _sha256(test_path)
+    if actual != expected_sha256:
+        raise DataFetchError(f"The {stage.value} stage test file has sha256 {actual}, pinned {expected_sha256}")
+    key = stages.question_id_key(stage)
+    ids = set()
+    for row in _json_lines(test_path):
+        qid = extra_dict(row.get("extra")).get(key) if isinstance(row, dict) else None
+        if qid is not None:
+            ids.add(str(qid))
+    return ids
+
+
+def project_file(
+    stage: stages.Stage,
+    version: str,
+    train_path: str,
+    expected_sha256: str,
+    out_path: str,
+    excluded_ids: Collection[str] = frozenset(),
+) -> int:
     """Check train_path against its pinned sha256 and write its public rows to out_path (through a temp file, so a half
-    written file is never served). Returns the number of questions. Raises DataFetchError on a hash mismatch."""
-    digest = hashlib.sha256()
-    with open(train_path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    if digest.hexdigest() != expected_sha256:
-        raise DataFetchError(f"The {stage.value} stage train file has sha256 {digest.hexdigest()}, pinned {expected_sha256}")
+    written file is never served), leaving out every row whose id is in excluded_ids (the held-out ids). Returns the
+    number of questions. Raises DataFetchError on a hash mismatch."""
+    actual = _sha256(train_path)
+    if actual != expected_sha256:
+        raise DataFetchError(f"The {stage.value} stage train file has sha256 {actual}, pinned {expected_sha256}")
     tmp = f"{out_path}.{os.getpid()}.tmp"
     n = 0
     with open(tmp, "w", encoding="utf-8") as out:
@@ -92,13 +123,24 @@ def project_file(stage: stages.Stage, version: str, train_path: str, expected_sh
         out.write(json.dumps(head, ensure_ascii=False)[:-1] + ', "questions": [')
         for row in _json_lines(train_path):
             public = public_row(stage, row) if isinstance(row, dict) else None
-            if public is None:
+            if public is None or public["id"] in excluded_ids:
                 continue
             out.write(("\n" if n == 0 else ",\n") + json.dumps(public, ensure_ascii=False))
             n += 1
         out.write(f'\n], "n_questions": {n}}}\n')
     os.replace(tmp, out_path)
     return n
+
+
+async def _download(stage: stages.Stage, dataset: stages.StageDataset, name: str, scratch: str) -> str:
+    from validator.side_tournament import stage_data
+
+    path = os.path.join(scratch, name)
+    try:
+        await async_minio_client.download_file(stage_data.dataset_bucket(), dataset.prefix + name, path)
+    except Exception as e:  # noqa: BLE001 - the bucket is down: the caller answers 503 and a later call retries
+        raise DataFetchError(f"The {stage.value} stage file {name} cannot be read: {e}") from e
+    return path
 
 
 async def question_set_file(stage: stages.Stage | str) -> QuestionSetFile:
@@ -121,14 +163,13 @@ async def question_set_file(stage: stages.Stage | str) -> QuestionSetFile:
         path = os.path.join(directory, f"{tag}.json")
         if not os.path.exists(path):
             with tempfile.TemporaryDirectory(dir=directory) as scratch:
-                train_path = os.path.join(scratch, dataset.train_file)
-                try:
-                    await async_minio_client.download_file(
-                        stage_data.dataset_bucket(), dataset.prefix + dataset.train_file, train_path
-                    )
-                except Exception as e:  # noqa: BLE001 - the bucket is down: the caller answers 503 and a later call retries
-                    raise DataFetchError(f"The {stage.value} stage train file cannot be read: {e}") from e
-                n = await asyncio.to_thread(project_file, stage, dataset.version, train_path, files.train_sha256, path)
+                train_path = await _download(stage, dataset, dataset.train_file, scratch)
+                excluded: set[str] = set()
+                if dataset.test_file != dataset.train_file:
+                    test_path = await _download(stage, dataset, dataset.test_file, scratch)
+                    excluded = await asyncio.to_thread(heldout_ids, stage, test_path, files.test_sha256)
+                    os.remove(test_path)
+                n = await asyncio.to_thread(project_file, stage, dataset.version, train_path, files.train_sha256, path, excluded)
             logger.info(f"Cascade public questions: {stage.value} {dataset.version}, {n} questions")
         _files[key] = QuestionSetFile(stage=stage, version=dataset.version, path=path, etag=f'"{tag}"')
         return _files[key]
