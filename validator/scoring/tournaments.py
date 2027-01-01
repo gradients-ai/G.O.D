@@ -3,7 +3,6 @@ import itertools
 from collections import defaultdict
 from dataclasses import dataclass
 from dataclasses import field
-from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 
@@ -324,8 +323,6 @@ PLACE_SHARES = PlaceShareRule(
     second_max=cts.TOURNAMENT_SECOND_PLACE_MAX_SHARE,
     affine_task_prize=cts.TOURNAMENT_AFFINE_TASK_PRIZE_SHARE,
 )
-# A text tournament's place shares: PLACE_SHARES with 2nd's base share TOURNAMENT_SECOND_PLACE_BASE_SHARE_TEXT.
-PLACE_SHARES_TEXT = replace(PLACE_SHARES, second_base=cts.TOURNAMENT_SECOND_PLACE_BASE_SHARE_TEXT)
 LEGACY_PLACE_SHARES = PlaceShareRule(
     paid_ranks=cts.LEGACY_TOURNAMENT_PAID_RANKS,
     second_base=cts.LEGACY_TOURNAMENT_SECOND_PLACE_BASE_SHARE,
@@ -347,16 +344,10 @@ def created_under_fixed_split(created_at: datetime | None) -> bool:
     return created_at >= cts.EMISSION_SPLIT_EFFECTIVE_FROM
 
 
-def current_place_shares(tournament_type: TournamentType | None) -> PlaceShareRule:
-    """The place shares of a tournament created at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM: PLACE_SHARES_TEXT for a text
-    tournament, PLACE_SHARES for any other type (or an unknown one)."""
-    return PLACE_SHARES_TEXT if tournament_type == TournamentType.TEXT else PLACE_SHARES
-
-
-def place_share_rule(created_at: datetime | None, tournament_type: TournamentType | None = None) -> PlaceShareRule:
-    """The place shares a tournament is paid for as long as it is paid, decided by when it was created and its type:
-    current_place_shares at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown."""
-    return current_place_shares(tournament_type) if created_under_fixed_split(created_at) else LEGACY_PLACE_SHARES
+def place_share_rule(created_at: datetime | None) -> PlaceShareRule:
+    """The place shares a tournament is paid for as long as it is paid, decided by when it was created and nothing else:
+    PLACE_SHARES at or after cts.EMISSION_SPLIT_EFFECTIVE_FROM, LEGACY_PLACE_SHARES before it or when unknown."""
+    return PLACE_SHARES if created_under_fixed_split(created_at) else LEGACY_PLACE_SHARES
 
 
 def _place_bonus_share(base: float, win_bonus: float, maximum: float, wins: int, affine_wins: int, rule: PlaceShareRule) -> float:
@@ -564,7 +555,7 @@ def paid_place_shares(
         tournament_data = _apply_quant_placement_override(tournament_data)
     if not tournament_data or not tournament_data.final_positions:
         return []
-    rule = place_share_rule(tournament_data.created_at, tournament_type)
+    rule = place_share_rule(tournament_data.created_at)
     paid_ranks = min(len(tournament_data.final_positions), rule.paid_ranks)
     bonus_wins = place_bonus_wins(tournament_data)
     split = pool_split(paid_ranks, bonus_wins, rule, tournament_data.tournament_id)
@@ -644,9 +635,7 @@ def _positions_paid_to_boss(tournament_data: TournamentResultsWithWinners) -> se
         return set()
 
 
-def get_boss_round_pair_weights(
-    tournament_data: TournamentResultsWithWinners | None, tournament_type: TournamentType | None = None
-) -> dict[str, float]:
+def get_boss_round_pair_weights(tournament_data: TournamentResultsWithWinners | None) -> dict[str, float]:
     """Pay emissions only to the two boss-round finalists.
 
     The champion takes rank 1 and the other finalist takes rank 2; everyone eliminated
@@ -659,16 +648,13 @@ def get_boss_round_pair_weights(
     that place's place share, bonus included, to the champion, exactly as the boss's own rank-1
     weight is paid; the per-type fractions still sum to 1. An Affine task prize (pool_split.prizes) is paid to its miner on
     top of any place share and comes out of 1st's share, also when that miner's place share goes to the boss.
-
-    tournament_type selects the place shares with the creation time (place_share_rule): a text tournament's 2nd place has
-    its own base share. None is any type other than text.
     """
     if not tournament_data:
         return {}
 
     base_winner = tournament_data.base_winner_hotkey
     champion = _resolve_burn_placeholder(tournament_data.winner_hotkey, base_winner)
-    rule = place_share_rule(tournament_data.created_at, tournament_type)
+    rule = place_share_rule(tournament_data.created_at)
     if tournament_data.final_positions:
         # Sum by resolved hotkey rather than dedup-then-reindex: a hotkey occupying more than
         # one nominal position (e.g. the defending champion's hotkey is also the literal
@@ -722,7 +708,7 @@ def get_boss_round_pair_weights(
 
 
 def _compute_weights(tournament_type: TournamentType, data: TournamentResultsWithWinners | None) -> dict[str, float]:
-    weights = get_boss_round_pair_weights(data, tournament_type)
+    weights = get_boss_round_pair_weights(data)
     logger.info(f"{tournament_type.value} tournament weights: {weights}")
     return weights
 
