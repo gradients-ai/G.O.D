@@ -517,6 +517,103 @@ async def delete_side_benchmarks(
         return int(status.split()[-1]) if status else 0
 
 
+async def claim_side_benchmark_lease(
+    tournament_id: str, round_number: int, hotkey: str, benchmark: str, token: str, stale_s: float, psql_db: PSQLDB
+) -> bool:
+    """Take the lease row (side_benchmarks, benchmark = the lease's name) for token: True when it was free, already
+    token's, or its holder stopped renewing it stale_s ago (a validator restart). One statement, so two claimants never
+    both get it."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        row = await connection.fetchrow(
+            f"""
+            INSERT INTO {cst.SIDE_BENCHMARKS_TABLE} (tournament_id, round_number, hotkey, benchmark, run_index, score, details)
+            VALUES ($1, $2, $3, $4, 0, 0.0, jsonb_build_object('token', $5::TEXT, 'renewed_at', NOW()))
+            ON CONFLICT (tournament_id, round_number, hotkey, benchmark, run_index) DO UPDATE
+            SET details = EXCLUDED.details
+            WHERE {cst.SIDE_BENCHMARKS_TABLE}.details->>'token' = $5::TEXT
+               OR {cst.SIDE_BENCHMARKS_TABLE}.details->>'token' IS NULL
+               OR ({cst.SIDE_BENCHMARKS_TABLE}.details->>'renewed_at')::TIMESTAMPTZ < NOW() - make_interval(secs => $6)
+            RETURNING 1
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            benchmark,
+            token,
+            float(stale_s),
+        )
+        return row is not None
+
+
+async def renew_side_benchmark_lease(
+    tournament_id: str, round_number: int, hotkey: str, benchmark: str, token: str, psql_db: PSQLDB
+) -> bool:
+    """Renew token's lease; False when it is no longer token's."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        status = await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_BENCHMARKS_TABLE}
+            SET details = jsonb_build_object('token', $5::TEXT, 'renewed_at', NOW())
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND benchmark = $4 AND run_index = 0
+              AND details->>'token' = $5::TEXT
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            benchmark,
+            token,
+        )
+        return status == "UPDATE 1"
+
+
+async def release_side_benchmark_lease(
+    tournament_id: str, round_number: int, hotkey: str, benchmark: str, token: str, psql_db: PSQLDB
+) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            DELETE FROM {cst.SIDE_BENCHMARKS_TABLE}
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND benchmark = $4 AND run_index = 0
+              AND details->>'token' = $5::TEXT
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            benchmark,
+            token,
+        )
+
+
+# One row per Cascade Lium pod name (validator/side_tournament/lium.py, DbRentals): the rental's record, kept across
+# validator restarts.
+SIDE_LIUM_RENTALS_TABLE = "side_lium_rentals"
+
+
+async def get_side_lium_rental(pod_name: str, psql_db: PSQLDB) -> dict | None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        value = await connection.fetchval(f"SELECT record FROM {SIDE_LIUM_RENTALS_TABLE} WHERE pod_name = $1", pod_name)
+    if value is None:
+        return None
+    return json.loads(value) if isinstance(value, str) else dict(value)
+
+
+async def put_side_lium_rental(pod_name: str, record: dict, psql_db: PSQLDB) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            INSERT INTO {SIDE_LIUM_RENTALS_TABLE} (pod_name, record) VALUES ($1, $2::JSONB)
+            ON CONFLICT (pod_name) DO UPDATE SET record = EXCLUDED.record, updated_at = NOW()
+            """,
+            pod_name,
+            json.dumps(record),
+        )
+
+
 # The persistent attempt state of the gate evals and benchmark runs (validator/side_tournament/gates.py, attempt rows):
 # side_benchmarks rows of this benchmark name, hotkey = the model label (or gates.ANY_LABEL), run_index = the gate eval key.
 SIDE_GATE_ATTEMPTS_BENCHMARK = "gate_attempts"
@@ -622,11 +719,12 @@ async def reserve_side_eval_shard(
             await connection.execute(
                 f"""
                 INSERT INTO {cst.SIDE_EVAL_SHARDS_TABLE}
-                    (tournament_id, round_number, hotkey, shard, status, gpu_count, revision, set_hash, dataset_url)
-                VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8)
+                    (tournament_id, round_number, hotkey, shard, status, gpu_count, revision, set_hash, dataset_url, started_at)
+                VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8, NOW())
                 ON CONFLICT (tournament_id, round_number, hotkey, shard) DO UPDATE
                 SET status = 'running', gpu_count = $5, deployment_id = NULL, result = NULL,
-                    revision = $6, set_hash = $7, dataset_url = $8, updated_at = NOW()
+                    revision = $6, set_hash = $7, dataset_url = $8, updated_at = NOW(),
+                    started_at = NOW(), long_run_alerts = 0
                 """,
                 tournament_id,
                 round_number,
@@ -653,6 +751,59 @@ async def get_running_side_eval_shards(tournament_id: str, psql_db: PSQLDB) -> l
             tournament_id,
         )
         return [dict(row) for row in rows]
+
+
+async def get_live_side_eval_shard_deployments(psql_db: PSQLDB) -> list[dict]:
+    """Every running shard job of a pending or active tournament that has a deployment id (the eval reconciler: these
+    deployments are backed and never reaped). A running row of a completed or cancelled tournament is not in it: no step
+    will pick it up again, so its deployment is an orphan."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        rows = await connection.fetch(
+            f"""
+            SELECT s.tournament_id, s.round_number, s.hotkey, s.shard, s.deployment_id,
+                   COALESCE(s.started_at, s.updated_at) AS started_at, s.long_run_alerts
+            FROM {cst.SIDE_EVAL_SHARDS_TABLE} s
+            JOIN {cst.TOURNAMENTS_TABLE} t ON t.{cst.TOURNAMENT_ID} = s.tournament_id
+            WHERE s.status = 'running' AND s.deployment_id IS NOT NULL AND t.{cst.TOURNAMENT_STATUS} IN ('pending', 'active')
+            """
+        )
+        return [dict(row) for row in rows]
+
+
+async def release_side_eval_shards_of_ended_tournaments(psql_db: PSQLDB) -> int:
+    """Drop the running shard rows of completed or cancelled tournaments (no step re-attaches to them): their GPU
+    reservations stop counting against the eval cap. The number dropped."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        status = await connection.execute(
+            f"""
+            DELETE FROM {cst.SIDE_EVAL_SHARDS_TABLE} s
+            USING {cst.TOURNAMENTS_TABLE} t
+            WHERE t.{cst.TOURNAMENT_ID} = s.tournament_id AND s.status = 'running'
+              AND t.{cst.TOURNAMENT_STATUS} IN ('completed', 'cancelled')
+            """
+        )
+        return int(status.split()[-1]) if status else 0
+
+
+async def set_side_eval_shard_long_run_alerts(
+    tournament_id: str, round_number: int, hotkey: str, shard: int, deployment_id: str, alerts: int, psql_db: PSQLDB
+) -> None:
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        await connection.execute(
+            f"""
+            UPDATE {cst.SIDE_EVAL_SHARDS_TABLE} SET long_run_alerts = $6
+            WHERE tournament_id = $1 AND round_number = $2 AND hotkey = $3 AND shard = $4 AND deployment_id = $5
+            """,
+            tournament_id,
+            round_number,
+            hotkey,
+            shard,
+            deployment_id,
+            alerts,
+        )
 
 
 async def hold_side_eval_shard(

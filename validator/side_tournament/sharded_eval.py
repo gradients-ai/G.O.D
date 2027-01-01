@@ -7,7 +7,8 @@ No wall-clock limit stops a shard (time_limit=False, WanderingWeights 2027-01-01
 is done): the evaluator's generation time limit is off, the pod gets no max duration or TTL, and the result is polled for
 as long as the deployment answers. A shard ends only when its result is in, its run ends, or the deployment stops
 answering (EVAL_BASILICA_MAX_CONSECUTIVE_POLL_FAILURES failed polls in a row: dead). The per-sample token cap and the
-code tests' per-program limits are the benchmark's own rules and stay.
+code tests' per-program limits are the benchmark's own rules and stay. The eval reconciler keeps the deployment of a
+running ledger row (it is not an orphan) and alerts the operators when it is live far past its estimate (shard_alert_s).
 
 The shard files are cut from a prepared test file (the task's, already in the evaluator's columns), one record per
 question id, so each shard is byte for byte the rows the unsharded eval would read. A shard job runs with no task id:
@@ -78,6 +79,37 @@ RevisionResolver = Callable[[str], Awaitable[str]]
 # Seconds between tries for eval GPU capacity, and how long a shard waits for it before it fails.
 SHARD_CAPACITY_POLL_SECONDS = 30
 SHARD_CAPACITY_MAX_WAIT_SECONDS = 4 * 60 * 60
+
+
+# A shard job has no max duration. The eval reconciler (validator/evaluation/reconcile.py) alerts the operators, and never
+# stops the job, each time a live shard deployment passes another multiple of this many hours (env
+# CASCADE_SHARD_ALERT_HOURS, a positive number; bot default 12 h: an honest 500-question code shard generates for about
+# 1 to 2.7 h, README).
+SHARD_ALERT_HOURS_ENV = "CASCADE_SHARD_ALERT_HOURS"
+SHARD_ALERT_HOURS_DEFAULT = 12.0
+
+
+def shard_alert_s(environ: dict[str, str] | None = None) -> float:
+    environ = os.environ if environ is None else environ
+    try:
+        hours = float(environ.get(SHARD_ALERT_HOURS_ENV) or SHARD_ALERT_HOURS_DEFAULT)
+    except ValueError:
+        hours = SHARD_ALERT_HOURS_DEFAULT
+    return (hours if hours > 0 and hours != float("inf") else SHARD_ALERT_HOURS_DEFAULT) * 3600
+
+
+async def alert_long_run(key: tuple, deployment_id: str, age_s: float, level: int, alert_s: float) -> None:
+    """Tell the operators (the log and DISCORD_WEBHOOK) that a shard job is live far past its estimate. An alert only."""
+    from validator.side_tournament import gates
+
+    tournament_id, round_number, hotkey, shard = key
+    await gates.alert_operators(
+        None,
+        f"Cascade {tournament_id}: shard job {shard} of {hotkey} (eval key {round_number}) on deployment {deployment_id} "
+        f"has been live {age_s / 3600:.1f} h, past {level} x the {alert_s / 3600:.0f} h alert ({SHARD_ALERT_HOURS_ENV}). "
+        "It keeps running: no duration cap stops it. If it is stuck, delete the deployment (the shard then fails and "
+        f"is retried) or: python -m ops.tools.side_tournament.final_operator show {tournament_id}",
+    )
 
 
 @dataclass

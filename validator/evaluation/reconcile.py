@@ -10,7 +10,9 @@ This module is the backstop: it treats the live Basilica deployments as the sour
 reconciles them against the reservation ledger each eval cycle.
 
   - orphan deployment: validator-owned and live on Basilica, but no active evaluation,
-    environment, individual, or PvP owner references it -> delete it.
+    environment, individual, or PvP owner, nor a running Cascade shard row (side_eval_shards, of a pending
+    or active tournament), references it -> delete it. A live Cascade shard past its long-run alert
+    is reported to the operators (alert_long_running_side_shards), never stopped.
   - ghost reservation: an active eval row whose deployment_id is no longer live -> reset the row
     to pending so its reservation is released and it can redeploy.
 
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 
 import basilica
 
+import validator.db.sql.side_tournament as side_sql
 import validator.db.sql.tasks as tasks_sql
 import validator.db.sql.tournaments as tournament_sql
 import validator.evaluation.constants as vcst
@@ -123,6 +126,29 @@ def plan_eval_reconcile(
     return ReconcilePlan(orphan_deployments=orphans, ghost_deployment_ids=ghosts, ghost_pvp_pairs=ghost_pvp)
 
 
+async def alert_long_running_side_shards(
+    side_shards: list[dict], live_created: dict[str, datetime.datetime], now: datetime.datetime, psql_db: PSQLDB
+) -> None:
+    """Cascade shard jobs have no max duration (they are never stopped for time): alert the operators, never stop it,
+    each time a live shard deployment passes another multiple of the long-run alert (sharded_eval.shard_alert_s). The
+    count of alerts sent is on the shard's row, so a restart does not repeat them."""
+    from validator.side_tournament import sharded_eval
+
+    alert_s = sharded_eval.shard_alert_s()
+    for row in side_shards:
+        deployment_id = row["deployment_id"]
+        if deployment_id not in live_created:
+            continue
+        started = row.get("started_at") or live_created[deployment_id]
+        age_s = (now - started).total_seconds()
+        level = int(age_s // alert_s)
+        if level <= int(row.get("long_run_alerts") or 0):
+            continue
+        key = (row["tournament_id"], row["round_number"], row["hotkey"], row["shard"])
+        await side_sql.set_side_eval_shard_long_run_alerts(*key, deployment_id, level, psql_db)
+        await sharded_eval.alert_long_run(key, deployment_id, age_s, level, alert_s)
+
+
 def _parse_created_at(value) -> datetime.datetime | None:
     if isinstance(value, datetime.datetime):
         return value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
@@ -205,10 +231,16 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
     # active PvP pair; and PvP reservations get their own ghost/stale handling below.
     pvp_backed_ids = await tournament_sql.get_active_pvp_deployment_ids(psql_db)
     individual_backed_ids = await tournament_sql.get_active_individual_deployment_ids(psql_db)
+    # Cascade (side tournament) shard jobs run with no task id: their deployment is tracked only on a running
+    # side_eval_shards row. Such a job has no max duration, so it is backed for as long as that row is running; a
+    # shard whose row finished, was dropped, or belongs to an ended tournament is an orphan like any other.
+    side_shards = await side_sql.get_live_side_eval_shard_deployments(psql_db)
+    side_backed_ids = {row["deployment_id"] for row in side_shards}
     backed_ids = (
         {row.deployment_id for row in active}
         | pvp_backed_ids
         | individual_backed_ids
+        | side_backed_ids
     )
 
     pvp_reservation_rows = await tournament_sql.get_active_pvp_pair_reservations(psql_db)
@@ -300,6 +332,14 @@ async def reconcile_eval_deployments(psql_db: PSQLDB) -> ReconcilePlan | None:
     # Release reservations that hold GPUs but never got a deployment_id stamped (deploy crashed
     # before persist) and have aged past the long orphan grace — invisible to the deployment-based
     # reconcile above, so both tables get an explicit stale sweep.
+    released_side = await side_sql.release_side_eval_shards_of_ended_tournaments(psql_db)
+    if released_side:
+        logger.warning(f"eval reconcile: dropped {released_side} running Cascade shard row(s) of ended tournaments")
+    try:
+        await alert_long_running_side_shards(side_shards, {dep.name: dep.created_at for dep in live}, now, psql_db)
+    except Exception as e:
+        logger.warning(f"eval reconcile: could not check long-running Cascade shards: {e}")
+
     released = await tasks_sql.release_stale_unreconcilable_reservations(vcst.EVAL_ORPHAN_GRACE_SECONDS, psql_db)
     released_pvp = await tournament_sql.release_stale_pvp_pair_reservations(vcst.EVAL_ORPHAN_GRACE_SECONDS, psql_db)
     if released or released_pvp:

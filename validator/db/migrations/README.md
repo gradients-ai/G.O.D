@@ -170,6 +170,7 @@ task dbup
 | `20270101130000_side_pool_excluded_sha256.sql` | Add `pool_excluded_sha256` to `side_pool`: the sha256 of the ids a stage pool's draw left out, published with the stage seeds once the tournament is completed. |
 | `20270101140000_side_pool_candidates_sha256.sql` | Add `candidates_sha256` to `side_pool`: the sha256 of the candidate ids a stage pool was drawn from, published with the stage seeds once the tournament is completed. |
 | `20270101150000_side_submissions_node_identity.sql` | Add `coldkey` and `ip` to `side_submissions`: the entrant's node at commit time, which later Cascade enrolment passes deduplicate against. |
+| `20270101160000_side_run_watch.sql` | Add `started_at` and `long_run_alerts` to `side_eval_shards` and create `side_lium_rentals` (one row per Cascade Lium pod: price and time at rent, last progress, alert counts, failed nodes): alerts for Cascade runs that have no duration cap. |
 
 ## See also
 

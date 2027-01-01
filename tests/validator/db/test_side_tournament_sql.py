@@ -197,6 +197,20 @@ def test_the_node_identity_migration_adds_the_coldkey_and_ip_of_an_entry():
         assert "coldkey, ip)" in inspect.getsource(function)
 
 
+
+def test_the_run_watch_migration_adds_the_shard_clock_and_the_lium_rentals():
+    migration = Path(__file__).parents[3] / "validator/db/migrations/20270101160000_side_run_watch.sql"
+    up, down = migration.read_text().split("-- migrate:down")
+    assert up.startswith("-- migrate:up")
+    assert "ALTER TABLE side_eval_shards ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;" in up
+    assert "ALTER TABLE side_eval_shards ADD COLUMN IF NOT EXISTS long_run_alerts INTEGER NOT NULL DEFAULT 0;" in up
+    assert "CREATE TABLE IF NOT EXISTS side_lium_rentals" in up and "DROP TABLE IF EXISTS side_lium_rentals;" in down
+    assert "DROP COLUMN IF EXISTS started_at" in down and "DROP COLUMN IF EXISTS long_run_alerts" in down
+    assert "started_at = NOW(), long_run_alerts = 0" in inspect.getsource(side_tournament.reserve_side_eval_shard)
+    lease = inspect.getsource(side_tournament.claim_side_benchmark_lease)
+    assert "ON CONFLICT" in lease and "RETURNING 1" in lease and "renewed_at" in lease
+
+
 import asyncpg  # noqa: E402
 import pytest  # noqa: E402
 
