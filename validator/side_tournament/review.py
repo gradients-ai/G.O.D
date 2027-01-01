@@ -49,7 +49,6 @@ from validator.infrastructure.challenger_code_review import SIDE_ENTRY
 from validator.infrastructure.challenger_code_review import _load_config as load_review_config
 from validator.infrastructure.challenger_code_review import review_challenger_code
 from validator.infrastructure.minio_client import async_minio_client
-from validator.side_tournament import clean
 from validator.side_tournament import reveal
 from validator.side_tournament import stages
 from validator.side_tournament.answers_audit import AnswersProfile
@@ -144,13 +143,9 @@ def profile_object_key(tournament_id: str, hotkey: str, stage: str) -> str:
 
 
 async def load_stage_answers(tournament_id: str, hotkey: str, stage: str) -> list:
-    """The cleaned (and scanned) rows of a stage file, as the miner's job gets them."""
-    with tempfile.TemporaryDirectory() as scratch:
-        path = os.path.join(scratch, "answers.json")
-        key = reveal.cleaned_object_key(tournament_id, hotkey, stage)
-        await async_minio_client.download_file(service_cst.BUCKET_NAME, key, path)
-        with open(path, "rb") as f:
-            return clean.parse_answers(f.read())
+    """The cleaned (and scanned) rows of a stage file, as the miner's job gets them (parsed a row at a time: the file's
+    bytes are never held). Only its profile (answers_audit.profile_answers) reaches the reviewer."""
+    return await reveal.read_rows(reveal.cleaned_object_key(tournament_id, hotkey, stage))
 
 
 async def store_profile(tournament_id: str, hotkey: str, stage: str, profile: AnswersProfile) -> str:
@@ -358,7 +353,7 @@ async def review_side_submissions(
         )
         stage_rows = await get_side_submission_answers(tournament_id, psql_db, hotkey=hotkey)
         covered = [row for row in stage_rows if stage_commit(submission, row) == submission["commit_hash"]]  # its files
-        outcome = await _review_commit(reviewer, participant, SIDE_ENTRY if stage_rows else None, covered)
+        outcome = await _review_commit(reviewer, participant, SIDE_ENTRY, covered)
         new_status, reason = outcome.status, outcome.reason
 
         await update_side_submission_code_review(tournament_id, hotkey, new_status, reason, psql_db)

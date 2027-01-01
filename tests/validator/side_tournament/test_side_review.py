@@ -232,7 +232,7 @@ def store(monkeypatch):
 
 
 def _reviewer(calls):
-    async def reviewer(participant, tournament_type):
+    async def reviewer(participant, tournament_type, side_stage=None):
         calls.append((participant.hotkey, tournament_type, participant.training_repo, participant.training_commit_hash))
         if participant.hotkey == "boom":
             raise RuntimeError("clone failed")
@@ -319,7 +319,7 @@ def test_the_side_prompt_is_not_a_round_2_prompt_and_the_main_one_is_unchanged()
 async def test_the_miners_github_token_reaches_the_reviewer(store):
     seen = {}
 
-    async def reviewer(participant, tournament_type):
+    async def reviewer(participant, tournament_type, side_stage=None):
         seen[participant.hotkey] = participant.github_token
         return IntegrityVerdict(flagged=False, needs_review=False, confidence=0.9, reason="fine")
 
@@ -332,7 +332,7 @@ async def test_the_miners_github_token_reaches_the_reviewer(store):
     "token, detail", [(None, "no GitHub token on file"), ("ghp_secret", "the miner's GitHub token was refused")]
 )
 async def test_an_unreadable_repo_is_held_with_a_clear_reason(store, token, detail):
-    async def reviewer(participant, tournament_type):
+    async def reviewer(participant, tournament_type, side_stage=None):
         raise RuntimeError("Failed to clone repository for diff report: fatal: could not read Username")
 
     exc_reason = review._failure_reason(RuntimeError("Failed to clone repository for diff report: x"), token is not None)

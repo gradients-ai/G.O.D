@@ -27,6 +27,7 @@ from validator.side_tournament import enrol
 from validator.side_tournament import evals
 from validator.side_tournament import grade
 from validator.side_tournament import pool
+from validator.side_tournament import prep_worker
 from validator.side_tournament import reveal
 from validator.side_tournament import review
 from validator.side_tournament import rounds
@@ -97,7 +98,8 @@ class World:
         self.round_status: dict[str, str] = {}
         self.results: dict[int, dict] = {}
         self.calls: list[str] = []
-        self.reveal_blocked: set[tuple[str, str]] = set()
+        self.reveal_blocked: set[str] = set()  # hotkeys whose repo cannot be read yet
+        self.stage_rejections: dict[tuple[str, str], str] = {}  # (hotkey, stage) -> the reason the reveal rejects it
         self.unreadable: set[str] = set()
         self.review_status: dict[str, str] = {}
         self.stage_review_status: dict[tuple[str, str], str] = {}
@@ -117,12 +119,12 @@ class World:
     def add(self, hotkey, answers=None, stages_=STAGES):
         self.submissions[hotkey] = dict(
             tournament_id=TID, hotkey=hotkey, repo="r", commit_hash="c" * 40, answers_sha256=None, committed_at=CREATED,
-            rejected_at=None, rejected_reason=None, code_review=None, code_review_reason=None,
+            revealed_at=None, rejected_at=None, rejected_reason=None, code_review=None, code_review_reason=None,
         )  # fmt: skip
         for stage in stages_:
             rows = (answers or {}).get(stage, _good_answers(stage))
             self.files[(hotkey, stage)] = dict(
-                tournament_id=TID, hotkey=hotkey, stage=stage, answers_sha256="0" * 64, answers_url="https://x/a.json",
+                tournament_id=TID, hotkey=hotkey, stage=stage, answers_sha256="0" * 64, answers_url=None, _pending=True,
                 committed_at=CREATED, answers_object_key=None, revealed_at=None, rows_submitted=None,
                 rows_dropped_pool=None, rows_dropped_clean=None, rows_dropped_scan=None, cleaned_at=None, scanned_at=None,
                 copy_checked_at=None, copy_check=None, rejected_reason=None, rejected_at=None, commit_hash=None,
@@ -186,9 +188,9 @@ def world(monkeypatch):
 
     async def get_files(tid, db, stage=None, hotkey=None):
         return [
-            dict(row)
+            {k: v for k, v in row.items() if k != "_pending"}
             for (h, s), row in sorted(w.files.items())
-            if (stage is None or s == stage) and (hotkey is None or h == hotkey)
+            if (stage is None or s == stage) and (hotkey is None or h == hotkey) and not row["_pending"]
         ]
 
     def file_update(hotkey, stage, **values):
@@ -327,16 +329,45 @@ def world(monkeypatch):
     async def fake_enrol(tid, config, db, deadline, now=None):
         w.calls.append("enrol")
 
-    async def fake_reveal(tid, row, db):
-        hotkey, stage = row["hotkey"], row["stage"]
-        w.calls.append(f"reveal:{stage}:{hotkey}")
-        if (hotkey, stage) in w.reveal_blocked:
+    async def fake_reveal(tid, submission, token, db):
+        """The repo read: every stage with files at the commit gets its row, revealed or rejected."""
+        hotkey = submission["hotkey"]
+        w.calls.append(f"reveal:{hotkey}")
+        if hotkey in w.reveal_blocked:
             return "retry"
-        raw = w.objects[f"pending/{stage}/{hotkey}"]
-        key = reveal.raw_object_key(tid, hotkey, stage)
-        w.objects[key] = raw
-        file_update(hotkey, stage, revealed_at=w.clock.now, answers_object_key=key, rows_submitted=len(json.loads(raw)))
+        for (h, stage), row in w.files.items():
+            if h != hotkey or not row["_pending"]:
+                continue
+            row["_pending"] = False
+            if (hotkey, stage) in w.stage_rejections:
+                file_update(hotkey, stage, rejected_at=w.clock.now, rejected_reason=w.stage_rejections[(hotkey, stage)])
+                continue
+            raw = w.objects[f"pending/{stage}/{hotkey}"]
+            key = reveal.raw_object_key(tid, hotkey, stage)
+            w.objects[key] = raw
+            file_update(hotkey, stage, revealed_at=w.clock.now, answers_object_key=key, rows_submitted=len(json.loads(raw)))
+        w.submissions[hotkey]["revealed_at"] = w.clock.now
         return "revealed"
+
+    async def reject_entry(tid, hotkey, reason, db):
+        w.submissions[hotkey].update(rejected_at=w.clock.now, rejected_reason=reason)
+
+    async def participants(tid, db):
+        return []
+
+    async def fake_download(key, path):
+        if any(h in key for h in w.unreadable):
+            raise OSError("bucket down")
+        with open(path, "wb") as f:
+            f.write(w.objects[key])
+        return path
+
+    async def fake_upload_file(tid, hotkey, stage, path):
+        w.calls.append(f"upload:{stage}:{hotkey}")
+        key = reveal.cleaned_object_key(tid, hotkey, stage)
+        with open(path, "rb") as f:
+            w.objects[key] = f.read()
+        return key
 
     async def fake_upload(tid, hotkey, stage, cleaned):
         w.calls.append(f"upload:{stage}:{hotkey}")
@@ -363,14 +394,15 @@ def world(monkeypatch):
                 code_review_commit=review.stage_commit(entry, row),
             )
 
-    async def fake_grade(stage, rows, question_extras):
-        """The stage grader, stubbed: a row is right when its completion says "correct"."""
+    async def fake_clean_and_grade(stage, raw_path, train_ids, pool_ids, question_extras, out_path):
+        """The real streamed clean and grade, with the stage grader stubbed: a row is right when it says "correct"."""
         w.calls.append(f"grade:{stage}")
 
         def grader(completions, extra_data=None):
             return [1.0 if "correct" in c else 0.0 for c in completions]
 
-        return grade.grade_rows(stage, rows, question_extras, grader=grader)
+        _, reports = prep_worker.clean_and_grade(raw_path, train_ids, pool_ids, stage, question_extras, out_path, grader=grader)
+        return reports.clean, reports.grade
 
     async def fake_source(config, stage):
         stage = stages.as_stage(stage).value
@@ -384,11 +416,6 @@ def world(monkeypatch):
             train_ids=ids,
             source_ref=f"side/datasets/{stage}/v1",
         )
-
-    async def fake_read(key):
-        if any(h in key for h in w.unreadable):
-            raise OSError("bucket down")
-        return w.objects[key]
 
     async def fake_embed(tid, hotkey, rows, pool_questions, db=None, stage=None):
         if not w.embed_available:
@@ -433,13 +460,16 @@ def world(monkeypatch):
         return f"sha-{repo[-8:]}", None
 
     monkeypatch.setattr(enrol, "enrol_side_tournament", fake_enrol)
-    monkeypatch.setattr(reveal, "reveal_stage_answers", fake_reveal)
+    monkeypatch.setattr(reveal, "reveal_entry_answers", fake_reveal)
     monkeypatch.setattr(reveal, "upload_stage_answers", fake_upload)
+    monkeypatch.setattr(reveal, "upload_stage_file", fake_upload_file)
+    monkeypatch.setattr(reveal, "download_to", fake_download)
+    monkeypatch.setattr(side_sql, "mark_side_submission_rejected", reject_entry)
+    monkeypatch.setattr(tournament_sql, "get_tournament_participants", participants)
     monkeypatch.setattr(review, "review_side_submissions", fake_review)
     monkeypatch.setattr(review, "review_side_stages", fake_review_stages)
-    monkeypatch.setattr(driver, "grade_answers", fake_grade)
+    monkeypatch.setattr(driver, "clean_and_grade_file", fake_clean_and_grade)
     monkeypatch.setattr(driver, "load_stage_source", fake_source)
-    monkeypatch.setattr(driver, "read_object", fake_read)
     monkeypatch.setattr(driver, "run_embedding_scan_job", fake_embed)
     monkeypatch.setattr(driver, "check_winner_model", fake_check)
     monkeypatch.setattr(rounds, "create_side_round_task", fake_create)
@@ -486,13 +516,13 @@ async def test_pending_tournament_is_activated_and_enrols_before_the_deadline(wo
     assert not any(c.startswith("reveal") for c in world.calls) and not world.pool
 
 
-async def test_every_stage_file_is_revealed_before_any_pool_is_drawn(world):
+async def test_every_entrants_repo_is_read_before_any_pool_is_drawn(world):
     world.add(A)
     world.add(B)
-    world.reveal_blocked = {(B, "code")}
+    world.reveal_blocked = {B}
     assert await step(world) == "reveal"
-    assert world.files[(A, "code")]["revealed_at"] and world.files[(B, "if")]["revealed_at"]
-    assert not world.files[(B, "code")]["revealed_at"]
+    assert world.files[(A, "code")]["revealed_at"] and world.submissions[A]["revealed_at"]
+    assert not world.files[(B, "if")]["revealed_at"] and not world.submissions[B]["revealed_at"]
     assert not world.pool and not any(c.startswith("source:") for c in world.calls)
     world.reveal_blocked = set()
     assert await step(world) == "pool"
@@ -507,15 +537,34 @@ async def test_every_stage_file_is_revealed_before_any_pool_is_drawn(world):
         assert {r["source_ref"] for r in world.pool if r["stage"] == stage} == {f"side/datasets/{stage}/v1"}
 
 
-async def test_an_unrevealed_stage_file_is_rejected_after_the_grace_and_its_entrant_plays_without_it(world):
+async def test_an_unreadable_repo_rejects_its_entrant_after_the_grace(world):
     world.add(A)
     world.add(B)
-    world.reveal_blocked = {(B, "if")}
+    world.reveal_blocked = {B}
+    assert await step(world) == "reveal"  # retried within the grace
     world.clock.now = DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=1)
     assert await step(world) == "pool"
-    assert world.files[(B, "if")]["rejected_at"] and "not revealed" in world.files[(B, "if")]["rejected_reason"]
-    assert not world.submissions[B]["rejected_at"]
+    assert world.submissions[B]["rejected_at"] and "could not be read" in world.submissions[B]["rejected_reason"]
     assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, BOSS}
+
+
+async def test_a_stage_rejected_at_the_reveal_is_played_without_answers(world):
+    world.add(A)
+    world.add(B)
+    world.stage_rejections = {(B, "if"): "answers/if/a.json is a Git LFS pointer"}
+    assert await step(world) == "pool"
+    assert world.files[(B, "if")]["rejected_at"] and not world.submissions[B]["rejected_at"]
+    assert await step(world) == "r1-created"
+    assert set(world.created(1)) == {A, B, BOSS}
+    task = world.task_of(1)
+    assert (task, A) in world.answers_urls and (task, B) not in world.answers_urls
+
+
+async def test_a_stage_without_files_in_the_repo_is_played_without_answers(world):
+    world.add(A)
+    world.add(B, stages_=("maths",))
+    assert await _to_round_one(world) == "r1-created"
     assert set(world.created(1)) == {A, B, BOSS}
     task = world.task_of(1)
     assert (task, A) in world.answers_urls and (task, B) not in world.answers_urls
@@ -641,16 +690,16 @@ async def test_clean_grades_every_kept_row_and_keeps_the_wrong_ones(world):
 async def test_a_grader_that_fails_leaves_the_file_uncleaned_and_retries(world, monkeypatch):
     world.add(A)
     assert await step(world) == "pool"
-    real = driver.grade_answers
+    real = driver.clean_and_grade_file
 
-    async def broken(stage, rows, question_extras):
+    async def broken(*args):
         raise grade.GraderUnavailable("math-verify missing")
 
-    monkeypatch.setattr(driver, "grade_answers", broken)
+    monkeypatch.setattr(driver, "clean_and_grade_file", broken)
     assert await step(world) == "prepare"
     assert not any(row["cleaned_at"] for row in world.files.values())
     assert not any(c.startswith("upload:") for c in world.calls)
-    monkeypatch.setattr(driver, "grade_answers", real)
+    monkeypatch.setattr(driver, "clean_and_grade_file", real)
     assert await step(world) == "r1-created"
 
 
@@ -713,9 +762,8 @@ async def test_a_stage_review_of_another_commit_does_not_pass_the_stage(world):
 async def test_a_rejected_stage_file_is_not_looked_at_by_the_roster(world):
     world.add(A)
     world.add(B)
-    world.reveal_blocked = {(B, "code")}
-    assert await step(world, DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=1)) == "pool"
-    world.clock.now = DEADLINE + timedelta(hours=driver.SIDE_REVEAL_GRACE_HOURS, minutes=2)
+    world.stage_rejections = {(B, "code"): "answers/code is over the cap"}
+    assert await step(world) == "pool"
     world.files[(B, "code")]["code_review"] = "needs_review"  # a stale status on a file that is out
     assert await step(world) == "r1-created"
     assert set(world.created(1)) == {A, B, BOSS}

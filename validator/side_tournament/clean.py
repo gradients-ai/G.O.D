@@ -6,7 +6,8 @@ import unicodedata
 from dataclasses import dataclass
 
 
-MAX_ANSWERS_BYTES = 500 * 1024 * 1024
+# MINER-FACING: at most this much answers data per stage, the stage's files together (WanderingWeights, 2027-01-01).
+MAX_ANSWERS_BYTES = 1024 * 1024 * 1024
 BASE64_BLOB_MIN_CHARS = 200
 HEX_BLOB_MIN_CHARS = 200
 

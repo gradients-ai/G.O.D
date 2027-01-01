@@ -1,0 +1,159 @@
+import json
+import os
+
+import pytest
+
+from validator.side_tournament import repo_answers
+from validator.side_tournament.repo_answers import StageRejected
+
+from .repo_fixtures import commit_all
+from .repo_fixtures import write_answers
+
+
+LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "a" * 64 + "\nsize 123\n"
+
+
+def _rows(prefix, n):
+    return [{"id": f"{prefix}{i}", "completion": f"answer {i}"} for i in range(n)]
+
+
+def test_a_stage_without_files_has_no_answers(tmp_path):
+    (tmp_path / "train.py").write_text("x")
+    (tmp_path / "answers" / "if").mkdir(parents=True)
+    (tmp_path / "answers" / "if" / "notes.txt").write_text("not json")
+    listing = repo_answers.list_answers(tmp_path)
+    assert listing.stages == {} and listing.rejected_reason is None
+
+
+def test_several_files_of_a_stage_are_concatenated_in_name_order(tmp_path):
+    write_answers(tmp_path, "maths", "b.json", _rows("b", 2))
+    write_answers(tmp_path, "maths", "a.json", _rows("a", 3))
+    write_answers(tmp_path, "maths", "sub/c.json", _rows("c", 1))  # not directly in answers/maths: ignored
+    listing = repo_answers.list_answers(tmp_path)
+    assert list(listing.stages) == ["maths"]
+    assert [rel for rel, _, _ in listing.stages["maths"].files] == ["answers/maths/a.json", "answers/maths/b.json"]
+    out = tmp_path / "out.json"
+    read = repo_answers.read_stage(listing.stages["maths"], str(out))
+    rows = json.loads(out.read_text())
+    assert read.rows == 5 and [r["id"] for r in rows] == ["a0", "a1", "a2", "b0", "b1"]
+    assert len(read.sha256) == 64 and read.bad_rows == 0
+
+
+def test_stages_are_listed_in_cascade_order(tmp_path):
+    for stage in ("code", "if", "maths"):
+        write_answers(tmp_path, stage, "x.json", _rows(stage, 1))
+    assert list(repo_answers.list_answers(tmp_path).stages) == ["if", "maths", "code"]
+
+
+def test_an_lfs_pointer_rejects_its_stage_with_a_clear_reason(tmp_path):
+    write_answers(tmp_path, "if", "a.json", _rows("a", 1))
+    write_answers(tmp_path, "if", "b.json", LFS_POINTER)
+    listing = repo_answers.list_answers(tmp_path)
+    with pytest.raises(StageRejected, match="answers/if/b.json is a Git LFS pointer"):
+        repo_answers.read_stage(listing.stages["if"])
+
+
+def test_a_symlink_out_of_the_repo_rejects_its_stage(tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(_rows("o", 1)))
+    repo = tmp_path / "repo"
+    (repo / "answers" / "code").mkdir(parents=True)
+    os.symlink(outside, repo / "answers" / "code" / "a.json")
+    listing = repo_answers.list_answers(repo)
+    assert "answers/code/a.json is a symlink out of the repository" == listing.stages["code"].rejected_reason
+    with pytest.raises(StageRejected, match="symlink out of the repository"):
+        repo_answers.read_stage(listing.stages["code"])
+
+
+def test_a_stage_directory_symlinked_out_of_the_repo_is_rejected(tmp_path):
+    outside = tmp_path / "elsewhere"
+    write_answers(outside, "if", "a.json", _rows("a", 1))
+    repo = tmp_path / "repo"
+    (repo / "answers").mkdir(parents=True)
+    os.symlink(outside / "answers" / "if", repo / "answers" / "if")
+    assert "answers/if is a symlink out of the repository" == repo_answers.list_answers(repo).stages["if"].rejected_reason
+
+
+def test_a_symlink_inside_the_repo_is_read(tmp_path):
+    write_answers(tmp_path, "if", "real.json.txt", _rows("a", 2))
+    os.symlink(tmp_path / "answers" / "if" / "real.json.txt", tmp_path / "answers" / "if" / "a.json")
+    assert repo_answers.read_stage(repo_answers.list_answers(tmp_path).stages["if"]).rows == 2
+
+
+def test_the_stage_cap_counts_the_files_together(tmp_path):
+    write_answers(tmp_path, "maths", "a.json", _rows("a", 3))
+    write_answers(tmp_path, "maths", "b.json", _rows("b", 3))
+    total = sum(p.stat().st_size for p in (tmp_path / "answers" / "maths").iterdir())
+    assert repo_answers.list_stage(tmp_path, "maths", max_bytes=total).rejected_reason is None
+    reason = repo_answers.list_stage(tmp_path, "maths", max_bytes=total - 1).rejected_reason
+    assert reason == f"answers/maths holds {total} bytes of answers, over the cap of {total - 1} bytes per stage"
+
+
+def test_the_entry_cap_counts_every_stage(tmp_path):
+    write_answers(tmp_path, "if", "a.json", _rows("a", 3))
+    write_answers(tmp_path, "code", "a.json", _rows("c", 3))
+    total = sum(p.stat().st_size for p in (tmp_path / "answers").rglob("*.json"))
+    assert repo_answers.list_answers(tmp_path, max_entry_bytes=total).rejected_reason is None
+    reason = repo_answers.list_answers(tmp_path, max_entry_bytes=total - 1).rejected_reason
+    assert reason.startswith(f"answers/ holds {total} bytes of answers in total, over the cap of {total - 1}")
+
+
+def test_the_caps_are_one_gib_per_stage_and_two_gib_per_entry():
+    assert repo_answers.clean.MAX_ANSWERS_BYTES == 1 << 30
+    assert repo_answers.MAX_ENTRY_ANSWERS_BYTES == 2 << 30
+
+
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        ("not json", "answers/if/a.json: answers file must be a JSON list"),
+        ('[{"id": "x", "completion": "y"}', "answers/if/a.json: answers file is not valid JSON"),
+        ('{"id": "x"}', "answers/if/a.json: answers file must be a JSON list"),
+        ('[{"id": 1}]', "no row has the form"),
+    ],
+)
+def test_a_file_that_is_not_an_answers_list_rejects_its_stage(tmp_path, content, reason):
+    write_answers(tmp_path, "if", "a.json", content)
+    with pytest.raises(StageRejected, match=reason):
+        repo_answers.read_stage(repo_answers.list_answers(tmp_path).stages["if"])
+
+
+def test_bad_rows_beside_good_ones_are_counted_and_kept_for_clean_to_drop(tmp_path):
+    write_answers(tmp_path, "if", "a.json", [*_rows("a", 2), {"id": 5}, "junk"])
+    read = repo_answers.read_stage(repo_answers.list_answers(tmp_path).stages["if"])
+    assert (read.rows, read.bad_rows) == (4, 2) and read.bad_examples[0].startswith("answers/if/a.json row 2:")
+
+
+def _local_fetch(monkeypatch, source):
+    monkeypatch.setattr(repo_answers, "build_authenticated_git_url", lambda url, token: str(source))
+    monkeypatch.setattr(repo_answers, "git_subprocess_env", lambda: {**os.environ, "GIT_ALLOW_PROTOCOL": "file"})
+
+
+def test_fetch_checks_out_the_commit_and_leaves_lfs_files_as_pointers(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    write_answers(source, "if", "a.json", LFS_POINTER)
+    (source / ".gitattributes").write_text("*.json filter=lfs diff=lfs merge=lfs -text\n")
+    commit = commit_all(source)
+    write_answers(source, "if", "later.json", _rows("l", 1))
+    commit_all(source)  # a commit after the entered one is not read
+    # A validator host with Git LFS installed: its filter would fail (or download) without the overrides.
+    config = tmp_path / "gitconfig"
+    config.write_text('[filter "lfs"]\n\tprocess = false\n\trequired = true\n\tsmudge = false\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    _local_fetch(monkeypatch, source)
+    dest = tmp_path / "checkout"
+    repo_answers.fetch_repo_at_commit("https://github.com/o/r", commit, None, str(dest))
+    assert sorted(p.name for p in (dest / "answers" / "if").iterdir()) == ["a.json"]
+    with pytest.raises(StageRejected, match="Git LFS pointer"):
+        repo_answers.read_stage(repo_answers.list_answers(dest).stages["if"])
+
+
+def test_fetch_of_a_missing_commit_is_a_fetch_error(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    write_answers(source, "if", "a.json", _rows("a", 1))
+    commit_all(source)
+    _local_fetch(monkeypatch, source)
+    with pytest.raises(repo_answers.RepoFetchError):
+        repo_answers.fetch_repo_at_commit("https://github.com/o/r", "f" * 40, None, str(tmp_path / "d"))
+    with pytest.raises(repo_answers.RepoFetchError):
+        repo_answers.fetch_repo_at_commit("https://example.com/o/r", "f" * 40, None, str(tmp_path / "d2"))

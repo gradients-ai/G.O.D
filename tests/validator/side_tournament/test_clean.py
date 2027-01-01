@@ -13,7 +13,7 @@ def test_parse_cap_and_schema():
         clean.parse_answers(b'{"id": 1}')
     with pytest.raises(clean.AnswersFormatError):
         clean.parse_answers(b"not json")
-    assert clean.MAX_ANSWERS_BYTES == 500 * 1024 * 1024
+    assert clean.MAX_ANSWERS_BYTES == 1024 * 1024 * 1024
     assert clean.parse_answers(json.dumps([]).encode(), max_bytes=2) == []
 
 

@@ -71,6 +71,9 @@ WOODPECKER_CONFIG_PATHS = (".woodpecker.yml", ".woodpecker.yaml", ".woodpecker")
 # CI config never copied into the snapshot repo: it would run submission code in our org (GitHub Actions), and
 # pushing it needs a token with the GitHub `workflow` permission.
 SNAPSHOT_EXCLUDED_PATHS = (*WOODPECKER_CONFIG_PATHS, ".github/workflows")
+# A Cascade entry's raw answers files (validator/side_tournament/repo_answers.py) never reach the image: the job gets only
+# its stage's cleaned file, at ANSWERS_PATH.
+CASCADE_SNAPSHOT_EXCLUDED_PATHS = ("answers",)
 
 DOCKERFILE_PATHS: dict[TrainerImageVariant, tuple[str, ...]] = {
     TrainerImageVariant.TEXT: TEXT_DOCKERFILE_PATHS,
@@ -199,10 +202,16 @@ def _git(args: list[str], cwd: str, *secrets: str | None) -> str:
 
 
 def snapshot_submission(
-    repo: str, commit: str | None, github_token: str | None, branch: str, settings: ImageBuildSettings
+    repo: str,
+    commit: str | None,
+    github_token: str | None,
+    branch: str,
+    settings: ImageBuildSettings,
+    excluded: tuple[str, ...] = (),
 ) -> dict[TrainerImageVariant, str | None]:
     """Copy the tree at `commit` (the default branch when None) to `branch` of the snapshot repo, as a single commit
-    without history. Returns the first Dockerfile found for each variant (None: the repository has none)."""
+    without history, without SNAPSHOT_EXCLUDED_PATHS and `excluded`. Returns the first Dockerfile found for each variant
+    (None: the repository has none)."""
     try:
         repo = validate_github_repo_url(repo)
         if commit is not None:
@@ -221,7 +230,7 @@ def snapshot_submission(
         # Drop any CI config (Woodpecker, GitHub Actions): the snapshot repo runs only our recipe, never one from a
         # submission.
         _git(["read-tree", "FETCH_HEAD"], work)
-        _git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *SNAPSHOT_EXCLUDED_PATHS], work)
+        _git(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", *SNAPSHOT_EXCLUDED_PATHS, *excluded], work)
         tree = _git(["write-tree"], work).strip()
         files = set(_git(["ls-tree", "-r", "--name-only", tree], work).splitlines())
         identity = ["-c", "user.name=god-validator", "-c", "user.email=validator@localhost"]
@@ -321,13 +330,24 @@ async def add_tournament_images(tournament_id: str, tournament_type: TournamentT
     await images_sql.add_pending_images(wanted, config.psql_db)
 
 
+async def _scope_excluded_paths(scope: str, config: Config) -> tuple[str, ...]:
+    """The paths left out of a snapshot beyond SNAPSHOT_EXCLUDED_PATHS: a Cascade tournament's raw answers files."""
+    if scope == UNTRACKED_SCOPE:
+        return ()
+    tournament = await tournament_sql.get_tournament(scope, config.psql_db)
+    if tournament is not None and tournament.tournament_type == TournamentType.CASCADE:
+        return CASCADE_SNAPSHOT_EXCLUDED_PATHS
+    return ()
+
+
 async def _start_source(rows: list[TournamentImage], settings: ImageBuildSettings, config: Config) -> None:
     """Snapshot one source and start the build of each of its pending variants."""
     first = rows[0]
     branch = snapshot_branch(first.scope, first.source)
     try:
+        excluded = await _scope_excluded_paths(first.scope, config)
         dockerfiles = await asyncio.to_thread(
-            snapshot_submission, first.repo, first.commit_hash, first.github_token, branch, settings
+            snapshot_submission, first.repo, first.commit_hash, first.github_token, branch, settings, excluded
         )
     except Exception as e:
         error = f"snapshot failed: {e}"

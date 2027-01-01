@@ -83,6 +83,7 @@ from validator.side_tournament import extensions
 from validator.side_tournament import gates
 from validator.side_tournament import grade
 from validator.side_tournament import pool
+from validator.side_tournament import prep_worker
 from validator.side_tournament import reveal
 from validator.side_tournament import review
 from validator.side_tournament import rounds
@@ -300,14 +301,6 @@ async def load_extension_records(
     return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
 
-async def read_object(object_key: str) -> bytes:
-    with tempfile.TemporaryDirectory() as scratch:
-        path = os.path.join(scratch, "object")
-        await async_minio_client.download_file(service_cst.BUCKET_NAME, object_key, path)
-        with open(path, "rb") as f:
-            return f.read()
-
-
 async def run_embedding_scan_job(
     tournament_id: str,
     hotkey: str,
@@ -331,10 +324,16 @@ async def run_embedding_scan_job(
         raise EmbeddingScanUnavailable(f"{stage or 'answers'}: {e}") from e
 
 
-async def grade_answers(stage: str, rows: list[dict], question_extras) -> grade.GradeReport:
-    """Grade a stage file's cleaned rows in place with the stage's grader (grade.grade_rows), off the event loop: the code
-    grader runs every row's tests. Raises when the grader is unavailable or fails: the file stays uncleaned (retried)."""
-    return await asyncio.to_thread(grade.grade_rows, stage, rows, question_extras)
+async def clean_and_grade_file(
+    stage: str, raw_path: str, train_ids: set[str], pool_ids: set[str], question_extras, out_path: str
+) -> tuple[clean.CleanReport, grade.GradeReport]:
+    """Clean a stage file against its train and pool ids and grade every kept row with the stage's grader (grade, don't
+    drop), streamed and off the event loop (prep_worker.clean_and_grade): the code grader runs every row's tests. Raises
+    when the grader is unavailable or fails, or the file is not an answers file: the file stays uncleaned (retried)."""
+    _, reports = await asyncio.to_thread(
+        prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path
+    )
+    return reports.clean, reports.grade
 
 
 async def check_winner_model(repo: str) -> tuple[str | None, str | None]:
@@ -465,23 +464,30 @@ async def _stage_files(run: _Run, entries: dict[str, dict], stage: str | None = 
 
 
 async def _reveal_stage(run: _Run, deadline: datetime, now: datetime) -> bool:
-    """Reveal every stage file left; reject a stage file still unrevealed after the grace. True when none is pending."""
+    """Read every live entrant's answers files from its repo at its commit (reveal.reveal_entry_answers), once per
+    entrant. An entrant whose repo still cannot be read SIDE_REVEAL_GRACE_HOURS after the deadline is rejected (its code
+    cannot be trained either). True when none is pending."""
     tid = run.tournament_id
-    entries = await _entries(run)
-    pending = [r for r in await _stage_files(run, entries) if not r.get("revealed_at") and _open(r)]
-    for row in pending:
-        with LogContext(node_hotkey=row["hotkey"]):
-            try:
-                await reveal.reveal_stage_answers(tid, row, run.db)
-            except Exception as e:  # noqa: BLE001 - one file never blocks the others; retried next cycle
-                logger.warning(f"Side reveal of the {row['stage']} file of {row['hotkey']} in {tid} failed: {e}")
+
+    def unread(entries: dict[str, dict]) -> list[dict]:
+        return [s for s in entries.values() if not s.get("revealed_at")]
+
+    pending = unread(await _entries(run))
     if not pending:
         return True
-    pending = [r for r in await _stage_files(run, entries) if not r.get("revealed_at") and _open(r)]
+    tokens = {p.hotkey: p.github_token for p in await tournament_sql.get_tournament_participants(tid, run.db)}
+    for submission in pending:
+        with LogContext(node_hotkey=submission["hotkey"]):
+            try:
+                await reveal.reveal_entry_answers(tid, submission, tokens.get(submission["hotkey"]), run.db)
+            except Exception as e:  # noqa: BLE001 - one entrant never blocks the others; retried next cycle
+                logger.warning(f"Side reveal of the answers of {submission['hotkey']} in {tid} failed: {e}")
+    pending = unread(await _entries(run))
     if pending and now >= deadline + timedelta(hours=SIDE_REVEAL_GRACE_HOURS):
-        for row in pending:
-            logger.warning(f"Rejecting the {row['stage']} file of {row['hotkey']} in {tid}: not revealed in time")
-            await side_sql.mark_side_answers_rejected(tid, row["hotkey"], row["stage"], "answers not revealed in time", run.db)
+        for submission in pending:
+            reason = "the training repo could not be read at its commit in time"
+            logger.warning(f"Rejecting {submission['hotkey']} in {tid}: {reason}")
+            await side_sql.mark_side_submission_rejected(tid, submission["hotkey"], reason, run.db)
         return True
     return not pending
 
@@ -517,13 +523,17 @@ async def _draw_pools(run: _Run) -> str | None:
 
 
 async def _clean_one(run: _Run, row: dict) -> None:
+    """Clean and grade one stage file, streamed (prep_worker.clean_and_grade): the raw file is read a row at a time and
+    the cleaned file written piece by piece, so memory never holds the file."""
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
     source = await run.source(stage)
-    answers = clean.parse_answers(await read_object(row["answers_object_key"]))
-    cleaned, report = clean.clean_answers(answers, source.train_ids, run.pool_ids(stage))
-    del answers
-    graded = await grade_answers(stage, cleaned, await run.question_extras(stage))  # wrong rows stay, scored
-    await reveal.upload_stage_answers(tid, hotkey, stage, cleaned)
+    with tempfile.TemporaryDirectory(prefix="side-clean-") as scratch:
+        raw_path = await reveal.download_to(row["answers_object_key"], os.path.join(scratch, "raw.json"))
+        out_path = os.path.join(scratch, "cleaned.json")
+        report, graded = await clean_and_grade_file(
+            stage, raw_path, source.train_ids, run.pool_ids(stage), await run.question_extras(stage), out_path
+        )
+        await reveal.upload_stage_file(tid, hotkey, stage, out_path)
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
     await side_sql.mark_side_answers_cleaned(
         tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db,
@@ -537,7 +547,7 @@ async def _clean_one(run: _Run, row: dict) -> None:
 
 async def _scan_one(run: _Run, row: dict) -> None:
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
-    rows = clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey, stage)))
+    rows = await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
     keyed = scan.keyed_rows(rows)  # one key per row: several rows of one question id are judged one by one
     report = scan.scan_ngram(keyed, await run.index(stage), hotkey)
     dropped = set(report.dropped_ngram_ids)
@@ -600,7 +610,7 @@ async def _copy_checks(run: _Run, entries: dict[str, dict]) -> bool:
             continue  # nothing to compare, or already run: the question set is not loaded for it
 
         async def load_answers(hotkey: str, stage: str = stage) -> list[dict]:
-            return clean.parse_answers(await read_object(reveal.cleaned_object_key(tid, hotkey, stage)))
+            return await reveal.read_rows(reveal.cleaned_object_key(tid, hotkey, stage))
 
         try:
             await copy_stage.run_stage_copy_check(
