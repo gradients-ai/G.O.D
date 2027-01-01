@@ -171,3 +171,121 @@ class TestTheLoader:
 
 def _args(item):
     return {"instruction_ids": item.data["instruction_ids"], "kwargs_list": item.data["kwargs"]}
+
+
+MORE_CASES: dict[str, tuple[dict, str, str]] = {
+    "ratio:overlap": ({"reference_text": "the cat sat on the mat", "percentage": 100}, "the cat sat on", "a dog ran off"),
+    "ratio:sentence_words": ({}, "Red cat. Big dog. Old rat.", "Red cat. Red dog. Old rat."),
+    "count:person_names": ({"N": 2}, "Emma met Liam.", "Emma met a friend."),
+    "count:words_japanese": ({"N": 2}, "hello 日本 world 語", "hello world again there"),
+    "words:vowel": ({}, "a cat ran", "a cat ran to me in it"),
+    "words:consonants": ({}, "stark black crypt", "a cat"),
+    "words:odd_even_syllables": ({}, "cat apple dog", "cat dog"),
+    "words:paragraph_last_first": ({}, "tea is tea\nsun by sun", "tea is good"),
+    "sentence:alliteration_increment": ({}, "The cat. Big bad bear.", "Big bad bear. The cat."),
+    "format:quotes": ({}, '"a \'b "c" b\' a"', '"a"'),
+    "format:newline": ({}, "one\ntwo\nthree", "one two\nthree"),
+    "format:emoji": ({}, "I am happy 😀. You too 🙂.", "I am happy. You too 🙂."),
+    "format:title_case": ({}, "The Big Cat", "the big cat"),
+    "format:quote_unquote": ({}, 'He said "hi" to me', 'He said "hi"'),
+    "format:sub-bullets": ({}, "* one - a\n* two - b", "* one\n* two"),
+    "custom:word_reverse": ({}, "eagle bald the", "bald eagle"),
+    "custom:european_capitals_sort": (
+        {},
+        "Reykjavik, Helsinki, Oslo, Tallinn, Stockholm, Riga, Moscow, Copenhagen, Vilnius, Minsk, Dublin, Berlin, Amsterdam, "
+        "Warsaw, London, Brussels, Kyiv, Prague, Luxembourg, Paris, Vienna, Bratislava, Budapest, Vaduz, Chisinau, Bern, "
+        "Ljubljana, Zagreb",
+        "Paris, London",
+    ),
+}
+
+# Word-based and sentence-based checks with the kwargs they need: no text without a letter or digit passes any of them.
+WORD_IDS = {
+    "words:last_first": {},
+    "words:no_consecutive": {},
+    "words:prime_lengths": {},
+    "words:repeats": {"small_n": 1},
+    "words:odd_even_syllables": {},
+    "words:paragraph_last_first": {},
+    "words:vowel": {},
+    "words:alphabet": {},
+    "count:unique_word_count": {"N": 1},
+    "count:word_count_range": {"min_words": 0, "max_words": 5},
+    "count:words_japanese": {"N": 1},
+    "format:newline": {},
+    "format:title_case": {},
+    "ratio:sentence_type": {},
+    "ratio:sentence_balance": {},
+    "ratio:sentence_words": {},
+    "sentence:alliteration_increment": {},
+    "sentence:increment": {"small_n": 0},
+}
+WORDLESS = ["!" * 5000, "!!! ??? ...", ". ? !", "!\n?\n.", "…… —— ！！", "___ ___", "🙂 🙂 🙂"]
+
+# The kwargs every check might read, for the timing runs.
+ANY_KWARGS = {
+    "min_words": 1, "max_words": 5, "N": 1, "percentage": 50, "small_n": 1, "reference_text": "a b c", "options": "yes/no",
+    "word": "a", "sep": "-", "keyword": "a", "n": 1, "m": 1, "prompt_to_repeat": "a b c", "n_start": 0, "n_end": 1,
+    **{f"keyword{i}": "a" for i in range(1, 6)},
+}  # fmt: skip
+
+
+class TestMoreChecksAndAdversarialInput:
+    @pytest.mark.parametrize("constraint_id", sorted(MORE_CASES))
+    def test_more_checks_on_a_passing_and_a_failing_response(self, constraint_id):
+        kwargs, good, bad = MORE_CASES[constraint_id]
+        assert ifbench_constraints_hold(good, [constraint_id], [kwargs]) is True
+        assert ifbench_constraints_hold(bad, [constraint_id], [kwargs]) is False
+
+    @pytest.mark.parametrize("constraint_id", sorted(WORD_IDS))
+    @pytest.mark.parametrize("text", WORDLESS, ids=range(len(WORDLESS)))
+    def test_wordless_text_never_passes_a_word_or_sentence_check(self, constraint_id, text):
+        assert ifbench_constraints_hold(text, [constraint_id], [WORD_IDS[constraint_id]]) is False
+
+    def test_a_punctuation_only_sentence_fails_the_sentence_checks(self):
+        assert ifbench_constraints_hold("One. Two? Three!", ["ratio:sentence_balance"], [{}]) is True
+        assert ifbench_constraints_hold("One. ? !", ["ratio:sentence_balance"], [{}]) is False
+        assert ifbench_constraints_hold("I like tea. Tea is good.", ["words:last_first"], [{}]) is True
+        assert ifbench_constraints_hold("I like tea. !!! Tea is good.", ["words:last_first"], [{}]) is False
+
+    def test_the_splitter_keeps_its_rules(self):
+        split = ifbench_reward([], _checks=True)["ratio:sentence_balance"]
+        assert split[0]("Dr. Who? Mr. X! Yes.", {}) is True  # abbreviations do not end a sentence
+        assert ifbench_constraints_hold('He said "Go!" Then. Why?', ["sentence:keyword"], [{"word": "then", "N": 2}]) is True
+        assert ifbench_constraints_hold("Wow!!!x. Why? Go!", ["ratio:sentence_balance"], [{}]) is True  # no space: no break
+
+    def test_a_huge_answer_scores_zero_unchecked(self):
+        assert ifbench_constraints_hold("a" * 1_000_001, ["format:no_whitespace"], [{}]) is False
+        assert ifbench_constraints_hold("a" * 1_000, ["format:no_whitespace"], [{}]) is True
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "!" * 20_000,
+            "." * 20_000 + " x",
+            "a. " * 50_000,  # initials: every break is skipped
+            "Question 1\n" + "\n" * 150_000 + "x",
+            "ProductID,Category,Brand,Price,Stock\n" + '"' + "!" * 150_000,
+            ("The quick brown fox jumps over the lazy dog. Is it? Yes! " * 2_500),  # about 32k tokens
+            "(" * 150_000 + ")" * 150_000,
+        ],
+        ids=["bangs", "dots", "initials", "newlines", "csv-field", "prose-32k-tokens", "parens"],
+    )
+    def test_every_check_is_fast_on_long_adversarial_input(self, text):
+        import time
+
+        checks = ifbench_reward([], _checks=True)
+        started = time.monotonic()
+        for check, _ in checks.values():
+            try:
+                check(text, ANY_KWARGS)
+            except Exception:
+                pass
+        assert time.monotonic() - started < 10.0
+
+    def test_twenty_thousand_bangs_through_the_reward_is_fast_and_fails(self):
+        import time
+
+        started = time.monotonic()
+        assert ifbench_reward(["!" * 20_000], extra_data=[row(["words:last_first"])]) == [0.0]
+        assert time.monotonic() - started < 1.0

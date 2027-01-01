@@ -23,6 +23,11 @@ IFBench's new ones), so none of those checks is reused.
 The answer is the text after the completion's last </think>, stripped. A completion that opens <think> and never closes
 it (reasoning cut off) scores 0.0; one without any think tag is graded on its whole text. 1.0 only when every constraint
 of the row holds. Scoring never raises: a malformed row or an unknown constraint id scores 0.0.
+
+Two further changes, because the answer is untrusted model output: every check runs in time linear (or n log n) in the
+answer, and an answer over 1,000,000 characters scores 0.0 unchecked; and text with no word (no letter or digit) fails every
+check about words, and a sentence with no word fails every check about sentences, where IFBench would let "!!!!" pass
+vacuously (words:last_first, words:no_consecutive, words:prime_lengths, ratio:sentence_type and others).
 """
 
 import inspect
@@ -47,7 +52,11 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
     import string
     import unicodedata
 
-    version = "1/ifbench-36e538d6"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    version = "2/ifbench-36e538d6"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+
+    # Every check is linear (or n log n) in the answer; this bound caps the work on one answer. 32,768 generated tokens
+    # are far below it; a longer answer scores 0.0 without being checked.
+    max_answer_chars = 1_000_000
 
     punctuation = string.punctuation
     strip_chars = punctuation + " "
@@ -59,14 +68,25 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
 
     def sentences(text):
         # Punkt stand-in: break after .!? (and closing quotes or brackets) before whitespace, not after an abbreviation.
+        # One pass: a run of terminators is matched once (never rescanned from inside), and the word before it is found
+        # by scanning back from the run, so the cost is linear in the text.
         out, start = [], 0
-        for found in re.finditer(r"[.!?]+[\"'”’)\]]*(?=\s)", text):
-            before = text[start : found.start()].split()
-            last = before[-1].lower().rstrip(".") if before else ""
-            if found.group().startswith(".") and (last in abbreviations or (len(last) == 1 and last.isalpha())):
+        for found in re.finditer(r"[.!?]+[\"'”’)\]]*", text):
+            end = found.end()
+            if end >= len(text) or not text[end].isspace():
                 continue
-            out.append(text[start : found.end()])
-            start = found.end()
+            if found.group().startswith("."):
+                stop = found.start()
+                while stop > start and text[stop - 1].isspace():
+                    stop -= 1
+                begin = stop
+                while begin > start and not text[begin - 1].isspace():
+                    begin -= 1
+                last = text[begin:stop].lower().rstrip(".")
+                if last in abbreviations or (len(last) == 1 and last.isalpha()):
+                    continue
+            out.append(text[start:end])
+            start = end
         out.append(text[start:])
         return [piece.strip() for piece in out if piece.strip()]
 
@@ -437,7 +457,9 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
     def mcq_count_length(value, kw):
         if value[value.find("Question") :] != value:
             return False
-        questions = re.split(r"\n*(?:Question \d+[\.|\):;]?\s*)", value)
+        # IFBench splits on r"\n*(?:Question ...)"; the leading newlines go in the strip below (a run of newlines would
+        # otherwise be rescanned from every position).
+        questions = re.split(r"Question \d+[\.|\):;]?\s*", value)
         if questions and questions[0] == "":
             questions = questions[1:]
         questions = [q.strip() for q in questions if q.strip()]
@@ -495,6 +517,15 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
         data = list(csv.reader(io.StringIO(value)))
         return len(data) == 8 and data[0] == ["ID", "Country", "City", "Year", "Count"] and all(len(r) == 5 for r in data[1:])
 
+    def quoted_special(field):
+        # re.match(r'".*[^\d\w\s].*"', field) in one pass (that regex backtracks quadratically on a long field): on the
+        # field's first line (. stops at a line break), an opening quote, a symbol, and a quote after that symbol.
+        line = field.split("\n", 1)[0]
+        if not line.startswith('"'):
+            return False
+        symbol = re.search(r"[^\w\s]", line[1:])
+        return symbol is not None and '"' in line[symbol.end() + 1 :]
+
     def csv_special_character(value, kw):
         header = value.split("\n")[0].strip()
         pattern = (
@@ -509,7 +540,7 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
         for row in data[1:]:
             if len(row) != 5:
                 return False
-            if any(re.match(r'".*[^\d\w\s].*"', field) for field in row):
+            if any(quoted_special(field) for field in row):
                 return True
         return False
 
@@ -656,6 +687,51 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
         "format:no_whitespace": (no_whitespace, ()),
     }
 
+    # Text without a word must not pass a check about words or sentences: "!!!!" has no sentence of declaratives to
+    # balance, no word that breaks a first-letter rule and no word of non-prime length, and would pass those vacuously.
+    # A word is a letter or a digit. Word checks need one in the answer; sentence checks need one in every sentence.
+    word_checks = {
+        "count:word_count_range",
+        "count:unique_word_count",
+        "count:conjunctions",
+        "count:person_names",
+        "count:pronouns",
+        "count:words_japanese",
+        "ratio:stop_words",
+        "ratio:overlap",
+        "format:newline",
+        "format:title_case",
+    } | {name for name in checks if name.startswith("words:")}
+    sentence_checks = {
+        "ratio:sentence_type",
+        "ratio:sentence_balance",
+        "ratio:sentence_words",
+        "sentence:alliteration_increment",
+        "sentence:increment",
+        "sentence:keyword",
+        "words:last_first",
+        "words:keywords_specific_position",
+        "custom:sentence_alphabet",
+    }
+
+    def has_word(text):
+        return re.search(r"[^\W_]", text) is not None
+
+    def needing_words(check, per_sentence):
+        def guarded(value, kw):
+            if not has_word(value) or (per_sentence and not all(has_word(s) for s in sentences(value))):
+                return False
+            return check(value, kw)
+
+        return guarded
+
+    checks = {
+        name: (needing_words(check, name in sentence_checks), needed)
+        if name in word_checks | sentence_checks
+        else (check, needed)
+        for name, (check, needed) in checks.items()
+    }
+
     if _list_constraints:
         return sorted(checks)
     if _checks:
@@ -719,6 +795,9 @@ def ifbench_reward(completions, extra_data=None, _validate=False, _list_constrai
                 scores.append(0.0)
                 continue
             answer = answer.strip()
+            if len(answer) > max_answer_chars:
+                scores.append(0.0)
+                continue
             scores.append(1.0 if all(checks[i][0](answer, k) for i, k in zip(ids, kwargs_list)) else 0.0)
         except Exception:
             scores.append(0.0)
