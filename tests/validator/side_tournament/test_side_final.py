@@ -118,6 +118,8 @@ class World:
         self.ledgers: list[tuple] = []
         self.round_results: list[dict] = []
         self.pool_stages: list = []
+        self.running_shards: list[dict] = []  # side_eval_shards rows still running
+        self.live_pods: list = []  # live Cascade pods on Lium
 
     def install(self, monkeypatch):
         db = SimpleNamespace()
@@ -251,7 +253,17 @@ class World:
                 allowances={name: 0.02 for name in names},
             )
 
+        async def running_shards(tid, _):
+            return list(world.running_shards)
+
+        async def live_pods(environ=None, client=None):
+            return list(world.live_pods)
+
+        from validator.side_tournament import lium
+
         side = final.side_sql
+        monkeypatch.setattr(side, "get_running_side_eval_shards", running_shards)
+        monkeypatch.setattr(lium, "live_cascade_pods", live_pods)
         monkeypatch.setattr(side, "get_side_final_verdict", get_verdict)
         monkeypatch.setattr(side, "get_previous_side_champion", previous_champion)
         monkeypatch.setattr(side, "get_side_evals", get_evals)
@@ -811,6 +823,30 @@ async def test_an_operator_cannot_conclude_without_an_evaluated_finalist_or_over
     with pytest.raises(final.FinalOperatorError, match="crown_hold"):
         await final.conclude_final_by_operator(TID, [A, B], config)
     assert world.verdict is None
+
+
+async def test_an_operator_can_neither_conclude_nor_fail_while_a_benchmark_run_is_live(monkeypatch):
+    """A benchmark is never stopped before it is done: a running Runpod shard or a live Lium pod refuses both commands."""
+    from validator.side_tournament import lium
+
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A]}
+    world.candidates = {A: {"hotkey": A, "repo": "r", "gates_passed": None, "gates": None}}
+    world.running_shards = [{"round_number": 4, "hotkey": A, "shard": 0, "deployment_id": "runpod:abc"}]
+    with pytest.raises(final.FinalOperatorError, match="live.*Runpod shard eval: round 4"):
+        await final.conclude_final_by_operator(TID, [A, B], config)
+    world.running_shards = []
+    world.live_pods = [lium.Pod(id="pod1", pod_name="cascade-crown-abc", status="RUNNING")]
+    with pytest.raises(final.FinalOperatorError, match="Lium pod pod1"):
+        await final.fail_final_by_operator(TID, "stuck", config)
+    assert (await final.final_state(TID, [A, B], config.psql_db))["live_benchmark_runs"] == [
+        "Lium pod pod1 (cascade-crown-abc, RUNNING)"
+    ]
+    assert world.verdict is None
+    world.live_pods = []  # the run finished (its node deleted): the operator may act
+    await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict is not None
 
 
 @pytest.mark.parametrize("previous", [PREVIOUS, None], ids=["week-2", "week-1"])

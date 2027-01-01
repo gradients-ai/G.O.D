@@ -35,6 +35,8 @@ class FakeBox:
         self.calls: list[tuple[str, str, dict | None]] = []
         self.jobs: dict[str, dict] = {}
         self.drop_waits = 0
+        self.running_waits = 0  # waits that answer "running" before the job exits
+        self.dead = False  # the job's process is gone without an exit code
         self.healthy = True
 
     def kinds(self) -> list[str]:
@@ -58,8 +60,12 @@ class FakeBox:
             if self.drop_waits:
                 self.drop_waits -= 1
                 raise ConnectionError("ssh dropped")
-            job = re.search(r"jobs/(\S+)\.exit", command).group(1)
-            return ok(f"TB2BOX wait\tjob={job}\texit=0\n")
+            if self.running_waits:
+                self.running_waits -= 1
+                return ok("TB2BOX wait\tstate=running\n")
+            if self.dead:
+                return ok("TB2BOX wait\tstate=dead\n")
+            return ok("TB2BOX wait\tstate=exited\texit=0\n")
         if kind == "health":
             return ok("TB2BOX health\tok=1\n") if self.healthy else tb2_box.BoxResult(1, "")
         if kind in ("discard", "stop"):
@@ -82,6 +88,7 @@ class CollectingBox(FakeBox):
 
 
 def _runner(box, **kwargs):
+    kwargs.setdefault("wait", {"reconnect_s": 0.0})
     return tb2_box.TB2BoxRunner(box, suite_url="https://bucket/presigned?sig=secret", hf_token="hf_secret", **kwargs)
 
 
@@ -105,6 +112,7 @@ def test_the_box_scripts_are_valid_bash_and_carry_the_c67_pins():
     serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig())
     launch = tb2_box.launch_script("tb2-j-r0", ["fix-git", "regex-log"], 9, 900, 8000)
     scripts = [tb2_box.setup_script(), serve, launch, tb2_box.wait_script("j", 60), tb2_box.collect_script("j")]
+    assert "timeout" not in tb2_box.wait_script("j", 60)  # a wait never ends a job: it reports its state
     scripts += [tb2_box.health_script(8000), tb2_box.discard_script(["a", "b"]), tb2_box.stop_script(8000)]
     for script in scripts:
         assert subprocess.run(["bash", "-n", "-c", script], capture_output=True).returncode == 0
@@ -174,6 +182,62 @@ async def test_a_dropped_wait_is_repeated_without_relaunching_the_job():
     evaluation = await _runner(box).evaluate("org/m", "rev1", ["a"], 1)
     assert evaluation.runs == [[1.0]]
     assert box.kinds().count("wait") == 3 and all(job["launches"] == 1 for job in box.jobs.values())
+
+
+async def test_a_long_job_is_waited_for_until_it_exits_with_no_time_limit():
+    box = CollectingBox()
+    box.running_waits = 50  # far past any cap the job could have had
+    evaluation = await _runner(box).evaluate("org/m", "rev1", ["a"], 1)
+    assert evaluation.runs == [[1.0]]
+    assert box.kinds().count("wait") == 51 and all(job["launches"] == 1 for job in box.jobs.values())
+
+
+async def test_a_job_whose_process_died_without_an_exit_code_is_dead():
+    box = CollectingBox()
+    box.dead = True
+    with pytest.raises(tb2_box.BoxJobDead, match="died on the box"):
+        await _runner(box).evaluate("org/m", "rev1", ["a"], 1)
+
+
+async def test_a_box_unreachable_for_the_liveness_window_is_dead_but_a_short_drop_is_not():
+    now = [0.0]
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    wait = {"reconnect_s": 60.0, "unreachable_s": 1800.0, "clock": lambda: now[0], "sleep": sleep}
+    box = CollectingBox()
+    box.drop_waits = 10  # 10 minutes unreachable: still alive
+    assert (await _runner(box, wait=wait).evaluate("org/m", "rev1", ["a"], 1)).runs == [[1.0]]
+    box = CollectingBox()
+    box.drop_waits = 100  # 30 minutes in a row: dead
+    with pytest.raises(tb2_box.BoxJobDead, match="unreachable"):
+        await _runner(box, wait=wait).evaluate("org/m", "rev1", ["a"], 1)
+
+
+def test_the_background_wait_reports_running_dead_and_exited(tmp_path):
+    exit_file, pid_file = tmp_path / "j.exit", tmp_path / "j.pid"
+
+    def state():
+        script = tb2_box.background_wait_script(str(exit_file), str(pid_file), 0)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.strip()
+
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        pid_file.write_text(str(sleeper.pid))
+        assert state() == "TB2BOX wait\tstate=running"
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert state() == "TB2BOX wait\tstate=dead"
+    exit_file.write_text("0")
+    assert state() == "TB2BOX wait\tstate=exited\texit=0"
+
+
+def test_serving_the_model_already_served_leaves_the_server_running():
+    serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig())
+    keep = serve.index('tb2-vllm.model 2>/dev/null)" = org/m@abc123')
+    assert keep < serve.index("kill $(cat /root/tb2-vllm.pid)") and "echo org/m@abc123 > /root/tb2-vllm.model" in serve
 
 
 async def test_job_names_are_deterministic_so_a_restart_collects_the_same_jobs():

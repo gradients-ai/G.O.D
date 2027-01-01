@@ -41,6 +41,11 @@ reasoning parsers, 128k context, all GPUs data parallel), reached by the task co
   (`TB2_TASKS_PER_GPU` trials per GPU in total, agent cap `TB2_AGENT_TIMEOUT_S` patched into the printed config and
   checked), rerun infra failures once, check the server is still alive, and return per run and task 1.0 / 0.0 / None.
   Jobs are started with nohup and have deterministic names: a dropped connection or a restarted runner collects them.
+  There is no time limit on a job: it is waited for (`wait_for_background`) until its process exits, and counts as dead
+  only when its process is gone without an exit code or the box is unreachable for `BOX_UNREACHABLE_S` (30 min) in a
+  row. The agent cap per trial and the served context are the benchmark's rules; `SETUP_TIMEOUT_S` and
+  `SERVE_TIMEOUT_S` only bound getting the box ready. Serving the model already served (a re-attached runner) leaves the
+  server running.
 - Scoring: pass is reward 1 (recomputed from the trials, not Harbor's mean); a trial whose model never ran (no reward, no
   output tokens) is infra: rerun once, then None. The qemu tasks are not in the pool (`load_pool`: 87 tasks).
 - Refuses a box with more than `TB2_DOCKER_POOLS_CONCURRENCY` concurrent trials unless `/etc/docker/daemon.json` sets

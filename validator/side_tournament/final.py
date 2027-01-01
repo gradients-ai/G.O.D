@@ -24,8 +24,8 @@ and returns True once the verdict is recorded (a later call returns True at once
    won with a jump over the boss's stored scores that the final's held-out gates (our own test splits) do not show
    (crown_mismatch, thresholds CROWN_MISMATCH_* in ops/tools/benchmarks/constants.py) is HELD for human review: the
    candidate's gates get crown_hold (status pending, the reason), no verdict is recorded and an operator is told, until
-   `python -m ops.tools.side_tournament.crown_hold award|deny` decides; the driver keeps calling this step past
-   its budget (driver.final_stage_hours) while a hold exists;
+   `python -m ops.tools.side_tournament.crown_hold award|deny` decides (the driver keeps calling this step, past its
+   budget too: driver.final_stage_hours is an alert only);
 6. week 1 (no champion) and a week whose champion has no final model: no crown. The challenger's crown benchmark vectors
    are evaluated alone (run_round_gates with no boss) and stored, so they are the boss's stored scores once it holds;
 7. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
@@ -34,9 +34,11 @@ and returns True once the verdict is recorded (a later call returns True at once
    passed the regression checks and took the crown wins and becomes the champion; otherwise the boss holds and its owner
    stays champion. The text lists per-benchmark outcomes and differences, never a model's own score.
 
-A step that cannot complete (a failed eval or benchmark run) is logged and left for the next call. Past the final's budget
-an operator concludes it from what it holds (conclude_final_by_operator) or fails it (fail_final_by_operator), through
-ops/tools/side_tournament/final_operator.py.
+A step that cannot complete (a failed eval or benchmark run) is logged and left for the next call. Nothing here stops a
+benchmark for time: the final's budget (driver.final_stage_hours) is an alert, and the final keeps running past it. An
+operator may conclude it from what it holds (conclude_final_by_operator) or fail it (fail_final_by_operator), through
+ops/tools/side_tournament/final_operator.py, only while no benchmark run of it is live (live_benchmark_runs: a Runpod
+shard eval still running, or a live Cascade pod on Lium); both refuse otherwise.
 """
 
 import json
@@ -535,16 +537,32 @@ async def run_final_step(
     return await _conclude(tournament_id, challenger, runner_up, previous, bool(candidate["gates_passed"]), absent, config)
 
 
-# --- The operator path past the final's budget (driver.final_stage_hours; ops/tools/side_tournament/final_operator.py) ---
+# --- The operator path (ops/tools/side_tournament/final_operator.py), only while no benchmark run is live ---------------
 
 
 class FinalOperatorError(RuntimeError):
     """The operator's command cannot apply to this final (the message says why and what to run instead)."""
 
 
+async def live_benchmark_runs(tournament_id: str, db) -> list[str]:
+    """The final's benchmark runs that are live now, one line each: the tournament's Runpod shard evals still running
+    (side_eval_shards, any round: the final eval, the regression checks, the crown's Runpod slice) and every live Cascade
+    pod on Lium (crown benchmarks, TB2; lium.live_cascade_pods: one Cascade tournament rents at a time). Raises when Lium
+    cannot be asked: that is never taken as "none"."""
+    from validator.side_tournament import lium
+
+    runs = [
+        f"Runpod shard eval: round {row['round_number']}, {row['hotkey']}, shard {row['shard']} "
+        f"(deployment {row.get('deployment_id') or 'starting'})"
+        for row in await side_sql.get_running_side_eval_shards(tournament_id, db)
+    ]
+    runs += [f"Lium pod {pod.id} ({pod.pod_name}, {pod.status})" for pod in await lium.live_cascade_pods()]
+    return runs
+
+
 async def final_state(tournament_id: str, finalists: list[str], db) -> dict:
-    """What the final holds now, for the operator: the verdict, the candidates (gates passed, a crown hold) and the
-    evaluated finalists by mean. Never a model's own score beyond the finalists' order."""
+    """What the final holds now, for the operator: the verdict, the candidates (gates passed, a crown hold), the
+    evaluated finalists by mean and the live benchmark runs. Never a model's own score beyond the finalists' order."""
     verdict = await side_sql.get_side_final_verdict(tournament_id, db)
     candidates = await side_sql.get_side_final_candidates(tournament_id, db)
     vectors = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
@@ -557,17 +575,28 @@ async def final_state(tournament_id: str, finalists: list[str], db) -> dict:
             {"hotkey": c["hotkey"], "gates_passed": c.get("gates_passed"), "crown_hold": gates_view(c).get("crown_hold")}
             for c in candidates
         ],
+        "live_benchmark_runs": await live_benchmark_runs(tournament_id, db),
     }
+
+
+async def _refuse_while_live(tournament_id: str, db) -> None:
+    live = await live_benchmark_runs(tournament_id, db)
+    if live:
+        raise FinalOperatorError(
+            "a benchmark run of the final is live (it is never stopped before it is done; wait for it): " + "; ".join(live)
+        )
 
 
 async def conclude_final_by_operator(tournament_id: str, finalists: list[str], config: Config) -> str:
     """Record the verdict from what the final holds now, for a final past its budget. The challenger is the evaluated
     finalist with the better mean; it takes the crown only if its checks passed (week 2+: gates_passed True; a crown
     never decided is not won, the boss holds); week 1 it wins. FinalOperatorError when no finalist was evaluated (use
-    fail) or a crown hold is still pending (decide it with crown_hold first). Returns the verdict text."""
+    fail), a crown hold is still pending (decide it with crown_hold first) or a benchmark run is live (live_benchmark_runs).
+    Returns the verdict text."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         raise FinalOperatorError("a verdict is already recorded")
+    await _refuse_while_live(tournament_id, db)
     placed = [h for h in dict.fromkeys(finalists) if h != BOSS_HOTKEY][: stages.FINAL_FIELD]
     state = await final_state(tournament_id, placed, db)
     if any((c["crown_hold"] or {}).get("status") == CROWN_HOLD_PENDING for c in state["candidates"]):
@@ -588,10 +617,12 @@ async def conclude_final_by_operator(tournament_id: str, finalists: list[str], c
 
 async def fail_final_by_operator(tournament_id: str, reason: str, config: Config) -> str:
     """Record a verdict with no winner and no payout rows, for a final that cannot finish: the Cascade pool burns for this
-    edition, and the sitting champion (none in week 1) stays champion. Returns the verdict text."""
+    edition, and the sitting champion (none in week 1) stays champion. FinalOperatorError while a benchmark run is live
+    (live_benchmark_runs). Returns the verdict text."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         raise FinalOperatorError("a verdict is already recorded")
+    await _refuse_while_live(tournament_id, db)
     previous = await side_sql.get_previous_side_champion(tournament_id, db)
     champion = None if previous is None else previous["champion_hotkey"]
     champion_tid = None if previous is None else previous["champion_tournament_id"]

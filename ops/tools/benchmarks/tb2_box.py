@@ -11,6 +11,13 @@ The box is reached through an injected BoxClient (one shell command at a time), 
 Long steps are started with nohup and then waited for by a separate, repeatable command, so a dropped connection does not
 kill a run, and a job that already finished on the box is collected, not run again.
 
+No wall-clock limit ends a run (WanderingWeights 2027-01-01: a benchmark is never stopped before it is done). A Harbor job
+is waited for (wait_for_background) until its process exits, however long it takes; it counts as dead only when its
+process is gone without an exit code, or when the box stays unreachable for BOX_UNREACHABLE_S in a row (a liveness
+check, not a duration cap). The limits that stay are the benchmark's own rules: the per-trial agent cap
+(TB2_AGENT_TIMEOUT_S, Harbor's override_timeout_sec) and the served context (ServeConfig.max_model_len); and the setup
+steps that get a box ready (SETUP_TIMEOUT_S, SERVE_TIMEOUT_S), which run before any trial.
+
 Scoring (the care points of C67): a trial passes when its reward is 1; the pass rate is recomputed from the per-trial
 rewards (Harbor's own mean leaves unscored trials out). A trial whose model never ran (no reward and no output tokens: the
 agent install failed, the environment did not start) is an infra failure, not a fail: it is rerun once, then left out (None).
@@ -20,9 +27,9 @@ The two qemu tasks always fail the agent install and are not in the pool.
 import asyncio
 import hashlib
 import json
-import math
 import shlex
 import statistics
+import time
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Protocol
@@ -74,14 +81,23 @@ POOL_TASKS = tuple(task for task in SUITE_TASKS if task not in EXCLUDED_TASKS)  
 ROOT = "/root"
 BRIDGE_HOST = "172.17.0.1"
 MARKER = "TB2BOX"
-SETUP_TIMEOUT_S = 3600.0
-SERVE_TIMEOUT_S = 3600.0  # download + load + tool-call smoke
-TRIAL_OVERHEAD_S = 900.0  # environment start, agent install, verifier: on top of the agent cap, per wave of trials
-WAIT_ATTEMPTS = 3  # a wait command that drops is repeated; the job keeps running on the box
+SETUP_TIMEOUT_S = 3600.0  # getting the box ready: no trial runs yet
+SERVE_TIMEOUT_S = 3600.0  # download + load + tool-call smoke, before any trial
+TRIAL_OVERHEAD_S = 900.0  # environment start, agent install, verifier: on top of the agent cap, per wave (estimates only)
+# Waiting on a background job (wait_for_background): each wait command returns after at most WAIT_CHUNK_S with the job's
+# state; a box that cannot be reached is retried every BOX_RECONNECT_S and the job is dead once it has been unreachable
+# for BOX_UNREACHABLE_S in a row. None of these ends a job that is running.
+WAIT_CHUNK_S = 600.0
+BOX_RECONNECT_S = 60.0
+BOX_UNREACHABLE_S = 30 * 60.0
 
 
 class TB2BoxError(RuntimeError):
     pass
+
+
+class BoxJobDead(TB2BoxError):
+    """A background job on a box is dead: its process is gone without an exit code, or the box stayed unreachable."""
 
 
 @dataclass(frozen=True)
@@ -276,8 +292,11 @@ def _model_dir(repo: str, revision: str) -> str:
 
 def serve_script(repo: str, revision: str, gpus: int, serve: ServeConfig) -> str:
     """Stop the served model, download repo@revision ($HF_TOKEN if set), serve it on every GPU (data parallel), wait until
-    it answers, and check that a chat request with a tool returns tool_calls (the parser check of C67)."""
+    it answers, and check that a chat request with a tool returns tool_calls (the parser check of C67). A server of
+    repo@revision that is already up and answering is left as it is (a runner re-attached after a restart must not
+    restart the model under a running job)."""
     model_dir = _model_dir(repo, revision)
+    served = shlex.quote(f"{repo}@{revision}")
     gen = shlex.quote(json.dumps(serve.generation_config))
     smoke = shlex.quote(
         json.dumps(
@@ -305,6 +324,11 @@ def serve_script(repo: str, revision: str, gpus: int, serve: ServeConfig) -> str
     port = serve.port
     return f"""set -eo pipefail
 export HF_HUB_DISABLE_XET=1
+if [ "$(cat {ROOT}/tb2-vllm.model 2>/dev/null)" = {served} ] && kill -0 "$(cat {ROOT}/tb2-vllm.pid 2>/dev/null)" 2>/dev/null \\
+  && curl -sf localhost:{port}/v1/models >/dev/null; then
+  printf '{MARKER} serve\\tmodel=%s\\n' {served}; exit 0
+fi
+rm -f {ROOT}/tb2-vllm.model
 [ -e {ROOT}/tb2-vllm.pid ] && {{ kill $(cat {ROOT}/tb2-vllm.pid) 2>/dev/null || true; rm -f {ROOT}/tb2-vllm.pid; }}
 for i in $(seq 1 60); do curl -sf localhost:{port}/v1/models >/dev/null || break; sleep 5; done
 {ROOT}/vllm/bin/hf download {shlex.quote(repo)} --revision {shlex.quote(revision)} --local-dir {model_dir} >/dev/null
@@ -322,7 +346,8 @@ curl -sf localhost:{port}/v1/models >/dev/null || {{ echo "vllm not ready"; exit
 curl -sf localhost:{port}/v1/chat/completions -H 'Content-Type: application/json' -d {smoke} > {ROOT}/tb2-smoke.json
 grep -q '"tool_calls":\\[{{' {ROOT}/tb2-smoke.json || {{
   echo "tool-call smoke failed"; head -c 1500 {ROOT}/tb2-smoke.json; exit 4; }}
-printf '{MARKER} serve\\tmodel=%s\\n' {shlex.quote(f"{repo}@{revision}")}
+echo {served} > {ROOT}/tb2-vllm.model
+printf '{MARKER} serve\\tmodel=%s\\n' {served}
 """
 
 
@@ -357,18 +382,71 @@ if [ ! -e {jobs}/{job}.exit ] && [ ! -e {jobs}/{job}.launched ]; then
 TB2_JOB_EOF
   touch {jobs}/{job}.launched
   nohup bash -c 'bash {jobs}/{job}.sh > {jobs}/{job}.out 2>&1; echo $? > {jobs}/{job}.exit' < /dev/null > /dev/null 2>&1 &
+  echo $! > {jobs}/{job}.pid
 fi
 printf '{MARKER} launch\\tjob=%s\\n' {job}
 """
 
 
-def wait_script(job: str, timeout_s: float) -> str:
-    """Wait on the box for the job's exit file (repeatable), then print its exit code."""
-    jobs = f"{ROOT}/jobs"
-    return f"""end=$(( $(date +%s) + {int(timeout_s)} ))
-while [ ! -e {jobs}/{job}.exit ]; do [ $(date +%s) -gt $end ] && {{ echo "timeout"; exit 5; }}; sleep 30; done
-printf '{MARKER} wait\\tjob=%s\\texit=%s\\n' {job} "$(cat {jobs}/{job}.exit)"
+def background_wait_script(exit_file: str, pid_file: str, chunk_s: float, label: str = "wait") -> str:
+    """Wait on the box, for at most chunk_s, for a background job's exit file; print its state (repeatable): exited (with
+    its exit code), running (its process is alive: wait again), or dead (its process is gone and there is no exit file)."""
+    return f"""end=$(( $(date +%s) + {int(chunk_s)} ))
+while [ ! -e {exit_file} ]; do
+  kill -0 "$(cat {pid_file} 2>/dev/null)" 2>/dev/null || {{ [ -e {exit_file} ] && break;
+    printf '{MARKER} {label}\\tstate=dead\\n'; exit 0; }}
+  [ $(date +%s) -ge $end ] && {{ printf '{MARKER} {label}\\tstate=running\\n'; exit 0; }}
+  sleep 15
+done
+printf '{MARKER} {label}\\tstate=exited\\texit=%s\\n' "$(cat {exit_file})"
 """
+
+
+def wait_script(job: str, chunk_s: float = WAIT_CHUNK_S) -> str:
+    """One wait of at most chunk_s on a Harbor job (background_wait_script on its exit and pid files)."""
+    jobs = f"{ROOT}/jobs"
+    return background_wait_script(f"{jobs}/{job}.exit", f"{jobs}/{job}.pid", chunk_s)
+
+
+async def wait_for_background(
+    box: "BoxClient",
+    script: str,
+    what: str,
+    *,
+    label: str = "wait",
+    chunk_s: float = WAIT_CHUNK_S,
+    reconnect_s: float = BOX_RECONNECT_S,
+    unreachable_s: float = BOX_UNREACHABLE_S,
+    clock=None,
+    sleep=None,
+) -> str:
+    """Wait for a background job on the box until its process exits, however long it runs; its exit code (text). script:
+    background_wait_script's output for the job. BoxJobDead when its process is gone without an exit code, or when the box
+    has been unreachable for unreachable_s in a row (retried every reconnect_s). There is no overall time limit."""
+    clock = clock or time.monotonic
+    sleep = sleep or asyncio.sleep
+    unreachable_since: float | None = None
+    while True:
+        try:
+            result = await box.run(script, timeout_s=chunk_s + 300.0)
+        except Exception as error:  # noqa: BLE001 - the box is unreachable: the job keeps running there, wait again
+            now = clock()
+            unreachable_since = now if unreachable_since is None else unreachable_since
+            if now - unreachable_since >= unreachable_s:
+                raise BoxJobDead(f"the box was unreachable for {now - unreachable_since:.0f} s waiting for {what}: {error}")
+            logger.warning(f"Box: waiting for {what} dropped, retrying in {reconnect_s:.0f} s: {error}")
+            await sleep(reconnect_s)
+            continue
+        unreachable_since = None
+        if result.exit_code != 0:
+            raise TB2BoxError(f"box step {label} for {what} exited {result.exit_code}: {(result.stdout + result.stderr)[-500:]}")
+        fields = _marker_fields(result.stdout, label)
+        state = fields.get("state", "").strip()
+        if state == "running":
+            continue
+        if state == "exited":
+            return fields.get("exit", "").strip()
+        raise BoxJobDead(f"{what} died on the box: its process is gone and it left no exit code")
 
 
 def collect_script(job: str) -> str:
@@ -402,7 +480,8 @@ def discard_script(jobs: list[str]) -> str:
 
 def stop_script(port: int) -> str:
     return (
-        f"[ -e {ROOT}/tb2-vllm.pid ] && kill $(cat {ROOT}/tb2-vllm.pid) 2>/dev/null; rm -f {ROOT}/tb2-vllm.pid; "
+        f"[ -e {ROOT}/tb2-vllm.pid ] && kill $(cat {ROOT}/tb2-vllm.pid) 2>/dev/null; rm -f {ROOT}/tb2-vllm.pid "
+        f"{ROOT}/tb2-vllm.model; "
         f"printf '{MARKER} stop\\tport={port}\\n'\n"
     )
 
@@ -429,7 +508,10 @@ class TB2BoxRunner:
         serve: ServeConfig | None = None,
         agent_timeout_s: int = cst.TB2_AGENT_TIMEOUT_S,
         tasks_per_gpu: int = cst.TB2_TASKS_PER_GPU,
+        wait: dict | None = None,
     ):
+        """wait: wait_for_background's chunk_s, reconnect_s and unreachable_s (tests shorten them)."""
+        self._wait = {"chunk_s": WAIT_CHUNK_S, "reconnect_s": BOX_RECONNECT_S, "unreachable_s": BOX_UNREACHABLE_S, **(wait or {})}
         self._box = box
         self._suite_url = suite_url
         self._hf_token = hf_token
@@ -491,25 +573,16 @@ class TB2BoxRunner:
         await self._run("serve", serve_script(repo, revision, facts["gpus"], self._serve), SERVE_TIMEOUT_S, env=env)
         self._served = (repo, revision)
 
-    def _job_timeout(self, n_tasks: int, n_concurrent: int) -> float:
-        waves = math.ceil(n_tasks / max(1, n_concurrent))
-        return waves * (self._agent_timeout_s + TRIAL_OVERHEAD_S) + 1800.0
-
     async def _job(self, job: str, task_ids: list[str], n_concurrent: int) -> dict[str, Trial]:
-        """Launch (or find) a job, wait for it, and return its trials by task id."""
+        """Launch (or find) a job, wait for it until its process exits (wait_for_background: no time limit), and return its
+        trials by task id."""
         await self._run("launch", launch_script(job, task_ids, n_concurrent, self._agent_timeout_s, self._serve.port), 120.0)
-        timeout_s = self._job_timeout(len(task_ids), n_concurrent)
-        for attempt in range(1, WAIT_ATTEMPTS + 1):
-            try:
-                result = await self._run("wait", wait_script(job, timeout_s), timeout_s + 300.0)
-                break
-            except TB2BoxError:
-                raise
-            except Exception as error:  # noqa: BLE001 - connection lost: the job keeps running on the box, wait again
-                if attempt == WAIT_ATTEMPTS:
-                    raise TB2BoxError(f"lost the TB2 box waiting for {job}: {error}") from error
-                logger.warning(f"TB2 box: wait for {job} dropped ({attempt}), waiting again: {error}")
-        exit_code = _marker_fields(result.stdout, "wait").get("exit", "").strip()
+        exit_code = await wait_for_background(
+            self._box,
+            wait_script(job, self._wait["chunk_s"]),
+            f"TB2 job {job}",
+            **self._wait,
+        )
         if exit_code != "0":
             raise TB2BoxError(f"TB2 job {job} exited {exit_code}")
         trials = parse_trials((await self._run("collect", collect_script(job), 600.0)).stdout)

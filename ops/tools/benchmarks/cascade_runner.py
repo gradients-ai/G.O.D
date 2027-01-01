@@ -13,7 +13,9 @@ differs from the job's (WeightsMismatch: LFS files by sha256, the others by thei
 renders the prompts with the original model's tokenizer and generates with the GRPO eval path's own engine
 (validator/evaluation/evaluators/single_grpo_absolute.generate_on_gpus: one vLLM engine per GPU, the eval path's decoding,
 seeds and loop rule), with the samples per item of each benchmark. Nothing is graded here: the validator grades the
-outputs itself and never reads a score from the box.
+outputs itself and never reads a score from the box. There is no time limit (generation_timeout_s None, the job's
+default): every sample runs to its end (the token cap, max_new_tokens, is the benchmark's rule); a job that sets
+generation_timeout_s stops its generation there, its unfinished samples scored 0 as on the eval path.
 
 Output (what the validator collects from the node, or what an operator uploads to the content-service bucket next to
 the job file, validator/side_tournament/lium.py bucket_prefix; settings in docs/miner_cascade.md "Benchmark settings"):
@@ -86,7 +88,7 @@ class CrownJob(BaseModel):
     tournament_id: str
     original_model: str  # whose tokenizer renders the prompts and whose stop tokens end a sample, as on the eval path
     settings: GrpoGenerationSettings  # the eval path's decoding; samples_per_prompt is set per benchmark
-    generation_timeout_s: float
+    generation_timeout_s: float | None = None  # None: no time limit (the validator's jobs)
     models: list[JobModel]
     benchmarks: list[JobBenchmark]
 
@@ -264,7 +266,7 @@ def run_job(
         bench.name: [render_prompt(tokenizer, prompt, bench.system_prompt) for prompt in bench.prompts]
         for bench in job.benchmarks
     }
-    deadline = time.time() + job.generation_timeout_s
+    deadline = None if job.generation_timeout_s is None else time.time() + job.generation_timeout_s
     manifest = {"job_sha256": job_sha256(job), "models": [], "environment": _environment()}
     generations: dict[str, dict] = {}
     for index, model in enumerate(job.models):

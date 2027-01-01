@@ -1,19 +1,25 @@
-"""Conclude or fail a Cascade final that ran past its time budget (validator/side_tournament/driver.py, final_stage_hours).
+"""Conclude or fail a Cascade final that cannot finish (the driver alerts once it runs past its time budget,
+validator/side_tournament/driver.py final_stage_hours; the final keeps running, nothing stops it for time).
 
 Usage:
     python -m ops.tools.side_tournament.final_operator show     <tournament_id>
     python -m ops.tools.side_tournament.final_operator conclude <tournament_id>
     python -m ops.tools.side_tournament.final_operator fail     <tournament_id> --reason TEXT
 
-show: the final's state (verdict, finalists, the evaluated ones best first, each candidate's gates and crown hold).
+show: the final's state (verdict, finalists, the evaluated ones best first, each candidate's gates and crown hold, and
+its live benchmark runs: final.live_benchmark_runs).
 conclude: record the verdict from what the final holds now (final.conclude_final_by_operator): the evaluated finalist with
 the better mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
 hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no finalist was evaluated (use fail).
 fail: record a verdict with no winner and no payout rows (final.fail_final_by_operator): the Cascade pool burns for this
 edition and the sitting champion holds.
+conclude and fail are both refused while any benchmark run of the final is live (a Runpod shard eval of the tournament
+still running, or a live Cascade pod on Lium): a benchmark is never stopped before it is done. Wait for it to finish or
+die (the node is then deleted by the validator), then run the command again.
 
 conclude and fail write side_final_verdicts (and side_payouts for conclude) in one transaction and set the tournament
-COMPLETED; the driver skips it from then on. Needs DATABASE_URL in .vali.env.
+COMPLETED; the driver skips it from then on. Reads .vali.env: DATABASE_URL, and LIUM_API_KEY to list the Lium pods
+(without it none is listed; the validator rents nothing without it either).
 """
 
 import argparse
@@ -53,7 +59,7 @@ async def run(command: str, tournament_id: str, reason: str, db) -> str:
 async def main() -> None:
     from validator.db.database import PSQLDB
 
-    parser = argparse.ArgumentParser(description="Conclude or fail a Cascade final past its time budget.")
+    parser = argparse.ArgumentParser(description="Conclude or fail a Cascade final that cannot finish (no live benchmark run).")
     parser.add_argument("command", choices=("show", "conclude", "fail"))
     parser.add_argument("tournament_id")
     parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict)")
