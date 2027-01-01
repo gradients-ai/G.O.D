@@ -419,7 +419,7 @@ class TestCreateSideRoundTask:
         task_id = str(db.next_task_id)
         round_id = generate_round_id(TOURNAMENT_ID, 1)
         assert created.players == {HOTKEY_A: None, HOTKEY_B: None, self.BOSS: None}
-        assert db.writes[0] == ("create_task", "if", rounds.SIDE_ROUND_HOURS)  # the IF stage's factory
+        assert db.writes[0] == ("create_task", "if", rounds.SIDE_R1_HOURS)  # the IF stage's factory
         assert db.pool_reads == [("r1", "if")]
         assert db.source_refs == ["side-if:v1"]  # the factory checks its stage set is the one the pool was drawn from
         assert not [write for write in db.writes if write[0] == "starting_model"]
@@ -442,7 +442,7 @@ class TestCreateSideRoundTask:
 
         task_id = str(db.next_task_id)
         assert created.players == {HOTKEY_A: START, HOTKEY_B: START, self.BOSS: START}
-        assert db.writes[0] == ("create_task", "maths", rounds.SIDE_ROUND_HOURS)  # the maths stage's file set, no build
+        assert db.writes[0] == ("create_task", "maths", rounds.SIDE_R2_HOURS)  # the maths stage's file set, no build
         assert db.source_refs == ["side-maths:v1"]
         starting = [write for write in db.writes if write[0] == "starting_model"]
         assert starting == [("starting_model", task_id, h, START) for h in (HOTKEY_A, HOTKEY_B, self.BOSS)]

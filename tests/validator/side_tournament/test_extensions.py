@@ -1,5 +1,5 @@
 """The round cut with extensions: reserve selection, looks, and round_cut's plan / evaluate / decide steps on an in-memory
-store. Cascade: round 1 (IF) keeps 4, round 2 (maths) keeps 1; each round reads its own stage's pool only; the boss is
+store. Cascade: round 1 (IF) keeps 8, round 2 (maths) keeps 2; each round reads its own stage's pool only; the boss is
 evaluated on every extension but never cut."""
 
 from types import SimpleNamespace
@@ -71,15 +71,19 @@ def _bits(p, seed, n):
     return (np.random.default_rng(seed).random(n) < p).astype(float).tolist()
 
 
-def _near_tie(n=500, field=6):
-    """The 4th (cut) and 5th (next) by mean one answer apart; round 1 keeps 4."""
+R1_KEEP = advance.ROUND_KEEP[1]  # 8
+R2_KEEP = advance.ROUND_KEEP[2]  # 2
+
+
+def _near_tie(n=500, field=R1_KEEP + 3):
+    """The last kept (cut) and the first dropped (next) by mean one answer apart; round 1 keeps R1_KEEP."""
     base = np.random.default_rng(5).random(n) < 0.6
-    vecs = {f"top{i}": _bits(0.97, i, n) for i in range(3)}
+    vecs = {f"top{i}": _bits(0.97, i, n) for i in range(R1_KEEP - 1)}
     vecs["cut"] = base.astype(float).tolist()
     v = base.copy()
     v[np.flatnonzero(base)[:1]] = False
     vecs["next"] = v.astype(float).tolist()
-    for i in range(field - 5):
+    for i in range(field - R1_KEEP - 1):
         vecs[f"low{i}"] = _bits(0.1, 50 + i, n)
     return vecs
 
@@ -133,7 +137,7 @@ async def test_undecided_cut_plans_an_extension_evaluates_it_and_then_decides(st
     cut = await _cut()
     assert cut.status == "decided" and cut.n_questions == 1000
     assert cut.confidence == pytest.approx(advance.look_confidence(4))
-    assert "cut" in cut.advanced and "next" not in cut.advanced and len(cut.advanced) == 4
+    assert "cut" in cut.advanced and "next" not in cut.advanced and len(cut.advanced) == R1_KEEP
     assert await _cut() == cut  # idempotent: nothing more is planned or run
     assert list(store.eval_sets) == [101] and len(store.evaluated) == 1
     assert set(store.stages) == {"if"}  # round 1 reads the IF pool only
@@ -156,7 +160,7 @@ async def test_reserve_exhausted_cuts_by_mean(store):
         assert await _cut() is None
     assert sorted(store.eval_sets) == [101, 102, 103]
     cut = await _cut()
-    assert cut.status == "by_mean" and cut.n_questions == 2000 and len(cut.advanced) == 4
+    assert cut.status == "by_mean" and cut.n_questions == 2000 and len(cut.advanced) == R1_KEEP
     assert not set(store.eval_sets[101][0]) & set(store.eval_sets[103][0])
 
 
@@ -171,7 +175,7 @@ async def test_no_reserve_cuts_by_mean_at_once(store):
 
 async def test_a_later_round_reads_its_own_stage_pool_not_the_reserve_an_earlier_stage_used(store):
     store.eval_sets[101] = [[f"s-{i:04d}" for i in range(500)]]  # round 1 used 500 IF spare questions
-    store.vectors[2] = {f"m{i}": _bits(0.5, i, 500) for i in range(5)}  # 5 near-equal: undecided at 1
+    store.vectors[2] = {f"m{i}": _bits(0.5, i, 500) for i in range(5)}  # 5 near-equal: undecided at R2_KEEP
     assert await _cut(n=2) is None
     assert store.eval_sets[201] == [[f"ms-{i:04d}" for i in range(500)]]  # the maths spare, from its start
     assert store.stages and set(store.stages) == {"maths"}
@@ -184,7 +188,7 @@ async def test_a_later_round_reads_its_own_stage_pool_not_the_reserve_an_earlier
     store.vectors[203] = {h: [1.0] * 500 for h in store.vectors[2]}
     cut = await _cut(n=2)
     assert cut.status == "by_mean" and cut.confidence == pytest.approx(advance.look_confidence(4))
-    assert len(cut.advanced) == 1 and cut.runner_up is not None
+    assert len(cut.advanced) == R2_KEEP and cut.runner_up is None  # runner_up is only named when keep is 1
 
 
 async def test_the_boss_is_evaluated_on_each_extension_but_never_in_the_cut(store):

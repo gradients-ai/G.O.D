@@ -28,9 +28,9 @@ def _near_tie(n: int = N, field: int = 10) -> dict[str, list[float]]:
     return vecs
 
 
-def test_round_keep_is_the_cascade_cut_8_4_1():
-    # round 1 (IF) keeps 4 of the field, round 2 (maths) 1 (the final's challenger); the final (round 4) has no cut
-    assert ROUND_KEEP == {1: 4, 2: 1}
+def test_round_keep_is_the_cascade_cut_8_2():
+    # round 1 (IF) keeps 8 of the field, round 2 (maths) 2 (the code round's pair); the final (round 4) has no cut
+    assert ROUND_KEEP == {1: 8, 2: 2}
 
 
 def test_clear_cut_is_decided_and_keeps_the_top_k():

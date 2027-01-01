@@ -239,7 +239,8 @@ async def test_stage_copy_check_holds_the_later_copier_and_names_the_round(monke
     assert stage == "if" and set(results) == {"a", "b", "c"} and results["b"]["stage"] == "if"
     assert stored_holds == holds
     ((args, kwargs),) = store.sent
-    assert kwargs["round_number"] == 1 and args[3].startswith("if: copy check")
+    # the hold is on the entry, before round 1 (the code review runs after round 1): no --round in the command
+    assert "round_number" not in kwargs and kwargs["when"] == "before round 1" and args[3].startswith("if: copy check")
 
 
 async def test_stage_copy_check_runs_once_and_skips_unscanned_or_excluded(monkeypatch):
