@@ -8,7 +8,6 @@ the validator cannot turn a public endpoint into a 500.
 
 from datetime import datetime
 from typing import Any
-from typing import Literal
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -298,7 +297,8 @@ class TournamentTaskScorePublic(PublicModel):
     cap_nats: float | None = None
     penalty_curvature_nats: float | None = None
     # Text round 3: its classification task, or the plain instruct task played when no chunk was served in time.
-    task_kind: Literal["classification", "classification_fallback"] | None = None
+    # "classification" or "classification_fallback"; a str so a new validator value cannot fail the response.
+    task_kind: str | None = None
     classification: ClassificationTaskPublic | None = None
 
 
