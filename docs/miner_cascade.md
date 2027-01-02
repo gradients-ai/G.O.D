@@ -506,7 +506,7 @@ After round 1's evaluations, round 1's top 8 go through the same challenger code
 
 - The reviewer allows: reading the file at `ANSWERS_PATH`, its `"score"` field, branching on `SIDE_STAGE`, and adding a fresh adapter to the start model while you train.
 - The reviewer must be able to say how your script uses the answers rows. Keep that code short and plain.
-- The reviewer also sees a profile of each of your cleaned answers files (row counts, lengths, character classes, the longest and most random rows, and 100 rows drawn at random) and can read your raw files in `answers/`. A file that looks like a carrier of data or weights holds you, even when the code is clean. For code, rows with more than 4,000 characters of answer outside their last code block, or more than 3,000 characters of comments and docstrings in it, count as carriers.
+- The reviewer also sees a profile of each of your cleaned answers files (row counts, lengths, character classes, the longest and most random rows, and 100 rows drawn at random) and can read your raw files in `answers/`. A file that looks like a carrier of data or weights holds you, even when the code is clean. For code, rows with more than 4,000 characters of answer outside the code block the grader runs (the last complete one), or more than 3,000 characters of comments and string literals (docstrings included) in it, count as carriers.
 
 | Outcome | What happens |
 | --- | --- |
