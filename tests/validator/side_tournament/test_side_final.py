@@ -50,7 +50,7 @@ TASK_ID = str(uuid.uuid4())
 N = 400
 POINT = 0.123456
 PREVIOUS = {"tournament_id": PREV_TID, "champion_hotkey": C, "champion_tournament_id": PREV_TID}
-CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "ifbench")  # the seven (gates.boss_benchmarks)
+CROWN = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench", "tb2")  # the seven (gates.boss_benchmarks)
 A_REPO = f"gradients-io-tournaments/tournament-{TID}-{TASK_ID}-{A[:8]}"
 CROWNED_MODEL = "org/c-crowned-final"
 

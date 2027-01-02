@@ -125,7 +125,7 @@ class StageSpec:
     gate_benchmarks: tuple[str, ...] = field(default=())
     # The final only: the crown benchmarks the finalist then runs against the boss's stored scores (gates.crown_rule; the
     # boss's vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks
-    # adds tb2 when enabled and the 7th benchmark once chosen.
+    # adds tb2 when enabled (the 7th, IFBench, is decided and listed here).
     boss_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
@@ -212,10 +212,10 @@ STAGES: dict[Stage, StageSpec] = {
         # WanderingWeights, 2027-01-01: regression checks on the held-out IF slice (gate_final) and maths (the crown's
         # maths pool) against the round's start model, then the crown against the boss's stored scores: IFEval, maths,
         # BeyondAIME, LCB,
-        # MMLU-Pro (+ TB2 when enabled, + a 7th still open). The maths pool's gate_final split is still drawn (kept out of
-        # the train file) but no gate reads it.
+        # MMLU-Pro, IFBench (the 7th, decided 2027-01-02) (+ TB2 when enabled). The maths pool's gate_final split is
+        # still drawn (kept out of the train file) but no gate reads it.
         gate_benchmarks=("heldout:if", "maths"),
-        boss_benchmarks=("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro"),
+        boss_benchmarks=("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench"),
         # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",

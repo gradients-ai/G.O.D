@@ -57,8 +57,8 @@ BENCHMARK_ALLOWANCES = {
 # The gate benchmarks per round (WanderingWeights, 2027-01-01): regression checks against the round's start model
 # (stages.StageSpec.gate_benchmarks): R1 mmlu_pro; R2 heldout:if (a held-out slice of the IF stage's own pool); the final
 # heldout:if and maths. Then the crown (WanderingWeights, 2027-01-01): the finalist against the boss's stored scores on
-# the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro, plus tb2
-# (GATE_TB2_ENABLED) and ifbench (CROWN_SEVENTH_BENCHMARK): seven), each a paired head-to-head decided by the main tournaments'
+# the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro, ifbench (the 7th, decided
+# 2027-01-02), plus tb2 (GATE_TB2_ENABLED): seven), each a paired head-to-head decided by the main tournaments'
 # crown rule (validator/tournament/crown.py). The allowances below are for the regression gates; the crown uses its own.
 #
 # D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
@@ -83,9 +83,9 @@ GATE_ALLOWANCE_STEP = 0.005
 # (validator.side_tournament.gates.tb2_runner: lium.LiumTB2Runner, which needs the Lium settings and CASCADE_TB2_SUITE_URL);
 # without a runner TB2 fails the crown closed (beyond: no crown that week).
 GATE_TB2_ENABLED = True
-# The crown's 7th benchmark (team decision, 2027-01-01): IFBench, graded by validator/tasks/rewards/ifbench_checks.py.
-# With TB2 the crown is over seven benchmarks, the main tournaments' crown rule (validator/tournament/constants.CROWN_TASKS).
-CROWN_SEVENTH_BENCHMARK: str | None = "ifbench"
+# The crown's 7th benchmark is IFBench (decided 2027-01-02), graded by validator/tasks/rewards/ifbench_checks.py and listed
+# in stages.StageSpec.boss_benchmarks. With TB2 the crown is over seven benchmarks, the main tournaments' crown rule
+# (validator/tournament/constants.CROWN_TASKS).
 # The crown mismatch check (bot default, 2027-01-01; validator/side_tournament/final.crown_mismatch): a finalist that takes the
 # crown with a large jump over the boss's stored crown scores, but no matching jump on the final's held-out gates (our own
 # test splits, heldout:*, its uplift over the final's start model), is held for human review instead of crowned.

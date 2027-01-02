@@ -6,8 +6,8 @@ by more than its allowance), on stages.StageSpec.gate_benchmarks (round_benchmar
 mmlu_pro; R2 heldout:if; the final heldout:if and maths (the crown's maths pool, bcst.MATHS_SOURCES).
 
 Crown benchmarks (the final only): a finalist that passed its regression gates runs StageSpec.boss_benchmarks
-(boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, tb2 (GATE_TB2_ENABLED, on) and ifbench
-(CROWN_SEVENTH_BENCHMARK): seven) against the boss reference model (final.boss_reference_repo), decided by crown_rule:
+(boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, ifbench (the 7th, decided 2027-01-02) and tb2
+(GATE_TB2_ENABLED, on): seven) against the boss reference model (final.boss_reference_repo), decided by crown_rule:
 the main tournaments' crown rule (validator/tournament/crown.py), one absolutely scored head-to-head per benchmark. The
 boss's vector on each is its first stored measurement on that set, from any tournament (see Storage), so it is not
 evaluated again; only the finalist is. A week with no boss model (week 1) runs the challenger alone (start_repo None), so
@@ -413,15 +413,13 @@ def round_benchmarks(round_number: int) -> tuple[str, ...]:
 
 
 def boss_benchmarks(round_number: int) -> tuple[str, ...]:
-    """The crown benchmarks the final's challenger runs against the boss's stored scores: the stage's boss_benchmarks, plus
-    in the final tb2 when GATE_TB2_ENABLED (on) and CROWN_SEVENTH_BENCHMARK (ifbench): the seven of the crown rule. Empty
-    for a round without any."""
+    """The crown benchmarks the final's challenger runs against the boss's stored scores: the stage's boss_benchmarks (IFBench,
+    the 7th, among them), plus in the final tb2 when GATE_TB2_ENABLED (on): the seven of the crown rule. Empty for a round
+    without any."""
     item = stages.spec(stages.stage_of_round(round_number))
     names = tuple(item.boss_benchmarks)
-    if item.is_final:
-        extra = ("tb2",) if bcst.GATE_TB2_ENABLED else ()
-        extra += (bcst.CROWN_SEVENTH_BENCHMARK,) if bcst.CROWN_SEVENTH_BENCHMARK else ()
-        names += tuple(name for name in extra if name not in names)
+    if item.is_final and bcst.GATE_TB2_ENABLED and "tb2" not in names:
+        names += ("tb2",)
     return names
 
 

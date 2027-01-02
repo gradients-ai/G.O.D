@@ -50,7 +50,7 @@ def _machinery_gates(request, monkeypatch):
 
 BENCHMARK_OF_INDEX = {index: name for name, index in gates.GATE_BENCHMARK_INDEX.items()}
 BENCHMARK_OF_INDEX.update({index + gates.REGRESSION_KEY_OFFSET: name for index, name in list(BENCHMARK_OF_INDEX.items())})
-PROD_TB2_ENABLED, PROD_SEVENTH = bcst.GATE_TB2_ENABLED, bcst.CROWN_SEVENTH_BENCHMARK  # before any fixture patches them
+PROD_TB2_ENABLED = bcst.GATE_TB2_ENABLED  # before any fixture patches them
 TID = "tourn-gates"
 BASE, X, Y = "org/base", "org/x", "org/y"
 POOL = 20
@@ -211,23 +211,22 @@ def test_round_benchmarks_are_the_agreed_lists(monkeypatch):
     # WanderingWeights, 2027-01-01: regression checks against the start model: R1 MMLU-Pro; R2 the held-out IF slice; the
     # final the held-out IF slice and maths (AIME). Then the crown: the finalist against the boss's stored scores on the
     # seven of the main tournaments' crown rule: IFEval, AIME, BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench.
-    assert PROD_TB2_ENABLED is True and PROD_SEVENTH == "ifbench"
+    assert PROD_TB2_ENABLED is True
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", PROD_TB2_ENABLED)
     assert gates.round_benchmarks(1) == ("mmlu_pro",)
     assert gates.round_benchmarks(2) == ("heldout:if",)
     assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("heldout:if", "maths")
     names = gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
-    assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "ifbench")
+    assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench", "tb2")
     assert len(names) == t_cst.CROWN_TASKS
     assert gates.boss_benchmarks(1) == gates.boss_benchmarks(2) == ()
 
 
 @pytest.mark.prod_gates
-def test_the_crown_takes_tb2_and_the_seventh_benchmark_once_set(monkeypatch):
-    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
-    monkeypatch.setattr(bcst, "CROWN_SEVENTH_BENCHMARK", "gpqa_diamond")
+def test_the_crown_takes_tb2_only_when_enabled(monkeypatch):
+    monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
     names = gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
-    assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "gpqa_diamond") and len(names) == 7
+    assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench") and len(names) == 6
 
 
 @pytest.mark.prod_gates
@@ -255,7 +254,7 @@ async def test_an_ungated_round_passes_without_any_eval(monkeypatch):
 
 def test_tb2_joins_the_final_boss_benchmarks_only_when_enabled(monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
-    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2", "ifbench")
+    assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2")
     assert "tb2" not in gates.round_benchmarks(1) + gates.round_benchmarks(2) + gates.round_benchmarks(FINAL)
     assert "tb2" not in gates.boss_benchmarks(1) + gates.boss_benchmarks(2)
 
@@ -547,7 +546,7 @@ async def test_tb2_runs_both_models_on_the_same_seeded_tasks_and_stores_each_run
     store = tb2_store
     store.tb2.rates[X] = 0.6
     run = await _boss_done(store, BASE, X)
-    assert run.benchmarks == ["ifeval", "maths", "mmlu_pro", "tb2", "ifbench"]
+    assert run.benchmarks == ["ifeval", "maths", "mmlu_pro", "tb2"]
     assert [(repo, rev) for repo, rev, _, _ in store.tb2.calls] == [(X, "rev-x1"), (BASE, "rev-base")]
     tasks = {call[2] for call in store.tb2.calls}
     assert len(tasks) == 1 and len(next(iter(tasks))) == 10 and {call[3] for call in store.tb2.calls} == {bcst.TB2_RUNS_PER_TASK}
