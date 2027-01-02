@@ -443,3 +443,83 @@ def test_inexact_step_checks_plain_arithmetic_only():
     assert b.inexact_step("$3 \\cdot 20 + 7 = 67$") is None  # the step starts with a symbol
     assert b.inexact_step("230 / 3 = 76.67 minutes") == "230 / 3 = 76.67"
     assert b.inexact_step("1 + 2 = 3, then 3 x 16 = 432") == "3 x 16 = 432"
+    assert b.inexact_step("The average is 62 miles / 3 = 20.67 miles.") == "62 / 3 = 20.67"  # unit words read past
+    assert b.inexact_step("$1.1 billion * 4/3 = $1.467 billion") == "$1.1 * 4/3 = $1.467"
+    assert b.inexact_step("We divide by 6. 32 / 6 = 5.33 ounces") == "32 / 6 = 5.33"  # the full stop is not the step's
+    assert b.inexact_step("It is 320 miles / 40 miles per hour = 8 hours.") is None
+    assert b.inexact_step("So 2 x 3 = 6 and 4 apples = 4") is None
+
+
+@pytest.mark.parametrize(
+    "gold, repeating",
+    [("5.33", True), ("26.67", True), ("2.833", True), ("0.17", True), ("5.3", False), ("5.5", False), ("136.08", False)]
+    + [("34.56", False), ("12", False), ("16/3", False), ("0.3333", True), ("1.50", False)],
+)
+def test_repeating_decimal(gold, repeating):
+    assert b.repeating_decimal(gold) is repeating
+
+
+def test_a_rounded_third_is_filtered_for_gsm8k_only():
+    solution = "Each collects 53 / 3 on average, so \\boxed{17.67}."
+    assert b.solution_reason(solution, problem(1), "17.67", b.GSM8K) == "repeating_decimal"
+    assert b.solution_reason(solution, "Round it to the nearest hundredth.", "17.67", b.GSM8K) != "repeating_decimal"
+
+
+@pytest.mark.parametrize(
+    "boxes, gold, reason",
+    [
+        (["7"], "7", None),
+        (["\\frac{14}{2}", "7.0"], "7", None),
+        (["\\$51"], "51", None),
+        (["3", "-3"], "3", "cot_disagrees"),  # two CoT answers for one text
+        (["0.489"], "43/88", "cot_disagrees"),  # rounded: no float tolerance
+        (["1 \\text{ or } 5"], "5", "cot_disagrees"),
+        ([None], "5", "cot_disagrees"),
+        ([], "5", "cot_unmatched"),
+        (None, "5", "cot_unmatched"),
+    ],
+)
+def test_cot_reason(boxes, gold, reason):
+    assert b.cot_reason(boxes, gold) == reason
+
+
+def test_the_cot_source_filters_numina_rows_only(built, tmp_path):
+    tmp = built["tmp"]
+    cot = [
+        {"problem": problem(1).upper(), "solution": "So the farmer has $\\boxed{\\frac{14}{2}}$ goats."},  # agrees
+        {"problem": problem(7), "solution": "\\boxed{5}"},  # a GSM8K-style problem: not read
+        # problem(3) (q-fallback, gold -2.5) has no CoT problem: cot_unmatched
+    ]
+    manifest, _ = b.build(
+        built["pool"],
+        str(tmp_path / "cot"),
+        str(tmp / "tulu.jsonl"),
+        [str(tmp / "maths.jsonl")],
+        base_prompts_path=str(tmp / "bases.jsonl"),
+        reference_path=str(tmp / "ref.jsonl"),
+        version="test",
+        built_at="2027-01-03T00:00:00Z",
+        cot_path=write_jsonl(tmp_path / "cot.jsonl", cot),
+    )
+    out = _by_source_id([json.loads(line) for line in (tmp_path / "cot" / "pool.jsonl").read_text().splitlines()])
+    checkable = {sid for sid, row in out.items() if json.loads(row["extra"]).get("checkable")}
+    assert checkable == {NUMINA + "1", GSM + "7", GSM + "9"}
+    assert out[NUMINA + "999"] == {row["source_id"]: row for row in built["rows"]}[NUMINA + "999"]  # a plain IF row
+    numina = manifest["counts"]["per_source"]["numinamath_tir"]
+    assert numina["cot_matched"] == 1 and numina["cot_unmatched"] == 1 and numina["cot_disagrees"] == 0
+    assert manifest["counts"]["gold_filtered"]["per_reason"]["cot_unmatched"] == 1
+    assert manifest["config"]["numina_cot"].startswith(b.NUMINA)
+    assert built["manifest"]["config"]["numina_cot"].startswith("not applied")
+
+
+def test_cot_files_checks_the_pinned_revision(tmp_path):
+    (tmp_path / "train-00000-of-00005.parquet").write_bytes(b"not the pinned file")
+    files = b.cot_files(str(tmp_path), "some-other-revision")
+    assert files == {"train-00000-of-00005.parquet": b._sha256(str(tmp_path / "train-00000-of-00005.parquet"))}
+    with pytest.raises(b.CheckableBuildError):
+        b.cot_files(str(tmp_path), b.NUMINA_COT_REVISION)
+
+
+def test_a_solution_that_will_not_split_an_item_is_rounded():
+    solution = "Half of 27 is 27 / 2 = 13.5, and since cupcakes can't be split, they sold 13. So 27 - 13 = 14, \\boxed{14}."
+    assert b.solution_reason(solution, problem(1), "14", b.GSM8K) == "rounded"

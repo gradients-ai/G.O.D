@@ -21,9 +21,15 @@ one of CHECKABLE_PREFIXES. That key is the id of the Tulu-3 SFT mixture row the 
   4. Gold filters (GOLD_FILTER_REASONS, each counted per source): the question (the base prompt) must ask for exactly
      one number from its own text, else stem_reason names why (multi_part, figure, multiple_choice, asks_non_number,
      several_answers, plus_minus); and the source's worked solution must reach the gold, else solution_reason names
-     why (plus_minus, several_answers, rounded, inexact_step, worked_disagrees, no_worked_answer). The worked value is
-     the last code output (NuminaMath-TIR) or the last "= number" before the box (GSM8K-style), compared with the gold
-     by math-verify (math_answer.py's comparer: 62.5 is not 62). A filtered row is not checkable.
+     why (plus_minus, several_answers, rounded, repeating_decimal, inexact_step, solution_doubts, worked_disagrees,
+     no_worked_answer). The worked value is the last code output (NuminaMath-TIR) or the last "= number" before the
+     box (GSM8K-style), compared with the gold by math-verify (math_answer.py's comparer: 62.5 is not 62). A filtered
+     row is not checkable.
+  5. Second answer source, the NuminaMath-TIR subset only (--numina-cot): AI-MO/NuminaMath-CoT at NUMINA_COT_REVISION
+     (parquet files checked against NUMINA_COT_FILES), joined on the problem's base_id. Every CoT solution of that
+     problem must box the gold (parse_gold, else math-verify), else cot_disagrees; no CoT problem with that text is
+     cot_unmatched. Both are gold filters. The TIR solutions were kept where they matched the CoT answer, so the two
+     agree on most rows: this catches the TIR rows that did not, not a CoT solution wrong in the same way.
 
 A checkable row is built again from its base prompt (same base_id, source and source_id, new id): rules from
 answer_item_rules.draw_rules(base prompt, None, Random(f"{PUBLIC_SEED}:checkable:{base_id}"), NUMBER, gold) (a primary
@@ -42,6 +48,7 @@ in the other stage's training file. overlap_index / overlapping are the same che
 
     python -m ops.tools.side_tournament.build_checkable_if --pool /data/if/2027-01-02/pool.jsonl \\
         --base-prompts /data/if/2027-01-01/base_prompts.jsonl --tulu /data/tulu3/ --gsm8k-ref /data/gsm8k50k/train.parquet \\
+        --numina-cot /data/numinamath_cot/data/ --numina-cot-revision 9d8d210c9f6a36c8f3cd84045668c9b7800ef517 \\
         --maths-pool /data/maths/2027-01-02/pool.jsonl --maths-manifest /data/maths/2027-01-02/manifest.json \\
         --out /data/if/2027-01-03 --version 2027-01-03
 
@@ -82,6 +89,18 @@ POOL_FILE = "pool.jsonl"
 MANIFEST_FILE = "manifest.json"
 TULU_DATASET = "allenai/tulu-3-sft-mixture"
 GSM8K_REF_DATASET = "ai2-adapt-dev/tulu_v3.9_open_math_2_gsm8k_50k"  # nvidia/OpenMathInstruct-2's expected_answer
+# NuminaMath-TIR's problems with their chain-of-thought solutions: the second answer source of the TIR rows. Read at
+# this revision; main() refuses parquet files whose sha256 is not the pinned one.
+NUMINA_COT_DATASET = "AI-MO/NuminaMath-CoT"
+NUMINA_COT_REVISION = "9d8d210c9f6a36c8f3cd84045668c9b7800ef517"
+NUMINA_COT_FILES = {
+    "test-00000-of-00001.parquet": "62f94a9529fadf5fa08711ac932205eb4ee9fe57320052c8bb6a61ba0759d731",
+    "train-00000-of-00005.parquet": "25c0fa2ca96dd8078470ad1bbc439d0d211fd8b7d22e04abf7f61e9be9bf9ec3",
+    "train-00001-of-00005.parquet": "2d4ba17018b6563728e0a92b38ee965479476cc41975923c224391e90b436236",
+    "train-00002-of-00005.parquet": "c607c18379548f4fda05981f871518adf2506adc870825f5ccbf91a1fbb38183",
+    "train-00003-of-00005.parquet": "e07293604d1ae0d16dc2708c9c51205760a0253c999e1a5a2ffd971474b3c06d",
+    "train-00004-of-00005.parquet": "e3929523d643d93c705444c349b3cc6467cfd27ce8fe502211279889d9b753b9",
+}
 NUMINA = "numinamath_tir"
 GSM8K = "gsm8k"
 # source_id prefix -> the short source name in the counts
@@ -204,7 +223,8 @@ _ROUNDING = re.compile(
     r"\bround(?:s|ed|ing)?\b(?![- ]trips?)|\bapproximat\w*|\\approx|≈|\bnearest\b|\bwhole numbers?\b|\btruncat\w*"
     r"|\bfloor\b|\bceil\w*"
     r"|(?:can ?not|can't|cannot|couldn't|could not|don't|do not|doesn't|does not|isn't|is not|aren't|are not|won't|will not)"
-    r"\s+(?:\w+\s+){0,3}(?:(?:a |an )?(?:fraction|half|part|partial|decimal|non-?integer|fractional)\b|\d*\.\d+ (?:of|an?)\b)"
+    r"\s+(?:\w+\s+){0,3}(?:(?:a |an )?(?:fraction|half|part|partial|decimal|non-?integer|fractional)\b|\d*\.\d+ (?:of|an?)\b"
+    r"|(?:split|divided|broken|halved)\b)"
     r"|\bfraction(?:al)? (?:of an? |part)|\binteger division\b|\bremainder\b|\bnot (?:a )?(?:whole|integer)\b"
     r"|\bassum\w* (?:that )?(?:\w+ )?(?:has|have|had|is|are|gets?|got)\s+\d",
     re.IGNORECASE,
@@ -229,10 +249,13 @@ GOLD_FILTER_REASONS = (
     "several_answers",
     "plus_minus",
     "rounded",
+    "repeating_decimal",
     "inexact_step",
     "solution_doubts",
     "worked_disagrees",
     "no_worked_answer",
+    "cot_unmatched",
+    "cot_disagrees",
 )
 NOT_CHECKABLE_REASONS = (
     "unresolved",
@@ -372,6 +395,8 @@ def _boxed_all(text: str) -> list[str]:
 
 _STEP_LHS = re.compile(r"[\d.,$\s+\-*/×÷−()x]*$")
 _STEP_RHS = re.compile(r"\s*\\?\$?\s*(-?\d[\d,]*(?:\.\d+)?)(?![\d.,]*\s*[*/×x÷^+\-−(%])")
+# unit words between a number and the next operator or "=" (not "x", which is "times")
+_UNIT_WORDS = re.compile(r"(?<=\d)(?:\s+(?!x\b)[A-Za-z][A-Za-z'/-]*){1,3}(?=\s*(?:[-+*/×÷]|=))")
 STEP_TOLERANCE = Fraction(1, 10**6)  # relative: a float printed to 16 digits passes, 2/3 written 0.67 or 0.6666 does not
 
 
@@ -397,10 +422,13 @@ def _arithmetic(node: ast.AST) -> Fraction:
 def inexact_step(prose: str) -> str | None:
     """The first written step "a op b ... = c" of plain numbers (+ - * / x, $ and thousands commas allowed) whose c is
     not its left side exactly (to STEP_TOLERANCE), None when every such step holds: a GSM8K-style solution that writes
-    230 / 3 = 76.67 or 24 / 7 = 3 went on with a rounded or wrong value. Steps with a word or symbol in them are
-    skipped."""
+    230 / 3 = 76.67 or 24 / 7 = 3 went on with a rounded or wrong value. Up to three unit words after a number ("62
+    miles / 3", "$1.1 billion * 4/3", "660 hours / 9 months =") are read past; steps with any other word or a symbol
+    in them are skipped."""
+    prose = _UNIT_WORDS.sub("", prose)
     for eq in re.finditer("=", prose):
-        lhs = _STEP_LHS.search(prose[max(0, eq.start() - 160) : eq.start()]).group(0).lstrip()
+        lhs = _STEP_LHS.search(prose[max(0, eq.start() - 160) : eq.start()]).group(0)
+        lhs = re.split(r"[.,](?!\d)", lhs)[-1].lstrip()  # a sentence's full stop before the step is not part of it
         start = eq.start() - len(lhs)
         token = re.search(r"(\S*)(\s*)$", prose[:start])
         joined = token.group(1) and not token.group(2)  # "a_{10} + 1": the step is part of a longer term
@@ -423,17 +451,30 @@ def inexact_step(prose: str) -> str | None:
     return None
 
 
+def repeating_decimal(gold: str) -> bool:
+    """A decimal gold of 2 or more places that is a third or a sixth cut short (5.33, 26.67, 2.833) and not that value
+    exactly: the GSM8K-style solutions write 16/3 as 5.33 with no rounding word, and their answers are plain
+    arithmetic, so such a gold is a rounded one (the same test would flag exact NuminaMath golds such as 0.33 = 33/100,
+    so it is for GSM8K only)."""
+    if "." not in gold or "/" in gold or len(gold.split(".")[1]) < 2:
+        return False
+    value = Fraction(gold)
+    half = Fraction(1, 2 * 10 ** len(gold.split(".")[1]))
+    return any(abs(Fraction(round(value * d), d) - value) < half and (value * d).denominator != 1 for d in (3, 6))
+
+
 def solution_reason(solution: str, stem: str, gold: str, name: str) -> str | None:
     """Why the source's worked solution does not support its boxed gold, None when it does.
 
     plus_minus: the solution's prose writes a plus-minus before the gold's magnitude (the answer has two signs);
     several_answers: it boxes two or more different values; rounded: it rounds, approximates, truncates or drops a
     fraction on the way and the question does not ask for that (round / nearest / approximately / whole / estimate in
-    the stem); inexact_step (GSM8K-style only, whose solutions are plain arithmetic): a written arithmetic step does not
-    hold exactly (inexact_step()); solution_doubts (GSM8K-style only; the TIR solutions retry their code in these words):
-    the solution calls the question a mistake, ambiguous or impossible, rephrases it or fills a gap by assuming;
-    worked_disagrees: its final worked value (worked_answer) is not the gold
-    (worked_agrees); no_worked_answer: it shows no worked value at all."""
+    the stem); repeating_decimal (GSM8K-style only): the gold is a third or a sixth cut short (repeating_decimal())
+    and the question does not ask for rounding; inexact_step (GSM8K-style only, whose solutions are plain
+    arithmetic): a written arithmetic step does not hold exactly (inexact_step()); solution_doubts (GSM8K-style only;
+    the TIR solutions retry their code in these words): the solution calls the question a mistake, ambiguous or
+    impossible, rephrases it or fills a gap by assuming; worked_disagrees: its final worked value (worked_answer) is
+    not the gold (worked_agrees); no_worked_answer: it shows no worked value at all."""
     prose = _prose(solution)
     magnitude = gold.lstrip("-")
     if re.search("(?:" + _PLUS_MINUS.pattern + r")\s*\\?\(?\s*" + re.escape(magnitude) + r"(?![\d./])", prose):
@@ -443,6 +484,8 @@ def solution_reason(solution: str, stem: str, gold: str, name: str) -> str | Non
         return "several_answers"
     if _ROUNDING.search(prose) and not re.search(r"\bround|\bnearest\b|\bapproximat|\bwhole\b|\bestimat", stem, re.I):
         return "rounded"
+    if name == GSM8K and repeating_decimal(gold) and not re.search(r"\bround|\bnearest\b|\bapproximat|\bestimat", stem, re.I):
+        return "repeating_decimal"
     if name == GSM8K and inexact_step(prose) is not None:
         return "inexact_step"
     if name == GSM8K and _DOUBTS.search(prose):
@@ -572,6 +615,43 @@ def read_tulu(path: str, wanted_ids: set[str], wanted_bases: set[str]) -> tuple[
     return by_id, by_base
 
 
+def read_cot(path: str, wanted_bases: set[str]) -> dict[str, list[str | None]]:
+    """base_id of the problem -> the last \\boxed{} of each of its NuminaMath-CoT solutions (None for one without a box),
+    for the wanted base_ids only."""
+    out: dict[str, list[str | None]] = {}
+    for row in _iter_rows(path, ["problem", "solution"]):
+        problem = row.get("problem")
+        if not isinstance(problem, str):
+            continue
+        bid = base_id(problem)
+        if bid in wanted_bases:
+            out.setdefault(bid, []).append(last_boxed(str(row.get("solution") or "")))
+    return out
+
+
+def cot_agrees(boxed: str | None, gold: str) -> bool:
+    """A CoT solution's box is the gold: the same number after parse_gold, or equal by math-verify (math_answer.py's
+    comparer). No float tolerance: a CoT box of 0.489 is not 43/88."""
+    if boxed is None:
+        return False
+    parsed = parse_gold(boxed)
+    if parsed is not None and same_number(parsed, gold):
+        return True
+    from math_verify import parse
+    from math_verify import verify
+
+    return _mv_equal(parse, verify, boxed.strip(), gold)
+
+
+def cot_reason(boxes: list[str | None] | None, gold: str) -> str | None:
+    """cot_unmatched: no NuminaMath-CoT problem has the row's normalised text (base_id); cot_disagrees: one of the
+    matched CoT solutions boxes another answer (a text with two CoT answers is doubtful too); None when every one
+    agrees."""
+    if not boxes:
+        return "cot_unmatched"
+    return None if all(cot_agrees(box, gold) for box in boxes) else "cot_disagrees"
+
+
 def read_reference(path: str, wanted_bases: set[str]) -> dict[str, list[str]]:
     """base_id of the problem -> its expected_answer values (OpenMathInstruct-2's, via the Tulu GSM8K subset)."""
     out: dict[str, list[str]] = {}
@@ -669,6 +749,7 @@ def build(
     source_info: dict | None = None,
     maths_manifest_sha256: str | None = None,
     built_at: str | None = None,
+    cot_path: str | None = None,
 ) -> tuple[dict, str]:
     """Write out/pool.jsonl and out/manifest.json; (manifest, manifest sha256)."""
     # pass 1: the candidates
@@ -676,6 +757,7 @@ def build(
     candidates: dict[str, int] = Counter()
     cand_ids: set[str] = set()
     cand_bases: set[str] = set()
+    numina_bases: set[str] = set()
     for _, row in _pool_rows(pool_path):
         rows_read += 1
         name = _candidate(row)
@@ -683,9 +765,12 @@ def build(
             candidates[name] += 1
             cand_ids.add(str(row["source_id"]))
             cand_bases.add(str(row["base_id"]))
+            if name == NUMINA:
+                numina_bases.add(str(row["base_id"]))
     base_text = read_base_prompts(base_prompts_path, cand_bases)
     by_id, by_base = read_tulu(tulu_path, cand_ids, cand_bases)
     reference = read_reference(reference_path, cand_bases) if reference_path else None
+    cot = read_cot(cot_path, numina_bases) if cot_path else None
     index = overlap_index(maths_texts(maths_paths))
 
     stats = {name: Counter() for name in CHECKABLE_PREFIXES.values()}
@@ -705,7 +790,7 @@ def build(
             if name is not None:
                 s = stats[name]
                 sid, bid = str(row["source_id"]), str(row["base_id"])
-                reason, gold, base = _judge(sid, bid, name, by_id, by_base, reference, base_text, seen_bases, s)
+                reason, gold, base = _judge(sid, bid, name, by_id, by_base, reference, base_text, seen_bases, s, cot)
                 text = base["prompt"] if base else base_text.get(bid) or (by_id[sid].user if sid in by_id else None)
                 hit = overlapping(text, index) if text else None
                 if hit is not None:
@@ -746,7 +831,8 @@ def build(
         "description": (
             "The IF pool with its maths-prompt rows rebuilt as checkable IF questions (answer_rules reward) where the "
             "source's reference answer is one number, the question asks for that one number and the source's worked "
-            "solution reaches it; every other row copied byte for byte; rows overlapping the maths pool dropped. "
+            "solution reaches it (NuminaMath-TIR: and NuminaMath-CoT boxes it too); every other row copied byte for "
+            "byte; rows overlapping the maths pool dropped. "
             "ops/tools/side_tournament/build_checkable_if.py."
         ),
         "sources": source_info or {},
@@ -762,6 +848,13 @@ def build(
                 "step_tolerance": str(STEP_TOLERANCE),
                 "rule": "stem_reason, then solution_reason (build_checkable_if.py); a filtered row stays a plain IF row",
             },
+            "numina_cot": (
+                f"{NUMINA} only, after the other gold filters: the last box of every {NUMINA_COT_DATASET} solution of the "
+                "same problem (base_id) must equal the gold (cot_agrees); no match is cot_unmatched, another answer "
+                "cot_disagrees"
+                if cot_path
+                else "not applied (no --numina-cot)"
+            ),
             "second_reference": (
                 f"{GSM8K} only: expected_answer of nvidia/OpenMathInstruct-2 as {GSM8K_REF_DATASET} carries it"
                 if reference_path
@@ -779,6 +872,7 @@ def build(
                         "joined_by_base_id",
                         "second_reference_agrees",
                         "no_second_reference",
+                        "cot_matched",
                         "base_prompt_from_source",
                         "overlap_dropped",
                         "checkable",
@@ -818,7 +912,9 @@ def build(
     return manifest, hashlib.sha256(raw).hexdigest()
 
 
-def _judge(sid, bid, name, by_id, by_base, reference, base_text, seen_bases, s) -> tuple[str | None, str | None, dict | None]:
+def _judge(
+    sid, bid, name, by_id, by_base, reference, base_text, seen_bases, s, cot=None
+) -> tuple[str | None, str | None, dict | None]:
     """(reason it is not checkable or None, normalised gold, base prompt dict) of one candidate row; counts the join."""
     if bid in seen_bases:
         return "duplicate_base", None, None
@@ -856,9 +952,23 @@ def _judge(sid, bid, name, by_id, by_base, reference, base_text, seen_bases, s) 
         if base_id(text) != bid:
             return "no_base_prompt", None, None
     reason = stem_reason(text) or solution_reason(source.solution, text, gold, name)
+    if reason is None and name == NUMINA and cot is not None:
+        if cot.get(bid):
+            s["cot_matched"] += 1
+        reason = cot_reason(cot.get(bid), gold)
     if reason is not None:
         return reason, None, None
     return None, gold, {"base_id": bid, "source": "if_multi", "source_id": sid, "prompt": text}
+
+
+def cot_files(path: str, revision: str | None) -> dict[str, str]:
+    """name -> sha256 of the CoT source files (the parquet files of a directory, else the one file); at the pinned
+    NUMINA_COT_REVISION they must be exactly NUMINA_COT_FILES."""
+    names = sorted(n for n in os.listdir(path) if n.endswith(".parquet")) if os.path.isdir(path) else [path]
+    files = {os.path.basename(n): _sha256(os.path.join(path, n) if os.path.isdir(path) else n) for n in names}
+    if revision == NUMINA_COT_REVISION and files != NUMINA_COT_FILES:
+        raise CheckableBuildError(f"{path}: the files are not {NUMINA_COT_DATASET}@{NUMINA_COT_REVISION} (NUMINA_COT_FILES)")
+    return files
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -869,6 +979,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tulu-revision", help="the mixture's pinned revision (recorded)")
     parser.add_argument("--gsm8k-ref", help=f"{GSM8K_REF_DATASET}'s parquet (second reference of the GSM8K-style rows)")
     parser.add_argument("--gsm8k-ref-revision", help="its pinned revision (recorded)")
+    parser.add_argument("--numina-cot", help=f"{NUMINA_COT_DATASET}: its parquet directory or a jsonl (second answer source)")
+    parser.add_argument("--numina-cot-revision", help=f"its revision; {NUMINA_COT_REVISION} is checked against NUMINA_COT_FILES")
     parser.add_argument("--maths-pool", action="append", required=True, help="a maths pool file (jsonl with prompt); repeatable")
     parser.add_argument("--maths-manifest", help="the maths pool's manifest.json (its sha256 is recorded)")
     parser.add_argument("--out", required=True)
@@ -881,9 +993,24 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.gsm8k_ref:
         info["second_reference"] = {"dataset": GSM8K_REF_DATASET, "revision": args.gsm8k_ref_revision}
+    if args.numina_cot:
+        info["numina_cot"] = {
+            "dataset": NUMINA_COT_DATASET,
+            "revision": args.numina_cot_revision,
+            "files": cot_files(args.numina_cot, args.numina_cot_revision),
+        }
     maths_sha = _sha256(args.maths_manifest) if args.maths_manifest else None
     manifest, sha = build(
-        args.pool, args.out, args.tulu, args.maths_pool, args.base_prompts, args.gsm8k_ref, args.version, info, maths_sha
+        args.pool,
+        args.out,
+        args.tulu,
+        args.maths_pool,
+        args.base_prompts,
+        args.gsm8k_ref,
+        args.version,
+        info,
+        maths_sha,
+        cot_path=args.numina_cot,
     )
     print(json.dumps({"counts": manifest["counts"], "files": manifest["files"], "manifest_sha256": sha}, indent=1))
     return 0
