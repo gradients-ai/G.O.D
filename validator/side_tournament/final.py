@@ -93,7 +93,7 @@ logger = get_logger(__name__)
 BOSS_HOTKEY = EMISSION_BURN_HOTKEY
 
 # D7 (WanderingWeights 2026-12-26) and the emission split of 2027-01-01: a fixed emission to 1st and 2nd. SIDE_PRIZE_SHARE is
-# the share of miner emissions the side tournament pays, the Cascade pool (EMISSION_CASCADE_SHARE, 20%). The places split it
+# the share of miner emissions the side tournament pays, the Cascade pool (EMISSION_CASCADE_SHARE, 22.5%). The places split it
 # 95/5 like the other tournaments' base shares. Each payout row records its place share times SIDE_PRIZE_SHARE; weight
 # setting pays the latest completed Cascade tournament's rows from the Cascade pool
 # (validator.scoring.tournaments.get_cascade_tournament_weights_from_data) once the Cascade split is on, and burns the pool

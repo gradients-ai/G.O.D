@@ -421,7 +421,7 @@ FIRST, SECOND = EMISSION_CASCADE_SHARE * 0.95, EMISSION_CASCADE_SHARE * 0.05
     ],
 )
 def test_place_payouts_follow_the_main_tournaments_bonus_table(week_one, won, wins, expected):
-    assert final.SIDE_PRIZE_SHARE == pytest.approx(0.20)
+    assert final.SIDE_PRIZE_SHARE == pytest.approx(0.225)
     rows = final.place_payouts(A, B, week_one, won, None if week_one else C, challenger_boss_wins=wins)
     assert [(p, h) for p, h, _ in rows] == [(p, h) for p, h, _ in expected]
     assert [amount for _, _, amount in rows] == pytest.approx([final.SIDE_PRIZE_SHARE * share for _, _, share in expected])

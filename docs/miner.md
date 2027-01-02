@@ -386,11 +386,13 @@ Shares are fractions of the subnet's miner emission. They are fixed: participati
 
 | Tournament | Share from 18 January 2027 | Share from 21 December 2026 |
 | --- | --- | --- |
-| Text | 0.25 | 0.375 |
+| Text | 0.325 | 0.375 |
 | Image | 0 (paused) | 0 (paused) |
-| Compression | 0.20 | 0.325 |
-| Cascade | 0.20 | 0 |
-| Burned | 0.35 | 0.30 |
+| Compression | 0.25 | 0.325 |
+| Cascade | 0.225 | 0 |
+| Burned | 0.20 | 0.30 |
+
+The shares from 18 January 2027 (text 32.5%, compression 25%, Cascade 22.5%, burned 20%) are a starting point: the tournament shares are expected to rise over time, and the burned share to fall as they do.
 
 The burned share is set as weight on the burn hotkey, with every share that is not paid out. The Cascade share pays the latest completed Cascade tournament's verdict ([Payout](miner_cascade.md#payout)); with no verdict it is burned.
 

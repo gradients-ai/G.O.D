@@ -27,11 +27,11 @@ Three splits exist, and `get_emission_base_weights` in `emission_balance.py` ret
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `EMISSION_TEXT_SHARE` | 0.25 | Text's pool. |
-| `EMISSION_QUANT_SHARE` | 0.20 | Compression's pool. |
+| `EMISSION_TEXT_SHARE` | 0.325 | Text's pool. |
+| `EMISSION_QUANT_SHARE` | 0.25 | Compression's pool. |
 | `EMISSION_IMAGE_SHARE` | 0.0 | Image's pool; image tournaments are paused. |
-| `EMISSION_CASCADE_SHARE` | 0.20 | The Cascade pool. |
-| `EMISSION_BURN_SHARE` | 0.35 | One minus the four pools. |
+| `EMISSION_CASCADE_SHARE` | 0.225 | The Cascade pool. |
+| `EMISSION_BURN_SHARE` | 0.20 | One minus the four pools. |
 | `EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM` | 2027-01-18 00:00 UTC | The creation time its switch is decided on. |
 
 The Cascade pool pays the payout rows (`side_payouts`) of the latest completed Cascade tournament, read into the audit payload as `cascade_tournament_data` (`get_cascade_tournament_data` in `weights.py`). A row's amount is its share of miner emissions, so its fraction of the pool is the amount over `EMISSION_CASCADE_SHARE` (`get_cascade_tournament_weights_from_data` in `tournaments.py`): 95/5 between 1st and 2nd, plus 2nd's bonus per task won against the boss ([Payout](../../docs/miner_cascade.md#payout)). The whole pool is burned when no Cascade tournament has completed, when the latest one recorded no verdict, when it was created before `EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM`, or when its rows are not a valid split. An unfilled place and an unregistered hotkey are burned like any other unpaid share.

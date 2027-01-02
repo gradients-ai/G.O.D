@@ -1,4 +1,4 @@
-"""The Cascade split (decision of 2027-01-01): text 0.25, compression 0.20, image 0, Cascade 0.20, burn 0.35.
+"""The Cascade split (decision of 2027-01-02): text 0.325, compression 0.25, image 0, Cascade 0.225, burn 0.20.
 
 It is switched on by the tournaments, like the fixed split before it: once the latest completed text and compression
 tournaments were both created from EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM (Monday 18 January 2027). Until then the fixed
@@ -122,12 +122,12 @@ WEEK_ONE = final.place_payouts("c1", "c2", week_one=True, challenger_won=False, 
 
 class TestTheShares:
     def test_the_new_split(self):
-        assert cts.EMISSION_TEXT_SHARE == 0.25
-        assert cts.EMISSION_QUANT_SHARE == 0.20
+        assert cts.EMISSION_TEXT_SHARE == 0.325
+        assert cts.EMISSION_QUANT_SHARE == 0.25
         assert cts.EMISSION_IMAGE_SHARE == 0.0
-        assert cts.EMISSION_CASCADE_SHARE == 0.20
-        assert cts.EMISSION_BURN_SHARE == pytest.approx(0.35, abs=1e-12)
-        assert cascade_split() == {TEXT: 0.25, QUANT: 0.20, IMAGE: 0.0, CASCADE: 0.20}
+        assert cts.EMISSION_CASCADE_SHARE == 0.225
+        assert cts.EMISSION_BURN_SHARE == pytest.approx(0.20, abs=1e-12)
+        assert cascade_split() == {TEXT: 0.325, QUANT: 0.25, IMAGE: 0.0, CASCADE: 0.225}
 
     @pytest.mark.parametrize("split", [cascade_split, fixed_split], ids=["cascade", "pre_cascade"])
     def test_pools_and_burn_sum_to_one(self, split):
@@ -190,14 +190,14 @@ class TestTheSwitch:
     async def test_after_the_effective_date_the_new_split_is_paid(self):
         audit = await _audit(ALL_AFTER, WEEK_ONE)
 
-        assert audit.text_tournament_weight == 0.25
-        assert audit.quant_tournament_weight == 0.20
+        assert audit.text_tournament_weight == 0.325
+        assert audit.quant_tournament_weight == 0.25
         assert audit.image_tournament_weight == 0.0
-        assert audit.cascade_tournament_weight == 0.20
-        assert audit.burn_weight == pytest.approx(0.35, abs=1e-12)
+        assert audit.cascade_tournament_weight == 0.225
+        assert audit.burn_weight == pytest.approx(0.20, abs=1e-12)
         weights = await _node_weights(audit)
-        assert weights["t1"] == pytest.approx(0.95 * 0.25)
-        assert weights["q1"] == pytest.approx(0.95 * 0.20)
+        assert weights["t1"] == pytest.approx(0.95 * 0.325)
+        assert weights["q1"] == pytest.approx(0.95 * 0.25)
 
     async def test_burn_details_carry_the_cascade_pool(self):
         latest = {t: _completed(t, AFTER) for t in (TEXT, QUANT)}
@@ -208,8 +208,8 @@ class TestTheSwitch:
         with patch("validator.scoring.emission_balance.get_latest_completed_tournament", latest_completed):
             burn = await get_tournament_burn_details(MagicMock())
 
-        assert burn.cascade_tournament_weight == 0.20
-        assert burn.burn_weight == pytest.approx(0.35, abs=1e-12)
+        assert burn.cascade_tournament_weight == 0.225
+        assert burn.burn_weight == pytest.approx(0.20, abs=1e-12)
         assert burn.text_burn_proportion == burn.quant_burn_proportion == 0.0
 
 
@@ -217,10 +217,10 @@ class TestTheCascadePool:
     async def test_week_one_pays_the_winner_and_the_runner_up_95_5(self):
         weights = await _node_weights(await _audit(ALL_AFTER, WEEK_ONE))
 
-        assert weights["c1"] == pytest.approx(0.95 * 0.20)
-        assert weights["c2"] == pytest.approx(0.05 * 0.20)
+        assert weights["c1"] == pytest.approx(0.95 * 0.225)
+        assert weights["c2"] == pytest.approx(0.05 * 0.225)
         # Both places of every pool are paid: the burn node gets the burn share only.
-        assert weights[BURN] == pytest.approx(0.35, abs=1e-12)
+        assert weights[BURN] == pytest.approx(0.20, abs=1e-12)
 
     async def test_the_boss_holds_and_the_challenger_gets_the_bonus_per_win(self):
         payouts = final.place_payouts(
@@ -228,15 +228,15 @@ class TestTheCascadePool:
         )
         weights = await _node_weights(await _audit(ALL_AFTER, payouts))
 
-        assert weights["c_champ"] == pytest.approx(0.85 * 0.20)
-        assert weights["c1"] == pytest.approx(0.15 * 0.20)
+        assert weights["c_champ"] == pytest.approx(0.85 * 0.225)
+        assert weights["c1"] == pytest.approx(0.15 * 0.225)
 
     async def test_the_challenger_takes_the_crown_and_the_old_champion_is_2nd(self):
         payouts = final.place_payouts("c1", "c2", week_one=False, challenger_won=True, boss_owner="c_champ")
         weights = await _node_weights(await _audit(ALL_AFTER, payouts))
 
-        assert weights["c1"] == pytest.approx(0.95 * 0.20)
-        assert weights["c_champ"] == pytest.approx(0.05 * 0.20)
+        assert weights["c1"] == pytest.approx(0.95 * 0.225)
+        assert weights["c_champ"] == pytest.approx(0.05 * 0.225)
         assert weights["c2"] == 0.0
 
     async def test_no_verdict_burns_the_pool(self):
@@ -246,34 +246,34 @@ class TestTheCascadePool:
 
         assert audit.cascade_tournament_data.payouts == []
         assert weights["c1"] == weights["c2"] == weights["c_champ"] == 0.0
-        assert weights[BURN] == pytest.approx(0.35 + 0.20, abs=1e-12)
+        assert weights[BURN] == pytest.approx(0.20 + 0.225, abs=1e-12)
 
     async def test_no_completed_cascade_tournament_burns_the_pool(self):
         audit = await _audit({TEXT: AFTER, QUANT: AFTER}, WEEK_ONE)
         weights = await _node_weights(audit)
 
         assert audit.cascade_tournament_data is None
-        assert weights[BURN] == pytest.approx(0.55, abs=1e-12)
+        assert weights[BURN] == pytest.approx(0.425, abs=1e-12)
 
     async def test_a_cascade_tournament_created_before_the_split_burns_the_pool(self):
         """Its rows were recorded at another prize share; the pool is not paid on them."""
         weights = await _node_weights(await _audit({TEXT: AFTER, QUANT: AFTER, CASCADE: BEFORE}, WEEK_ONE))
 
         assert weights["c1"] == 0.0
-        assert weights[BURN] == pytest.approx(0.55, abs=1e-12)
+        assert weights[BURN] == pytest.approx(0.425, abs=1e-12)
 
     async def test_an_unfilled_2nd_place_is_burned(self):
         payouts = final.place_payouts("c1", None, week_one=True, challenger_won=False, boss_owner=None)
         weights = await _node_weights(await _audit(ALL_AFTER, payouts))
 
-        assert weights["c1"] == pytest.approx(0.95 * 0.20)
-        assert weights[BURN] == pytest.approx(0.35 + 0.05 * 0.20, abs=1e-12)
+        assert weights["c1"] == pytest.approx(0.95 * 0.225)
+        assert weights[BURN] == pytest.approx(0.20 + 0.05 * 0.225, abs=1e-12)
 
     async def test_an_unregistered_cascade_winner_is_burned(self):
         weights = await _node_weights(await _audit(ALL_AFTER, WEEK_ONE), [hotkey for hotkey in HOTKEYS if hotkey != "c1"])
 
-        assert weights["c2"] == pytest.approx(0.05 * 0.20)
-        assert weights[BURN] == pytest.approx(0.35 + 0.95 * 0.20, abs=1e-12)
+        assert weights["c2"] == pytest.approx(0.05 * 0.225)
+        assert weights[BURN] == pytest.approx(0.20 + 0.95 * 0.225, abs=1e-12)
 
     async def test_the_auditor_rebuilds_the_same_weights_from_the_upload(self):
         audit = await _audit(ALL_AFTER, WEEK_ONE)

@@ -82,14 +82,15 @@ EMISSION_CASCADE_SPLIT_EFFECTIVE_FROM = datetime(2027, 1, 18, tzinfo=timezone.ut
 # Fixed share of miner emissions per tournament type once the Cascade switch is on. Participation moves nothing. The
 # Cascade pool is paid by the payout rows of the latest completed Cascade tournament (side_payouts); with no verdict, or
 # with a Cascade tournament created before the switch, it is burned. The rest, EMISSION_BURN_SHARE, is burned: it is paid
-# to EMISSION_BURN_HOTKEY with the undistributed weight.
-EMISSION_TEXT_SHARE = 0.25
-EMISSION_QUANT_SHARE = 0.20
+# to EMISSION_BURN_HOTKEY with the undistributed weight. WanderingWeights, 2027-01-02: a starting point, expected to rise
+# over time (the burn falls as it does).
+EMISSION_TEXT_SHARE = 0.325
+EMISSION_QUANT_SHARE = 0.25
 EMISSION_IMAGE_SHARE = 0.0  # image tournaments are paused (validator.tournament.constants.PAUSED_TOURNAMENT_TYPES)
-EMISSION_CASCADE_SHARE = 0.20
-EMISSION_BURN_SHARE = 1.0 - (
-    EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSION_IMAGE_SHARE + EMISSION_CASCADE_SHARE
-)  # 0.35
+EMISSION_CASCADE_SHARE = 0.225
+EMISSION_BURN_SHARE = round(
+    1.0 - (EMISSION_TEXT_SHARE + EMISSION_QUANT_SHARE + EMISSION_IMAGE_SHARE + EMISSION_CASCADE_SHARE), 12
+)  # 0.2
 
 # The fixed split paid from EMISSION_SPLIT_EFFECTIVE_FROM until the Cascade switch is on. No Cascade pool.
 PRE_CASCADE_EMISSION_TEXT_SHARE = 0.375
