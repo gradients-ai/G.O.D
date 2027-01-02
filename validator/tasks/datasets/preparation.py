@@ -184,7 +184,7 @@ async def load_dataset_from_s3(
                 if file_size > max_file_size_bytes:
                     raise ValueError(f"File size {file_size} exceeds max file size {max_file_size_bytes}")
 
-            dataset = load_dataset("json", data_files=local_file_path, split="train", trust_remote_code=False)
+            dataset = load_dataset("json", data_files=local_file_path, split="train")
 
             return dataset
     except Exception as e:
@@ -381,7 +381,7 @@ async def download_and_load_dataset(
         try:
             revision = resolve_code_free_hub_dataset(dataset_name)
             config_name = get_default_dataset_config(dataset_name, revision=revision)
-            dataset = load_dataset(dataset_name, config_name, revision=revision, trust_remote_code=False)
+            dataset = load_dataset(dataset_name, config_name, revision=revision)
         except Exception as e:
             if is_transient_hub_error(e):
                 raise DataFetchError(f"could not load {dataset_name} from the hub: {type(e).__name__}: {e}") from e

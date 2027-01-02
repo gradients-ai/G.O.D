@@ -238,7 +238,7 @@ async def load_and_merge_multiple_datasets(
     try:
         revision = resolve_code_free_hub_dataset(primary_id)
         config_name = get_default_dataset_config(primary_id, revision=revision)
-        dataset = load_dataset(primary_id, config_name, revision=revision, trust_remote_code=False)
+        dataset = load_dataset(primary_id, config_name, revision=revision)
 
         if isinstance(dataset, dict):
             if "train" in dataset:
@@ -304,7 +304,7 @@ async def load_and_merge_multiple_datasets(
                 logger.info(f"Loading {dataset_id} with config {config_name} and columns {columns}")
                 logger.info(f"Column mapping: {column_mapping}")
 
-                dataset = load_dataset(dataset_id, config_name, revision=revision, trust_remote_code=False)
+                dataset = load_dataset(dataset_id, config_name, revision=revision)
 
                 # Handle DatasetDict vs Dataset
                 if hasattr(dataset, "column_names") and not isinstance(dataset, dict):

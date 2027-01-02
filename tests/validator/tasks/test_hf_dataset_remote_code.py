@@ -99,7 +99,7 @@ async def test_column_validation_loads_pinned_revision_without_remote_code(monke
     assert [c[0] for c in calls] == ["configs", "builder"]
     for _, kwargs in calls:
         assert kwargs["revision"] == SHA
-        assert kwargs["trust_remote_code"] is False
+        assert "trust_remote_code" not in kwargs  # datasets 4.x refuses the argument
 
 
 async def test_preparation_rejects_scripted_dataset(monkeypatch):
@@ -123,4 +123,4 @@ async def test_preparation_loads_pinned_revision_without_remote_code(monkeypatch
     monkeypatch.setattr(preparation, "load_dataset", fake_load_dataset)
     ds = await preparation.download_and_load_dataset("org/data", FileFormat.HF)
     assert len(ds) == 1
-    assert seen == {"revision": SHA, "trust_remote_code": False}
+    assert seen == {"revision": SHA}

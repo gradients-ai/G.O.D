@@ -74,14 +74,14 @@ def _hf_column_names_from_features_or_stream(dataset_id: str) -> set[str]:
     revision = resolve_code_free_hub_dataset(dataset_id)
     config_name = get_default_dataset_config(dataset_id, revision=revision)
 
-    builder = load_dataset_builder(dataset_id, name=config_name, revision=revision, trust_remote_code=False)
+    builder = load_dataset_builder(dataset_id, name=config_name, revision=revision)
     if builder.info and builder.info.features:
         feat = builder.info.features
         names = list(feat.keys())
         if names:
             return set(names)
 
-    dsd = load_dataset(dataset_id, config_name, revision=revision, streaming=True, trust_remote_code=False)
+    dsd = load_dataset(dataset_id, config_name, revision=revision, streaming=True)
 
     if isinstance(dsd, DatasetDict):
         errors: list[str] = []

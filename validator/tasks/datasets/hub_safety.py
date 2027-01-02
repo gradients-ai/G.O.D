@@ -2,8 +2,9 @@
 Guard for loading caller-selected Hugging Face datasets.
 
 datasets 2.x imports a repository's Python loading script when remote code is trusted, and it
-re-imports a previously cached dynamic module even when it is not. The validator therefore only
-loads code-free Hub repositories, pinned to the commit that was checked here.
+re-imports a previously cached dynamic module even when it is not. datasets 4.x (the pinned version) runs no loading
+script and takes no trust_remote_code argument. The validator still only loads code-free Hub repositories, pinned to the
+commit that was checked here, whatever datasets version is installed.
 """
 
 import os
