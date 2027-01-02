@@ -1120,6 +1120,28 @@ async def test_an_operator_cannot_conclude_while_a_finalists_terms_are_missing_b
     assert world.verdict["winner_hotkey"] == A and "dropped by an operator" in world.verdict["verdict_text"]
 
 
+async def test_terms_drop_refuses_a_player_whose_terms_are_stored_unless_forced(monkeypatch):
+    """A wrong --hotkey on a measured finalist does not cut it; --force does."""
+    from ops.tools.side_tournament import final_operator
+
+    world = World(None)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A], B: world.vectors[B]}
+    world.candidates = {h: {"hotkey": h, "repo": "r", "gates_passed": None, "gates": None} for h in (A, B)}
+    _store_terms(world, A, total=0.3)
+
+    async def round_result(tid, n, db):
+        return {"advanced_hotkeys": [A, B]}
+
+    monkeypatch.setattr(final.side_sql, "get_side_round_result", round_result)
+    with pytest.raises(SystemExit, match="terms are stored.*--force"):
+        await final_operator.run("terms-drop", TID, "typo", config.psql_db, hotkey=A, round_number=4)
+    assert (await final.final_state(TID, [A, B], config.psql_db))["terms"]["stored"] == [A]
+    out = await final_operator.run("terms-drop", TID, "on purpose", config.psql_db, hotkey=A, round_number=4, force=True)
+    assert "dropped by an operator" in out
+    assert (await final.final_state(TID, [A, B], config.psql_db))["terms"]["dropped"] == {A: "on purpose"}
+
+
 async def test_the_final_step_leaves_a_finalist_dropped_at_its_terms_out_of_the_ranking(monkeypatch):
     """An operator dropped A at its terms (final_operator terms-drop): the final ranks the others, A is named absent."""
     world = World(None)

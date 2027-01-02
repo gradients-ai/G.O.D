@@ -20,10 +20,30 @@ MEANS = {"h1": 0.60, "h2": 0.50, "h3": 0.40}
 
 @pytest.fixture
 def world(monkeypatch):
-    w = SimpleNamespace(rows=[], calls=[], alerts=[], accuracy={}, pending=set(), closed={}, repo_fault={}, boom=set())
+    w = SimpleNamespace(
+        rows=[], calls=[], alerts=[], accuracy={}, pending=set(), closed={}, repo_fault={}, boom=set(), before_insert=None
+    )
 
-    async def insert(tid, hotkey, benchmark, score, db, run_index=0, item_scores=None, details=None, round_number=4):
+    async def insert(
+        tid, hotkey, benchmark, score, db, run_index=0, item_scores=None, details=None, round_number=4, replace=True
+    ):
+        if w.before_insert is not None:
+            await w.before_insert(hotkey)
+        key = (hotkey, benchmark, round_number)
+        same = [r for r in w.rows if (r["hotkey"], r["benchmark"], r["round_number"]) == key]
+        if same and not replace:
+            return
+        w.rows = [r for r in w.rows if r not in same]
         w.rows.append(dict(hotkey=hotkey, benchmark=benchmark, score=score, details=details, round_number=round_number))
+
+    async def delete(tid, benchmark, db, round_number=None, hotkey=None):
+        before = len(w.rows)
+        w.rows = [
+            r
+            for r in w.rows
+            if not (r["benchmark"] == benchmark and round_number in (None, r["round_number"]) and hotkey in (None, r["hotkey"]))
+        ]
+        return before - len(w.rows)
 
     async def get(tid, db, benchmark=None, round_number=None):
         return [r for r in w.rows if benchmark in (None, r["benchmark"]) and round_number in (None, r["round_number"])]
@@ -50,6 +70,7 @@ def world(monkeypatch):
         w.alerts.append(message)
 
     monkeypatch.setattr(side_sql, "insert_side_benchmark", insert)
+    monkeypatch.setattr(side_sql, "delete_side_benchmarks", delete)
     monkeypatch.setattr(side_sql, "get_side_benchmarks", get)
     monkeypatch.setattr(gates, "run_round_gates", run_round_gates)
     monkeypatch.setattr(gates, "alert_operators", alert)
@@ -123,8 +144,32 @@ async def test_a_term_the_evaluator_charges_to_the_model_counts_zero_with_its_re
     assert h2["terms"]["heldout:maths"]["repo_fault"] is True and "failed 3 times" in h2["terms"]["heldout:maths"]["error"]
     assert h2["terms"]["heldout:if"]["error"] is None and h2["term_total"] == pytest.approx(0.25 * 0.6)  # the other term stands
     assert len(world.alerts) == 1 and "h2" in world.alerts[0] and "count 0" in world.alerts[0]
-    assert "terms-retry" in world.alerts[0]
+    # the final ranks on it in this same step: the alert does not offer a retry that would be refused
+    assert "terms-retry" not in world.alerts[0] and "the 0 stands" in world.alerts[0]
     assert await _step(world, FINAL) is True and len(world.alerts) == 1  # alerted once: the stored row ends it
+
+
+async def test_a_round_term_charged_to_the_model_offers_a_retry_before_the_round_is_published(world):
+    world.repo_fault = {("org/r1-h2", "mmlu_pro_term"): "the model has no full weights"}
+    assert await _step(world, 1) is True
+    assert len(world.alerts) == 1 and "count 0" in world.alerts[0]
+    assert "terms-retry tourn-terms --round 1 --hotkey h2" in world.alerts[0]
+
+
+async def test_a_drop_written_while_the_step_runs_is_never_overwritten(world):
+    """An operator drops h2 from another process after this step read the rows and before it writes h2's result."""
+
+    async def drop_first(hotkey):
+        if hotkey == "h2" and world.before_insert is not None:
+            world.before_insert = None
+            await round_terms.drop_player(TID, 1, "h2", "pod never starts", world.config.psql_db)
+
+    world.before_insert = drop_first
+    world.repo_fault = {("org/r1-h2", "mmlu_pro_term"): "the model has no full weights"}
+    assert await _step(world, 1) is True
+    assert await round_terms.dropped_players(TID, 1, None) == {"h2": "pod never starts"}
+    assert set(await round_terms.term_totals(TID, 1, None)) == {"h1", "h3"}
+    assert world.alerts == []  # the step wrote nothing for h2, so it alerts nothing for it
 
 
 async def test_a_failure_on_our_side_never_counts_it_holds_the_round(world):

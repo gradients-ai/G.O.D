@@ -84,8 +84,8 @@ def term_keys(round_number: int) -> set[int]:
 
 async def drop_player(tournament_id: str, round_number: int, hotkey: str, reason: str, db) -> None:
     """An operator's decision: the player is out of the round (its term evals keep failing on our side, so the round would
-    wait). Its score row is written marked dropped (no term total): run_terms_step is done with it, and the cut
-    (extensions.round_cut) and the final's ranking leave it out. Replaces a stored row."""
+    wait). Its score row is written marked dropped (no term total): run_terms_step is done with it (it never writes over
+    a stored row), and the cut (extensions.round_cut) and the final's ranking leave it out. Replaces a stored row."""
     record = {DROPPED_KEY: reason or "dropped by an operator", "terms": {}, "term_total": 0.0, "combined_score": None}
     await side_sql.delete_side_benchmarks(tournament_id, SCORE_TERMS_BENCHMARK, db, round_number=round_number, hotkey=hotkey)
     await side_sql.insert_side_benchmark(
@@ -212,17 +212,36 @@ async def run_terms_step(
         if len(results[hotkey]) < len(terms):
             continue
         record = term_record(terms, results[hotkey], float(test_means.get(hotkey, 0.0)))
+        # never over a row written since this step read them (an operator's drop in another process): the drop stands
         await side_sql.insert_side_benchmark(
-            tournament_id, hotkey, SCORE_TERMS_BENCHMARK, record["combined_score"], db, details=record, round_number=round_number
+            tournament_id,
+            hotkey,
+            SCORE_TERMS_BENCHMARK,
+            record["combined_score"],
+            db,
+            details=record,
+            round_number=round_number,
+            replace=False,
         )
+        now_stored = (await get_term_rows(tournament_id, round_number, db)).get(hotkey)
+        if now_stored is not None and now_stored.get(DROPPED_KEY):
+            stored[hotkey] = now_stored
+            continue
         stored[hotkey] = record
         failed = {name: entry["error"] for name, entry in record["terms"].items() if entry["error"]}
         if failed:
             shown = "; ".join(f"{name}: {why}" for name, why in failed.items())
+            if round_number == stages.SIDE_FINAL_ROUND_NUMBER:  # ranked in this same step: a retry would come too late
+                after = "The final ranks the finalists on it now: the 0 stands."
+            else:
+                after = (
+                    "The round is cut on it; to measure again before the round is published: python -m "
+                    f"ops.tools.side_tournament.final_operator terms-retry {tournament_id} --round {round_number} "
+                    f"--hotkey {hotkey}"
+                )
             await gates.alert_operators(
                 config,
                 f"Cascade {tournament_id}: round {round_number} score term(s) of {hotkey} count 0: the evaluator charged "
-                f"the model's own failure ({shown}). To measure again: python -m ops.tools.side_tournament.final_operator "
-                f"terms-retry {tournament_id} --round {round_number} --hotkey {hotkey}",
+                f"the model's own failure ({shown}). {after}",
             )
     return all(hotkey in stored for hotkey in players)

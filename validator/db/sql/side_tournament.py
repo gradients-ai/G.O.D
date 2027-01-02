@@ -450,8 +450,15 @@ async def insert_side_benchmark(
     item_scores: list[float | None] | None = None,
     details: dict | None = None,
     round_number: int = SIDE_FINAL_ROUND_NUMBER,
+    replace: bool = True,
 ) -> None:
-    """One benchmark run of a model in a round (the final by default). item_scores may hold None (an item not scored)."""
+    """One benchmark run of a model in a round (the final by default). item_scores may hold None (an item not scored).
+    replace False: a stored row of the same key is kept (the insert does nothing)."""
+    on_conflict = (
+        "DO UPDATE SET score = EXCLUDED.score, item_scores = EXCLUDED.item_scores, details = EXCLUDED.details"
+        if replace
+        else "DO NOTHING"
+    )
     async with await psql_db.connection() as connection:
         connection: Connection
         await connection.execute(
@@ -460,7 +467,7 @@ async def insert_side_benchmark(
                 (tournament_id, round_number, hotkey, benchmark, run_index, score, item_scores, details)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::JSONB)
             ON CONFLICT (tournament_id, round_number, hotkey, benchmark, run_index)
-            DO UPDATE SET score = EXCLUDED.score, item_scores = EXCLUDED.item_scores, details = EXCLUDED.details
+            {on_conflict}
             """,
             tournament_id,
             round_number,

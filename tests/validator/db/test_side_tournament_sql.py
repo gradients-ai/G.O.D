@@ -81,6 +81,7 @@ def test_the_benchmarks_round_migration_adds_round_number_to_the_key():
     assert "ON CONFLICT (tournament_id, round_number, hotkey, benchmark, run_index)" in inspect.getsource(
         side_tournament.insert_side_benchmark
     )
+    assert "DO NOTHING" in inspect.getsource(side_tournament.insert_side_benchmark)  # replace=False keeps a stored row
 
 
 def test_the_cascade_migration_is_a_full_pair_followed_by_the_head_to_heads_column():
@@ -326,6 +327,8 @@ async def test_helpers_round_trip(connection: asyncpg.Connection):
 
     await side_tournament.insert_side_benchmark("side_1", "hk", "ifeval", 0.7, db, details={"n": 3})
     assert len(await side_tournament.get_side_benchmarks("side_1", db, benchmark="ifeval")) == 1
+    await side_tournament.insert_side_benchmark("side_1", "hk", "ifeval", 0.1, db, replace=False)
+    assert [row["score"] for row in await side_tournament.get_side_benchmarks("side_1", db, benchmark="ifeval")] == [0.7]
     await side_tournament.insert_side_benchmark("side_1", "hk", "tb2", 0.5, db, item_scores=[1.0, None], round_number=1)
     await side_tournament.insert_side_benchmark("side_1", "hk", "tb2", 0.6, db, item_scores=[0.0, 1.0])
     rows = await side_tournament.get_side_benchmarks("side_1", db, benchmark="tb2")

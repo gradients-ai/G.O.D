@@ -969,17 +969,26 @@ async def retry_terms_by_operator(tournament_id: str, round_number: int, config:
     return text
 
 
-async def drop_term_player_by_operator(tournament_id: str, round_number: int, hotkey: str, reason: str, config: Config) -> str:
+async def drop_term_player_by_operator(
+    tournament_id: str, round_number: int, hotkey: str, reason: str, config: Config, force: bool = False
+) -> str:
     """final_operator terms-drop: take one player out of the round because its score terms cannot be measured on our side
     (round_terms.drop_player): it is out of the cut and the ranking (the final: of the ranking, as an absent finalist), and
     the round goes on. Refused once the round is published (the final: a verdict recorded), while a benchmark run is live,
-    or for a hotkey without a test vector in the round."""
+    for a hotkey without a test vector in the round, or (unless force) for a player whose terms are stored: only a player
+    still missing its terms (running, retrying or parked) is dropped, so a wrong hotkey cannot cut a measured player."""
     db = config.psql_db
     _term_players_round(round_number)
     await _refuse_once_decided(tournament_id, round_number, db)
     await _refuse_while_live(tournament_id, db)
     if hotkey not in await _term_players(tournament_id, round_number, db):
         raise FinalOperatorError(f"{hotkey} has no test vector in round {round_number}: not a player of its terms")
+    stored = (await round_terms.get_term_rows(tournament_id, round_number, db)).get(hotkey)
+    if stored is not None and not stored.get(round_terms.DROPPED_KEY) and not force:
+        raise FinalOperatorError(
+            f"{hotkey}'s terms are stored in round {round_number} (term total {stored.get('term_total')}): not held, so not "
+            "dropped (--force to drop it anyway)"
+        )
     await round_terms.drop_player(tournament_id, round_number, hotkey, reason, db)
     text = f"Cascade {tournament_id} round {round_number}: {hotkey} dropped by an operator ({reason}); the round goes on."
     logger.warning(text)
