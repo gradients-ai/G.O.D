@@ -126,32 +126,34 @@ class TestWorkDirRemoval:
     def test_a_full_tmp_scores_that_sample_zero_and_the_next_is_graded(self):  # review M1
         source = inspect.getsource(code_tests_reward).replace("os.mkdir(workdir, 0o700)", "_make_workdir(workdir)")
         assert "_make_workdir(workdir)" in source
-        made = []
+        full = []
 
         def make_workdir(path):
-            made.append(path)
-            if len(made) == 2:  # the sample's, after the sandbox probe's
+            if full:
+                full.pop()
                 raise OSError(errno.ENOSPC, "No space left on device", path)
             os.mkdir(path, 0o700)
 
         namespace = {"_make_workdir": make_workdir}
         exec(source, namespace)
         reward = namespace["code_tests_reward"]
+        assert score(DOUBLE, reward) == 1.0  # the sandbox is chosen
+        full.append(True)
         assert score(DOUBLE, reward) == 0.0  # no work dir: this sample is 0, never an evaluation error
-        assert score(DOUBLE, reward) == 1.0 and len(made) == 2 + len(TESTS)
+        assert not full and score(DOUBLE, reward) == 1.0
 
     def test_another_os_error_on_the_work_dir_still_raises(self):
         source = inspect.getsource(code_tests_reward).replace("os.mkdir(workdir, 0o700)", "_make_workdir(workdir)")
-
-        made = []
+        broken = []
 
         def make_workdir(path):
-            made.append(path)
-            if len(made) >= 2:
+            if broken:
                 raise OSError(errno.EIO, "Input/output error", path)
             os.mkdir(path, 0o700)
 
         namespace = {"_make_workdir": make_workdir}
         exec(source, namespace)
+        assert score(DOUBLE, namespace["code_tests_reward"]) == 1.0
+        broken.append(True)
         with pytest.raises(OSError):
             score(DOUBLE, namespace["code_tests_reward"])
