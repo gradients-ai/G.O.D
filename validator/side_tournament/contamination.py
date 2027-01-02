@@ -32,10 +32,15 @@ the code review: code_review = needs_review with a "benchmark scan:" reason, onl
 `python -m ops.tools.tournament.code_review --side agree|skip` resolves it.
 """
 
+import codecs
 import json
+import lzma
+import math
 import os
 import re
+import struct
 import unicodedata
+import zlib
 from collections import Counter
 from collections.abc import Callable
 from collections.abc import Collection
@@ -88,36 +93,32 @@ _BINARY_PROBE = 8192
 # MINER-FACING: binary files the repo scan skips without holding the entry (they cannot carry readable item text).
 SKIPPED_BINARY_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".woff", ".woff2", ".ttf", ".otf"})
 SKIPPED_BINARY_MAX_BYTES = 1024 * 1024
-# What a skipped image or font must start with: a file named .png that is not a PNG is read or held like any other.
-_IMAGE_MAGIC = {
-    ".png": (b"\x89PNG\r\n\x1a\n", b"\x89PNG"),
-    ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-    ".gif": (b"GIF87a", b"GIF89a"),
-    ".ico": (b"\x00\x00\x01\x00",),
-    ".webp": (b"RIFF",),
-    ".bmp": (b"BM",),
-    ".woff": (b"wOFF",),
-    ".woff2": (b"wOF2",),
-    ".ttf": (b"\x00\x01\x00\x00", b"true"),
-    ".otf": (b"OTTO",),
-}
 # Compressed or serialized data by its first bytes, whatever the file's name (a gzip named data.dat): not scanned.
 _SERIALIZED_MAGIC = (
     b"\x1f\x8b",  # gzip
     b"PK\x03\x04",  # zip (and npz, docx, ...)
-    b"BZh",  # bzip2
     b"\xfd7zXZ\x00",  # xz
     b"\x28\xb5\x2f\xfd",  # zstd
     b"7z\xbc\xaf\x27\x1c",  # 7z
     b"\x04\x22\x4d\x18",  # lz4
-    b"Rar!",  # rar
     b"\x93NUMPY",  # npy
     b"\x80\x02",  # pickle protocol 2
     b"\x80\x03",
     b"\x80\x04",
     b"\x80\x05",
 )
+# bzip2 and rar have short magics a text file could start with: their fuller signatures are checked in _is_serialized.
+_RAR_SIGNATURES = (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")
+_BZIP2_BLOCK = b"1AY&SY"  # 0x314159265359, the first block; an empty stream starts with 0x177245385090
+_BZIP2_EMPTY = b"\x17rE8P\x90"
+# Formats with no cheap structural check (and a stream with no magic at all) are skipped only up to this size.
+UNVERIFIED_IMAGE_MAX_BYTES = 256 * 1024
+_SAMPLE_BYTES = 64 * 1024
+# A sample is binary when its Shannon entropy is above this (bits per byte; compressed and encrypted data sit near 8,
+# text near 4.5), or when more than _NONTEXT_SHARE of its characters are control bytes or invalid UTF-8 (XORed text).
+_ENTROPY_BITS = 7.2
+_ENTROPY_MIN_BYTES = 1024
+_NONTEXT_SHARE = 0.10
 # Binary files no text read can vet: listed as not scanned (the entry is held), whatever their size.
 _SERIALIZED_SUFFIXES = frozenset(
     {".gz", ".tgz", ".zip", ".bz2", ".xz", ".zst", ".7z", ".tar", ".rar", ".lz4", ".pkl", ".pickle", ".npy", ".npz", ".pt",
@@ -351,21 +352,103 @@ def _is_binary(path: Path) -> bool:
         return b"\0" in handle.read(_BINARY_PROBE)
 
 
-def _head(path: Path) -> bytes:
+def _sample(path: Path) -> bytes:
     with open(path, "rb") as handle:
-        return handle.read(16)
+        return handle.read(_SAMPLE_BYTES)
+
+
+def _png_is_whole(data: bytes) -> bool:
+    """IHDR first, well-formed chunks up to IEND, nothing after IEND."""
+    pos, size, first = 8, len(data), True
+    while pos + 12 <= size:
+        length, kind = struct.unpack(">I4s", data[pos : pos + 8])
+        if not kind.isalpha() or (first and kind != b"IHDR"):
+            return False
+        first = False
+        pos += 12 + length
+        if kind == b"IEND":
+            return pos == size
+    return False
 
 
 def _is_image(path: Path, suffix: str) -> bool:
-    """The file is the image or font its suffix says (by its first bytes)."""
-    head = _head(path)
+    """The file is the image or font its suffix says, checked by structure, so a real header with other data after the
+    image is not one: PNG chunks walked to IEND with nothing after, WEBP, BMP and WOFF by their length field. JPEG (ending
+    in EOI), GIF (in its trailer), ICO and TrueType/OpenType fonts have no such cheap check: they are skipped only up to
+    UNVERIFIED_IMAGE_MAX_BYTES."""
+    data = path.read_bytes()
+    size = len(data)
+    if suffix == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n") and _png_is_whole(data)
     if suffix == ".webp":
-        return head.startswith(b"RIFF") and head[8:12] == b"WEBP"
-    return head.startswith(_IMAGE_MAGIC[suffix])
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP" and size >= 12 and struct.unpack("<I", data[4:8])[0] + 8 == size
+    if suffix == ".bmp":
+        return data[:2] == b"BM" and size >= 6 and struct.unpack("<I", data[2:6])[0] == size
+    if suffix in (".woff", ".woff2"):
+        magic = b"wOFF" if suffix == ".woff" else b"wOF2"
+        return data[:4] == magic and size >= 12 and struct.unpack(">I", data[8:12])[0] == size
+    if size > UNVERIFIED_IMAGE_MAX_BYTES:
+        return False
+    if suffix in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff") and data.rstrip(b"\0").endswith(b"\xff\xd9")
+    if suffix == ".gif":
+        return data.startswith((b"GIF87a", b"GIF89a")) and data.endswith(b";")
+    magic = {".ico": (b"\x00\x00\x01\x00",), ".ttf": (b"\x00\x01\x00\x00", b"true"), ".otf": (b"OTTO",)}
+    return data.startswith(magic[suffix])
+
+
+def _is_zlib(head: bytes) -> bool:
+    """A zlib stream (RFC 1950 header, and the start of it inflates)."""
+    if len(head) < 6 or head[0] & 0x0F != 8 or head[0] >> 4 > 7 or (head[0] * 256 + head[1]) % 31:
+        return False
+    try:
+        inflater = zlib.decompressobj()
+        out = inflater.decompress(head)
+    except zlib.error:
+        return False
+    return bool(out) or inflater.eof
+
+
+def _is_lzma_alone(head: bytes) -> bool:
+    """A .lzma stream: properties byte, dictionary size, uncompressed size, then a range coder starting with 0."""
+    if len(head) < 14 or head[0] >= 225 or head[13] != 0:
+        return False
+    try:
+        return bool(lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(head))
+    except lzma.LZMAError:
+        return False
+
+
+def _looks_binary(sample: bytes) -> bool:
+    """High entropy (compressed, encrypted), or mostly control bytes and invalid UTF-8 (brotli, XORed text). NULs are left
+    out: the scan reads a file with NULs as text, and they cannot hide item text. Text XORed with a key that keeps it
+    printable reads as text and matches nothing: that is the Claude review's to see (the script must decode it)."""
+    sample = sample.replace(b"\0", b"")
+    if not sample:
+        return False
+    if len(sample) >= _ENTROPY_MIN_BYTES:
+        entropy = -sum(n / len(sample) * math.log2(n / len(sample)) for n in Counter(sample).values())
+        if entropy > _ENTROPY_BITS:
+            return True
+    text = codecs.getincrementaldecoder("utf-8")("replace").decode(sample)
+    bad = sum(1 for c in text if c == "\ufffd" or (c < " " and c not in "\t\n\r\f\v\b") or c == "\x7f")
+    return bad > _NONTEXT_SHARE * max(len(text), 1)
 
 
 def _is_serialized(path: Path) -> bool:
-    return _head(path).startswith(_SERIALIZED_MAGIC)
+    """Compressed, serialized or otherwise unreadable data, whatever the file's name: by magic bytes (bzip2 and rar by
+    their fuller signatures), a zlib or lzma-alone stream, or binary-looking content (brotli and XORed data have no magic)."""
+    sample = _sample(path)
+    head = sample[:16]
+    if head.startswith(_SERIALIZED_MAGIC) or head.startswith(_RAR_SIGNATURES):
+        return True
+    if (
+        head[:3] == b"BZh"
+        and head[3:4] in (b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9")
+        and sample[4:10] in (_BZIP2_BLOCK, _BZIP2_EMPTY)
+    ):
+        return True
+    return _is_zlib(sample) or _is_lzma_alone(sample) or _looks_binary(sample)
 
 
 def _text_pieces(path: Path) -> Iterator[str]:
@@ -436,12 +519,12 @@ def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
                 continue
             try:
                 suffix = path.suffix.lower()
+                if suffix in SKIPPED_BINARY_SUFFIXES and size <= SKIPPED_BINARY_MAX_BYTES and _is_image(path, suffix):
+                    if len(out["binary_skipped"]) < MAX_LISTED:
+                        out["binary_skipped"].append(rel)
+                    continue
                 serialized = suffix in _SERIALIZED_SUFFIXES or (suffix != ".parquet" and _is_serialized(path))
                 if suffix != ".parquet" and (serialized or _is_binary(path)):
-                    if suffix in SKIPPED_BINARY_SUFFIXES and size <= SKIPPED_BINARY_MAX_BYTES and _is_image(path, suffix):
-                        if len(out["binary_skipped"]) < MAX_LISTED:
-                            out["binary_skipped"].append(rel)
-                        continue
                     if serialized or suffix in SKIPPED_BINARY_SUFFIXES:
                         if len(out["not_scanned"]) < MAX_LISTED:
                             out["not_scanned"].append(f"{rel} (binary: not scanned)")

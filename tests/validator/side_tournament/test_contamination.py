@@ -169,7 +169,7 @@ def test_binary_looking_files_are_read_as_text_or_listed_and_hold_the_entry(inde
     (tmp_path / "spread.txt").write_bytes("\0".join(LCB_ITEM).encode())
     (tmp_path / "items.txt.gz").write_bytes(gzip.compress(AIME_ITEM.encode()))
     (tmp_path / "adapter.safetensors").write_bytes(b"{}" + b"\0" * 64)
-    (tmp_path / "logo.png").write_bytes(b"\x89PNG\0\0" + b"x" * 100)
+    (tmp_path / "logo.png").write_bytes(_png())
     out = contamination.scan_repo(tmp_path, index)
     assert sorted(m["path"] for m in out["matched_files"]) == ["items.txt", "spread.txt"]
     assert sorted(out["not_scanned"]) == ["adapter.safetensors (binary: not scanned)", "items.txt.gz (binary: not scanned)"]
@@ -193,7 +193,7 @@ def test_compressed_data_under_any_name_and_a_fake_image_hold_the_entry(index, t
     with zipfile.ZipFile(archive, "w") as handle:
         handle.writestr("items.txt", AIME_ITEM)
     (tmp_path / "logo.png").write_bytes(archive.getvalue())
-    (tmp_path / "real.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0" + b"x" * 100)
+    (tmp_path / "real.png").write_bytes(_png())
     out = contamination.scan_repo(tmp_path, index)
     assert sorted(out["not_scanned"]) == [
         "blob (binary: not scanned)",
@@ -201,6 +201,43 @@ def test_compressed_data_under_any_name_and_a_fake_image_hold_the_entry(index, t
         "logo.png (binary: not scanned)",
     ]
     assert out["binary_skipped"] == ["real.png"]
+
+
+def _png(extra: bytes = b"") -> bytes:
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"\0\0")) + chunk(b"IEND", b"") + extra
+
+
+def test_zlib_xored_high_entropy_data_and_data_after_an_image_hold_the_entry(index, tmp_path):
+    """Review M3 (f040663b): a zlib stream, XORed text, random-looking bytes with no magic, and compressed text behind a
+    real PNG were read as text (matching nothing) or skipped as an image."""
+    import os
+    import zlib
+
+    text = (AIME_ITEM + " ") * 40
+    (tmp_path / "data.dat").write_bytes(zlib.compress(text.encode()))
+    (tmp_path / "xored.bin2").write_bytes(bytes(b ^ 0xA5 for b in text.encode()))
+    (tmp_path / "noise").write_bytes(os.urandom(8192))
+    (tmp_path / "logo.png").write_bytes(_png(zlib.compress(text.encode())))
+    (tmp_path / "photo.jpg").write_bytes(b"\xff\xd8\xff" + os.urandom(2000) + b"\xff\xd9")
+    (tmp_path / "big.jpg").write_bytes(b"\xff\xd8\xff" + os.urandom(contamination.UNVERIFIED_IMAGE_MAX_BYTES) + b"\xff\xd9")
+    (tmp_path / "notes.md").write_text("Plain notes, BZh and Rar! at the start are fine.\n" * 50)
+    out = contamination.scan_repo(tmp_path, index)
+    assert sorted(out["not_scanned"]) == [
+        "big.jpg (binary: not scanned)",
+        "data.dat (binary: not scanned)",
+        "logo.png (binary: not scanned)",
+        "noise (binary: not scanned)",
+        "xored.bin2 (binary: not scanned)",
+    ]
+    assert out["binary_skipped"] == ["photo.jpg"]
+    assert out["files_scanned"] == 1
 
 
 def test_a_long_file_is_matched_across_read_pieces(index, tmp_path, monkeypatch):
