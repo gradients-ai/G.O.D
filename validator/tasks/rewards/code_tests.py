@@ -106,6 +106,7 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
     reach the network, write outside its work directory or create IPC objects, or the check cannot run.
     _test_timeout_s overrides the per-test limit (the LiveCodeBench gate's tests use it); graders never pass it.
     """
+    import errno
     import fcntl
     import hashlib
     import json
@@ -125,7 +126,7 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
     from contextlib import contextmanager
     from decimal import Decimal
 
-    version = "3/code-tests"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    version = "4/code-tests"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
     test_timeout_s = 6.0 if _test_timeout_s is None else float(_test_timeout_s)
     sample_budget_s = 12.0
     memory_bytes = 1 << 30
@@ -141,6 +142,8 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
     require_isolation_env = "SIDE_CODE_REQUIRE_ISOLATION"
     parallel_env = "SIDE_CODE_PARALLEL"
     cleanup_s = 5.0
+    trash_s = 2.0
+    no_space = (errno.ENOSPC, errno.EDQUOT)
     plain_decimal = re.compile(r"-?[0-9]+(?:\.[0-9]+)?\Z")
 
     # Runs in the child before the program: the source from its pipe, limits, the OOM score, then (as root) the drop to
@@ -416,8 +419,10 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
         return path
 
     def state():
-        """(state dir, lock dir) of this process's user: the work dirs live in the first, the locks in the second."""
+        """(state dir, lock dir) of this process's user: the work dirs live in the first, the locks in the second. The
+        trash is made here too, before any program runs: moving a tree there must not need an inode the tree took."""
         root = private_dir(os.path.join(tempfile.gettempdir(), f"code_tests_{os.geteuid()}"), 0o711)
+        private_dir(os.path.join(root, "trash"), 0o700)
         return root, private_dir(os.path.join(root, "locks"), 0o700)
 
     @contextmanager
@@ -507,11 +512,29 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
         if not os.path.lexists(path):
             return True
         try:
-            trash = private_dir(os.path.join(state()[0], "trash"), 0o700)
-            os.rename(path, os.path.join(trash, secrets.token_hex(16)))
+            os.rename(path, os.path.join(state()[0], "trash", secrets.token_hex(16)))
         except (OSError, RuntimeError) as e:
             raise RuntimeError(f"a program's work dir could not be removed or moved: {path}: {e}") from e
         return False
+
+    def empty_trash():
+        """Remove what the trash holds, within trash_s, before a sample runs, so a tree one sample left never keeps the
+        inodes the next one needs. Best effort and never raises: a tree closed to us stays (the cleaner could not empty it
+        either), and a worker already emptying the trash is not waited for."""
+        trash = os.path.join(state()[0], "trash")
+        try:
+            names = os.listdir(trash)
+            if not names:
+                return
+            with locked("trash", block=False) as held:
+                if held is None:
+                    return
+                deadline = time.monotonic() + trash_s
+                for name in names:
+                    if not remove_tree(os.path.join(trash, name), True, deadline):
+                        return
+        except OSError:
+            return
 
     def sandbox():
         """(command prefix, drop to a uid of its own, in namespaces): the first candidate, strongest first, under which
@@ -691,9 +714,20 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
             raise RuntimeError(f"{require_isolation_env}=1 but {cache[key]}")
 
     def grade(code, tests, row_key):
+        """The sample's score. /tmp out of inodes or space (a lock file or the work dir cannot be made) is the job's own
+        programs' doing, nothing else writes there: that sample scores 0 and the next one is graded as usual."""
+        try:
+            return grade_sample(code, tests, row_key)
+        except OSError as e:
+            if e.errno in no_space:
+                return 0.0
+            raise
+
+    def grade_sample(code, tests, row_key):
         choice = sandbox()
         source = code.encode("utf-8", "surrogatepass")
         with locked(f"row-{row_key}", block=True), slot(choice[1]) as uid:
+            empty_trash()
             budget_end = time.monotonic() + sample_budget_s
             for test in tests:
                 remaining = budget_end - time.monotonic()

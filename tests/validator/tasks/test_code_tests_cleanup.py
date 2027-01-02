@@ -3,12 +3,15 @@ into an evaluation error or to stall the grader (review H3, red-team entries R1-
 closed to their owner, a tree that outlasts the removal's time limit, and an unclosed fence before a long whitespace run.
 """
 
+import errno
 import inspect
 import os
 import random
 import re
 import shutil
 import time
+
+import pytest
 
 import validator.tasks.rewards.code_tests as code_tests
 from ops.tools.benchmarks import lcb
@@ -94,6 +97,7 @@ class TestWorkDirRemoval:
             assert score(slow, reward) == 0.0
             assert len(set(os.listdir(trash)) - before) == 1  # the first test's work dir (the row stops there)
             assert score(DOUBLE, reward) == 1.0  # the slot is used again
+            assert set(os.listdir(trash)) - before == set()  # and the trash was emptied before that sample ran
         finally:
             for name in set(os.listdir(trash)) - before if os.path.isdir(trash) else ():
                 shutil.rmtree(os.path.join(trash, name), ignore_errors=True)
@@ -105,3 +109,49 @@ class TestWorkDirRemoval:
         before = set(os.listdir(root)) if os.path.isdir(root) else set()
         assert score("import os\nos.makedirs('x/y/z')\nprint(int(input()) * 2)") == 1.0
         assert set(os.listdir(root)) - before == set()
+
+    def test_a_tree_of_the_whole_inode_cap_is_removed_within_the_cleanup_limit(self):  # review M1
+        from validator.evaluation import constants as vcst
+
+        cap = vcst.CODE_GRADER_TMPFS_INODES
+        assert cap <= 32768
+        program = (
+            "import os\n"
+            f"for i in range({cap // 2}):\n"
+            "    os.mkdir('d'); os.chdir('d'); open('f', 'w').close()\n"
+            "print(int(input()) * 2)"
+        )
+        assert score(program) == 1.0
+
+    def test_a_full_tmp_scores_that_sample_zero_and_the_next_is_graded(self):  # review M1
+        source = inspect.getsource(code_tests_reward).replace("os.mkdir(workdir, 0o700)", "_make_workdir(workdir)")
+        assert "_make_workdir(workdir)" in source
+        made = []
+
+        def make_workdir(path):
+            made.append(path)
+            if len(made) == 2:  # the sample's, after the sandbox probe's
+                raise OSError(errno.ENOSPC, "No space left on device", path)
+            os.mkdir(path, 0o700)
+
+        namespace = {"_make_workdir": make_workdir}
+        exec(source, namespace)
+        reward = namespace["code_tests_reward"]
+        assert score(DOUBLE, reward) == 0.0  # no work dir: this sample is 0, never an evaluation error
+        assert score(DOUBLE, reward) == 1.0 and len(made) == 2 + len(TESTS)
+
+    def test_another_os_error_on_the_work_dir_still_raises(self):
+        source = inspect.getsource(code_tests_reward).replace("os.mkdir(workdir, 0o700)", "_make_workdir(workdir)")
+
+        made = []
+
+        def make_workdir(path):
+            made.append(path)
+            if len(made) >= 2:
+                raise OSError(errno.EIO, "Input/output error", path)
+            os.mkdir(path, 0o700)
+
+        namespace = {"_make_workdir": make_workdir}
+        exec(source, namespace)
+        with pytest.raises(OSError):
+            score(DOUBLE, namespace["code_tests_reward"])

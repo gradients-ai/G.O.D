@@ -119,9 +119,12 @@ CODE_GRADER_PIDS_LIMIT = 8192
 # memory limit that is always set: SIDE_CODE_GRADER_MEMORY, or CODE_GRADER_MEMORY_BASE_GB + CODE_GRADER_MEMORY_PER_CPU_GB
 # per CPU (the grader and its workers, the tmpfs, about one program of up to 1 GB per CPU). Programs' OOM score is 1000,
 # so at the limit the kernel kills a program, not the grader. CODE_GRADER_TMPFS_INODES caps the files and directories on
-# the tmpfs, so no program can leave more than its work dir's removal (code_tests, a few seconds) can delete.
+# the tmpfs well below what a work dir's removal (code_tests' cleanup_s, 5 s) deletes: a 260,000-directory chain took
+# 6.1 s to remove on tmpfs, so 32,768 take under 1 s. Honest programs need a handful; the lock files take one per row
+# of a job (at most 1,024 answers rows). A sample that finds /tmp full scores 0 (the job's own programs filled it),
+# and the trash is emptied before every sample (code_tests).
 CODE_GRADER_TMPFS_SIZE = "1g"
-CODE_GRADER_TMPFS_INODES = 262144
+CODE_GRADER_TMPFS_INODES = 32768
 CODE_GRADER_TMPFS = f"/tmp:rw,nosuid,nodev,noexec,size={CODE_GRADER_TMPFS_SIZE},nr_inodes={CODE_GRADER_TMPFS_INODES},mode=755"
 CODE_GRADER_NOFILE = 4096
 CODE_GRADER_SYSCTLS = ("kernel.shmmni=0", "kernel.msgmni=0", "kernel.sem=250 32000 32 0")
