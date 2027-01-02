@@ -224,3 +224,15 @@ def test_the_random_sample_covers_every_length_quartile_and_the_code_rows_with_m
 def test_the_random_sample_of_a_small_file_is_every_row():
     rows = [{"id": f"q{i}", "completion": "x" * i} for i in range(30)]
     assert len(audit.profile_answers(rows, "maths").random_sample) == 30
+
+
+def test_the_rough_comment_count_is_linear():
+    """Review L3 (f040663b): 110,000 comment lines took 21 s with a search of the rest of the text per absent mark."""
+    import time
+
+    from validator.side_tournament.answers_audit import _rough_comment_chars
+
+    started = time.monotonic()
+    assert _rough_comment_chars("#\n" * 110_000) == 110_000
+    assert time.monotonic() - started < 3.0
+    assert _rough_comment_chars("x = 1  # hi\ny = \"a#b\"\nz = '''doc'''\n") == 18

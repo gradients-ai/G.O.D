@@ -203,12 +203,18 @@ def code_parts(text: str) -> tuple[str, str]:
 
 
 def _rough_comment_chars(code: str) -> int:
-    """Characters of # comments, triple-quoted strings and one-line quoted strings in code (linear, no tokenizer)."""
+    """Characters of # comments, triple-quoted strings and one-line quoted strings in code (no tokenizer). Linear: each
+    mark's next position is kept and searched again only once the scan has passed it (review L3, f040663b: searching
+    the rest of the text for every absent mark at every step was quadratic)."""
+    marks = ("#", '"""', "'''", '"', "'")
+    next_at = {mark: code.find(mark) for mark in marks}
     total = 0
     position = 0
     while position < len(code):
-        found = [(code.find(mark, position), mark) for mark in ("#", '"""', "'''", '"', "'")]
-        found = [(index, mark) for index, mark in found if index >= 0]
+        for mark in marks:
+            if 0 <= next_at[mark] < position:
+                next_at[mark] = code.find(mark, position)
+        found = [(index, mark) for mark, index in next_at.items() if index >= 0]
         if not found:
             break
         index, mark = min(found, key=lambda item: (item[0], -len(item[1])))
