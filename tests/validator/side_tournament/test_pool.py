@@ -1,4 +1,5 @@
 import hashlib
+import json
 
 import pytest
 
@@ -148,3 +149,85 @@ def test_audit_excluded_ids_needs_a_complete_audit_of_this_questions_file():
         pool.audit_excluded_ids({**audit, "complete": False}, "a" * 64)
     with pytest.raises(ValueError, match="no pool exclusions"):
         pool.audit_excluded_ids({k: v for k, v in audit.items() if k != "pool_excluded"}, "a" * 64)
+
+
+# --- Code: stratified by test strength, train-only questions never drawn ------------------------------------------------
+
+
+def _tagged(n_strong, n_weak, n_train_only=0):
+    out = [pool.Candidate(id=f"s{i}", prompt="", answer="", test_strength="strong", tier="main") for i in range(n_strong)]
+    out += [pool.Candidate(id=f"w{i}", prompt="", answer="", test_strength="weak", tier="main") for i in range(n_weak)]
+    out += [
+        pool.Candidate(id=f"t{i}", prompt="", answer="", test_strength="strong", tier="train_only") for i in range(n_train_only)
+    ]
+    return out
+
+
+def _strong_counts(splits):
+    return {name: sum(i.startswith("s") for i in ids) for name, ids in splits.items()}
+
+
+def test_code_draw_takes_a_third_strong_per_split(no_split_overrides):
+    cands = _tagged(700, 5000)  # 12% strong: the one-third floor binds
+    splits = pool.draw_stage_pool(cands, "seed", "code")
+    assert {k: len(v) for k, v in splits.items()} == {"final": 500, "spare": 500}
+    assert _strong_counts(splits) == {"final": 167, "spare": 167}
+    assert splits == pool.draw_stage_pool(list(reversed(cands)), "seed", "code")
+    assert splits != pool.draw_stage_pool(cands, "other", "code")
+    ids = pool.pool_ids(splits)
+    assert len(ids) == 1000
+
+
+def test_code_draw_follows_a_larger_strong_share_up_to_half_of_the_strong(no_split_overrides):
+    splits = pool.draw_stage_pool(_tagged(3000, 3000), "seed", "code")  # 50% strong, cap 1,500: proportional
+    assert _strong_counts(splits) == {"final": 250, "spare": 250}
+    splits = pool.draw_stage_pool(_tagged(1500, 500), "seed", "code")  # 75% strong would be 750; the cap is 750
+    assert _strong_counts(splits) == {"final": 375, "spare": 375}
+    splits = pool.draw_stage_pool(_tagged(1200, 800), "seed", "code")  # 60% would be 600; the cap is 600
+    assert sum(_strong_counts(splits).values()) == 600
+
+
+def test_code_draw_fails_loudly_when_the_cap_cannot_be_met(no_split_overrides):
+    with pytest.raises(pool.StratifiedDrawError, match="at most 333"):
+        pool.draw_stage_pool(_tagged(667, 5000), "seed", "code")  # needs 334, half of 667 is 333
+    assert sum(_strong_counts(pool.draw_stage_pool(_tagged(668, 5000), "seed", "code")).values()) == 334
+    with pytest.raises(pool.InsufficientCandidatesError):  # too few questions at all
+        pool.draw_stage_pool(_tagged(900, 50), "seed", "code")
+
+
+def test_code_draw_takes_more_strong_when_weak_ones_run_short(monkeypatch):
+    monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=60,spare=0")
+    splits = pool.draw_stage_pool(_tagged(200, 30), "seed", "code")  # 87% strong -> 52, cap 100; weak 30 -> 30 strong min
+    assert len(splits["final"]) == 60 and _strong_counts(splits)["final"] >= 30
+
+
+def test_train_only_questions_are_never_drawn(no_split_overrides):
+    cands = _tagged(700, 5000, n_train_only=20000)
+    for stage in ("code", "if"):
+        assert not any(i.startswith("t") for i in pool.pool_ids(pool.draw_stage_pool(cands, "seed", stage)))
+    # excluded ids and train-only ones do not count towards the strong cap
+    with pytest.raises(pool.StratifiedDrawError):
+        pool.draw_stage_pool(_tagged(700, 5000), "seed", "code", exclude={f"s{i}" for i in range(100)})
+
+
+def test_untagged_code_sets_and_other_stages_keep_the_plain_draw(no_split_overrides):
+    plain = pool.draw_pool(_cands(3000), "seed", sizes=stages.stage_split_sizes("code"))
+    assert pool.draw_stage_pool(_cands(3000), "seed", "code") == plain
+    cands = _tagged(100, 3000)
+    assert pool.draw_stage_pool(cands, "seed", "if") == pool.draw_pool(cands, "seed", sizes=stages.stage_split_sizes("if"))
+
+
+def test_candidate_tags_read_the_question_row_extra():
+    extra = {"task_id": "q", "test_strength": "strong", "tier": "train_only", "tests": []}
+    assert pool.candidate_tags(extra) == {"test_strength": "strong", "tier": "train_only"}
+    assert pool.candidate_tags(json.dumps(extra)) == {"test_strength": "strong", "tier": "train_only"}
+    assert pool.candidate_tags({"answer": "4"}) == {"test_strength": None, "tier": None}
+    assert pool.candidate_tags("not json") == {"test_strength": None, "tier": None}
+    tagged = pool.Candidate(id="q", prompt="p", answer="a", **pool.candidate_tags(extra))
+    assert tagged == pool.Candidate(id="q", prompt="p", answer="a")  # tags do not change a candidate's identity
+
+
+def test_strong_quotas_round_up_and_split_the_cap():
+    assert pool.strong_quotas({"final": 300, "spare": 0}, 1000, 10000) == {"final": 100, "spare": 0}
+    assert pool.strong_quotas({"final": 500, "spare": 500}, 2000, 3000) == {"final": 333, "spare": 333}
+    assert pool.strong_quotas({"final": 7, "spare": 5}, 100, 1000) == {"final": 3, "spare": 2}

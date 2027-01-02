@@ -11,9 +11,18 @@ Two shapes:
                         derive_seed(secret, tournament_id, stage), all from one secret made after the deadline.
                         exclude: ids never drawn; for code the audit's pool exclusions (audit_excluded_ids: cheatable
                         and clustered questions), which stay in the training set.
+
+A candidate of tier train_only (synthetic code problems, build_code_dataset.py) is never drawn, in any stage. The code
+stage's draw is stratified by test strength (the set's test_strength tag, candidate_tags): every split takes at least
+STRONG_MIN_SHARE of its questions with strong tests, more when the eligible questions hold a larger share (the same share
+in every split), and all splits together take at most STRONG_MAX_DRAWN_SHARE of the eligible strong questions, so the
+rest stay in the training set; StratifiedDrawError when both cannot hold. A code set with no strength tags at all (built
+before them) is drawn plainly. Other stages keep the plain draw.
 """
 
 import hashlib
+import json
+import math
 import random
 import secrets
 from collections.abc import Collection
@@ -28,10 +37,21 @@ POOL_SIZE = 5000
 ROUND_SPLIT_SIZES: dict[str, int] = {"r1": 500, "r2": 500, "r3": 500, "final": 2000}
 POOL_SPLITS = stages.POOL_SPLITS  # the legacy splits, then the cascade's held-out gate splits
 POOL_SEED_LABEL = "side-pool"
+TIER_TRAIN_ONLY = "train_only"  # build_code_dataset.TIER_TRAIN_ONLY: never drawn
+STRONG = "strong"  # build_code_dataset.test_strength
+# WanderingWeights, 2027-01-02: each code split at least a third strong-test questions, and enough strong ones left in the
+# miners' train file (bot default: the splits take at most half of them).
+STRONG_MIN_SHARE = 1 / 3
+STRONG_MAX_DRAWN_SHARE = 1 / 2
+STRATIFIED_STAGES = frozenset({stages.Stage.CODE})
 
 
 class InsufficientCandidatesError(ValueError):
     """Fewer distinct candidate questions than the pool needs."""
+
+
+class StratifiedDrawError(InsufficientCandidatesError):
+    """The stratified draw cannot give every split its strong-test share within the cap on strong questions drawn."""
 
 
 @dataclass(frozen=True)
@@ -43,10 +63,28 @@ class Candidate:
     prompt: str
     answer: str
     extra: dict | None = field(default=None, compare=False, hash=False)
+    test_strength: str | None = field(default=None, compare=False, hash=False)  # code: "strong" / "weak"; None untagged
+    tier: str | None = field(default=None, compare=False, hash=False)  # code: "main" / "train_only" (never drawn)
 
     def grading_extra(self) -> dict:
         """The extra the stage's grader (grade.py) and scan (scan.pool_texts) read for this question."""
         return self.extra if self.extra is not None else {"answer": self.answer}
+
+
+def candidate_tags(extra: object) -> dict[str, str | None]:
+    """The Candidate fields a question set row's extra (a dict or its JSON text) carries: test_strength and tier, as
+    build_code_dataset.question_row writes them; None for a row without them (IF, maths, older code sets)."""
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except ValueError:
+            extra = None
+    extra = extra if isinstance(extra, dict) else {}
+    strength, tier = extra.get("test_strength"), extra.get("tier")
+    return {
+        "test_strength": strength if isinstance(strength, str) else None,
+        "tier": tier if isinstance(tier, str) else None,
+    }
 
 
 def make_seed() -> str:
@@ -83,12 +121,15 @@ def draw_pool(
     pool_size: int | None = None,
     sizes: dict[str, int] | None = None,
     exclude: Collection[str] = (),
+    stratify: bool = False,
 ) -> dict[str, list[str]]:
     """Draw ids and split them; splits are disjoint and come in the order of sizes.
 
     sizes None (legacy): pool_size (default POOL_SIZE) ids into r1/r2/r3/final (ROUND_SPLIT_SIZES) and spare, the remainder.
     sizes given (a stage pool, stages.stage_split_sizes): exactly sum(sizes) ids, each split its size; pool_size unused.
-    exclude: ids never drawn (they stay candidates for training: the caller's train ids are not changed).
+    exclude: ids never drawn (they stay candidates for training: the caller's train ids are not changed); train_only
+    candidates are never drawn either.
+    stratify: each split takes its strong_quotas of strong-test candidates (when any candidate is tagged).
     """
     if sizes is None:
         pool_size = POOL_SIZE if pool_size is None else pool_size
@@ -99,11 +140,15 @@ def draw_pool(
     if set(sizes) - set(POOL_SPLITS) or any(size < 0 for size in sizes.values()):
         raise ValueError(f"Bad pool split sizes {sizes} (splits: {POOL_SPLITS}, sizes >= 0)")
     total = sum(sizes.values())
-    excluded = set(exclude)
+    excluded = set(exclude) | {c.id for c in candidates if c.tier == TIER_TRAIN_ONLY}
     ids = sorted({c.id for c in candidates} - excluded)
     if len(ids) < total:
         raise InsufficientCandidatesError(f"Need {total} distinct candidate questions, got {len(ids)}")
-    drawn = derive_rng(seed).sample(ids, total)
+    rng = derive_rng(seed)
+    if stratify and any(c.test_strength is not None for c in candidates):
+        strong = {c.id for c in candidates if c.test_strength == STRONG} & set(ids)
+        return _stratified(rng, ids, strong, sizes)
+    drawn = rng.sample(ids, total)
     splits: dict[str, list[str]] = {}
     start = 0
     for name, size in sizes.items():
@@ -112,12 +157,74 @@ def draw_pool(
     return splits
 
 
+def strong_quotas(sizes: dict[str, int], n_strong: int, n_eligible: int) -> dict[str, int]:
+    """Strong-test questions per split: each split the larger of STRONG_MIN_SHARE of its size (rounded up) and the
+    eligible questions' strong share of it, the total cut back to at most STRONG_MAX_DRAWN_SHARE of n_strong (never below
+    the minimum: largest remainder, in split order). StratifiedDrawError when the minimum needs more strong questions than
+    the cap allows, or the weak questions cannot fill the rest."""
+    cap = math.floor(n_strong * STRONG_MAX_DRAWN_SHARE)
+    floor = {name: math.ceil(size * STRONG_MIN_SHARE - 1e-9) for name, size in sizes.items()}
+    share = n_strong / n_eligible if n_eligible else 0.0
+    target = {name: max(floor[name], min(size, round(size * share))) for name, size in sizes.items()}
+    need = sum(floor.values())
+    if need > cap:
+        raise StratifiedDrawError(
+            f"the splits {sizes} need {need} strong-test questions ({STRONG_MIN_SHARE:.0%} each), but at most {cap} of the "
+            f"{n_strong} strong ones may be drawn ({STRONG_MAX_DRAWN_SHARE:.0%})"
+        )
+    if sum(target.values()) > cap:
+        extra = {name: target[name] - floor[name] for name in sizes}
+        room = cap - need
+        total_extra = sum(extra.values())
+        exact = {name: extra[name] * room / total_extra for name in sizes}
+        quota = {name: floor[name] + math.floor(exact[name]) for name in sizes}
+        left = cap - sum(quota.values())
+        for name in sorted(sizes, key=lambda n: (-(exact[n] - math.floor(exact[n])), list(sizes).index(n)))[:left]:
+            quota[name] += 1
+        target = quota
+    n_weak = n_eligible - n_strong
+    weak_needed = sum(sizes.values()) - sum(target.values())
+    short = weak_needed - n_weak
+    if short > 0 and sum(target.values()) + short <= cap:  # too few weak ones: more strong ones, within the cap
+        for name, size in sizes.items():
+            add = min(short, size - target[name])
+            target[name] += add
+            short -= add
+        weak_needed = n_weak
+    if weak_needed > n_weak:
+        raise StratifiedDrawError(
+            f"the splits {sizes} need {weak_needed} weak-test questions beside {sum(target.values())} strong ones, "
+            f"the set has {n_weak} (and {n_strong} strong, at most {cap} drawn)"
+        )
+    return target
+
+
+def _stratified(rng: random.Random, ids: list[str], strong: set[str], sizes: dict[str, int]) -> dict[str, list[str]]:
+    """The split draw with strong_quotas strong-test questions per split; each split's ids in a seeded order."""
+    quotas = strong_quotas(sizes, len(strong), len(ids))
+    strong_ids = [i for i in ids if i in strong]
+    weak_ids = [i for i in ids if i not in strong]
+    strong_drawn = rng.sample(strong_ids, sum(quotas.values()))
+    weak_drawn = rng.sample(weak_ids, sum(sizes.values()) - sum(quotas.values()))
+    splits: dict[str, list[str]] = {}
+    s = w = 0
+    for name, size in sizes.items():
+        part = strong_drawn[s : s + quotas[name]] + weak_drawn[w : w + size - quotas[name]]
+        s, w = s + quotas[name], w + size - quotas[name]
+        rng.shuffle(part)
+        splits[name] = part
+    return splits
+
+
 def draw_stage_pool(
     candidates: list[Candidate], seed: str, stage: stages.Stage | str, exclude: Collection[str] = ()
 ) -> dict[str, list[str]]:
     """A cascade stage's pool: stages.stage_split_sizes(stage) drawn from that stage's own candidates and seed, never an
-    id of exclude (code: the audit's pool exclusions, audit_excluded_ids)."""
-    return draw_pool(candidates, seed, sizes=stages.stage_split_sizes(stage), exclude=exclude)
+    id of exclude (code: the audit's pool exclusions, audit_excluded_ids) or a train_only candidate; stratified by test
+    strength for the code stage (STRATIFIED_STAGES)."""
+    item = stages.as_stage(stage)
+    sizes = stages.stage_split_sizes(item)
+    return draw_pool(candidates, seed, sizes=sizes, exclude=exclude, stratify=item in STRATIFIED_STAGES)
 
 
 def audit_excluded_ids(audit: dict, questions_sha256: str) -> frozenset[str]:
