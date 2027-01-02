@@ -63,6 +63,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from collections import defaultdict
@@ -79,6 +81,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 HF = "https://huggingface.co"
 HTTP_TIMEOUT_S = 120
+HTTP_RATE_LIMIT_ATTEMPTS = 6
 PROMPT_SUFFIX = (
     "\n\nWrite a Python 3 program that reads from standard input and writes to standard output. "
     "Put the whole program in one ```python code block."
@@ -696,11 +699,25 @@ def finalize(problem: Problem, cfg: BuildConfig) -> dict | str:
 # ---- streaming readers (each yields (row, cursor); resuming from a cursor continues after that row)
 
 
-def _http_open(url: str, offset: int = 0):
-    request = urllib.request.Request(url, headers={"User-Agent": "code-dataset-builder"})
+def _http_open(url: str, offset: int = 0, attempts: int = HTTP_RATE_LIMIT_ATTEMPTS):
+    """Open a URL. Hugging Face requests carry HF_TOKEN when it is set (anonymous requests are rate limited); a 429 or a
+    5xx is retried with backoff, honouring Retry-After."""
+    headers = {"User-Agent": "code-dataset-builder"}
+    token = os.environ.get("HF_TOKEN")
+    if token and urllib.parse.urlparse(url).hostname == urllib.parse.urlparse(HF).hostname:
+        headers["Authorization"] = f"Bearer {token}"
     if offset:
-        request.add_header("Range", f"bytes={offset}-")
-    return urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S)
+        headers["Range"] = f"bytes={offset}-"
+    for attempt in range(attempts):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=HTTP_TIMEOUT_S)
+        except urllib.error.HTTPError as err:
+            if (err.code != 429 and err.code < 500) or attempt == attempts - 1:
+                raise
+            retry_after = err.headers.get("Retry-After", "") if err.headers else ""
+            wait = float(retry_after) if retry_after.isdigit() else min(300.0, 10.0 * 2**attempt)
+            print(f"HTTP {err.code} from {urllib.parse.urlparse(url).hostname}; retry in {wait:.0f}s", file=sys.stderr)
+            time.sleep(wait)
 
 
 def iter_json_array(stream, start_offset: int = 0, read_bytes: int = 1 << 20) -> Iterator[tuple[dict, dict]]:
