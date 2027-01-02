@@ -693,6 +693,38 @@ async def test_infra_faults_never_drop_a_finalist_they_are_retried_and_alerted(m
 
 
 @pytest.mark.asyncio
+async def test_an_operator_drops_a_finalist_whose_eval_keeps_failing_through_us_and_the_final_goes_on(
+    monkeypatch, in_memory_benchmark_attempts
+):
+    """Review M2 (f040663b): A's eval keeps failing with an error not charged to its model while B's finished: the alert
+    names the drop, and after final_operator drop the final concludes on B (no more endless wait, no forced fail)."""
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    alerts = []
+
+    async def alert(cfg, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(final.gates, "alert_operators", alert)
+    _failing_eval(world, monkeypatch, set(), infra={A})
+    results = await _drive(world, config, calls=8)
+    assert not any(results) and world.verdict is None
+    assert any(f"final_operator drop {TID} {A}" in a and B[:8] in a for a in alerts)  # B finished on the same path
+    with pytest.raises(final.FinalOperatorError, match="not a finalist"):
+        await final.drop_finalist_by_operator(TID, [A, B], C, "typo", config)
+    with pytest.raises(final.FinalOperatorError, match="already evaluated"):
+        await final.drop_finalist_by_operator(TID, [A, B], B, "wrong one", config)
+    text = await final.drop_finalist_by_operator(TID, [A, B], A, "its engine never starts", config)
+    assert "dropped by an operator" in text
+    await final.retry_final_benchmarks(TID, config)  # a retry keeps the drop
+    label = (TID, final.SIDE_FINAL_ROUND_NUMBER, final.SIDE_FINAL_ROUND_NUMBER, final.final_eval_label(A))
+    assert in_memory_benchmark_attempts[label]["failures"] == final.FINAL_EVAL_ATTEMPTS
+    results = await _drive(world, config, calls=8)
+    assert results[-1] is True and world.verdict["winner_hotkey"] == B and A not in world.candidates
+    assert "its engine never starts" in world.verdict["verdict_text"]
+
+
+@pytest.mark.asyncio
 async def test_a_finalist_evaluated_after_an_infra_outage_is_judged_as_usual(monkeypatch):
     world = World(PREVIOUS)
     config = world.install(monkeypatch)

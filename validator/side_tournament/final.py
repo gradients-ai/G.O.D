@@ -305,10 +305,13 @@ async def _final_task_id(tournament_id: str, config: Config) -> str | None:
 #   the counts, or fail).
 # - final_eval_infra_label(hotkey), our failures: never count against the finalist. Retried for ever with the backoff
 #   (doubling up to gates.GATE_RETRY_MAX_S); the operators are told from the FINAL_EVAL_ATTEMPTS-th on, once per try. The
-#   final waits: no verdict is drawn on the other finalists while one's eval fails through us.
+#   final waits: no verdict is drawn on the other finalists while one's eval fails through us. When it keeps failing and
+#   another finalist's eval finished on the same path, the alert says so: an operator may then drop that finalist
+#   (drop_finalist_by_operator, final_operator drop): it is out as after its own failures, and the final goes on.
 FINAL_EVAL_ATTEMPTS = bcst.GATE_EVAL_ATTEMPTS
 FINAL_EVAL_LABEL_PREFIX = "final-eval:"
 FINAL_EVAL_INFRA_LABEL_PREFIX = "final-eval-infra:"
+OPERATOR_DROP_KEY = "operator_drop"  # in a final_eval_label attempt row: an operator took the finalist out
 _FINAL_EVAL_PARK_ALERTED: set[str] = set()  # process-local: a restart alerts again
 
 
@@ -386,12 +389,20 @@ async def _evaluate_finalists(
             )  # fmt: skip
             failures = int(state.get("failures") or 0)
             if failures >= FINAL_EVAL_ATTEMPTS:
+                others = sorted(h[:8] for h in done if h != hotkey)
+                same_path = (
+                    f" The final evals of {', '.join(others)} finished on the same path, so the fault may be this model's "
+                    f"after all: to go on without it, python -m ops.tools.side_tournament.final_operator drop "
+                    f"{tournament_id} {hotkey} --reason TEXT."
+                    if others
+                    else ""
+                )
                 await gates.alert_operators(
                     config,
                     f"Side final {tournament_id}: the final eval of {hotkey} failed {failures} times through no fault of "
                     f"the finalist (last: {state.get('last_error')}). It is not counted against the finalist; the final "
-                    f"waits and retries it (next in {gates.retry_delay_s(failures) / 60:.0f} min). Operators: python -m "
-                    f"ops.tools.side_tournament.final_operator show|retry|fail {tournament_id}",
+                    f"waits and retries it (next in {gates.retry_delay_s(failures) / 60:.0f} min).{same_path} Operators: "
+                    f"python -m ops.tools.side_tournament.final_operator show|retry|drop|fail {tournament_id}",
                 )
         elif polled.state == benchmark_jobs.DONE:
             done.add(hotkey)
@@ -859,6 +870,35 @@ async def conclude_final_by_operator(tournament_id: str, finalists: list[str], c
     return (verdict or {}).get("verdict_text") or ""
 
 
+async def drop_finalist_by_operator(tournament_id: str, finalists: list[str], hotkey: str, reason: str, config: Config) -> str:
+    """Take one finalist out of the final (review M2, f040663b): its final eval keeps failing in a way the evaluator does
+    not charge to the model, so the final would wait for ever. The finalist's own eval attempt row (final_eval_label) is
+    set to FINAL_EVAL_ATTEMPTS failures with the operator's reason, so the final treats it as out, as after its own
+    failures, writes the others' candidate rows and goes on (and conclude works). A later retry keeps the drop unless
+    --final-evals is given. FinalOperatorError with a verdict recorded, a benchmark run live, a hotkey that is not a
+    finalist, or one already evaluated. Returns what was done."""
+    db = config.psql_db
+    if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
+        raise FinalOperatorError("a verdict is already recorded")
+    await _refuse_while_live(tournament_id, db)
+    placed = [h for h in dict.fromkeys(finalists) if h != BOSS_HOTKEY][: stages.FINAL_FIELD]
+    if hotkey not in placed:
+        raise FinalOperatorError(f"{hotkey} is not a finalist of {tournament_id} (finalists: {', '.join(placed) or 'none'})")
+    if any(row["hotkey"] == hotkey for row in await side_sql.get_side_evals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)):
+        raise FinalOperatorError(f"{hotkey} is already evaluated on the final split: nothing to drop")
+    state = {
+        "failures": FINAL_EVAL_ATTEMPTS,
+        "last_error": f"dropped by an operator: {reason}"[:500],
+        "last_failure_at": gates._now().isoformat(),
+        OPERATOR_DROP_KEY: True,
+    }
+    label = final_eval_label(hotkey)
+    await side_sql.set_side_gate_attempt(tournament_id, SIDE_FINAL_ROUND_NUMBER, SIDE_FINAL_ROUND_NUMBER, label, state, db)
+    text = f"Side final {tournament_id}: finalist {hotkey} dropped by an operator ({reason}); the final goes on without it."
+    logger.warning(text)
+    return text
+
+
 async def fail_final_by_operator(tournament_id: str, reason: str, config: Config) -> str:
     """Record a verdict with no winner and no payout rows, for a final that cannot finish: the Cascade pool burns for this
     edition, and the sitting champion (none in week 1) stays champion. FinalOperatorError while a benchmark run is live
@@ -897,8 +937,14 @@ async def retry_final_benchmarks(
         raise FinalOperatorError("a verdict is already recorded")
     await _refuse_while_live(tournament_id, db)
     keep_drops = not rerun_final_evals and bool(await side_sql.get_side_final_candidates(tournament_id, db))
+    operator_drops = set()
+    if not rerun_final_evals:  # an operator's drop is kept unless --final-evals
+        rows = await side_sql.get_side_gate_attempts(tournament_id, db, round_number=SIDE_FINAL_ROUND_NUMBER)
+        operator_drops = {row["label"] for row in rows if (row.get("details") or {}).get(OPERATOR_DROP_KEY)}
     attempts = await gates.reset_gate_attempts(
-        tournament_id, db, skip=(lambda label: label.startswith(FINAL_EVAL_LABEL_PREFIX)) if keep_drops else None
+        tournament_id,
+        db,
+        skip=lambda label: label in operator_drops or (keep_drops and label.startswith(FINAL_EVAL_LABEL_PREFIX)),
     )
     crown = await lium.reset_crown_status(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
     dropped, tb2_held = 0, []

@@ -7,6 +7,7 @@ Usage:
     python -m ops.tools.side_tournament.final_operator show     <tournament_id>
     python -m ops.tools.side_tournament.final_operator conclude <tournament_id>
     python -m ops.tools.side_tournament.final_operator fail     <tournament_id> --reason TEXT
+    python -m ops.tools.side_tournament.final_operator drop     <tournament_id> --hotkey HOTKEY --reason TEXT
     python -m ops.tools.side_tournament.final_operator retry    <tournament_id> [--tb2] [--final-evals]
     python -m ops.tools.side_tournament.final_operator shards   <tournament_id>
     python -m ops.tools.side_tournament.final_operator release-shards <tournament_id>
@@ -31,9 +32,13 @@ is stuck. A row on a provider that cannot be listed (Basilica or dstack settings
 conclude: record the verdict from what the final holds now (final.conclude_final_by_operator): the evaluated finalist with
 the best mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
 hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no finalist was evaluated (use fail).
+drop: take one finalist out of the final (final.drop_finalist_by_operator), when its final eval keeps failing in a way
+not charged to its model (retried for ever, so the final waits) while the others' evals finished: it is out as after its
+own failed evals, the final goes on with the others, and conclude then works. A later retry keeps the drop unless
+--final-evals is given. Refused for a finalist already evaluated.
 fail: record a verdict with no winner and no payout rows (final.fail_final_by_operator): the Cascade pool burns for this
 edition and the sitting champion holds.
-conclude, fail and retry are all refused while any benchmark run of the final is live (a Runpod shard eval of the tournament
+conclude, drop, fail and retry are all refused while any benchmark run of the final is live (a Runpod shard eval of the tournament
 still running, or a live Cascade pod on Lium): a benchmark is never stopped before it is done. Wait for it to finish or
 die (the node is then deleted by the validator), then run the command again.
 
@@ -52,7 +57,15 @@ from types import SimpleNamespace
 from ops.tools.tournament.code_review import _database_url
 
 
-async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool = False, rerun_final_evals: bool = False) -> str:
+async def run(
+    command: str,
+    tournament_id: str,
+    reason: str,
+    db,
+    rerun_tb2: bool = False,
+    rerun_final_evals: bool = False,
+    hotkey: str = "",
+) -> str:
     import validator.db.sql.side_tournament as side_sql
     from validator.side_tournament import final
     from validator.side_tournament import stages
@@ -83,6 +96,8 @@ async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool
             if not finalists:
                 raise final.FinalOperatorError("round 2 has no published advancers: nothing to conclude from, use fail")
             text = await final.conclude_final_by_operator(tournament_id, finalists, config)
+        elif command == "drop":
+            return await final.drop_finalist_by_operator(tournament_id, finalists, hotkey, reason, config)
         else:
             text = await final.fail_final_by_operator(tournament_id, reason, config)
     except final.FinalOperatorError as error:
@@ -95,22 +110,31 @@ async def main() -> None:
     from validator.db.database import PSQLDB
 
     parser = argparse.ArgumentParser(description="Retry, conclude or fail a Cascade final (no live benchmark run).")
-    parser.add_argument("command", choices=("show", "conclude", "fail", "retry", "shards", "release-shards"))
+    parser.add_argument("command", choices=("show", "conclude", "fail", "drop", "retry", "shards", "release-shards"))
     parser.add_argument("tournament_id")
-    parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict)")
+    parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict); drop: why")
+    parser.add_argument("--hotkey", default="", help="drop: the finalist to take out")
     parser.add_argument("--tb2", action="store_true", help="retry: also run the final's TB2 again (drops its TB2 runs)")
     parser.add_argument(
         "--final-evals", action="store_true", help="retry: also evaluate again a finalist dropped for its own failed final eval"
     )
     args = parser.parse_args()
-    if args.command == "fail" and not args.reason.strip():
-        parser.error("fail needs --reason")
+    if args.command in ("fail", "drop") and not args.reason.strip():
+        parser.error(f"{args.command} needs --reason")
+    if args.command == "drop" and not args.hotkey.strip():
+        parser.error("drop needs --hotkey")
     db = PSQLDB(from_env=False, connection_string=_database_url())
     await db.connect()
     try:
         print(
             await run(
-                args.command, args.tournament_id, args.reason.strip(), db, rerun_tb2=args.tb2, rerun_final_evals=args.final_evals
+                args.command,
+                args.tournament_id,
+                args.reason.strip(),
+                db,
+                rerun_tb2=args.tb2,
+                rerun_final_evals=args.final_evals,
+                hotkey=args.hotkey.strip(),
             )
         )
     finally:

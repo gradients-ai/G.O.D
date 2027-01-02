@@ -292,7 +292,7 @@ Source: [`gates.py`](../validator/side_tournament/gates.py), [`ops/tools/benchma
 
 Round 2 keeps three finalists. The final trains all three at once.
 
-**The final round.** The three finalists train on the code stage at the same time, 4 hours (placeholder) on 2 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. All three are scored on the code pool's 500 final questions, side by side. The best by mean is the challenger and the second the runner-up. The boss does not train.
+**The final round.** The three finalists train on the code stage at the same time, 4 hours (placeholder) on 2 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. All three are scored on the code pool's 500 final questions, side by side. The best by mean is the challenger and the second the runner-up. The boss does not train. A finalist whose model the evaluator reports as failing 3 times (it does not load, its weights are not full or not finite) is out of the final. A failure on our side never counts against a finalist: it is retried. If one finalist's evaluation keeps failing while the others' finished the same way, an operator may take that finalist out, and the final goes on with the others.
 
 **The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF regression check and the maths regression check (see [Gates](#gates)). If it fails, the boss holds.
 
