@@ -9,7 +9,8 @@ may still keep models out of the cut (ignore_hotkeys): they are evaluated on eve
 Score terms (score_terms.py, round_terms.py): a round's score is its test score plus each model's term total c. The cut
 stays per question on the round's test split (and its extensions); each model's vector is shifted by its stored c
 (score_terms.shift_vectors) before ranking and before the paired test, so the paired differences move by the models' term
-difference and the ranking is by combined score. The driver stores every player's terms before the cut (round_terms).
+difference and the ranking is by combined score. The driver stores every player's terms before the cut (round_terms). A
+player an operator dropped from the round (round_terms.drop_player) is left out of the cut, its extensions and the ranking.
 
 After a round's evals land, round_cut looks at the cut (advance.cut_round) on every question the round has been tested on
 so far. When the paired test does not separate the last kept miner from the first dropped one, the same round's trained
@@ -192,7 +193,9 @@ async def combined_round_vectors(tournament_id: str, round_number: int, db) -> d
     """Every model's vector on the round's own test set followed by each of its extensions, in order, for the models that
     have a vector on all of them (the questions the cut was decided on), each shifted by the model's stored term total (the
     round's score: a model's mean is its combined score)."""
-    vectors = {hotkey: list(vec) for hotkey, vec in (await evals.get_round_vectors(tournament_id, round_number, db)).items()}
+    dropped = await round_terms.dropped_players(tournament_id, round_number, db)
+    stored_vectors = await evals.get_round_vectors(tournament_id, round_number, db)
+    vectors = {hotkey: list(vec) for hotkey, vec in stored_vectors.items() if hotkey not in dropped}
     if round_number in CUT_ROUND_NUMBERS:
         for key, _ in await _extension_plans(tournament_id, round_number, db):
             stored = await evals.get_round_vectors(tournament_id, key, db)
@@ -213,13 +216,15 @@ async def round_cut(
 
     Call after the round's own evals are stored. The field is every miner with a vector on the round's test set except
     ignore_hotkeys (evaluated on each extension like the field, never cut); each extension must hold a vector of
-    every evaluated model before the next look (a model whose extension eval keeps failing holds the round). An empty field
-    gives a result with nobody advanced."""
+    every evaluated model before the next look (a model whose extension eval keeps failing holds the round). A player an
+    operator dropped (round_terms.dropped_players) is not in the field and not evaluated. An empty field gives a result
+    with nobody advanced."""
     db = config.psql_db
     totals = await round_terms.term_totals(tournament_id, round_number, db)
     keep = advance.ROUND_KEEP[round_number]
     stage = _stage_of(round_number)
-    evaluated = await evals.get_round_vectors(tournament_id, round_number, db)
+    dropped = await round_terms.dropped_players(tournament_id, round_number, db)
+    evaluated = {h: v for h, v in (await evals.get_round_vectors(tournament_id, round_number, db)).items() if h not in dropped}
     base = {hotkey: vec for hotkey, vec in evaluated.items() if hotkey not in ignore_hotkeys}
     if not base:
         return advance.CutResult(

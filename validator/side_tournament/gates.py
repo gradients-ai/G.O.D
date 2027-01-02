@@ -1,7 +1,7 @@
 """The side tournament's benchmark gates on the GRPO eval path (build plan C7).
 
 Score terms (WanderingWeights, 2027-01-02; score_terms.py, round_terms.py): a round's score is its stage's test score plus
-fixed weights times held-out accuracies, and the benchmarks here supply those accuracies: R1 mmlu_pro; R2 heldout:if; the
+fixed weights times held-out accuracies, and the benchmarks here supply those accuracies: R1 mmlu_pro_term; R2 heldout:if; the
 final heldout:if and heldout:maths (the maths pool's gate_final split, graded by the maths stage's reward function). Each
 model's accuracy on a term is run_round_gates with no reference (start_repo None: the challenger only, its mean is the
 row's challenger_mean). No stage keeps a pass/fail regression check.
@@ -29,6 +29,13 @@ a top-up. Its records are cut from the stage's pinned question set exactly as th
 (HELDOUT_RECORDS: driver.load_extension_records), graded by the stage's own reward function (StageSpec.reward_function)
 and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only read an
 earlier stage.
+
+Round 1's MMLU-Pro term (MMLU_PRO_TERM, build_mmlu_pro_term_set): MMLU_PRO_QUESTIONS items of MMLU-Pro's pinned test split,
+drawn each tournament, none of them in the crown's fixed mmlu_pro set. The draw seed is term_draw_seed of the IF stage's
+pool seed (made after the last reveal, secret until the tournament is completed, then published with the pool seeds), so
+nobody knows the items before the round and anyone can recompute them afterwards. Its row records the seed, the set hash
+(the drawn ids' shard plan, whose ids are stored in side_eval_sets) and the crown set's hash it excludes. Like a held-out
+set it is the tournament's own (tournament_own_set): no vector is reused from another tournament.
 
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through tb2_runner (TB2_RUNNER when set, else the
 validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; without either TB2 has no result). Its set is a
@@ -74,15 +81,20 @@ run_round_gates is idempotent and does one step per call: it plans the missing s
 both vectors. A failed eval or run is counted in the database (attempt rows, side_sql.get_side_gate_attempts: a restart
 keeps the count) and retried after a backoff (retry_delay_s). What happens when a benchmark cannot give a result depends on
 the caller:
-- park False (the score terms, the week-1 challenger-only run): it FAILS CLOSED. A benchmark with no GRPO
+- park False (the week-1 challenger-only run of the crown benchmarks): it FAILS CLOSED. A benchmark with no GRPO
   gate, a set that cannot be built, or a model whose eval failed GATE_EVAL_ATTEMPTS times gives that benchmark an error row
-  (the benchmarks not reached are marked not run); a score term with an error row counts 0 (round_terms).
-- park True (the final from week 2: its uplift run and the crown): a missing result never decides anything, for
-  either side. The benchmark is retried with backoff; the operators are alerted (alert_operators: the log and the
-  validator's webhook) once its eval failed GATE_EVAL_ATTEMPTS times; after GATE_PARK_AFTER failures, or on a condition no
-  retry mends (no runner, different fingerprints or tooling, a held TB2 verification), it is parked: no run, an alert, and
-  run_round_gates keeps returning None. The final waits until the result exists or an operator decides
-  (ops/tools/side_tournament/final_operator.py retry, conclude or fail).
+  (the benchmarks not reached are marked not run).
+- park True (the score terms of every round, and the final from week 2: its uplift run and the crown): a missing result
+  never decides anything, for either side. The benchmark is retried with backoff; the operators are alerted
+  (alert_operators: the log and the validator's webhook) once its eval failed GATE_EVAL_ATTEMPTS times; after
+  GATE_PARK_AFTER failures, or on a condition no retry mends (no runner, different fingerprints or tooling, a held TB2
+  verification), it is parked: no run, an alert, and run_round_gates keeps returning None. The round or the final waits
+  until the result exists or an operator decides (ops/tools/side_tournament/final_operator.py retry, conclude or fail for
+  the final; terms-retry or terms-drop for a round's score terms).
+- charge_repo (the score terms, with park True): a failure the evaluator charges to the model itself (is_repo_fault:
+  RepoEvaluationFailed, e.g. no model, an adapter, weights that are not full or not finite) is counted on its own attempt
+  row (<label>#repo), never parked; after GATE_EVAL_ATTEMPTS of them the benchmark's row is an error with repo_fault True
+  (the term then has no result and counts 0). Every other failure is ours and holds as park mode does.
 A hub error resolving a revision is retried.
 """
 
@@ -118,11 +130,13 @@ from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import select_items
+from validator.evaluation.errors import RepoEvaluationFailed
 from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.side_tournament.advance import accuracy_gap_lower_bound
+from validator.side_tournament.score_terms import MMLU_PRO_TERM
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
 from validator.tasks.models import GrpoRawTask
@@ -152,6 +166,7 @@ GATE_BENCHMARK_INDEX = {
     "tb2": 4,
     "beyond_aime": 7,
     "ifbench": 8,
+    MMLU_PRO_TERM: 9,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
 GATE_LABEL_PREFIX = "gate:"
@@ -198,7 +213,10 @@ GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
     "beyond_aime": math_answer_reward_function,
     "mmlu_pro": mmlu_pro.mmlu_pro_reward_function,
     "ifbench": ifbench_reward_function,
+    MMLU_PRO_TERM: mmlu_pro.mmlu_pro_reward_function,
 }
+# The stage whose pool seed seeds the MMLU-Pro term's draw (round 1's stage: drawn before round 1 starts).
+TERM_DRAW_STAGE = "if"
 
 
 # The TB2 box runner the gates use when GATE_TB2_ENABLED (tb2_box.TB2BoxRunner or anything with its evaluate). None: the
@@ -250,7 +268,7 @@ def _extra(benchmark: str, item: BenchmarkItem) -> dict:
         return {**base, "tests": list(data["tests"])}
     if benchmark in ("maths", "beyond_aime"):
         return {**base, "answer": str(data["answer"])}
-    if benchmark == "mmlu_pro":
+    if benchmark in ("mmlu_pro", MMLU_PRO_TERM):
         return {**base, "answer": data["answer"], "n_options": int(data["n_options"])}
     raise GateSetError(f"{benchmark} has no GRPO gate")
 
@@ -264,6 +282,7 @@ class GateSet:
     reward_function: RewardFunction
     task: GrpoRawTask | None = None  # a held-out set's eval task (the stage's round task); None: _gate_task
     split: str | None = None  # a held-out set's pool split
+    excluded_set_hash: str | None = None  # MMLU_PRO_TERM: the hash of the crown's mmlu_pro set it draws none of
 
     @property
     def plan(self) -> list[list[str]]:
@@ -289,14 +308,61 @@ def build_gate_set(benchmark: str, seed: int, loaders: dict[str, ItemLoader] | N
     items = select_items(pool, GATE_SIZES[benchmark], draw_seed)
     if not items:
         raise GateSetError(f"{benchmark}: empty item pool")
-    records = [
+    return GateSet(benchmark, draw_seed, [item.id for item in items], _records(benchmark, items), GATE_REWARDS[benchmark]())
+
+
+def _records(benchmark: str, items: list[BenchmarkItem]) -> list[dict]:
+    return [
         {
             STANDARD_GRPO_PROMPT_COLUMN: item.prompt,
             STANDARD_GRPO_EXTRA_COLUMN: json.dumps(_extra(benchmark, item), ensure_ascii=False),
         }
         for item in items
     ]
-    return GateSet(benchmark, draw_seed, [item.id for item in items], records, GATE_REWARDS[benchmark]())
+
+
+def term_draw_seed(stage_seed: str) -> int:
+    """The MMLU-Pro term's draw seed from the IF stage's stored pool seed (hex text)."""
+    base = int.from_bytes(hashlib.sha256(f"{GATE_SEED_KEY}:{stage_seed}".encode()).digest()[:8], "big")
+    return benchmark_seed(base, MMLU_PRO_TERM)
+
+
+def build_mmlu_pro_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = None) -> GateSet:
+    """Round 1's MMLU-Pro term set: a draw of MMLU_PRO_QUESTIONS items (select_items with term_draw_seed(stage_seed)) from
+    the MMLU-Pro pool without the crown's fixed mmlu_pro set (build_gate_set at public_gate_seed), so the two never share
+    an item. Raises GateSetError when the pool repeats ids or is too small for a full draw."""
+    loaders = GATE_LOADERS if loaders is None else loaders
+    pool = loaders["mmlu_pro"]()
+    ids = [item.id for item in pool]
+    if len(set(ids)) != len(ids):
+        raise GateSetError(f"{MMLU_PRO_TERM}: the MMLU-Pro item pool repeats ids")
+    size = GATE_SIZES["mmlu_pro"]
+    crown = select_items(pool, size, benchmark_seed(public_gate_seed(), "mmlu_pro"))
+    taken = {item.id for item in crown}
+    rest = [item for item in pool if item.id not in taken]
+    if len(rest) < size:
+        raise GateSetError(f"{MMLU_PRO_TERM}: {len(rest)} MMLU-Pro items outside the crown set, fewer than {size}")
+    draw_seed = term_draw_seed(stage_seed)
+    items = select_items(rest, size, draw_seed)
+    question_ids = [item.id for item in items]
+    crown_hash = evals.question_set_sha256(evals.split_into_shards([item.id for item in crown]))
+    return GateSet(
+        MMLU_PRO_TERM, draw_seed, question_ids, _records(MMLU_PRO_TERM, items), GATE_REWARDS[MMLU_PRO_TERM](),
+        excluded_set_hash=crown_hash,
+    )  # fmt: skip
+
+
+def tournament_own_set(benchmark: str) -> bool:
+    """The benchmark's set is the tournament's own (a held-out split, the MMLU-Pro term's draw): its sampling seed key names
+    the tournament and no vector on it is looked up in another tournament."""
+    return benchmark == MMLU_PRO_TERM or heldout_stage(benchmark) is not None
+
+
+async def _term_stage_seed(tournament_id: str, db) -> str:
+    seeds = {row.get("seed") for row in await side_sql.get_side_pool(tournament_id, db, stage=TERM_DRAW_STAGE)}
+    if len(seeds) != 1 or None in seeds:
+        raise GateSetError(f"{MMLU_PRO_TERM}: the {TERM_DRAW_STAGE} pool of {tournament_id} has no single seed yet")
+    return str(next(iter(seeds)))
 
 
 # (config, the stage's round task, question ids, stage=...) -> the prepared test records of those questions, as
@@ -372,6 +438,12 @@ def _gate_set(benchmark: str, seed: int) -> GateSet:
 async def _round_gate_set(tournament_id: str, round_number: int, benchmark: str, seed: int, config) -> GateSet:
     """The round's set of a benchmark: a held-out set (build_heldout_gate_set) or the public draw (_gate_set), kept in
     memory for the next calls. A first load runs in a thread: a loader reads the whole pool (LCB parses GBs of JSON)."""
+    if benchmark == MMLU_PRO_TERM:
+        key = (tournament_id, benchmark)
+        if key not in _SET_CACHE:
+            stage_seed = await _term_stage_seed(tournament_id, config.psql_db)
+            _cache(key, await asyncio.to_thread(build_mmlu_pro_term_set, stage_seed))
+        return _SET_CACHE[key]
     if heldout_stage(benchmark) is None:
         return _SET_CACHE.get((benchmark, seed)) or await asyncio.to_thread(_gate_set, benchmark, seed)
     key = (tournament_id, round_number, benchmark)
@@ -410,7 +482,7 @@ def boss_benchmarks(round_number: int) -> tuple[str, ...]:
 def _seed_key(tournament_id: str, benchmark: str, set_hash: str) -> str:
     """The sampling seed key of every gate eval of a set: a public set's does not name the tournament, so a vector stored
     in any tournament is the one a new eval would give; a held-out set's does (its set is the tournament's own split)."""
-    if heldout_stage(benchmark) is None:
+    if not tournament_own_set(benchmark):
         return f"{GATE_SEED_KEY}:{benchmark}:{set_hash[:16]}"
     return f"{GATE_SEED_KEY}:{tournament_id}:{benchmark}:{set_hash[:16]}"
 
@@ -447,6 +519,32 @@ GATE_PARK_AFTER = 6  # park mode: after this many failures the benchmark is park
 BUILD_LABEL = "gate:*build"  # the attempt row of a gate set's build (not of one model)
 PARK_LABEL = "gate:*parked"  # the record (and alert) of a benchmark parked on a condition no retry mends
 VERIFY_SUFFIX = "#verify"  # a model's TB2 verification has its own attempt row: <label>#verify
+REPO_FAULT_SUFFIX = "#repo"  # charge_repo: the failures the evaluator charged to the model itself: <label>#repo
+
+
+def is_repo_fault(error: BaseException | str | None) -> bool:
+    """True only when the evaluator judged the model's repo and reported it failing (RepoEvaluationFailed, anywhere in
+    the error's cause or context chain, as sharded_eval's ShardCombineError carries it); anything else is ours."""
+    seen: set[int] = set()
+    current = error if isinstance(error, BaseException) else None
+    while current is not None and id(current) not in seen:
+        if isinstance(current, RepoEvaluationFailed):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def operator_hint(tournament_id: str, round_number: int) -> str:
+    """The operator commands that decide a held benchmark of this round."""
+    tool = "python -m ops.tools.side_tournament.final_operator"
+    if round_number == evals.SIDE_FINAL_ROUND_NUMBER:
+        return f"{tool} show|retry|conclude|fail {tournament_id} (a finalist's score terms: terms-drop)"
+    return f"{tool} terms-show|terms-retry|terms-drop {tournament_id} --round {round_number}"
+
+
+def _held_subject(round_number: int) -> str:
+    return "The final" if round_number == evals.SIDE_FINAL_ROUND_NUMBER else f"Round {round_number}"
 
 
 def _now() -> datetime:
@@ -513,10 +611,10 @@ async def record_failure(
     if park and failures == bcst.GATE_EVAL_ATTEMPTS:
         await alert_operators(
             config,
-            f"Cascade {tournament_id}: {what} failed {failures} times (last: {state['last_error']}). The final waits and "
-            f"retries it (next in {retry_delay_s(failures) / 60:.0f} min, parked after {GATE_PARK_AFTER} failures); a "
-            "missing result never decides the crown. Operators: python -m ops.tools.side_tournament.final_operator "
-            f"show|retry|conclude|fail {tournament_id}",
+            f"Cascade {tournament_id}: {what} failed {failures} times (last: {state['last_error']}). "
+            f"{_held_subject(round_number)} waits and retries it (next in {retry_delay_s(failures) / 60:.0f} min, parked "
+            f"after {GATE_PARK_AFTER} failures); a missing result never decides anything. Operators: "
+            f"{operator_hint(tournament_id, round_number)}",
         )
     return state
 
@@ -531,9 +629,8 @@ async def _park(tournament_id: str, round_number: int, key: int, benchmark: str,
     attempts[(key, PARK_LABEL)] = state
     await alert_operators(
         config,
-        f"Cascade {tournament_id}: the final is PARKED on {benchmark}: {reason}. No result, so nothing is decided on it; "
-        "an operator decides: python -m ops.tools.side_tournament.final_operator show|retry|conclude|fail "
-        f"{tournament_id}",
+        f"Cascade {tournament_id}: {_held_subject(round_number).lower()} is PARKED on {benchmark}: {reason}. No result, "
+        f"so nothing is decided on it; an operator decides: {operator_hint(tournament_id, round_number)}",
     )
 
 
@@ -632,7 +729,7 @@ async def _find_vector(
         found = await _label_vector(tournament_id, key, label, set_hash, db)
         if found is not None:
             return (*found, key, tournament_id)
-    if not other_tournaments or heldout_stage(benchmark) is not None:
+    if not other_tournaments or tournament_own_set(benchmark):
         return None
     stored = await side_sql.get_first_side_eval_keys(
         label, set_hash, keys, db, exclude_tournament_id=tournament_id, limit=CROSS_TOURNAMENT_LOOKUPS
@@ -949,9 +1046,11 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
     return "row", row
 
 
-async def _grpo_step(tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now):
-    """One GRPO gate benchmark's part of a step: ("row", (row, vectors)), ("closed", reason), ("pending", jobs) or
-    ("waiting", None)."""
+async def _grpo_step(
+    tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now, charge_repo=False
+):
+    """One GRPO gate benchmark's part of a step: ("row", (row, vectors)), ("closed", reason), ("pending", jobs),
+    ("waiting", None) or (charge_repo) ("repo_failed", reason)."""
     db = config.psql_db
     key = gate_key(round_number, name)
     what = f"the {name} gate set"
@@ -1008,7 +1107,13 @@ async def _grpo_step(tournament_id: str, round_number: int, name: str, models: d
             gate, reason = _attempt_gate(attempts.get((key, label)), park, now, f"the eval of {label}")
             if gate == "closed":
                 return "closed", reason
-            if gate == "wait":
+            own = attempts.get((key, label + REPO_FAULT_SUFFIX)) if charge_repo else None
+            if own and int(own.get("failures") or 0) >= bcst.GATE_EVAL_ATTEMPTS:
+                return "repo_failed", (
+                    f"the {name} eval of {label} failed {own['failures']} times, each reported by the evaluator as the "
+                    f"model's own failure (last: {own.get('last_error')})"
+                )
+            if gate == "wait" or (own and not _due(own, now)):
                 continue
             job = _eval_job(tournament_id, key, gate_set, plan, label, repo, revision, start_repo, db)
             jobs[f"gate:{tournament_id}:{key}:{label}"] = _Job(key, label, what, job)
@@ -1027,6 +1132,8 @@ async def _grpo_step(tournament_id: str, round_number: int, name: str, models: d
         }
         if gate_set.split is not None:
             row["split"] = gate_set.split
+        if gate_set.excluded_set_hash is not None:
+            row["excluded_set_hash"] = gate_set.excluded_set_hash
         return "row", (row, None)
     (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
     if c_prints != b_prints:
@@ -1062,13 +1169,15 @@ async def run_round_gates(
     config,
     benchmarks: tuple[str, ...] = (),
     park: bool = False,
+    charge_repo: bool = False,
 ) -> GateRun | None:
     """One step of the benchmarks of candidate_repo (the challenger) against start_repo (the boss role: the boss reference
     model for the crown benchmarks, the final's start model for the uplift run) on benchmarks. None while a run is running
     or still needed (call again); the GateRun once every benchmark has both vectors or (park False) one failed closed.
     Idempotent: everything is read from the database, and every eval or run is a background run (benchmark_jobs) the step
     only starts and polls. park: see the module docstring (the final from week 2: a benchmark without a result is retried,
-    then parked for an operator, never closed).
+    then parked for an operator, never closed). charge_repo: a failure the evaluator charges to the model gives, after
+    GATE_EVAL_ATTEMPTS of them, an error row with repo_fault True (the score terms; see the module docstring).
 
     On a public benchmark the boss role's vector is also looked up in other tournaments (its first stored vector on the
     same set, same label), so it is evaluated once and then reused every week; the challenger is always evaluated in
@@ -1116,14 +1225,16 @@ async def run_round_gates(
                 run.per_benchmark[name] = value
         else:
             kind, value = await _grpo_step(
-                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now
+                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now, charge_repo
             )
             if kind == "row":
                 row, vectors = value
                 run.per_benchmark[name] = row
                 if vectors is not None:
                     run.vectors[name] = vectors
-        if kind == "closed":
+        if kind == "repo_failed":
+            run.per_benchmark[name] = {"error": value, "repo_fault": True}
+        elif kind == "closed":
             if not park:
                 return _closed(run, name, value)
             parked[name] = value
@@ -1136,9 +1247,11 @@ async def run_round_gates(
         for job_key, polled in polls.items():
             if polled.state == benchmark_jobs.FAILED:
                 job = jobs[job_key]
-                await record_failure(
-                    tournament_id, round_number, job.key, job.label, polled.error, config, park, job.what, attempts
-                )
+                if charge_repo and is_repo_fault(polled.error):  # the model's own: counted apart, never parked
+                    label, what, mode = job.label + REPO_FAULT_SUFFIX, f"{job.what} (the model's own failure)", False
+                else:
+                    label, what, mode = job.label, job.what, park
+                await record_failure(tournament_id, round_number, job.key, label, polled.error, config, mode, what, attempts)
     for name, reason in parked.items():
         await _park(
             tournament_id,

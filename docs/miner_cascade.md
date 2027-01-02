@@ -112,7 +112,7 @@ Each file is a JSON list. Each row is an object with two string fields, `id` and
 - `id` is a question id from that stage's question set ([Where to find the questions](#where-to-find-the-questions)): `extra.id` for IF, `extra.task_id` for maths and code. A row on a question drawn into the week's pool is dropped.
 - `completion` is your answer to that question. Any model may write it, including API models. You do not declare the model.
 - Several rows per id are allowed, for example several solutions to one question. Each row is kept and checked on its own.
-- `score` is optional and yours, in every stage: any number (integer or decimal, no range), for any use your script makes of it, for example a grade you computed, a weight or a rank. It reaches your training unchanged. Anything else in `score` (a string, `true`, `null`) makes the row a bad row.
+- `score` is optional and yours, in every stage: any finite number up to 1e9 (integer or decimal, at most 1e9 in absolute value and 32 characters of JSON text), for any use your script makes of it, for example a grade you computed, a weight or a rank. It reaches your training unchanged. Anything else in `score` (a string, `true`, `null`, `NaN`, `Infinity`, a larger or longer number) makes the row a bad row.
 - The validator does not grade your answers. Right and wrong answers are both welcome ([What happens to your answers](#what-happens-to-your-answers)).
 
 IF: a response that meets every constraint of its prompt.
@@ -148,7 +148,7 @@ Run the checker on your repository before you commit and push:
 python -m ops.tools.side_tournament.check_answers /path/to/your/repo
 ```
 
-It reads `answers/` the way the validator does. It checks each stage's total and the entry's total against the caps, that no file is a Git LFS pointer or a symlink out of the repository, that no file is over GitHub's 100 MB limit, that each file is a JSON list and that every row has string `id` and `completion` (and a number `score` when it has one), and it warns about answers files not yet committed. It prints each stage's files, row count and size against the stage cap, then the total against the entry cap. It exits with code 1 on a problem.
+It reads `answers/` the way the validator does. It checks each stage's total and the entry's total against the caps, that no file is a Git LFS pointer or a symlink out of the repository, that no file is over GitHub's 100 MB limit, that each file is a JSON list and that every row has string `id` and `completion` (and a finite number `score` up to 1e9 when it has one), and it warns about answers files not yet committed. It prints each stage's files, row count and size against the stage cap, then the total against the entry cap. It exits with code 1 on a problem.
 
 It does not check the ids against the question sets, and does not run the cleaning or the scan. A file that passes can still lose rows.
 
@@ -182,8 +182,8 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 | Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 14,547 | a pool of 2,500: 500 round 2 test questions, 1,500 reserve, 500 for the final's maths term |
 | Final | Code | `GET /cascade/questions?stage=code` | `extra.task_id` | 9,369 | a pool of 1,000: 500 final questions, 500 reserve |
 
-- Each week's pool and held-out term questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file. Everything else in the set is in it.
-- An answers row whose id is in the week's pool is dropped. Answer as many questions as you like; you cannot know which ones will be drawn.
+- Each week's pool and held-out term questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file. So is every other id whose prompt is the same text as a drawn question's (compared in lower case, with runs of whitespace as one space): the same question under two ids. Everything else in the set is in it.
+- An answers row whose id is in the week's pool, or is such a twin of a drawn question, is dropped. Answer as many questions as you like; you cannot know which ones will be drawn.
 - The ids in your answers files must be ids from these sets. A row with any other id is dropped.
 
 ### The pools
@@ -211,7 +211,7 @@ Rows are dropped only for these reasons:
 
 | Rule | What happens |
 | --- | --- |
-| Bad row | A row that is not an object with string `id` and `completion`, or whose `score` is there but not a number, is dropped. |
+| Bad row | A row that is not an object with string `id` and `completion`, or whose `score` is there but not a finite number up to 1e9, is dropped. |
 | Pool id | A row whose id is in the stage's pool is dropped. |
 | Unknown id | A row whose id is not in the stage's question set is dropped. |
 | Encoded blob | A completion that holds a long run of base64 or hex characters, whole or cut into pieces, is dropped. |
@@ -271,7 +271,7 @@ A round's score is its stage's test score plus fixed weights times held-out accu
 
 | Round | Test score | Terms added |
 | --- | --- | --- |
-| 1 (IF) | the IF test mean | w x MMLU-Pro accuracy (500 public items) |
+| 1 (IF) | the IF test mean | w x MMLU-Pro accuracy (500 items of MMLU-Pro's test split, drawn each tournament, none of the crown's 500) |
 | 2 (maths) | the maths test mean | w x held-out IF accuracy (300 questions, the IF pool's round 2 split) |
 | Final (code) | the code test mean | w x held-out IF accuracy (500 questions, the IF pool's final split) + w x held-out maths accuracy (500 questions, the maths pool's final split) |
 
@@ -288,9 +288,10 @@ The public maths benchmark (AIME, HMMT) is a crown benchmark only, never a term.
 - **Caps.** Every weight is held between 0.0 and 0.5. A constant outside that range stops the validator at start-up.
 - **Worked example.** Round 2: maths test 0.62, held-out IF 0.80, w 0.25 gives 0.62 + 0.25 x 0.80 = 0.82.
 - **The cut.** The cut stays per question on the round's test questions, because the held-out parts are not paired with them. A model's term total (the sum of weight x accuracy) is added to its score on every test question, so its mean is its round score and the paired differences between two models move by the difference of their term totals. A model can lose on the test questions and still advance on its terms.
+- **The MMLU-Pro term.** Round 1's 500 MMLU-Pro items are drawn each tournament from MMLU-Pro's test split, leaving out the 500 fixed items of the crown's MMLU-Pro benchmark, so the term and the crown never share an item. The draw is seeded by the IF pool's seed: it is made after the entry deadline and published with the pool seeds once the tournament is completed, so nobody knows the items before the round and anyone can recompute them afterwards. The seed, the hash of the drawn ids and the hash of the crown set it leaves out are stored with each player's term.
 - **Held-out sets.** A held-out split is graded with its stage's own reward function, with the same prompts as that stage's round. Round 2 and the final use different IF splits, so the final's IF questions were never evaluated before the final. The split is new every tournament.
-- **Evaluation.** Every player of a round with a test score is evaluated on its terms before the cut: round 1 every entrant, round 2 up to 9, the final the 3 finalists at once. Each model is evaluated alone, on the same fixed items and settings. A player whose model is an adapter or has no full weights has no test score and no terms.
-- **A term that cannot be measured.** If a term's evaluation fails 3 times, or its set cannot be built, it counts 0 for that model. The reason is stored and the operators are told once. The other terms and the test score stand.
+- **Evaluation.** Every player of a round with a test score is evaluated on its terms before the cut: round 1 every entrant, round 2 up to 9, the final the 3 finalists at once. Each model is evaluated alone, on the same items and settings as every other player of the round. A player whose model is an adapter or has no full weights has no test score and no terms.
+- **A term that cannot be measured.** A failure on our side never counts against a player. A term evaluation that fails on our side (no GPU, a pod or hub error, the grader, a set that cannot be built) is retried with a backoff; the operators are told from the 3rd failure, and after 6 it is held for an operator. Until every player of the round has its terms, the round is not cut and the final is not ranked. The operator measures the term again or takes the player out of the round. Only a failure the evaluator reports as the model's own (it does not load, it is an adapter, its weights are not full or not finite), 3 times, makes that term count 0 for that model; the reason is stored and the operators are told once. The other terms and the test score stand.
 - **Stored parts.** For each round and player the validator stores the test mean, each term's accuracy and weight, and the combined score, so the weights can be calibrated again.
 - LiveCodeBench, like the code stage, is graded by the same sandboxed CPU grader; it is a crown benchmark.
 
@@ -416,7 +417,7 @@ Source: [`trainer/constants.py`](../trainer/constants.py), [`trainer/runtime.py`
 | Maths | [`math_answer.py`](../validator/tasks/rewards/math_answer.py): answer check with `math-verify` | the rollouts and SFT traces of the Affine data | Affine's maths system prompt |
 | Code | [`code_tests.py`](../validator/tasks/rewards/code_tests.py): the problem's stdin/stdout tests | none | none: the instructions are in the prompt |
 
-- The train file is the stage's whole question set without that week's pool (every question not drawn, from the one file). On maths, a question from Affine's test data has no rollouts or SFT traces: those columns are empty on its row.
+- The train file is the stage's whole question set without that week's pool and the pool questions' twins (the same prompt under another id), from the one file. On maths, a question from Affine's test data has no rollouts or SFT traces: those columns are empty on its row.
 - The reward function's source is in `--dataset-type`, as on every GRPO task. The code reward runs the model's programs on the problem's tests inside your job.
 - The maths reward needs `math-verify==0.9.0` in your image.
 

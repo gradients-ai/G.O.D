@@ -1,7 +1,7 @@
 """Retry, conclude or fail a Cascade final that cannot finish (the driver alerts once it runs past its time budget,
 validator/side_tournament/driver.py final_stage_hours; the final keeps running, nothing stops it for time), or one that is
 parked because a benchmark has no result (gates park mode, lium awaiting_benchmarks or a held check: the operators get an
-alert).
+alert). The terms-* commands also act on rounds 1 and 2: a round held because a player's score term cannot be measured.
 
 Usage:
     python -m ops.tools.side_tournament.final_operator show     <tournament_id>
@@ -11,6 +11,9 @@ Usage:
     python -m ops.tools.side_tournament.final_operator retry    <tournament_id> [--tb2] [--final-evals]
     python -m ops.tools.side_tournament.final_operator shards   <tournament_id>
     python -m ops.tools.side_tournament.final_operator release-shards <tournament_id>
+    python -m ops.tools.side_tournament.final_operator terms-show  <tournament_id> [--round N]
+    python -m ops.tools.side_tournament.final_operator terms-retry <tournament_id> [--round N] [--hotkey HOTKEY]
+    python -m ops.tools.side_tournament.final_operator terms-drop  <tournament_id> [--round N] --hotkey HOTKEY --reason TEXT
 
 show: the final's state (verdict, finalists, the evaluated ones best first by round score, each candidate's crown view
 and hold, and its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows with failures or parked,
@@ -30,17 +33,27 @@ release-shards: drop the stale rows only (final.release_stale_shard_rows): their
 and the final runs those shards again. A row with a live deployment is never touched: delete the deployment first if it
 is stuck. A row on a provider that cannot be listed (Basilica or dstack settings missing here) is never stale.
 conclude: record the verdict from what the final holds now (final.conclude_final_by_operator): the evaluated finalist with
-the best mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
-hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no finalist was evaluated (use fail).
+the best round score is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a
+crown hold is pending (decide it with ops.tools.side_tournament.crown_hold), while an evaluated finalist's score terms are
+not stored yet (running, retrying or parked: terms-retry, or terms-drop the finalist) or when no finalist was evaluated
+(use fail).
 drop: take one finalist out of the final (final.drop_finalist_by_operator), when its final eval keeps failing in a way
 not charged to its model (retried for ever, so the final waits) while the others' evals finished: it is out as after its
 own failed evals, the final goes on with the others, and conclude then works. A later retry keeps the drop unless
 --final-evals is given. Refused for a finalist already evaluated.
 fail: record a verdict with no winner and no payout rows (final.fail_final_by_operator): the Cascade pool burns for this
 edition and the sitting champion holds.
-conclude, drop, fail and retry are all refused while any benchmark run of the final is live (a Runpod shard eval of the tournament
-still running, or a live Cascade pod on Lium): a benchmark is never stopped before it is done. Wait for it to finish or
-die (the node is then deleted by the validator), then run the command again.
+terms-show, terms-retry, terms-drop: a round's score terms (validator/side_tournament/round_terms.py), --round 1, 2 or 4
+(the final, the default). A term eval that fails on our side never counts against the player: it is retried, then
+parked, and the round is not cut (the final not ranked) until every player with a test vector has its terms. terms-show
+lists the players with stored, dropped and missing terms and the term attempt rows. terms-retry resets the round's term
+attempt rows (the held and parked evals start again); with --hotkey it also deletes that player's stored score row, so
+its terms are measured again (a term counted 0 for the model's own failure, too). terms-drop takes the player out of the
+round (final.drop_term_player_by_operator): out of the cut and the ranking, the round goes on. Both are refused once the
+round is published (the final: a verdict recorded).
+conclude, drop, fail, retry, terms-retry and terms-drop are all refused while any benchmark run of the tournament is
+live (a Runpod shard eval of the tournament still running, or a live Cascade pod on Lium): a benchmark is never stopped
+before it is done. Wait for it to finish or die (the node is then deleted by the validator), then run the command again.
 
 conclude and fail write side_final_verdicts (and side_payouts for conclude) in one transaction. The driver's next cycle
 then marks the tournament played out (its winner_hotkey); it stays ACTIVE until the human sign-off
@@ -65,6 +78,7 @@ async def run(
     rerun_tb2: bool = False,
     rerun_final_evals: bool = False,
     hotkey: str = "",
+    round_number: int | None = None,
 ) -> str:
     import validator.db.sql.side_tournament as side_sql
     from validator.side_tournament import final
@@ -84,6 +98,16 @@ async def run(
             for r in dropped
         )
     config = SimpleNamespace(psql_db=db)
+    if command.startswith("terms-"):
+        n = stages.SIDE_FINAL_ROUND_NUMBER if round_number is None else round_number
+        try:
+            if command == "terms-show":
+                return json.dumps(await final.terms_state_for_operator(tournament_id, n, db), indent=2, default=str)
+            if command == "terms-retry":
+                return await final.retry_terms_by_operator(tournament_id, n, config, hotkey=hotkey)
+            return await final.drop_term_player_by_operator(tournament_id, n, hotkey, reason, config)
+        except final.FinalOperatorError as error:
+            raise SystemExit(f"Not done: {error}") from None
     if command == "retry":
         try:
             return await final.retry_final_benchmarks(
@@ -110,18 +134,24 @@ async def main() -> None:
     from validator.db.database import PSQLDB
 
     parser = argparse.ArgumentParser(description="Retry, conclude or fail a Cascade final (no live benchmark run).")
-    parser.add_argument("command", choices=("show", "conclude", "fail", "drop", "retry", "shards", "release-shards"))
+    parser.add_argument(
+        "command",
+        choices=(
+            "show", "conclude", "fail", "drop", "retry", "shards", "release-shards", "terms-show", "terms-retry", "terms-drop"
+        ),
+    )  # fmt: skip
     parser.add_argument("tournament_id")
     parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict); drop: why")
-    parser.add_argument("--hotkey", default="", help="drop: the finalist to take out")
+    parser.add_argument("--hotkey", default="", help="drop, terms-drop: the player to take out; terms-retry: to measure again")
+    parser.add_argument("--round", type=int, default=None, help="terms-*: the round (1, 2 or 4, the final: the default)")
     parser.add_argument("--tb2", action="store_true", help="retry: also run the final's TB2 again (drops its TB2 runs)")
     parser.add_argument(
         "--final-evals", action="store_true", help="retry: also evaluate again a finalist dropped for its own failed final eval"
     )
     args = parser.parse_args()
-    if args.command in ("fail", "drop") and not args.reason.strip():
+    if args.command in ("fail", "drop", "terms-drop") and not args.reason.strip():
         parser.error(f"{args.command} needs --reason")
-    if args.command == "drop" and not args.hotkey.strip():
+    if args.command in ("drop", "terms-drop") and not args.hotkey.strip():
         parser.error("drop needs --hotkey")
     db = PSQLDB(from_env=False, connection_string=_database_url())
     await db.connect()
@@ -135,6 +165,7 @@ async def main() -> None:
                 rerun_tb2=args.tb2,
                 rerun_final_evals=args.final_evals,
                 hotkey=args.hotkey.strip(),
+                round_number=args.round,
             )
         )
     finally:

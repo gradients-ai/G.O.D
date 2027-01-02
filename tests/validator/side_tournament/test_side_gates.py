@@ -216,7 +216,7 @@ def test_round_terms_and_crown_benchmarks_are_the_agreed_lists(monkeypatch):
     # rule: IFEval, AIME, BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench.
     assert PROD_TB2_ENABLED is True
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", PROD_TB2_ENABLED)
-    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mmlu_pro"]
+    assert [t.benchmark for t in round_terms.round_terms(1)] == [gates.MMLU_PRO_TERM]
     assert [t.benchmark for t in round_terms.round_terms(2)] == ["heldout:if"]
     assert [t.benchmark for t in round_terms.round_terms(stages.SIDE_FINAL_ROUND_NUMBER)] == ["heldout:if", "heldout:maths"]
     names = gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
@@ -1191,3 +1191,100 @@ def test_the_tb2_slice_check():
     assert gates.tb2_slice_agrees([1.0, None, None, None], [1.0, 1.0, None, None])[0] is None
     drawn = gates.draw_tb2_slice([f"t{i}" for i in range(30)], 8)
     assert len(drawn) == 8 and drawn == sorted(drawn, key=lambda t: int(t[1:]))
+
+
+# ---- round 1's MMLU-Pro term: a per-tournament draw, none of the crown's items; a failure on our side is held
+
+
+def test_the_mmlu_pro_term_is_drawn_per_seed_and_never_shares_an_item_with_the_crown_set(monkeypatch):
+    pools = _pools()
+    loaders = {name: (lambda items=items: list(items)) for name, items in pools.items()}
+    monkeypatch.setattr(gates, "GATE_SIZES", {**gates.GATE_SIZES, "mmlu_pro": 5})
+    crown = gates.build_gate_set("mmlu_pro", gates.public_gate_seed(), loaders)
+    one = gates.build_mmlu_pro_term_set("seed-a", loaders)
+    assert len(one.question_ids) == 5 and set(one.question_ids).isdisjoint(crown.question_ids)
+    assert one.seed == gates.term_draw_seed("seed-a") and one.excluded_set_hash == crown.set_hash
+    assert gates.build_mmlu_pro_term_set("seed-a", loaders).question_ids == one.question_ids  # recomputable from the seed
+    draws = {tuple(gates.build_mmlu_pro_term_set(f"seed-{n}", loaders).question_ids) for n in range(6)}
+    assert len(draws) > 1 and all(set(d).isdisjoint(crown.question_ids) for d in draws)  # a new draw each tournament
+    extra = json.loads(one.records[0][gates.STANDARD_GRPO_EXTRA_COLUMN])
+    assert extra["benchmark"] == gates.MMLU_PRO_TERM and extra["answer"] == "B"
+    assert one.reward_function.reward_func == gates.GATE_REWARDS["mmlu_pro"]().reward_func
+    monkeypatch.setattr(gates, "GATE_SIZES", {**gates.GATE_SIZES, "mmlu_pro": 11})  # 20 items: 11 + 11 do not fit
+    with pytest.raises(gates.GateSetError, match="outside the crown set"):
+        gates.build_mmlu_pro_term_set("seed-a", loaders)
+    assert gates.tournament_own_set(gates.MMLU_PRO_TERM) and not gates.tournament_own_set("mmlu_pro")
+
+
+def _if_pool(monkeypatch, seed="if-seed"):
+    async def get_pool(tid, db, split=None, stage=None):
+        assert stage == gates.TERM_DRAW_STAGE
+        return [{"question_id": f"q{i}", "seed": seed, "split": "r1"} for i in range(3)] if seed else []
+
+    monkeypatch.setattr(gates.side_sql, "get_side_pool", get_pool)
+
+
+async def _term_step(store, candidate=X):
+    return await gates.run_round_gates(
+        TID, 1, None, candidate, store.config, benchmarks=(gates.MMLU_PRO_TERM,), park=True, charge_repo=True
+    )
+
+
+async def test_the_mmlu_pro_term_row_records_its_draw_and_is_the_tournaments_own(
+    store, monkeypatch, in_memory_benchmark_attempts
+):
+    _if_pool(monkeypatch)
+    monkeypatch.setitem(gates.GATE_SIZES, "mmlu_pro", 5)
+    run = None
+    for _ in range(4):
+        run = await _term_step(store)
+        if run is not None:
+            break
+    row = run.per_benchmark[gates.MMLU_PRO_TERM]
+    expected = gates.build_mmlu_pro_term_set("if-seed", gates.GATE_LOADERS)
+    assert row["seed"] == gates.term_draw_seed("if-seed") and row["set_hash"] == expected.set_hash
+    assert row["excluded_set_hash"] == expected.excluded_set_hash and row["n_items"] == 5
+    key = gates.gate_key(1, gates.MMLU_PRO_TERM)
+    assert [ids for ids in (r["question_ids"] for r in store.sets[(TID, key)])] == expected.plan  # the ids are stored
+    assert all(TID in call[3] for call in store.eval_calls)  # the sampling seed key names the tournament
+    assert store.lookups == []  # never looked up in another tournament
+
+
+async def test_the_mmlu_pro_term_waits_for_the_if_pool_seed(store, monkeypatch, alerts, in_memory_benchmark_attempts):
+    _if_pool(monkeypatch, seed=None)
+    assert await _term_step(store) is None and store.eval_calls == []
+
+
+async def test_a_term_eval_failing_on_our_side_is_held_then_parked_never_a_result(
+    store, monkeypatch, alerts, in_memory_benchmark_attempts
+):
+    _if_pool(monkeypatch)
+    store.fail[X] = 100  # a shard failure: ours
+    for _ in range(gates.GATE_PARK_AFTER + 2):
+        assert await _term_step(store) is None
+    assert any("Round 1 waits" in m and "terms-retry" in m for m in alerts)
+    assert any("round 1 is PARKED" in m for m in alerts)
+
+
+async def test_a_term_eval_the_evaluator_charges_to_the_model_gives_an_error_row_after_the_attempts(
+    store, monkeypatch, alerts, in_memory_benchmark_attempts
+):
+    from validator.evaluation.errors import RepoEvaluationFailed
+
+    _if_pool(monkeypatch)
+
+    async def repo_fails(*args, **kwargs):
+        try:
+            raise RepoEvaluationFailed("the model has no full weights")
+        except RepoEvaluationFailed as error:
+            raise evals.ShardCombineError("shard 0 failed") from error
+
+    monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", repo_fails)
+    run = None
+    for _ in range(bcst.GATE_EVAL_ATTEMPTS + 2):
+        run = await _term_step(store)
+        if run is not None:
+            break
+    row = run.per_benchmark[gates.MMLU_PRO_TERM]
+    assert row["repo_fault"] is True and "model's own failure" in row["error"]
+    assert not any("PARKED" in m for m in alerts)

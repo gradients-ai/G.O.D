@@ -63,7 +63,7 @@ class TestRegistry:
         # WanderingWeights, 2027-01-02: R1 MMLU-Pro; R2 held-out IF; the final held-out IF and held-out maths (never the
         # public maths benchmark, a crown benchmark only)
         terms = {item.round_number: [t.benchmark for t in item.score_terms] for item in stages.CASCADE}
-        assert terms == {1: ["mmlu_pro"], 2: ["heldout:if"], SIDE_FINAL_ROUND_NUMBER: ["heldout:if", "heldout:maths"]}
+        assert terms == {1: ["mmlu_pro_term"], 2: ["heldout:if"], SIDE_FINAL_ROUND_NUMBER: ["heldout:if", "heldout:maths"]}
         assert not hasattr(stages.STAGES[stages.Stage.IF], "gate_benchmarks")
         assert "maths" in stages.STAGES[stages.Stage.CODE].boss_benchmarks  # the public maths stays a crown benchmark
         # a held-out term reads a split of an earlier stage's pool, drawn for that round
@@ -189,6 +189,19 @@ class TestStageRoundSplit:
         assert test["prompt"] == ["train 1"]
         with pytest.raises(SideRoundTestSetError, match="not in the questions file"):
             side_round_split(_file(_ds([99], "id", "test"), _ds(range(3), "id", "train")), 1, pool, None)
+
+    def test_a_drawn_questions_twins_under_other_ids_leave_the_train_file(self):
+        """The same prompt (case and whitespace aside) under another id leaves with the drawn id."""
+        pool = _rows("maths", r2=[1])
+        twins = Dataset.from_dict(
+            {
+                "prompt": ["  TRAIN   1 ", "train 1", "train 2", "train 2"],
+                "extra": [json.dumps({"task_id": f"q{i}"}) for i in (7, 8, 5, 6)],
+            }
+        )
+        train, _ = side_round_split(_file(_ds(range(4), "task_id", "train"), twins), 2, pool, None)
+        assert {json.loads(e)["task_id"] for e in train["extra"]} == {"q0", "q2", "q3", "q5", "q6"}  # q7, q8: twins of q1
+        assert round_test_set.prompt_twins([("A  b", "x"), ("a b", "y"), ("a b", "z"), ("c", "w")], {"x"}) == {"y", "z"}
 
     def test_a_round_no_stage_holds_is_refused(self):
         pool = _rows("if", r1=[1])

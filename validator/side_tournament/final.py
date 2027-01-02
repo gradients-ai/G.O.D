@@ -14,8 +14,10 @@ and returns True once the verdict is recorded (a later call returns True at once
    all at once; a finalist whose eval fails FINAL_EVAL_ATTEMPTS times is out, as a failed training is (every one failing
    parks the final for an operator);
 4. the finalists' score terms (round_terms.run_terms_step on StageSpec.score_terms: the held-out IF and held-out maths
-   accuracies, the 3 finalists in parallel, each term a challenger-only gates.run_round_gates); a term that fails closed
-   counts 0, with the operators alerted. The round score is the code test mean plus each weight times its accuracy
+   accuracies, the 3 finalists in parallel, each term a challenger-only gates.run_round_gates). A failure on our side
+   never counts against a finalist: it is retried, then parked, and the final is not ranked until every finalist has its
+   terms or an operator drops it (final_operator terms-drop); only a failure the evaluator charges to the model counts 0
+   (round_terms). The round score is the code test mean plus each weight times its accuracy
    (score_terms.py); the best by round score is the challenger (ties by hotkey), the second the runner-up. No regression
    check runs;
 5. the challenger's held-out uplift over the final's start model (week 2+, for the crown hold: gates.run_round_gates with
@@ -68,7 +70,6 @@ from core.constants.credentials import RAYONLABS_HF_USERNAME
 from core.logging import get_logger
 from ops.tools.benchmarks import constants as bcst
 from validator.app.config import Config
-from validator.evaluation.errors import RepoEvaluationFailed
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
@@ -328,16 +329,9 @@ def final_eval_infra_label(hotkey: str) -> str:
 
 
 def is_finalist_fault(error: BaseException | str | None) -> bool:
-    """True only when the evaluator judged the finalist's repo and reported it failing (RepoEvaluationFailed, anywhere in
-    the error's cause or context chain, as sharded_eval's ShardCombineError carries it); anything else is ours."""
-    seen: set[int] = set()
-    current = error if isinstance(error, BaseException) else None
-    while current is not None and id(current) not in seen:
-        if isinstance(current, RepoEvaluationFailed):
-            return True
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return False
+    """True only when the evaluator judged the finalist's repo and reported it failing (gates.is_repo_fault); anything else
+    is ours."""
+    return gates.is_repo_fault(error)
 
 
 async def _evaluate_finalists(
@@ -706,7 +700,14 @@ async def run_final_step(
     if not await round_terms.run_terms_step(
         tournament_id, SIDE_FINAL_ROUND_NUMBER, repos, {h: _mean(raw.get(h) or []) for h in trained}, config
     ):
-        return False  # the finalists' held-out term evals run at once
+        return False  # the finalists' held-out term evals run at once (or are held: never ranked on a missing term)
+    dropped = await round_terms.dropped_players(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    if dropped:
+        absent.update({h: f"dropped by an operator: {why}" for h, why in dropped.items() if h in trained})
+        trained = [h for h in trained if h not in dropped]
+        if not trained:
+            logger.error(f"Side final {tournament_id}: every evaluated finalist was dropped: nothing to rank (use fail)")
+            return False
     vectors = shift_vectors(raw, await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db))
     ranked = sorted(trained, key=lambda h: (-_mean(vectors.get(h) or []), h))
     ranked += [h for h in placed if h not in trained]
@@ -814,11 +815,15 @@ async def final_state(tournament_id: str, finalists: list[str], db) -> dict:
         await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db),
         await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db),
     )
-    evaluated = sorted((h for h in finalists if vectors.get(h)), key=lambda h: (-_mean(vectors[h]), h))
+    terms = await round_terms.terms_state(tournament_id, SIDE_FINAL_ROUND_NUMBER, [h for h in finalists if vectors.get(h)], db)
+    evaluated = sorted(
+        (h for h in finalists if vectors.get(h) and h not in terms["dropped"]), key=lambda h: (-_mean(vectors[h]), h)
+    )
     return {
         "verdict": None if verdict is None else verdict.get("verdict_text"),
         "finalists": finalists,
         "evaluated": evaluated,
+        "terms": terms,
         "candidates": [
             {"hotkey": c["hotkey"], "gates_passed": c.get("gates_passed"), "crown_hold": gates_view(c).get("crown_hold")}
             for c in candidates
@@ -859,8 +864,9 @@ async def conclude_final_by_operator(tournament_id: str, finalists: list[str], c
     """Record the verdict from what the final holds now, for a final past its budget. The challenger is the evaluated
     finalist with the best round score; it takes the crown only if its checks passed (week 2+: gates_passed True; a crown
     never decided is not won, the boss holds); week 1 it wins. FinalOperatorError when no finalist was evaluated (use
-    fail), a crown hold is still pending (decide it with crown_hold first) or a benchmark run is live (live_benchmark_runs).
-    Returns the verdict text."""
+    fail), a crown hold is still pending (decide it with crown_hold first), an evaluated finalist's score terms are not
+    stored yet (still running, retrying or parked: the ranking would be on a missing term; wait, terms-retry, or drop the
+    finalist with terms-drop) or a benchmark run is live (live_benchmark_runs). Returns the verdict text."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         raise FinalOperatorError("a verdict is already recorded")
@@ -870,6 +876,12 @@ async def conclude_final_by_operator(tournament_id: str, finalists: list[str], c
     if any((c["crown_hold"] or {}).get("status") == CROWN_HOLD_PENDING for c in state["candidates"]):
         raise FinalOperatorError("a crown hold is pending: decide it with ops.tools.side_tournament.crown_hold first")
     evaluated = [h for h in state["evaluated"] if any(c["hotkey"] == h for c in state["candidates"])]
+    missing = [h for h in state["terms"]["missing"] if h in evaluated]
+    if missing:
+        raise FinalOperatorError(
+            f"the score terms of {', '.join(missing)} are not stored yet (running, retrying or parked), so the finalists "
+            "cannot be ranked: wait, measure again with final_operator terms-retry, or take a finalist out with terms-drop"
+        )
     if not evaluated:
         raise FinalOperatorError("no finalist was evaluated on the final split: nothing to conclude from, use fail")
     previous = await side_sql.get_previous_side_champion(tournament_id, db)
@@ -878,6 +890,7 @@ async def conclude_final_by_operator(tournament_id: str, finalists: list[str], c
     candidate = next(c for c in state["candidates"] if c["hotkey"] == challenger)
     won = candidate["gates_passed"] is True
     absent = {h: "not evaluated when an operator concluded the final" for h in placed if h not in evaluated}
+    absent.update({h: f"dropped by an operator: {why}" for h, why in state["terms"]["dropped"].items()})
     await _conclude(tournament_id, challenger, runner_up, previous, won, absent, config)
     verdict = await side_sql.get_side_final_verdict(tournament_id, db)
     return (verdict or {}).get("verdict_text") or ""
@@ -908,6 +921,67 @@ async def drop_finalist_by_operator(tournament_id: str, finalists: list[str], ho
     label = final_eval_label(hotkey)
     await side_sql.set_side_gate_attempt(tournament_id, SIDE_FINAL_ROUND_NUMBER, SIDE_FINAL_ROUND_NUMBER, label, state, db)
     text = f"Side final {tournament_id}: finalist {hotkey} dropped by an operator ({reason}); the final goes on without it."
+    logger.warning(text)
+    return text
+
+
+def _term_players_round(round_number: int) -> int:
+    if round_number not in stages.CASCADE_ROUND_NUMBERS or not round_terms.round_terms(round_number):
+        raise FinalOperatorError(f"round {round_number} has no score terms")
+    return round_number
+
+
+async def _term_players(tournament_id: str, round_number: int, db) -> list[str]:
+    """The round's players with a test vector (those whose terms the round needs)."""
+    return sorted(h for h in await evals.get_round_vectors(tournament_id, round_number, db) if h != BOSS_HOTKEY)
+
+
+async def _refuse_once_decided(tournament_id: str, round_number: int, db) -> None:
+    if round_number == SIDE_FINAL_ROUND_NUMBER:
+        if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
+            raise FinalOperatorError("a verdict is already recorded")
+    else:
+        result = await side_sql.get_side_round_result(tournament_id, round_number, db)
+        if result is not None and result.get("published_at"):
+            raise FinalOperatorError(f"round {round_number} is already published")
+
+
+async def terms_state_for_operator(tournament_id: str, round_number: int, db) -> dict:
+    """final_operator terms-show: the round's players with stored, dropped and missing terms and the term attempt rows."""
+    _term_players_round(round_number)
+    return await round_terms.terms_state(tournament_id, round_number, await _term_players(tournament_id, round_number, db), db)
+
+
+async def retry_terms_by_operator(tournament_id: str, round_number: int, config: Config, hotkey: str = "") -> str:
+    """final_operator terms-retry: the round's held or parked term evals start again (round_terms.retry_terms); with hotkey,
+    that player's stored score row is deleted so its terms are measured again. Refused once the round is published (the
+    final: a verdict recorded) or while a benchmark run is live."""
+    db = config.psql_db
+    _term_players_round(round_number)
+    await _refuse_once_decided(tournament_id, round_number, db)
+    await _refuse_while_live(tournament_id, db)
+    if hotkey and hotkey not in await _term_players(tournament_id, round_number, db):
+        raise FinalOperatorError(f"{hotkey} has no test vector in round {round_number}: not a player of its terms")
+    reset, deleted = await round_terms.retry_terms(tournament_id, round_number, db, hotkey=hotkey or None)
+    text = f"Cascade {tournament_id} round {round_number}: {reset} term attempt rows reset"
+    text += f", the score row of {hotkey} deleted ({deleted}): measured again" if hotkey else ""
+    logger.warning(text)
+    return text
+
+
+async def drop_term_player_by_operator(tournament_id: str, round_number: int, hotkey: str, reason: str, config: Config) -> str:
+    """final_operator terms-drop: take one player out of the round because its score terms cannot be measured on our side
+    (round_terms.drop_player): it is out of the cut and the ranking (the final: of the ranking, as an absent finalist), and
+    the round goes on. Refused once the round is published (the final: a verdict recorded), while a benchmark run is live,
+    or for a hotkey without a test vector in the round."""
+    db = config.psql_db
+    _term_players_round(round_number)
+    await _refuse_once_decided(tournament_id, round_number, db)
+    await _refuse_while_live(tournament_id, db)
+    if hotkey not in await _term_players(tournament_id, round_number, db):
+        raise FinalOperatorError(f"{hotkey} has no test vector in round {round_number}: not a player of its terms")
+    await round_terms.drop_player(tournament_id, round_number, hotkey, reason, db)
+    text = f"Cascade {tournament_id} round {round_number}: {hotkey} dropped by an operator ({reason}); the round goes on."
     logger.warning(text)
     return text
 

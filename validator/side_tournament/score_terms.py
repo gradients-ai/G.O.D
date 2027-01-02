@@ -65,7 +65,7 @@ for _name, _weight in TERM_WEIGHTS.items():
 
 @dataclass(frozen=True)
 class ScoreTerm:
-    """One term of a round's score: the benchmark (a gates benchmark name: "mmlu_pro", "heldout:if", "heldout:maths") and its
+    """One term of a round's score: the benchmark (a gates benchmark name: MMLU_PRO_TERM, "heldout:if", "heldout:maths") and its
     fixed weight."""
 
     benchmark: str
@@ -76,7 +76,10 @@ class ScoreTerm:
         check_weight(self.constant, self.weight)
 
 
-R1_TERMS = (ScoreTerm("mmlu_pro", SIDE_R1_MMLU_PRO_WEIGHT, "SIDE_R1_MMLU_PRO_WEIGHT"),)
+# Round 1's MMLU-Pro term: its own draw of MMLU-Pro test items each tournament, none of the crown's fixed mmlu_pro set
+# (gates.build_mmlu_pro_term_set).
+MMLU_PRO_TERM = "mmlu_pro_term"
+R1_TERMS = (ScoreTerm(MMLU_PRO_TERM, SIDE_R1_MMLU_PRO_WEIGHT, "SIDE_R1_MMLU_PRO_WEIGHT"),)
 R2_TERMS = (ScoreTerm("heldout:if", SIDE_R2_HELDOUT_IF_WEIGHT, "SIDE_R2_HELDOUT_IF_WEIGHT"),)
 FINAL_TERMS = (
     ScoreTerm("heldout:if", SIDE_FINAL_HELDOUT_IF_WEIGHT, "SIDE_FINAL_HELDOUT_IF_WEIGHT"),

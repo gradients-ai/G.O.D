@@ -306,8 +306,15 @@ class World:
 
         async def delete_benchmarks(tid, benchmark, _, round_number=None, hotkey=None):
             before = len(world.benchmark_rows)
-            world.benchmark_rows = [row for row in world.benchmark_rows if row["benchmark"] != benchmark]
+            world.benchmark_rows = [
+                row
+                for row in world.benchmark_rows
+                if row["benchmark"] != benchmark or (hotkey is not None and row["hotkey"] != hotkey)
+            ]
             return before - len(world.benchmark_rows)
+
+        async def insert_benchmark(tid, hotkey, benchmark, score, _, details=None, round_number=None, **kwargs):
+            world.benchmark_rows.append(dict(hotkey=hotkey, round_number=round_number, benchmark=benchmark, details=details))
 
         world.rentals = lium.MemoryRentals()
 
@@ -337,6 +344,7 @@ class World:
         monkeypatch.setattr(lium, "BUCKET", Bucket())
         monkeypatch.setattr(side, "get_side_benchmarks", benchmarks)
         monkeypatch.setattr(side, "delete_side_benchmarks", delete_benchmarks)
+        monkeypatch.setattr(side, "insert_side_benchmark", insert_benchmark)
         monkeypatch.setattr(side, "get_running_side_eval_shards", running_shards)
         monkeypatch.setattr(lium, "live_cascade_pods", live_pods)
         monkeypatch.setattr(side, "get_side_final_verdict", get_verdict)
@@ -1045,6 +1053,15 @@ async def test_a_denied_crown_hold_leaves_the_boss(monkeypatch):
 # --- The operator path past the final's budget (final_operator.py) -------------------------------------------------------
 
 
+def _store_terms(world, *hotkeys, total=0.0):
+    """The finalists' score rows, as round_terms.run_terms_step stores them once every term has a result."""
+    for hotkey in hotkeys:
+        details = {"test_mean": 0.0, "term_total": total, "terms": {}}
+        world.benchmark_rows.append(
+            dict(hotkey=hotkey, round_number=4, benchmark=round_terms.SCORE_TERMS_BENCHMARK, details=details)
+        )
+
+
 async def test_an_operator_concludes_a_final_stuck_in_its_gates_from_what_it_holds(monkeypatch):
     """The finalists trained and were evaluated, the crown never finished: conclude records the verdict now (the boss
     holds, the crown was not decided) and pays the places."""
@@ -1052,6 +1069,7 @@ async def test_an_operator_concludes_a_final_stuck_in_its_gates_from_what_it_hol
     config = world.install(monkeypatch)
     world.evals = {A: world.vectors[A], B: world.vectors[B]}
     world.candidates = {h: {"hotkey": h, "repo": "r", "gates_passed": None, "gates": None} for h in (A, B)}
+    _store_terms(world, A, B)
     state = await final.final_state(TID, [A, B], config.psql_db)
     assert state["evaluated"] == [A, B] and state["verdict"] is None
     text = await final.conclude_final_by_operator(TID, [A, B], config)
@@ -1066,9 +1084,54 @@ async def test_an_operator_conclusion_in_week_one_crowns_the_evaluated_challenge
     config = world.install(monkeypatch)
     world.evals = {B: world.vectors[B]}  # A never got evaluated
     world.candidates = {B: {"hotkey": B, "repo": "r", "gates_passed": None, "gates": None}}
+    _store_terms(world, B)
     await final.conclude_final_by_operator(TID, [A, B], config)
     assert world.verdict["winner_hotkey"] == B and world.verdict["week_one"]
     assert world.payouts == [(1, B, FIRST), (2, A, SECOND)]
+
+
+async def test_an_operator_cannot_conclude_while_a_finalists_terms_are_missing_but_may_drop_it(monkeypatch):
+    """A's terms are stored, B's held-out maths eval is still retrying. A conclude would rank A's
+    term total against B's nothing, so it is refused; terms-drop takes B out and the final concludes on A alone."""
+    from ops.tools.side_tournament import final_operator
+
+    world = World(None)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A], B: world.vectors[B]}
+    world.candidates = {h: {"hotkey": h, "repo": "r", "gates_passed": None, "gates": None} for h in (A, B)}
+    _store_terms(world, A, total=0.3)
+    state = await final.final_state(TID, [A, B], config.psql_db)
+    assert state["terms"]["stored"] == [A] and state["terms"]["missing"] == [B]
+    with pytest.raises(final.FinalOperatorError, match=f"score terms of {B}.*terms-drop"):
+        await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict is None
+
+    async def round_result(tid, n, db):
+        return {"advanced_hotkeys": [A, B]}
+
+    monkeypatch.setattr(final.side_sql, "get_side_round_result", round_result)
+    with pytest.raises(SystemExit, match="not a player"):
+        await final_operator.run("terms-drop", TID, "x", config.psql_db, hotkey="5Nobody", round_number=4)
+    out = await final_operator.run("terms-drop", TID, "its eval pod never starts", config.psql_db, hotkey=B, round_number=4)
+    assert "dropped by an operator" in out
+    state = await final.final_state(TID, [A, B], config.psql_db)
+    assert state["evaluated"] == [A] and state["terms"]["dropped"] == {B: "its eval pod never starts"}
+    await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict["winner_hotkey"] == A and "dropped by an operator" in world.verdict["verdict_text"]
+
+
+async def test_the_final_step_leaves_a_finalist_dropped_at_its_terms_out_of_the_ranking(monkeypatch):
+    """An operator dropped A at its terms (final_operator terms-drop): the final ranks the others, A is named absent."""
+    world = World(None)
+    config = world.install(monkeypatch)
+    world.benchmark_rows.append(
+        dict(
+            hotkey=A, round_number=4, benchmark=round_terms.SCORE_TERMS_BENCHMARK,
+            details={round_terms.DROPPED_KEY: "held", "term_total": 0.0, "terms": {}},
+        )
+    )  # fmt: skip
+    assert (await _drive(world, config))[-1] is True
+    assert world.verdict["winner_hotkey"] != A and "dropped by an operator: held" in world.verdict["verdict_text"]
 
 
 async def test_an_operator_cannot_conclude_without_an_evaluated_finalist_or_over_a_pending_hold(monkeypatch):
@@ -1091,6 +1154,7 @@ async def test_an_operator_can_neither_conclude_nor_fail_while_a_benchmark_run_i
     config = world.install(monkeypatch)
     world.evals = {A: world.vectors[A]}
     world.candidates = {A: {"hotkey": A, "repo": "r", "gates_passed": None, "gates": None}}
+    _store_terms(world, A)
     world.running_shards = [{"round_number": 4, "hotkey": A, "shard": 0, "deployment_id": "runpod:abc"}]
     with pytest.raises(final.FinalOperatorError, match="live.*Runpod shard eval: round 4"):
         await final.conclude_final_by_operator(TID, [A, B], config)
@@ -1185,6 +1249,7 @@ async def test_the_operator_cli_concludes_and_leaves_the_completion_to_the_sign_
     config = world.install(monkeypatch)
     world.evals = {A: world.vectors[A]}
     world.candidates = {A: {"hotkey": A, "repo": "r", "gates_passed": None, "gates": None}}
+    _store_terms(world, A)
     statuses = []
 
     async def round_result(tid, n, db):

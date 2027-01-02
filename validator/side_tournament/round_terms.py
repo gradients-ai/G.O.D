@@ -13,10 +13,17 @@ holds the player's own parts, so the weights can be calibrated again: details ca
 split), each term's accuracy, weight and constant, the term total c and the combined score (test mean + c); the row's score
 is the combined score. The cut and the winner read the totals (term_totals).
 
-A term whose eval fails closed after GATE_EVAL_ATTEMPTS tries (gates.record_failure, park False: a set that cannot be
-built, or a model whose eval failed every time) counts 0 for that player. The reason is stored in the term's entry and the
-operators are alerted once, when the row is written. Restart-safe: everything is read from the database, a player with a
-row is never evaluated again, and a player's unfinished term evals go on from the gates' attempt rows.
+A failure on our side never counts against a player. The term evals run in park mode with charge_repo
+(gates.run_round_gates): a failure the evaluator charges to the model itself (gates.is_repo_fault: no model, an adapter,
+weights that are not full or not finite) counts toward GATE_EVAL_ATTEMPTS, after which the term has no result and counts 0
+(the reason is stored in its entry, the operators are alerted once when the row is written). Any other failure (no eval
+GPU, a pod or hub error, the grader, a set that cannot be built) is retried with the gates' backoff, the operators are
+alerted from the GATE_EVAL_ATTEMPTS-th failure, and after gates.GATE_PARK_AFTER it is parked. Either way the player has no
+row, so the step returns False: the round is not cut and the final is not ranked. An operator then re-measures
+(retry_terms: the round's term attempt rows reset, optionally one player's row deleted) or drops the player (drop_player:
+a row marked dropped, the player is out of the round's cut and ranking), through ops/tools/side_tournament/final_operator.py
+terms-retry / terms-drop. Restart-safe: everything is read from the database, a player with a row is never evaluated
+again, and a player's unfinished term evals go on from the gates' attempt rows.
 """
 
 import asyncio
@@ -33,6 +40,11 @@ from validator.side_tournament.score_terms import term_total
 logger = get_logger(__name__)
 
 SCORE_TERMS_BENCHMARK = "score_terms"  # side_benchmarks: one row per (round, hotkey)
+# What a term's entry records of the set it was measured on (the gate row's): its draw seed, the set hash of its ids'
+# shard plan (the ids are stored in side_eval_sets), the items, the pool split (held-out) and the crown set it excludes
+# (the MMLU-Pro term).
+FINGERPRINT_FIELDS = ("seed", "set_hash", "n_items", "split", "excluded_set_hash")
+DROPPED_KEY = "dropped"  # in a score row's details: an operator took the player out of the round (the reason)
 
 
 def round_terms(round_number: int) -> tuple[ScoreTerm, ...]:
@@ -47,16 +59,80 @@ async def get_term_rows(tournament_id: str, round_number: int, db) -> dict[str, 
 
 
 async def term_totals(tournament_id: str, round_number: int, db) -> dict[str, float]:
-    """hotkey -> its term total c (sum of weight x accuracy), for the players whose terms are stored; the cut adds it to the
-    player's per-question test vector (score_terms.shift_vectors)."""
+    """hotkey -> its term total c (sum of weight x accuracy), for the players whose terms are stored (not the dropped ones);
+    the cut adds it to the player's per-question test vector (score_terms.shift_vectors)."""
     return {
         hotkey: float(details.get("term_total") or 0.0)
         for hotkey, details in (await get_term_rows(tournament_id, round_number, db)).items()
+        if not details.get(DROPPED_KEY)
+    }
+
+
+async def dropped_players(tournament_id: str, round_number: int, db) -> dict[str, str]:
+    """hotkey -> the operator's reason, for the players an operator dropped from the round (drop_player)."""
+    return {
+        hotkey: str(details[DROPPED_KEY])
+        for hotkey, details in (await get_term_rows(tournament_id, round_number, db)).items()
+        if details.get(DROPPED_KEY)
+    }
+
+
+def term_keys(round_number: int) -> set[int]:
+    """The gate eval keys of the round's score terms (their attempt rows live under them)."""
+    return {gates.gate_key(round_number, term.benchmark) for term in round_terms(round_number)}
+
+
+async def drop_player(tournament_id: str, round_number: int, hotkey: str, reason: str, db) -> None:
+    """An operator's decision: the player is out of the round (its term evals keep failing on our side, so the round would
+    wait). Its score row is written marked dropped (no term total): run_terms_step is done with it, and the cut
+    (extensions.round_cut) and the final's ranking leave it out. Replaces a stored row."""
+    record = {DROPPED_KEY: reason or "dropped by an operator", "terms": {}, "term_total": 0.0, "combined_score": None}
+    await side_sql.delete_side_benchmarks(tournament_id, SCORE_TERMS_BENCHMARK, db, round_number=round_number, hotkey=hotkey)
+    await side_sql.insert_side_benchmark(
+        tournament_id, hotkey, SCORE_TERMS_BENCHMARK, 0.0, db, details=record, round_number=round_number
+    )
+
+
+async def retry_terms(tournament_id: str, round_number: int, db, hotkey: str | None = None) -> tuple[int, int]:
+    """An operator re-measure: every attempt row under the round's term keys back to no failure, no backoff, not parked
+    (the held and parked term evals start again); with hotkey, that player's stored score row (a result, a term counted 0
+    or a drop) is deleted too, so its terms are measured again (a stored vector is reused: only what has none is
+    evaluated). (attempt rows reset, score rows deleted)."""
+    keys = term_keys(round_number)
+    rows = [r for r in await side_sql.get_side_gate_attempts(tournament_id, db, round_number=round_number) if r["key"] in keys]
+    for row in rows:
+        details = {"failures": 0, "reset_at": gates._now().isoformat()}
+        await side_sql.set_side_gate_attempt(tournament_id, round_number, row["key"], row["label"], details, db)
+    deleted = 0
+    if hotkey:
+        deleted = await side_sql.delete_side_benchmarks(
+            tournament_id, SCORE_TERMS_BENCHMARK, db, round_number=round_number, hotkey=hotkey
+        )
+    return len(rows), deleted
+
+
+async def terms_state(tournament_id: str, round_number: int, players: list[str], db) -> dict:
+    """For the operator: per player of the round whether its terms are stored, dropped or still missing (running,
+    retrying or parked), and the term attempt rows with failures or parked."""
+    stored = await get_term_rows(tournament_id, round_number, db)
+    keys = term_keys(round_number)
+    return {
+        "round": round_number,
+        "terms": [term.benchmark for term in round_terms(round_number)],
+        "stored": sorted(h for h in players if h in stored and not stored[h].get(DROPPED_KEY)),
+        "dropped": {h: stored[h][DROPPED_KEY] for h in players if stored.get(h, {}).get(DROPPED_KEY)},
+        "missing": sorted(h for h in players if h not in stored),
+        "attempts": [
+            {"key": row["key"], "label": row["label"], **(row["details"] or {})}
+            for row in await side_sql.get_side_gate_attempts(tournament_id, db, round_number=round_number)
+            if row["key"] in keys and ((row["details"] or {}).get("failures") or (row["details"] or {}).get("parked"))
+        ],
     }
 
 
 def term_record(terms: tuple[ScoreTerm, ...], results: dict[str, dict], test_mean: float) -> dict:
-    """The stored parts of one player: results maps a term's benchmark to {"accuracy": float | None, "error": str | None}."""
+    """The stored parts of one player: results maps a term's benchmark to {"accuracy": float | None, "error": str | None}
+    and the set's fingerprint (FINGERPRINT_FIELDS, when the term has a result)."""
     entries = {}
     accuracies = {}
     for term in terms:
@@ -70,20 +146,34 @@ def term_record(terms: tuple[ScoreTerm, ...], results: dict[str, dict], test_mea
             "contribution": term.weight * float(accuracy or 0.0),
             "error": result.get("error"),
         }
+        if result.get("repo_fault"):
+            entries[term.benchmark]["repo_fault"] = True
+        entries[term.benchmark].update({name: result[name] for name in FINGERPRINT_FIELDS if result.get(name) is not None})
     total = term_total(terms, accuracies)
     return {"test_mean": test_mean, "terms": entries, "term_total": total, "combined_score": combined_score(test_mean, total)}
 
 
 async def _term_result(tournament_id: str, round_number: int, repo: str, term: ScoreTerm, config) -> dict | None:
-    """One player's one term: {"accuracy"} or {"accuracy": None, "error"} once it has a result or failed closed; None while it
-    runs (call again)."""
-    run = await gates.run_round_gates(tournament_id, round_number, None, repo, config, benchmarks=(term.benchmark,))
+    """One player's one term: {"accuracy"} once it has a result, {"accuracy": None, "error", "repo_fault": True} once the
+    evaluator charged the model's own failures GATE_EVAL_ATTEMPTS times; None while it runs, retries or is parked (call
+    again): a failure on our side never gives a result."""
+    run = await gates.run_round_gates(
+        tournament_id, round_number, None, repo, config, benchmarks=(term.benchmark,), park=True, charge_repo=True
+    )
     if run is None:
         return None
     row = run.per_benchmark.get(term.benchmark) or {}
+    if row.get("repo_fault"):
+        return {"accuracy": None, "error": str(row.get("error")), "repo_fault": True}
     if run.failed is not None or row.get("error") or row.get("challenger_mean") is None:
-        return {"accuracy": None, "error": run.closed_reason() or str(row.get("error") or "no result")}
-    return {"accuracy": float(row["challenger_mean"]), "error": None}
+        # park mode does not close; anything else without a result is held, never counted
+        logger.error(f"Side round {round_number} of {tournament_id}: {term.benchmark} of {repo} has no result: held ({row})")
+        return None
+    return {
+        "accuracy": float(row["challenger_mean"]),
+        "error": None,
+        **{name: row[name] for name in FINGERPRINT_FIELDS if row.get(name) is not None},
+    }
 
 
 async def run_terms_step(
@@ -95,8 +185,8 @@ async def run_terms_step(
 ) -> bool:
     """One step of the round's term evals. players: hotkey -> its trained repo, every player with a test vector;
     test_means: hotkey -> its mean on the round's own test split (stored beside the terms). True once every player has its
-    row; False while a term eval runs or waits (call again). A round without terms is done at once. Every (player, term)
-    without a result is started or polled at once."""
+    row; False while a term eval runs, retries or is parked (call again: the round is held). A round without terms is done
+    at once. Every (player, term) without a result is started or polled at once."""
     terms = round_terms(round_number)
     if not terms:
         return True
@@ -131,6 +221,8 @@ async def run_terms_step(
             shown = "; ".join(f"{name}: {why}" for name, why in failed.items())
             await gates.alert_operators(
                 config,
-                f"Cascade {tournament_id}: round {round_number} score term(s) of {hotkey} failed closed and count 0 ({shown}).",
+                f"Cascade {tournament_id}: round {round_number} score term(s) of {hotkey} count 0: the evaluator charged "
+                f"the model's own failure ({shown}). To measure again: python -m ops.tools.side_tournament.final_operator "
+                f"terms-retry {tournament_id} --round {round_number} --hotkey {hotkey}",
             )
     return all(hotkey in stored for hotkey in players)

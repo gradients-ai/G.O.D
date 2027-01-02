@@ -1,5 +1,6 @@
 """The score terms of a round on an in-memory store (round_terms.py): every player's term evals run alone and at once, the
-parts are stored beside the combined score, a term that fails closed counts 0 with one alert, and nothing is evaluated twice."""
+parts are stored beside the combined score, a failure on our side holds the player (never counts), a failure the evaluator
+charges to the model counts 0 with one alert, and nothing is evaluated twice."""
 
 from types import SimpleNamespace
 
@@ -19,7 +20,7 @@ MEANS = {"h1": 0.60, "h2": 0.50, "h3": 0.40}
 
 @pytest.fixture
 def world(monkeypatch):
-    w = SimpleNamespace(rows=[], calls=[], alerts=[], accuracy={}, pending=set(), closed={}, boom=set())
+    w = SimpleNamespace(rows=[], calls=[], alerts=[], accuracy={}, pending=set(), closed={}, repo_fault={}, boom=set())
 
     async def insert(tid, hotkey, benchmark, score, db, run_index=0, item_scores=None, details=None, round_number=4):
         w.rows.append(dict(hotkey=hotkey, benchmark=benchmark, score=score, details=details, round_number=round_number))
@@ -27,7 +28,9 @@ def world(monkeypatch):
     async def get(tid, db, benchmark=None, round_number=None):
         return [r for r in w.rows if benchmark in (None, r["benchmark"]) and round_number in (None, r["round_number"])]
 
-    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=(), park=False):
+    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=(), park=False, **kwargs):
+        charge_repo = kwargs.get("charge_repo", False)
+        assert park and charge_repo  # a failure on our side is held, never closed
         w.calls.append((round_number, start_repo, candidate_repo, tuple(benchmarks), park))
         (name,) = benchmarks
         if candidate_repo in w.boom:
@@ -37,6 +40,9 @@ def world(monkeypatch):
         run = gates.GateRun(round_number=round_number, benchmarks=[name])
         if (candidate_repo, name) in w.closed:
             return gates._closed(run, name, w.closed[(candidate_repo, name)])
+        if (candidate_repo, name) in w.repo_fault:
+            run.per_benchmark[name] = {"error": w.repo_fault[(candidate_repo, name)], "repo_fault": True}
+            return run
         run.per_benchmark[name] = {"challenger_mean": w.accuracy.get((candidate_repo, name), 0.5), "n_items": 10}
         return run
 
@@ -56,18 +62,20 @@ async def _step(w, n, players=PLAYERS, means=MEANS):
 
 
 async def test_round_1_evaluates_every_entrant_alone_on_mmlu_pro_and_stores_the_parts(world):
-    world.accuracy = {("org/r1-h1", "mmlu_pro"): 0.40, ("org/r1-h2", "mmlu_pro"): 0.80, ("org/r1-h3", "mmlu_pro"): 0.0}
+    term = "mmlu_pro_term"
+    world.accuracy = {("org/r1-h1", term): 0.40, ("org/r1-h2", term): 0.80, ("org/r1-h3", term): 0.0}
     assert await _step(world, 1) is True
-    assert sorted(world.calls) == sorted((1, None, repo, ("mmlu_pro",), False) for repo in PLAYERS.values())  # alone, at once
+    assert sorted(world.calls) == sorted((1, None, repo, ("mmlu_pro_term",), True) for repo in PLAYERS.values())  # alone, at once
     by_hotkey = {r["hotkey"]: r for r in world.rows}
     h2 = by_hotkey["h2"]["details"]
     assert h2["test_mean"] == 0.50 and h2["term_total"] == pytest.approx(0.20) and h2["combined_score"] == pytest.approx(0.70)
-    assert h2["terms"]["mmlu_pro"] == {
+    assert h2["terms"]["mmlu_pro_term"] == {
         "accuracy": 0.80,
         "weight": 0.25,
         "constant": "SIDE_R1_MMLU_PRO_WEIGHT",
         "contribution": pytest.approx(0.20),
         "error": None,
+        "n_items": 10,  # the set's fingerprint, as the gate row gives it
     }
     assert by_hotkey["h2"]["score"] == pytest.approx(0.70) and by_hotkey["h2"]["benchmark"] == round_terms.SCORE_TERMS_BENCHMARK
     assert await round_terms.term_totals(TID, 1, world.config.psql_db) == {
@@ -78,7 +86,7 @@ async def test_round_1_evaluates_every_entrant_alone_on_mmlu_pro_and_stores_the_
 async def test_round_2_worked_example_maths_0_62_and_held_out_if_0_80_is_0_82(world):
     world.accuracy = {("org/x", "heldout:if"): 0.80}
     assert await _step(world, 2, {"h1": "org/x"}, {"h1": 0.62}) is True
-    assert world.calls == [(2, None, "org/x", ("heldout:if",), False)]
+    assert world.calls == [(2, None, "org/x", ("heldout:if",), True)]
     assert world.rows[0]["details"]["combined_score"] == pytest.approx(0.82)
 
 
@@ -92,12 +100,12 @@ async def test_the_final_runs_both_held_out_terms_of_all_finalists_in_one_step(w
 
 
 async def test_a_player_is_stored_only_once_all_its_terms_have_a_result_and_never_evaluated_again(world):
-    world.pending = {("org/r1-h3", "mmlu_pro")}
+    world.pending = {("org/r1-h3", "mmlu_pro_term")}
     assert await _step(world, 1) is False
     assert sorted(r["hotkey"] for r in world.rows) == ["h1", "h2"]  # the finished players are stored at once
     world.calls.clear()
     assert await _step(world, 1) is False
-    assert world.calls == [(1, None, "org/r1-h3", ("mmlu_pro",), False)]  # only the unfinished one is polled again
+    assert world.calls == [(1, None, "org/r1-h3", ("mmlu_pro_term",), True)]  # only the unfinished one is polled again
     world.pending = set()
     assert await _step(world, 1) is True and len(world.rows) == 3
     world.calls.clear()
@@ -105,17 +113,30 @@ async def test_a_player_is_stored_only_once_all_its_terms_have_a_result_and_neve
     assert len(world.rows) == 3
 
 
-async def test_a_term_that_fails_closed_counts_zero_with_its_reason_and_one_alert(world):
+async def test_a_term_the_evaluator_charges_to_the_model_counts_zero_with_its_reason_and_one_alert(world):
     world.accuracy = {("org/r1-h1", "heldout:if"): 0.8, ("org/r1-h1", "heldout:maths"): 0.4}
-    world.closed = {("org/r1-h2", "heldout:maths"): "the eval of gate:org/r1-h2@rev failed 3 times"}
+    world.repo_fault = {("org/r1-h2", "heldout:maths"): "the heldout:maths eval of gate:org/r1-h2@rev failed 3 times"}
     world.accuracy[("org/r1-h2", "heldout:if")] = 0.6
     assert await _step(world, FINAL) is True
     h2 = next(r for r in world.rows if r["hotkey"] == "h2")["details"]
     assert h2["terms"]["heldout:maths"]["accuracy"] is None and h2["terms"]["heldout:maths"]["contribution"] == 0.0
-    assert "failed closed" in h2["terms"]["heldout:maths"]["error"]
+    assert h2["terms"]["heldout:maths"]["repo_fault"] is True and "failed 3 times" in h2["terms"]["heldout:maths"]["error"]
     assert h2["terms"]["heldout:if"]["error"] is None and h2["term_total"] == pytest.approx(0.25 * 0.6)  # the other term stands
     assert len(world.alerts) == 1 and "h2" in world.alerts[0] and "count 0" in world.alerts[0]
+    assert "terms-retry" in world.alerts[0]
     assert await _step(world, FINAL) is True and len(world.alerts) == 1  # alerted once: the stored row ends it
+
+
+async def test_a_failure_on_our_side_never_counts_it_holds_the_round(world):
+    """A term without a result that the evaluator did not charge to the model (no pod, the hub, the
+    grader, or any error row) gives no row: the step stays False, so the round is not cut and the final not ranked."""
+    world.closed = {("org/r1-h2", "heldout:maths"): "the eval of gate:org/r1-h2@rev failed 3 times"}
+    for _ in range(3):
+        assert await _step(world, FINAL) is False
+    assert sorted(r["hotkey"] for r in world.rows) == ["h1", "h3"] and world.alerts == []
+    assert "h2" not in await round_terms.term_totals(TID, FINAL, world.config.psql_db)
+    world.closed = {}
+    assert await _step(world, FINAL) is True  # measured once our side recovers
 
 
 async def test_an_error_on_one_player_holds_only_that_player(world):
@@ -132,6 +153,6 @@ async def test_a_round_without_terms_is_done_at_once(world, monkeypatch):
 
 
 def test_the_terms_of_each_round_are_the_stage_terms():
-    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mmlu_pro"]
+    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mmlu_pro_term"]
     assert [t.benchmark for t in round_terms.round_terms(2)] == ["heldout:if"]
     assert [t.benchmark for t in round_terms.round_terms(FINAL)] == ["heldout:if", "heldout:maths"]
