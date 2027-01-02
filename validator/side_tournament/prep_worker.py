@@ -129,6 +129,8 @@ def iter_json_list(
                     if more(len(buffer) - position):
                         continue
                     raise clean.AnswersFormatError(f"answers file is not valid JSON: {e}") from e
+                except ValueError as e:  # parsed, but not a value we take (an integer of over 4,300 digits)
+                    raise clean.AnswersFormatError(f"answers file has a value that cannot be read: {e}") from e
                 if end == len(buffer) and not eof:
                     # A number at the end of the buffer may go on in the next read ("12" of "123"): read on first.
                     if more(len(buffer) - position):

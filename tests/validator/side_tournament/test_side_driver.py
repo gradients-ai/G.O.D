@@ -155,9 +155,10 @@ class World:
 def world(monkeypatch):
     monkeypatch.setattr(driver, "ROUND_GATES", driver.gates_not_built)  # the real gates: test_side_gates.py
     monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 0.0)  # no wait unless a test sets one; the Q7 wait: test_side_review.py
-    for name in ("_GRADER_FAILURES", "_COPY_FILE_FAILURES", "_COPY_STAGE_FAILURES"):  # process-local retry counts
+    for name in ("_GRADER_FAILURES", "_COPY_FILE_FAILURES", "_COPY_STAGE_FAILURES", "_FILE_LAST_ERROR"):  # process-local
         monkeypatch.setattr(driver, name, {})
     monkeypatch.setattr(driver, "_GRADER_WORKED", set())
+    monkeypatch.setattr(driver, "_GRADER_DOWN_ALERTED", set())
     w = World()
     w.clock = SimpleNamespace(now=AFTER)
     config = SimpleNamespace(psql_db=object(), discord_url=None, keypair=None)
@@ -1070,6 +1071,56 @@ async def test_a_grader_that_fails_on_every_file_is_retried_not_charged_to_a_fil
     for _ in range(driver.SIDE_FILE_ATTEMPTS + 2):
         assert await step(world) == "prepare"
     assert not any(row["rejected_at"] for row in world.files.values())  # an outage is no file's fault
+
+
+async def test_a_code_grader_that_is_not_configured_alerts_once_and_the_grace_reason_names_it(world, monkeypatch):
+    """T-MATHS: small code files waited for a code grader that was never configured (SIDE_CODE_GRADER_BACKEND unset) and
+    were rejected as "did not finish in time". The operators are told at the first try, and the rejection says why."""
+    real = driver.clean_and_grade_file
+    messages = []
+
+    async def no_code_grader(stage, *args, **kwargs):
+        if stage == "code":
+            raise grade.GraderUnavailable("The code stage needs the code grader: SIDE_CODE_GRADER_BACKEND is unset")
+        return await real(stage, *args, **kwargs)
+
+    async def notify(run, message):
+        messages.append(message)
+
+    monkeypatch.setattr(driver, "clean_and_grade_file", no_code_grader)
+    monkeypatch.setattr(driver, "_notify", notify)
+    world.add(A)
+    world.add(B)
+    assert await step(world) == "pool"
+    for _ in range(3):
+        assert await step(world) == "prepare"
+    alerts = [m for m in messages if "code grader is not available" in m]
+    assert len(alerts) == 1 and "SIDE_CODE_GRADER_BACKEND" in alerts[0]  # once, not per file or per cycle
+    assert not any(row["rejected_at"] for row in world.files.values())  # an outage is no file's fault
+    world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
+    assert await step(world) == "r1-created"
+    for hotkey in (A, B):
+        reason = world.files[(hotkey, "code")]["rejected_reason"]
+        assert "did not finish in time" in reason and "SIDE_CODE_GRADER_BACKEND is unset" in reason
+        assert not world.files[(hotkey, "if")]["rejected_at"]
+
+
+async def test_the_smallest_files_are_cleaned_first(world, monkeypatch):
+    order = []
+    real = driver._clean_one
+
+    async def spy(run, row):
+        order.append((row["stage"], row["hotkey"]))
+        return await real(run, row)
+
+    monkeypatch.setattr(driver, "_clean_one", spy)
+    monkeypatch.setattr(driver, "SIDE_PREP_CONCURRENCY", 1)
+    big = [{"id": f"{PREFIX['code']}{i % N_QUESTIONS}", "completion": f"```\nprint({i})\n```"} for i in range(N_QUESTIONS // 2)]
+    world.add(A, answers={"code": big})  # more rows than B's file (N_QUESTIONS // 3)
+    world.add(B)
+    assert await _to_round_one(world) == "r1-created"
+    code = [hotkey for stage, hotkey in order if stage == "code"]
+    assert code.index(B) < code.index(A)
 
 
 async def test_the_real_review_leaves_a_copy_hold_alone(monkeypatch):

@@ -149,6 +149,12 @@ _GRADER_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, ho
 _GRADER_WORKED: set[tuple[str, str]] = set()  # (tournament, stage) whose grader graded a file in this process
 _COPY_FILE_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, hotkey) -> copy check read failures
 _COPY_STAGE_FAILURES: dict[tuple[str, str], int] = {}  # (tournament, stage) -> copy check failures not of one file
+# (tournament, stage, hotkey) -> the last error of the file's clean or scan: a file still unsettled at the stage grace is
+# rejected with it, so the reason says what held it (a grader not configured reads as that, not as a slow file).
+_FILE_LAST_ERROR: dict[tuple[str, str, str], str] = {}
+# (tournament, stage) whose operators were told that the stage's grader cannot grade any file (not configured, or failing
+# on every file before any worked): every file of the stage waits, then is rejected at the stage grace.
+_GRADER_DOWN_ALERTED: set[tuple[str, str]] = set()
 # The final's time budget after round 2 is published (final_stage_hours): an alert, never a stop (WanderingWeights
 # 2027-01-01: a benchmark is never stopped before it is done). Past it the operators are told once and run_final_step keeps
 # being called; an operator may conclude or fail the final (ops/tools/side_tournament/final_operator.py) only while no
@@ -625,6 +631,24 @@ def _budget_deadline() -> float:
     return time.monotonic() + SIDE_ANSWERS_FILE_BUDGET_SECONDS
 
 
+async def _alert_grader_down(run: _Run, stage: str, why: str) -> None:
+    """Tell the operators once per stage that its grader grades no file: no file of the stage is at fault, and every one
+    is rejected at the stage grace unless the grader is mended before."""
+    key = (run.tournament_id, stage)
+    if key in _GRADER_DOWN_ALERTED:
+        return
+    _GRADER_DOWN_ALERTED.add(key)
+    drawn_at = await side_sql.get_side_pool_drawn_at(run.tournament_id, run.db)
+    grace = "" if drawn_at is None else f" ({(_utc(drawn_at) + timedelta(hours=SIDE_STAGE_GRACE_HOURS)).isoformat()})"
+    message = (
+        f"Side tournament {run.tournament_id}: {why}. No {stage} answers file can be cleaned until it is mended; when the "
+        f"stage grace ends{grace} every {stage} file still waiting is rejected and played without answers. Check the "
+        f"{stage} grader's settings (code: SIDE_CODE_GRADER_BACKEND, SIDE_CODE_GRADER_CPUS, SIDE_CODE_GRADER_IMAGE)."
+    )
+    logger.error(message)
+    await _notify(run, message)
+
+
 async def _clean_one(run: _Run, row: dict) -> None:
     """Clean and grade one stage file, streamed (prep_worker.clean_and_grade): the raw file is read a row at a time and
     the cleaned file written piece by piece, so memory never holds the file. A file that is not an answers file, is over
@@ -646,12 +670,17 @@ async def _clean_one(run: _Run, row: dict) -> None:
         except clean.AnswersFormatError as e:
             await _reject_file(run, row, str(e))
             return
+        except grade.GraderUnavailable as e:
+            await _alert_grader_down(run, stage, f"the {stage} grader is not available here: {e}")
+            raise
         except grade.GraderFailed as e:
             key = (tid, stage, hotkey)
             _GRADER_FAILURES[key] = _GRADER_FAILURES.get(key, 0) + 1
             if (tid, stage) in _GRADER_WORKED and _GRADER_FAILURES[key] >= SIDE_FILE_ATTEMPTS:
                 await _reject_file(run, row, f"the {stage} grader failed on this file {_GRADER_FAILURES[key]} times ({e})")
                 return
+            if (tid, stage) not in _GRADER_WORKED and _GRADER_FAILURES[key] >= SIDE_FILE_ATTEMPTS:
+                await _alert_grader_down(run, stage, f"the {stage} grader has failed on every try and graded no file: {e}")
             raise
         _GRADER_WORKED.add((tid, stage))
         await reveal.upload_stage_file(tid, hotkey, stage, out_path)
@@ -752,13 +781,17 @@ async def _per_file(
             with LogContext(node_hotkey=row["hotkey"]):
                 try:
                     await step(run, row)
+                    _FILE_LAST_ERROR.pop((run.tournament_id, row["stage"], row["hotkey"]), None)
                 except Exception as e:  # noqa: BLE001
+                    _FILE_LAST_ERROR[(run.tournament_id, row["stage"], row["hotkey"])] = f"{step_name}: {e}"[:300]
                     logger.warning(
                         f"Side {step_name} of the {row['stage']} file of {row['hotkey']} in {run.tournament_id} failed, "
                         f"retrying later: {e}"
                     )
 
-    await asyncio.gather(*(one(row) for row in rows))
+    # the smallest files first (rows submitted): a few large or slow files never hold up the small ones
+    ordered = sorted(rows, key=lambda row: (row.get("rows_submitted") or 0, row["hotkey"]))
+    await asyncio.gather(*(one(row) for row in ordered))
 
 
 READY, HELD, EXCLUDED, UNREVIEWED = "ready", "held", "excluded", "unreviewed"
@@ -913,10 +946,10 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
         if now < grace_end:
             return None
         for row in unsettled:
-            logger.warning(
-                f"Rejecting the {row['stage']} file of {row['hotkey']} in {tid}: clean and scan did not finish in time"
-            )
             reason = "cleaning and scan did not finish in time"
+            last = _FILE_LAST_ERROR.get((tid, row["stage"], row["hotkey"]))
+            reason += f" (last try: {last})" if last else " (no try failed: not reached before the stage grace ended)"
+            logger.warning(f"Rejecting the {row['stage']} file of {row['hotkey']} in {tid}: {reason}")
             await side_sql.mark_side_answers_rejected(tid, row["hotkey"], row["stage"], reason, run.db)
         files = await _stage_files(run, entries)
 

@@ -187,3 +187,18 @@ def test_a_row_over_the_row_cap_rejects_its_stage_and_is_read_no_further(tmp_pat
     with pytest.raises(StageRejected, match="characters of JSON text per row"):
         repo_answers.read_stage(listing.stages["maths"], str(out))
     assert repo_answers.read_stage(listing.stages["if"]).rows == 2  # only that stage
+
+
+@pytest.mark.parametrize(
+    "content, reason",
+    [
+        ('[{"id": "a1", "completion": "x", "n": ' + "9" * 5000 + "}]", "has a value that cannot be read"),  # R14
+        ('[{"id": "a1", "completion": "x \\ud800 y"}]', "not valid Unicode text"),  # R14: a lone surrogate escape
+    ],
+    ids=["integer-of-5000-digits", "lone-surrogate"],
+)
+def test_a_row_that_cannot_be_read_or_written_rejects_its_stage_at_once(tmp_path, content, reason):
+    """Before: a plain ValueError or UnicodeEncodeError made every reveal pass retry the entrant until the reveal grace."""
+    write_answers(tmp_path, "if", "a.json", content)
+    with pytest.raises(StageRejected, match=reason):
+        repo_answers.read_stage(repo_answers.list_answers(tmp_path).stages["if"], str(tmp_path / "out.json"))

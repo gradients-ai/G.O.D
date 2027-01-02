@@ -187,7 +187,11 @@ def read_stage(
                                 f"{rel} row {index}: must be an object with string fields 'id' and 'completion'"
                             )
                     if out:
-                        out.write(("," if result.rows else "") + json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+                        text = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                        try:
+                            out.write(("," if result.rows else "") + text)
+                        except UnicodeEncodeError as e:  # a lone surrogate (a "\ud800" escape): no UTF-8 text holds it
+                            raise StageRejected(f"{rel} row {index}: not valid Unicode text ({e.reason})") from e
                     result.rows += 1
             except clean.AnswersFormatError as e:
                 raise StageRejected(f"{rel}: {e}") from e
