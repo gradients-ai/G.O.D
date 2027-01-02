@@ -325,6 +325,9 @@ def test_the_cli_writes_the_set(built, tmp_path):
         ("Given $x + y = 5$: (a) find $x$ when $y = 1$; (b) find $y$ when $x = 1$.", "multi_part"),
         ("Part 1: find $x$ when $2x = 6$.", "multi_part"),
         ("① Find $a$. ② Find $b$.", "multi_part"),
+        ("Given $E(X)$. (Ⅰ) Find $E(X)$. (Ⅱ) Find $p$ when $E(X) = 1$.", "multi_part"),
+        ("If $2x - a = 0$ and $x = 1$, then $a = \\boxed{2}$.", "answer_in_stem"),
+        ("Given $0 < a < 1$, show that $a^2 < 1$ and give the least integer above $a$.", "asks_non_number"),
         ("Then, $n=$ \\_\\_\\_\\_, and the constant term is \\_\\_\\_\\_.", "multi_part"),
         ("How many apples does Ann have? How many pears does Bob have?", "multi_part"),
         ("A shape is made from five unit cubes, as shown. What is its surface area?", "figure"),
@@ -390,6 +393,22 @@ LIBRARY = (
         ("```output\n536.8421052631579\n```\nSo \\boxed{537}", CUBES, "537", b.NUMINA, "worked_disagrees"),
         ("So 50 / 4 = 12.5 and the total is 50 + 12.5 = 62.5. Thus \\boxed{62}.", problem(1), "62", b.GSM8K, "worked_disagrees"),
         ("The answer is \\boxed{8}.", problem(1), "8", b.GSM8K, "no_worked_answer"),
+        (
+            "She will be 2 * 8 = 16, which is meaningless. Let's rephrase the question: 2 * 14 = 28, so \\boxed{14}.",
+            problem(1),
+            "14",
+            b.GSM8K,
+            "solution_doubts",
+        ),
+        (
+            "There are 80 * 20 = 1600 visitors (assuming a 4-week month), so \\boxed{1600}.",
+            problem(1),
+            "1600",
+            b.GSM8K,
+            "solution_doubts",
+        ),
+        ("Let's assume the bookshelf costs x. Then 1100 / 2 = 550, so \\boxed{550}.", problem(1), "550", b.GSM8K, None),
+        ("Sammy made 35 - 28 = 7 mistakes. So \\boxed{7}.", problem(1), "7", b.GSM8K, None),
     ],
 )
 def test_solution_reason(solution, stem, gold, name, reason):

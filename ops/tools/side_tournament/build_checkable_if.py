@@ -171,7 +171,8 @@ _MULTI_PART = (
 )
 _LINE_PARTS = re.compile(r"(?m)^\s*(?:\$?\(?\s*)?(?:1|a)\s*[.)]\s+\S[\s\S]*^\s*(?:\$?\(?\s*)?(?:2|b)\s*[.)]\s+\S")
 _PART_WORD = re.compile(r"\b[Pp]art\s*\(?\s*(?:[1-9]|[A-Da-d]|I{1,3}|one|two|three)\b")
-_CIRCLED = re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]")
+_PROOF = re.compile(r"\b(?:prove|show that|explain)\b", re.IGNORECASE)
+_CIRCLED = re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]|[ⅠⅡⅢⅣ]")
 _BLANK = re.compile(r"(?:\\?_){3,}|\(\s*\)|（\s*）")
 _QUESTION = re.compile(r"\?(?=\s|$|[\"')\]$])|？")
 _FIGURE = re.compile(
@@ -208,10 +209,19 @@ _ROUNDING = re.compile(
     r"|\bassum\w* (?:that )?(?:\w+ )?(?:has|have|had|is|are|gets?|got)\s+\d",
     re.IGNORECASE,
 )
+_DOUBTS = re.compile(
+    r"\b(?:mistake|mistaken|rephras\w*|re-?interpret\w*|misinterpret\w*|meaningless|typos?|contradict\w*|inconsisten\w*"
+    r"|(?:doesn't|does not|didn't|did not|wouldn't|would not) make sense|unclear|ambiguous|ambiguity|impossible|not possible"
+    r"|(?:can't|cannot|can not) (?:\w+ ){0,3}negative|negative (?:number|amount) of|assuming"
+    # an assumption, not "let's assume she has x books"
+    r"|(?:let's|let us|we(?:'ll| will)?) assume(?![^.]{0,60}(?<![\w$])\$?[b-hj-z]\$?(?![\w$])))\b",
+    re.IGNORECASE,
+)
 _ASSIGNED_NUMBER = re.compile(r"=\s*\\?\$?\s*(-?\d[\d,]*(?:\.\d+)?)(?![\d.,]*\s*[*/x×^(+\-−÷])")
 _OUTPUT_BLOCK = re.compile(r"```output\s*\n(.*?)```", re.DOTALL)
 _CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 GOLD_FILTER_REASONS = (
+    "answer_in_stem",
     "multi_part",
     "figure",
     "multiple_choice",
@@ -220,6 +230,7 @@ GOLD_FILTER_REASONS = (
     "plus_minus",
     "rounded",
     "inexact_step",
+    "solution_doubts",
     "worked_disagrees",
     "no_worked_answer",
 )
@@ -246,13 +257,18 @@ def _last_question(stem: str) -> str:
 def stem_reason(stem: str) -> str | None:
     """Why the question is not one ask with one number answer a solver can reach from its text, None when it is.
 
-    multi_part: several parts ((1)/(2), (a)/(b), (I)/(II), circled numbers, "Part 1", numbered lines, two or more
-    answer blanks, two or more question marks); figure: a figure, diagram, picture, chart or table the text refers to
-    and does not give (an inline markdown or LaTeX table counts as given for a table); multiple_choice: lettered
-    options; asks_non_number: the ask is who / which one / yes-no / a proof; several_answers: it asks for all the values
-    or solutions (not their sum, count or extremum); plus_minus: it asks for a square root (two answers, the arithmetic
+    answer_in_stem: the text states its answer in a \\boxed{}; asks_non_number: it asks for a proof or an explanation,
+    or its ask is who / which one / yes-no; multiple_choice: lettered options; multi_part: several parts ((1)/(2),
+    (a)/(b), (I)/(II), circled numbers or Roman numeral signs, "Part 1", numbered lines, two or more answer blanks, two
+    or more question marks); figure: a figure, diagram, picture, chart or table the text refers to and does not give (an
+    inline markdown or LaTeX table counts as given for a table); several_answers: it asks for all the values or
+    solutions (not their sum, count or extremum); plus_minus: it asks for a square root (two answers, the arithmetic
     square root excepted)."""
     text = stem
+    if "\\boxed" in text:
+        return "answer_in_stem"
+    if _PROOF.search(text):
+        return "asks_non_number"
     lines = {m.group(1) for m in _CHOICE_LINE.finditer(text)}
     inline = {next(g for g in m.groups() if g) for m in _CHOICE_INLINE.finditer(text)}
     if {"A", "B"} <= lines or {"A", "B"} <= inline:
@@ -414,7 +430,9 @@ def solution_reason(solution: str, stem: str, gold: str, name: str) -> str | Non
     several_answers: it boxes two or more different values; rounded: it rounds, approximates, truncates or drops a
     fraction on the way and the question does not ask for that (round / nearest / approximately / whole / estimate in
     the stem); inexact_step (GSM8K-style only, whose solutions are plain arithmetic): a written arithmetic step does not
-    hold exactly (inexact_step()); worked_disagrees: its final worked value (worked_answer) is not the gold
+    hold exactly (inexact_step()); solution_doubts (GSM8K-style only; the TIR solutions retry their code in these words):
+    the solution calls the question a mistake, ambiguous or impossible, rephrases it or fills a gap by assuming;
+    worked_disagrees: its final worked value (worked_answer) is not the gold
     (worked_agrees); no_worked_answer: it shows no worked value at all."""
     prose = _prose(solution)
     magnitude = gold.lstrip("-")
@@ -427,6 +445,8 @@ def solution_reason(solution: str, stem: str, gold: str, name: str) -> str | Non
         return "rounded"
     if name == GSM8K and inexact_step(prose) is not None:
         return "inexact_step"
+    if name == GSM8K and _DOUBTS.search(prose):
+        return "solution_doubts"
     worked = worked_answer(solution, name)
     if worked is None:
         return "no_worked_answer"
