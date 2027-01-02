@@ -6,8 +6,8 @@ Your answers go in the repo itself: answers/<stage>/*.json, where <stage> is if,
 files (keep each under GitHub's 100 MB limit); they are read in name order and their rows joined. A stage with no file is
 played without answers. The checker reads the repo exactly as the validator does after the deadline
 (validator/side_tournament/repo_answers.py): the per-stage and per-entry size caps, no Git LFS pointers, no symlinks out
-of the repo, every file a JSON list, and every row an object with string "id" and "completion". It prints each stage's
-files, rows and size against the caps, and exits with code 1 on any problem.
+of the repo, every file a JSON list, and every row an object with string "id" and "completion" (and a number "score", if
+it has one). It prints each stage's files, rows and size against the caps, and exits with code 1 on any problem.
 """
 
 import argparse
@@ -72,7 +72,8 @@ def check_repo(repo: str | Path, out=None, err=None) -> int:
             file=out,
         )
         if read.bad_rows:
-            problems.append(f"{stage}: {read.bad_rows} rows are not {{'id': str, 'completion': str}} (they would be dropped)")
+            form = "{'id': str, 'completion': str[, 'score': number]}"
+            problems.append(f"{stage}: {read.bad_rows} rows are not {form} (they would be dropped)")
             problems.extend(read.bad_examples)
     print(f"total: {_size(listing.total_bytes)} of {_size(MAX_ENTRY_ANSWERS_BYTES)}", file=out)
     if listing.rejected_reason:

@@ -7,6 +7,7 @@ bucket are replaced by fakes that write to the same world. Every step builds its
 
 import asyncio
 import json
+import os
 import sys
 import time
 import uuid
@@ -28,7 +29,6 @@ from validator.side_tournament import copy_stage
 from validator.side_tournament import driver
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
-from validator.side_tournament import grade
 from validator.side_tournament import pool
 from validator.side_tournament import prep_worker
 from validator.side_tournament import reveal
@@ -134,7 +134,7 @@ class World:
                 committed_at=CREATED, answers_object_key=None, revealed_at=None, rows_submitted=None,
                 rows_dropped_pool=None, rows_dropped_clean=None, rows_dropped_scan=None, cleaned_at=None, scanned_at=None,
                 copy_checked_at=None, copy_check=None, rejected_reason=None, rejected_at=None, commit_hash=None,
-                code_review=None, code_review_reason=None, code_review_commit=None, rows_scored=None, mean_row_score=None,
+                code_review=None, code_review_reason=None, code_review_commit=None,
             )  # fmt: skip
             self.objects[f"pending/{stage}/{hotkey}"] = json.dumps(rows).encode()
 
@@ -155,10 +155,8 @@ class World:
 def world(monkeypatch):
     monkeypatch.setattr(driver, "ROUND_GATES", driver.gates_not_built)  # the real gates: test_side_gates.py
     monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 0.0)  # no wait unless a test sets one; the Q7 wait: test_side_review.py
-    for name in ("_GRADER_FAILURES", "_COPY_FILE_FAILURES", "_COPY_STAGE_FAILURES", "_FILE_LAST_ERROR"):  # process-local
+    for name in ("_COPY_FILE_FAILURES", "_COPY_STAGE_FAILURES", "_FILE_LAST_ERROR"):  # process-local
         monkeypatch.setattr(driver, name, {})
-    monkeypatch.setattr(driver, "_GRADER_WORKED", set())
-    monkeypatch.setattr(driver, "_GRADER_DOWN_ALERTED", set())
     w = World()
     w.clock = SimpleNamespace(now=AFTER)
     config = SimpleNamespace(psql_db=object(), discord_url=None, keypair=None)
@@ -220,13 +218,10 @@ def world(monkeypatch):
     async def reject_file(tid, hotkey, stage, reason, db):
         return file_update(hotkey, stage, rejected_at=w.clock.now, rejected_reason=reason)
 
-    async def mark_cleaned(
-        tid, hotkey, stage, dropped_pool, dropped_clean, db, rows_scored=None, mean_row_score=None, rows_not_graded=None
-    ):
+    async def mark_cleaned(tid, hotkey, stage, dropped_pool, dropped_clean, db):
         return file_update(
-            hotkey, stage, cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean,
-            rows_scored=rows_scored, mean_row_score=mean_row_score, rows_not_graded=rows_not_graded,
-        )  # fmt: skip
+            hotkey, stage, cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean
+        )
 
     async def mark_scanned(tid, hotkey, stage, dropped_scan, db, benchmark_scan=None):
         return file_update(hotkey, stage, scanned_at=w.clock.now, rows_dropped_scan=dropped_scan, benchmark_scan=benchmark_scan)
@@ -435,22 +430,24 @@ def world(monkeypatch):
                 code_review_commit=review.stage_commit(entry, row),
             )
 
-    async def fake_clean_and_grade(stage, raw_path, train_ids, pool_ids, question_extras, out_path, deadline=None):
-        """The real streamed clean and grade, with the stage grader stubbed: a row is right when it says "correct"; a
-        "while 1: pass" row takes w.slow_row_seconds."""
-        w.calls.append(f"grade:{stage}")
+    real_clean_answers = clean.clean_answers
 
-        def grader(completions, extra_data=None):
-            for c in completions:
-                if "while 1: pass" in c:
-                    time.sleep(w.slow_row_seconds)
-            return [1.0 if "correct" in c else 0.0 for c in completions]
+    def slow_clean_answers(rows, *args):
+        """The real clean; a "while 1: pass" row takes w.slow_row_seconds."""
+        for row in rows:
+            if isinstance(row, dict) and "while 1: pass" in str(row.get("completion")):
+                time.sleep(w.slow_row_seconds)
+        return real_clean_answers(rows, *args)
 
+    monkeypatch.setattr(clean, "clean_answers", slow_clean_answers)
+
+    async def fake_clean(raw_path, train_ids, pool_ids, out_path, deadline=None):
+        """The real streamed clean (prep_worker.clean_file), in small pieces so the deadline is checked often."""
+        w.calls.append("clean:" + os.path.basename(os.path.dirname(raw_path)))
         _, reports = await asyncio.to_thread(
-            prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path, grader=grader,
-            deadline=deadline,
-        )  # fmt: skip
-        return reports.clean, reports.grade
+            prep_worker.clean_file, raw_path, train_ids, pool_ids, out_path, piece_rows=16, deadline=deadline
+        )
+        return reports.clean
 
     async def fake_source(config, stage):
         stage = stages.as_stage(stage).value
@@ -517,7 +514,7 @@ def world(monkeypatch):
     monkeypatch.setattr(tournament_sql, "get_tournament_participants", participants)
     monkeypatch.setattr(review, "review_side_submissions", fake_review)
     monkeypatch.setattr(review, "review_side_stages", fake_review_stages)
-    monkeypatch.setattr(driver, "clean_and_grade_file", fake_clean_and_grade)
+    monkeypatch.setattr(driver, "clean_stage_file", fake_clean)
     monkeypatch.setattr(driver, "load_stage_source", fake_source)
     monkeypatch.setattr(driver, "run_embedding_scan_job", fake_embed)
     monkeypatch.setattr(driver, "check_winner_model", fake_check)
@@ -693,8 +690,8 @@ async def test_roster_waits_for_every_stage_file_then_drops_only_the_unchecked_f
 
 
 async def test_a_file_of_while_1_rows_hits_the_time_budget_and_only_that_file_is_rejected(world, monkeypatch):
-    """Rows whose grading burns its time limit ("while 1: pass" code) cannot stall the tournament: grading stops at the
-    file's budget, the file is rejected with the reason, and everyone else (the same miner's other stages too) plays."""
+    """A file whose clean burns its time (slow rows) cannot stall the tournament: the clean stops at the file's budget,
+    the file is rejected with the reason, and everyone else (the same miner's other stages too) plays."""
     monkeypatch.setattr(driver, "SIDE_ANSWERS_FILE_BUDGET_SECONDS", 0.2)
     world.slow_row_seconds = 0.01
     spinning = [{"id": f"{PREFIX['code']}{i % N_QUESTIONS}", "completion": "```\nwhile 1: pass\n```"} for i in range(300)]
@@ -702,7 +699,7 @@ async def test_a_file_of_while_1_rows_hits_the_time_budget_and_only_that_file_is
     world.add(B, answers={"code": spinning})
     assert await _to_round_one(world) == "r1-created"
     code = world.files[(B, "code")]
-    assert code["rejected_at"] and "cleaning and grading took over 0.2 s" in code["rejected_reason"]
+    assert code["rejected_at"] and "cleaning took over 0.2 s" in code["rejected_reason"]
     assert "time budget" in code["rejected_reason"]
     assert not world.files[(B, "if")]["rejected_at"] and not world.files[(A, "code")]["rejected_at"]
     assert set(world.created(1)) == {A, B}
@@ -731,7 +728,7 @@ async def test_no_file_is_started_after_the_stage_grace(world, monkeypatch):
     assert await step(world) == "pool"
     world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
     assert await step(world) == "r1-created"
-    assert not any(c.startswith("grade:") for c in world.calls)
+    assert not any(c.startswith("clean:") for c in world.calls)
     assert all("did not finish in time" in row["rejected_reason"] for row in world.files.values())
 
 
@@ -812,30 +809,35 @@ async def test_review_hold_window_delays_round_two(world, monkeypatch):
     assert world.created(2) == [A, B]
 
 
-async def test_clean_grades_every_kept_row_and_keeps_the_wrong_ones(world):
-    answers = {"if": [{"id": f"i{i}", "completion": "correct" if i % 2 else "wrong"} for i in range(0, N_QUESTIONS, 3)]}
+async def test_clean_grades_nothing_and_keeps_the_miners_own_scores(world):
+    answers = {
+        "if": [{"id": f"i{i}", "completion": "an answer", "score": i - 7.5} for i in range(0, N_QUESTIONS, 3)]
+        + [{"id": "i1", "completion": "no score"}, {"id": "i2", "completion": "bad score", "score": "1"}]
+    }
     world.add(A, answers)
     assert await _to_round_one(world) == "r1-created"
-    assert [c for c in world.calls if c.startswith("grade:")] == ["grade:if", "grade:maths", "grade:code"]
     cleaned = json.loads(world.objects[reveal.cleaned_object_key(TID, A, "if")])
-    assert {r["score"] for r in cleaned} == {0.0, 1.0}  # wrong rows stay in the file, scored 0
+    sent = {f"i{i}": i - 7.5 for i in range(0, N_QUESTIONS, 3)}
+    scored = [r for r in cleaned if "score" in r]
+    assert scored and all(r["score"] == sent[r["id"]] for r in scored)  # unchanged, negative ones too
+    assert [r["completion"] for r in cleaned if "score" not in r] == ["no score"] or "i1" not in {r["id"] for r in cleaned}
     row = world.files[(A, "if")]
-    assert row["rows_scored"] == len(cleaned) and 0 < row["mean_row_score"] < 1
+    assert row["rows_dropped_clean"] == 1 and "rows_scored" not in row
 
 
-async def test_a_grader_that_fails_leaves_the_file_uncleaned_and_retries(world, monkeypatch):
+async def test_a_clean_that_fails_leaves_the_file_uncleaned_and_retries(world, monkeypatch):
     world.add(A)
     assert await step(world) == "pool"
-    real = driver.clean_and_grade_file
+    real = driver.clean_stage_file
 
-    async def broken(*args):
-        raise grade.GraderUnavailable("math-verify missing")
+    async def broken(*args, **kwargs):
+        raise OSError("disk full")
 
-    monkeypatch.setattr(driver, "clean_and_grade_file", broken)
+    monkeypatch.setattr(driver, "clean_stage_file", broken)
     assert await step(world) == "prepare"
     assert not any(row["cleaned_at"] for row in world.files.values())
     assert not any(c.startswith("upload:") for c in world.calls)
-    monkeypatch.setattr(driver, "clean_and_grade_file", real)
+    monkeypatch.setattr(driver, "clean_stage_file", real)
     assert await step(world) == "r1-created"
 
 
@@ -1036,75 +1038,6 @@ async def test_a_copy_check_that_cannot_run_rejects_its_stage_files_only_after_t
     assert "copy check could not run in time" in world.files[(A, "maths")]["rejected_reason"]
     assert await step(world) == "r1-created"  # fail closed for that stage's files; the round is not held for good
     assert set(world.created(1)) == {A} and not world.files[(A, "if")]["rejected_at"]
-
-
-async def test_a_file_the_grader_keeps_failing_on_is_rejected_after_bounded_retries(world, monkeypatch):
-    """The grader crashes (grade.GraderFailed) on one file only, while it grades the others: that file is rejected after
-    SIDE_FILE_ATTEMPTS attempts instead of holding a slot until the stage grace."""
-    real = driver.clean_and_grade_file
-
-    async def crashes_on_b(stage, raw_path, *args, **kwargs):
-        if stage == "code" and b"poison" in open(raw_path, "rb").read():
-            raise grade.GraderFailed("the code grader ran past its bound")
-        return await real(stage, raw_path, *args, **kwargs)
-
-    monkeypatch.setattr(driver, "clean_and_grade_file", crashes_on_b)
-    poison = [{"id": f"{PREFIX['code']}{i}", "completion": f"poison {i}"} for i in range(5)]
-    world.add(A)
-    world.add(B, answers={"code": poison})
-    assert await step(world) == "pool"
-    for _ in range(driver.SIDE_FILE_ATTEMPTS - 1):
-        assert await step(world) == "prepare"
-        assert not world.files[(B, "code")]["rejected_at"]
-    result = await step(world)
-    code = world.files[(B, "code")]
-    assert code["rejected_at"] and f"failed on this file {driver.SIDE_FILE_ATTEMPTS} times" in code["rejected_reason"]
-    assert result == "r1-created" or await step(world) == "r1-created"
-    assert set(world.created(1)) == {A, B} and not world.files[(A, "code")]["rejected_at"]
-
-
-async def test_a_grader_that_fails_on_every_file_is_retried_not_charged_to_a_file(world, monkeypatch):
-    async def down(*args, **kwargs):
-        raise grade.GraderFailed("the code grader host is down")
-
-    monkeypatch.setattr(driver, "clean_and_grade_file", down)
-    world.add(A)
-    assert await step(world) == "pool"
-    for _ in range(driver.SIDE_FILE_ATTEMPTS + 2):
-        assert await step(world) == "prepare"
-    assert not any(row["rejected_at"] for row in world.files.values())  # an outage is no file's fault
-
-
-async def test_a_code_grader_that_is_not_configured_alerts_once_and_the_grace_reason_names_it(world, monkeypatch):
-    """T-MATHS: small code files waited for a code grader that was never configured (SIDE_CODE_GRADER_BACKEND unset) and
-    were rejected as "did not finish in time". The operators are told at the first try, and the rejection says why."""
-    real = driver.clean_and_grade_file
-    messages = []
-
-    async def no_code_grader(stage, *args, **kwargs):
-        if stage == "code":
-            raise grade.GraderUnavailable("The code stage needs the code grader: SIDE_CODE_GRADER_BACKEND is unset")
-        return await real(stage, *args, **kwargs)
-
-    async def notify(run, message):
-        messages.append(message)
-
-    monkeypatch.setattr(driver, "clean_and_grade_file", no_code_grader)
-    monkeypatch.setattr(driver, "_notify", notify)
-    world.add(A)
-    world.add(B)
-    assert await step(world) == "pool"
-    for _ in range(3):
-        assert await step(world) == "prepare"
-    alerts = [m for m in messages if "code grader is not available" in m]
-    assert len(alerts) == 1 and "SIDE_CODE_GRADER_BACKEND" in alerts[0]  # once, not per file or per cycle
-    assert not any(row["rejected_at"] for row in world.files.values())  # an outage is no file's fault
-    world.clock.now = AFTER + timedelta(hours=driver.SIDE_STAGE_GRACE_HOURS, minutes=1)
-    assert await step(world) == "r1-created"
-    for hotkey in (A, B):
-        reason = world.files[(hotkey, "code")]["rejected_reason"]
-        assert "did not finish in time" in reason and "SIDE_CODE_GRADER_BACKEND is unset" in reason
-        assert not world.files[(hotkey, "if")]["rejected_at"]
 
 
 async def test_the_smallest_files_are_cleaned_first(world, monkeypatch):

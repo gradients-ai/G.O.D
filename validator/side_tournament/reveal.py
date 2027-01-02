@@ -32,8 +32,8 @@ from validator.side_tournament.prep_worker import iter_json_list
 
 logger = get_logger(__name__)
 
-# The validator's own files (raw.json, cleaned.json) are not capped again: a cleaned file's "score" fields may take it
-# a little past the miner's cap.
+# The validator's own files (raw.json, cleaned.json) are not capped again: re-encoded JSON may take a file a little past
+# the miner's cap.
 NO_CAP = sys.maxsize
 
 
@@ -146,7 +146,7 @@ async def upload_stage_answers(tournament_id: str, hotkey: str, stage: str, clea
 
 
 async def upload_stage_file(tournament_id: str, hotkey: str, stage: str, path: str) -> str:
-    """Store a cascade stage's cleaned file (a JSON list on disk, written by prep_worker.clean_and_grade) as
+    """Store a cascade stage's cleaned file (a JSON list on disk, written by prep_worker.clean_file) as
     side/<tournament>/<stage>/<hotkey>/cleaned.json; returns the object key. Raises RevealRetry when the upload fails."""
     key = cleaned_object_key(tournament_id, hotkey, stage)
     await upload_path(key, path)

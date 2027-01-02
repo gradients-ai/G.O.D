@@ -157,7 +157,12 @@ def _check_file_bytes(rel: str, path: Path, digest) -> None:
 
 
 def _is_answer_row(row) -> bool:
-    return isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("completion"), str)
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("id"), str)
+        and isinstance(row.get("completion"), str)
+        and (clean.SCORE_KEY not in row or clean.valid_score(row[clean.SCORE_KEY]))
+    )
 
 
 def read_stage(
@@ -184,7 +189,8 @@ def read_stage(
                         result.bad_rows += 1
                         if len(result.bad_examples) < max_examples:
                             result.bad_examples.append(
-                                f"{rel} row {index}: must be an object with string fields 'id' and 'completion'"
+                                f"{rel} row {index}: must be an object with string fields 'id' and 'completion' "
+                                "(and a number 'score', if any)"
                             )
                     if out:
                         text = json.dumps(row, ensure_ascii=False, separators=(",", ":"))

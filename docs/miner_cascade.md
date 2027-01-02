@@ -44,7 +44,7 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Entry | From creation until the deadline: 72 hours after creation (placeholder, TBD) | Each pass asks every miner on `/training_repo/cascade` and records the repository and commit of new entrants. |
 | Answers read | After the deadline | The validator reads `answers/<stage>/` of each entrant's repository at its commit and checks the files. An entrant whose repository cannot be read 12 hours (placeholder) after the deadline is out. |
 | Pools drawn | After every entrant's answers are read | One hidden pool per stage, from one new secret. |
-| Clean, grade, scan | After the draw | Each file is cleaned, graded and scanned against its stage's pool. A file not through 6 hours (placeholder) after the draw is rejected. |
+| Clean, scan | After the draw | Each file is cleaned and scanned against its stage's pool. Answers are not graded. A file not through 6 hours (placeholder) after the draw is rejected. |
 | Cheap checks | After that | Only the cheap checks run before round 1: the enrolment checks, the answers scans and the copy check. |
 | Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 8. Then the Claude code review of those 8: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
 | Round 2 (maths) | After round 1 is published and its top 8 are reviewed | Training 2 hours on 2 H100s, then evaluation, top-ups if needed, the top 2. |
@@ -96,24 +96,24 @@ answers/
 | --- | --- |
 | One stage | at most 1 GiB (1,073,741,824 bytes) and at most 100,000 rows, all its files together (so also per file). Over either, that stage is rejected with the reason and played without answers. 100,000 is about 2 rows per IF question, 7 per maths and 10 per code question |
 | One row | at most 1,000,000 characters of JSON text per row (the row object as it is written in the file, its completion included). A longer row rejects its stage with the reason while the file is read, and the stage is played without answers. A completion of 32,768 tokens is about 150,000 characters |
-| Time | each stage file's cleaning and grading, and its scan, have 90 minutes each. A file still being cleaned, graded or scanned after that is rejected with the reason and played without answers. A code file instead has 1 hour of grading time, counted while its programs run (not while it waits for the grader behind other files): its rows are graded in turn over their questions (every question's first row, then every second, ...), and rows not graded when that hour is used keep no `score`; the file is kept. Keep code completions to programs that finish. A file on which the grader fails 3 times (it crashes, runs past its bound or gives no result) while it grades other files of the stage is rejected the same way; when the grader fails on every file, nothing is rejected for it and the files wait, up to the 6-hour stage limit |
+| Time | each stage file's cleaning, and its scan, have 90 minutes each. A file still being cleaned or scanned after that is rejected with the reason and played without answers |
 | One entry | at most 2 GiB (2,147,483,648 bytes), all stages together. Over it, the entry is out |
 | One file | GitHub refuses a file over 100 MB: split a stage into several files under that |
 | One push | GitHub refuses a single push over 2 GB: push large answers in more than one push (for example one commit and push per stage) |
 | Git LFS | not supported. An LFS pointer file rejects its stage with the reason "is a Git LFS pointer". Commit the files themselves |
 | Symlinks | a file or folder that is a symlink pointing out of the repository rejects its stage |
 
-Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES`, `MAX_ANSWERS_ROWS` and `MAX_ANSWERS_ROW_CHARS`](../validator/side_tournament/clean.py), `SIDE_ANSWERS_FILE_BUDGET_SECONDS` and `SIDE_FILE_ATTEMPTS` in [`driver.py`](../validator/side_tournament/driver.py), `CODE_FILE_GRADE_BUDGET_S` in [`grade.py`](../validator/side_tournament/grade.py).
+Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES`, `MAX_ANSWERS_ROWS` and `MAX_ANSWERS_ROW_CHARS`](../validator/side_tournament/clean.py), `SIDE_ANSWERS_FILE_BUDGET_SECONDS` in [`driver.py`](../validator/side_tournament/driver.py).
 
 ### Answers files
 
-Each file is a JSON list. Each row is an object with two string fields, `id` and `completion`.
+Each file is a JSON list. Each row is an object with two string fields, `id` and `completion`, and an optional `score`.
 
 - `id` is a question id from that stage's question set ([Where to find the questions](#where-to-find-the-questions)): `extra.id` for IF, `extra.task_id` for maths and code. A row on a question drawn into the week's pool is dropped.
 - `completion` is your answer to that question. Any model may write it, including API models. You do not declare the model.
 - Several rows per id are allowed, for example several solutions to one question. Each row is kept and checked on its own.
-- Right and wrong answers are both welcome. Every kept row is graded and stays in the file ([What happens to your answers](#what-happens-to-your-answers)).
-- Each completion is graded like a model's completion: on the text after its last `</think>`, or on the whole text when it has none.
+- `score` is optional and yours, in every stage: any number (integer or decimal, no range), for any use your script makes of it, for example a grade you computed, a weight or a rank. It reaches your training unchanged. Anything else in `score` (a string, `true`, `null`) makes the row a bad row.
+- The validator does not grade your answers. Right and wrong answers are both welcome ([What happens to your answers](#what-happens-to-your-answers)).
 
 IF: a response that meets every constraint of its prompt.
 
@@ -139,8 +139,6 @@ Code: a Python program in the last fenced code block. It reads stdin and writes 
 ]
 ```
 
-- An IF completion that opens `<think>` and never closes it scores 0.
-- A code completion's answer (the text after its last `</think>`) must be at most 2,097,152 characters, or the file cannot be graded and may be rejected. The program block itself is at most 1 MB.
 
 ### check_answers
 
@@ -150,9 +148,9 @@ Run the checker on your repository before you commit and push:
 python -m ops.tools.side_tournament.check_answers /path/to/your/repo
 ```
 
-It reads `answers/` the way the validator does. It checks each stage's total and the entry's total against the caps, that no file is a Git LFS pointer or a symlink out of the repository, that no file is over GitHub's 100 MB limit, that each file is a JSON list and that every row has string `id` and `completion`, and it warns about answers files not yet committed. It prints each stage's files, row count and size against the stage cap, then the total against the entry cap. It exits with code 1 on a problem.
+It reads `answers/` the way the validator does. It checks each stage's total and the entry's total against the caps, that no file is a Git LFS pointer or a symlink out of the repository, that no file is over GitHub's 100 MB limit, that each file is a JSON list and that every row has string `id` and `completion` (and a number `score` when it has one), and it warns about answers files not yet committed. It prints each stage's files, row count and size against the stage cap, then the total against the entry cap. It exits with code 1 on a problem.
 
-It does not check the ids against the question sets, and does not run the cleaning, the grading or the scan. A file that passes can still lose rows.
+It does not check the ids against the question sets, and does not run the cleaning or the scan. A file that passes can still lose rows.
 
 Source: [`check_answers.py`](../ops/tools/side_tournament/check_answers.py).
 
@@ -207,26 +205,26 @@ Source: [`STAGES`](../validator/side_tournament/stages.py), [`pool.py`](../valid
 
 ## What happens to your answers
 
-**Grade, don't drop.** Every kept row is graded with its stage's grader, which is the round's own reward function. The score (0 or 1) is stored in the row as `"score"`. Wrong rows stay in the file, with their score, so your script can use them. A `"score"` you send yourself is replaced.
+**No grading.** Your answers are not graded, in any stage. A row keeps the `score` you gave it, unchanged, or has none. Wrong rows stay in the file.
 
 Rows are dropped only for these reasons:
 
 | Rule | What happens |
 | --- | --- |
-| Bad row | A row that is not an object with string `id` and `completion` is dropped. |
+| Bad row | A row that is not an object with string `id` and `completion`, or whose `score` is there but not a number, is dropped. |
 | Pool id | A row whose id is in the stage's pool is dropped. |
 | Unknown id | A row whose id is not in the stage's train file is dropped. |
 | Encoded blob | A completion that holds a long run of base64 or hex characters, whole or cut into pieces, is dropped. |
 | Smuggling scan | A completion that carries pool questions or their answers is dropped. |
 
 - Zero-width and control characters are removed from completions. Newline and tab stay.
-- Cleaned rows keep only `id`, `completion` and `score`.
+- Cleaned rows keep only `id`, `completion` and, when you gave one, your `score`.
 
 **Smuggling scan.** Per stage, against that stage's pool. Each completion is cut into chunks. A chunk is flagged when it shares a long word sequence with a pool question or its reference text, or when its embedding is close to a pool question. For code, a completion that holds a pool question's tests, in plain or encoded form, is flagged too, and so is one that holds most of a pool statement's rare words (names, objects, terms) in one stretch, whatever is written between them, or a pool statement in ROT13, reversed, percent-encoded or hex form. A row is dropped when any chunk is flagged. Each row is judged on its own. Thresholds per stage: TBD. Write each completion about its own question and nothing else.
 
-**Drop counts.** The validator records, per file, how many rows were dropped and the mean row score. Publishing per-miner counts by reason is planned. Content is never published.
+**Drop counts.** The validator records, per file, how many rows were dropped. Publishing per-miner counts by reason is planned. Content is never published.
 
-Source: [`clean.py`](../validator/side_tournament/clean.py), [`grade.py`](../validator/side_tournament/grade.py), [`scan.py`](../validator/side_tournament/scan.py).
+Source: [`clean.py`](../validator/side_tournament/clean.py), [`scan.py`](../validator/side_tournament/scan.py).
 
 ## Rounds
 
@@ -393,12 +391,12 @@ Every round is a GRPO task. Your container runs as in [How your code runs](miner
 | Variable | Set on | Meaning |
 | --- | --- | --- |
 | `SIDE_STAGE` | every round task | the round's stage: `if`, `maths` or `code`. Use it to pick your recipe |
-| `ANSWERS_PATH` | a task where you have a checked answers file for the stage | `/answers/answers.json`: your cleaned, graded answers file for the round's stage, read-only |
+| `ANSWERS_PATH` | a task where you have a checked answers file for the stage | `/answers/answers.json`: your cleaned answers file for the round's stage, read-only |
 
 - Both are environment variables only, never command-line arguments.
 - Only your own file is mounted, and only the round's stage's file. The boss has none.
 - `ANSWERS_PATH` is not set when you play the stage without answers: you left it out, or the file was rejected.
-- The file is a JSON list of `{"id", "completion", "score"}`. A row whose question data is missing has no `score`, nor has a code row not graded within its file's grading time.
+- The file is a JSON list of `{"id", "completion"}`, each row with your own `score` when you gave one.
 
 Source: [`trainer/constants.py`](../trainer/constants.py), [`trainer/runtime.py`](../trainer/runtime.py).
 
@@ -456,7 +454,6 @@ Each model is scored on its own, on the round's questions, with the generation s
 - The answer is the text after the completion's last `</think>`, or the whole completion when it has none. On IF, a completion that opens `<think>` and never closes it scores 0.
 - A question's result is the mean of its 4 completion scores. A model's score is the mean over the questions.
 - Code completions are generated on the GPU and run afterwards in a separate container with no network.
-- Your answers rows are graded by the same functions, one completion per row.
 
 Source: [`evals.py`](../validator/side_tournament/evals.py), the reward functions above.
 
@@ -551,7 +548,7 @@ Source: [`contamination.py`](../validator/side_tournament/contamination.py), [`f
   -e SIDE_STAGE=maths \
 ```
 
-Put a file of the cleaned form (`id`, `completion`, `score`) at `answers/answers.json`. Also run it once without `ANSWERS_PATH`, as a stage without answers.
+Put a file of the cleaned form (`id`, `completion`, optional `score`) at `answers/answers.json`. Also run it once without `ANSWERS_PATH`, as a stage without answers.
 
 ## API
 
@@ -636,9 +633,9 @@ Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 
 **Can a big API model write my answers?** Yes. Any model may write them, before you commit. Your script may not call any model or API during training.
 
-**Should I leave out wrong answers?** No need. Every row is graded, wrong rows stay with `"score": 0`, and your script can use or drop them.
+**Should I leave out wrong answers?** Your choice. Nothing is graded: wrong rows stay in the file, and your script can use or drop them, for example by a `score` you put in each row.
 
-**Why was my stage rejected?** Run `check_answers` on a checkout of your entered commit. The usual causes: a Git LFS pointer instead of the file, a symlink out of the repository, a file that is not a JSON list, a stage over 1 GiB or 100,000 rows, a row over 1,000,000 characters, or a file whose grading or scan ran past its 90 minutes.
+**Why was my stage rejected?** Run `check_answers` on a checkout of your entered commit. The usual causes: a Git LFS pointer instead of the file, a symlink out of the repository, a file that is not a JSON list, a stage over 1 GiB or 100,000 rows, a row over 1,000,000 characters, or a file whose cleaning or scan ran past its 90 minutes.
 
 **My push was refused.** GitHub refuses a file over 100 MB and a push over 2 GB. Split big files, and push the stages one at a time.
 

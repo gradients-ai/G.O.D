@@ -1189,8 +1189,8 @@ async def is_side_final_task(task_id: str, final_round_number: int, psql_db: PSQ
 # --- Cascade: one answers file per entrant and stage (side_submission_answers) ------------------------------------------
 # A cascade entry is one side_submissions row (repo, commit, code review, entry-level rejection) plus one row here per
 # stage. Each stage's file goes through its own reveal, clean, scan and copy check; a rejected stage file (rejected_at
-# here) does not reject the entry (side_submissions.rejected_at does). Wrong answers are kept and scored in the cleaned
-# file (stages.ANSWER_ROW_SCORE_KEY); only their count and mean are stored here.
+# here) does not reject the entry (side_submissions.rejected_at does). Answers are never graded: rows_scored and
+# mean_row_score (older columns) stay NULL.
 
 
 async def _insert_cascade_submission(
@@ -1368,20 +1368,14 @@ async def mark_side_answers_cleaned(
     rows_dropped_pool: int,
     rows_dropped_clean: int,
     psql_db: PSQLDB,
-    rows_scored: int | None = None,
-    mean_row_score: float | None = None,
-    rows_not_graded: int | None = None,
 ) -> bool:
-    """The stage's cleaned file is stored: pool-id rows and rows clean rejects are dropped; wrong answers are kept with
-    their grader score (rows_scored of them scored, mean_row_score their mean; None while no grader runs); rows_not_graded
-    code rows kept without a score because the file's grading time (grade.CODE_FILE_GRADE_BUDGET_S) was used up."""
+    """The stage's cleaned file is stored: pool-id rows and rows clean rejects are dropped; nothing is graded."""
     return await _update_side_answers(
         tournament_id,
         hotkey,
         stage,
-        "cleaned_at = NOW(), rows_dropped_pool = $4, rows_dropped_clean = $5, rows_scored = $6, mean_row_score = $7, "
-        "rows_not_graded = $8",
-        (rows_dropped_pool, rows_dropped_clean, rows_scored, mean_row_score, rows_not_graded),
+        "cleaned_at = NOW(), rows_dropped_pool = $4, rows_dropped_clean = $5",
+        (rows_dropped_pool, rows_dropped_clean),
         psql_db,
     )
 

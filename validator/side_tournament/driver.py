@@ -19,12 +19,12 @@ Stages, in order (what in the database says the stage is done; the returned name
                                                                       done: every live entrant's repo read (revealed_at)
   pool         one pool per stage (pool.draw_stage_pool), each with its own seed from one secret made only now, after the
                last reveal. The source of a stage's questions is load_stage_source.    done: side_pool has every stage's rows
-  clean, scan  per stage file: clean.clean_answers against the stage's pool, every kept row graded with the stage's grader
-               (grade.grade_rows: grade, don't drop; each row keeps its "score"), then the n-gram scan on the stage's own
+  clean, scan  per stage file: clean.clean_answers against the stage's pool (answers are never graded; a row keeps the
+               miner's own "score" when it gave a number), then the n-gram scan on the stage's own
                index (scan.build_stage_index, scan.STAGE_SCAN), the crown benchmarks' n-gram scan (contamination.scan_rows) and
                the embedding scan on the stage's own ledger shard
                (embed_job.SCAN_SHARDS). Files run SIDE_PREP_CONCURRENCY at a time, streamed from disk (the runner
-               never holds a file's rows); a file over clean.MAX_ANSWERS_ROWS, or whose clean and grade or scan passes
+               never holds a file's rows); a file over clean.MAX_ANSWERS_ROWS, or whose clean or scan passes
                SIDE_ANSWERS_FILE_BUDGET_SECONDS, is rejected with the reason. A stage file not cleaned and scanned
                SIDE_STAGE_GRACE_HOURS after the draw is rejected, and none is started after it (fail closed: the entrant
                plays without it).                                               done: side_submission_answers.scanned_at
@@ -98,7 +98,6 @@ from validator.side_tournament import enrol
 from validator.side_tournament import evals
 from validator.side_tournament import extensions
 from validator.side_tournament import gates
-from validator.side_tournament import grade
 from validator.side_tournament import pool
 from validator.side_tournament import prep_worker
 from validator.side_tournament import publish
@@ -134,27 +133,19 @@ SIDE_STAGE_GRACE_HOURS = (
 # Decision Q7 default (6 h), waits on WanderingWeights: round 1 waits this long after the draw for a copy check hold, and
 # round 2 this long after round 1's evals for a held code review (the held miner is then replaced by the next).
 SIDE_REVIEW_HOLD_HOURS = review.Q7_REVIEW_HOLD_HOURS
-# One stage file's clean and grade, and its scan, each stop after this long: the file is then rejected with a reason
+# One stage file's clean, and its scan, each stop after this long: the file is then rejected with a reason
 # (clean.AnswersTooSlow), never retried. With clean.MAX_ANSWERS_ROWS it bounds what one entrant's file can cost.
 SIDE_ANSWERS_FILE_BUDGET_SECONDS = float(os.getenv("SIDE_ANSWERS_FILE_BUDGET_SECONDS", "5400"))
-# Stage files cleaned and graded (or scanned) at once: a slow file does not hold up the others.
+# Stage files cleaned (or scanned) at once: a slow file does not hold up the others.
 SIDE_PREP_CONCURRENCY = max(1, int(os.getenv("SIDE_PREP_CONCURRENCY", "4")))
-# Bounded retries of one stage file (process-local counts, as the Lium failure counts): a file on which the stage's grader
-# failed this many times (grade.GraderFailed: it crashed, ran past its bound or gave no result) while the same grader
-# graded another file of the stage, or that the copy check could not read this many times, is rejected with the reason.
-# Only that file: the stage's check and round 1 go on with the others. A grader that has graded no file of the stage is
-# retried until the stage grace (an outage is not a file's fault).
+# Bounded retries of one stage file (process-local counts, as the Lium failure counts): a file the copy check could not
+# read this many times is rejected with the reason. Only that file: the stage's check and round 1 go on with the others.
 SIDE_FILE_ATTEMPTS = 3
-_GRADER_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, hotkey) -> grader failures
-_GRADER_WORKED: set[tuple[str, str]] = set()  # (tournament, stage) whose grader graded a file in this process
 _COPY_FILE_FAILURES: dict[tuple[str, str, str], int] = {}  # (tournament, stage, hotkey) -> copy check read failures
 _COPY_STAGE_FAILURES: dict[tuple[str, str], int] = {}  # (tournament, stage) -> copy check failures not of one file
 # (tournament, stage, hotkey) -> the last error of the file's clean or scan: a file still unsettled at the stage grace is
-# rejected with it, so the reason says what held it (a grader not configured reads as that, not as a slow file).
+# rejected with it, so the reason says what held it (the embedding scan down reads as that, not as a slow file).
 _FILE_LAST_ERROR: dict[tuple[str, str, str], str] = {}
-# (tournament, stage) whose operators were told that the stage's grader cannot grade any file (not configured, or failing
-# on every file before any worked): every file of the stage waits, then is rejected at the stage grace.
-_GRADER_DOWN_ALERTED: set[tuple[str, str]] = set()
 # The final's time budget after round 2 is published (final_stage_hours): an alert, never a stop (WanderingWeights
 # 2027-01-01: a benchmark is never stopped before it is done). Past it the operators are told once and run_final_step keeps
 # being called; an operator may conclude or fail the final (ops/tools/side_tournament/final_operator.py) only while no
@@ -402,24 +393,15 @@ async def run_embedding_scan_job(
         raise EmbeddingScanUnavailable(f"{stage or 'answers'}: {e}") from e
 
 
-async def clean_and_grade_file(
-    stage: str,
-    raw_path: str,
-    train_ids: set[str],
-    pool_ids: set[str],
-    question_extras,
-    out_path: str,
-    deadline: float | None = None,
-) -> tuple[clean.CleanReport, grade.GradeReport]:
-    """Clean a stage file against its train and pool ids and grade every kept row with the stage's grader (grade, don't
-    drop), streamed and off the event loop (prep_worker.clean_and_grade): the code grader runs every row's tests. Raises
-    clean.AnswersFormatError when the file is not an answers file or over clean.MAX_ANSWERS_ROWS, clean.AnswersTooSlow
-    past deadline (time.monotonic()): the caller rejects it. Other errors (the grader unavailable or failing) leave the
-    file uncleaned (retried)."""
-    _, reports = await asyncio.to_thread(
-        prep_worker.clean_and_grade, raw_path, train_ids, pool_ids, stage, question_extras, out_path, deadline=deadline
-    )
-    return reports.clean, reports.grade
+async def clean_stage_file(
+    raw_path: str, train_ids: set[str], pool_ids: set[str], out_path: str, deadline: float | None = None
+) -> clean.CleanReport:
+    """Clean a stage file against its train and pool ids, streamed and off the event loop (prep_worker.clean_file); no
+    row is graded. Raises clean.AnswersFormatError when the file is not an answers file or over clean.MAX_ANSWERS_ROWS,
+    clean.AnswersTooSlow past deadline (time.monotonic()): the caller rejects it. Other errors leave the file uncleaned
+    (retried)."""
+    _, reports = await asyncio.to_thread(prep_worker.clean_file, raw_path, train_ids, pool_ids, out_path, deadline=deadline)
+    return reports.clean
 
 
 async def check_winner_model(repo: str) -> tuple[str | None, str | None]:
@@ -480,7 +462,7 @@ def _final_module():
 
 
 class _Run:
-    """What one step loads at most once: each stage's pool rows, question set, grading data and n-gram index."""
+    """What one step loads at most once: each stage's pool rows, question set and n-gram index."""
 
     def __init__(self, tournament_id: str, config: Config):
         self.tournament_id = tournament_id
@@ -490,7 +472,6 @@ class _Run:
         self._sources: dict[str, PoolSource] = {}
         self._indexes: dict[str, scan.PoolIndex] = {}
         self._benchmark_indexes: dict[str, contamination.BenchmarkIndex] = {}
-        self._extras: dict[str, dict[str, dict]] = {}
 
     def pool_ids(self, stage: str) -> set[str]:
         return {row["question_id"] for row in self.pool_rows.get(stage, [])}
@@ -507,13 +488,6 @@ class _Run:
     async def rollout_chunks(self, ids: set[str]) -> Iterator[dict[str, list[str]]]:
         """The public rollouts of these question ids, from the maths pool's file set (only the maths set has rollouts)."""
         return await load_rollout_chunks(self.config, self._source_ref(stages.Stage.MATHS.value), ids)
-
-    async def question_extras(self, stage: str) -> dict[str, dict]:
-        """question id -> the grading data (pool.Candidate.grading_extra) of every question of the stage's set."""
-        if stage not in self._extras:
-            source = await self.source(stage)
-            self._extras[stage] = {c.id: c.grading_extra() for c in source.candidates}
-        return self._extras[stage]
 
     async def question_texts(self, stage: str) -> dict[str, str]:
         """question id -> prompt of the stage's set (the copy check removes a question's own words from its answers)."""
@@ -631,73 +605,30 @@ def _budget_deadline() -> float:
     return time.monotonic() + SIDE_ANSWERS_FILE_BUDGET_SECONDS
 
 
-async def _alert_grader_down(run: _Run, stage: str, why: str) -> None:
-    """Tell the operators once per stage that its grader grades no file: no file of the stage is at fault, and every one
-    is rejected at the stage grace unless the grader is mended before."""
-    key = (run.tournament_id, stage)
-    if key in _GRADER_DOWN_ALERTED:
-        return
-    _GRADER_DOWN_ALERTED.add(key)
-    drawn_at = await side_sql.get_side_pool_drawn_at(run.tournament_id, run.db)
-    grace = "" if drawn_at is None else f" ({(_utc(drawn_at) + timedelta(hours=SIDE_STAGE_GRACE_HOURS)).isoformat()})"
-    message = (
-        f"Side tournament {run.tournament_id}: {why}. No {stage} answers file can be cleaned until it is mended; when the "
-        f"stage grace ends{grace} every {stage} file still waiting is rejected and played without answers. Check the "
-        f"{stage} grader's settings (code: SIDE_CODE_GRADER_BACKEND, SIDE_CODE_GRADER_CPUS, SIDE_CODE_GRADER_IMAGE)."
-    )
-    logger.error(message)
-    await _notify(run, message)
-
-
 async def _clean_one(run: _Run, row: dict) -> None:
-    """Clean and grade one stage file, streamed (prep_worker.clean_and_grade): the raw file is read a row at a time and
-    the cleaned file written piece by piece, so memory never holds the file. A file that is not an answers file, is over
-    clean.MAX_ANSWERS_ROWS, or is still being cleaned or graded after SIDE_ANSWERS_FILE_BUDGET_SECONDS is rejected with
-    the reason."""
+    """Clean one stage file, streamed (prep_worker.clean_file): the raw file is read a row at a time and the cleaned file
+    written piece by piece, so memory never holds the file. A file that is not an answers file, is over
+    clean.MAX_ANSWERS_ROWS, or is still being cleaned after SIDE_ANSWERS_FILE_BUDGET_SECONDS is rejected with the
+    reason."""
     tid, hotkey, stage = run.tournament_id, row["hotkey"], row["stage"]
     source = await run.source(stage)
     with tempfile.TemporaryDirectory(prefix="side-clean-") as scratch:
         raw_path = await reveal.download_to(row["answers_object_key"], os.path.join(scratch, "raw.json"))
         out_path = os.path.join(scratch, "cleaned.json")
         try:
-            report, graded = await clean_and_grade_file(
-                stage, raw_path, source.train_ids, run.pool_ids(stage), await run.question_extras(stage), out_path,
-                deadline=_budget_deadline(),
-            )  # fmt: skip
+            report = await clean_stage_file(
+                raw_path, source.train_ids, run.pool_ids(stage), out_path, deadline=_budget_deadline()
+            )
         except clean.AnswersTooSlow as e:
-            await _reject_file(run, row, f"cleaning and grading took over {SIDE_ANSWERS_FILE_BUDGET_SECONDS:g} s ({e})")
+            await _reject_file(run, row, f"cleaning took over {SIDE_ANSWERS_FILE_BUDGET_SECONDS:g} s ({e})")
             return
         except clean.AnswersFormatError as e:
             await _reject_file(run, row, str(e))
             return
-        except grade.GraderUnavailable as e:
-            await _alert_grader_down(run, stage, f"the {stage} grader is not available here: {e}")
-            raise
-        except grade.GraderFailed as e:
-            key = (tid, stage, hotkey)
-            _GRADER_FAILURES[key] = _GRADER_FAILURES.get(key, 0) + 1
-            if (tid, stage) in _GRADER_WORKED and _GRADER_FAILURES[key] >= SIDE_FILE_ATTEMPTS:
-                await _reject_file(run, row, f"the {stage} grader failed on this file {_GRADER_FAILURES[key]} times ({e})")
-                return
-            if (tid, stage) not in _GRADER_WORKED and _GRADER_FAILURES[key] >= SIDE_FILE_ATTEMPTS:
-                await _alert_grader_down(run, stage, f"the {stage} grader has failed on every try and graded no file: {e}")
-            raise
-        _GRADER_WORKED.add((tid, stage))
         await reveal.upload_stage_file(tid, hotkey, stage, out_path)
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
-    await side_sql.mark_side_answers_cleaned(
-        tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db,
-        rows_scored=graded.rows_scored, mean_row_score=graded.mean_score, rows_not_graded=graded.rows_not_graded,
-    )  # fmt: skip
-    logger.info(
-        f"Cleaned the {stage} file of {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept, "
-        f"{graded.rows_scored} scored ({graded.rows_correct} correct)"
-        + (
-            f", {graded.rows_not_graded} not graded within the file's {grade.CODE_FILE_GRADE_BUDGET_S:g} s of grading time"
-            if graded.rows_not_graded
-            else ""
-        )
-    )
+    await side_sql.mark_side_answers_cleaned(tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db)
+    logger.info(f"Cleaned the {stage} file of {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept")
 
 
 def scan_stage_file(

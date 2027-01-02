@@ -1,24 +1,17 @@
-"""Clean and grade one stage answers file outside the tournament runner: a `python -m` worker (wave 3 wires it in).
+"""Clean one stage answers file outside the tournament runner: a `python -m` worker.
 
-    python -m validator.side_tournament.prep_worker --raw RAW --stage STAGE --train-ids TRAIN --pool-ids POOL \\
-        --extras EXTRAS [--out OUT]
+    python -m validator.side_tournament.prep_worker --raw RAW --train-ids TRAIN --pool-ids POOL [--out OUT]
 
-RAW is the miner's revealed answers file (a JSON list of {"id", "completion"}, at most clean.MAX_ANSWERS_BYTES, each row at
-most clean.MAX_ANSWERS_ROW_CHARS characters of JSON text). TRAIN and
-POOL hold one question id per line: the stage's train ids and its drawn pool ids. EXTRAS is JSON Lines, one
-{"id": question id, "extra": pool.Candidate.grading_extra()} per question (the driver's run.question_extras). OUT
-(default RAW + ".cleaned.json") gets the cleaned rows as a JSON list, each with its "score" when graded: the file
-reveal.upload_stage_answers stores. stdout gets one JSON object: {"cleaned_path", "clean": clean.CleanReport,
-"grade": grade.GradeReport with mean_score}. On failure stdout gets {"error": kind, "message"} and the exit code says
-what the caller does: 2 the file is not a valid answers file (reject it), 3 the grader cannot run now
-(grade.GraderUnavailable: retry), 1 anything else (retry).
+RAW is the miner's revealed answers file (a JSON list of {"id", "completion"[, "score"]}, at most clean.MAX_ANSWERS_BYTES,
+each row at most clean.MAX_ANSWERS_ROW_CHARS characters of JSON text). TRAIN and POOL hold one question id per line: the
+stage's train ids and its drawn pool ids. OUT (default RAW + ".cleaned.json") gets the cleaned rows as a JSON list, in the
+file's order, each with the miner's own "score" when it gave one (clean.clean_answers; never computed or changed here):
+the file reveal.upload_stage_answers stores. stdout gets one JSON object: {"cleaned_path", "clean": clean.CleanReport}.
+On failure stdout gets {"error": kind, "message"} and the exit code says what the caller does: 2 the file is not a valid
+answers file (reject it), 1 anything else (retry).
 
 The file is streamed, never held whole: rows are parsed one by one (iter_json_list), cleaned with clean.clean_answers in
-pieces of PIECE_ROWS and spooled to a JSON Lines file beside OUT; only the extras of the kept rows' question ids are
-then read; the spool is graded (one grade.grading session: one grading child, or the code grader) a piece at a time in
-turn over the rows' ids (every id's first row, then every id's second, ...; the code stage's grading time then reaches
-every question), and written out in the file's order with the scores. Memory is a piece of rows, the kept ids' extras,
-and an offset and a score per row.
+pieces of PIECE_ROWS and written out as they come. Memory is a piece of rows.
 """
 
 import argparse
@@ -27,30 +20,25 @@ import os
 import sys
 import time
 from collections.abc import Iterator
-from collections.abc import Mapping
 from dataclasses import asdict
 from dataclasses import dataclass
 
 from validator.side_tournament import clean
-from validator.side_tournament import grade
-from validator.side_tournament import stages
 
 
-PIECE_ROWS = 2048  # rows cleaned, graded and written per piece (a code piece is two code grader jobs)
+PIECE_ROWS = 2048  # rows cleaned and written per piece
 READ_BYTES = 1 << 20
 
 EXIT_FORMAT = 2
-EXIT_GRADER_UNAVAILABLE = 3
 EXIT_FAILED = 1
 
 
 @dataclass
 class PrepReports:
     clean: clean.CleanReport
-    grade: grade.GradeReport
 
     def as_dict(self) -> dict:
-        return {"clean": asdict(self.clean), "grade": {**asdict(self.grade), "mean_score": self.grade.mean_score}}
+        return {"clean": asdict(self.clean)}
 
 
 def iter_json_list(
@@ -149,21 +137,6 @@ def _read_ids(path: str) -> set[str]:
         return {line.strip() for line in handle if line.strip()}
 
 
-def _read_extras(path: str, wanted: set[str]) -> dict[str, object]:
-    """The extras of the wanted question ids, from a JSON Lines file of {"id", "extra"}; the others are not kept."""
-    extras: dict[str, object] = {}
-    with open(path, encoding="utf-8") as handle:
-        for number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            if not isinstance(record, dict) or "id" not in record:
-                raise ValueError(f"extras line {number} is not an object with an id")
-            if str(record["id"]) in wanted:
-                extras[str(record["id"])] = record.get("extra")
-    return extras
-
-
 def _pieces(items: Iterator, size: int) -> Iterator[list]:
     piece = []
     for item in items:
@@ -185,105 +158,55 @@ def _check_deadline(deadline: float | None, step: str) -> None:
         raise clean.AnswersTooSlow(f"{step} passed the file's time budget")
 
 
-def clean_and_grade(
+def clean_file(
     raw_path: str,
     train_ids: set[str],
     pool_ids: set[str],
-    stage: stages.Stage | str,
-    extras_path: "str | Mapping[str, object]",
     out_path: str | None = None,
-    grader: grade.Grader | None = None,
     piece_rows: int = PIECE_ROWS,
     max_rows: int = clean.MAX_ANSWERS_ROWS,
     deadline: float | None = None,
 ) -> tuple[str, PrepReports]:
-    """Clean raw_path against the stage's train and pool ids, grade every kept row (grade.grading: grade, don't drop) and
-    write the cleaned file; (its path, the clean and grade reports). Raises clean.AnswersFormatError for a file that is
-    not an answers file, grade.GraderUnavailable / GraderFailed when grading cannot finish; out_path is then not
-    written. grader is grade_rows' test hook. extras_path may also be the extras themselves (question id -> extra), as the
-    driver holds them. A file of more than max_rows rows is an AnswersFormatError (read no further); one still being
-    cleaned or graded at deadline (time.monotonic()) is clean.AnswersTooSlow: both reject the file."""
-    stage = stages.as_stage(stage)
+    """Clean raw_path against the stage's train and pool ids and write the cleaned file, in the file's order; (its path,
+    the clean report). Raises clean.AnswersFormatError for a file that is not an answers file; out_path is then not
+    written. A file of more than max_rows rows is an AnswersFormatError (read no further); one still being cleaned at
+    deadline (time.monotonic()) is clean.AnswersTooSlow: both reject the file."""
     out_path = out_path or f"{raw_path}.cleaned.json"
-    spool_path = f"{out_path}.spool.jsonl"
     partial_path = f"{out_path}.partial"
     clean_report = clean.CleanReport()
-    kept_ids: set[str] = set()
-    # (rank of the row among its id's rows, row index, spool offset): the rows are graded round-robin over their ids
-    # (every id's first row, then every id's second, ...), so a file's grading time (the code stage's budget) reaches
-    # every question before any question's hundredth row, whatever order the file has.
-    order: list[tuple[int, int, int]] = []
-    ranks: dict[str, int] = {}
     try:
-        with open(spool_path, "wb") as spool:
+        with open(partial_path, "w", encoding="utf-8") as out:
+            out.write("[")
+            first = True
             for piece in _pieces(iter_json_list(raw_path), piece_rows):
                 if clean_report.rows_submitted + len(piece) > max_rows:
                     raise clean.AnswersFormatError(f"the answers file {clean.too_many_rows_reason(max_rows)}")
                 _check_deadline(deadline, "cleaning")
                 cleaned, part = clean.clean_answers(piece, train_ids, pool_ids)
-                _add(clean_report, part)
                 for row in cleaned:
-                    kept_ids.add(row["id"])
-                    rank = ranks[str(row["id"])] = ranks.get(str(row["id"]), -1) + 1
-                    order.append((rank, len(order), spool.tell()))
-                    spool.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
-        order.sort()
-        extras = extras_path if isinstance(extras_path, Mapping) else _read_extras(extras_path, kept_ids)
-        scores: dict[int, float] = {}
-        # Code rows have the file's grading time (grade.CODE_FILE_GRADE_BUDGET_S) instead of the wall-clock deadline:
-        # time spent waiting for the grader slot behind other files is not this file's.
-        wall_clock = stages.as_stage(stage) not in grade.SANDBOXED_STAGES or grader is not None
-        with grade.grading(stage, grader, deadline=deadline if wall_clock else None) as session:
-            with open(spool_path, "rb") as spool:
-                for piece in _pieces(iter(order), piece_rows):
-                    if wall_clock:
-                        _check_deadline(deadline, "grading")
-                    rows = []
-                    for _, _, offset in piece:
-                        spool.seek(offset)
-                        rows.append(json.loads(spool.readline()))
-                    try:
-                        session.grade(rows, extras)
-                    except grade.GradingTimedOut as e:
-                        raise clean.AnswersTooSlow(str(e)) from e
-                    for (_, index, _), row in zip(piece, rows, strict=True):
-                        if grade.SCORE_KEY in row:
-                            scores[index] = row[grade.SCORE_KEY]
-        with open(spool_path, "rb") as spool, open(partial_path, "w", encoding="utf-8") as out:
-            out.write("[")
-            for index, line in enumerate(spool):
-                row = json.loads(line)
-                if index in scores:
-                    row[grade.SCORE_KEY] = scores[index]
-                out.write(("" if index == 0 else ", ") + json.dumps(row, ensure_ascii=False))
+                    out.write(("" if first else ", ") + json.dumps(row, ensure_ascii=False))
+                    first = False
+                _add(clean_report, part)
             out.write("]")
         os.replace(partial_path, out_path)
     finally:
-        for path in (spool_path, partial_path):
-            if os.path.exists(path):
-                os.remove(path)
-    return out_path, PrepReports(clean=clean_report, grade=session.report)
+        if os.path.exists(partial_path):
+            os.remove(partial_path)
+    return out_path, PrepReports(clean=clean_report)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Clean and grade one side tournament stage answers file.")
+    parser = argparse.ArgumentParser(description="Clean one side tournament stage answers file.")
     parser.add_argument("--raw", required=True, help="the revealed answers file (JSON list)")
-    parser.add_argument("--stage", required=True, choices=[stage.value for stage in stages.Stage])
     parser.add_argument("--train-ids", required=True, help="the stage's train question ids, one per line")
     parser.add_argument("--pool-ids", required=True, help="the stage's pool question ids, one per line")
-    parser.add_argument("--extras", required=True, help='JSON Lines of {"id", "extra"}: each question\'s grading data')
     parser.add_argument("--out", default=None, help="the cleaned file (default RAW.cleaned.json)")
     args = parser.parse_args(argv)
     try:
-        out_path, reports = clean_and_grade(
-            args.raw, _read_ids(args.train_ids), _read_ids(args.pool_ids), args.stage, args.extras, args.out
-        )
+        out_path, reports = clean_file(args.raw, _read_ids(args.train_ids), _read_ids(args.pool_ids), args.out)
     except clean.AnswersFormatError as e:
         print(json.dumps({"error": "format", "message": str(e)}))
         return EXIT_FORMAT
-    except grade.GraderUnavailable as e:
-        print(json.dumps({"error": "grader_unavailable", "message": str(e)}))
-        return EXIT_GRADER_UNAVAILABLE
     except Exception as e:  # noqa: BLE001 - reported to the caller, which retries
         print(json.dumps({"error": "failed", "message": f"{type(e).__name__}: {e}"}))
         return EXIT_FAILED

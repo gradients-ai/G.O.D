@@ -239,12 +239,9 @@ def test_the_run_watch_migration_adds_the_shard_clock_and_the_lium_rentals():
     assert "ON CONFLICT" in lease and "RETURNING 1" in lease and "renewed_at" in lease
 
 
-def test_the_rows_not_graded_migration_adds_the_count_the_clean_stores():
-    migration = Path(__file__).parents[3] / "validator/db/migrations/20270102120000_side_answers_rows_not_graded.sql"
-    up, down = migration.read_text().split("-- migrate:down")
-    assert "ALTER TABLE side_submission_answers ADD COLUMN IF NOT EXISTS rows_not_graded INTEGER;" in up
-    assert "DROP COLUMN IF EXISTS rows_not_graded" in down
-    assert "rows_not_graded = $8" in inspect.getsource(side_tournament.mark_side_answers_cleaned)
+def test_the_clean_stores_no_grade():
+    source = inspect.getsource(side_tournament.mark_side_answers_cleaned)
+    assert "rows_scored" not in source and "rows_not_graded" not in source
 
 
 import asyncpg  # noqa: E402
@@ -424,7 +421,7 @@ async def test_per_stage_answers_round_trip(connection: asyncpg.Connection):
     assert [(r["stage"], r["answers_sha256"]) for r in rows] == [("code", "c" * 64), ("if", "a" * 64)]
 
     assert await side_tournament.mark_side_answers_revealed("side_1", "hk", "if", "side/side_1/if/hk/raw.json", 10, db)
-    assert await side_tournament.mark_side_answers_cleaned("side_1", "hk", "if", 2, 1, db, rows_scored=7, mean_row_score=0.5)
+    assert await side_tournament.mark_side_answers_cleaned("side_1", "hk", "if", 2, 1, db)
     assert await side_tournament.mark_side_answers_scanned("side_1", "hk", "if", 3, db)
     assert not await side_tournament.mark_side_answers_scanned("side_1", "hk", "maths", 3, db)  # no maths file
     await side_tournament.update_side_submission_code_review("side_1", "hk", "clean", None, db)
@@ -438,7 +435,7 @@ async def test_per_stage_answers_round_trip(connection: asyncpg.Connection):
         1,
         3,
     )
-    assert (if_row["rows_scored"], if_row["mean_row_score"], if_row["copy_check"]) == (7, 0.5, {"pairs": []})
+    assert (if_row["rows_scored"], if_row["mean_row_score"], if_row["copy_check"]) == (None, None, {"pairs": []})
     assert if_row["cleaned_at"] and if_row["scanned_at"] and if_row["copy_checked_at"] and not if_row["rejected_at"]
     (code_row,) = await side_tournament.get_side_submission_answers("side_1", db, stage="code")
     assert code_row["answers_url"] == "https://x/code" and code_row["rejected_reason"] == "bad file"

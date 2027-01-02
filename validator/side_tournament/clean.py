@@ -11,8 +11,8 @@ from dataclasses import dataclass
 # MINER-FACING: at most this much answers data per stage, the stage's files together (WanderingWeights, 2027-01-01).
 MAX_ANSWERS_BYTES = 1024 * 1024 * 1024
 # MINER-FACING: at most this many rows per stage, the stage's files together (so also per file). About 2 rows per IF
-# question, 7 per maths and 10 per code question of the sets. It bounds what one stage file can cost: the grading (a code
-# row's tests run up to their time limit), the scan, and the copy check's memory (one 1 KiB signature per row and
+# question, 7 per maths and 10 per code question of the sets. It bounds what one stage file can cost: the clean, the
+# scan, and the copy check's memory (one 1 KiB signature per row and
 # entrant). Over it, the stage is rejected with a reason and played without answers.
 MAX_ANSWERS_ROWS = 100_000
 # MINER-FACING: at most this many characters of JSON text per answers row (the row object as written in the file, its
@@ -20,8 +20,8 @@ MAX_ANSWERS_ROWS = 100_000
 # It bounds what one row can cost every step that reads it whole (the parser, the clean, the scan's word lists and
 # decoders, the copy check's signature). A completion of 32,768 tokens is about 150,000 characters.
 MAX_ANSWERS_ROW_CHARS = 1_000_000
-# The stored files the validator writes (revealed, cleaned) carry a row a little longer than the miner's (the score
-# fields): their readers allow this much more.
+# The stored files the validator writes (revealed, cleaned) can carry a row a little longer than the miner's (JSON
+# re-encoding): their readers allow this much more.
 STORED_ROW_SLACK_CHARS = 4096
 BASE64_BLOB_MIN_CHARS = 200
 HEX_BLOB_MIN_CHARS = 200
@@ -40,6 +40,8 @@ _BASE64_PIECES = re.compile(
 _BASE64_PIECE = re.compile(rf"[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*")
 _ZERO_WIDTH = {"​", "‌", "‍", "‎", "‏", "⁠", "⁡", "⁢", "⁣", "⁤", "﻿", "­"}
 _KEEP = {"\n", "\t"}
+# MINER-FACING: a row's optional own score (stages.ANSWER_ROW_SCORE_KEY): kept as sent when it is a number.
+SCORE_KEY = "score"
 
 
 class AnswersFormatError(ValueError):
@@ -47,7 +49,7 @@ class AnswersFormatError(ValueError):
 
 
 class AnswersTooSlow(AnswersFormatError):
-    """Cleaning, grading or scanning the file took longer than its time budget: the file is rejected, not retried."""
+    """Cleaning or scanning the file took longer than its time budget: the file is rejected, not retried."""
 
 
 def too_many_rows_reason(max_rows: int = MAX_ANSWERS_ROWS) -> str:
@@ -122,12 +124,23 @@ def has_blob(text: str) -> bool:
     return bool(_BASE64_BLOB.search(text) or _HEX_BLOB.search(text) or _split_blob(text))
 
 
-def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) -> tuple[list[dict[str, str]], CleanReport]:
-    """Keeps every row, several per id allowed; drops rows with bad schema, unknown ids, pool ids and blobs."""
+def valid_score(value) -> bool:
+    """A row's optional "score" is the miner's own, for any purpose: any JSON number (int or float, not a bool), no range."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) -> tuple[list[dict], CleanReport]:
+    """Keeps every row, several per id allowed; drops rows with bad schema (a "score" that is not a number included),
+    unknown ids, pool ids and blobs. A kept row is {"id", "completion"} plus the miner's "score" unchanged when it gave
+    one (stages.ANSWER_ROW_SCORE_KEY); nothing is graded."""
     report = CleanReport(rows_submitted=len(answers))
-    cleaned: list[dict[str, str]] = []
+    cleaned: list[dict] = []
     for row in answers:
         if not (isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("completion"), str)):
+            report.dropped_invalid_schema += 1
+            continue
+        has_score = SCORE_KEY in row
+        if has_score and not valid_score(row[SCORE_KEY]):
             report.dropped_invalid_schema += 1
             continue
         question_id = row["id"]
@@ -141,7 +154,10 @@ def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) 
         if has_blob(completion):
             report.dropped_blob += 1
             continue
-        cleaned.append({"id": question_id, "completion": completion})
+        kept = {"id": question_id, "completion": completion}
+        if has_score:
+            kept[SCORE_KEY] = row[SCORE_KEY]
+        cleaned.append(kept)
     report.cleaned = len(cleaned)
     return cleaned, report
 

@@ -1,5 +1,5 @@
 """Full-size Cascade answers, end to end: a repo with a 1 GiB stage and 2 GiB in all, through the repo fetch, the size
-caps, the streamed read, the streamed clean and grade, the review's load and profile, and the delivery upload.
+caps, the streamed read, the streamed clean, the review's load and profile, and the delivery upload.
 
 Skipped unless --run-slow. It needs about 7 GB of disk and, at full size, a few GB of memory (the review's load holds a
 stage's rows as Python objects). CASCADE_ANSWERS_TEST_MB sets the largest stage (default 1024; the other two stages get
@@ -104,12 +104,10 @@ def test_a_full_size_entry_goes_through_end_to_end(tmp_path, monkeypatch):
     for stage, path in raw.items():
         train_ids = {f"{stage}-{i}" for i in range(50000)}
         pool_ids = {f"{stage}-{i}" for i in range(0, 50000, 100)}
-        cleaned[stage], reports = prep_worker.clean_and_grade(
-            path, train_ids, pool_ids, stage, {}, str(tmp_path / f"{stage}.cleaned.json"), grader=lambda c, **k: [0.0] * len(c)
-        )
+        cleaned[stage], reports = prep_worker.clean_file(path, train_ids, pool_ids, str(tmp_path / f"{stage}.cleaned.json"))
         assert reports.clean.rows_submitted == row_counts[stage] and reports.clean.dropped_pool > 0
         os.remove(path)
-    phase("clean + grade (streamed)", started)
+    phase("clean (streamed)", started)
 
     started = time.monotonic()
     rows = list(prep_worker.iter_json_list(cleaned["if"], max_bytes=reveal.NO_CAP))

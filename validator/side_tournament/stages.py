@@ -45,8 +45,9 @@ GATE_SPLITS = (GATE_SPLIT_R2, GATE_SPLIT_FINAL)
 # Every split name side_pool accepts (its CHECK). A cascade stage uses its round's split, spare and its gate splits.
 POOL_SPLITS = ("r1", "r2", "r3", "final", SPARE_SPLIT, *GATE_SPLITS)
 
-# Answers files: each row is {"id", "completion"}; clean adds a per-row grader score under this key. A wrong answer is
-# never dropped (it stays, scored); only rows on a pool question and rows the smuggling scan flags are dropped.
+# Answers files: each row is {"id", "completion"} and, optionally, the miner's own score under this key (any number, for
+# any use of its script; clean.clean_answers keeps it unchanged). Answers are never graded: only rows on a pool question,
+# bad rows and rows the smuggling scan flags are dropped.
 ANSWER_ROW_SCORE_KEY = "score"
 
 # The IF question set's id key: build_if_dataset writes extra.id.
