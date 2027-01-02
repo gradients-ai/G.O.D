@@ -233,6 +233,8 @@ def test_manifest_counts_add_up(built):
         "weak_tests": 1,
         "constant_output": 1,
         "no_python_reference": 1,
+        "too_recent": 0,
+        "not_stdio": 0,
     }
     assert counts["after_filters"] == 11
     assert counts["exact_duplicates"] == 1

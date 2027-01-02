@@ -6,22 +6,35 @@ Sources are public Hugging Face datasets, streamed and pinned to a revision (nev
     deepcoder_primeintellect  agentica-org/DeepCoder-Preview-Dataset, config primeintellect (SYNTHETIC-1 verified slice)
     deepcoder_taco            agentica-org/DeepCoder-Preview-Dataset, config taco
     primeintellect            PrimeIntellect/verifiable-coding-problems (python rows only; has problem URLs)
-    ccplus                    ByteDance-Seed/Code-Contests-Plus, ccplus_1x (tests, checker, TPR/TNR)
+    ccplus, ccplus_2x..5x     ByteDance-Seed/Code-Contests-Plus, ccplus_1x..5x (tests, checker, TPR/TNR; the same
+                              problems with 1x..5x generated tests)
+    openr1_codeforces         open-r1/codeforces verifiable_tests (contests up to 2022, standard checker only) joined to
+                              accepted Python submissions of open-r1/codeforces-submissions (code_joined_sources.py)
+    rstar_synthetic           microsoft/rStar-Coder synthetic RL problems, a train-only tier (opt-in; code_joined_sources.py)
 
 DeepCoder's lcbv5 and codeforces configs are LiveCodeBench-era problems and are never read.
 
 Steps (each resumable from --work):
-  1. ingest: stream each source in chunks; keep stdin/stdout problems with a Python reference solution; drop interactive,
-     special-judge (multiple valid outputs, float tolerance) and weak-test problems; cap the tests per problem keeping the
-     samples (tests whose input is shown in the statement).
-  2. verify (--verify): run the reference solutions on the problem's kept tests; a problem none of them passes is dropped.
-  3. cluster: union-find over edges from the canonical problem key (URL or judge/contest/index), a long title, a shared
+  1. ingest: stream each source in chunks; keep stdin/stdout problems with a Python reference solution (or a canonical
+     key, so a copy can lend one); drop interactive, special-judge (multiple valid outputs, float tolerance) and
+     weak-test problems; store up to stored_tests hidden tests per row (the largest first) and the samples (tests whose
+     input is shown in the statement).
+  2. merge: the copies of one problem (the same statement, or the same canonical key) pool their tests and references
+     (a copy whose tests contradict is skipped); the kept tests are chosen large-first (samples, the large_tests
+     largest, the rest spread), and the primary copy's own tests as before are kept as a fallback.
+  3. verify (--verify): run up to verify_solutions references with the eval grader itself (code_tests_reward: its time,
+     memory and output limits and its compare) on the merged tests, within reference_budget_s, else on the own tests;
+     a problem none passes is dropped. Each question is tagged test_strength strong (largest kept test input >=
+     strong_input_chars) or weak, and tier main or train_only.
+  4. cluster: union-find over edges from the canonical problem key (URL or judge/contest/index), a long title, a shared
      non-trivial sample (input, output) pair, statement similarity (input/output sections stripped, boilerplate shingles
-     removed, MinHash LSH) and, with --cross-exec, "the verified reference solution of A passes every test of B" on
-     candidates from statement top-k and a shared I/O signature (never all pairs).
-  4. decontaminate against LiveCodeBench (all releases) by canonical key, title and statement 9-grams; a matched problem's
-     whole cluster is dropped.
-  5. write questions.jsonl, clusters.json (to be published), decontamination.jsonl and manifest.json.
+     removed, MinHash LSH), a train-only problem's seed statement and, with --cross-exec, "the verified reference
+     solution of A passes every test of B" on candidates from statement top-k and a shared I/O signature (never all
+     pairs). A train-only problem clustered with a main one is dropped.
+  5. decontaminate against LiveCodeBench (all releases) by canonical key, title and statement 9-grams (and a
+     train-only problem's seed); a matched problem's whole cluster is dropped.
+  6. write questions.jsonl, clusters.json (to be published), decontamination.jsonl and manifest.json (with strong/weak
+     counts by tier and source).
 
 Reference solutions run in a child `python -I` with an empty environment, a temp cwd and CPU, memory, output-size and
 wall-clock limits. That is not network or filesystem isolation: run the build in a container with networking off.
@@ -29,6 +42,10 @@ Keep --workers x --memory-bytes under the box's RAM.
 
     python -m ops.tools.side_tournament.build_code_dataset --out /data/code_stage --verify --cross-exec --workers 16
     python -m ops.tools.side_tournament.build_code_dataset --out /tmp/code_sample --limit 300 --lcb-limit 200
+    python -m ops.tools.side_tournament.build_code_dataset --out /tmp/code_aligned --sample-mod 20 --sample-bucket 7 --verify
+
+Memory: CodeContests+ parquet column chunks decode to up to ~0.85 GB each, so one build peaks at ~2.3 GB RSS even at one
+row per batch (measured); run one build at a time on a 5 GB box.
 
 Needs pyarrow and fsspec (both come with `datasets`) for the parquet sources; everything else is stdlib.
 """
@@ -70,6 +87,7 @@ LCB_DATASET = "livecodebench/code_generation_lite"
 LCB_FILES = ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl")
 
 OTHER_LANGUAGE = "skipped_other_language"
+NOT_SAMPLED = "skipped_not_sampled"
 DROP_REASONS = (
     "unparseable",
     "functional",
@@ -80,7 +98,11 @@ DROP_REASONS = (
     "weak_tests",
     "constant_output",
     "no_python_reference",
+    "too_recent",
+    "not_stdio",
 )
+TIER_MAIN = "main"  # human problems: pool (test) questions and training
+TIER_TRAIN_ONLY = "train_only"  # synthetic problems: training only, never drawn into a pool (pool.py)
 
 
 @dataclass
@@ -91,12 +113,27 @@ class BuildConfig:
     min_hidden_tests: int = 5  # non-sample tests a problem needs after the size filter
     max_tests: int = 10  # tests kept per problem, samples first
     max_test_bytes: int = 200_000  # input + output of one test; larger tests are not kept
+    stored_tests: int = 30  # hidden tests stored per source row (half the largest, half spread), chosen from after merging
+    large_tests: int = 3  # the largest hidden tests (by input size) always in a problem's kept tests
+    strong_input_chars: int = 10_000  # test_strength "strong": the largest kept test input has at least this many chars
+    merge_max_group: int = 8  # copies of one problem (same statement or canonical key) pooling tests and references
+    max_stored_bytes: int = 1_000_000  # tests stored per source row (the largest first, then spread) fit in this
+    # an aligned sample build: only problems whose statement id or canonical key hashes to sample_bucket of sample_mod,
+    # so the copies of one problem in different sources are sampled together (0: every problem)
+    sample_mod: int = 0
+    sample_bucket: int = 0
     drop_constant_output: bool = True  # drop problems whose kept tests all expect the same output
     statement_special_judge: bool = True  # drop "print any of them" / float-tolerance statements (sources without checker)
     ccplus_min_rate: float = 0.9  # CodeContests+ TPR and TNR floor (the authors' Verified subset uses 0.9)
     max_reference_solutions: int = 3
     # execution
     verify: bool = False
+    grader_verify: bool = True  # verify with the eval grader itself (code_tests_reward, its time and memory limits)
+    verify_solutions: int = 2  # reference solutions tried per problem
+    reference_budget_s: float = 6.0  # large tests are kept only if a reference passes them within this wall time
+    # train-only problems with no reference (rStar-Coder's RL problems: tests by the authors' mutual verification, no
+    # solution published) are kept unverified; off, they are dropped as no_python_reference
+    train_only_without_reference: bool = False
     cross_exec: bool = False
     workers: int = 4
     timeout_s: float = 6.0  # CPU seconds per test; the wall limit is twice that
@@ -253,6 +290,8 @@ class Problem:
     key: str | None = None
     has_checker: bool = False  # the source decided special judge itself (CodeContests+)
     meta: dict[str, Any] = field(default_factory=dict)
+    tier: str = TIER_MAIN
+    seed_statement: str | None = None  # a synthetic problem's seed (rStar-Coder): decontaminated and clustered too
 
 
 def _loads(value: Any) -> Any:
@@ -456,12 +495,73 @@ def spread(items: list, k: int) -> list:
     return [items[round(i * (len(items) - 1) / (k - 1))] for i in range(k)]
 
 
+def pick_hidden(hidden: list[dict], k: int, large: int) -> list[dict]:
+    """k hidden tests: the `large` ones with the longest inputs, then the rest spread evenly; in their original order."""
+    if len(hidden) <= k:
+        return list(hidden)
+    large = max(0, min(large, k))
+    by_size = sorted(range(len(hidden)), key=lambda i: (-len(hidden[i]["input"]), i))[:large]
+    chosen = set(by_size)
+    rest = [i for i in range(len(hidden)) if i not in chosen]
+    chosen |= set(spread(rest, k - len(chosen)))
+    return [hidden[i] for i in sorted(chosen)]
+
+
+def select_tests(tests: list[dict], cfg: BuildConfig, large: int) -> list[dict]:
+    """The kept tests of a problem: its samples first (at most max_tests - min_hidden_tests), then hidden tests up to
+    max_tests with the `large` largest among them (pick_hidden)."""
+    samples = [t for t in tests if t["sample"]][: max(0, cfg.max_tests - cfg.min_hidden_tests)]
+    hidden = [t for t in tests if not t["sample"]]
+    return samples + pick_hidden(hidden, cfg.max_tests - len(samples), large)
+
+
+def max_input_chars(tests: list[dict]) -> int:
+    return max((len(t["input"]) for t in tests), default=0)
+
+
+def test_strength(tests: list[dict], cfg: BuildConfig) -> str:
+    """ "strong" when the largest kept test input has at least strong_input_chars characters (a large generated test that
+    a brute-force program is unlikely to pass in the time limit), else "weak"."""
+    return "strong" if max_input_chars(tests) >= cfg.strong_input_chars else "weak"
+
+
+def stored_hidden(hidden: list[dict], cfg: BuildConfig) -> list[dict]:
+    """The hidden tests a source row stores: up to stored_tests of them, half the largest and half spread
+    (pick_hidden), within max_stored_bytes (the largest are kept first, a test that does not fit is skipped, never fewer
+    than min_hidden_tests); in their original order."""
+    stored = max(cfg.stored_tests, cfg.max_tests)
+    picked = pick_hidden(hidden, stored, stored // 2)
+    size = lambda t: len(t["input"]) + len(t["output"])  # noqa: E731
+    order = sorted(range(len(picked)), key=lambda i: (-len(picked[i]["input"]), i))
+    large = set(order[: stored // 2])
+    priority = [i for i in order if i in large] + [i for i in range(len(picked)) if i not in large]
+    keep, total = set(), 0
+    for i in priority:
+        if total + size(picked[i]) <= cfg.max_stored_bytes or len(keep) < cfg.min_hidden_tests:
+            keep.add(i)
+            total += size(picked[i])
+    return [picked[i] for i in sorted(keep)]
+
+
+def sampled(problem: "Problem", cfg: BuildConfig) -> bool:
+    """In the aligned sample (sample_mod): the statement id's or the canonical key's hash falls in sample_bucket."""
+    if cfg.sample_mod <= 0:
+        return True
+    names = [question_id(problem.statement.strip())]
+    key = problem.key or canonical_key(problem.url)
+    if key:
+        names.append(key)
+    return any(stable_hash(name) % cfg.sample_mod == cfg.sample_bucket for name in names)
+
+
 def question_id(statement: str) -> str:
     return "code_" + hashlib.sha256(norm_ws(statement).encode()).hexdigest()[:16]
 
 
 def finalize(problem: Problem, cfg: BuildConfig) -> dict | str:
-    """The stored record of a problem that passes every filter, else the drop reason."""
+    """The stored record of a problem that passes every filter, else the drop reason. It stores up to stored_tests hidden
+    tests (the kept ones are chosen after merging copies, select_tests). A problem without a Python reference is kept
+    when it has a canonical key, so a copy of the same problem can lend it one (merge_copies); else it is dropped."""
     statement = problem.statement.strip()
     if not statement:
         return "unparseable"
@@ -476,31 +576,37 @@ def finalize(problem: Problem, cfg: BuildConfig) -> dict | str:
     samples, hidden = [], []
     for test in problem.tests:
         pair = (norm_ws(test["input"]), norm_ws(test["output"]))
-        if pair in seen or len(test["input"]) + len(test["output"]) > cfg.max_test_bytes:
-            continue
+        if pair in seen or not pair[1] or len(test["input"]) + len(test["output"]) > cfg.max_test_bytes:
+            continue  # the grader cannot grade a test that expects no output
         seen.add(pair)
         (samples if is_sample(test, statement_ws) else hidden).append(test)
     if len(hidden) < cfg.min_hidden_tests:
         return "weak_tests"
     kept_samples = samples[: max(0, cfg.max_tests - cfg.min_hidden_tests)]
     tests = [{**t, "sample": True} for t in kept_samples]
-    tests += [{**t, "sample": False} for t in spread(hidden, cfg.max_tests - len(kept_samples))]
+    tests += [{**t, "sample": False} for t in stored_hidden(hidden, cfg)]
     if cfg.drop_constant_output and len({norm_ws(t["output"]) for t in tests}) <= 1:
         return "constant_output"
-    if not problem.solutions:
+    key = problem.key or canonical_key(problem.url)
+    unverified_ok = problem.tier == TIER_TRAIN_ONLY and cfg.train_only_without_reference
+    if not problem.solutions and not key and not unverified_ok:
         return "no_python_reference"
-    return {
+    record = {
         "id": question_id(statement),
         "source": problem.source,
         "source_id": problem.source_id,
         "title": problem.title,
         "url": problem.url,
-        "key": problem.key or canonical_key(problem.url),
+        "key": key,
         "statement": statement,
         "tests": tests,
         "solutions": problem.solutions[: cfg.max_reference_solutions],
         "meta": problem.meta,
+        "tier": problem.tier,
     }
+    if problem.seed_statement:
+        record["seed_statement"] = problem.seed_statement
+    return record
 
 
 # ---- streaming readers (each yields (row, cursor); resuming from a cursor continues after that row)
@@ -558,9 +664,57 @@ def iter_json_array_source(path_or_url: str, cursor: dict | None) -> Iterator[tu
         yield from iter_json_array(stream, offset)
 
 
-def iter_parquet_rows(urls: list[str], columns: tuple[str, ...], cursor: dict | None, batch_rows: int = 8):
+def prune_lists(batch, prune: dict[str, Callable]):
+    """The batch with the elements of some list-of-struct columns filtered in Arrow, before any becomes a Python object:
+    prune maps a column to a function of its struct values giving a boolean keep mask (tests over the size cap,
+    submissions in other languages), so a row's hundreds of MB of tests never reach Python whole."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    columns = []
+    for name in batch.schema.names:
+        col = batch.column(name)
+        keep_fn = prune.get(name)
+        if keep_fn is None or not pa.types.is_list(col.type) or not pa.types.is_struct(col.type.value_type):
+            columns.append(col)
+            continue
+        col = pc.fill_null(col, pa.scalar([], type=col.type))
+        values = col.flatten()
+        parents = pc.list_parent_indices(col).to_numpy(zero_copy_only=False)
+        keep = keep_fn(values).to_numpy(zero_copy_only=False).astype(bool)
+        counts = np.bincount(parents[keep], minlength=len(col)) if len(parents) else np.zeros(len(col), dtype=np.int64)
+        offsets = pa.array(np.concatenate([[0], np.cumsum(counts)]).astype(np.int32))
+        columns.append(pa.ListArray.from_arrays(offsets, values.filter(pa.array(keep))))
+    return pa.RecordBatch.from_arrays(columns, names=batch.schema.names)
+
+
+def test_size_under(max_bytes: int) -> Callable:
+    """prune_lists keep mask: input plus output of a test within max_bytes."""
+
+    def keep(values):
+        import pyarrow.compute as pc
+
+        size = pc.add(pc.binary_length(values.field("input")), pc.binary_length(values.field("output")))
+        return pc.fill_null(pc.less_equal(size, max_bytes), False)
+
+    return keep
+
+
+def language_is(language: str) -> Callable:
+    def keep(values):
+        import pyarrow.compute as pc
+
+        return pc.fill_null(pc.equal(values.field("language"), language), False)
+
+    return keep
+
+
+def iter_parquet_rows(
+    urls: list[str], columns: tuple[str, ...], cursor: dict | None, batch_rows: int = 8, prune: dict | None = None
+):
     """Rows of parquet files, a small batch at a time and only the needed columns (CodeContests+ row groups hold hundreds
-    of MB of tests; pre_buffer off keeps the reader from loading whole column chunks ahead)."""
+    of MB of tests; pre_buffer off keeps the reader from loading whole column chunks ahead); prune: prune_lists."""
     import fsspec
     import pyarrow.parquet as pq
 
@@ -580,6 +734,8 @@ def iter_parquet_rows(urls: list[str], columns: tuple[str, ...], cursor: dict | 
             if not groups:
                 continue
             for batch in pf.iter_batches(batch_size=batch_rows, row_groups=groups, columns=wanted):
+                if prune:
+                    batch = prune_lists(batch, prune)
                 for record in batch.to_pylist():
                     row += 1
                     if row > skip:
@@ -602,6 +758,14 @@ def hf_revision(dataset: str, revision: str = "main") -> str:
         return json.load(resp)["sha"]
 
 
+def hf_license(dataset: str) -> str | None:
+    """The licence tag on the dataset's hub card (recorded in the manifest), None when it has none."""
+    with _http_open(f"{HF}/api/datasets/{dataset}") as resp:
+        card = json.load(resp).get("cardData") or {}
+    value = card.get("license")
+    return ",".join(value) if isinstance(value, list) else value
+
+
 def hf_files(dataset: str, revision: str, directory: str) -> list[str]:
     with _http_open(f"{HF}/api/datasets/{dataset}/tree/{revision}/{directory}") as resp:
         entries = json.load(resp)
@@ -616,14 +780,25 @@ class SourceSpec:
     kind: str  # "json_array" (one file) or "parquet" (a directory of shards)
     path: str
     columns: tuple[str, ...] = ()
+    batch_rows: int = 8  # parquet rows decoded at once (CodeContests+ rows hold up to hundreds of MB of tests: 1)
+    prune_tests: bool = False  # drop oversized tests and non-py3 submissions in Arrow (prune_lists; CodeContests+)
+
+    def prune(self, cfg: BuildConfig) -> dict | None:
+        if not self.prune_tests:
+            return None
+        return {"test_cases": test_size_under(cfg.max_test_bytes), "correct_submissions": language_is("py3")}
 
     def adapt(self, row: dict, cfg: BuildConfig) -> Problem | str:
         if self.name == "taco_verified":
             return adapt_taco(row)
         if self.name == "primeintellect":
             return adapt_primeintellect(row)
-        if self.name == "ccplus":
+        if self.name.startswith("ccplus"):
             return adapt_ccplus(row, cfg.ccplus_min_rate)
+        if self.kind in ("rstar", "openr1"):
+            from ops.tools.side_tournament import code_joined_sources as joined
+
+            return joined.adapt_rstar(row) if self.kind == "rstar" else joined.adapt_openr1(row)
         return adapt_deepcoder(row, self.name)
 
 
@@ -636,28 +811,56 @@ SOURCES: dict[str, SourceSpec] = {
         SourceSpec("deepcoder_primeintellect", "agentica-org/DeepCoder-Preview-Dataset", "parquet", "primeintellect"),
         SourceSpec("deepcoder_taco", "agentica-org/DeepCoder-Preview-Dataset", "parquet", "taco"),
         SourceSpec("primeintellect", "PrimeIntellect/verifiable-coding-problems", "parquet", "data", _PI_COLUMNS),
-        SourceSpec(
-            "ccplus",
-            "ByteDance-Seed/Code-Contests-Plus",
-            "parquet",
-            "ccplus_1x",
-            _CCPLUS_COLUMNS + ("true_positive_rate", "true_negative_rate"),
+        *(
+            SourceSpec(
+                "ccplus" if size == 1 else f"ccplus_{size}x",
+                "ByteDance-Seed/Code-Contests-Plus",
+                "parquet",
+                f"ccplus_{size}x",
+                _CCPLUS_COLUMNS + ("true_positive_rate", "true_negative_rate"),
+                batch_rows=1,
+                prune_tests=True,
+            )
+            for size in (1, 2, 3, 4, 5)
         ),
+        SourceSpec("openr1_codeforces", "open-r1/codeforces", "openr1", "verifiable_tests"),
+        SourceSpec("rstar_synthetic", "microsoft/rStar-Coder", "rstar", "synthetic_rl_testcase"),
     )
 }
-# Source order matters: a later source's problem with an earlier one's statement is an exact duplicate (merged into it).
-DEFAULT_SOURCES = ("taco_verified", "deepcoder_primeintellect", "ccplus")
+# Source order matters: a later source's problem with an earlier one's statement is an exact duplicate (its tests and
+# references are merged into the first copy, merge_copies). ccplus_2x holds the same problems as ccplus with twice the
+# generated tests and its own TPR/TNR: it adds tests and rescues problems whose 1x tests were not validated.
+# rstar_synthetic (train-only) is opt-in: --sources ...,rstar_synthetic.
+DEFAULT_SOURCES = (
+    "taco_verified",
+    "deepcoder_primeintellect",
+    "deepcoder_taco",
+    "primeintellect",
+    "ccplus",
+    "ccplus_2x",
+    "openr1_codeforces",
+)
 
 
 RowReader = Callable[[dict | None], Iterator[tuple[dict, dict]]]
 
 
-def remote_reader(spec: SourceSpec, revision: str) -> RowReader:
+def remote_reader(
+    spec: SourceSpec, revision: str, work: Path | None = None, limit: int | None = None, cfg: BuildConfig | None = None
+) -> RowReader:
+    if spec.kind in ("rstar", "openr1"):
+        from ops.tools.side_tournament import code_joined_sources as joined
+
+        if work is None:
+            raise ValueError(f"{spec.name} needs a work dir for its join index")
+        work.mkdir(parents=True, exist_ok=True)
+        return joined.remote_reader(spec, revision, work, limit)
     if spec.kind == "json_array":
         url = f"{HF}/datasets/{spec.dataset}/resolve/{revision}/{spec.path}"
         return lambda cursor: iter_json_array_source(url, cursor)
     urls = hf_files(spec.dataset, revision, spec.path)
-    return lambda cursor: iter_parquet_rows(urls, spec.columns, cursor)
+    prune = spec.prune(cfg or BuildConfig())
+    return lambda cursor: iter_parquet_rows(urls, spec.columns, cursor, batch_rows=spec.batch_rows, prune=prune)
 
 
 def local_reader(spec: SourceSpec, path: str) -> RowReader:
@@ -668,7 +871,8 @@ def local_reader(spec: SourceSpec, path: str) -> RowReader:
     files = sorted(str(f) for f in p.iterdir()) if p.is_dir() else [path]
     if files[0].endswith(".jsonl"):
         return lambda cursor: iter_jsonl_rows(files, cursor)
-    return lambda cursor: iter_parquet_rows(files, spec.columns, cursor)
+    prune = spec.prune(BuildConfig())
+    return lambda cursor: iter_parquet_rows(files, spec.columns, cursor, batch_rows=spec.batch_rows, prune=prune)
 
 
 # ---- step 1: chunked, resumable ingestion
@@ -695,7 +899,10 @@ def ingest_source(spec: SourceSpec, reader: RowReader, cfg: BuildConfig, work: P
                 n += 1
                 try:
                     problem = spec.adapt(row, cfg)
-                    result = problem if isinstance(problem, str) else finalize(problem, cfg)
+                    if isinstance(problem, str):
+                        result = problem
+                    else:
+                        result = finalize(problem, cfg) if sampled(problem, cfg) else NOT_SAMPLED
                 except (KeyError, TypeError, ValueError, AttributeError):
                     result = "unparseable"
                 if isinstance(result, str):
@@ -730,12 +937,27 @@ class Meta:
     sample_pairs: set[int]
     signature: str
     aliases: list[str] = field(default_factory=list)
+    copies: list[tuple[str, int]] = field(default_factory=list)  # (path, offset) of every source row with this statement
+    tier: str = TIER_MAIN
+    fallback: bool = False  # verify kept the problem's own tests (fallback_tests), not the merged large ones
+    verified: bool | None = None  # a reference passed its kept tests; None: not verified (no --verify, or no reference)
+
+
+def read_line(path: str, offset: int) -> dict:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return json.loads(f.readline())
 
 
 def load_record(meta: Meta) -> dict:
-    with open(meta.path, "rb") as f:
-        f.seek(meta.offset)
-        return json.loads(f.readline())
+    """The problem's record with its kept tests (after merge_copies: the merged selection, or the fallback verify chose)."""
+    rec = read_line(meta.path, meta.offset)
+    fallback = rec.pop("fallback_tests", None)
+    if meta.fallback and fallback:
+        rec["tests"] = fallback
+        if rec.get("merge"):
+            rec["merge"]["tests_from"] = [rec["source"]]
+    return rec
 
 
 def io_signature(test: dict[str, str]) -> str:
@@ -782,6 +1004,7 @@ def load_metas(work: Path, source_names: list[str], cfg: BuildConfig) -> tuple[d
                         meta.titles |= titles
                         meta.urls += urls
                         meta.aliases.append(f"{rec['source']}:{rec['source_id']}")
+                        meta.copies.append((str(path), offset))
                         duplicates += 1
                         continue
                     pairs = {
@@ -800,8 +1023,114 @@ def load_metas(work: Path, source_names: list[str], cfg: BuildConfig) -> tuple[d
                         urls=urls,
                         sample_pairs=pairs,
                         signature=io_signature(first),
+                        copies=[(str(path), offset)],
+                        tier=rec.get("tier", TIER_MAIN),
                     )
     return metas, duplicates
+
+
+# ---- step 2a: merge the copies of a problem (strong tests, borrowed references)
+
+
+def _test_index(tests: list[dict]) -> dict[str, str]:
+    return {norm_ws(t["input"]): norm_ws(t["output"]) for t in tests}
+
+
+def _conflicts(index: dict[str, str], tests: list[dict]) -> bool:
+    """Some test has an input of index with another expected output: the copies disagree (not the same problem, or a
+    special judge), so none of its tests are taken."""
+    return any(index.get(norm_ws(t["input"]), norm_ws(t["output"])) != norm_ws(t["output"]) for t in tests)
+
+
+def merge_groups(metas: dict[str, Meta], cfg: BuildConfig) -> list[list[str]]:
+    """Problems that are one problem: the same canonical key (codeforces/1873/A). A key shared by more than
+    merge_max_group problems, or a chain growing a group past it, is not merged (each problem keeps its own copies)."""
+    uf = UnionFind(metas)
+    by_key: dict[str, list[str]] = defaultdict(list)
+    for meta in metas.values():
+        for key in meta.keys:
+            by_key[key].append(meta.id)
+    for members in by_key.values():
+        if 1 < len(members) <= cfg.merge_max_group:
+            for other in members[1:]:
+                uf.union(members[0], other)
+    out = []
+    for members in uf.groups().values():
+        out += [members] if len(members) <= cfg.merge_max_group else [[qid] for qid in members]
+    return out
+
+
+def merge_problem(qid: str, own: list[dict], donors: list[dict], cfg: BuildConfig) -> tuple[dict | None, Counter]:
+    """The merged record of one problem from its own copies (the same statement, source order: own[0] is the primary) and
+    its donors (copies of same-key problems): tests pooled (the primary's first; a copy whose tests contradict the pool is
+    skipped), the kept tests chosen large-first (select_tests), the primary's own tests chosen as before as fallback_tests
+    when they differ, references own first then borrowed. None when no copy has a reference."""
+    stats: Counter = Counter()
+    primary = own[0]
+    statement_ws = norm_ws(primary["statement"])
+    pooled = [{**t, "_src": primary["source"]} for t in primary["tests"]]
+    index = _test_index(primary["tests"])
+    solutions: list[str] = []
+    reference_from = None
+    for n, rec in enumerate(own + donors):
+        borrowed = n >= len(own)
+        if n and _conflicts(index, rec["tests"]):
+            stats["merge_conflicts"] += 1
+            continue
+        if n:
+            added = [t for t in rec["tests"] if norm_ws(t["input"]) not in index]
+            if added:
+                stats["merged_test_donors" if borrowed else "merged_copies"] += 1
+            for t in added:
+                index[norm_ws(t["input"])] = norm_ws(t["output"])
+                pooled.append({**t, "sample": is_sample(t, statement_ws), "_src": rec["source"]})
+        for code in rec["solutions"]:
+            if code not in solutions:
+                if not solutions:
+                    reference_from = rec["source"] if borrowed else None
+                solutions.append(code)
+    if not solutions and not (primary.get("tier") == TIER_TRAIN_ONLY and cfg.train_only_without_reference):
+        return None, stats
+    if reference_from:
+        stats["borrowed_reference"] += 1
+    kept = select_tests(pooled, cfg, cfg.large_tests)
+    fallback = select_tests(primary["tests"], cfg, 0)
+    plain = [{k: v for k, v in t.items() if k != "_src"} for t in kept]
+    record = {
+        **primary,
+        "tests": plain,
+        "fallback_tests": fallback if fallback != plain else None,
+        "solutions": solutions[: cfg.max_reference_solutions],
+        "merge": {
+            "copies": len(own),
+            "donors": sorted({d["id"] for d in donors}),
+            "tests_from": sorted({t["_src"] for t in kept}),
+            "reference_from": reference_from,
+        },
+    }
+    return record, stats
+
+
+def merge_copies(metas: dict[str, Meta], cfg: BuildConfig, work: Path) -> tuple[dict[str, Meta], Counter]:
+    """Write every problem's merged record (merge_problem) to work/merged.jsonl and point its meta there. Problems left
+    without a reference are dropped (counted as no_reference_after_merge)."""
+    stats: Counter = Counter()
+    kept: dict[str, Meta] = {}
+    with open(work / "merged.jsonl", "wb") as out:
+        for group in merge_groups(metas, cfg):
+            copies = {qid: [read_line(p, o) for p, o in metas[qid].copies] for qid in group}
+            for qid in group:
+                donors = [rec for other in group if other != qid for rec in copies[other]]
+                record, counts = merge_problem(qid, copies[qid], donors, cfg)
+                stats.update(counts)
+                if record is None:
+                    stats["no_reference_after_merge"] += 1
+                    continue
+                meta = metas[qid]
+                meta.path, meta.offset = str(work / "merged.jsonl"), out.tell()
+                out.write(json.dumps(record).encode() + b"\n")
+                kept[qid] = meta
+    return kept, stats
 
 
 # ---- execution of reference solutions
@@ -899,18 +1228,57 @@ def run_cached(jobs: dict[str, Callable[[], Any]], cache_path: Path, workers: in
     return {key: results[key] for key in jobs}
 
 
-def verify_references(metas: dict[str, Meta], cfg: BuildConfig, work: Path) -> dict[str, int | None]:
-    """Per problem: the index of the first reference solution that passes all its kept tests, None when none does."""
+def _grader_passes(code: str, tests: list[dict]) -> tuple[bool, float]:
+    """Whether the eval grader itself (code_tests_reward, with its per-test and per-sample time limits, memory and output
+    caps and token compare) scores the program 1.0 on the tests, and the wall time it took."""
+    from validator.tasks.rewards.code_tests import code_tests_reward
 
-    def job(meta: Meta) -> Callable[[], int | None]:
-        def run() -> int | None:
-            rec = load_record(meta)
-            return next((i for i, code in enumerate(rec["solutions"]) if run_tests(code, rec["tests"], cfg)), None)
+    if "\x60\x60\x60" in code:
+        return False, 0.0  # the grader takes the last fenced block of an answer: a fence inside the code breaks it
+    started = time.monotonic()
+    score = code_tests_reward(["\x60\x60\x60python\n" + code + "\n\x60\x60\x60"], [{"tests": tests}])[0]
+    return score == 1.0, round(time.monotonic() - started, 3)
 
-        return run
 
-    cache = work / f"verify-{_exec_fingerprint(cfg)}.jsonl"
-    return run_cached({m.id: job(m) for m in metas.values()}, cache, cfg.workers, "verify")
+def _verify_record(rec: dict, cfg: BuildConfig) -> dict | None:
+    """The first (tests, reference) that passes: the merged large tests with each of the first verify_solutions
+    references, within reference_budget_s when the own tests (fallback_tests) can still be tried, then the own tests."""
+    attempts = [("merged", rec["tests"])]
+    if rec.get("fallback_tests"):
+        attempts.append(("own", rec["fallback_tests"]))
+    for n, (level, tests) in enumerate(attempts):
+        last = n == len(attempts) - 1
+        for i, code in enumerate(rec["solutions"][: cfg.verify_solutions]):
+            if cfg.grader_verify:
+                passed, seconds = _grader_passes(code, tests)
+            else:
+                started = time.monotonic()
+                passed, seconds = run_tests(code, tests, cfg), round(time.monotonic() - started, 3)
+            if passed and (last or seconds <= cfg.reference_budget_s):
+                return {"solver": i, "tests": level, "seconds": seconds}
+    return None
+
+
+def verify_references(metas: dict[str, Meta], cfg: BuildConfig, work: Path) -> dict[str, dict | None]:
+    """Per problem: how its reference passed (_verify_record: solver index, which tests, seconds), None when none did.
+    The cache is keyed by the problem's tests and references, so a changed merge is verified again."""
+    if cfg.grader_verify:
+        # one program per grader call: the build runs cfg.workers calls at once
+        os.environ.setdefault("SIDE_CODE_PARALLEL", "1")
+
+    def job(meta: Meta) -> Callable[[], dict | None]:
+        return lambda: _verify_record(read_line(meta.path, meta.offset), cfg)
+
+    def key(meta: Meta) -> str:
+        rec = read_line(meta.path, meta.offset)
+        blob = json.dumps([rec["tests"], rec.get("fallback_tests"), rec["solutions"][: cfg.verify_solutions]])
+        return f"{meta.id}:{hashlib.sha256(blob.encode()).hexdigest()[:16]}"
+
+    keyed = {key(m): m for m in metas.values() if read_line(m.path, m.offset)["solutions"]}
+    fields = (cfg.grader_verify, cfg.reference_budget_s, cfg.timeout_s, cfg.memory_bytes)
+    cache = work / f"verify-{hashlib.sha256(repr(fields).encode()).hexdigest()[:10]}.jsonl"
+    results = run_cached({k: job(m) for k, m in keyed.items()}, cache, cfg.workers, "verify")
+    return {keyed[k].id: value for k, value in results.items()}
 
 
 # ---- step 3: clustering
@@ -989,6 +1357,21 @@ def statement_sketches(metas: dict[str, Meta], cfg: BuildConfig) -> dict[str, tu
     return out
 
 
+def seed_sketches(metas: dict[str, Meta], cfg: BuildConfig) -> dict[str, tuple[int, ...]]:
+    """Sketches of the seed statements of synthetic (train-only) problems, for seed edges to the problems they rewrite."""
+    out = {}
+    for meta in metas.values():
+        if meta.tier == TIER_MAIN:
+            continue
+        seed = load_record(meta).get("seed_statement")
+        tokens = words(legend(seed)) if seed else []
+        n = cfg.shingle_words
+        sig = sketch({stable_hash(" ".join(tokens[i : i + n])) for i in range(max(1, len(tokens) - n + 1))}, cfg.sketch_bins)
+        if tokens and sig is not None:
+            out[meta.id] = sig
+    return out
+
+
 def lsh_buckets(sketches: dict[str, tuple[int, ...]], bands: int) -> list[list[str]]:
     if not sketches:
         return []
@@ -1023,7 +1406,12 @@ def link_groups(edges: Edges, groups: dict[Any, list[str]], kind: str, max_bucke
             edges.add(members[0], other, kind)
 
 
-def cheap_edges(metas: dict[str, Meta], sketches: dict[str, tuple[int, ...]], cfg: BuildConfig) -> Edges:
+def cheap_edges(
+    metas: dict[str, Meta],
+    sketches: dict[str, tuple[int, ...]],
+    cfg: BuildConfig,
+    seeds: dict[str, tuple[int, ...]] | None = None,
+) -> Edges:
     edges = Edges(UnionFind(metas))
     by_key: dict[str, list[str]] = defaultdict(list)
     by_title: dict[str, list[str]] = defaultdict(list)
@@ -1049,6 +1437,20 @@ def cheap_edges(metas: dict[str, Meta], sketches: dict[str, tuple[int, ...]], cf
                     sim = similarity(sketches[a], sketches[b])
                     if sim >= cfg.statement_threshold:
                         edges.add(a, b, "statement", similarity=round(sim, 3))
+    if seeds:  # a synthetic problem's seed statement against every statement (and every other seed)
+        combined = {**sketches, **{f"{qid}#seed": sig for qid, sig in seeds.items()}}
+        for members in lsh_buckets(combined, cfg.lsh_bands):
+            if len(members) > cfg.max_bucket:
+                edges.skipped_buckets["seed_lsh"] += 1
+                continue
+            for s in (m for m in members if m.endswith("#seed")):
+                a = s[: -len("#seed")]
+                for m in members:
+                    b = m.split("#", 1)[0]
+                    if b != a and edges.uf.find(a) != edges.uf.find(b):
+                        sim = similarity(combined[s], combined[m])
+                        if sim >= cfg.statement_threshold:
+                            edges.add(a, b, "seed", similarity=round(sim, 3))
     return edges
 
 
@@ -1193,7 +1595,9 @@ def lcb_matches(metas: dict[str, Meta], lcb: list[dict], cfg: BuildConfig, clust
     hits: dict[str, set[int]] = {}
     gram_clusters: dict[int, set[str]] = defaultdict(set)
     for meta in metas.values():
-        hits[meta.id] = ngram_hashes(load_record(meta)["statement"], cfg.decontam_ngram) & grams.keys()
+        rec = load_record(meta)
+        text = rec["statement"] + ("\n" + rec["seed_statement"] if rec.get("seed_statement") else "")
+        hits[meta.id] = ngram_hashes(text, cfg.decontam_ngram) & grams.keys()
         for h in hits[meta.id]:
             gram_clusters[h].add(cluster_of.get(meta.id, meta.id))
     matches: dict[str, list[dict]] = defaultdict(list)
@@ -1226,16 +1630,21 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def question_row(rec: dict, cluster_id: str, cluster_size: int, representative: bool) -> dict:
+def question_row(rec: dict, cluster_id: str, cluster_size: int, representative: bool, cfg: BuildConfig | None = None) -> dict:
     """A questions.jsonl row: the prompt and an `extra` JSON string whose task_id is the question id (the key the side
-    pool code reads, round_test_set.QUESTION_ID_KEY) and whose tests (sample flag included) the code reward grades."""
+    pool code reads, round_test_set.QUESTION_ID_KEY) and whose tests (sample flag included) the code reward grades.
+    test_strength (test_strength: strong or weak) and tier (main, or train_only: never drawn into a pool) are in both,
+    for the pool draw (pool.py) to read from the extra."""
     tests = [{"input": t["input"], "output": t["output"], "sample": t["sample"]} for t in rec["tests"]]
+    strength, tier = test_strength(tests, cfg or BuildConfig()), rec.get("tier", TIER_MAIN)
     extra = {
         "task_id": rec["id"],
         "id": rec["id"],
         "cluster_id": cluster_id,
         "source": rec["source"],
         "url": rec["url"],
+        "test_strength": strength,
+        "tier": tier,
         "tests": tests,
     }
     return {
@@ -1251,8 +1660,26 @@ def question_row(rec: dict, cluster_id: str, cluster_size: int, representative: 
         "cluster_representative": representative,
         "num_tests": len(tests),
         "num_sample_tests": sum(t["sample"] for t in tests),
+        "max_test_input_chars": max_input_chars(tests),
+        "test_strength": strength,
+        "tier": tier,
+        "tests_from": (rec.get("merge") or {}).get("tests_from", [rec["source"]]),
+        "reference_from": (rec.get("merge") or {}).get("reference_from"),
         "extra": json.dumps(extra),
     }
+
+
+def strength_summary(counts: Counter) -> dict:
+    """Strong/weak counts of the written questions: all, by tier, by source, and of singleton clusters (the questions the
+    audit lets into a pool)."""
+    out: dict[str, Any] = {"strong": 0, "weak": 0, "by_tier": {}, "by_source": {}, "singleton_main": {"strong": 0, "weak": 0}}
+    for (tier, source, strength, singleton), n in sorted(counts.items()):
+        out[strength] += n
+        out["by_tier"].setdefault(tier, {"strong": 0, "weak": 0})[strength] += n
+        out["by_source"].setdefault(source, {"strong": 0, "weak": 0})[strength] += n
+        if singleton and tier == TIER_MAIN:
+            out["singleton_main"][strength] += n
+    return out
 
 
 def _cluster_check(sizes: dict[str, int], final: int, cfg: BuildConfig) -> tuple[str, float, list[str]]:
@@ -1289,17 +1716,26 @@ def build(
         sources[name] = {**source_info.get(name, {}), **stats}
 
     metas, exact_duplicates = load_metas(work, list(readers), cfg)
+    metas, merge_stats = merge_copies(metas, cfg, work)
     reference_failed: set[str] = set()
     solvers: dict[str, int] = {}
+    verify_stats: Counter = Counter()
     if cfg.verify:
-        verified = verify_references(metas, cfg, work)
-        solvers = {qid: index for qid, index in verified.items() if index is not None}
+        verified = verify_references(metas, cfg, work)  # problems without a reference (train-only) are not in it
+        solvers = {qid: v["solver"] for qid, v in verified.items() if v is not None}
         reference_failed = set(verified) - set(solvers)
+        verify_stats["train_only_unverified"] = len(metas) - len(verified)
+        for qid, v in verified.items():
+            metas[qid].verified = v is not None
+            if v is not None:
+                metas[qid].fallback = v["tests"] == "own"
+                verify_stats[f"passed_with_{v['tests']}_tests"] += 1
+                verify_stats[f"passed_by_reference_{v['solver']}"] += 1
         metas = {qid: m for qid, m in metas.items() if qid not in reference_failed}
     after_verify = len(metas)
 
     sketches = statement_sketches(metas, cfg)
-    edges = cheap_edges(metas, sketches, cfg)
+    edges = cheap_edges(metas, sketches, cfg, seed_sketches(metas, cfg))
     cross_exec_candidates = cross_exec_edges(metas, sketches, solvers, edges, cfg, work) if cfg.cross_exec else 0
     clusters = edges.uf.groups()
     cluster_of = {qid: cid for cid, members in clusters.items() for qid in members}
@@ -1318,20 +1754,34 @@ def build(
                 decontam.append({**entry, "reason": "cluster_of_lcb_match", "via": via})
     dropped = {row["id"] for row in decontam}
 
-    kept = {cid: members for cid, members in clusters.items() if cid not in dropped_clusters}
+    # A synthetic (train-only) problem in one cluster with a human problem (its seed, or a near copy) is dropped: the
+    # human problem may be drawn into a pool, and its cluster-mate would be in the training set.
+    near_main: set[str] = set()
+    for cid, members in clusters.items():
+        if cid not in dropped_clusters and any(metas[q].tier == TIER_MAIN for q in members):
+            near_main |= {q for q in members if metas[q].tier != TIER_MAIN}
+    kept = {}
+    for cid, members in clusters.items():
+        left = [q for q in members if q not in near_main]
+        if cid not in dropped_clusters and left:
+            kept[min(left)] = left
     final = sum(len(members) for members in kept.values())
+    kept_ids = {qid for members in kept.values() for qid in members}
+    strength: Counter = Counter()
     with open(out / "questions.jsonl", "w") as f:
         for cid in sorted(kept):
             members = kept[cid]
             representative = min(members, key=stable_hash)
             for qid in members:
-                row = question_row(load_record(metas[qid]), cid, len(members), qid == representative)
+                row = question_row(load_record(metas[qid]), cid, len(members), qid == representative, cfg)
+                row["reference_verified"] = metas[qid].verified
+                strength[(row["tier"], row["source"], row["test_strength"], len(members) == 1)] += 1
                 f.write(json.dumps(row) + "\n")
     cluster_map = {
         "schema_version": SCHEMA_VERSION,
         "clusters": dict(sorted(kept.items())),
-        "edges": [e for e in edges.edges if cluster_of[e["a"]] in kept],
-        "aliases": {qid: metas[qid].aliases for qid in sorted(metas) if metas[qid].aliases and qid not in dropped},
+        "edges": [e for e in edges.edges if e["a"] in kept_ids and e["b"] in kept_ids],
+        "aliases": {qid: metas[qid].aliases for qid in sorted(kept_ids) if metas[qid].aliases},
     }
     (out / "clusters.json").write_text(json.dumps(cluster_map, indent=1))
     with open(out / "decontamination.jsonl", "w") as f:
@@ -1348,20 +1798,23 @@ def build(
     counts = {
         "rows_read": rows_read,
         OTHER_LANGUAGE: filter_counts.get(OTHER_LANGUAGE, 0),
+        NOT_SAMPLED: filter_counts.get(NOT_SAMPLED, 0),
         "dropped_by_filter": {reason: filter_counts.get(reason, 0) for reason in DROP_REASONS},
         "after_filters": after_filters,
         "exact_duplicates": exact_duplicates,
+        "no_reference_after_merge": merge_stats["no_reference_after_merge"],
         "reference_failed": len(reference_failed),
         "after_verify": after_verify,
         "decontam_lcb_match": len(matches),
         "decontam_cluster": len(dropped) - len(matches),
+        "train_only_near_main": len(near_main - dropped),
         "final": final,
         "final_clusters": len(kept),
     }
     accounting_ok = (
-        rows_read == counts[OTHER_LANGUAGE] + sum(counts["dropped_by_filter"].values()) + after_filters
-        and after_filters == exact_duplicates + len(reference_failed) + after_verify
-        and after_verify == len(dropped) + final
+        rows_read == counts[OTHER_LANGUAGE] + counts[NOT_SAMPLED] + sum(counts["dropped_by_filter"].values()) + after_filters
+        and after_filters == exact_duplicates + counts["no_reference_after_merge"] + len(reference_failed) + after_verify
+        and after_verify == len(dropped) + counts["train_only_near_main"] + final
     )
     sizes = Counter(len(members) for members in kept.values())
     largest = sorted(kept.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:10]
@@ -1375,6 +1828,9 @@ def build(
         "lcb": {**lcb_info, "matched_lcb_problems": len({m["lcb"] for ms in matches.values() for m in ms})},
         "counts": counts,
         "accounting_ok": accounting_ok,
+        "merge": {k: v for k, v in sorted(merge_stats.items()) if k != "no_reference_after_merge"},
+        "verify": dict(sorted(verify_stats.items())),
+        "test_strength": strength_summary(strength),
         "clusters": {
             "count": len(kept),
             "size_distribution": {str(size): n for size, n in sorted(sizes.items())},
@@ -1448,8 +1904,8 @@ def main(argv: list[str] | None = None) -> int:
             info[name] = {"dataset": spec.dataset, "path": spec.path, "revision": None, "local_path": local[name]}
         else:
             revision = pins.get(name) or hf_revision(spec.dataset)
-            readers[name] = remote_reader(spec, revision)
-            info[name] = {"dataset": spec.dataset, "path": spec.path, "revision": revision}
+            readers[name] = remote_reader(spec, revision, args.work or args.out / "work", args.limit, cfg)
+            info[name] = {"dataset": spec.dataset, "path": spec.path, "revision": revision, "license": hf_license(spec.dataset)}
     lcb_revision = args.lcb_revision if args.lcb_path else hf_revision(LCB_DATASET, args.lcb_revision)
     manifest = build(
         args.out,
