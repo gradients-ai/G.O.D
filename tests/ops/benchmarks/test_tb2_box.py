@@ -102,6 +102,21 @@ def test_pool_is_the_87_scored_tasks_without_qemu():
     assert len(pool) == 87 and not {"qemu-startup", "qemu-alpine-ssh"} & {item.id for item in pool}
 
 
+def test_a_harbor_031_trial_is_keyed_by_its_bare_task_id():
+    """Harbor 0.31 writes task_name "terminal-bench/<task>": the trial is keyed by the bare id the runner asked for, else
+    every trial looked missing, counted as infra and scored 0 of 150."""
+    real = {
+        "task_name": "terminal-bench/adaptive-rejection-sampler",
+        "trial_name": "adaptive-rejection-sampler__AbC123",
+        "verifier_result": {"rewards": {"reward": 1.0}},
+        "agent_result": {"n_input_tokens": 10, "n_output_tokens": 20},
+    }
+    assert tb2_box.parse_trial(real).task_id == "adaptive-rejection-sampler"
+    assert tb2_box.parse_trial({**real, "trial_name": None}).task_id == "adaptive-rejection-sampler"
+    line = json.dumps({"trial_dir": "adaptive-rejection-sampler__AbC123", "result": real})
+    assert [t.task_id for t in tb2_box.parse_trials(line)] == ["adaptive-rejection-sampler"]
+
+
 def test_parse_trial_reads_the_c67_extractor_fields():
     trial = tb2_box.parse_trial(_result("fix-git", reward=0.0, exception="AgentTimeoutError", out_tokens=900, seconds=90))
     assert (trial.task_id, trial.reward, trial.exception, trial.agent_sec) == ("fix-git", 0.0, "AgentTimeoutError", 90.0)
@@ -178,6 +193,20 @@ async def test_infra_failures_are_rerun_once_then_left_out():
     assert evaluation.runs == [[1.0, 1.0, None, 1.0], [1.0, 1.0, None, 1.0]]
     assert evaluation.task_scores() == [1.0, 1.0, None, 1.0]
     assert evaluation.run_score(0) == 1.0  # over the scored tasks only
+
+
+async def test_harbor_031_results_are_scored_and_a_job_matching_no_task_raises():
+    def harbor_031(job, task):
+        return {**_result(task), "task_name": f"terminal-bench/{task}", "trial_name": f"{task}__AbC123"}
+
+    evaluation = await _runner(CollectingBox(outcome=harbor_031)).evaluate("org/m", "rev1", ["a", "b"], 1)
+    assert evaluation.runs == [[1.0, 1.0]]  # not 0 of 2 with every trial taken for infra
+
+    def renamed(job, task):
+        return {**_result(task), "task_name": f"other-{task}", "trial_name": f"other-{task}__x"}
+
+    with pytest.raises(tb2_box.TB2BoxError, match="no trial matches a requested task id"):
+        await _runner(CollectingBox(outcome=renamed)).evaluate("org/m", "rev1", ["a", "b"], 1)
 
 
 async def test_a_dropped_wait_is_repeated_without_relaunching_the_job():
@@ -286,8 +315,9 @@ def test_the_base_tokenizer_download_asks_the_hf_cli_for_every_pattern():
         seen.update(kwargs)
         return "/x"
 
-    with mock.patch.object(hf_download, "snapshot_download", record), mock.patch.object(
-        hf_download, "hf_hub_download", lambda **kwargs: pytest.fail(f"a single file download: {kwargs}")
+    with (
+        mock.patch.object(hf_download, "snapshot_download", record),
+        mock.patch.object(hf_download, "hf_hub_download", lambda **kwargs: pytest.fail(f"a single file download: {kwargs}")),
     ):
         result = click_testing.CliRunner().invoke(hf_app, args)
     assert result.exit_code == 0, result.output

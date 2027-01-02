@@ -204,15 +204,23 @@ def _seconds(started: str | None, finished: str | None) -> float | None:
     return (parse(finished) - parse(started)).total_seconds()
 
 
+def trial_task_id(result: dict) -> str:
+    """The bare task id of a Harbor trial result ("adaptive-rejection-sampler"): the trial name's part before "__", else
+    task_name without any "<source>/" prefix (Harbor 0.31 writes task_name "terminal-bench/<task>")."""
+    trial_name = str(result.get("trial_name") or "")
+    if "__" in trial_name:
+        return trial_name.split("__")[0]
+    return str(result.get("task_name") or trial_name).rsplit("/", 1)[-1]
+
+
 def parse_trial(result: dict) -> Trial:
     """A Harbor trial result.json (the fields the C67 extractor read)."""
     rewards = (result.get("verifier_result") or {}).get("rewards") or {}
     reward = rewards.get("reward")
     execution = result.get("agent_execution") or {}
     agent = result.get("agent_result") or {}
-    name = result.get("task_name") or str(result.get("trial_name") or "").split("__")[0]
     return Trial(
-        task_id=name,
+        task_id=trial_task_id(result),
         reward=None if reward is None else float(reward),
         exception=(result.get("exception_info") or {}).get("exception_type") or None,
         agent_sec=_seconds(execution.get("started_at"), execution.get("finished_at")),
@@ -685,7 +693,12 @@ class TB2BoxRunner:
         if exit_code != "0":
             raise TB2BoxError(f"TB2 job {job} exited {exit_code}")
         trials = parse_trials((await self._run("collect", collect_script(job), 600.0, retries=BOX_STEP_RETRIES)).stdout)
-        return {trial.task_id: trial for trial in trials}
+        found = {trial.task_id: trial for trial in trials}
+        if not set(found) & set(task_ids):
+            # never a silent 0: trials that match no requested id are a parsing or naming fault, not the model's
+            seen = sorted(found)[:5]
+            raise TB2BoxError(f"TB2 job {job}: no trial matches a requested task id ({len(trials)} trials, ids {seen})")
+        return found
 
     async def evaluate(self, model_repo: str, revision: str, task_ids: list[str], runs: int, first_run: int = 0) -> TB2Evaluation:
         """runs full runs of task_ids for model_repo@revision, concurrently (a fixed number of trials per GPU in total),
