@@ -34,16 +34,20 @@ Pure and CPU only; a 500 MB file costs about one pass of collections.Counter per
 (no `\\s*` across lines after a `^`: a row of 500k newlines takes milliseconds).
 """
 
+import io
 import json
 import math
 import random
 import re
 import time
+import tokenize
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
+
+from validator.tasks.rewards.code_tests import fenced_blocks
 
 
 # MINER-FACING: these thresholds decide which answers files hold a miner for an operator (decision Q7).
@@ -61,6 +65,7 @@ MCQ_MIN_OPTIONS = 3
 ANSWER_TAIL_MAX_CHARS = 200
 CODE_SIDE_TEXT_MAX_CHARS = 4000
 CODE_COMMENT_MAX_CHARS = 3000
+TOKENIZE_MAX_CHARS = 200_000  # comment_chars tokenizes code up to this long, and counts roughly past it
 
 # Forms shown in the profile that never make a file suspicious on their own.
 REPORT_ONLY_FORMS = frozenset({"high_entropy"})
@@ -183,42 +188,56 @@ def _has_b64_run(text: str) -> bool:
 
 
 def code_parts(text: str) -> tuple[str, str]:
-    """(the last fenced code block of the answer, the rest of the answer): the answer is the text after the last </think>
-    (the whole text without one), the block what the grader runs (its tag line dropped); ("", answer) without a closed
-    block. Linear: two rfind calls."""
+    """(the code block the grader runs, the rest of the answer): the answer is the text after the last </think> (the
+    whole text without one), the block the grader's own rule gives (code_tests.fenced_blocks, its last block), the rest
+    the answer without that block; ("", answer) without a closed block. Linear."""
     _, close, after = text.rpartition(_THINK_CLOSE)
     answer = after if close else text
-    end = answer.rfind(_FENCE)
-    start = answer.rfind(_FENCE, 0, end) if end > 0 else -1
-    if start < 0:
+    blocks = fenced_blocks(answer)
+    if not blocks:
         return "", answer
-    body = answer[start + len(_FENCE) : end]
-    newline = body.find("\n")
-    block = body[newline + 1 :] if newline >= 0 else ""
-    return block, answer[:start] + answer[end + len(_FENCE) :]
+    block = blocks[-1]
+    at = answer.rfind(block) if block else -1
+    rest = answer[:at] + answer[at + len(block) :] if at >= 0 else answer
+    return block, rest
 
 
-def comment_chars(code: str) -> int:
-    """Characters of # comments and triple-quoted strings in code (a rough, linear count: no tokenizer)."""
+def _rough_comment_chars(code: str) -> int:
+    """Characters of # comments, triple-quoted strings and one-line quoted strings in code (linear, no tokenizer)."""
     total = 0
     position = 0
     while position < len(code):
-        hashed = code.find("#", position)
-        quoted = min((i for i in (code.find('"""', position), code.find("'''", position)) if i >= 0), default=-1)
-        if hashed < 0 and quoted < 0:
+        found = [(code.find(mark, position), mark) for mark in ("#", '"""', "'''", '"', "'")]
+        found = [(index, mark) for index, mark in found if index >= 0]
+        if not found:
             break
-        if quoted < 0 or 0 <= hashed < quoted:
-            end = code.find("\n", hashed)
-            end = len(code) if end < 0 else end
-            total += end - hashed
-            position = end
+        index, mark = min(found, key=lambda item: (item[0], -len(item[1])))
+        if mark == "#":
+            end = code.find("\n", index)
+        elif len(mark) == 3:
+            end = code.find(mark, index + 3)
+            end = -1 if end < 0 else end + 3
         else:
-            quote = code[quoted : quoted + 3]
-            end = code.find(quote, quoted + 3)
-            end = len(code) if end < 0 else end + 3
-            total += end - quoted
-            position = end
+            line_end = code.find("\n", index)
+            end = code.find(mark, index + 1, len(code) if line_end < 0 else line_end)
+            end = line_end if end < 0 else end + 1
+        end = len(code) if end < 0 else end
+        total += end - index
+        position = max(end, index + 1)
     return total
+
+
+def comment_chars(code: str) -> int:
+    """Characters of comments and string literals in code (any quoting, f-strings too): by Python's tokenizer when the
+    code is at most TOKENIZE_MAX_CHARS and tokenizes, else a rough linear count (_rough_comment_chars). Text carried in
+    a string is as much outside the program's logic as text in a comment."""
+    if len(code) <= TOKENIZE_MAX_CHARS:
+        kinds = {tokenize.COMMENT, tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
+        try:
+            return sum(len(token.string) for token in tokenize.generate_tokens(io.StringIO(code).readline) if token.type in kinds)
+        except (tokenize.TokenError, SyntaxError, ValueError):
+            pass
+    return _rough_comment_chars(code)
 
 
 def row_forms(text: str, stage: str, counts: Counter | None = None) -> list[str]:

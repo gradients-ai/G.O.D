@@ -190,6 +190,21 @@ def test_code_parts_is_the_last_fenced_block_and_the_rest():
     assert audit.code_parts("```python\n" + "\n" * 1000) == ("", "```python\n" + "\n" * 1000)  # unclosed: no block
 
 
+def test_the_graded_block_is_the_grader_s_and_strings_count_as_carried_text():
+    """Review M5: (a) a real block, long prose, then a third fence: the grader runs the first block, so the prose is side
+    text; (b) the text as a one-line string literal in the block counts as the block's carried text."""
+    prose = "\n" + " ".join(CARRIED.split()) * 3 + "\n"
+    trailing = f"{SOLUTION}{prose}```"
+    block, rest = audit.code_parts(trailing)
+    assert "print" in block and len(rest.strip()) >= len(prose.strip())
+    assert "code_side_text" in audit.row_forms(trailing, "code")
+    literal = "```python\nx = " + repr(" ".join(CARRIED.split()) * 3) + "\nprint(int(input()) * 2)\n```"
+    assert "code_comments" in audit.row_forms(literal, "code")
+    assert audit.comment_chars("s = f'{x} and words'\n") >= len("and words")
+    assert audit.comment_chars("x = 'unclosed\n") > 0  # no tokenize: the rough count
+    assert "code_comments" not in audit.row_forms(SOLUTION, "code")
+
+
 def test_the_random_sample_covers_every_length_quartile_and_the_code_rows_with_most_side_text():
     rows = [{"id": f"q{i}", "completion": SOLUTION + "x" * i} for i in range(400)]
     carriers = {17, 123, 321}
