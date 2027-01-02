@@ -55,7 +55,9 @@ if_checks (IFEval, without the minimum-content check), ifbench_checks (IFBench),
 mmlu_pro_reward (MMLU-Pro).
 
 Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval_key(round, GATE_BENCHMARK_INDEX[name]) in
-side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items). Models are stored under
+side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items); a regression gate on a
+benchmark the round also runs as a crown benchmark (the final's maths) has its own key (gate_key, REGRESSION_KEY_OFFSET),
+so the crown's vectors (other settings) never overwrite the regression check's. Models are stored under
 a label "gate:<repo>@<hub revision>" in the hotkey column, so a vector is always tied to one revision. A model's vector
 on a set is reused from any gate key of the tournament holding the same benchmark's set with the same hash and the same
 label: round n's winner is round n+1's start model, so its vectors on a public benchmark both rounds gate on
@@ -155,6 +157,10 @@ GATE_BENCHMARK_INDEX = {
     "ifbench": 8,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
+# A round's regression gate on a benchmark that is also one of its crown benchmarks (the final's "maths") is stored under
+# its own key, the benchmark's index plus this: the crown stores its vectors under the plain index with the crown's own
+# settings (lium: 8 x 65,536 on maths) and must never overwrite the regression check's (the Runpod eval's), nor be read by it.
+REGRESSION_KEY_OFFSET = 50
 GATE_LABEL_PREFIX = "gate:"
 GATE_SEED_KEY = "side-gates"
 # The original model of every gate and crown eval (its tokenizer renders the prompts, its chat template and stop tokens are
@@ -390,6 +396,15 @@ def public_gate_seed() -> int:
     """The one seed of the public benchmarks' sets (ifeval, maths, beyond_aime, lcb, mmlu_pro), the same in every
     tournament."""
     return int.from_bytes(hashlib.sha256(f"{GATE_SEED_KEY}:public:v{GATE_SET_VERSION}".encode()).digest()[:8], "big")
+
+
+def gate_key(round_number: int, benchmark: str, regression: bool = False) -> int:
+    """The eval set key of round_number's set of benchmark: stages.gate_eval_key of its GATE_BENCHMARK_INDEX, plus
+    REGRESSION_KEY_OFFSET for a regression gate (regression) on a benchmark the round also runs as a crown benchmark."""
+    index = GATE_BENCHMARK_INDEX[benchmark]
+    if regression and benchmark in boss_benchmarks(round_number):
+        index += REGRESSION_KEY_OFFSET
+    return stages.gate_eval_key(round_number, index)
 
 
 def round_benchmarks(round_number: int) -> tuple[str, ...]:
@@ -635,14 +650,15 @@ async def _find_vector(
     db,
     other_tournaments: bool = False,
     accept: Callable[[list[dict]], bool] | None = None,
+    regression: bool = False,
 ):
     """label's vector on this round's set, else on the same benchmark's set of another round with the same hash, else
     (other_tournaments, public benchmarks only) its first stored vector on a set with that hash in another tournament
     (side_sql.get_first_side_eval_keys) that accept (when given) takes: (vector, fingerprints, key, tournament it came
-    from) or None. accept (label's side_evals rows -> bool) applies to the other tournaments' vectors only."""
-    index = GATE_BENCHMARK_INDEX[benchmark]
-    keys = [stages.gate_eval_key(round_number, index)]
-    keys += [stages.gate_eval_key(n, index) for n in stages.CASCADE_ROUND_NUMBERS if n != round_number]
+    from) or None. accept (label's side_evals rows -> bool) applies to the other tournaments' vectors only. regression:
+    the regression gates' keys (gate_key), never the crown's."""
+    keys = [gate_key(round_number, benchmark, regression)]
+    keys += [gate_key(n, benchmark, regression) for n in stages.CASCADE_ROUND_NUMBERS if n != round_number]
     for key in keys:
         found = await _label_vector(tournament_id, key, label, set_hash, db)
         if found is not None:
@@ -964,11 +980,13 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
     return "row", row
 
 
-async def _grpo_step(tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now):
+async def _grpo_step(
+    tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now, regression=False
+):
     """One GRPO gate benchmark's part of a step: ("row", (row, vectors)), ("closed", reason), ("pending", jobs) or
-    ("waiting", None)."""
+    ("waiting", None). regression: a regression gate (its own key, gate_key)."""
     db = config.psql_db
-    key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[name])
+    key = gate_key(round_number, name, regression)
     what = f"the {name} gate set"
     gate, reason = _attempt_gate(attempts.get((key, BUILD_LABEL)), park, now, what)
     if gate == "closed":
@@ -998,7 +1016,15 @@ async def _grpo_step(tournament_id: str, round_number: int, name: str, models: d
         if role == "boss" and "challenger" in found:
             accept = functools.partial(_same_fingerprints, found["challenger"][1])
         vector = await _find_vector(
-            tournament_id, round_number, name, label, set_hash, db, other_tournaments=role == "boss", accept=accept
+            tournament_id,
+            round_number,
+            name,
+            label,
+            set_hash,
+            db,
+            other_tournaments=role == "boss",
+            accept=accept,
+            regression=regression,
         )
         if vector is not None:
             found[role] = vector
@@ -1067,6 +1093,7 @@ async def run_round_gates(
     config,
     benchmarks: tuple[str, ...] | None = None,
     park: bool = False,
+    regression: bool | None = None,
 ) -> GateRun | None:
     """One step of the gates of candidate_repo (the challenger) against start_repo (the boss role: the round's start
     model, or in the final's boss pass the boss reference model) on benchmarks (None: round_number's regression gates,
@@ -1082,8 +1109,13 @@ async def run_round_gates(
 
     start_repo None: the challenger only (the final's week 1, no boss yet): its vectors are evaluated and stored, so a
     later week finds them as the boss's; each row holds the challenger's side only and nothing is compared. TB2 is skipped
-    then (TB2_NO_BOSS_SKIP)."""
+    then (TB2_NO_BOSS_SKIP).
+
+    regression (default: benchmarks None, the round's regression gates): the vectors are read and stored under the
+    regression gates' keys (gate_key), apart from the crown's on the same benchmark."""
     db = config.psql_db
+    if regression is None:
+        regression = benchmarks is None
     names = list(round_benchmarks(round_number) if benchmarks is None else benchmarks)
     run = GateRun(round_number=round_number, benchmarks=names)
     if not names:
@@ -1122,7 +1154,7 @@ async def run_round_gates(
                 run.per_benchmark[name] = value
         else:
             kind, value = await _grpo_step(
-                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now
+                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now, regression
             )
             if kind == "row":
                 row, vectors = value
@@ -1150,7 +1182,7 @@ async def run_round_gates(
         await _park(
             tournament_id,
             round_number,
-            stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX.get(name, 0)),
+            gate_key(round_number, name, regression) if name in GATE_BENCHMARK_INDEX else stages.gate_eval_key(round_number, 0),
             name,
             reason,
             config,

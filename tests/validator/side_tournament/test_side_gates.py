@@ -49,6 +49,7 @@ def _machinery_gates(request, monkeypatch):
 
 
 BENCHMARK_OF_INDEX = {index: name for name, index in gates.GATE_BENCHMARK_INDEX.items()}
+BENCHMARK_OF_INDEX.update({index + gates.REGRESSION_KEY_OFFSET: name for index, name in list(BENCHMARK_OF_INDEX.items())})
 PROD_TB2_ENABLED, PROD_SEVENTH = bcst.GATE_TB2_ENABLED, bcst.CROWN_SEVENTH_BENCHMARK  # before any fixture patches them
 TID = "tourn-gates"
 BASE, X, Y = "org/base", "org/x", "org/y"
@@ -799,6 +800,30 @@ async def test_the_final_regression_checks_are_held_out_if_and_maths_against_the
         held.round_tasks[1].task_id
     }
     assert "heldout:maths" not in run.per_benchmark  # dropped from the final (its pool split is still drawn)
+
+
+@pytest.mark.prod_gates
+async def test_the_crown_s_maths_vector_never_overwrites_the_final_regression_check_s(held):
+    """Review H3: maths is both a final regression gate (Runpod, 4 x 32,768) and a crown benchmark (Lium, 8 x 65,536).
+    The crown's store of the challenger's vector (other fingerprints) must not reach the regression check's key."""
+    first = await _until_done(held, FINAL, BASE, X)
+    regression_key = gates.gate_key(FINAL, "maths", regression=True)
+    crown_key = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX["maths"])
+    assert regression_key != crown_key and first.per_benchmark["maths"]["eval_key"] == regression_key
+    assert (TID, crown_key) not in held.evals
+    calls = len(held.eval_calls)
+    label = gates.model_label(X, "rev-x1")
+    crown_rows = [
+        {**row, "round_number": crown_key, "eval_set_fingerprint": "crown-8x65536"}
+        for row in held.evals[(TID, regression_key)]
+        if row["hotkey"] == label
+    ]
+    held.evals[(TID, crown_key)] = crown_rows  # what lium.store_vectors writes for the crown
+    held.sets[(TID, crown_key)] = held.sets[(TID, regression_key)]
+    again = await _until_done(held, FINAL, BASE, X)  # the final recomputes the check on every step
+    assert again.failed is None and len(held.eval_calls) == calls
+    assert again.vectors["maths"] == first.vectors["maths"]
+    assert gates.gate_key(1, "maths", regression=True) == stages.gate_eval_key(1, gates.GATE_BENCHMARK_INDEX["maths"])
 
 
 # ---- the boss benchmarks: the boss reference's first stored scores, reused across tournaments
