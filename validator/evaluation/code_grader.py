@@ -16,6 +16,7 @@ import json
 import os
 import shlex
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass
 from dataclasses import field
@@ -76,15 +77,40 @@ def default_memory(cpus: int) -> str:
     return f"{vcst.CODE_GRADER_MEMORY_BASE_GB + vcst.CODE_GRADER_MEMORY_PER_CPU_GB * cpus}g"
 
 
-# Containers this process runs at once on the grader host, per event loop (each takes the host's CPUs it was given).
-_SLOTS: dict[int, asyncio.Semaphore] = {}
+# Containers this process runs at once on the grader host (each takes the host's CPUs it was given): one bound for the
+# whole process, whatever event loop or thread asks (the side tournament grades each answers file piece on a loop of its
+# own, several files at once), keyed by the configured concurrency.
+_SLOTS: dict[int, threading.BoundedSemaphore] = {}
+_SLOTS_LOCK = threading.Lock()
 
 
-def _slots(concurrency: int) -> asyncio.Semaphore:
-    key = id(asyncio.get_running_loop())
-    if key not in _SLOTS:
-        _SLOTS[key] = asyncio.Semaphore(max(1, concurrency))
-    return _SLOTS[key]
+def _slots(concurrency: int) -> threading.BoundedSemaphore:
+    concurrency = max(1, concurrency)
+    with _SLOTS_LOCK:
+        if concurrency not in _SLOTS:
+            _SLOTS[concurrency] = threading.BoundedSemaphore(concurrency)
+        return _SLOTS[concurrency]
+
+
+class _HostSlot:
+    """`async with _HostSlot(slots)`: hold one of the process-wide slots, waited for in a thread so the loop runs on; a
+    wait cancelled before the slot is got gives it back once got."""
+
+    def __init__(self, slots: threading.BoundedSemaphore):
+        self._slots = slots
+
+    async def __aenter__(self) -> None:
+        if self._slots.acquire(blocking=False):
+            return
+        waiting = asyncio.ensure_future(asyncio.to_thread(self._slots.acquire))
+        try:
+            await asyncio.shield(waiting)
+        except BaseException:
+            waiting.add_done_callback(lambda done: done.cancelled() or done.exception() or self._slots.release())
+            raise
+
+    async def __aexit__(self, *exc) -> None:
+        self._slots.release()
 
 
 @dataclass
@@ -158,7 +184,7 @@ class DockerNetworkNoneRunner:
         name = f"code-grade-{uuid.uuid4().hex[:16]}"
         timeout = job.grading_timeout_seconds + self.start_slack_seconds
         payload = job.model_dump_json().encode("utf-8")
-        async with _slots(self.concurrency):
+        async with _HostSlot(_slots(self.concurrency)):
             logger.info(
                 f"Code grader: grading {job.repo} in {name} on {self.docker_host or 'the local daemon'} "
                 f"({self.cpus} CPUs, bound {job.grading_timeout_seconds:.0f} s)"
@@ -258,10 +284,15 @@ async def grade_entry(
 
 
 async def fetch_test_file(url: str) -> str:
-    """The test file's text (presigned url: never logged)."""
-    async with httpx.AsyncClient(timeout=300) as client:
-        response = await client.get(url)
-        response.raise_for_status()
+    """The test file's text (presigned url: never logged, nor put in an error: httpx's messages hold the url)."""
+    try:
+        async with httpx.AsyncClient(timeout=300) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        raise EvaluationInfraError(f"The test file could not be fetched: HTTP {e.response.status_code}") from None
+    except httpx.HTTPError as e:
+        raise EvaluationInfraError(f"The test file could not be fetched: {type(e).__name__}") from None
     return response.text
 
 

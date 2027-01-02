@@ -867,3 +867,73 @@ async def test_local_code_eval_without_a_grader_starts_no_container(monkeypatch,
     )
 
     assert isinstance(result.results[REPO], EvaluationInfraError)
+
+
+# --- one process-wide bound on grading containers (review M1) and no presigned url in errors (review L1) ---------------
+
+
+def test_the_container_bound_holds_across_event_loops_and_threads():
+    """The side tournament grades each answers file piece on an event loop of its own, several files at once: the bound
+    is the process's, not a loop's (a semaphore per loop let 50 calls run 50 containers)."""
+    import threading
+    import time as _time
+
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(2)
+    assert code_grader._slots(2) is slots
+    running, peak, lock = [0], [0], threading.Lock()
+
+    async def hold():
+        async with code_grader._HostSlot(slots):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            await asyncio.sleep(0.05)
+            with lock:
+                running[0] -= 1
+
+    started = _time.monotonic()
+    threads = [threading.Thread(target=lambda: asyncio.run(hold())) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert peak[0] == 2 and _time.monotonic() - started >= 0.14  # 6 holds, 2 at a time: 3 rounds
+    assert slots.acquire(blocking=False) and slots.acquire(blocking=False)  # every slot given back
+    slots.release()
+    slots.release()
+
+
+def test_a_wait_for_a_slot_that_is_cancelled_gives_the_slot_back():
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(1)
+
+    async def scenario():
+        assert slots.acquire(blocking=False)  # someone else holds the only slot
+        waiter = asyncio.ensure_future(code_grader._HostSlot(slots).__aenter__())
+        await asyncio.sleep(0.05)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        slots.release()  # the holder is done: the cancelled waiter gets the slot in its thread and gives it back
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+def test_a_failed_test_file_fetch_never_carries_the_presigned_url(monkeypatch):
+    import httpx
+
+    url = "https://bucket.example/code/tests.json?X-Amz-Signature=secret"
+    real = httpx.AsyncClient
+
+    def client(**kwargs):
+        return real(transport=httpx.MockTransport(lambda request: httpx.Response(403)), **kwargs)
+
+    monkeypatch.setattr(code_grader.httpx, "AsyncClient", client)
+    with pytest.raises(EvaluationInfraError) as raised:
+        asyncio.run(code_grader.fetch_test_file(url))
+    assert "403" in str(raised.value) and "secret" not in str(raised.value) and "bucket" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__

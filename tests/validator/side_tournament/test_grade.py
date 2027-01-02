@@ -302,3 +302,14 @@ def test_the_profile_hook_does_see_an_in_process_call(no_program_runs_here):
     code_tests.code_tests_reward(["no code block"], extra_data=[{"tests": []}])
     assert no_program_runs_here == ["MainThread"]
     no_program_runs_here.clear()
+
+
+def test_a_code_job_whose_rows_share_a_question_is_bounded_by_the_longest_chain():
+    """Review M3 (red team R4): rows of one question run one after another (the row lock), so 300 rows of one id take
+    300 sample budgets whatever the CPUs; the bound used to assume one program per CPU and failed the job every time."""
+    extra = {"tests": [{"input": "1\n", "output": "2\n"}]}
+    same = grade.code_job(["```python\nprint(2)\n```"] * 300, [extra] * 300, cpus=16)
+    assert same.grading_timeout_seconds >= 300 * code_tests.SAMPLE_BUDGET_S
+    spread = [{"tests": [{"input": f"{i}\n", "output": f"{i}\n"}]} for i in range(300)]
+    apart = grade.code_job(["```python\nprint(2)\n```"] * 300, spread, cpus=16)
+    assert apart.grading_timeout_seconds == code_grading.grading_timeout_seconds(300, 16)

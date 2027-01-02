@@ -40,6 +40,7 @@ import importlib
 import json
 import multiprocessing
 import time
+from collections import Counter
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -280,8 +281,20 @@ def code_job(completions: list[str], extras: list[dict], cpus: int):
         rows=rows,
         generation=generation,
         cpus=cpus,
-        grading_timeout_seconds=code_grading.grading_timeout_seconds(len(rows), cpus),
+        grading_timeout_seconds=code_job_timeout_seconds([row.extra_raw for row in rows], cpus),
     )
+
+
+def code_job_timeout_seconds(extras_raw: list[str], cpus: int) -> float:
+    """The bound of a code answers job: code_grading.grading_timeout_seconds of its rows, or more when rows share a
+    question: code_tests runs the rows of one question (the same tests) one after another, never at once, so the longest
+    such chain takes its rows' sample budgets end to end whatever the CPUs."""
+    from validator.evaluation import code_grading
+    from validator.evaluation import constants as vcst
+    from validator.tasks.rewards.code_tests import SAMPLE_BUDGET_S
+
+    chain = max(Counter(extras_raw).values(), default=0)
+    return max(code_grading.grading_timeout_seconds(len(extras_raw), cpus), chain * SAMPLE_BUDGET_S * vcst.CODE_GRADING_HEADROOM)
 
 
 def _job_scores(output, n_rows: int) -> list[float]:

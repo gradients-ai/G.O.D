@@ -62,6 +62,31 @@ def state_dir_path() -> str:
     return os.path.join(tempfile.gettempdir(), f"code_tests_{os.geteuid()}")
 
 
+def fenced_blocks(text):
+    """The bodies re.findall(r"```(?:python|py|Python)?\\s*\\n(.*?)```", text, re.DOTALL) gives, in one pass: an opening
+    fence, its tag, whitespace holding a newline, then the text up to the next fence. Linear, where the regex is
+    quadratic on an unclosed fence before a long whitespace run."""
+    fence, tags = "`" * 3, ("python", "py", "Python", "")
+    blocks = []
+    start = text.find(fence)
+    while start >= 0:
+        after = start + 3
+        tag = next(t for t in tags if text.startswith(t, after))
+        end = after + len(tag)
+        while end < len(text) and text[end].isspace():
+            end += 1
+        newline = text.rfind("\n", after + len(tag), end)
+        if newline < 0:
+            start = text.find(fence, start + 1)
+            continue
+        close = text.find(fence, newline + 1)
+        if close < 0:
+            break  # nothing closes this body, so no later fence's either
+        blocks.append(text[newline + 1 : close])
+        start = text.find(fence, close + 3)
+    return blocks
+
+
 def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwargs):
     """
     1.0 when the last fenced code block of a completion's answer prints the expected output for every one of the row's
@@ -100,7 +125,7 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
     from contextlib import contextmanager
     from decimal import Decimal
 
-    version = "2/code-tests"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    version = "3/code-tests"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
     test_timeout_s = 6.0 if _test_timeout_s is None else float(_test_timeout_s)
     sample_budget_s = 12.0
     memory_bytes = 1 << 30
@@ -115,7 +140,7 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
     started = b"\x06"
     require_isolation_env = "SIDE_CODE_REQUIRE_ISOLATION"
     parallel_env = "SIDE_CODE_PARALLEL"
-    fence = re.compile(r"```(?:python|py|Python)?\s*\n(.*?)```", re.DOTALL)
+    cleanup_s = 5.0
     plain_decimal = re.compile(r"-?[0-9]+(?:\.[0-9]+)?\Z")
 
     # Runs in the child before the program: the source from its pipe, limits, the OOM score, then (as root) the drop to
@@ -228,23 +253,93 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
         "    if q>=0:ipc.append('mq');rt.mq_unlink(b'/code_tests_probe')\n"
         "print(json.dumps(dict(up=up,routed=routed,writable=writable[:20],ipc=ipc)))\n"
     )
-    # Run by root when its own removal of a work directory fails (a program made a directory root may not enter
-    # without CAP_DAC_OVERRIDE): as the slot's uid, whose processes are all dead by then, empty the directory.
-    cleaner = (
-        "import os,shutil,sys\n"
-        "def fix(func,path,_):\n"
+    # Removes a work directory's tree without recursion and without paths (every step relative to an open directory, one
+    # open at a time, the pending subdirectory names of each level on a stack), so a deep or wide tree a program left
+    # can neither overflow the stack nor outgrow PATH_MAX. own: the files are this process's user's (a program may have
+    # taken their permissions away: they are given back). True once the tree is gone (keep_top: emptied); False at the
+    # deadline (time.monotonic()) or when something cannot be removed. Never raises. Run in this process, and as the
+    # cleaner: as the slot's uid, whose processes are all dead by then, when root may not enter what a program made
+    # (root here has no CAP_DAC_OVERRIDE).
+    remover = (
+        "import os,stat,time\n"
+        "def remove_tree(path,own,deadline,keep_top=False):\n"
+        "    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC\n"
+        "    def opened(name,parent):\n"
+        "        try:\n"
+        "            return os.open(name,flags,dir_fd=parent)\n"
+        "        except PermissionError:\n"
+        "            if not own:raise\n"
+        "            os.chmod(name,0o700,dir_fd=parent)\n"
+        "            return os.open(name,flags,dir_fd=parent)\n"
+        "    def retried(call,fd):\n"
+        "        try:\n"
+        "            return call()\n"
+        "        except PermissionError:\n"
+        "            if not own:raise\n"
+        "            os.chmod(fd,0o700)\n"
+        "            return call()\n"
         "    try:\n"
-        "        os.chmod(os.path.dirname(path),0o700);os.chmod(path,0o700)\n"
-        "    except OSError:pass\n"
-        "    try:func(path)\n"
-        "    except OSError:pass\n"
-        "top=sys.argv[1]\n"
-        "for name in os.listdir(top):\n"
-        "    path=os.path.join(top,name)\n"
-        "    if os.path.isdir(path) and not os.path.islink(path):\n"
-        "        shutil.rmtree(path,**({'onexc':fix} if sys.version_info>=(3,12) else {'onerror':fix}))\n"
-        "    else:os.unlink(path)\n"
+        "        fd=opened(path,None)\n"
+        "    except FileNotFoundError:\n"
+        "        return True\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "    stack=[[None,None]]\n"
+        "    try:\n"
+        "        while True:\n"
+        "            if time.monotonic()>deadline:return False\n"
+        "            level=stack[-1]\n"
+        "            if level[1] is None:\n"
+        "                names=retried(lambda:os.listdir(fd),fd)\n"
+        "                subdirs=[]\n"
+        "                for count,name in enumerate(names):\n"
+        "                    if count%1024==1023 and time.monotonic()>deadline:return False\n"
+        "                    try:\n"
+        "                        info=os.stat(name,dir_fd=fd,follow_symlinks=False)\n"
+        "                    except FileNotFoundError:\n"
+        "                        continue\n"
+        "                    if stat.S_ISDIR(info.st_mode):subdirs.append(name)\n"
+        "                    else:retried(lambda:os.unlink(name,dir_fd=fd),fd)\n"
+        "                level[1]=subdirs\n"
+        "            if level[1]:\n"
+        "                name=level[1].pop()\n"
+        "                try:\n"
+        "                    retried(lambda:os.rmdir(name,dir_fd=fd),fd)\n"
+        "                    continue\n"
+        "                except FileNotFoundError:\n"
+        "                    continue\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "                child=opened(name,fd)\n"
+        "                os.close(fd)\n"
+        "                fd=child\n"
+        "                stack.append([name,None])\n"
+        "                continue\n"
+        "            if len(stack)==1:break\n"
+        "            parent=os.open('..',flags,dir_fd=fd)\n"
+        "            os.close(fd)\n"
+        "            fd=parent\n"
+        "            name=stack.pop()[0]\n"
+        "            retried(lambda:os.rmdir(name,dir_fd=fd),fd)\n"
+        "    except (OSError,ValueError):\n"
+        "        return False\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "    if keep_top:return True\n"
+        "    try:\n"
+        "        os.rmdir(path)\n"
+        "    except FileNotFoundError:\n"
+        "        pass\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "    return True\n"
     )
+    cleaner = (
+        remover + "import sys\nsys.exit(0 if remove_tree(sys.argv[1],True,time.monotonic()+float(sys.argv[2]),True) else 1)\n"
+    )
+    remover_names = {}
+    exec(remover, remover_names)  # our own constant source above: the same code runs here and in the cleaner
+    remove_tree = remover_names["remove_tree"]
 
     def final_answer(text):
         _, close, after = text.rpartition("</think>")
@@ -258,8 +353,32 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
             completion = completion.get("content", "")
         return str(completion)
 
+    def fenced_blocks(text):
+        """The bodies re.findall(r"```(?:python|py|Python)?\\s*\\n(.*?)```", text, re.DOTALL) gives, in one pass: an opening
+        fence, its tag, whitespace holding a newline, then the text up to the next fence. Linear, where the regex is
+        quadratic on an unclosed fence before a long whitespace run."""
+        fence, tags = "`" * 3, ("python", "py", "Python", "")
+        blocks = []
+        start = text.find(fence)
+        while start >= 0:
+            after = start + 3
+            tag = next(t for t in tags if text.startswith(t, after))
+            end = after + len(tag)
+            while end < len(text) and text[end].isspace():
+                end += 1
+            newline = text.rfind("\n", after + len(tag), end)
+            if newline < 0:
+                start = text.find(fence, start + 1)
+                continue
+            close = text.find(fence, newline + 1)
+            if close < 0:
+                break  # nothing closes this body, so no later fence's either
+            blocks.append(text[newline + 1 : close])
+            start = text.find(fence, close + 3)
+        return blocks
+
     def extract_code(text):
-        blocks = fence.findall(final_answer(text))
+        blocks = fenced_blocks(final_answer(text))
         code = blocks[-1].strip() if blocks else None
         if code and len(code.encode("utf-8", "surrogatepass")) > max_code_bytes:
             return None
@@ -365,25 +484,34 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
         raise RuntimeError(f"all {uid_pool} program slots are in use")
 
     def remove_workdir(path, uid):
-        def fix(func, failed, _):
-            if uid < 0:  # our own files: a program may have taken its permissions away
+        """True once a program's work dir is gone. A tree that cannot be removed within cleanup_s (a program made it too
+        deep, too wide or closed to us) is moved into the state dir's trash, where no program can reach it, so the slot
+        is reused: False, the run's doing. RuntimeError only when it can be neither removed nor moved."""
+        deadline = time.monotonic() + cleanup_s
+        if remove_tree(path, uid < 0, deadline):
+            return True
+        if uid >= 0 and os.path.lexists(path):
+            remaining = deadline - time.monotonic()
+            emptied = False
+            if remaining > 0:
                 try:
-                    os.chmod(os.path.dirname(failed), 0o700)
-                    os.chmod(failed, 0o700)
-                    func(failed)
-                except OSError:
+                    emptied = subprocess.run(
+                        [sys.executable, "-I", "-S", "-c", cleaner, path, f"{remaining:.3f}"],
+                        user=uid, group=uid, extra_groups=[], env={}, cwd="/", timeout=remaining + 1.0,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    ).returncode == 0  # fmt: skip
+                except (subprocess.TimeoutExpired, OSError):
                     pass
-
-        shutil.rmtree(path, **({"onexc": fix} if sys.version_info >= (3, 12) else {"onerror": fix}))
-        if os.path.lexists(path) and uid >= 0:
-            subprocess.run(
-                [sys.executable, "-I", "-S", "-c", cleaner, path],
-                user=uid, group=uid, extra_groups=[], env={}, cwd="/", timeout=120,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )  # fmt: skip
-            shutil.rmtree(path, ignore_errors=True)
-        if os.path.lexists(path):
-            raise RuntimeError(f"a program's work dir could not be removed: {path}")
+            if emptied and remove_tree(path, False, time.monotonic() + 1.0):
+                return True
+        if not os.path.lexists(path):
+            return True
+        try:
+            trash = private_dir(os.path.join(state()[0], "trash"), 0o700)
+            os.rename(path, os.path.join(trash, secrets.token_hex(16)))
+        except (OSError, RuntimeError) as e:
+            raise RuntimeError(f"a program's work dir could not be removed or moved: {path}: {e}") from e
+        return False
 
     def sandbox():
         """(command prefix, drop to a uid of its own, in namespaces): the first candidate, strongest first, under which
@@ -423,7 +551,8 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
 
     def run_program(code, stdin_bytes, stdout_cap, wall_s, cpu_s, choice, uid):
         """(finished within the limits, exit status, stdout bytes) of one run in a fresh work dir, removed afterwards
-        with every process of the slot's uid. RuntimeError when it cannot start or be cleaned up."""
+        with every process of the slot's uid; a run whose work dir could only be moved to the trash is over its limits.
+        RuntimeError when it cannot start or its work dir can be neither removed nor moved."""
         prefix, drop, in_namespaces = choice
         # RLIMIT_NPROC counts per user: only bounded where the child's user is its own (a fresh namespace, or a slot).
         nproc = child_processes if (in_namespaces or drop) else 0
@@ -437,11 +566,13 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
             read_end, write_end = os.pipe()  # not inheritable: no other program's process holds the code pipe open
             limits = [memory_bytes, max(1, math.ceil(cpu_s)), file_size_bytes, nproc, open_files, uid if drop else -1]
             argv = [*prefix, sys.executable, "-I", "-X", "utf8", "-c", bootstrap, *map(str, limits), str(read_end)]
-            return run_once(argv, workdir, stdin_bytes, code, read_end, write_end, stdout_cap, wall_s)
+            within, status, out = run_once(argv, workdir, stdin_bytes, code, read_end, write_end, stdout_cap, wall_s)
         finally:
             if drop:
                 kill_uid(uid)
-            remove_workdir(workdir, uid if drop else -1)
+            removed = remove_workdir(workdir, uid if drop else -1)
+        # A work dir the program left beyond removal: that run is over its limits.
+        return within and removed, status, out
 
     def run_once(argv, workdir, stdin_bytes, code, read_end, write_end, stdout_cap, wall_s):
         """(finished within the limits, exit status, stdout after the ack). Owns both ends of the code pipe."""
