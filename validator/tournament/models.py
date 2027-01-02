@@ -905,7 +905,7 @@ class CascadeStartModel(BaseModel):
 
 
 class CascadeStageEntrant(BaseModel):
-    """One player of a Cascade round: its mean score on every question of the round (top-ups included), its rank by it."""
+    """One player of a Cascade round: its round score (round 1: the mean over its 750 questions), its rank by it."""
 
     hotkey: str
     score: float | None = None

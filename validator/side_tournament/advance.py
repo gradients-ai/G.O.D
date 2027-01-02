@@ -1,13 +1,18 @@
 """Round advancement and the final gate of the Cascade tournament. Pure functions, no I/O.
 
-Scores are accuracies (higher is better), one per-question vector per miner over the same question ids in the same order.
-validator.tournament.thresholds.compare_paired_losses is loss based: its gap is boss_loss - challenger_loss, positive when
-the challenger is better. Passing the negated accuracies as the losses makes that gap challenger_acc - boss_acc, so a
-positive gap and a positive bootstrap lower bound mean the "challenger" is more accurate. The rule is a 99% one-sided bound
-with no dead zone and no point floor; a round's cut runs it at a per-look level (look_confidence).
+A round's cut and ranking (decided 2027-01-02: "just make it top 9 with the score") are by the round's score alone: the
+top ROUND_KEEP[round] advance, no paired test and no extra questions. Ties: the higher test mean (round 1: the IF test's
+part of its 750 questions; later rounds and the final: the stage's own test split), then a draw seeded by the week's seed
+(tie_draw: the stage pool's seed, secret until the tournament is completed, then published).
+
+The boss handling keeps the paired test. Scores are accuracies (higher is better), one per-question vector per model
+over the same question ids in the same order. validator.tournament.thresholds.compare_paired_losses is loss based: its
+gap is boss_loss - challenger_loss, positive when the challenger is better. Passing the negated accuracies as the losses
+makes that gap challenger_acc - boss_acc, so a positive gap and a positive bootstrap lower bound mean the "challenger" is
+more accurate. The rule is a 99% one-sided bound with no dead zone and no point floor.
 """
 
-from typing import Literal
+import hashlib
 
 from pydantic import BaseModel
 
@@ -27,56 +32,58 @@ ACCURACY_RULE = PairedTestRule(
     unit="pass_rate",
 )
 # The field kept after each cascade round (decisions of 2027-01-02, stages.StageSpec.keep_after): 9 after round 1 (IF; the
-# driver reviews them before round 2 and replaces a caught one by the next by mean), 3 after round 2 (maths: the three who
-# play the code round). No boss plays a round. The final (code) has no cut: the best of its three by mean is the challenger.
+# driver reviews them before round 2 and replaces a caught one by the next in the ranking), 3 after round 2 (maths: the
+# three who play the code round). No boss plays a round. The final (code) has no cut: the first of its three is the
+# challenger.
 ROUND_KEEP: dict[int, int] = {item.round_number: item.keep_after for item in stages.CASCADE if item.keep_after is not None}
-# The chance of a wrong cut, over every look of one round (looks: see look_confidence).
-CUT_FAMILY_ERROR = 1.0 - ACCURACY_RULE.confidence
-
-CutStatus = Literal["no_test", "decided", "undecided", "by_mean"]
-
-
-def look_confidence(max_looks: int, family_error: float = CUT_FAMILY_ERROR) -> float:
-    """The one-sided confidence of each look at a cut when the round may be looked at up to max_looks times.
-
-    An undecided cut adds questions and tests again on all of them, so one round can be tested several times; stopping at
-    the first look that separates would make a wrong cut more likely than family_error. Bonferroni: each look runs at
-    1 - family_error / max_looks, so the chance that any look separates two equal miners stays at most family_error
-    (about 1% overall). max_looks is fixed per round before its first look (extensions.max_looks), never by how many looks
-    were actually needed, so the level does not move between looks."""
-    if max_looks < 1:
-        raise ValueError(f"max_looks must be at least 1, got {max_looks}")
-    if not 0.0 < family_error < 1.0:
-        raise ValueError(f"family_error must be in (0, 1), got {family_error}")
-    return 1.0 - family_error / max_looks
+# Scores are compared at this many decimals, so two equal scores reached by different sums tie.
+SCORE_DECIMALS = 12
 
 
 class MinerAdvance(BaseModel):
     hotkey: str
-    mean: float
-    rank: int  # 1 = best mean
+    mean: float  # the round score
+    test_mean: float  # the tie-break: the mean on the round's own test split
+    rank: int  # 1 = best
     advanced: bool
 
 
 class CutResult(BaseModel):
-    """One look at a round's cut. status:
-    no_test    the field is already at most keep: everyone advances, nothing is tested;
-    decided    the paired test separates the last kept miner from the first dropped one: the top keep advance;
-    undecided  it does not, and more questions may still be added: nobody advances yet (advanced is empty);
-    by_mean    it does not and no question is left to add: the top keep by mean advance anyway."""
+    """A round's cut: the top keep by score (rank), everyone when the field is at most keep."""
 
-    miners: list[MinerAdvance]  # best mean first
+    miners: list[MinerAdvance]  # best first
     advanced: list[str]
     keep: int
-    status: CutStatus
-    confidence: float | None  # the per-look confidence used; None when nothing was tested
-    lower_bound: float | None  # one-sided lower bound of mean(last kept - first dropped); None when nothing was tested
-    n_questions: int
-    runner_up: str | None  # with keep == 1: the 2nd by mean (None in a field of one)
+    n_questions: int  # the questions each score is over (round 1: 750)
+    runner_up: str | None  # with keep == 1: the 2nd (None in a field of one)
 
-    @property
-    def decided(self) -> bool:
-        return self.status != "undecided"
+
+def tie_draw(seed: str, hotkey: str) -> str:
+    """A model's place in the seeded draw that breaks a tie left by the score and the test mean (lower first)."""
+    return hashlib.sha256(f"{seed}:tie:{hotkey}".encode()).hexdigest()
+
+
+def rank(scores: dict[str, float], test_means: dict[str, float], seed: str) -> list[str]:
+    """Hotkeys best first: by score, then by test mean (both higher first, compared at SCORE_DECIMALS), then tie_draw."""
+    return sorted(
+        scores,
+        key=lambda h: (-round(scores[h], SCORE_DECIMALS), -round(test_means.get(h, 0.0), SCORE_DECIMALS), tie_draw(seed, h)),
+    )
+
+
+def cut_round(scores: dict[str, float], test_means: dict[str, float], keep: int, seed: str, n_questions: int = 0) -> CutResult:
+    """The cut to the top keep by rank. A field of at most keep all advance. Raises ValueError for keep < 1 or no miner."""
+    if keep < 1:
+        raise ValueError(f"keep must be at least 1, got {keep}")
+    if not scores:
+        raise ValueError("No miners to rank")
+    ranked = rank(scores, test_means, seed)
+    miners = [
+        MinerAdvance(hotkey=h, mean=scores[h], test_mean=test_means.get(h, 0.0), rank=i, advanced=i <= keep)
+        for i, h in enumerate(ranked, start=1)
+    ]
+    runner_up = ranked[1] if keep == 1 and len(ranked) > 1 else None
+    return CutResult(miners=miners, advanced=ranked[:keep], keep=keep, n_questions=n_questions, runner_up=runner_up)
 
 
 def accuracy_gap_lower_bound(
@@ -86,54 +93,6 @@ def accuracy_gap_lower_bound(
     rule = ACCURACY_RULE.model_copy(update={"confidence": confidence})
     result = compare_paired_losses(boss_losses=[-x for x in worse_vec], challenger_losses=[-x for x in better_vec], rule=rule)
     return result.mean_gap_lower_bound
-
-
-def _mean(vec: list[float]) -> float:
-    return sum(vec) / len(vec) if vec else 0.0
-
-
-def cut_round(vectors: dict[str, list[float]], keep: int, confidence: float, last_look: bool) -> CutResult:
-    """One look at the cut to the top keep by mean accuracy (ties by hotkey).
-
-    The cut is decided when the paired one-sided lower bound (at confidence) of mean(last kept - first dropped) is above 0.
-    When it is not and last_look is False the result is undecided and nobody advances: the caller adds questions and looks
-    again. On the last look the top keep by mean advance even without separation. A field of at most keep all advance
-    with no test (a round 3 field of one wins)."""
-    if keep < 1:
-        raise ValueError(f"keep must be at least 1, got {keep}")
-    if not vectors:
-        raise ValueError("No miners to rank")
-    sizes = {len(v) for v in vectors.values()}
-    if len(sizes) != 1:
-        raise ValueError(f"Per-question vectors must have equal length, got {sorted(sizes)}")
-    n_questions = next(iter(sizes))
-    ranked = sorted(vectors, key=lambda h: (-_mean(vectors[h]), h))
-    runner_up = ranked[1] if keep == 1 and len(ranked) > 1 else None
-
-    def result(n_advanced: int, status: CutStatus, lower_bound: float | None, tested: bool) -> CutResult:
-        miners = [
-            MinerAdvance(hotkey=h, mean=_mean(vectors[h]), rank=rank, advanced=rank <= n_advanced)
-            for rank, h in enumerate(ranked, start=1)
-        ]
-        return CutResult(
-            miners=miners,
-            advanced=ranked[:n_advanced],
-            keep=keep,
-            status=status,
-            confidence=confidence if tested else None,
-            lower_bound=lower_bound,
-            n_questions=n_questions,
-            runner_up=runner_up,
-        )
-
-    if len(ranked) <= keep:
-        return result(len(ranked), "no_test", None, tested=False)
-    lower_bound = accuracy_gap_lower_bound(vectors[ranked[keep - 1]], vectors[ranked[keep]], confidence)
-    if lower_bound > 0:
-        return result(keep, "decided", lower_bound, tested=True)
-    if last_look:
-        return result(keep, "by_mean", lower_bound, tested=True)
-    return result(0, "undecided", lower_bound, tested=True)
 
 
 class FinalVerdict(BaseModel):

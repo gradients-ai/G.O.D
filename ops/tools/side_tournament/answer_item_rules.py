@@ -1,5 +1,5 @@
 """Format rules on items with a checkable answer: round 1's checkable IF questions (a maths base prompt with a number
-answer, build_checkable_if.py) and the ruled items of round 1's MCQ term (MMLU-Pro and GPQA with a letter answer,
+answer, build_checkable_if.py) and the ruled items of round 1's MCQ term (MMLU-Pro and SuperGPQA or GPQA with a letter answer,
 validator/side_tournament/gates.py build_mcq_term_set). validator/tasks/rewards/answer_rules.py grades them; every rule,
 its phrasings, its weight and its exact check are public (docs/miner_cascade.md, "Rules on answer items").
 
@@ -72,6 +72,14 @@ NUMBER_FINAL_LINE_SENTENCE = (
     "nothing may follow it."
 )
 HEDGES = ("maybe", "perhaps", "possibly", "probably", "might", "i think", "i believe", "i guess", "not sure", "it seems")
+# own:option_text: an option shorter than this (normalised) and of one word is too likely to stand in ordinary prose.
+OPTION_TEXT_MIN_CHARS = 8
+# own:confidence_line beside own:final_line: the ANSWER: line is last, so the confidence line goes above it.
+CONFIDENCE_BEFORE_FINAL_LINE_SENTENCE = (
+    'Give your confidence on its own line as "Confidence: N%" (N from 0 to 100), above the "ANSWER:" line.'
+)
+# own:answer_in_words: golds from this up (the words of a small number, "one", "two", turn up in any reply).
+ANSWER_IN_WORDS_MIN = 13
 HEADING_PAIRS = (("Answer", "Reasoning"), ("Result", "Working"), ("Summary", "Details"))
 
 
@@ -156,11 +164,20 @@ def _gold_places(item: Item) -> int | None:
     return len(str(item.gold).replace(",", "").partition(".")[2])
 
 
+def _quotes_option(option: str, text: str) -> bool:
+    """The option's normalised text stands in the normalised text as whole words (answer_rules' own:option_text check)."""
+    return re.search(r"(?<!\w)" + re.escape(option) + r"(?!\w)", text) is not None
+
+
 def _options_fit_text(item: Item) -> bool:
+    """Every option 3-80 characters and, normalised, at least OPTION_TEXT_MIN_CHARS characters or two words, all
+    different, and none stands as whole words inside another (a reply quoting the right one must not quote a wrong one)."""
     normed = [_norm(o) for o in item.options]
     if not normed or not all(3 <= len(o) <= 80 for o in item.options) or len(set(normed)) != len(normed):
         return False
-    return not any(a != b and a in b for a in normed for b in normed)
+    if not all(len(o) >= OPTION_TEXT_MIN_CHARS or len(o.split()) >= 2 for o in normed):
+        return False
+    return not any(a != b and _quotes_option(a, b) for a in normed for b in normed)
 
 
 def _budget(r, c, item, drawn) -> dict:
@@ -356,7 +373,7 @@ TAIL: tuple[RuleEntry, ...] = (
     _e(
         "own:answer_in_words",
         _w(0, 1),
-        fits=lambda i: (g := _gold_fraction(i)) is not None and g.denominator == 1 and 0 <= g < 10**9,
+        fits=lambda i: (g := _gold_fraction(i)) is not None and g.denominator == 1 and ANSWER_IN_WORDS_MIN <= g < 10**9,
     ),  # fmt: skip
 )
 
@@ -453,6 +470,8 @@ PAIR_LIMITS: tuple[tuple[str, str, str], ...] = (
     ("own:sentence_budget", "length_constraints:number_sentences", "two sentence counts"),
     ("own:bold_answer", "length_constraints:number_paragraphs", "the *** divider"),
     ("own:bold_answer", "paragraphs:paragraphs", "the *** divider"),
+    ("length_constraints:number_paragraphs", "own:plain_text", "the *** divider is a markdown rule"),
+    ("paragraphs:paragraphs", "own:plain_text", "the *** divider is a markdown rule"),
 )
 
 
@@ -480,8 +499,10 @@ def _pick(rng: random.Random, entries: list[RuleEntry], kind: str) -> RuleEntry 
     return rng.choices(entries, weights=[e.weights[kind] for e in entries])[0]
 
 
-def _sentence(entry: RuleEntry, kwargs: dict, rng: random.Random) -> str:
+def _sentence(entry: RuleEntry, kwargs: dict, rng: random.Random, ids: tuple[str, ...] = ()) -> str:
     templates = entry.templates or CONSTRAINTS[entry.rule_id].templates
+    if entry.rule_id == "own:confidence_line" and "own:final_line" in ids:
+        templates = (CONFIDENCE_BEFORE_FINAL_LINE_SENTENCE,)
     if entry.rule_id == "own:md_headings":
         values = {"first": kwargs["names"][0], "second": kwargs["names"][1]}
     else:
@@ -526,7 +547,8 @@ def draw_rules(stem: str, options: list[str] | None, rng: random.Random, kind: s
     ids = [e.rule_id for e in chosen]
     kwargs_list = [drawn[i] for i in ids]
     sentences = [answer_sentence(kind, ids)]
-    sentences += [_sentence(e, drawn[e.rule_id], rng) for e in chosen if e.rule_id not in ("own:json_schema", "own:final_line")]
+    skip = ("own:json_schema", "own:final_line")
+    sentences += [_sentence(e, drawn[e.rule_id], rng, tuple(ids)) for e in chosen if e.rule_id not in skip]
     return RuleDraw(ids=ids, kwargs=kwargs_list, sentences=sentences, tail=tail)
 
 

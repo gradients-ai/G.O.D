@@ -1,7 +1,8 @@
 """The Cascade block of the tournament details endpoint: each round's entrants, scores and outcome, the final's crown and the
 prize, read from the side tournament tables. The page that shows it computes nothing, so every number it needs is here.
 
-Served: hotkeys, round scores (the test mean plus the score terms) and ranks, advancement, entry rejection (a flag, never
+Served: hotkeys, round scores (the test mean plus the score terms: round 1 the mean over its 750 questions) and ranks (the
+cut's: advance.rank), advancement, entry rejection (a flag, never
 its reason), round outcomes, the
 crown's per-benchmark outcome and lead over the boss, the verdict and the paid places. Never served: answers urls or object
 keys, pool ids, per-question or per-item scores, copy check, code review, gate detail or the candidates tried.
@@ -61,11 +62,14 @@ def _json(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _entrants(hotkeys: list[str], scores: dict[str, float], advanced: set[str], rejected: set[str]) -> list[CascadeStageEntrant]:
-    """Scored entrants best first (rank 1 the best mean; ties by hotkey), then the unscored by hotkey. The boss plays no
-    round, so it is never listed."""
+def _entrants(
+    hotkeys: list[str], scores: dict[str, float], advanced: set[str], rejected: set[str], ranking: list[str] | None = None
+) -> list[CascadeStageEntrant]:
+    """Scored entrants best first (rank 1 the best score; ties as the cut breaks them, ranking: advance.rank), then the
+    unscored by hotkey. The boss plays no round, so it is never listed."""
     seen = [h for h in dict.fromkeys(hotkeys) if h != BOSS_HOTKEY]
-    scored = sorted((h for h in seen if h in scores), key=lambda h: (-scores[h], h))
+    order = {h: i for i, h in enumerate(ranking or [])}
+    scored = sorted((h for h in seen if h in scores), key=lambda h: (-scores[h], order.get(h, len(order)), h))
     unscored = sorted(h for h in seen if h not in scores)
 
     def entrant(h: str, **ranked) -> CascadeStageEntrant:
@@ -82,6 +86,7 @@ def _stage(
     n_questions: int | None,
     rejected: set[str],
     verdict: dict | None,
+    ranking: list[str] | None = None,
 ) -> CascadeStage:
     advanced = set((result or {}).get("advanced_hotkeys") or [])
     published_at = (result or {}).get("published_at")
@@ -98,7 +103,7 @@ def _stage(
         published_at=published_at,
         n_questions=n_questions,
         start_model=start,
-        entrants=_entrants(players + list(scores), scores, advanced, rejected),
+        entrants=_entrants(players + list(scores), scores, advanced, rejected, ranking),
         winner_hotkey=(result or {}).get("winner_hotkey"),
         carried_forward=bool((result or {}).get("carried_forward")),
         gates_passed=(result or {}).get("gates_passed"),
@@ -214,12 +219,20 @@ async def cascade_details(tournament: TournamentData, psql_db: PSQLDB) -> Cascad
     for row in score_rows:
         if row["n"]:
             scores.setdefault(int(row["round_number"]), {})[row["hotkey"]] = float(row["total"]) / int(row["n"])
-    from validator.side_tournament import round_terms  # imports the gates
+    from validator.side_tournament import advance
+    from validator.side_tournament import round_cut  # imports the gates
+    from validator.side_tournament import round_terms
 
+    rankings: dict[int, list[str]] = {}
     for round_number, by_hotkey in scores.items():  # a round's score is its test mean plus the model's term total
         totals = await round_terms.term_totals(tid, round_number, psql_db)
+        test_means = dict(by_hotkey)
         for hotkey in by_hotkey:
             by_hotkey[hotkey] += totals.get(hotkey, 0.0)
+        seed = await round_cut.tie_seed(tid, stages.stage_of_round(round_number), psql_db)
+        rankings[round_number] = advance.rank(by_hotkey, test_means, seed)
+    # round 1's questions: its IF test split and its pooled MCQ items
+    counts = {n: count + round_cut.pooled_items(n) for n, count in counts.items()}
     rejected = {s["hotkey"] for s in submissions if s.get("rejected_at") is not None or s.get("rejected_reason")}
 
     out_stages: list[CascadeStage] = []
@@ -229,7 +242,7 @@ async def cascade_details(tournament: TournamentData, psql_db: PSQLDB) -> Cascad
         round_players = list(players)
         if item.is_final:
             round_players += [c["hotkey"] for c in candidates]
-        stage = _stage(item, results.get(n), round_players, scores.get(n, {}), counts.get(n), rejected, verdict)
+        stage = _stage(item, results.get(n), round_players, scores.get(n, {}), counts.get(n), rejected, verdict, rankings.get(n))
         out_stages.append(stage)
         result = results.get(n)
         # the next round's players: this round's advancers once it is published

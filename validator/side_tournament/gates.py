@@ -25,22 +25,26 @@ then failed closed.
 Held-out sets ("heldout:<stage>", WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test set",
 "also not in R1"): the set is the stage's pool split for this round (stages.gate_split_name: gate_r2 in round 2,
 gate_final in the final), drawn with the pool and, like every pool question, never in a train file, a round's test set or
-a top-up. Its records are cut from the stage's pinned question set exactly as that stage's round task's test records are
-(HELDOUT_RECORDS: driver.load_extension_records), graded by the stage's own reward function (StageSpec.reward_function)
+the spare. Its records are cut from the stage's pinned question set exactly as that stage's round task's test records are
+(HELDOUT_RECORDS: driver.load_stage_records), graded by the stage's own reward function (StageSpec.reward_function)
 and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only read an
 earlier stage.
 
-Round 1's MCQ term (MCQ_TERM, build_mcq_term_set, decided 2027-01-02): MCQ_TERM_MMLU_PRO items of MMLU-Pro's pinned test
-split (none of them in the crown's fixed mmlu_pro set) and MCQ_TERM_GPQA items of GPQA extended (gpqa.load_items, the
-pinned local file), drawn each tournament; half of each source is ruled (1 or 2 format rules from answer_item_rules,
-graded by answer_rules_reward: letter right and every rule held 1, letter right only TERM_ANSWER_ONLY, else 0), half
-plain (the MMLU-Pro prompt, letter right 1). GPQA's options are shuffled per item and week. The draw seed is
+Round 1's MCQ items (MCQ_TERM, build_mcq_term_set, decided 2027-01-02): MCQ_TERM_MMLU_PRO items of MMLU-Pro's pinned
+test split (none of them in the crown's fixed mmlu_pro set) and MCQ_TERM_HARD items of the harder source
+MCQ_TERM_HARD_SOURCE (supergpqa: SuperGPQA's hard items, supergpqa.draw_items, the pinned local file; or gpqa: GPQA
+extended, gpqa.load_items), drawn each tournament; a harder-source item whose question text is an MMLU-Pro question's is
+never drawn. Half of each source is ruled (1 or 2 format rules from answer_item_rules, graded by answer_rules_reward:
+letter right and every rule held 1, letter right only TERM_ANSWER_ONLY, else 0), half plain (the MMLU-Pro prompt and
+grader, letter right 1). GPQA's options are shuffled per item and week (its file stores the correct one first);
+SuperGPQA and MMLU-Pro keep their own order. The items count in round 1's score one question each beside the IF test's
+(score_terms.R1_TERMS, a pooled term). The draw seed is
 term_draw_seed of the IF stage's pool seed (made after the last reveal, secret until the tournament is completed, then
 published with the pool seeds), so nobody knows the items, which are ruled, their rules or the option order before the
 round, and anyone can recompute them afterwards. Its row records the seed, the set hash (the drawn ids' shard plan, whose
 ids are stored in side_eval_sets), the crown set's hash it excludes, records_hash (the items, rules and option order) and
 cells (mean and n of each source x plain/ruled cell). Like a held-out set it is the tournament's own (tournament_own_set):
-no vector is reused from another tournament. A GPQA file that cannot be loaded holds the term (retried, then parked),
+no vector is reused from another tournament. A source file that cannot be loaded holds the term (retried, then parked),
 never a 0. The MMLU-Pro-only term (MMLU_PRO_TERM, build_mmlu_pro_term_set: MMLU_PRO_QUESTIONS items) is kept so it can
 be swapped back into score_terms.R1_TERMS.
 
@@ -134,6 +138,7 @@ from ops.tools.benchmarks import ifeval
 from ops.tools.benchmarks import lcb
 from ops.tools.benchmarks import maths
 from ops.tools.benchmarks import mmlu_pro
+from ops.tools.benchmarks import supergpqa
 from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import benchmark_seed
@@ -209,7 +214,8 @@ GATE_LOADERS: dict[str, ItemLoader] = {
     "beyond_aime": maths.load_beyond_aime_items,
     "mmlu_pro": mmlu_pro.load_items,
     "ifbench": ifbench.load_items,
-    "gpqa": gpqa.load_items,  # the MCQ term's GPQA source only (no gate of its own)
+    "gpqa": gpqa.load_items,  # an MCQ source only (no gate of its own)
+    "supergpqa": supergpqa.load_items,  # an MCQ source only (no gate of its own); every item, the draw keeps the hard ones
 }
 GATE_SIZES = {
     "ifeval": bcst.IFEVAL_PROMPTS,
@@ -360,8 +366,19 @@ def build_mmlu_pro_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | No
     )  # fmt: skip
 
 
-MCQ_SOURCES = ("mmlu_pro", "gpqa")
-MCQ_CELLS = tuple(f"{source}:{kind}" for source in MCQ_SOURCES for kind in ("plain", "ruled"))
+MCQ_KINDS = ("plain", "ruled")
+
+
+def mcq_sources(hard_source: str | None = None) -> tuple[str, str]:
+    """The MCQ items' two sources: MMLU-Pro and the harder one (bcst.MCQ_TERM_HARD_SOURCE unless given)."""
+    hard = bcst.MCQ_TERM_HARD_SOURCE if hard_source is None else hard_source
+    if hard not in bcst.MCQ_TERM_HARD_SOURCES:
+        raise GateSetError(f"{MCQ_TERM}: unknown harder source {hard!r} (one of {bcst.MCQ_TERM_HARD_SOURCES})")
+    return ("mmlu_pro", hard)
+
+
+def mcq_cell_names(hard_source: str | None = None) -> tuple[str, ...]:
+    return tuple(f"{source}:{kind}" for source in mcq_sources(hard_source) for kind in MCQ_KINDS)
 
 
 def _mmlu_pro_outside_crown(pool: list[BenchmarkItem], what: str, size: int) -> tuple[list[BenchmarkItem], str]:
@@ -386,9 +403,9 @@ def mcq_records_hash(entries: list[dict]) -> str:
 
 def _mcq_item(item: BenchmarkItem, source: str, ruled: bool, base: int) -> tuple[dict, dict, bool]:
     """(record, records_hash entry, tail) of one MCQ term item. GPQA's options in a seeded order of (base, item id) (the
-    gold letter follows the correct option); MMLU-Pro keeps its order. A plain item is asked exactly as the benchmark asks
-    (mmlu_pro.format_prompt, graded as mmlu_pro_reward grades it). A ruled item's rules are drawn from its question and
-    options (never its gold) with the rng (base, "rules", item id); its prompt is the same question and options block
+    gold letter follows the correct option); MMLU-Pro and SuperGPQA keep their order. A plain item is asked exactly as the
+    benchmark asks (mmlu_pro.format_prompt, graded as mmlu_pro_reward grades it). A ruled item's rules are drawn from its
+    question and options (never its gold) with the rng (base, "rules", item id); its prompt is the same question and options block
     followed by the rule sentences (which say how to state the answer) in place of the benchmark's closing sentence."""
     data = item.data
     options = [str(o) for o in data["options"]]
@@ -418,24 +435,38 @@ def _mcq_item(item: BenchmarkItem, source: str, ruled: bool, base: int) -> tuple
     return record, entry, tail
 
 
-def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = None) -> GateSet:
-    """Round 1's MCQ term set from base = term_draw_seed(stage_seed), each step with its own benchmark_seed(base, name):
-    MCQ_TERM_MMLU_PRO MMLU-Pro items outside the crown's mmlu_pro set and MCQ_TERM_GPQA GPQA items (select_items), half of
-    each source ruled (a seeded sample), the rules and GPQA's option order seeded per item (_mcq_item); the items in a
-    seeded order. Raises GateSetError when a pool repeats ids or is too small; a GPQA file that cannot be loaded raises
-    gpqa.GpqaUnavailableError (the term is held, never 0)."""
+def _hard_pool(source: str, items: list[BenchmarkItem], mmlu_pro_pool: list[BenchmarkItem]) -> list[BenchmarkItem]:
+    """The harder source's drawable items: SuperGPQA's hard ones (supergpqa.draw_items), GPQA's all; without any whose
+    question text (supergpqa.question_key) is an MMLU-Pro question's (the crown's set and the week's draw among them)."""
+    avoid = {supergpqa.question_key(item.data["question"]) for item in mmlu_pro_pool}
+    if source == "supergpqa":
+        return supergpqa.draw_items(items, avoid)
+    return [item for item in items if supergpqa.question_key(item.data["question"]) not in avoid]
+
+
+def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = None, hard_source: str | None = None) -> GateSet:
+    """Round 1's MCQ item set from base = term_draw_seed(stage_seed), each step with its own benchmark_seed(base, name):
+    MCQ_TERM_MMLU_PRO MMLU-Pro items outside the crown's mmlu_pro set and MCQ_TERM_HARD items of the harder source
+    (hard_source, default bcst.MCQ_TERM_HARD_SOURCE; _hard_pool) (select_items), half of each source ruled (a seeded
+    sample), the rules and GPQA's option order seeded per item (_mcq_item); the items in a seeded order. Raises
+    GateSetError when a pool repeats ids or is too small; a source file that cannot be loaded raises
+    gpqa.GpqaUnavailableError or supergpqa.SuperGpqaUnavailableError (the term is held, never 0)."""
     loaders = GATE_LOADERS if loaders is None else loaders
-    sizes = {"mmlu_pro": bcst.MCQ_TERM_MMLU_PRO, "gpqa": bcst.MCQ_TERM_GPQA}
-    rest, crown_hash = _mmlu_pro_outside_crown(loaders["mmlu_pro"](), MCQ_TERM, sizes["mmlu_pro"])
-    gpqa_pool = loaders["gpqa"]()
-    if len({item.id for item in gpqa_pool}) != len(gpqa_pool):
-        raise GateSetError(f"{MCQ_TERM}: the GPQA item pool repeats ids")
-    if len(gpqa_pool) < sizes["gpqa"]:
-        raise GateSetError(f"{MCQ_TERM}: {len(gpqa_pool)} GPQA items, fewer than {sizes['gpqa']}")
-    pools = {"mmlu_pro": rest, "gpqa": gpqa_pool}
+    sources = mcq_sources(hard_source)
+    hard = sources[1]
+    sizes = {"mmlu_pro": bcst.MCQ_TERM_MMLU_PRO, hard: bcst.MCQ_TERM_HARD}
+    mmlu_pro_pool = loaders["mmlu_pro"]()
+    rest, crown_hash = _mmlu_pro_outside_crown(mmlu_pro_pool, MCQ_TERM, sizes["mmlu_pro"])
+    hard_items = loaders[hard]()
+    if len({item.id for item in hard_items}) != len(hard_items):
+        raise GateSetError(f"{MCQ_TERM}: the {hard} item pool repeats ids")
+    hard_pool = _hard_pool(hard, hard_items, mmlu_pro_pool)
+    if len(hard_pool) < sizes[hard]:
+        raise GateSetError(f"{MCQ_TERM}: {len(hard_pool)} drawable {hard} items, fewer than {sizes[hard]}")
+    pools = {"mmlu_pro": rest, hard: hard_pool}
     base = term_draw_seed(stage_seed)
     chosen: list[tuple[BenchmarkItem, str, bool]] = []
-    for source in MCQ_SOURCES:
+    for source in sources:
         drawn = select_items(pools[source], sizes[source], benchmark_seed(base, source))
         ruled = {item.id for item in select_items(drawn, sizes[source] // 2, benchmark_seed(base, f"ruled:{source}"))}
         chosen += [(item, source, item.id in ruled) for item in drawn]
@@ -450,7 +481,7 @@ def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = 
             tails.add(item.id)
     question_ids = [item.id for item, _, _ in chosen]
     if len(set(question_ids)) != len(question_ids):
-        raise GateSetError(f"{MCQ_TERM}: an MMLU-Pro and a GPQA item share an id")
+        raise GateSetError(f"{MCQ_TERM}: an MMLU-Pro and a {hard} item share an id")
     return GateSet(
         MCQ_TERM, base, question_ids, records, GATE_REWARDS[MCQ_TERM](), excluded_set_hash=crown_hash,
         records_hash=mcq_records_hash(entries), cells=cells, tail_ids=frozenset(tails),
@@ -460,13 +491,16 @@ def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = 
 def mcq_cells(
     question_ids: list[str], vector: list[float], cells: dict[str, str], tail_ids: frozenset[str] = frozenset()
 ) -> dict:
-    """The MCQ term's parts from a vector in question_ids' order: {cell: {"mean", "n"}} for MCQ_CELLS plus plain_mean,
+    """The MCQ term's parts from a vector in question_ids' order: {cell: {"mean", "n"}} for each source x kind cell of the
+    sources the cells name (MMLU-Pro and the harder one) plus plain_mean,
     ruled_mean and tail_mean / tail_n (the ruled items with a tail primary rule: the out-of-distribution number, read on
     its own). GateSetError when the vector, the ids and the cells do not line up."""
     if len(question_ids) != len(vector) or set(question_ids) != set(cells):
         raise GateSetError(f"{MCQ_TERM}: the stored vector ({len(vector)}) does not line up with the set's cells")
     out: dict = {}
-    for name in MCQ_CELLS:
+    named = {cell.partition(":")[0] for cell in cells.values()}
+    hard = next((source for source in bcst.MCQ_TERM_HARD_SOURCES if source in named), None)
+    for name in mcq_cell_names(hard):
         values = [value for qid, value in zip(question_ids, vector) if cells[qid] == name]
         out[name] = {"mean": sum(values) / len(values) if values else None, "n": len(values)}
     for kind in ("plain", "ruled"):
@@ -491,7 +525,7 @@ async def _term_stage_seed(tournament_id: str, db) -> str:
 
 
 # (config, the stage's round task, question ids, stage=...) -> the prepared test records of those questions, as
-# the stage's round task's test file holds them. None: driver.load_extension_records. Tests replace it.
+# the stage's round task's test file holds them. None: driver.load_stage_records. Tests replace it.
 HELDOUT_RECORDS = None
 
 
@@ -534,7 +568,7 @@ async def build_heldout_gate_set(tournament_id: str, round_number: int, benchmar
     task = round_task.model_copy(update={"reward_functions": [reward]})
     loader = HELDOUT_RECORDS
     if loader is None:
-        from validator.side_tournament.driver import load_extension_records as loader  # the driver imports this module
+        from validator.side_tournament.driver import load_stage_records as loader  # the driver imports this module
     records = await loader(config, task, ids, stage=stage.value)
     key = stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[benchmark])
     try:

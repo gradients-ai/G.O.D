@@ -14,7 +14,7 @@ by its own sha256, bucket only): the ids the pool draw excludes (pool_audit_excl
 
 Used by the pool draw (driver.load_stage_manifest_source), the task factory (stage_task.create_side_stage_task), prep
 (preparation.prepare_text_task, at fresh urls), the maths rollouts of the copy check (driver.load_rollout_chunks) and the
-extension and held-out gate records (driver.load_extension_records)."""
+held-out gate records (driver.load_stage_records)."""
 
 import hashlib
 import json

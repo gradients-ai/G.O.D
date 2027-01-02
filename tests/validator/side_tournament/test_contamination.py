@@ -317,4 +317,40 @@ def test_the_hash_builder_reads_tb2_instructions_and_solutions(tmp_path):
     index = benchmark_hashes.build(str(tmp_path), loaders={name: (lambda p=p: p) for name, p in POOLS.items()})
     assert contamination.text_matches(TB2_ITEM, index) == {"tb2": len(TB2_ITEM.split()) - 12}
     assert contamination.text_matches(MMLU_ITEM, index) == {"mmlu_pro": len(MMLU_ITEM.split()) - 12}
-    assert set(index.names) == set(contamination.SCAN_BENCHMARKS) - {"gpqa"}  # no GPQA fixture pool here
+    assert set(index.names) == set(contamination.SCAN_BENCHMARKS) - {"gpqa", "supergpqa"}  # no fixture pool for them
+
+
+SUPERGPQA_ROW = {
+    "uuid": "0f0f",
+    "question": "Which invented alloy of the fictional Korvath foundry keeps its tensile strength above the melting point of "
+    "ordinary bronze when quenched in the brine of the Ossarian sea?",
+    "options": ["the grey one", "the blue one", "the red one", "the green one"],
+    "answer_letter": "B",
+    "field": "Metallurgy",
+    "difficulty": "hard",
+}
+
+
+def test_a_row_quoting_a_supergpqa_question_is_dropped_and_the_pools_are_checked_against_it():
+    from ops.tools.benchmarks import supergpqa
+
+    assert "supergpqa" in contamination.SCAN_BENCHMARKS and "gpqa" in contamination.SCAN_BENCHMARKS
+    for stage in ("if", "maths"):
+        assert {"gpqa", "supergpqa"} <= set(contamination.POOL_BENCHMARKS[contamination.stages.as_stage(stage)])
+    index = contamination.build_index({**POOLS, "supergpqa": [supergpqa.item_from_row(SUPERGPQA_ROW)]})
+    rows = [
+        {"id": "r0", "completion": f"Q: {SUPERGPQA_ROW['question']} The answer is (B)."},
+        {"id": "r1", "completion": OTHER},
+    ]
+    report = contamination.scan_rows(rows, index)
+    assert report.dropped_ids == ["r0"] and report.record()["benchmarks"] == {"supergpqa": 1}
+    check = contamination.check_question_set("maths", [("m1", SUPERGPQA_ROW["question"]), ("m2", OTHER)], index)
+    assert check.pool_excluded == {"m1"}
+
+
+def test_the_committed_hash_file_indexes_every_supergpqa_item_beside_gpqa():
+    from pathlib import Path
+
+    index = contamination.load_index(Path(contamination.__file__).with_name("benchmark_ngrams.npz"))  # HASHES_PATH is off here
+    assert index.items["supergpqa"] == 26_529 and index.items["gpqa"] == 542
+    assert set(index.names) == set(contamination.SCAN_BENCHMARKS)

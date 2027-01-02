@@ -153,7 +153,7 @@ def question_rows(
     questions_ds: Dataset, ids: set[str], what: str = "questions", key: str = QUESTION_ID_KEY, stage: str | None = None
 ) -> Dataset:
     """One row per question id of ids, the first row of each in file order, in the test columns (test_columns). A
-    round's test set and its extension questions (side_tournament.extensions) are cut the same way. Raises
+    round's test set and a held-out gate's questions (driver.load_stage_records) are cut the same way. Raises
     SideRoundTestSetError when a question is not in the file."""
     taken: set[str] = set()
     kept = []

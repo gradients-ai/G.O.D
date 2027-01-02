@@ -4,7 +4,6 @@ import pytest
 from datasets import Dataset
 from datasets import concatenate_datasets
 
-from validator.side_tournament import extensions
 from validator.side_tournament import round_test_set
 from validator.side_tournament import stages
 from validator.side_tournament.embed_job import SCAN_ROUND_NUMBER
@@ -42,7 +41,7 @@ class TestRegistry:
             assert item.split == stages.round_split_name(item.round_number)
             assert list(item.split_sizes)[:2] == [item.split, stages.SPARE_SPLIT]
             assert set(item.split_sizes) - {item.split, stages.SPARE_SPLIT} <= set(stages.GATE_SPLITS)
-            assert item.split_sizes[item.split] == 500
+            assert item.split_sizes[item.split] == (stages.R1_IF_QUESTIONS if item.round_number == 1 else 500)
             assert set(item.split_sizes) <= set(stages.POOL_SPLITS)
 
     def test_gate_splits_per_stage(self):
@@ -75,7 +74,8 @@ class TestRegistry:
                 assert stages.stage_of_eval_key(stages.gate_eval_key(n, index)) == stages.as_stage(name)
         for index in range(5):  # the public benchmarks' gate sets hold no stage's questions
             assert stages.stage_of_eval_key(stages.gate_eval_key(2, index)) is None
-        assert stages.stage_of_eval_key(1) == stages.Stage.IF and stages.stage_of_eval_key(201) == stages.Stage.MATHS
+        assert stages.stage_of_eval_key(1) == stages.Stage.IF and stages.stage_of_eval_key(2) == stages.Stage.MATHS
+        assert stages.stage_of_eval_key(201) is None  # no key between the rounds and the gate sets holds questions
 
     def test_stage_names(self):
         assert stages.STAGE_NAMES == ("if", "maths", "code")
@@ -102,7 +102,7 @@ class TestRegistry:
             monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", bad)
             with pytest.raises(ValueError):
                 stages.stage_split_sizes("code")
-        assert stages.stage_split_sizes("if") == {"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 500}
+        assert stages.stage_split_sizes("if") == {"r1": 300, "spare": 900, "gate_r2": 300, "gate_final": 500}
         monkeypatch.setenv("SIDE_POOL_SPLITS_IF", "r1=400,gate_final=50")  # a gate split left out keeps its default
         assert stages.stage_split_sizes("if") == {"r1": 400, "spare": 0, "gate_r2": 300, "gate_final": 50}
         monkeypatch.setenv("SIDE_POOL_SPLITS_MATHS", "r2=500,spare=10,gate_final=20")
@@ -114,8 +114,6 @@ class TestRegistry:
 
     def test_gate_keys_collide_with_no_other_eval_key(self):
         others = {SCAN_ROUND_NUMBER, 1, 2, 3, SIDE_FINAL_ROUND_NUMBER}
-        others |= {extensions.extension_key(n, e) for n in extensions.CUT_ROUND_NUMBERS for e in (1, extensions.MAX_EXTENSIONS)}
-        others |= set(range(100, 500))  # every extension key round * 100 + 1..99 could take, final included
         gate_keys = {stages.gate_eval_key(n, i) for n in stages.CASCADE_ROUND_NUMBERS for i in range(stages.MAX_GATE_BENCHMARKS)}
         assert len(gate_keys) == len(stages.CASCADE_ROUND_NUMBERS) * stages.MAX_GATE_BENCHMARKS
         assert not gate_keys & others
@@ -213,7 +211,7 @@ class TestStageRoundSplit:
 
 class TestHeldOutGateSplits:
     """The held-out gate splits (WanderingWeights, 2027-01-01) are pool questions like any other: drawn disjoint from the
-    round's split and the spare, out of every train file and answers file, and never a round's test or top-up question."""
+    round's split and the spare, out of every train file and answers file, and never a round's test or spare question."""
 
     def test_drawn_disjoint_from_the_round_split_and_spare(self, monkeypatch):
         from validator.side_tournament import pool as pool_mod
@@ -242,7 +240,6 @@ class TestHeldOutGateSplits:
         assert round_test_set.test_question_ids(test, "task_id") == ["q10"]
         assert "q12" not in {json.loads(e)["task_id"] for e in train["extra"]}
         if_rows = [row for row in pool if row["stage"] == "if"]
-        assert extensions.reserve_ids(if_rows, final_split_available=True) == ["q3"]  # top-ups: the spare only
         pool_ids = {row["question_id"] for row in if_rows}
         answers = [{"id": f"q{i}", "completion": "x"} for i in range(8)]
         cleaned, report = clean.clean_answers(answers, {f"q{i}" for i in range(8)}, pool_ids)

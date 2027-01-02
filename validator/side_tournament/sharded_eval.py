@@ -134,7 +134,7 @@ class ShardLedger:
 
 def eval_set_id_key(eval_key: int | None) -> str:
     """The extra-JSON key of the question ids in eval set eval_key (side_eval_sets.round_number): the stage's key of a round
-    or its extension (stages.stage_of_eval_key); the legacy maths key for None or any key of no stage (the scan, a gate)."""
+    or a held-out gate (stages.stage_of_eval_key); the legacy maths key for None or any key of no stage (the scan, a gate)."""
     stage = stages.stage_of_eval_key(eval_key) if eval_key is not None else None
     return stages.question_id_key(stage)
 

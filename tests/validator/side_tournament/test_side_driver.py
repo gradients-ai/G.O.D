@@ -501,7 +501,7 @@ def world(monkeypatch):
             raise RuntimeError("no text champion script")
         w.boss_entered += 1
 
-    async def fake_terms(tid, n, players, means, config):
+    async def fake_terms(tid, n, players, means, config, week_one=False, test_parts=None, test_sizes=None):
         """round_terms.run_terms_step: stores each player's term total at once unless the evals are still running."""
         w.term_calls.append((n, dict(players), dict(means)))
         if w.terms_wait:
@@ -1311,67 +1311,30 @@ async def test_round_one_needs_no_boss_script(world):
 R1_KEEP = advance.ROUND_KEEP[1]
 
 
-def _near_tie_round_one(n=500):
-    """R1_KEEP + 2 miners whose R1_KEEP-th (cut) and next by mean are one answer apart on the round's questions."""
-    import numpy as np
-
-    base = np.random.default_rng(5).random(n) < 0.6
-    vectors = {f"top{i}": (np.random.default_rng(i).random(n) < 0.97).astype(float).tolist() for i in range(R1_KEEP - 1)}
-    vectors["cut"] = base.astype(float).tolist()
-    worse = base.copy()
-    worse[np.flatnonzero(base)[:1]] = False
-    vectors["next"] = worse.astype(float).tolist()
-    vectors["low"] = (np.random.default_rng(9).random(n) < 0.1).astype(float).tolist()
-    return vectors
-
-
-async def test_an_undecided_round_one_cut_evaluates_every_player_on_an_extension(world, monkeypatch):
-    from validator.side_tournament import extensions
-    from validator.side_tournament import sharded_eval
-
-    vectors = _near_tie_round_one()
-    for h in vectors:
+async def _tied_round_one(world, tied):
+    """R1_KEEP - 1 clear leaders and the tied players, round 1 published; (the advanced, the round's IF pool seed)."""
+    leaders = [f"top{i}" for i in range(R1_KEEP - 1)]
+    for h in leaders + list(tied):
         world.add(h)
     assert await _to_round_one(world) == "r1-created"
-    task_id = world.task_of(1)
-    loaded, ran = [], []
+    vectors = {h: [1.0] * 10 for h in leaders}
+    for h, (mean, term_total) in tied.items():
+        vectors[h] = [1.0] * round(mean * 10) + [0.0] * (10 - round(mean * 10))
+        world.term_totals[(1, h)] = term_total
+    await _publish_round_one(world, vectors)
+    (seed,) = {r["seed"] for r in world.pool if r["stage"] == "if"}
+    return world.results[1]["advanced_hotkeys"], seed
 
-    async def get_task(task_uuid, db):
-        return SimpleNamespace(task_id=str(task_uuid))
 
-    async def load_records(config, task, question_ids, stage="maths"):
-        loaded.append((task.task_id, stage, list(question_ids)))
-        return [{"extra": {"id": qid}} for qid in question_ids]
+async def test_a_tie_at_the_cut_goes_to_the_higher_test_mean(world):
+    advanced, _ = await _tied_round_one(world, {"a": (0.6, 0.0), "b": (0.5, 0.1)})  # both score 0.60
+    assert len(advanced) == R1_KEEP and "a" in advanced and "b" not in advanced
 
-    async def run_eval(task, repo_, plan, records, seed_key, ledger=None, **kwargs):
-        ran.append((ledger.round_number, ledger.hotkey))
-        return SimpleNamespace(scores=world.ext_scores(ledger.hotkey, sum(len(shard) for shard in plan)))
 
-    async def store(tid, key, hotkey, combined, db):
-        world.vectors.setdefault(key, {})[hotkey] = combined.scores
-
-    monkeypatch.setattr(task_sql, "get_task", get_task)
-    monkeypatch.setattr(driver, "load_extension_records", load_records)
-    monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run_eval)
-    monkeypatch.setattr(sharded_eval, "store_sharded_eval", store)
-    world.ext_scores = lambda h, n: [0.0 if h in ("next", "low") else 1.0] * n
-
-    world.settle_round(1, vectors)
-    assert await step(world) == "r1-evals"
-    key = extensions.extension_key(1, 1)
-    assert await step(world) == "r1-extension"  # undecided: 500 IF spare questions planned
-    spare = sorted(r["question_id"] for r in world.pool if r["stage"] == "if" and r["split"] == "spare")
-    assert world.eval_sets[key] == [spare[:500]] and all(q.startswith("i") for q in spare)
-    assert await step(world) == "r1-extension"  # every round 1 model evaluated on them
-    assert sorted(h for _, h in ran) == sorted(vectors)
-    assert loaded == [(task_id, "if", spare[:500])]
-    assert await step(world) == "r1-published"
-    r1 = world.results[1]
-    kept = sorted(["cut", *(f"top{i}" for i in range(R1_KEEP - 1))])
-    assert sorted(r1["advanced_hotkeys"]) == kept and sorted(world.reviewed) == kept  # only the top 8 reviewed
-    assert await step(world) == "r2-created"
-    assert sorted(world.created(2)) == kept
-    assert len(ran) == len(vectors) and sum(c.startswith("plan:") for c in world.calls) == 1
+async def test_a_full_tie_at_the_cut_is_drawn_from_the_weeks_pool_seed(world):
+    advanced, seed = await _tied_round_one(world, {"x": (0.6, 0.0), "y": (0.6, 0.0)})
+    first = min(("x", "y"), key=lambda h: advance.tie_draw(seed, h))
+    assert len(advanced) == R1_KEEP and first in advanced and ({"x", "y"} - {first}).isdisjoint(advanced)
 
 
 async def test_a_failed_training_drops_that_player_only(world):
@@ -1507,7 +1470,7 @@ async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatc
     with pytest.raises(stages.StageDatasetNotConfigured):  # a NotImplementedError: the pool stage holds
         await driver.load_stage_manifest_source(None, stages.Stage.CODE)
     with pytest.raises(stages.StageDatasetNotConfigured):
-        await driver.load_extension_records(None, SimpleNamespace(ds="side-code:v1"), ["i1"], stage="code")
+        await driver.load_stage_records(None, SimpleNamespace(ds="side-code:v1"), ["i1"], stage="code")
 
 
 def _stage_set(monkeypatch, stage, train_rows, test_rows, audit=None, audit_sha256=None):
@@ -1905,16 +1868,16 @@ async def test_if_extension_records_come_from_the_tasks_stage_set(monkeypatch):
         training_data="https://s3/train",
         test_data="https://s3/test",
     )
-    records = await driver.load_extension_records(None, task, ["i3", "i9", "i1"], stage="if")
+    records = await driver.load_stage_records(None, task, ["i3", "i9", "i1"], stage="if")
 
     assert sorted(json.loads(r[STANDARD_GRPO_EXTRA_COLUMN])["id"] for r in records) == ["i1", "i3", "i9"]
     task.ds = "side-if:v0"
     with pytest.raises(ValueError, match="side-if:v0"):
-        await driver.load_extension_records(None, task, ["i3"], stage="if")
+        await driver.load_stage_records(None, task, ["i3"], stage="if")
 
     # a task read back from the database names the standard extra column; the stage files still carry the raw "extra"
     task = task.model_copy(update={"ds": "side-if:v1", "extra_column": STANDARD_GRPO_EXTRA_COLUMN})
-    records = await driver.load_extension_records(None, task, ["i3", "i9", "i1"], stage="if")
+    records = await driver.load_stage_records(None, task, ["i3", "i9", "i1"], stage="if")
     assert sorted(json.loads(r[STANDARD_GRPO_EXTRA_COLUMN])["id"] for r in records) == ["i1", "i3", "i9"]
 
 

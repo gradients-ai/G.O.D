@@ -155,3 +155,32 @@ def test_builders_refuse_excluded_rules():
 def test_a_letter_item_needs_options():
     with pytest.raises(ValueError):
         air.draw_rules(L_STEM, None, random.Random(0), air.LETTER)
+
+
+def test_option_text_needs_options_that_never_stand_inside_each_other():
+    def fits(options):
+        return air._options_fit_text(air.Item(L_STEM, tuple(options), air.LETTER))
+
+    assert fits(L_OPTIONS)
+    assert not fits(["Nitrogen gas", "Nitrogen gas mixed", "Argon gas", "Carbon dioxide"])  # A stands inside B
+    assert fits(["Nitrogen gas", "Nitrogen gasses", "Argon gas", "Carbon dioxide"])  # not as whole words
+    assert not fits(["Iron", "Argon gas", "Nitrogen gas", "Carbon dioxide"])  # one short single word
+
+
+def test_the_confidence_sentence_says_above_the_answer_line_when_both_are_drawn():
+    seen = 0
+    for i in range(4000):
+        draw = air.draw_rules(L_STEM, L_OPTIONS, random.Random(i), air.LETTER)
+        if "own:confidence_line" in draw.ids:
+            has_final = "own:final_line" in draw.ids
+            assert (air.CONFIDENCE_BEFORE_FINAL_LINE_SENTENCE in draw.sentences) == has_final
+            seen += has_final
+    assert seen > 0
+
+
+def test_the_divider_rules_never_pair_with_plain_text_and_small_numbers_are_not_asked_in_words():
+    for rule in ("length_constraints:number_paragraphs", "paragraphs:paragraphs"):
+        assert not air.pair_allowed(rule, "own:plain_text") and not air.pair_allowed("own:plain_text", rule)
+    for gold, fits in (("12", False), ("13", True)):
+        seen = {i for d in draws(air.NUMBER, 3000, gold=gold) for i in d.ids}
+        assert ("own:answer_in_words" in seen) == fits, gold

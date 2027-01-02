@@ -47,6 +47,7 @@ def _patch(monkeypatch, *, submissions, results, scores, counts, candidates, ver
     monkeypatch.setattr(sql, "get_side_final_verdict", AsyncMock(return_value=verdict))
     monkeypatch.setattr(sql, "get_side_payouts", AsyncMock(return_value=payouts))
     monkeypatch.setattr(sql, "get_previous_side_champion", AsyncMock(return_value=previous))
+    monkeypatch.setattr(sql, "get_side_pool", AsyncMock(return_value=[{"seed": "week-seed"}]))  # the tie draw's seed
     monkeypatch.setattr(dashboard.dashboard_sql, "get_side_round_scores", AsyncMock(return_value=scores))
     monkeypatch.setattr(dashboard.dashboard_sql, "get_side_round_question_counts", AsyncMock(return_value=counts))
 
@@ -96,7 +97,7 @@ async def test_a_crowned_week_shows_every_stage_the_crown_and_the_prize(monkeypa
             {"round_number": 4, "hotkey": "b", "total": 200.0, "n": 500},
             {"round_number": 4, "hotkey": "a", "total": 100.0, "n": 500},
         ],
-        counts={1: 500, 2: 1000, 4: 500},
+        counts={1: 300, 2: 1000, 4: 500},  # round 1: the IF split, the 450 MCQ items on top
         candidates=[{"hotkey": "b", "repo": "m-b", "gates_passed": True, "gates": json.dumps(CROWN)}],
         verdict={
             "winner_hotkey": "b",
@@ -130,7 +131,7 @@ async def test_a_crowned_week_shows_every_stage_the_crown_and_the_prize(monkeypa
         ("d", None, False, True),
     ]
     assert r1.entrants[0].score == pytest.approx(0.8)
-    assert r1.n_questions == 500 and r1.start_model.repo == "start-1" and r1.winner_hotkey == "a"
+    assert r1.n_questions == 750 and r1.start_model.repo == "start-1" and r1.winner_hotkey == "a"
     assert [(e.hotkey, e.rank) for e in r2.entrants] == [("b", 1), ("a", 2), ("c", None)]
     assert r2.n_questions == 1000
     assert [e.hotkey for e in final_stage.entrants] == ["b", "a"]

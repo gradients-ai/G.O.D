@@ -376,6 +376,14 @@ def test_confidence_line_before_the_answer_line():
     assert score("The answer is (C).\nConfidence: 80%\nANSWER: B", row) == 0.0  # the two disagree: C is read
 
 
+def test_option_text_reads_whole_words_only():
+    options = ["Nitrogen gas", "Nitrogen gases of the air", "Argon gas", "Carbon dioxide"]
+    row = letter_row(["own:option_text"], [{}], answer="A", options=options)
+    assert score("Nitrogen gas is the main one. The answer is (A).", row) == 1.0
+    assert score("Nitrogen gasses dominate. The answer is (A).", row) == 0.5  # not the option's whole words
+    assert score("Nitrogen gases of the air. The answer is (A).", row) == 0.5  # the wrong option is quoted too
+
+
 @pytest.mark.parametrize(
     "value, words",
     [

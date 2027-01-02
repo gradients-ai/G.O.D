@@ -1,38 +1,40 @@
-"""The additive score terms of the Cascade tournament's rounds (WanderingWeights, 2027-01-02), pure: no database, no network.
+"""The score terms of the Cascade tournament's rounds (WanderingWeights, 2027-01-02), pure: no database, no network.
 
-A round's score is its stage's test score plus fixed weights times held-out accuracies, as G.O.D main's Affine task adds
-its IFEval term (validator/evaluation/constants.py IFEVAL_WEIGHT, grpo_scoring.combine_affine_ifeval: final = A + w x I):
+A round's score is one number per model, and the cut and the winner rank by it alone (advance.rank):
 
-    round 1 (IF)       test score + SIDE_R1_MCQ_WEIGHT x MCQ term accuracy (MMLU-Pro 300 + GPQA 200, half of each ruled)
+    round 1 (IF)       the mean over 750 questions, each counting 1: the IF test's 300 (r1 split: 150 checkable, 150
+                       plain) and the MCQ items' 450 (MMLU-Pro 300 and 150 of the harder source, half of each ruled), a
+                       pooled term (R1_TERMS)
     round 2 (maths)    test score + SIDE_R2_HELDOUT_IF_WEIGHT x held-out IF accuracy (the IF pool's gate_r2 split)
     final (code)       test score + SIDE_FINAL_HELDOUT_IF_WEIGHT x held-out IF accuracy (the IF pool's gate_final split)
                                   + SIDE_FINAL_HELDOUT_MATHS_WEIGHT x held-out maths accuracy (the maths pool's gate_final split)
 
-No stage keeps a pass/fail regression check. The public maths benchmark (AIME, HMMT) is a crown benchmark only.
+A pooled term (weight None) adds its items to the round's questions: round_score takes the mean over the test's and the
+term's questions together (partial credit as the reward gives it, 0.25 / 0.5, unchanged). A weighted term adds weight x
+accuracy. The MCQ items run as their own eval (the term's eval set) and are stored there; round 1's score is the pooled
+mean of the two vectors. No stage keeps a pass/fail regression check. The public maths benchmark (AIME, HMMT) is a crown
+benchmark only.
 
-Weights. Each is one named constant, fixed offline before the week and never computed at runtime from the entrants.
-Round 1's MCQ term weight is a decided constant (2027-01-02: 0.5, the cap), not the formula below: about half of an
-honest model's round 1 score comes from items with a checked answer (the checkable half of the IF test and the term). The
-calibration formula of the other terms, with robust spreads (MAD, the median absolute deviation) over a set of reference
-models:
+Weights. Each is one named constant, fixed offline before the week and never computed at runtime from the entrants. The
+calibration formula, with robust spreads (MAD, the median absolute deviation) over a set of reference models:
 
     w = 0.25 x MAD(stage test score across models) / MAD(held-out score across models)
 
 The target share 0.25 is the share of the weighted term's spread in the combined score's, so a term never dominates. Every
 weight has hard caps, SIDE_TERM_WEIGHT_MIN and SIDE_TERM_WEIGHT_MAX, enforced at import (ValueError).
 
-Cut and paired test. The round's cut (extensions.round_cut, advance.cut_round: the paired bootstrap lower bound of the
-last kept against the first dropped model) is per question on the round's test split, and the held-out parts are not per
-question aligned with it. A model's term total c = sum(weight x accuracy) is added as a constant to every entry of its
-per-question test vector (its mean moves by c), so the paired test stays on the test split and the paired differences
-shift by the models' term difference (shift_vectors). Nothing clips a vector to [0, 1], so a shifted vector may exceed 1.
+The stored term total c of a model is its round score minus its test mean (round_score), so the test mean plus c is the
+round score for both kinds of term; the cut and the final add c to the model's test mean (round_cut.round_scores).
 
-A term counts 0 only when the evaluator charges the failure to the model itself (its repo attempts run out). A failure on
-our side never counts against a player: the term is retried, then parked and the round held until an operator re-measures
-or drops it (round_terms, final_operator terms-show / terms-retry / terms-drop).
+A term counts 0 only when the evaluator charges the failure to the model itself (its repo attempts run out); a pooled
+term's items then count 0 each. A failure on our side never counts against a player: the term is retried, then parked
+and the round held until an operator re-measures or drops it (round_terms, final_operator terms-show / terms-retry /
+terms-drop).
 """
 
 from dataclasses import dataclass
+
+from ops.tools.benchmarks import constants as bcst
 
 
 # Hard caps of every term weight, enforced at import.
@@ -40,10 +42,8 @@ SIDE_TERM_WEIGHT_MIN = 0.0
 SIDE_TERM_WEIGHT_MAX = 0.5
 
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(IF test score) / MAD(MMLU-Pro accuracy) over reference models).
-# Not in R1_TERMS (the MCQ term replaced it, 2027-01-02); kept so the MMLU-Pro-only term can be swapped back.
+# Not in R1_TERMS (the pooled MCQ items replaced it, 2027-01-02); kept so the MMLU-Pro-only term can be swapped back.
 SIDE_R1_MMLU_PRO_WEIGHT = 0.25
-# Decided 2027-01-02 (the design's proposal): round 1's MCQ term. The ruled half tests rule following on purpose.
-SIDE_R1_MCQ_WEIGHT = 0.5
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(maths test score) / MAD(held-out IF accuracy, gate_r2)).
 SIDE_R2_HELDOUT_IF_WEIGHT = 0.25
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(code test score) / MAD(held-out IF accuracy, gate_final)).
@@ -53,7 +53,6 @@ SIDE_FINAL_HELDOUT_MATHS_WEIGHT = 0.25
 
 TERM_WEIGHTS = {
     "SIDE_R1_MMLU_PRO_WEIGHT": SIDE_R1_MMLU_PRO_WEIGHT,
-    "SIDE_R1_MCQ_WEIGHT": SIDE_R1_MCQ_WEIGHT,
     "SIDE_R2_HELDOUT_IF_WEIGHT": SIDE_R2_HELDOUT_IF_WEIGHT,
     "SIDE_FINAL_HELDOUT_IF_WEIGHT": SIDE_FINAL_HELDOUT_IF_WEIGHT,
     "SIDE_FINAL_HELDOUT_MATHS_WEIGHT": SIDE_FINAL_HELDOUT_MATHS_WEIGHT,
@@ -74,24 +73,36 @@ for _name, _weight in TERM_WEIGHTS.items():
 @dataclass(frozen=True)
 class ScoreTerm:
     """One term of a round's score: the benchmark (a gates benchmark name: MCQ_TERM, MMLU_PRO_TERM, "heldout:if",
-    "heldout:maths") and its fixed weight."""
+    "heldout:maths") and its fixed weight, or weight None: a pooled term, whose `items` questions count one each beside
+    the round's test questions."""
 
     benchmark: str
-    weight: float
-    constant: str  # the name of the weight constant, for the record
+    weight: float | None
+    constant: str | None = None  # the name of the weight constant, for the record (None: pooled)
+    items: int = 0  # a pooled term's questions (its eval set's size)
+
+    @property
+    def pooled(self) -> bool:
+        return self.weight is None
 
     def __post_init__(self) -> None:
-        check_weight(self.constant, self.weight)
+        if self.pooled:
+            if self.items < 1 or self.constant is not None:
+                raise ValueError(f"{self.benchmark}: a pooled term needs its item count and no weight constant")
+        else:
+            check_weight(str(self.constant), self.weight)
 
 
 # The MMLU-Pro-only term: its own draw of MMLU-Pro test items each tournament, none of the crown's fixed mmlu_pro set
 # (gates.build_mmlu_pro_term_set). Not in a round's terms; kept so it can be swapped back.
 MMLU_PRO_TERM = "mmlu_pro_term"
-# Round 1's MCQ term (gates.build_mcq_term_set): MMLU-Pro (none of the crown's set) and GPQA items drawn each tournament,
-# half of each source with format rules (graded by answer_rules_reward: letter right and every rule held 1, letter right
-# only 0.5, else 0), half plain (letter right 1).
+# Round 1's MCQ items (gates.build_mcq_term_set): MMLU-Pro (none of the crown's set) and items of the harder source
+# (bcst.MCQ_TERM_HARD_SOURCE) drawn each tournament, half of each source with format rules (graded by answer_rules_reward:
+# letter right and every rule held 1, letter right only 0.5, else 0), half plain (letter right 1). Pooled (decided
+# 2027-01-02, "All 1"): each counts one question of round 1's 750.
 MCQ_TERM = "mcq_term"
-R1_TERMS = (ScoreTerm(MCQ_TERM, SIDE_R1_MCQ_WEIGHT, "SIDE_R1_MCQ_WEIGHT"),)
+R1_MCQ_ITEMS = bcst.MCQ_TERM_MMLU_PRO + bcst.MCQ_TERM_HARD
+R1_TERMS = (ScoreTerm(MCQ_TERM, None, items=R1_MCQ_ITEMS),)
 R2_TERMS = (ScoreTerm("heldout:if", SIDE_R2_HELDOUT_IF_WEIGHT, "SIDE_R2_HELDOUT_IF_WEIGHT"),)
 FINAL_TERMS = (
     ScoreTerm("heldout:if", SIDE_FINAL_HELDOUT_IF_WEIGHT, "SIDE_FINAL_HELDOUT_IF_WEIGHT"),
@@ -100,15 +111,27 @@ FINAL_TERMS = (
 
 
 def term_total(terms: tuple[ScoreTerm, ...], accuracies: dict[str, float | None]) -> float:
-    """c = sum(weight x accuracy) over terms; a term with no accuracy (None or absent) counts 0."""
-    return sum(term.weight * float(accuracies.get(term.benchmark) or 0.0) for term in terms)
+    """sum(weight x accuracy) over the weighted terms; a term with no accuracy (None or absent) counts 0."""
+    return sum(term.weight * float(accuracies.get(term.benchmark) or 0.0) for term in terms if not term.pooled)
 
 
-def combined_score(test_mean: float, total: float) -> float:
-    """The round score: the test score plus the terms' total."""
-    return test_mean + total
-
-
-def shift_vectors(vectors: dict[str, list[float]], totals: dict[str, float]) -> dict[str, list[float]]:
-    """Each model's per-question vector with its term total added to every entry (no entry: a total of 0)."""
-    return {hotkey: [value + totals.get(hotkey, 0.0) for value in vec] for hotkey, vec in vectors.items()}
+def round_score(
+    test_mean: float,
+    test_n: int | None,
+    terms: tuple[ScoreTerm, ...],
+    accuracies: dict[str, float | None],
+    items: dict[str, int] | None = None,
+) -> float:
+    """The round score: the mean over the test's test_n questions and every pooled term's questions (items[benchmark],
+    else the term's own count; no accuracy: each counts 0), plus the weighted terms (term_total). ValueError for a pooled
+    term without test_n."""
+    pooled = [term for term in terms if term.pooled]
+    base = test_mean
+    if pooled:
+        if test_n is None or test_n < 0:
+            raise ValueError("a pooled term needs the test's question count")
+        counts = {term.benchmark: int((items or {}).get(term.benchmark) or term.items) for term in pooled}
+        total = test_mean * test_n + sum(float(accuracies.get(t.benchmark) or 0.0) * counts[t.benchmark] for t in pooled)
+        n = test_n + sum(counts.values())
+        base = total / n if n else 0.0
+    return base + term_total(terms, accuracies)

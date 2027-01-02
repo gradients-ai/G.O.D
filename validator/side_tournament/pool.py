@@ -19,7 +19,7 @@ in every split), and all splits together take at most STRONG_MAX_DRAWN_SHARE of 
 rest stay in the training set; StratifiedDrawError when both cannot hold. A code set with no strength tags at all (built
 before them) is drawn plainly.
 
-The IF stage's draw gives round 1's test split and the spare split (the top-ups) an exact checkable quota (decision
+The IF stage's draw gives round 1's test split and the spare split (a reserve) an exact checkable quota (decision
 2027-01-02): CHECKABLE_SHARE of each (rounded down) from the questions tagged checkable (build_checkable_if.py writes
 extra.checkable, candidate_tags), the rest from the plain ones, each split in a seeded order; the held-out splits
 (gate_r2, gate_final) keep the plain draw from the questions left over. CheckableDrawError when either kind is short. An
@@ -50,7 +50,7 @@ STRONG = "strong"  # build_code_dataset.test_strength
 STRONG_MIN_SHARE = 1 / 3
 STRONG_MAX_DRAWN_SHARE = 1 / 2
 STRATIFIED_STAGES = frozenset({stages.Stage.CODE})
-# The IF stage: round 1's test split and the top-ups half checkable, half plain (decision 2027-01-02; the held-out splits
+# The IF stage: round 1's test split and the spare half checkable, half plain (decision 2027-01-02; the held-out splits
 # keep the plain draw).
 CHECKABLE_STAGES = frozenset({stages.Stage.IF})
 CHECKABLE_SPLITS = ("r1", SPARE_SPLIT)
@@ -338,7 +338,7 @@ def draw_stage_pool(
 ) -> dict[str, list[str]]:
     """A cascade stage's pool: stages.stage_split_sizes(stage) drawn from that stage's own candidates and seed, never an
     id of exclude (code: the audit's pool exclusions, audit_excluded_ids) or a train_only candidate; stratified by test
-    strength for the code stage (STRATIFIED_STAGES); the IF stage's test split and top-ups half checkable
+    strength for the code stage (STRATIFIED_STAGES); the IF stage's test split and spare half checkable
     (CHECKABLE_STAGES)."""
     item = stages.as_stage(stage)
     sizes = stages.stage_split_sizes(item)

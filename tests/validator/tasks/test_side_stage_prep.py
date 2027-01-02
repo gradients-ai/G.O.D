@@ -270,7 +270,16 @@ def test_a_stage_without_a_version_is_not_configured(monkeypatch):
 
 @pytest.mark.parametrize(
     "eval_key, expected",
-    [(1, "if-1"), (101, "if-1"), (2, "t-1"), (203, "t-1"), (4, "t-1"), (None, "t-1"), (0, "t-1"), (1000, "t-1")],
+    [
+        (1, "if-1"),
+        (101, "t-1"),
+        (2, "t-1"),
+        (203, "t-1"),  # 101, 203: no extension keys any more
+        (4, "t-1"),
+        (None, "t-1"),
+        (0, "t-1"),
+        (1000, "t-1"),
+    ],
 )
 def test_record_question_id_reads_the_stage_key_of_the_eval_set(eval_key, expected):
     record = {cst.STANDARD_GRPO_EXTRA_COLUMN: json.dumps({"id": "if-1", "task_id": "t-1"})}
@@ -279,7 +288,7 @@ def test_record_question_id_reads_the_stage_key_of_the_eval_set(eval_key, expect
 
 def test_shard_records_of_an_if_eval_set_find_the_if_ids():
     records = [{"extra": json.dumps({"id": f"if-{i}"})} for i in range(3)]
-    assert sharded_eval.shard_records(records, [["if-2", "if-0"], ["if-1"]], eval_key=101) == [
+    assert sharded_eval.shard_records(records, [["if-2", "if-0"], ["if-1"]], eval_key=1) == [
         [records[2], records[0]],
         [records[1]],
     ]

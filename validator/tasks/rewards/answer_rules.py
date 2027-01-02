@@ -40,12 +40,13 @@ from validator.tasks.rewards.if_checks import if_constraints_reward
 from validator.tasks.rewards.if_checks import validate_if_rows
 
 
-_HEAD = '''def answer_rules_reward(completions, extra_data=None, _validate=False, _list_own=False, **kwargs):
+_HEAD = '''def answer_rules_reward(completions, extra_data=None, _validate=False, _list_own=False, _parts=False, **kwargs):
     """
     Round 1's reward: IF rows (rules only) as if_constraints_reward, letter rows without rules as mmlu_pro_reward, and
     rows with an answer and rules 1 (answer right, every rule held), the row's answer_only (answer right only) or 0.
     See validator/tasks/rewards/answer_rules.py. _validate=True raises ValueError on the first bad answer row (the
-    builders use it); _list_own=True returns {own rule id: {kwarg: kind}}. Graders pass neither.
+    builders use it); _list_own=True returns {own rule id: {kwarg: kind}}; _parts=True returns the answer readers and the
+    own checks by name (tests). Graders pass none of them.
     """
     import ast
     import json
@@ -53,22 +54,29 @@ _HEAD = '''def answer_rules_reward(completions, extra_data=None, _validate=False
     import re
     from fractions import Fraction
 
-    version = "2/answer-rules"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    version = "3/answer-rules"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
 
 '''
 
 _TAIL = r'''
-    number_text = r"[-+\u2212]?\s*(?:\\frac\s*\{\s*\d+\s*\}\s*\{\s*\d+\s*\}|\d[\d,]*(?:\.\d+)?(?:\s*/\s*\d+)?|\.\d+)"
+    # Every pattern on a reply is linear: no two unbounded whitespace runs meet (an optional token between two \s* is
+    # written (?:token\s*)?), so a long run of spaces or newlines cannot make the engine try every split of it.
+    number_text = r"(?:[-+\u2212]\s*)?(?:\\frac\s*\{\s*\d+\s*\}\s*\{\s*\d+\s*\}|\d[\d,]*(?:\.\d+)?(?:\s*/\s*\d+)?|\.\d+)"
     number_rule = re.compile(
-        r"(?:(?i:final\s+answer)\*{0,2}\s*(?i:is)?\s*\*{0,2}\s*[:=]?|(?<![A-Za-z])(?i:answer)\*{0,2}\s*:)"
-        r"\s*\*{0,2}\s*(?:\\\(|\$)?\s*(?:\\boxed\{)?\s*\$?\s*(" + number_text + r")"
+        r"(?:(?i:final\s+answer)\*{0,2}\s*(?:(?i:is)\s*)?(?:\*{1,2}\s*)?(?:[:=]\s*)?|(?<![A-Za-z])(?i:answer)\*{0,2}\s*:\s*)"
+        r"(?:\*{1,2}\s*)?(?:(?:\\\(|\$)\s*)?(?:\\boxed\{\s*)?(?:\$\s*)?(" + number_text + r")"
     )
-    letter_value = re.compile(r"\s*(?:(?i:the\s+answer\s+is)\s*:?\s*)?\(?\s*([A-J])\s*\)?\.?\s*")
-    # mmlu_pro_reward's three letter rules, in its order (used for where the answer sentence sits; the grade is its own)
+    # after the number read: it was the front of a longer number (an exponent, a power, a product, a mixed fraction)
+    number_goes_on = re.compile(r"[eE][-+]?\d|\s{0,3}(?:\^|\\times|\\cdot|\u00d7)|\s{1,3}\d+\s{0,3}/\s{0,3}\d")
+    letter_value = re.compile(r"\s*(?:(?i:the\s+answer\s+is)\s*(?::\s*)?)?(?:\(\s*)?([A-J])(?:\s*(?:\)\.?|\.))?\s*")
+    # mmlu_pro_reward's three letter rules, in its order, written to be linear with the same matches (letter and span);
+    # used for where the answer sentence sits. The grade is mmlu_pro_reward's own, on the reply with each whitespace run
+    # shortened to one space (one-spaced), which gives its rules the same letter: every space they read is a \s run.
+    letter_end = r"(?:\s*\)(?![A-Za-z])|\s*(?![A-Za-z\s])|\s*(?=\s)|(?![A-Za-z]))"
     letter_rules = (
-        re.compile(r"(?i:answer\s+is)\s*:?\s*\(?\s*([A-J])\s*\)?(?![A-Za-z])"),
+        re.compile(r"(?i:answer\s+is)\s*(?::\s*)?(?:\(\s*)?([A-J])" + letter_end),
         re.compile(r"\\boxed\{\s*(?:\\text\{\s*)?\(?([A-J])\)?\s*\}"),
-        re.compile(r"(?i:answer)\s*:\s*\(?\s*([A-J])\s*\)?(?![A-Za-z])"),
+        re.compile(r"(?i:answer)\s*:\s*(?:\(\s*)?([A-J])" + letter_end),
     )
     json_ids = ("detectable_format:json_format", "own:json_schema")
     hedges = ("maybe", "perhaps", "possibly", "probably", "might", "i think", "i believe", "i guess", "not sure", "it seems")
@@ -79,6 +87,9 @@ _TAIL = r'''
         if isinstance(completion, dict):
             completion = completion.get("content", "")
         return str(completion)
+
+    def one_spaced(completion):
+        return re.sub(r"\s+", " ", as_text(completion))
 
     def visible(text):
         _, close, after = text.rpartition("</think>")
@@ -97,18 +108,25 @@ _TAIL = r'''
             return Fraction(top) / Fraction(bottom), 0
         return Fraction(value), len(value.partition(".")[2])
 
+    def half_up(value, places):
+        """value rounded to places decimals, a tie away from zero (0.125 -> 0.13, -0.125 -> -0.13)."""
+        scale = 10**places
+        units = math.floor(abs(value) * scale + Fraction(1, 2))
+        return Fraction(units if value >= 0 else -units, scale)
+
     def number_right(value, gold):
         try:
             got, _ = to_fraction(value)
             want, places = to_fraction(gold)
         except (ValueError, ZeroDivisionError, TypeError):
             return False
-        return got == want or (places > 0 and round(got, places) == want)
+        return got == want or (places > 0 and half_up(got, places) == want)
 
     def json_object(text):
         value = text.strip()
         value = re.sub(r"^```(?:json|JSON)?\s*", "", value)
-        value = re.sub(r"\s*```$", "", value)
+        if value.endswith("```"):
+            value = value[:-3].rstrip()
         try:
             value = json.loads(value)
         except ValueError:
@@ -149,7 +167,9 @@ _TAIL = r'''
             return json_letter(value, n_options_of(item)), None
         if kind == "number":
             found = list(number_rule.finditer(text))
-            return (found[-1].group(1), found[-1].span()) if found else (None, None)
+            if not found or number_goes_on.match(text, found[-1].end()):
+                return None, None  # no answer, or the front of a longer number (1.5e3, 1.5 \\times 10^3, 3 1/2)
+            return found[-1].group(1), found[-1].span()
         for rule in letter_rules:
             found = list(rule.finditer(text))
             if found:
@@ -162,7 +182,7 @@ _TAIL = r'''
             return picked is not None and number_right(picked, gold)
         if any(i in ids for i in json_ids):
             return picked is not None and isinstance(gold, str) and picked == gold.strip().upper()
-        return mmlu_pro_reward([completion], extra_data=[item])[0] == 1.0
+        return mmlu_pro_reward([one_spaced(completion)], extra_data=[item])[0] == 1.0
 
     # ---- own rules: check(text, kwargs, ctx) -> bool; text is the stripped visible answer
 
@@ -313,9 +333,20 @@ _TAIL = r'''
         at = line_at(r, c["span"][0])
         return at > bullets[-1] and not re.match(r"^\s*[-*] ", lines[at])
 
+    def heading(line):
+        """The name of a "## name" / "### name" line (what ^#{2,3}\\s+(.+?)\\s*$ reads, by hand), else None."""
+        hashes = len(line) - len(line.lstrip("#"))
+        rest = line[hashes:]
+        if hashes not in (2, 3) or not re.match(r"\s", rest):
+            return None
+        name = rest.strip()
+        if name:
+            return name
+        return rest[-1] if len(rest) >= 2 else None
+
     def own_md_headings(r, k, c):
         lines = lines_of(r)
-        heads = [(i, m.group(1)) for i, line in enumerate(lines) if (m := re.match(r"^#{2,3}\s+(.+?)\s*$", line))]
+        heads = [(i, name) for i, line in enumerate(lines) if (name := heading(line)) is not None]
         names = [norm(n) for n in k["names"]]
         if [norm(h) for _, h in heads] != names or len(names) != 2 or c["span"] is None:
             return False
@@ -328,12 +359,14 @@ _TAIL = r'''
         lines = nonempty(r)
         if not lines or c["picked"] is None:
             return False
-        found = re.fullmatch(r"(?i)answer:\s*(.+?)\s*", lines[-1][1].replace("*", "").strip())
-        if found is None:
+        line = lines[-1][1].replace("*", "").strip()
+        head = re.match(r"(?i)answer:", line)
+        value = line[head.end() :].strip() if head else ""
+        if not value:
             return False
         if c["kind"] == "number":
-            return re.fullmatch(number_text + r"\s*%?", found.group(1)) is not None and number_right(found.group(1), c["picked"])
-        letter = re.fullmatch(r"\(?([A-J])\)?\.?", found.group(1))
+            return re.fullmatch(number_text + r"\s*%?", value) is not None and number_right(value, c["picked"])
+        letter = re.fullmatch(r"\(?([A-J])\)?\.?", value)
         return letter is not None and letter.group(1) == c["picked"]
 
     def own_option_text(r, k, c):
@@ -342,7 +375,11 @@ _TAIL = r'''
             return False
         text = norm(r)
         chosen = "ABCDEFGHIJ".index(picked)
-        return norm(options[chosen]) in text and not any(norm(o) in text for i, o in enumerate(options) if i != chosen)
+
+        def quoted(option):  # as whole words
+            return re.search(r"(?<!\w)" + re.escape(norm(option)) + r"(?!\w)", text) is not None
+
+        return quoted(options[chosen]) and not any(quoted(o) for i, o in enumerate(options) if i != chosen)
 
     def own_precision(r, k, c):
         value = str(c["picked"] or "").replace(",", "").replace("$", "").replace(" ", "").rstrip("%")
@@ -373,7 +410,7 @@ _TAIL = r'''
                 continue
             stated = found.group(2).replace(",", "")
             places = len(stated.partition(".")[2])
-            holds = value == Fraction(stated) or (places > 0 and round(value, places) == Fraction(stated))
+            holds = value == Fraction(stated) or (places > 0 and half_up(value, places) == Fraction(stated))
             if holds and number_right(stated, c["picked"]):
                 return True
         return False
@@ -431,7 +468,7 @@ _TAIL = r'''
         if c["span"] is not None:
             start, end = c["span"]
             text = r[:start] + " " * (end - start) + r[end:]
-        pairs = [(m.group(1), m.group(2), m.group(3)) for m in re.finditer(r"(-?)(\d+)\s*/\s*(\d+)", text)]
+        pairs = [(m.group(1), m.group(2), m.group(3)) for m in re.finditer(r"(-?)(?<!\d)(\d+)\s*/\s*(\d+)", text)]
         pairs += [(m.group(1), m.group(2), m.group(3)) for m in re.finditer(r"(-?)\\frac\{(\d+)\}\{(\d+)\}", text)]
         for sign, top, bottom in pairs:
             a, b = int(top), int(bottom)
@@ -448,10 +485,35 @@ _TAIL = r'''
             return False
         return words_form(int_words(int(value))) in words_form(r)
 
+    def quotes(text):
+        """What "([^"\\n]+)"|\u201c([^\u201d\\n]+)\u201d finds, in its order, by one scan per line."""
+        out = []
+        for line in lines_of(text):
+            i, open_straight, open_curly = 0, True, True  # False once no closing mark is left on the line
+            while i < len(line):
+                mark = line[i]
+                close = '"' if mark == '"' else "\u201d" if mark == "\u201c" else None
+                if close is None or not (open_straight if mark == '"' else open_curly):
+                    i += 1
+                    continue
+                j = line.find(close, i + 1)
+                if j < 0:
+                    if mark == '"':
+                        open_straight = False
+                    else:
+                        open_curly = False
+                    i += 1
+                elif j == i + 1:
+                    i += 1
+                else:
+                    out.append(line[i + 1 : j])
+                    i = j + 1
+        return out
+
     def own_stem_quote(r, k, c):
         stem = " " + " ".join(re.findall(r"\w+", str(c["stem"] or "").casefold())) + " "
-        for found in re.finditer(r'"([^"\n]+)"|\u201c([^\u201d\n]+)\u201d', r):
-            quoted = re.findall(r"\w+", (found.group(1) or found.group(2)).casefold())
+        for found in quotes(r):
+            quoted = re.findall(r"\w+", found.casefold())
             if len(quoted) >= int(k["n"]) and " " + " ".join(quoted) + " " in stem:
                 return True
         return False
@@ -468,13 +530,16 @@ _TAIL = r'''
 
     def own_confidence_line(r, k, c):
         lines = nonempty(r)
-        for found in re.finditer(r"(?im)^\s*\**confidence:\s*(\d{1,3})\s*%?\s*\**\s*$", r):
-            if not 0 <= int(found.group(1)) <= 100:
+        start = 0
+        for index, line in enumerate(lines_of(r)):
+            at, start = start, start + len(line) + 1
+            found = re.fullmatch(r"(?i)\**confidence:\s*(\d{1,3})\s*(?:%\s*)?\**", line.strip())
+            if found is None or not 0 <= int(found.group(1)) <= 100:
                 continue
             if "own:final_line" in c["ids"]:
-                if lines and line_at(r, found.start()) < lines[-1][0]:
+                if lines and index < lines[-1][0]:
                     return True
-            elif c["span"] is not None and found.start() >= c["span"][1]:
+            elif c["span"] is not None and at >= c["span"][1]:
                 return True
         return False
 
@@ -485,7 +550,7 @@ _TAIL = r'''
     def own_plain_text(r, k, c):
         if any(mark in r for mark in ("**", "__", "`", "|")):
             return False
-        return not re.search(r"(?m)^\s*(?:#|- |\* |\d+\. )", r)
+        return not any(re.match(r"\s*(?:#|- |\* |\d+\. )", line) for line in lines_of(r))
 
     own_checks = {
         "own:json_schema": (own_json_schema, {}),
@@ -512,6 +577,9 @@ _TAIL = r'''
 
     if _list_own:
         return {name: dict(spec[1]) for name, spec in own_checks.items()}
+    if _parts:
+        return {"number_rule": number_rule, "letter_value": letter_value, "letter_rules": letter_rules, "pick": pick,
+                "json_object": json_object, "heading": heading, "quotes": quotes, "own_checks": own_checks}  # fmt: skip
 
     def split_rules(item):
         """(own [(id, kwargs)], the row for if_constraints_reward or None); ValueError on a bad own rule."""
@@ -586,7 +654,7 @@ _TAIL = r'''
                 scores.append(float(if_constraints_reward([completion], extra_data=[item])[0]))
                 continue
             if not ids and kind == "letter":
-                scores.append(float(mmlu_pro_reward([completion], extra_data=[item])[0]))
+                scores.append(float(mmlu_pro_reward([one_spaced(completion)], extra_data=[item])[0]))
                 continue
             text = visible(as_text(completion))
             if kind not in ("letter", "number") or text is None:

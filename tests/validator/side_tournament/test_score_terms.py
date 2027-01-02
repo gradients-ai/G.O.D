@@ -1,5 +1,5 @@
-"""The additive score terms of the Cascade rounds (score_terms.py): the weights and their caps, the combined score and the
-shift of a model's per-question vector; the driver-side evaluation and storage are in test_round_terms.py."""
+"""The score terms of the Cascade rounds (score_terms.py): the weights and their caps, round 1's pooled MCQ items and the
+round score; the driver-side evaluation and storage are in test_round_terms.py."""
 
 import importlib
 
@@ -12,7 +12,6 @@ from validator.side_tournament import stages
 def test_each_term_has_one_named_constant_at_its_placeholder_value():
     assert score_terms.TERM_WEIGHTS == {
         "SIDE_R1_MMLU_PRO_WEIGHT": 0.25,
-        "SIDE_R1_MCQ_WEIGHT": 0.5,
         "SIDE_R2_HELDOUT_IF_WEIGHT": 0.25,
         "SIDE_FINAL_HELDOUT_IF_WEIGHT": 0.25,
         "SIDE_FINAL_HELDOUT_MATHS_WEIGHT": 0.25,
@@ -26,7 +25,7 @@ def test_each_term_has_one_named_constant_at_its_placeholder_value():
 def test_the_stages_carry_the_terms_with_their_constants():
     by_round = {item.round_number: {t.benchmark: (t.constant, t.weight) for t in item.score_terms} for item in stages.CASCADE}
     assert by_round == {
-        1: {score_terms.MCQ_TERM: ("SIDE_R1_MCQ_WEIGHT", score_terms.SIDE_R1_MCQ_WEIGHT)},
+        1: {score_terms.MCQ_TERM: (None, None)},  # pooled: no weight
         2: {"heldout:if": ("SIDE_R2_HELDOUT_IF_WEIGHT", score_terms.SIDE_R2_HELDOUT_IF_WEIGHT)},
         4: {
             "heldout:if": ("SIDE_FINAL_HELDOUT_IF_WEIGHT", score_terms.SIDE_FINAL_HELDOUT_IF_WEIGHT),
@@ -61,7 +60,7 @@ def test_the_combined_score_is_the_test_score_plus_each_weight_times_its_accurac
     # R2, worked example: maths test 0.62, held-out IF 0.80, weight 0.25 -> 0.62 + 0.20 = 0.82
     terms = stages.spec(stages.Stage.MATHS).score_terms
     total = score_terms.term_total(terms, {"heldout:if": 0.80})
-    assert total == pytest.approx(0.20) and score_terms.combined_score(0.62, total) == pytest.approx(0.82)
+    assert total == pytest.approx(0.20) and score_terms.round_score(0.62, 500, terms, {"heldout:if": 0.80}) == pytest.approx(0.82)
     final_terms = stages.spec(stages.Stage.CODE).score_terms
     both = score_terms.term_total(final_terms, {"heldout:if": 0.8, "heldout:maths": 0.4})
     assert both == pytest.approx(0.25 * 0.8 + 0.25 * 0.4)
@@ -73,10 +72,18 @@ def test_a_missing_or_failed_term_counts_zero():
     assert score_terms.term_total(terms, {"heldout:if": None, "heldout:maths": None}) == 0.0
 
 
-def test_shifting_adds_the_total_to_every_question_and_moves_the_mean_by_it():
-    vectors = {"a": [0.0, 1.0, 0.5], "b": [1.0, 1.0, 1.0]}
-    shifted = score_terms.shift_vectors(vectors, {"a": 0.2})
-    assert shifted["a"] == pytest.approx([0.2, 1.2, 0.7]) and shifted["b"] == [1.0, 1.0, 1.0]  # no total: unchanged
-    assert sum(shifted["a"]) / 3 == pytest.approx(sum(vectors["a"]) / 3 + 0.2)
-    assert vectors["a"] == [0.0, 1.0, 0.5]  # the input is not changed
-    assert max(shifted["a"]) > 1.0  # nothing clips to [0, 1]
+def test_round_1_is_the_mean_over_its_750_questions_each_counting_1():
+    (term,) = stages.spec(stages.Stage.IF).score_terms
+    assert term.pooled and term.benchmark == score_terms.MCQ_TERM and term.items == score_terms.R1_MCQ_ITEMS == 450
+    assert stages.spec(stages.Stage.IF).split_sizes["r1"] + term.items == 750
+    terms = (term,)
+    # IF test 0.40 on 300 questions, MCQ items 0.60 on 450: (120 + 270) / 750 = 0.52
+    assert score_terms.round_score(0.40, 300, terms, {score_terms.MCQ_TERM: 0.60}) == pytest.approx(0.52)
+    assert score_terms.round_score(0.40, 300, terms, {score_terms.MCQ_TERM: None}) == pytest.approx(120 / 750)  # 0 each
+    accuracy, items = {score_terms.MCQ_TERM: 0.6}, {score_terms.MCQ_TERM: 300}
+    assert score_terms.round_score(0.40, 300, terms, accuracy, items) == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="question count"):
+        score_terms.round_score(0.40, None, terms, {score_terms.MCQ_TERM: 0.6})
+    with pytest.raises(ValueError, match="pooled"):
+        score_terms.ScoreTerm("x", None)
+    assert not hasattr(score_terms, "SIDE_R1_MCQ_WEIGHT")

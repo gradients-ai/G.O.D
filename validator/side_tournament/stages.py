@@ -14,18 +14,20 @@ SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the fin
 boss trains in no round; the code round's winner meets its stored benchmark scores (the crown, final.py). Each miner
 submits once, before round 1: one repo (script) and one answers file per stage. Each stage has its own hidden pool,
 drawn after the deadline with its own seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question
-set; a stage's pool holds the split its round tests on (r1, r2 or final), a spare split for the top-ups of an undecided
-cut and, for the IF and maths stages, the held-out splits later rounds add to their score (WanderingWeights, 2027-01-01:
+set; a stage's pool holds the split its round tests on (r1, r2 or final), a spare split (a reserve no cut reads)
+and, for the IF and maths stages, the held-out splits later rounds add to their score (WanderingWeights, 2027-01-01:
 "not on the actual benchmark, but from the test set", "also not in R1"): the IF pool holds gate_r2 (round 2's held-out IF
 term) and gate_final (the final's), the maths pool gate_final (the final's held-out maths term). A held-out split is never a
-round's test set or a top-up. Each stage's question set is one file (WanderingWeights, 2027-01-02: "Just call it pool",
+round's test set or in the spare. Each stage's question set is one file (WanderingWeights, 2027-01-02: "Just call it pool",
 "have them all together"): every question in it is a candidate for the draw, and the miners' training data is the whole
 file minus the week's drawn ids.
 
-A round's score is its stage's test score plus fixed weights times held-out accuracies (StageSpec.score_terms, the weights
-and the rule in score_terms.py): round 1 the MCQ term (MMLU-Pro + GPQA, half of its items with format rules), round 2
-held-out IF, the final held-out IF and held-out maths. No stage keeps a pass/fail regression check. Round 1's test split
-and top-ups are half checkable IF questions when the IF set holds them (pool.CHECKABLE_SPLITS).
+A round's score is one number (StageSpec.score_terms, the rule in score_terms.py): round 1 the mean over 750 questions, its
+IF test split's R1_IF_QUESTIONS and the pooled MCQ items (MMLU-Pro and the harder source, half of them with format rules),
+each counting 1; round 2 its test score plus weight x held-out IF, the final its test score plus weight x held-out IF and
+weight x held-out maths. The cut keeps the top of the round by that score (advance.rank), with no paired test and no
+extra questions. No stage keeps a pass/fail regression check. Round 1's test split and its spare split are half checkable
+IF questions when the IF set holds them (pool.CHECKABLE_SPLITS).
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
@@ -68,13 +70,12 @@ QUESTION_ID_KEY_ENV = "SIDE_QUESTION_ID_KEY_{stage}"  # e.g. SIDE_QUESTION_ID_KE
 POOL_SPLITS_ENV = "SIDE_POOL_SPLITS_{stage}"  # e.g. SIDE_POOL_SPLITS_CODE="final=300,spare=200"
 
 # Gate eval sets are stored under round_number GATE_KEY_BASE * round + benchmark index (C7). They do not collide with the
-# scan (0), a round (1..4) or its extensions (round * 100 + 1..99, extensions.extension_key).
+# scan (0) or a round (1..4).
 GATE_KEY_BASE = 1000
 MAX_GATE_BENCHMARKS = 99
 # The benchmark index (gates.GATE_BENCHMARK_INDEX) of each stage's held-out gate ("heldout:<stage>"), kept here so
 # stage_of_eval_key can name the stage (and so the question id key) of a held-out gate set. 0..4 are the public benchmarks.
 HELDOUT_GATE_INDEX = {"if": 5, "maths": 6}
-EXTENSION_KEY_BASE = 100  # extension e of round n is stored under n * 100 + e (extensions.extension_key)
 
 # Where a "stage_manifest" stage's frozen file set lives: <prefix>manifest.json plus the files it lists, in the bucket
 # SIDE_DATASET_BUCKET (default: the validator's S3_BUCKET_NAME). Every value can be set per stage by env.
@@ -101,7 +102,11 @@ ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the
 # once on one 8x box, gpu_requirements.SIDE_FINAL_*).
 R2_FIELD = 9
 FINAL_FIELD = 3
-TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
+# WanderingWeights, 2027-01-02: round 1's IF test is 300 questions (150 checkable, 150 plain), beside its 450 MCQ items.
+R1_IF_QUESTIONS = 300
+# Each stage's spare split: SPARE_ROUNDS times its round split (IF 900, maths 1,500), the code set 500 (it is small). No
+# cut reads it (the cut is by score alone); it stays out of the miners' training file, a reserve an operator can re-test on.
+SPARE_ROUNDS = 3
 GATE_QUESTIONS = 300  # bot default: the held-out gate_r2 split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
 FINAL_GATE_QUESTIONS = 500  # WanderingWeights, 2027-01-02: each held-out gate_final split (IF and maths), up from 300
 
@@ -125,7 +130,7 @@ class StageSpec:
     stage: Stage
     round_number: int
     split: str  # the pool split the round tests on
-    # the stage pool in draw order: the round's split, the spare split (top-ups), then its held-out gate splits (if any)
+    # the stage pool in draw order: the round's split, the spare split (a reserve), then its held-out gate splits (if any)
     split_sizes: dict[str, int]
     question_id_key: str  # the key of the question id in a row's extra JSON
     dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
@@ -170,10 +175,10 @@ STAGES: dict[Stage, StageSpec] = {
         stage=Stage.IF,
         round_number=1,
         split="r1",
-        # default: three top-ups; WanderingWeights, 2027-01-01: the IF pool also holds R2's and the final's held-out gates
+        # WanderingWeights, 2027-01-01: the IF pool also holds R2's and the final's held-out gates
         split_sizes={
-            "r1": ROUND_QUESTIONS,
-            SPARE_SPLIT: 3 * TOP_UP_QUESTIONS,
+            "r1": R1_IF_QUESTIONS,
+            SPARE_SPLIT: SPARE_ROUNDS * R1_IF_QUESTIONS,
             GATE_SPLIT_R2: GATE_QUESTIONS,
             GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS,
         },
@@ -183,7 +188,7 @@ STAGES: dict[Stage, StageSpec] = {
         # 2027-01-02)
         reward_function="validator.tasks.rewards.answer_rules:answer_rules_reward_function",
         keep_after=R2_FIELD,
-        score_terms=R1_TERMS,  # WanderingWeights, 2027-01-02: R1 adds the MCQ term (MMLU-Pro + GPQA, half ruled)
+        score_terms=R1_TERMS,  # WanderingWeights, 2027-01-02: R1's 450 MCQ items, pooled with the 300 IF questions
         # The IF set built by build_if_dataset.py (58,091 questions), its train.jsonl and test.jsonl of 2027-01-01 merged
         # into one pool.jsonl by merge_stage_pool.py, in side/datasets/if/2027-01-02/.
         dataset_version="2027-01-02",
@@ -195,8 +200,8 @@ STAGES: dict[Stage, StageSpec] = {
         stage=Stage.MATHS,
         round_number=2,
         split="r2",
-        # default: three top-ups; WanderingWeights, 2027-01-01: the maths pool also holds the final's held-out gate
-        split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS, GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS},
+        # WanderingWeights, 2027-01-01: the maths pool also holds the final's held-out gate
+        split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: SPARE_ROUNDS * ROUND_QUESTIONS, GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS},
         question_id_key="task_id",  # the Affine build's extra.task_id
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
@@ -219,9 +224,9 @@ STAGES: dict[Stage, StageSpec] = {
         stage=Stage.CODE,
         round_number=SIDE_FINAL_ROUND_NUMBER,
         split="final",
-        # default: the code set is small (a 1,200-row sample gave 414 problems), so one top-up; SIDE_POOL_SPLITS_CODE
-        # fits it to the built set
-        split_sizes={"final": ROUND_QUESTIONS, SPARE_SPLIT: TOP_UP_QUESTIONS},
+        # default: the code set is small (a 1,200-row sample gave 414 problems), so one round's worth of spare;
+        # SIDE_POOL_SPLITS_CODE fits it to the built set
+        split_sizes={"final": ROUND_QUESTIONS, SPARE_SPLIT: ROUND_QUESTIONS},
         question_id_key="task_id",  # build_code_dataset.question_row writes extra.task_id (and the same value as id)
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
@@ -350,16 +355,15 @@ def gate_eval_key(round_number: int, benchmark_index: int) -> int:
 
 
 def stage_of_eval_key(key: int) -> Stage | None:
-    """The stage whose questions an eval set key holds: a round (1, 2, 4), one of its extensions (round * 100 + e) or a
-    held-out gate set (gate_eval_key(round, HELDOUT_GATE_INDEX[stage]): a slice of that stage's pool). None for any other
-    key (the scan's 0, a public benchmark's gate set: its questions are a benchmark's, not a stage's)."""
+    """The stage whose questions an eval set key holds: a round (1, 2, 4) or a held-out gate set (gate_eval_key(round,
+    HELDOUT_GATE_INDEX[stage]): a slice of that stage's pool). None for any other key (the scan's 0, a public benchmark's
+    gate set: its questions are a benchmark's, not a stage's)."""
     if key >= GATE_KEY_BASE:
         index = key % GATE_KEY_BASE
         held = [name for name, value in HELDOUT_GATE_INDEX.items() if value == index]
         return as_stage(held[0]) if held and key // GATE_KEY_BASE in CASCADE_ROUND_NUMBERS else None
-    round_number = key // EXTENSION_KEY_BASE if EXTENSION_KEY_BASE < key < GATE_KEY_BASE else key
     try:
-        return stage_of_round(round_number)
+        return stage_of_round(key)
     except UnknownStageError:
         return None
 

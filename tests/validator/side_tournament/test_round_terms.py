@@ -63,7 +63,8 @@ def world(monkeypatch):
         if (candidate_repo, name) in w.repo_fault:
             run.per_benchmark[name] = {"error": w.repo_fault[(candidate_repo, name)], "repo_fault": True}
             return run
-        run.per_benchmark[name] = {"challenger_mean": w.accuracy.get((candidate_repo, name), 0.5), "n_items": 10}
+        n_items = 450 if name == "mcq_term" else 10
+        run.per_benchmark[name] = {"challenger_mean": w.accuracy.get((candidate_repo, name), 0.5), "n_items": n_items}
         return run
 
     async def alert(config, message):
@@ -78,29 +79,36 @@ def world(monkeypatch):
     return w
 
 
+TEST_N = 300  # round 1's IF split
+
+
 async def _step(w, n, players=PLAYERS, means=MEANS, week_one=False):
-    return await round_terms.run_terms_step(TID, n, players, means, w.config, week_one=week_one)
+    sizes = {hotkey: TEST_N for hotkey in players}
+    return await round_terms.run_terms_step(TID, n, players, means, w.config, week_one=week_one, test_sizes=sizes)
 
 
-async def test_round_1_evaluates_every_entrant_alone_on_the_mcq_term_and_stores_the_parts(world):
+async def test_round_1_evaluates_every_entrant_alone_on_the_mcq_term_and_pools_its_questions(world):
     term = "mcq_term"
     world.accuracy = {("org/r1-h1", term): 0.40, ("org/r1-h2", term): 0.80, ("org/r1-h3", term): 0.0}
     assert await _step(world, 1) is True
     assert sorted(world.calls) == sorted((1, None, repo, ("mcq_term",), True) for repo in PLAYERS.values())  # alone, at once
     by_hotkey = {r["hotkey"]: r for r in world.rows}
     h2 = by_hotkey["h2"]["details"]
-    assert h2["test_mean"] == 0.50 and h2["term_total"] == pytest.approx(0.40) and h2["combined_score"] == pytest.approx(0.90)
+    # one mean over all 750 questions: (0.50 x 300 + 0.80 x 450) / 750 = 0.68
+    assert h2["test_mean"] == 0.50 and h2["combined_score"] == pytest.approx(0.68) and h2["test_n"] == TEST_N
+    assert h2["term_total"] == pytest.approx(0.18)
     assert h2["terms"]["mcq_term"] == {
         "accuracy": 0.80,
-        "weight": 0.5,
-        "constant": "SIDE_R1_MCQ_WEIGHT",
-        "contribution": pytest.approx(0.40),
+        "weight": None,
+        "constant": None,
+        "contribution": pytest.approx(0.18),
         "error": None,
-        "n_items": 10,  # the set's fingerprint, as the gate row gives it
+        "pooled": True,
+        "n_items": 450,  # the set's fingerprint, as the gate row gives it
     }
-    assert by_hotkey["h2"]["score"] == pytest.approx(0.90) and by_hotkey["h2"]["benchmark"] == round_terms.SCORE_TERMS_BENCHMARK
+    assert by_hotkey["h2"]["score"] == pytest.approx(0.68) and by_hotkey["h2"]["benchmark"] == round_terms.SCORE_TERMS_BENCHMARK
     assert await round_terms.term_totals(TID, 1, world.config.psql_db) == {
-        "h1": pytest.approx(0.20), "h2": pytest.approx(0.40), "h3": 0.0
+        "h1": pytest.approx(0.48 - 0.60), "h2": pytest.approx(0.18), "h3": pytest.approx(0.16 - 0.40)
     }  # fmt: skip
 
 

@@ -36,13 +36,13 @@ Stages, in order (what in the database says the stage is done; the returned name
                every live entrant is ready, excluded, or held past SIDE_REVIEW_HOLD_HOURS after the draw.
   r1           start model stored (side_sql.start_side_round) -> round task (rounds.create_side_round_task, every ready
                entrant from the start model, each with its IF answers file; 2 x H100, 1 h) -> trainings and evaluations ->
-               evals.collect_round_evals -> terms (r1-terms: round_terms.run_terms_step, every player's MMLU-Pro
-               accuracy, no cap) -> cut (extensions.round_cut on the combined scores: top 9) -> review (_review_field:
-               the code review of round 1's top 9, review.review_side_submissions and review.review_side_stages for
-               those hotkeys; a caught one is replaced by the next by mean, reviewed too, until 9 are clean or round 1 is
-               exhausted; a held one waits SIDE_REVIEW_HOLD_HOURS after round 1's evals) -> publish
-               (_publish_round: winner = the first by combined score whose repo is full weights, advancers = the reviewed
-               field).        done: side_round_results.published_at
+               evals.collect_round_evals -> terms (r1-terms: round_terms.run_terms_step, every player's 450 MCQ items,
+               no cap) -> cut (round_cut.round_cut on the round scores, the mean over 750 questions: top 9) -> review
+               (_review_field: the code review of round 1's top 9, review.review_side_submissions and
+               review.review_side_stages for those hotkeys; a caught one is replaced by the next in the ranking, reviewed
+               too, until 9 are clean or round 1 is exhausted; a held one waits SIDE_REVIEW_HOLD_HOURS after round 1's
+               evals) -> publish (_publish_round: winner = the first in the ranking whose repo is full weights,
+               advancers = the reviewed field).        done: side_round_results.published_at
   r2           the same for round 1's reviewed field (2 x H100, 2 h; r2-terms: the held-out IF accuracy of up to 9), cut to
                the top 3 (already reviewed: nobody new).
   final        final.run_final_step each cycle with round 2's three advancers, from round 2's published start for the next
@@ -51,9 +51,11 @@ Stages, in order (what in the database says the stage is done; the returned name
                running; an operator may conclude or fail it (ops/tools/side_tournament/final_operator.py) only while
                no benchmark run of it is live (final.live_benchmark_runs); a verdict it records completes the
                tournament.
-A round's score is its stage's test score plus fixed weights times held-out accuracies (score_terms.py): the terms of every
-player of the round are evaluated and stored before its cut (round_terms), and the cut, the winner and the final's
-challenger all rank by the combined score. No round has a pass/fail regression check.
+A round's score is one number (score_terms.py): round 1 the mean over its 750 questions (the IF test's 300 and the 450 MCQ
+items, each counting 1), round 2 and the final their stage's test score plus fixed weights times held-out accuracies. The
+terms of every player of the round are evaluated and stored before its cut (round_terms), and the cut, the winner and the
+final's challenger all rank by that score alone (advance.rank: ties by the test mean, then a draw seeded by the stage
+pool's seed). No paired test, no extra questions, no pass/fail regression check.
 Round tasks go through the normal task evaluation of the lifecycle (their per-question losses are what collect_round_evals
 reads), so lifecycle is deliberately not told to skip them.
 
@@ -100,13 +102,13 @@ from validator.side_tournament import copy_stage
 from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
-from validator.side_tournament import extensions
 from validator.side_tournament import gates
 from validator.side_tournament import pool
 from validator.side_tournament import prep_worker
 from validator.side_tournament import publish
 from validator.side_tournament import reveal
 from validator.side_tournament import review
+from validator.side_tournament import round_cut
 from validator.side_tournament import round_terms
 from validator.side_tournament import rounds
 from validator.side_tournament import scan
@@ -162,9 +164,6 @@ SIDE_FINAL_EVAL_HOURS = 2.0  # the sharded code eval of the finalists on the fin
 SIDE_FINAL_GATE_HOURS = 3.0  # the finalists' held-out IF and maths term evals (at once) and the start model's, for the crown hold
 SIDE_FINAL_VERIFY_HOURS = 1.0  # the Runpod re-run of the crown benchmarks' slice (lium.slice_agrees)
 SIDE_FINAL_BUDGET_MARGIN = 1.25
-# Whether an undecided cut may also use the stage pool's final split once the spare split is used up
-# (extensions.reserve_ids). In the cascade only the code stage has a final split, and it has no cut: off.
-SIDE_FINAL_SPLIT_FOR_EXTENSIONS = False
 SIDE_REVIEW_PASS = review.ALLOWED
 SIDE_REVIEW_EXCLUDED = review.EXCLUDED
 
@@ -330,10 +329,8 @@ async def load_pool_source(config: Config, stage: stages.Stage | str = stages.DE
     return await load_stage_source(config, stage)
 
 
-async def load_extension_records(
-    config: Config, task, question_ids: list[str], stage: str = stages.Stage.MATHS.value
-) -> list[dict]:
-    """The test records of an extension's (or a held-out gate's) questions, cut from the stage's question set and written
+async def load_stage_records(config: Config, task, question_ids: list[str], stage: str = stages.Stage.MATHS.value) -> list[dict]:
+    """The test records of some of a stage's questions (a held-out gate's), cut from the stage's question set and written
     as prep writes a round task's test file (round_test_set.question_rows, the task's GRPO columns, change_to_json_format),
     from the stage file set the task was made from (task.ds is its source_ref, else ValueError)."""
     from validator.side_tournament import stage_data
@@ -352,7 +349,7 @@ async def load_extension_records(
     # The stage files carry the raw "extra" column (stage_task); a task read back from the database names the standard
     # column (extra_data) instead, which would leave "extra" unrenamed and the ids dropped from the records.
     raw = task.model_copy(update={"extra_column": "extra"})
-    picked = question_rows(questions_ds, set(question_ids), "extension questions", key=key, stage=stage.value)
+    picked = question_rows(questions_ds, set(question_ids), "held-out questions", key=key, stage=stage.value)
     rows = standardize_grpo_column_names(picked, raw)
     return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
@@ -1005,17 +1002,9 @@ async def _round_settled(task_id: str, db) -> bool:
     return succeeded <= done
 
 
-async def _round_cut(run: _Run, round_number: int) -> advance.CutResult | None:
-    """The round's settled cut, or None while an extension of it is planned or evaluated (extensions.round_cut)."""
-    task_id = await _round_task_id(run.tournament_id, round_number, run.db)
-    return await extensions.round_cut(
-        run.tournament_id,
-        round_number,
-        task_id,
-        run.config,
-        load_records=load_extension_records,
-        final_split_available=SIDE_FINAL_SPLIT_FOR_EXTENSIONS,
-    )
+async def _round_cut(run: _Run, round_number: int) -> advance.CutResult:
+    """The round's cut (round_cut.round_cut: the top advance.ROUND_KEEP by round score)."""
+    return await round_cut.round_cut(run.tournament_id, round_number, run.db)
 
 
 async def _start_round(run: _Run, item: stages.StageSpec, players: list[str], start: tuple[str, str | None]) -> str:
@@ -1037,7 +1026,7 @@ async def _start_round(run: _Run, item: stages.StageSpec, players: list[str], st
 
 
 def _ranking(cut: advance.CutResult) -> list[str]:
-    """The round's players best first: the cut's advancers in their order, then everyone else by mean (the cut's)."""
+    """The round's players best first: the cut's advancers in their order, then everyone else in the cut's ranking."""
     advanced = [h for h in cut.advanced if h != BOSS_HOTKEY]
     rest = [m.hotkey for m in cut.miners if m.hotkey not in advanced and m.hotkey != BOSS_HOTKEY]
     return [*advanced, *rest]
@@ -1091,11 +1080,12 @@ async def _review_field(run: _Run, n: int, cut: advance.CutResult, now: datetime
     return field_
 
 
-def winner_candidates(field_: list[str], vectors: dict[str, list[float]]) -> list[str]:
-    """Who may win the round, in the order they are tried (DP3): the reviewed advancers, by mean on the round's questions
-    (the cut's: vectors are shifted by each model's term total, combined_round_vectors, so the mean is the combined
-    score), best first. The boss plays no round."""
-    return sorted((h for h in dict.fromkeys(field_) if h in vectors and h != BOSS_HOTKEY), key=lambda h: (-_mean(vectors[h]), h))
+def winner_candidates(field_: list[str], ranking: list[str]) -> list[str]:
+    """Who may win the round, in the order they are tried (DP3): the reviewed advancers in the round's ranking
+    (round_cut.round_ranking: by round score, ties by test mean, then the seeded draw), best first. The boss plays no
+    round."""
+    advancers = set(field_)
+    return [h for h in dict.fromkeys(ranking) if h in advancers and h != BOSS_HOTKEY]
 
 
 async def _notify(run: _Run, message: str) -> None:
@@ -1118,6 +1108,7 @@ async def _round_terms(run: _Run, n: int, task_id: str) -> bool:
         if name:
             players[hotkey] = _output_repo(name)
     means = {hotkey: _mean(vectors[hotkey]) for hotkey in players}
+    sizes = {hotkey: len(vectors[hotkey]) for hotkey in players}
     parts = None
     item = stages.spec(stages.stage_of_round(n))
     if item.stage in pool.CHECKABLE_STAGES:
@@ -1130,26 +1121,24 @@ async def _round_terms(run: _Run, n: int, task_id: str) -> bool:
                 parts = {hotkey: round_terms.test_parts(plan, vectors[hotkey], checkable, tail) for hotkey in players}
             except ValueError as e:
                 logger.error(f"Side round {n} of {tid}: no checkable / plain parts stored: {e}")
-    if parts is None:
-        return await round_terms.run_terms_step(tid, n, players, means, run.config)
-    return await round_terms.run_terms_step(tid, n, players, means, run.config, test_parts=parts)
+    return await round_terms.run_terms_step(tid, n, players, means, run.config, test_parts=parts, test_sizes=sizes)
 
 
 async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result: dict, field_: list[str]) -> str:
     """Pick the round's winner and publish the round once (side_sql.publish_side_round_result).
 
-    field_ is the round's reviewed advancers (_review_field). Candidates (winner_candidates) are tried in order of combined
-    score (the test score plus the score terms): the first whose trained repo is full weights (its hub revision is pinned)
+    field_ is the round's reviewed advancers (_review_field). Candidates (winner_candidates) are tried in the round's
+    ranking (by round score): the first whose trained repo is full weights (its hub revision is pinned)
     wins, and its model is every player's start model in the next round. No regression check runs. Nobody qualifies:
     carried forward (the next round starts from this round's start model). The advancers advance either way, but a
     candidate whose repo is not full weights (an adapter, D10: full weights only) fails the round and is not carried to the
     next one. (An adapter upload's eval already fails, single_grpo_absolute FULL_WEIGHTS_ONLY_REASON, so it has no vector
     and is not in the cut; this check is the relay's own.)"""
     tid, n, db = run.tournament_id, item.round_number, run.db
-    vectors = await extensions.combined_round_vectors(tid, n, db)
+    ranking = await round_cut.round_ranking(tid, n, db)
     tried: list[dict] = []
     winner: tuple[str, str, str | None] | None = None
-    for hotkey in winner_candidates(field_, vectors):
+    for hotkey in winner_candidates(field_, ranking):
         repo = _output_repo(await task_sql.get_expected_repo_name(UUID(task_id), hotkey, db))
         try:
             revision, rejection = await check_winner_model(repo)
@@ -1182,7 +1171,7 @@ async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result
 
 async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
     """The final (code round): round 2's advancers (its top stages.FINAL_FIELD, reviewed), from round 2's published start
-    for the next round (its winner, or its start carried forward), then the crown of the best of them by mean against
+    for the next round (its winner, or its start carried forward), then the crown of the best of them by round score against
     the boss's stored scores (final.run_final_step)."""
     tid, db = run.tournament_id, run.db
     n = last["round_number"]
@@ -1304,13 +1293,7 @@ async def _rounds_and_final(run: _Run, r1_players: list[str] | None, final_step,
             return f"r{n}-evals"
         if not await _round_terms(run, n, task_id):
             return f"r{n}-terms"
-        try:
-            cut = await _round_cut(run, n)
-        except (NotImplementedError, evals.SideEvalError) as e:
-            logger.error(f"Side tournament {tid}: round {n}'s cut cannot go on yet: {e}")
-            return f"r{n}-hold"
-        if cut is None:
-            return f"r{n}-extension"
+        cut = await _round_cut(run, n)
         field_ = await _review_field(run, n, cut, now)
         if field_ is None:
             return f"r{n}-review"

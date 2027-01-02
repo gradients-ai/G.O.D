@@ -73,16 +73,17 @@ from validator.app.config import Config
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
+from validator.side_tournament import advance
 from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import gates
+from validator.side_tournament import round_cut
 from validator.side_tournament import round_terms
 from validator.side_tournament import rounds
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.evals import SideEvalError
-from validator.side_tournament.score_terms import shift_vectors
 from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
 from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import TrainingStatus
@@ -614,6 +615,15 @@ async def _conclude(
     return True
 
 
+async def _rank_finalists(tournament_id: str, hotkeys: list[str], raw: dict[str, list[float]], db) -> list[str]:
+    """The finalists best first by round score (the code test mean plus the stored term total), ties by the code test
+    mean, then the draw seeded by the code pool's seed (advance.rank)."""
+    totals = await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    test_means = {h: _mean(raw.get(h) or []) for h in hotkeys}
+    scores = {h: test_means[h] + totals.get(h, 0.0) for h in hotkeys}
+    return advance.rank(scores, test_means, await round_cut.tie_seed(tournament_id, stages.Stage.CODE, db))
+
+
 def _mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
@@ -713,8 +723,7 @@ async def run_final_step(
         if not trained:
             logger.error(f"Side final {tournament_id}: every evaluated finalist was dropped: nothing to rank (use fail)")
             return False
-    vectors = shift_vectors(raw, await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db))
-    ranked = sorted(trained, key=lambda h: (-_mean(vectors.get(h) or []), h))
+    ranked = await _rank_finalists(tournament_id, trained, raw, db)
     ranked += [h for h in placed if h not in trained]
     challenger, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
 
@@ -816,13 +825,10 @@ async def final_state(tournament_id: str, finalists: list[str], db) -> dict:
     evaluated finalists by round score and the live benchmark runs. Never a model's own score beyond the finalists' order."""
     verdict = await side_sql.get_side_final_verdict(tournament_id, db)
     candidates = await side_sql.get_side_final_candidates(tournament_id, db)
-    vectors = shift_vectors(
-        await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db),
-        await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db),
-    )
+    vectors = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
     terms = await round_terms.terms_state(tournament_id, SIDE_FINAL_ROUND_NUMBER, [h for h in finalists if vectors.get(h)], db)
-    evaluated = sorted(
-        (h for h in finalists if vectors.get(h) and h not in terms["dropped"]), key=lambda h: (-_mean(vectors[h]), h)
+    evaluated = await _rank_finalists(
+        tournament_id, [h for h in finalists if vectors.get(h) and h not in terms["dropped"]], vectors, db
     )
     return {
         "verdict": None if verdict is None else verdict.get("verdict_text"),

@@ -9,10 +9,12 @@ accuracy), as a background run (benchmark_jobs), so every (player, term) runs in
 weights has no test vector (its eval fails), so it has no terms and is not a player here.
 
 Storage: once every term of a player has a result, one side_benchmarks row (benchmark SCORE_TERMS_BENCHMARK, round, hotkey)
-holds the player's own parts, so the weights can be calibrated again: details carry the test mean (the round's own test
-split), each term's accuracy, weight and constant, the term total c and the combined score (test mean + c); the row's score
-is the combined score. The cut and the winner read the totals (term_totals). Round 1 also stores test_parts: the test
-split's mean and n over its checkable and its plain questions (test_parts), next to the one test mean the cut reads.
+holds the player's own parts, so the weights can be calibrated again: details carry the test mean and test_n (the round's
+own test split), each term's accuracy, weight and constant (a pooled term: pooled, n_items), the term total c and the
+combined score (score_terms.round_score; c = combined score - test mean); the row's score is the combined score. Round 1's
+combined score is the mean over its 750 questions (the IF test's 300 and the pooled MCQ items' 450). The cut and the
+winner read the totals (term_totals). Round 1 also stores test_parts: the test split's mean and n over its checkable and
+its plain questions (test_parts); its MCQ term entry carries the MCQ cells.
 
 A failure on our side never counts against a player. The term evals run in park mode with charge_repo
 (gates.run_round_gates): a failure the evaluator charges to the model itself (gates.is_repo_fault: no model, an adapter,
@@ -34,8 +36,7 @@ from core.logging import get_logger
 from validator.side_tournament import gates
 from validator.side_tournament import stages
 from validator.side_tournament.score_terms import ScoreTerm
-from validator.side_tournament.score_terms import combined_score
-from validator.side_tournament.score_terms import term_total
+from validator.side_tournament.score_terms import round_score
 
 
 logger = get_logger(__name__)
@@ -61,8 +62,9 @@ async def get_term_rows(tournament_id: str, round_number: int, db) -> dict[str, 
 
 
 async def term_totals(tournament_id: str, round_number: int, db) -> dict[str, float]:
-    """hotkey -> its term total c (sum of weight x accuracy), for the players whose terms are stored (not the dropped ones);
-    the cut adds it to the player's per-question test vector (score_terms.shift_vectors)."""
+    """hotkey -> its term total (the round score minus the test mean: the pooled questions' shift plus the weighted terms),
+    for the players whose terms are stored (not the dropped ones); the cut adds it to the player's test mean
+    (round_cut.round_scores)."""
     return {
         hotkey: float(details.get("term_total") or 0.0)
         for hotkey, details in (await get_term_rows(tournament_id, round_number, db)).items()
@@ -87,7 +89,7 @@ def term_keys(round_number: int) -> set[int]:
 async def drop_player(tournament_id: str, round_number: int, hotkey: str, reason: str, db) -> None:
     """An operator's decision: the player is out of the round (its term evals keep failing on our side, so the round would
     wait). Its score row is written marked dropped (no term total): run_terms_step is done with it (it never writes over
-    a stored row), and the cut (extensions.round_cut) and the final's ranking leave it out. Replaces a stored row."""
+    a stored row), and the cut (round_cut.round_cut) and the final's ranking leave it out. Replaces a stored row."""
     record = {DROPPED_KEY: reason or "dropped by an operator", "terms": {}, "term_total": 0.0, "combined_score": None}
     await side_sql.delete_side_benchmarks(tournament_id, SCORE_TERMS_BENCHMARK, db, round_number=round_number, hotkey=hotkey)
     await side_sql.insert_side_benchmark(
@@ -148,27 +150,40 @@ def test_parts(plan_ids: list[str], vector: list[float], checkable: set[str], ta
     return out
 
 
-def term_record(terms: tuple[ScoreTerm, ...], results: dict[str, dict], test_mean: float, parts: dict | None = None) -> dict:
+def term_record(
+    terms: tuple[ScoreTerm, ...],
+    results: dict[str, dict],
+    test_mean: float,
+    parts: dict | None = None,
+    test_n: int | None = None,
+) -> dict:
     """The stored parts of one player: results maps a term's benchmark to {"accuracy": float | None, "error": str | None}
-    and the set's fingerprint (FINGERPRINT_FIELDS, when the term has a result); parts (round 1): test_parts."""
+    and the set's fingerprint (FINGERPRINT_FIELDS, when the term has a result); parts (round 1): test_parts; test_n: the
+    test split's question count (needed by a pooled term). A term's contribution is what it adds to the test mean."""
     entries = {}
-    accuracies = {}
+    accuracies = {term.benchmark: results[term.benchmark].get("accuracy") for term in terms}
+    items = {term.benchmark: results[term.benchmark].get("n_items") for term in terms if term.pooled}
+    items = {name: int(n) for name, n in items.items() if n}
     for term in terms:
         result = results[term.benchmark]
-        accuracy = result.get("accuracy")
-        accuracies[term.benchmark] = accuracy
+        accuracy = accuracies[term.benchmark]
+        contribution = round_score(test_mean, test_n, (term,), accuracies, items) - test_mean
         entries[term.benchmark] = {
             "accuracy": accuracy,
             "weight": term.weight,
             "constant": term.constant,
-            "contribution": term.weight * float(accuracy or 0.0),
+            "contribution": contribution,
             "error": result.get("error"),
         }
+        if term.pooled:
+            entries[term.benchmark].update(pooled=True, n_items=items.get(term.benchmark, term.items))
         if result.get("repo_fault"):
             entries[term.benchmark]["repo_fault"] = True
         entries[term.benchmark].update({name: result[name] for name in FINGERPRINT_FIELDS if result.get(name) is not None})
-    total = term_total(terms, accuracies)
-    record = {"test_mean": test_mean, "terms": entries, "term_total": total, "combined_score": combined_score(test_mean, total)}
+    combined = round_score(test_mean, test_n, terms, accuracies, items)
+    record = {"test_mean": test_mean, "terms": entries, "term_total": combined - test_mean, "combined_score": combined}
+    if test_n is not None:
+        record["test_n"] = test_n
     if parts is not None:
         record["test_parts"] = parts
     return record
@@ -230,13 +245,14 @@ async def run_terms_step(
     config,
     week_one: bool = False,
     test_parts: dict[str, dict] | None = None,
+    test_sizes: dict[str, int] | None = None,
 ) -> bool:
     """One step of the round's term evals. players: hotkey -> its trained repo, every player with a test vector;
     test_means: hotkey -> its mean on the round's own test split (stored beside the terms). True once every player has its
     row; False while a term eval runs, retries or is parked (call again: the round is held). A round without terms is done
     at once. Every (player, term) without a result is started or polled at once. week_one (the final only): no champion
     yet, which the alert on a term counted 0 reads (zero_term_next_step). test_parts: hotkey -> its test_parts, stored
-    beside the test mean."""
+    beside the test mean. test_sizes: hotkey -> its test vector's length (a round with a pooled term needs it)."""
     terms = round_terms(round_number)
     if not terms:
         return True
@@ -262,7 +278,8 @@ async def run_terms_step(
         if len(results[hotkey]) < len(terms):
             continue
         parts = (test_parts or {}).get(hotkey)
-        record = term_record(terms, results[hotkey], float(test_means.get(hotkey, 0.0)), parts)
+        size = (test_sizes or {}).get(hotkey)
+        record = term_record(terms, results[hotkey], float(test_means.get(hotkey, 0.0)), parts, size)
         # never over a row written since this step read them (an operator's drop in another process): the drop stands
         await side_sql.insert_side_benchmark(
             tournament_id,

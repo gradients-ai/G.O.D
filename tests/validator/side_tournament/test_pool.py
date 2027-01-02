@@ -87,8 +87,8 @@ def test_stage_pools_have_their_stage_sizes_and_disjoint_splits(no_split_overrid
         assert len(ids) == len(set(ids)) == stages.spec(stage).pool_size
     assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "code").items()} == {"final": 500, "spare": 500}
     assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "if").items()} == {
-        "r1": 500,
-        "spare": 1500,
+        "r1": 300,
+        "spare": 900,
         "gate_r2": 300,
         "gate_final": 500,
     }

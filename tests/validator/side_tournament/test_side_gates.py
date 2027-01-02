@@ -659,7 +659,7 @@ def held(store, monkeypatch):
         return store.round_tasks.get(round_number)
 
     async def load_records(config, task, question_ids, stage):
-        """As load_extension_records: the stage's rows in the round task's test file columns (IF ids under extra.id)."""
+        """As load_stage_records: the stage's rows in the round task's test file columns (IF ids under extra.id)."""
         store.record_calls.append((task, list(question_ids), stage))
         key = stages.question_id_key(stage)
         return [
@@ -695,7 +695,7 @@ async def test_a_held_out_gate_set_is_the_rounds_split_with_the_stage_reward(hel
         assert [sharded_eval.record_question_id(r, key) for r in gate_set.records] == gate_set.question_ids
         assert not set(gate_set.question_ids) & {
             row["question_id"] for row in held.pool if row["split"] in ("r1", "r2", "spare")
-        }  # never a round's test or top-up question
+        }  # never a round's test or spare question
     assert set(_split_ids("if", "gate_r2")).isdisjoint(_split_ids("if", "gate_final"))
 
 
@@ -1305,7 +1305,7 @@ async def test_two_players_parked_on_one_term_are_each_alerted_once(store, monke
     assert len([m for m in alerts if "PARKED" in m]) == 2
 
 
-# ---- round 1's MCQ term: its row records the draw, the records hash and the cells; GPQA missing holds the term
+# ---- round 1's MCQ term: its row records the draw, the records hash and the cells; a missing harder-source file holds the term
 
 
 def _mcq_loaders(monkeypatch):
@@ -1313,6 +1313,7 @@ def _mcq_loaders(monkeypatch):
 
     monkeypatch.setitem(gates.GATE_LOADERS, "mmlu_pro", LOADERS["mmlu_pro"])
     monkeypatch.setitem(gates.GATE_LOADERS, "gpqa", LOADERS["gpqa"])
+    monkeypatch.setitem(gates.GATE_LOADERS, "supergpqa", LOADERS["supergpqa"])
     monkeypatch.setitem(gates.GATE_SIZES, "mmlu_pro", 500)
     gates._SET_CACHE.clear()
     return LOADERS
@@ -1324,9 +1325,11 @@ async def _mcq_step(store, candidate=X):
     )
 
 
-async def test_the_mcq_term_row_records_its_draw_records_hash_and_cells(store, monkeypatch, in_memory_benchmark_attempts):
+@pytest.mark.parametrize("hard", bcst.MCQ_TERM_HARD_SOURCES)
+async def test_the_mcq_term_row_records_its_draw_records_hash_and_cells(store, monkeypatch, in_memory_benchmark_attempts, hard):
     _if_pool(monkeypatch)
     loaders = _mcq_loaders(monkeypatch)
+    monkeypatch.setattr(bcst, "MCQ_TERM_HARD_SOURCE", hard)
     store.rates[(X, gates.MCQ_TERM)] = 0.4
     run = None
     for _ in range(4):
@@ -1337,31 +1340,37 @@ async def test_the_mcq_term_row_records_its_draw_records_hash_and_cells(store, m
     expected = gates.build_mcq_term_set("if-seed", loaders)
     assert row["seed"] == gates.term_draw_seed("if-seed") and row["set_hash"] == expected.set_hash
     assert row["records_hash"] == expected.records_hash and row["excluded_set_hash"] == expected.excluded_set_hash
-    assert row["n_items"] == 500 and row["challenger_mean"] == pytest.approx(0.4)
+    assert row["n_items"] == 450 and row["challenger_mean"] == pytest.approx(0.4)
     cells = row["cells"]
-    assert {name: cells[name]["n"] for name in gates.MCQ_CELLS} == {
-        "mmlu_pro:plain": 150, "mmlu_pro:ruled": 150, "gpqa:plain": 100, "gpqa:ruled": 100
+    names = gates.mcq_cell_names(hard)
+    assert {name: cells[name]["n"] for name in names} == {
+        "mmlu_pro:plain": 150, "mmlu_pro:ruled": 150, f"{hard}:plain": 75, f"{hard}:ruled": 75
     }  # fmt: skip
     # the fake solves the first 40% of the plan: the cells, read in the plan's order, recombine to the mean
-    solved = set(expected.question_ids[:200])
-    for name in gates.MCQ_CELLS:
+    solved = set(expected.question_ids[:180])
+    for name in names:
         ids = [q for q in expected.question_ids if expected.cells[q] == name]
         assert cells[name]["mean"] == pytest.approx(sum(q in solved for q in ids) / len(ids))
-    total = sum(cells[name]["mean"] * cells[name]["n"] for name in gates.MCQ_CELLS)
-    assert total / 500 == pytest.approx(row["challenger_mean"])
+    total = sum(cells[name]["mean"] * cells[name]["n"] for name in names)
+    assert total / 450 == pytest.approx(row["challenger_mean"])
     assert store.lookups == [] and all(TID in call[3] for call in store.eval_calls)  # the tournament's own set
 
 
-async def test_a_gpqa_file_that_cannot_be_loaded_holds_the_mcq_term_then_parks_it_never_a_0(
-    store, monkeypatch, alerts, in_memory_benchmark_attempts
+@pytest.mark.parametrize("hard", bcst.MCQ_TERM_HARD_SOURCES)
+async def test_a_harder_source_file_that_cannot_be_loaded_holds_the_mcq_term_then_parks_it_never_a_0(
+    store, monkeypatch, alerts, in_memory_benchmark_attempts, hard
 ):
     from ops.tools.benchmarks import gpqa
+    from ops.tools.benchmarks import supergpqa
 
     _if_pool(monkeypatch)
     _mcq_loaders(monkeypatch)
+    monkeypatch.setattr(bcst, "MCQ_TERM_HARD_SOURCE", hard)
     gates._SET_CACHE.clear()
     monkeypatch.delenv(bcst.GPQA_PATH_ENV, raising=False)
-    monkeypatch.setitem(gates.GATE_LOADERS, "gpqa", gpqa.load_items)  # the real loader: no file configured
+    monkeypatch.delenv(bcst.SUPERGPQA_PATH_ENV, raising=False)
+    real = {"gpqa": gpqa.load_items, "supergpqa": supergpqa.load_items}
+    monkeypatch.setitem(gates.GATE_LOADERS, hard, real[hard])  # the real loader: no file configured
     for _ in range(gates.GATE_PARK_AFTER + 2):
         assert await _mcq_step(store) is None  # held, never a row
     assert store.eval_calls == []

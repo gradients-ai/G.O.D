@@ -28,10 +28,15 @@ TB2_TASKS = 30  # tasks drawn from the pool for one final
 MMLU_PRO_QUESTIONS = 500
 # Bot default: the margin the ops harness (run_benchmark_gates) records next to the lower bound
 MMLU_PRO_MARGIN = 0.02
-# Round 1's MCQ term (WanderingWeights, 2027-01-02): MMLU-Pro 300 + GPQA 200 items per tournament, half of each source
-# ruled (carrying 1 or 2 format rules), half plain.
+# Round 1's MCQ items (WanderingWeights, 2027-01-02): MMLU-Pro 300 + 150 of a harder source per tournament, half of each
+# source ruled (carrying 1 or 2 format rules), half plain. They count in round 1's score one question each, with the IF
+# test's 300 (750 in all).
 MCQ_TERM_MMLU_PRO = 300
-MCQ_TERM_GPQA = 200
+MCQ_TERM_HARD = 150
+# The harder source: "supergpqa" (WanderingWeights, 2027-01-02: SuperGPQA's hard items, not gated) or "gpqa" (GPQA
+# extended, gated). One constant, so switching is one line; both loaders and their n-gram hashes stay.
+MCQ_TERM_HARD_SOURCES = ("gpqa", "supergpqa")
+MCQ_TERM_HARD_SOURCE = "supergpqa"
 
 # Per benchmark: the paired 99% lower bound of (challenger - boss), recorded next to its margin. The bootstrap itself (99%,
 # seeded) is validator.side_tournament.advance.accuracy_gap_lower_bound. It is reported per benchmark. gates.uplift_rule below is
@@ -183,6 +188,18 @@ GPQA_REVISION = "83022cefff930aea54f654c0b282e74b9eeda5c6"  # pinned 2027-01-02,
 GPQA_SHA256 = "0926ee24949d02ed6748eb75a2611546c34479e30ddc42efd01d6f1681aaa48a"
 GPQA_ITEMS = 542  # of the 546 rows: 4 have two equal options and are left out (gpqa.item_from_row)
 GPQA_PATH_ENV = "SIDE_GPQA_PATH"
+# SuperGPQA (round 1's MCQ items when MCQ_TERM_HARD_SOURCE is "supergpqa"; not a crown benchmark): 26,529 questions with
+# 4-10 lettered options, one JSONL file, ODC-BY, not gated. The validator reads a local copy pinned by sha256
+# (SUPERGPQA_PATH_ENV), never downloads it at runtime. The draw takes the SUPERGPQA_DIFFICULTIES items only (hard: 7,050
+# of the file; the gold letters are spread evenly, so each item keeps its own option order); the n-gram index holds
+# every item.
+SUPERGPQA_DATASET = "m-a-p/SuperGPQA"
+SUPERGPQA_FILE = "SuperGPQA-all.jsonl"
+SUPERGPQA_REVISION = "4430d4458112c7d4497fdcf94d7cc223313d6acf"  # pinned 2027-01-02
+SUPERGPQA_SHA256 = "28b998e70205ee95e540317b5adc06a06552a3961fb50b153df126b833f7a910"
+SUPERGPQA_ITEMS = 26_529
+SUPERGPQA_DIFFICULTIES = ("hard",)
+SUPERGPQA_PATH_ENV = "SIDE_SUPERGPQA_PATH"
 
 # Generation.
 MATHS_TEMPERATURE = 0.6

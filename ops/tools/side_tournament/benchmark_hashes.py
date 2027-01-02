@@ -11,13 +11,14 @@ TB2 from a local clone of its task repo (ops/tools/benchmarks/constants.TB2_DATA
 
 Commit the file it writes. Rebuild it when a benchmark's item set changes (a new LCB release, a new crown benchmark, a new
 maths source). Without --tb2-repo the file has no TB2 n-grams (printed). Side effects: downloads the benchmark pools,
-writes --out. GPQA is read from its pinned local file (ops/tools/benchmarks/gpqa.py, env SIDE_GPQA_PATH), never
-downloaded.
+writes --out. GPQA and SuperGPQA are read from their pinned local files (ops/tools/benchmarks/gpqa.py, env SIDE_GPQA_PATH;
+ops/tools/benchmarks/supergpqa.py, env SIDE_SUPERGPQA_PATH), never downloaded.
 
 --add NAME[,NAME] adds benchmarks to the existing file instead (its other benchmarks' n-grams kept as they are; the new
 benchmark's boilerplate n-grams are counted over its own items only; an n-gram already indexed keeps its owner):
 
     SIDE_GPQA_PATH=/data/gpqa/gpqa_extended.csv python -m ops.tools.side_tournament.benchmark_hashes --add gpqa
+    SIDE_SUPERGPQA_PATH=/data/supergpqa/SuperGPQA-all.jsonl python -m ops.tools.side_tournament.benchmark_hashes --add supergpqa
 """
 
 import argparse

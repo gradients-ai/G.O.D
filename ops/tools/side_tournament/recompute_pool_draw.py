@@ -4,7 +4,8 @@ The seeds are published once the tournament is completed (GET /cascade/pool-seed
 docs/miner_cascade.md). Each stage's pool is pool.draw_stage_pool(candidates, seed, stage, exclude): candidates are every
 question of the stage's frozen question set (source_ref: its one questions file; IF and maths pool.jsonl, code
 questions.jsonl), exclude
-the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows).
+the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows; for IF also
+the checkable questions that overlap the maths set, driver.maths_overlap_ids, so the maths set is downloaded too).
 
     python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--api-url URL | --base-url URL] [--pool pool.json]
         [--mcq-term] [--mmlu-pro-term]
@@ -17,12 +18,14 @@ every file the sha256 its manifest gives. No key or credential is needed. Checks
 of the candidate ids and of the excluded ids match the published ones, and the split sizes match; prints the sha256 of
 each split's sorted ids. With --pool (a JSON list of {"stage", "split", "question_id"} rows, e.g. an export of side_pool)
 the recomputed splits are also compared with it. With --mcq-term it also draws round 1's MCQ term from the IF seed
-(mcq_term_draw; needs the validator's dependencies, MMLU-Pro from the hub and the pinned GPQA file, env SIDE_GPQA_PATH)
-and prints its ids, set hash and records hash (the rules and GPQA's option order); --mmlu-pro-term draws the MMLU-Pro-only
-term (mmlu_pro_term_draw). Exit 1 on any mismatch. Writes nothing but its temporary files.
+(mcq_term_draw; needs the validator's dependencies, MMLU-Pro from the hub and the pinned file of the harder source,
+bcst.MCQ_TERM_HARD_SOURCE: SuperGPQA, env SIDE_SUPERGPQA_PATH, or GPQA, env SIDE_GPQA_PATH) and prints its ids, set hash
+and records hash (the rules and GPQA's option order); --mmlu-pro-term draws the MMLU-Pro-only term (mmlu_pro_term_draw).
+Exit 1 on any mismatch. Writes nothing but its temporary files.
 """
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -226,12 +229,24 @@ def mcq_term_draw(seeds: dict, build=None) -> dict:
     }
 
 
+def with_maths_overlap(source, maths_source):
+    """The IF source with the checkable questions that overlap the maths set excluded, as the validator's draw does
+    (driver._guard_maths_overlap, driver.maths_overlap_ids)."""
+    from validator.side_tournament.driver import maths_overlap_ids
+
+    overlap = maths_overlap_ids(source.candidates, [c.prompt for c in maths_source.candidates])
+    return dataclasses.replace(source, pool_excluded=source.pool_excluded | frozenset(overlap)) if overlap else source
+
+
 def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> int:
     failed = False
     for entry in seeds["stages"]:
         stage = stages.as_stage(entry["stage"])
         try:
-            splits = check_stage(entry, public_stage_source(stage, urls, scratch), rows)
+            source = public_stage_source(stage, urls, scratch)
+            if stage == stages.Stage.IF:
+                source = with_maths_overlap(source, public_stage_source(stages.Stage.MATHS, urls, scratch))
+            splits = check_stage(entry, source, rows)
         except (DrawMismatch, httpx.HTTPError) as e:
             print(f"MISMATCH {stage.value}: {e}" if isinstance(e, httpx.HTTPError) else f"MISMATCH {e}")
             failed = True
@@ -285,7 +300,9 @@ def main() -> None:
         "--mmlu-pro-term", action="store_true", help="also draw round 1's MMLU-Pro term items (loads MMLU-Pro from the hub)"
     )
     parser.add_argument(
-        "--mcq-term", action="store_true", help="also draw round 1's MCQ term (MMLU-Pro from the hub, GPQA from SIDE_GPQA_PATH)"
+        "--mcq-term",
+        action="store_true",
+        help="also draw round 1's MCQ term (MMLU-Pro from the hub, SuperGPQA or GPQA from its local file)",
     )
     args = parser.parse_args()
     sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool, args.mmlu_pro_term, args.mcq_term))
