@@ -157,6 +157,10 @@ GATE_BENCHMARK_INDEX = {
 }
 GATE_LABEL_PREFIX = "gate:"
 GATE_SEED_KEY = "side-gates"
+# The original model of every gate and crown eval (its tokenizer renders the prompts, its chat template and stop tokens are
+# used): the pinned base model, as the round tasks' (stage_task). Never a round's start model or the boss: those are
+# miner-trained repos, and a chat template is code that could add text to chosen prompts.
+GATE_ORIGINAL_MODEL = t_cst.AFFINE_GRPO_MODEL_ID
 # The public benchmarks' draw: one fixed seed for every tournament, so a set (and its hash) is the same every week and a
 # model's stored vector on it is reused from any tournament. Bump the version to draw new public sets.
 GATE_SET_VERSION = 1
@@ -1117,7 +1121,7 @@ async def run_round_gates(
                 run.per_benchmark[name] = value
         else:
             kind, value = await _grpo_step(
-                tournament_id, round_number, name, models, start_repo or candidate_repo, config, attempts, park, now
+                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now
             )
             if kind == "row":
                 row, vectors = value

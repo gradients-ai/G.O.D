@@ -330,6 +330,15 @@ async def test_both_models_are_scored_on_the_same_items_one_step_per_call(store)
     assert again == run and len(store.eval_calls) == 6
 
 
+async def test_gate_evals_take_the_tokenizer_and_chat_template_of_the_pinned_base_model(store):
+    # BASE plays the round's start model here; in round 2 and the final that is a miner-trained repo (and in the crown the
+    # boss), whose chat template is code: the eval task's original model is always the pinned base model (R15).
+    await _until_done(store, 1, BASE, X)
+    public = [task for task in store.eval_tasks if task.ds.startswith("side-gate/")]
+    assert public and {task.model_id for task in public} == {gates.GATE_ORIGINAL_MODEL}
+    assert gates.GATE_ORIGINAL_MODEL == t_cst.AFFINE_GRPO_MODEL_ID != BASE
+
+
 async def test_restart_mid_gate_resumes_with_the_missing_eval_only(store, monkeypatch):
     store.fail[X] = 3  # X's three evals fail in the first step; the start model's land
     assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None

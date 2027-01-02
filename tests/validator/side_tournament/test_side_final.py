@@ -76,9 +76,10 @@ async def test_the_crown_waits_for_the_lium_runner(monkeypatch):
     monkeypatch.setattr(lium, "crown_benchmarks_step", step)
     monkeypatch.setattr(final.gates, "run_round_gates", gates_run)
     assert await final._benchmark_scores(TID, "challenger", "boss", SimpleNamespace()) is None
-    assert calls[0][0][2:4] == ("challenger", "boss") and not calls[0][1]
+    # the original model (tokenizer, chat template) is the pinned base model, never the boss's or the challenger's repo
+    assert calls[0][0][2:4] == ("challenger", final.gates.GATE_ORIGINAL_MODEL) and not calls[0][1]
     # the boss too: measured again on this final when it has no stored vector from any tournament
-    assert calls[1][0][2:4] == ("boss", "boss") and calls[1][1] == {"other_tournaments": True}
+    assert calls[1][0][2:4] == ("boss", final.gates.GATE_ORIGINAL_MODEL) and calls[1][1] == {"other_tournaments": True}
     assert gate_calls == [(("tb2",), True)]  # only TB2 meanwhile (its own rentals), in park mode
 
 
@@ -625,6 +626,52 @@ async def test_a_finalist_whose_training_failed_leaves_the_other_as_the_challeng
     assert world.evaluated == [B] and world.regression_calls == [(b_repo, START)]
     assert world.verdict["winner_hotkey"] == B
     assert "its final training failed" in world.verdict["verdict_text"]
+
+
+def _failing_eval(world: World, monkeypatch, bad: set[str]):
+    """run_sharded_grpo_eval raises for the finalists in bad (a model that cannot be evaluated, R15), counting tries."""
+    tries: dict[str, int] = {}
+    good = final.sharded_eval.run_sharded_grpo_eval
+
+    async def run_eval(task, repo, plan, records, seed_key, ledger=None, eval_key=None):
+        hotkey = next(h for h in world.vectors if repo.endswith(h[:8]))
+        tries[hotkey] = tries.get(hotkey, 0) + 1
+        if hotkey in bad:
+            raise final.SideEvalError(f"shard combine failed for {hotkey[:8]}")
+        return await good(task, repo, plan, records, seed_key, ledger=ledger, eval_key=eval_key)
+
+    monkeypatch.setattr(final.sharded_eval, "run_sharded_grpo_eval", run_eval)
+    return tries
+
+
+@pytest.mark.asyncio
+async def test_a_finalist_whose_eval_keeps_failing_is_out_and_the_other_is_judged(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    tries = _failing_eval(world, monkeypatch, {A})
+    results = await _drive(world, config, calls=20)
+    assert results[-1] is True  # the verdict comes: A's failures never stall it
+    assert tries[A] == final.FINAL_EVAL_ATTEMPTS and tries[B] == 1  # B evaluated alongside, not after A
+    assert world.verdict["winner_hotkey"] == B and A not in world.candidates
+    assert "its final eval failed" in world.verdict["verdict_text"]
+
+
+@pytest.mark.asyncio
+async def test_every_finalist_eval_failing_parks_the_final_for_an_operator(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    alerts = []
+
+    async def alert(cfg, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(final.gates, "alert_operators", alert)
+    monkeypatch.setattr(final, "_FINAL_EVAL_PARK_ALERTED", set())
+    tries = _failing_eval(world, monkeypatch, {A, B})
+    results = await _drive(world, config, calls=20)
+    assert not any(results) and world.verdict is None  # likely ours, not theirs: no verdict drawn from it
+    assert tries == {A: final.FINAL_EVAL_ATTEMPTS, B: final.FINAL_EVAL_ATTEMPTS}  # no retry for ever
+    assert len(alerts) == 1 and "PARKED" in alerts[0]
 
 
 @pytest.mark.asyncio

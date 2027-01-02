@@ -10,8 +10,9 @@ and returns True once the verdict is recorded (a later call returns True at once
    (boss_reference_repo) and its stored benchmark scores;
 2. the final task is created (rounds.create_side_round_task, round 4, the code stage) for the finalists: SIDE_FINAL_HOURS
    on 4 x H100 each (gpu_requirements), from start_model_repo, each with its code answers file;
-3. once its training has settled, every finalist that trained is evaluated on the code pool's final split (sharded_eval);
-   the better by mean is the challenger (ties by hotkey), the other the runner-up;
+3. once its training has settled, every finalist that trained is evaluated on the code pool's final split (sharded_eval),
+   all at once; a finalist whose eval fails FINAL_EVAL_ATTEMPTS times is out, as a failed training is (every one failing
+   parks the final for an operator); the better by mean is the challenger (ties by hotkey), the other the runner-up;
 4. the challenger's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
    heldout:if and maths, no_regression_rule, as round 2), from week 2;
 5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, maths,
@@ -293,13 +294,78 @@ async def _final_task_id(tournament_id: str, config: Config) -> str | None:
     return str(tasks[0].task_id) if tasks else None
 
 
-async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], config: Config) -> bool:
-    """Evaluate the first trained model with no stored final eval; True when every trained model has one."""
+# A finalist's final eval is tried at most this many times (attempt rows keyed (SIDE_FINAL_ROUND_NUMBER,
+# final_eval_label(hotkey)), with the gates' backoff, so a restart keeps the count); then that finalist is out of the final
+# ("its final eval failed"), as a failed training is, and the other finalist is judged alone. When every trained finalist's
+# eval failed this often the final is parked for an operator (final_operator retry resets the counts, or fail).
+FINAL_EVAL_ATTEMPTS = bcst.GATE_EVAL_ATTEMPTS
+FINAL_EVAL_LABEL_PREFIX = "final-eval:"
+_FINAL_EVAL_PARK_ALERTED: set[str] = set()  # process-local: a restart alerts again
+
+
+def final_eval_label(hotkey: str) -> str:
+    return f"{FINAL_EVAL_LABEL_PREFIX}{hotkey}"
+
+
+async def _evaluate_finalists(
+    tournament_id: str, task_id: str, trained: list[str], config: Config
+) -> tuple[bool, dict[str, str]]:
+    """Start or poll the final eval of every trained finalist without a stored one, all at once (one finalist never waits
+    on another's). (done, failed): failed maps a finalist whose eval failed FINAL_EVAL_ATTEMPTS times to why; done is True
+    once every trained finalist is evaluated or failed. SideEvalError when the final's test file or plan is wrong (the
+    task's fault, not a finalist's: retried)."""
     db = config.psql_db
     done = {row["hotkey"] for row in await side_sql.get_side_evals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)}
-    todo = [hotkey for hotkey in trained if hotkey not in done]
+    attempts = await gates._attempts(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    now = gates._now()
+    failed: dict[str, str] = {}
+    due: list[str] = []
+    for hotkey in trained:
+        if hotkey in done:
+            continue
+        state = attempts.get((SIDE_FINAL_ROUND_NUMBER, final_eval_label(hotkey)))
+        gate, _ = gates._attempt_gate(state, False, now, "the final eval")
+        if gate == "closed":
+            failed[hotkey] = f"its final eval failed {FINAL_EVAL_ATTEMPTS} times (last: {(state or {}).get('last_error')})"
+        elif gate == "go":
+            due.append(hotkey)
+    todo = [hotkey for hotkey in trained if hotkey not in done and hotkey not in failed]
     if not todo:
-        return True
+        return True, failed
+    if not due:  # every remaining finalist is in its backoff
+        return False, failed
+    plan, records, task = await _final_plan(tournament_id, task_id, bool(done), db)
+    for hotkey in due:
+        polled = await _poll_final_eval(tournament_id, task_id, hotkey, task, plan, records, db)
+        if polled.state == benchmark_jobs.FAILED:
+            state = await gates.record_failure(
+                tournament_id, SIDE_FINAL_ROUND_NUMBER, SIDE_FINAL_ROUND_NUMBER, final_eval_label(hotkey), polled.error,
+                config, False, f"the final eval of {hotkey[:8]}", attempts,
+            )  # fmt: skip
+            if int(state.get("failures") or 0) >= FINAL_EVAL_ATTEMPTS:
+                failed[hotkey] = f"its final eval failed {FINAL_EVAL_ATTEMPTS} times (last: {state.get('last_error')})"
+        elif polled.state == benchmark_jobs.DONE:
+            done.add(hotkey)
+            logger.info(f"Side final {tournament_id}: evaluated {hotkey[:8]}")
+    return all(hotkey in done or hotkey in failed for hotkey in trained), failed
+
+
+async def _alert_final_evals_parked(tournament_id: str, failed: dict[str, str], config: Config) -> None:
+    """Every trained finalist's final eval failed FINAL_EVAL_ATTEMPTS times: likely ours, not theirs, so no verdict is drawn
+    from it. The operators are told once (per process); final_operator retry or fail decides."""
+    if tournament_id in _FINAL_EVAL_PARK_ALERTED:
+        return
+    _FINAL_EVAL_PARK_ALERTED.add(tournament_id)
+    reasons = "; ".join(f"{hotkey[:8]}: {reason}" for hotkey, reason in sorted(failed.items()))
+    await gates.alert_operators(
+        config,
+        f"Side final {tournament_id}: the final is PARKED: every trained finalist's final eval failed ({reasons}). "
+        f"Operators: python -m ops.tools.side_tournament.final_operator show|retry|fail {tournament_id}",
+    )
+
+
+async def _final_plan(tournament_id: str, task_id: str, any_done: bool, db):
+    """(plan, records, task) of the final eval: the final task's test file, checked to be the pool's final split."""
     task = await task_sql.get_task(UUID(task_id), db)
     records = await sharded_eval.fetch_test_records(task.test_data)
     ids = [sharded_eval.record_question_id(record, SIDE_FINAL_ROUND_NUMBER) for record in records]
@@ -314,12 +380,16 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
     expected = evals.split_into_shards(ids)
     stored = [list(row["question_ids"]) for row in await side_sql.get_side_eval_sets(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)]
     if stored != expected:
-        if done:
+        if any_done:
             raise SideEvalError("The final's eval plan changed after models were evaluated on it")
         plan = await sharded_eval.plan_sharded_eval(tournament_id, SIDE_FINAL_ROUND_NUMBER, ids, db, task_id=task_id)
     else:
         plan = expected
-    hotkey = todo[0]
+    return plan, records, task
+
+
+async def _poll_final_eval(tournament_id: str, task_id: str, hotkey: str, task, plan, records, db):
+    """Start or poll one finalist's final eval, a background run (benchmark_jobs): the step never waits on it."""
     repo = _repo(await task_sql.get_expected_repo_name(UUID(task_id), hotkey, db))
 
     async def run() -> None:
@@ -330,14 +400,7 @@ async def _evaluate_one(tournament_id: str, task_id: str, trained: list[str], co
         )
         await sharded_eval.store_sharded_eval(tournament_id, SIDE_FINAL_ROUND_NUMBER, hotkey, combined, db)
 
-    # A background run (benchmark_jobs): the step polls it and never waits on it.
-    polled = await benchmark_jobs.poll(f"final-eval:{tournament_id}:{hotkey}", run)
-    if polled.state == benchmark_jobs.FAILED:
-        raise polled.error
-    if polled.state == benchmark_jobs.RUNNING:
-        return False
-    logger.info(f"Side final {tournament_id}: evaluated {hotkey[:8]} ({len(todo) - 1} left)")
-    return len(todo) == 1
+    return await benchmark_jobs.poll(f"final-eval:{tournament_id}:{hotkey}", run)
 
 
 async def boss_reference_repo(previous: dict | None, config: Config) -> str | None:
@@ -379,7 +442,7 @@ async def _benchmark_scores(
     names = gates.boss_benchmarks(SIDE_FINAL_ROUND_NUMBER)
     park = boss_repo is not None
     if bcst.CROWN_RUNNER == "lium":
-        original = boss_repo or challenger_repo
+        original = gates.GATE_ORIGINAL_MODEL  # the tokenizer and chat template: never a miner-trained repo's
         done = await lium.crown_benchmarks_step(tournament_id, SIDE_FINAL_ROUND_NUMBER, challenger_repo, original, names, config)
         if boss_repo is not None:
             boss_done = await lium.crown_benchmarks_step(
@@ -557,14 +620,22 @@ async def run_final_step(
     missing = [h for h in trained if not any(c["hotkey"] == h for c in candidates)]
     if missing:
         try:
-            if not await _evaluate_one(tournament_id, task_id, trained, config):
-                return False
+            evaluated_all, failed = await _evaluate_finalists(tournament_id, task_id, trained, config)
         except SideEvalError as error:
             logger.error(f"Side final {tournament_id}: final eval failed, will retry: {error}")
             return False
-        rows = [dict(hotkey=h, repo=_repo(await task_sql.get_expected_repo_name(UUID(task_id), h, db))) for h in missing]
-        await side_sql.insert_side_final_candidates(tournament_id, rows, db)
-        candidates = await side_sql.get_side_final_candidates(tournament_id, db)
+        if not evaluated_all:
+            return False
+        if failed and all(h in failed for h in trained):
+            await _alert_final_evals_parked(tournament_id, failed, config)
+            return False
+        new = [h for h in missing if h not in failed]
+        if new:
+            rows = [dict(hotkey=h, repo=_repo(await task_sql.get_expected_repo_name(UUID(task_id), h, db))) for h in new]
+            await side_sql.insert_side_final_candidates(tournament_id, rows, db)
+            candidates = await side_sql.get_side_final_candidates(tournament_id, db)
+        absent.update(failed)
+        trained = [h for h in trained if h not in failed]
 
     vectors = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
     ranked = sorted(trained, key=lambda h: (-_mean(vectors.get(h) or []), h))
