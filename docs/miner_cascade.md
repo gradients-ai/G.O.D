@@ -475,11 +475,22 @@ Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a
 | The challenger takes the crown | the challenger | the old champion, 5% |
 | The boss holds | the champion who owns the boss | the challenger, 5% + 5 per crown benchmark won |
 
-- The prize is the Cascade share of the miner emission, 0.20 ([Share per tournament](miner.md#share-per-tournament)), paid from the moment the tournament completes until the next Cascade tournament completes. The percentages above are of that share.
+- The prize is the Cascade share of the miner emission, 0.225 (22.5%; [Share per tournament](miner.md#share-per-tournament)), paid from the moment the tournament completes until the next Cascade tournament completes. The percentages above are of that share.
 - It is paid once the latest completed text and compression tournaments were both created from Monday 18 January 2027, and only for a Cascade tournament created from that date.
 - An unfilled place is not paid; its share is burned. A week whose Cascade tournament completes with no verdict burns the whole share.
 
 Source: [`place_payouts`](../validator/side_tournament/final.py), [`get_cascade_tournament_weights_from_data`](../validator/scoring/tournaments.py).
+
+### A worked week
+
+A week 2 tournament with 20 entrants, every term weight at its placeholder 0.25. The numbers are made up.
+
+1. **Answers.** Each entrant's `answers/if/`, `answers/maths/` and `answers/code/` are read at its commit. Rows on a pool question, with an unknown id, a blob or smuggled pool text are dropped; every other row is kept with the `score` its miner gave it, or none. Nothing is graded.
+2. **Round 1 (IF), 20 players, 2 H100s each.** Round score = IF test mean + 0.25 x MMLU-Pro. A miner at 0.70 on the IF test and 0.60 on MMLU-Pro scores 0.70 + 0.25 x 0.60 = 0.85. The top 9 are kept (with top-ups while the cut is not decided), then reviewed: one is caught, so the 10th is reviewed and takes its place.
+3. **Round 2 (maths), 9 players, 2 H100s each, all from round 1's winning model.** Round score = maths test mean + 0.25 x held-out IF. The top 3 go to the final.
+4. **Final (code), 3 players at once, 2 H100s each on one 8-GPU box, from round 2's winning model.** Round score = code test mean + 0.25 x held-out IF + 0.25 x held-out maths. A: 0.40 + 0.25 x 0.78 + 0.25 x 0.60 = 0.745. B: 0.44 + 0.25 x 0.70 + 0.25 x 0.50 = 0.74. C: 0.35 + 0.25 x 0.80 + 0.25 x 0.60 = 0.70. A is the challenger, B the runner-up.
+5. **Crown.** A is scored on the 7 crown benchmarks against the boss's stored scores. A wins 5; of the 2 non-wins one is ahead and none is beyond: A takes the crown. 1st is A, 95% of the Cascade share (0.95 x 0.225 = 0.21375 of miner emissions); 2nd is the old champion, 5% (0.01125).
+6. **If the boss had held** with A winning 3 benchmarks: 1st is the champion who owns the boss, 80% (0.18); 2nd is A, 5% + 3 x 5 = 20% (0.045). B is paid nothing in a week 2 tournament.
 
 ## Fair play and review
 
@@ -653,7 +664,7 @@ Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 
 **What does the boss get?** Nothing to play: it plays no round, has no answers file and does not train. The challenger is compared with its stored benchmark scores at the crown.
 
-**Is anything paid yet?** The Cascade share (0.20) is paid from 18 January 2027: once the latest completed text and compression tournaments were both created from that Monday, and only for a Cascade tournament created from that date ([Payout](#payout)). Before that, nothing is paid.
+**Is anything paid yet?** The Cascade share (0.225, a starting point expected to rise) is paid from 18 January 2027: once the latest completed text and compression tournaments were both created from that Monday, and only for a Cascade tournament created from that date ([Payout](#payout)). Before that, nothing is paid.
 
 **Is the winner's repository published?** Yes, as in the main tournaments: once the tournament is completed, the winner's repository at its entered commit, `answers/` included, is copied to the Gradients GitHub org. When the boss holds, nothing new is published.
 
