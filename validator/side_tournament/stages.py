@@ -99,7 +99,8 @@ ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the
 R2_FIELD = 9
 FINAL_FIELD = 3
 TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
-GATE_QUESTIONS = 300  # bot default: each held-out gate split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
+GATE_QUESTIONS = 300  # bot default: the held-out gate_r2 split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
+FINAL_GATE_QUESTIONS = 500  # WanderingWeights, 2027-01-02: each held-out gate_final split (IF and maths), up from 300
 
 
 class Stage(str, Enum):
@@ -170,7 +171,7 @@ STAGES: dict[Stage, StageSpec] = {
             "r1": ROUND_QUESTIONS,
             SPARE_SPLIT: 3 * TOP_UP_QUESTIONS,
             GATE_SPLIT_R2: GATE_QUESTIONS,
-            GATE_SPLIT_FINAL: GATE_QUESTIONS,
+            GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS,
         },
         question_id_key=IF_QUESTION_ID_KEY_DEFAULT,
         dataset_source="stage_manifest",
@@ -188,7 +189,7 @@ STAGES: dict[Stage, StageSpec] = {
         round_number=2,
         split="r2",
         # default: three top-ups; WanderingWeights, 2027-01-01: the maths pool also holds the final's held-out gate
-        split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS, GATE_SPLIT_FINAL: GATE_QUESTIONS},
+        split_sizes={"r2": ROUND_QUESTIONS, SPARE_SPLIT: 3 * TOP_UP_QUESTIONS, GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS},
         question_id_key="task_id",  # the Affine build's extra.task_id
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",

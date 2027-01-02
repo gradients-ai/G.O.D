@@ -89,10 +89,10 @@ def test_stage_pools_have_their_stage_sizes_and_disjoint_splits(no_split_overrid
         "r1": 500,
         "spare": 1500,
         "gate_r2": 300,
-        "gate_final": 300,
+        "gate_final": 500,
     }
     maths = pool.draw_stage_pool(_cands(3000), "s", "maths")
-    assert {k: len(v) for k, v in maths.items()} == {"r2": 500, "spare": 1500, "gate_final": 300}
+    assert {k: len(v) for k, v in maths.items()} == {"r2": 500, "spare": 1500, "gate_final": 500}
 
 
 def test_stage_draw_is_deterministic_and_differs_per_stage_seed(no_split_overrides):

@@ -178,8 +178,8 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 | Round | Stage | Download | Id field | Rows | Drawn from it each week |
 | --- | --- | --- | --- | --- | --- |
-| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 2,600: 500 round 1 test questions, 1,500 reserve, 300 for round 2's IF term, 300 for the final's IF term |
-| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 8,627 train, plus 5,920 test | a pool of 2,300: 500 round 2 test questions, 1,500 reserve, 300 for the final's maths term |
+| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 2,800: 500 round 1 test questions, 1,500 reserve, 300 for round 2's IF term, 500 for the final's IF term |
+| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 8,627 train, plus 5,920 test | a pool of 2,500: 500 round 2 test questions, 1,500 reserve, 500 for the final's maths term |
 | Final | Code | `GET /cascade/questions?stage=code` | `extra.task_id` | 9,369 | a pool of 1,000: 500 final questions, 500 reserve |
 
 - Each week's pool and held-out term questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file.
@@ -193,8 +193,8 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 | Stage | Round test questions | Reserve | Held-out term questions |
 | --- | --- | --- | --- |
-| IF | 500 | 1,500 | 300 for round 2's term, 300 for the final's term |
-| Maths | 500 | 1,500 | 300 for the final's term |
+| IF | 500 | 1,500 | 300 for round 2's term, 500 for the final's term |
+| Maths | 500 | 1,500 | 500 for the final's term |
 | Code | 500 (the final) | 500 | none |
 
 - Every pool question, held-out term questions included, is removed from that stage's train file.
@@ -273,7 +273,7 @@ A round's score is its stage's test score plus fixed weights times held-out accu
 | --- | --- | --- |
 | 1 (IF) | the IF test mean | w x MMLU-Pro accuracy (500 public items) |
 | 2 (maths) | the maths test mean | w x held-out IF accuracy (300 questions, the IF pool's round 2 split) |
-| Final (code) | the code test mean | w x held-out IF accuracy (300 questions, the IF pool's final split) + w x held-out maths accuracy (300 questions, the maths pool's final split) |
+| Final (code) | the code test mean | w x held-out IF accuracy (500 questions, the IF pool's final split) + w x held-out maths accuracy (500 questions, the maths pool's final split) |
 
 The public maths benchmark (AIME, HMMT) is a crown benchmark only, never a term.
 

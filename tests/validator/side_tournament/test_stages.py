@@ -48,11 +48,12 @@ class TestRegistry:
         # WanderingWeights, 2027-01-01: the IF pool holds R2's and the final's held-out gates, the maths pool the final's
         gates = {item.stage: {k: v for k, v in item.split_sizes.items() if k in stages.GATE_SPLITS} for item in stages.CASCADE}
         assert gates == {
-            stages.Stage.IF: {"gate_r2": 300, "gate_final": 300},
-            stages.Stage.MATHS: {"gate_final": 300},
+            stages.Stage.IF: {"gate_r2": 300, "gate_final": 500},
+            stages.Stage.MATHS: {"gate_final": 500},
             stages.Stage.CODE: {},
         }
         assert stages.GATE_QUESTIONS == 300
+        assert stages.FINAL_GATE_QUESTIONS == 500  # WanderingWeights, 2027-01-02
         assert stages.gate_split_name(2) == "gate_r2" and stages.gate_split_name(SIDE_FINAL_ROUND_NUMBER) == "gate_final"
         with pytest.raises(stages.UnknownStageError):
             stages.gate_split_name(1)  # R1 is ungated
@@ -100,7 +101,7 @@ class TestRegistry:
             monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", bad)
             with pytest.raises(ValueError):
                 stages.stage_split_sizes("code")
-        assert stages.stage_split_sizes("if") == {"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 300}
+        assert stages.stage_split_sizes("if") == {"r1": 500, "spare": 1500, "gate_r2": 300, "gate_final": 500}
         monkeypatch.setenv("SIDE_POOL_SPLITS_IF", "r1=400,gate_final=50")  # a gate split left out keeps its default
         assert stages.stage_split_sizes("if") == {"r1": 400, "spare": 0, "gate_r2": 300, "gate_final": 50}
         monkeypatch.setenv("SIDE_POOL_SPLITS_MATHS", "r2=500,spare=10,gate_final=20")
@@ -204,7 +205,7 @@ class TestHeldOutGateSplits:
         for stage in ("if", "maths"):
             splits = pool_mod.draw_stage_pool(cands, pool_mod.derive_seed("s", "t", stage), stage)
             gate_names = [name for name in splits if name in stages.GATE_SPLITS]
-            assert gate_names and all(len(splits[name]) == stages.GATE_QUESTIONS for name in gate_names)
+            assert gate_names and all(len(splits[name]) == stages.spec(stage).split_sizes[name] for name in gate_names)
             ids = [qid for ids in splits.values() for qid in ids]
             assert len(ids) == len(set(ids))  # every split disjoint from every other
 
