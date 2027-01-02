@@ -190,7 +190,7 @@ def read_stage(
                         if len(result.bad_examples) < max_examples:
                             result.bad_examples.append(
                                 f"{rel} row {index}: must be an object with string fields 'id' and 'completion' "
-                                "(and a number 'score', if any)"
+                                "(and a finite number 'score' up to 1e9, if any)"
                             )
                     if out:
                         text = json.dumps(row, ensure_ascii=False, separators=(",", ":"))

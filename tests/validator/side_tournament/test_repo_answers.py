@@ -103,6 +103,18 @@ def test_the_caps_are_one_gib_per_stage_and_two_gib_per_entry():
     assert repo_answers.MAX_ENTRY_ANSWERS_BYTES == 2 << 30
 
 
+def test_an_integer_of_5000_digits_reads_as_null_and_as_a_score_makes_a_bad_row(tmp_path):
+    """R14: a number that is not a bounded score is never parsed; it reads as null."""
+    big = "9" * 5000
+    content = f'[{{"id": "a1", "completion": "x", "n": {big}}}, {{"id": "a2", "completion": "y", "score": {big}}}]'
+    write_answers(tmp_path, "if", "a.json", content)
+    out = tmp_path / "out.json"
+    read = repo_answers.read_stage(repo_answers.list_answers(tmp_path).stages["if"], str(out))
+    assert read.rows == 2 and read.bad_rows == 1
+    written = json.loads(out.read_text())
+    assert written == [{"id": "a1", "completion": "x", "n": None}, {"id": "a2", "completion": "y", "score": None}]
+
+
 @pytest.mark.parametrize(
     "content, reason",
     [
@@ -192,10 +204,9 @@ def test_a_row_over_the_row_cap_rejects_its_stage_and_is_read_no_further(tmp_pat
 @pytest.mark.parametrize(
     "content, reason",
     [
-        ('[{"id": "a1", "completion": "x", "n": ' + "9" * 5000 + "}]", "has a value that cannot be read"),  # R14
         ('[{"id": "a1", "completion": "x \\ud800 y"}]', "not valid Unicode text"),  # R14: a lone surrogate escape
     ],
-    ids=["integer-of-5000-digits", "lone-surrogate"],
+    ids=["lone-surrogate"],
 )
 def test_a_row_that_cannot_be_read_or_written_rejects_its_stage_at_once(tmp_path, content, reason):
     """Before: a plain ValueError or UnicodeEncodeError made every reveal pass retry the entrant until the reveal grace."""

@@ -27,7 +27,7 @@ def test_the_streamed_list_reads_as_json_loads(tmp_path, read_bytes):
         {"id": "a", "completion": "x" * 500},  # longer than every small read
         {"id": "b", "completion": 'quote " and \\\\ and \\u00e9 é \U0001f600'},
         12345,
-        -1.5e10,
+        -1.5e8,
         "s",
         [1, [2, {"k": None}]],
         True,
@@ -64,8 +64,9 @@ def test_clean_file_matches_clean_answers_and_keeps_the_miners_own_scores(tmp_pa
     answers = [
         {"id": "t1", "completion": "4"},
         {"id": "t1", "completion": "5", "score": 1.0},  # the miner's own score, kept as sent
-        {"id": "t1", "completion": "6", "score": -37},  # any number: no range
-        {"id": "t1", "completion": "7", "score": 1e300},
+        {"id": "t1", "completion": "6", "score": -37},  # any finite number up to 1e9
+        {"id": "t1", "completion": "7", "score": 1e9},
+        {"id": "t1", "completion": "7", "score": 1e300},  # over 1e9: bad row
         {"id": "t1", "completion": "8", "score": "high"},  # not a number: bad row
         {"id": "t1", "completion": "9", "score": True},  # a bool is not a number here
         {"id": "t1", "completion": "0", "score": None},
@@ -84,11 +85,33 @@ def test_clean_file_matches_clean_answers_and_keeps_the_miners_own_scores(tmp_pa
     with open(out, encoding="utf-8") as handle:
         written = json.load(handle)
     assert written == expected and reports.clean == expected_clean
-    assert [row.get("score") for row in written[:5]] == [None, 1.0, -37, 1e300, None]
-    assert "score" not in written[0] and written[3] == {"id": "t1", "completion": "7", "score": 1e300}
-    assert expected_clean.dropped_invalid_schema == 4 * 3
+    assert [row.get("score") for row in written[:5]] == [None, 1.0, -37, 1e9, None]
+    assert "score" not in written[0] and written[3] == {"id": "t1", "completion": "7", "score": 1e9}
+    assert expected_clean.dropped_invalid_schema == 5 * 3
     assert out == raw + ".cleaned.json"
     assert sorted(os.listdir(tmp_path)) == ["raw.json", "raw.json.cleaned.json"]  # no partial file left
+
+
+@pytest.mark.parametrize(
+    "score",
+    ["1" * 4300, "1" * 11, "-1000000001", "1e10", "NaN", "Infinity", "-Infinity", "1.0" + "0" * 30, "true", '"1"'],
+)
+def test_a_score_that_could_carry_data_makes_a_bad_row(tmp_path, score):
+    text = '[{"id": "t1", "completion": "a", "score": %s}, {"id": "t1", "completion": "b", "score": -1e9}]' % score
+    raw = _write(tmp_path / "raw.json", text)
+    out, reports = prep_worker.clean_file(raw, {"t1"}, set())
+    with open(out, encoding="utf-8") as handle:
+        written = handle.read()
+    assert json.loads(written) == [{"id": "t1", "completion": "b", "score": -1e9}]  # strict JSON, the bad row dropped
+    assert reports.clean.dropped_invalid_schema == 1
+    assert clean.clean_answers(clean.parse_answers(text.encode()), {"t1"}, set())[1].dropped_invalid_schema == 1
+
+
+def test_a_score_of_32_characters_up_to_1e9_is_kept():
+    text = '[{"id": "t1", "completion": "a", "score": 0.%s}, {"id": "t1", "completion": "b", "score": 1000000000}]' % ("1" * 30)
+    cleaned, report = clean.clean_answers(clean.parse_answers(text.encode()), {"t1"}, set())
+    assert [row["score"] for row in cleaned] == [pytest.approx(0.1111111111111111), 1000000000]
+    assert report.dropped_invalid_schema == 0
 
 
 def test_a_file_over_the_row_cap_is_a_format_error(tmp_path):

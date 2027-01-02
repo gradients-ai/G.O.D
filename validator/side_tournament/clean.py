@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -40,8 +41,12 @@ _BASE64_PIECES = re.compile(
 _BASE64_PIECE = re.compile(rf"[A-Za-z0-9+/]{{{BASE64_PIECE_MIN_CHARS},}}=*")
 _ZERO_WIDTH = {"​", "‌", "‍", "‎", "‏", "⁠", "⁡", "⁢", "⁣", "⁤", "﻿", "­"}
 _KEEP = {"\n", "\t"}
-# MINER-FACING: a row's optional own score (stages.ANSWER_ROW_SCORE_KEY): kept as sent when it is a number.
+# MINER-FACING: a row's optional own score (stages.ANSWER_ROW_SCORE_KEY): kept as sent when it is a finite number with
+# an absolute value of at most MAX_SCORE_ABS, written in at most MAX_SCORE_JSON_CHARS characters of JSON text (so the
+# field cannot carry data); anything else makes the row a bad row.
 SCORE_KEY = "score"
+MAX_SCORE_ABS = 1e9
+MAX_SCORE_JSON_CHARS = 32
 
 
 class AnswersFormatError(ValueError):
@@ -75,7 +80,7 @@ def parse_answers(raw_bytes: bytes, max_bytes: int = MAX_ANSWERS_BYTES) -> list:
     if len(raw_bytes) > max_bytes:
         raise AnswersFormatError(f"answers file is {len(raw_bytes)} bytes, over the cap of {max_bytes}")
     try:
-        data = json.loads(raw_bytes)
+        data = answers_decoder().decode(raw_bytes.decode(json.detect_encoding(raw_bytes), "surrogatepass"))
     except (ValueError, RecursionError) as e:
         raise AnswersFormatError(f"answers file is not valid JSON: {e}") from e
     if not isinstance(data, list):
@@ -124,15 +129,38 @@ def has_blob(text: str) -> bool:
     return bool(_BASE64_BLOB.search(text) or _HEX_BLOB.search(text) or _split_blob(text))
 
 
+def _number_or_null(parse: Callable[[str], int | float]) -> Callable[[str], int | float | None]:
+    def hook(text: str) -> int | float | None:
+        if len(text) > MAX_SCORE_JSON_CHARS:
+            return None
+        value = parse(text)
+        return value if abs(value) <= MAX_SCORE_ABS else None  # False for NaN and infinities
+
+    return hook
+
+
+def answers_decoder() -> json.JSONDecoder:
+    """The JSON decoder of answers files: a number whose JSON text is over MAX_SCORE_JSON_CHARS characters, whose absolute
+    value is over MAX_SCORE_ABS, or that is NaN or Infinity reads as null, so a "score" can carry no data (the row is then
+    a bad row) and a long integer is never parsed."""
+    return json.JSONDecoder(parse_int=_number_or_null(int), parse_float=_number_or_null(float), parse_constant=lambda _text: None)
+
+
 def valid_score(value) -> bool:
-    """A row's optional "score" is the miner's own, for any purpose: any JSON number (int or float, not a bool), no range."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A row's optional "score" is the miner's own, for any purpose: a finite JSON number (int or float, not a bool) whose
+    absolute value is at most MAX_SCORE_ABS (answers_decoder also bounds its JSON text to MAX_SCORE_JSON_CHARS)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and abs(value) <= MAX_SCORE_ABS  # False for NaN and infinities; an int too large for a float compares exactly
+    )
 
 
 def clean_answers(answers: list, known_ids: set[str], pool_ids: set[str]) -> tuple[list[dict], CleanReport]:
-    """Keeps every row, several per id allowed; drops rows with bad schema (a "score" that is not a number included),
+    """Keeps every row, several per id allowed; drops rows with bad schema (a "score" that is not valid_score included),
     unknown ids (not in the stage's questions file, known_ids), pool ids (drawn this week) and blobs. A kept row is
-    {"id", "completion"} plus the miner's "score" unchanged when it gave one (stages.ANSWER_ROW_SCORE_KEY); nothing is graded."""
+    {"id", "completion"} plus the miner's "score" unchanged when it gave one (stages.ANSWER_ROW_SCORE_KEY); nothing is
+    graded."""
     report = CleanReport(rows_submitted=len(answers))
     cleaned: list[dict] = []
     for row in answers:

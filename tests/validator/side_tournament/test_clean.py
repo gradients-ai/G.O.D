@@ -102,3 +102,12 @@ def test_strip_hidden_chars_matches_the_per_character_rule():
     samples += ["".join(chr(rng.randrange(0x110000)) for _ in range(400)).encode("utf-8", "replace").decode() for _ in range(20)]
     for text in samples:
         assert clean.strip_hidden_chars(text) == reference(text)
+
+
+@pytest.mark.parametrize(
+    "value, ok",
+    [(0, True), (-1e9, True), (10**9, True), (0.5, True), (10**9 + 1, False), (1e300, False), (float("nan"), False),
+     (float("inf"), False), (True, False), ("1", False), (None, False), (10**4000, False)],
+)  # fmt: skip
+def test_a_score_is_a_finite_number_up_to_1e9(value, ok):
+    assert clean.valid_score(value) is ok

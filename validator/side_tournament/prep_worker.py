@@ -55,7 +55,7 @@ def iter_json_list(
     size = os.path.getsize(path)
     if size > max_bytes:
         raise clean.AnswersFormatError(f"answers file is {size} bytes, over the cap of {max_bytes}")
-    decoder = json.JSONDecoder()
+    decoder = clean.answers_decoder()  # a number that is not a bounded score reads as null
     with open(path, encoding="utf-8") as handle:
         buffer, position, eof = "", 0, False
 
@@ -119,7 +119,7 @@ def iter_json_list(
                     if more(len(buffer) - position):
                         continue
                     raise clean.AnswersFormatError(f"answers file is not valid JSON: {e}") from e
-                except ValueError as e:  # parsed, but not a value we take (an integer of over 4,300 digits)
+                except ValueError as e:  # parsed, but not a value we take
                     raise clean.AnswersFormatError(f"answers file has a value that cannot be read: {e}") from e
                 if end == len(buffer) and not eof:
                     # A number at the end of the buffer may go on in the next read ("12" of "123"): read on first.
