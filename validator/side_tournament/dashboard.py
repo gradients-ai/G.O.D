@@ -3,7 +3,8 @@ prize, read from the side tournament tables. The page that shows it computes not
 
 Served: hotkeys, round scores (the test mean plus the score terms: round 1 the mean over its 750 questions) and ranks (the
 cut's: advance.rank), advancement, entry rejection (a flag, never
-its reason), round outcomes, the
+its reason), round outcomes, round 1's rule cost (the winner's audit, round_terms.run_rule_cost_step: the costs and
+counts, never its plain or ruled means; information only), the
 crown's per-benchmark outcome and lead over the boss, the verdict and the paid places. Never served: answers urls or object
 keys, pool ids, per-question or per-item scores, copy check, code review, gate detail or the candidates tried.
 
@@ -26,6 +27,8 @@ from validator.tournament.models import CascadeFinal
 from validator.tournament.models import CascadePayout
 from validator.tournament.models import CascadePrize
 from validator.tournament.models import CascadePrizePlace
+from validator.tournament.models import CascadeRuleCost
+from validator.tournament.models import CascadeRuleCostPart
 from validator.tournament.models import CascadeStage
 from validator.tournament.models import CascadeStageEntrant
 from validator.tournament.models import CascadeStartModel
@@ -107,6 +110,37 @@ def _stage(
         winner_hotkey=(result or {}).get("winner_hotkey"),
         carried_forward=bool((result or {}).get("carried_forward")),
         gates_passed=(result or {}).get("gates_passed"),
+    )
+
+
+def _finite(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def _rule_cost(stage: CascadeStage, stored: dict | None, played_out: bool) -> CascadeRuleCost | None:
+    """Round 1's rule-cost audit (round_terms.get_rule_cost) as served: the costs and their counts only, never the plain
+    or ruled means themselves. None before round 1 is published with a winner; pending while it runs; missing when it was
+    stored as missing, or the tournament was played out without it."""
+    if stored is None:
+        if stage.status != "published" or not stage.winner_hotkey:
+            return None
+        return CascadeRuleCost(status="missing" if played_out else "pending", hotkey=stage.winner_hotkey)
+    if stored.get("status") != "measured":
+        return CascadeRuleCost(status="missing", hotkey=stored.get("hotkey"))
+    parts = {
+        str(name): CascadeRuleCostPart(
+            rule_cost=_finite(part.get("rule_cost")), se=_finite(part.get("se")), n_items=int(part.get("n") or 0)
+        )
+        for name, part in (stored.get("parts") or {}).items()
+        if isinstance(part, dict)
+    }
+    return CascadeRuleCost(
+        status="measured",
+        hotkey=stored.get("hotkey"),
+        rule_cost=_finite(stored.get("rule_cost")),
+        se=_finite(stored.get("se")),
+        n_items=int(stored.get("n") or 0),
+        parts=parts,
     )
 
 
@@ -247,6 +281,10 @@ async def cascade_details(tournament: TournamentData, psql_db: PSQLDB) -> Cascad
         result = results.get(n)
         # the next round's players: this round's advancers once it is published
         players = list((result or {}).get("advanced_hotkeys") or []) if result and result.get("published_at") else []
+
+    first = next((s for s in out_stages if s.round_number == round_terms.RULE_COST_ROUND), None)
+    if first is not None:
+        first.rule_cost = _rule_cost(first, await round_terms.get_rule_cost(tid, psql_db), verdict is not None)
 
     week_one = bool(verdict["week_one"]) if verdict is not None else previous is None
     r2 = results.get(stages.spec(stages.Stage.MATHS).round_number) or {}

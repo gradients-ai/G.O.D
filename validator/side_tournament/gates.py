@@ -48,6 +48,14 @@ no vector is reused from another tournament. A source file that cannot be loaded
 never a 0. The MMLU-Pro-only term (MMLU_PRO_TERM, build_mmlu_pro_term_set: MMLU_PRO_QUESTIONS items) is kept so it can
 be swapped back into score_terms.R1_TERMS.
 
+The rule-cost audit (RULE_COST, build_rule_cost_set, the paired-rules design of 2027-01-02): after round 1 is published,
+its winner answers each ruled item of round 1 (the MCQ term's 225 ruled items, mcq_draw with the week's seed, and round 1's
+checkable IF test questions, _r1_checkable) twice, plain and ruled (the ruled copy with answer_only RULE_COST_ANSWER_ONLY,
+so its mean is the answer rate under the rules), in one eval set of its own under gate_key(1, RULE_COST), the
+tournament's own. Its row carries rule_cost_record (P - A overall and per part). Information only: it is not a score term
+(round_terms.run_rule_cost_step stores it, park False: a failure closes it and it is stored as missing; the driver never
+waits on it).
+
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through tb2_runner (TB2_RUNNER when set, else the
 validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; without either TB2 has no result). Its set is a
 seeded draw of TB2_TASKS tasks from tb2_box.load_pool (benchmark_seed of the tournament's gate seed, tournament_gate_seed:
@@ -172,6 +180,12 @@ from validator.tournament.thresholds import compare_paired_losses_swapped
 logger = get_logger(__name__)
 
 HELDOUT_PREFIX = "heldout:"
+# The round 1 winner's rule-cost audit (build_rule_cost_set): information only, never a score term, never a cut.
+RULE_COST = "rule_cost"
+# The answer-only credit of the audit's ruled copies: right answer with a rule broken scores this, so an item's mean is its
+# answer rate under the rules to within 1 - RULE_COST_ANSWER_ONLY (the round's own 0.5 / 0.25 would hide it).
+RULE_COST_ANSWER_ONLY = 0.9999
+CHECKABLE_PART = "checkable"  # the audit's (and the calibration's) part of the checkable IF questions
 # The fixed index of a benchmark in stages.gate_eval_key: one key per (round, benchmark) whatever the round's list holds.
 # The held-out gates' indexes live in stages.HELDOUT_GATE_INDEX (stages.stage_of_eval_key reads them).
 GATE_BENCHMARK_INDEX = {
@@ -184,6 +198,7 @@ GATE_BENCHMARK_INDEX = {
     "ifbench": 8,
     MMLU_PRO_TERM: 9,
     MCQ_TERM: 10,
+    RULE_COST: 11,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
 GATE_LABEL_PREFIX = "gate:"
@@ -234,6 +249,7 @@ GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
     "ifbench": ifbench_reward_function,
     MMLU_PRO_TERM: mmlu_pro.mmlu_pro_reward_function,
     MCQ_TERM: answer_rules_reward_function,
+    RULE_COST: answer_rules_reward_function,
 }
 # The stage whose pool seed seeds the MCQ (and MMLU-Pro) term's draw (round 1's stage: drawn before round 1 starts).
 TERM_DRAW_STAGE = "if"
@@ -306,6 +322,7 @@ class GateSet:
     records_hash: str | None = None  # MCQ_TERM: mcq_records_hash of its records (items, rules, option order)
     cells: dict[str, str] | None = None  # MCQ_TERM: question id -> its cell ("<source>:plain" / "<source>:ruled")
     tail_ids: frozenset[str] = frozenset()  # MCQ_TERM: the ruled items whose primary rule is from the tail
+    rule_cost_pairs: dict[str, tuple[str, str, str]] | None = None  # RULE_COST: question id -> (item id, part, side)
 
     @property
     def plan(self) -> list[list[str]]:
@@ -451,13 +468,12 @@ def _hard_pool(source: str, items: list[BenchmarkItem], mmlu_pro_pool: list[Benc
     return [item for item in items if supergpqa.question_key(item.data["question"]) not in avoid]
 
 
-def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = None, hard_source: str | None = None) -> GateSet:
-    """Round 1's MCQ item set from base = term_draw_seed(stage_seed), each step with its own benchmark_seed(base, name):
-    MCQ_TERM_MMLU_PRO MMLU-Pro items outside the crown's mmlu_pro set and MCQ_TERM_HARD items of the harder source
-    (hard_source, default bcst.MCQ_TERM_HARD_SOURCE; _hard_pool) (select_items), half of each source ruled (a seeded
-    sample), the rules and GPQA's option order seeded per item (_mcq_item); the items in a seeded order. Raises
-    GateSetError when a pool repeats ids or is too small; a source file that cannot be loaded raises
-    gpqa.GpqaUnavailableError or supergpqa.SuperGpqaUnavailableError (the term is held, never 0)."""
+def mcq_draw(
+    base: int, loaders: dict[str, ItemLoader] | None = None, hard_source: str | None = None
+) -> tuple[list[tuple[BenchmarkItem, str, bool]], str]:
+    """(the drawn items as (item, source, ruled) in their seeded order, the crown mmlu_pro set's hash) of the MCQ draw
+    from base (build_mcq_term_set's steps, each with its own benchmark_seed(base, name)). The rule-cost audit
+    (build_rule_cost_set) and the calibration tool (ops/tools/side_tournament/rule_cost_calibration.py) draw the same."""
     loaders = GATE_LOADERS if loaders is None else loaders
     sources = mcq_sources(hard_source)
     hard = sources[1]
@@ -471,13 +487,25 @@ def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = 
     if len(hard_pool) < sizes[hard]:
         raise GateSetError(f"{MCQ_TERM}: {len(hard_pool)} drawable {hard} items, fewer than {sizes[hard]}")
     pools = {"mmlu_pro": rest, hard: hard_pool}
-    base = term_draw_seed(stage_seed)
     chosen: list[tuple[BenchmarkItem, str, bool]] = []
     for source in sources:
         drawn = select_items(pools[source], sizes[source], benchmark_seed(base, source))
         ruled = {item.id for item in select_items(drawn, sizes[source] // 2, benchmark_seed(base, f"ruled:{source}"))}
         chosen += [(item, source, item.id in ruled) for item in drawn]
     random.Random(f"{base}:order").shuffle(chosen)
+    return chosen, crown_hash
+
+
+def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = None, hard_source: str | None = None) -> GateSet:
+    """Round 1's MCQ item set from base = term_draw_seed(stage_seed), each step with its own benchmark_seed(base, name):
+    MCQ_TERM_MMLU_PRO MMLU-Pro items outside the crown's mmlu_pro set and MCQ_TERM_HARD items of the harder source
+    (hard_source, default bcst.MCQ_TERM_HARD_SOURCE; _hard_pool) (select_items), half of each source ruled (a seeded
+    sample), the rules and GPQA's option order seeded per item (_mcq_item); the items in a seeded order (mcq_draw). Raises
+    GateSetError when a pool repeats ids or is too small; a source file that cannot be loaded raises
+    gpqa.GpqaUnavailableError or supergpqa.SuperGpqaUnavailableError (the term is held, never 0)."""
+    hard = mcq_sources(hard_source)[1]
+    base = term_draw_seed(stage_seed)
+    chosen, crown_hash = mcq_draw(base, loaders, hard_source)
     records, entries, cells, tails = [], [], {}, set()
     for item, source, ruled in chosen:
         record, entry, tail = _mcq_item(item, source, ruled, base)
@@ -518,10 +546,130 @@ def mcq_cells(
     return out
 
 
+def plain_checkable_prompt(stem: str) -> str:
+    """A checkable IF question asked without rules: its base prompt (extra.stem) and the plain answer sentence, the one a
+    ruled row without a JSON or ANSWER: rule opens its sentences with (answer_item_rules.NUMBER_SENTENCE)."""
+    return str(stem).rstrip() + "\n\n" + answer_item_rules.NUMBER_SENTENCE
+
+
+def plain_checkable_extra(extra: dict) -> dict:
+    """The extra of a checkable IF question asked without rules: the answer and its kind only, so answer_rules_reward
+    grades the number alone (right 1, else 0)."""
+    return {"answer": extra["answer"], "answer_kind": answer_item_rules.NUMBER}
+
+
+def _pair_record(prompt: str, extra: dict, qid: str, side: str, part: str) -> dict:
+    out = {**extra, "task_id": f"{qid}:{side}", "id": f"{qid}:{side}", "benchmark": RULE_COST, "pair": qid, "part": part}
+    if side == "ruled":
+        out["answer_only"] = RULE_COST_ANSWER_ONLY
+    return {STANDARD_GRPO_PROMPT_COLUMN: prompt, STANDARD_GRPO_EXTRA_COLUMN: json.dumps(out, ensure_ascii=False)}
+
+
+def build_rule_cost_set(
+    stage_seed: str,
+    checkable: list[tuple[str, str, dict]],
+    loaders: dict[str, ItemLoader] | None = None,
+    hard_source: str | None = None,
+) -> GateSet:
+    """The round 1 winner's rule-cost audit set (RULE_COST): each ruled item of round 1 asked both ways, side by side.
+    The MCQ term's ruled items (mcq_draw of term_draw_seed(stage_seed), the same items, rules and option order as the
+    week's build_mcq_term_set) and round 1's checkable IF test questions (checkable: (id, prompt, extra) as the IF set holds
+    them). Per item two records, ids "<id>:plain" and "<id>:ruled": the plain copy (an MCQ item as the benchmark asks it,
+    _mcq_item ruled False; a checkable question as plain_checkable_prompt / plain_checkable_extra) and the ruled item again
+    with answer_only RULE_COST_ANSWER_ONLY, so its mean is the answer rate under the rules (within 1 -
+    RULE_COST_ANSWER_ONLY). The ruled copy is asked again because round 1's stored vector cannot give the answer rate (its
+    0.5 is two full passes or four answer-only). Graded by answer_rules_reward. GateSetError for a checkable row that is
+    not a ruled number question with its stem."""
+    base = term_draw_seed(stage_seed)
+    chosen, crown_hash = mcq_draw(base, loaders, hard_source)
+    records, entries, ids = [], [], []
+    pairs: dict[str, tuple[str, str, str]] = {}
+
+    def add(qid: str, part: str, plain: tuple[str, dict], ruled: tuple[str, dict]) -> None:
+        for side, (prompt, extra) in (("plain", plain), ("ruled", ruled)):
+            records.append(_pair_record(prompt, extra, qid, side, part))
+            ids.append(f"{qid}:{side}")
+            pairs[f"{qid}:{side}"] = (qid, part, side)
+        entries.append({"id": qid, "part": part, "instruction_ids": ruled[1].get("instruction_ids"),
+                        "kwargs": ruled[1].get("kwargs")})  # fmt: skip
+
+    for item, source, ruled in chosen:
+        if not ruled:
+            continue
+        plain_record, _, _ = _mcq_item(item, source, False, base)
+        ruled_record, _, _ = _mcq_item(item, source, True, base)
+        add(
+            item.id,
+            source,
+            (plain_record[STANDARD_GRPO_PROMPT_COLUMN], json.loads(plain_record[STANDARD_GRPO_EXTRA_COLUMN])),
+            (ruled_record[STANDARD_GRPO_PROMPT_COLUMN], json.loads(ruled_record[STANDARD_GRPO_EXTRA_COLUMN])),
+        )
+    for qid, prompt, extra in sorted(checkable, key=lambda row: row[0]):
+        extra = json.loads(extra) if isinstance(extra, str) else dict(extra or {})
+        if (
+            extra.get("answer") in (None, "")
+            or not extra.get("instruction_ids")
+            or extra.get("answer_kind") != answer_item_rules.NUMBER
+            or not extra.get("stem")
+        ):
+            raise GateSetError(f"{RULE_COST}: checkable question {qid} is not a ruled number question with its stem")
+        add(qid, CHECKABLE_PART, (plain_checkable_prompt(extra["stem"]), plain_checkable_extra(extra)), (prompt, extra))
+    if len(set(ids)) != len(ids):
+        raise GateSetError(f"{RULE_COST}: two audited items share an id")
+    if not ids:
+        raise GateSetError(f"{RULE_COST}: no ruled item to audit")
+    return GateSet(
+        RULE_COST, base, ids, records, GATE_REWARDS[RULE_COST](), excluded_set_hash=crown_hash,
+        records_hash=mcq_records_hash(entries), rule_cost_pairs=pairs,
+    )  # fmt: skip
+
+
+def _paired(diffs: list[float]) -> tuple[float | None, float | None]:
+    n = len(diffs)
+    if not n:
+        return None, None
+    mean = sum(diffs) / n
+    var = sum((d - mean) ** 2 for d in diffs) / (n - 1) if n > 1 else 0.0
+    return mean, math.sqrt(var / n)
+
+
+def rule_cost_record(question_ids: list[str], vector: list[float], pairs: dict[str, tuple[str, str, str]]) -> dict:
+    """The audit's numbers from a vector in question_ids' order: overall and per part (each MCQ source, "mcq" for both,
+    CHECKABLE_PART) the item count n, plain_mean (P, the plain copies), ruled_answer_mean (A, the answer rate under the
+    rules), rule_cost = P - A and its paired standard error se. Information only: never a score. GateSetError when the
+    vector, the ids and the pairs do not line up or an item lacks one of its two copies."""
+    if len(question_ids) != len(vector) or set(question_ids) != set(pairs):
+        raise GateSetError(f"{RULE_COST}: the stored vector ({len(vector)}) does not line up with the audit's pairs")
+    by_pair: dict[str, dict] = {}
+    for qid, value in zip(question_ids, vector):
+        pair, part, side = pairs[qid]
+        by_pair.setdefault(pair, {"part": part})[side] = float(value)
+    if any("plain" not in row or "ruled" not in row for row in by_pair.values()):
+        raise GateSetError(f"{RULE_COST}: an audited item lacks its plain or its ruled copy")
+
+    def numbers(rows: list[dict]) -> dict:
+        n = len(rows)
+        cost, se = _paired([row["plain"] - row["ruled"] for row in rows])
+        return {
+            "n": n,
+            "plain_mean": sum(row["plain"] for row in rows) / n if n else None,
+            "ruled_answer_mean": sum(row["ruled"] for row in rows) / n if n else None,
+            "rule_cost": cost,
+            "se": se,
+        }
+
+    rows = list(by_pair.values())
+    parts = {part: numbers([row for row in rows if row["part"] == part]) for part in dict.fromkeys(r["part"] for r in rows)}
+    mcq = [row for row in rows if row["part"] != CHECKABLE_PART]
+    if mcq and CHECKABLE_PART in parts:
+        parts["mcq"] = numbers(mcq)
+    return {**numbers(rows), "parts": parts, "answer_rate_bias_max": round(1.0 - RULE_COST_ANSWER_ONLY, 6)}
+
+
 def tournament_own_set(benchmark: str) -> bool:
-    """The benchmark's set is the tournament's own (a held-out split, the MCQ or MMLU-Pro term's draw): its sampling seed
-    key names the tournament and no vector on it is looked up in another tournament."""
-    return benchmark in (MMLU_PRO_TERM, MCQ_TERM) or heldout_stage(benchmark) is not None
+    """The benchmark's set is the tournament's own (a held-out split, the MCQ or MMLU-Pro term's draw, the rule-cost
+    audit): its sampling seed key names the tournament and no vector on it is looked up in another tournament."""
+    return benchmark in (MMLU_PRO_TERM, MCQ_TERM, RULE_COST) or heldout_stage(benchmark) is not None
 
 
 async def _term_stage_seed(tournament_id: str, db) -> str:
@@ -534,6 +682,33 @@ async def _term_stage_seed(tournament_id: str, db) -> str:
 # (config, the stage's round task, question ids, stage=...) -> the prepared test records of those questions, as
 # the stage's round task's test file holds them. None: driver.load_stage_records. Tests replace it.
 HELDOUT_RECORDS = None
+# (tournament id, config) -> round 1's checkable IF test questions as (id, prompt, extra), for the rule-cost audit. None:
+# _r1_checkable. Tests replace it.
+RULE_COST_CHECKABLE = None
+
+
+async def _r1_checkable(tournament_id: str, config) -> list[tuple[str, str, dict]]:
+    """Round 1's checkable IF test questions as round 1 asked them: the records of the IF pool's round 1 split (side_pool)
+    as round 1's task's test file holds them (HELDOUT_RECORDS, else driver.load_stage_records), those whose extra is
+    tagged checkable. GateSetError when round 1 has no task or no split."""
+    item = stages.spec(stages.Stage.IF)
+    rows = await side_sql.get_side_pool(tournament_id, config.psql_db, split=item.split, stage=item.stage.value)
+    ids = sorted({row["question_id"] for row in rows})
+    if not ids:
+        raise GateSetError(f"{RULE_COST}: the IF pool has no {item.split} questions")
+    task = await _stage_round_task(tournament_id, item.round_number, config.psql_db)
+    if task is None:
+        raise GateSetError(f"{RULE_COST}: round {item.round_number} has no task")
+    loader = HELDOUT_RECORDS
+    if loader is None:
+        from validator.side_tournament.driver import load_stage_records as loader  # the driver imports this module
+    out = []
+    for record in await loader(config, task, ids, stage=item.stage.value):
+        extra = record.get(STANDARD_GRPO_EXTRA_COLUMN)
+        extra = json.loads(extra) if isinstance(extra, str) else dict(extra or {})
+        if extra.get("checkable") is True:
+            out.append((str(extra.get("id")), str(record.get(STANDARD_GRPO_PROMPT_COLUMN)), extra))
+    return out
 
 
 async def _stage_round_task(tournament_id: str, round_number: int, db):
@@ -610,6 +785,14 @@ async def _round_gate_set(tournament_id: str, round_number: int, benchmark: str,
             stage_seed = await _term_stage_seed(tournament_id, config.psql_db)
             build = build_mcq_term_set if benchmark == MCQ_TERM else build_mmlu_pro_term_set
             _cache(key, await asyncio.to_thread(build, stage_seed))
+        return _SET_CACHE[key]
+    if benchmark == RULE_COST:
+        key = (tournament_id, benchmark)
+        if key not in _SET_CACHE:
+            stage_seed = await _term_stage_seed(tournament_id, config.psql_db)
+            loader = RULE_COST_CHECKABLE or _r1_checkable
+            checkable = await loader(tournament_id, config)
+            _cache(key, await asyncio.to_thread(build_rule_cost_set, stage_seed, checkable))
         return _SET_CACHE[key]
     if heldout_stage(benchmark) is None:
         return _SET_CACHE.get((benchmark, seed)) or await asyncio.to_thread(_gate_set, benchmark, seed)
@@ -1316,6 +1499,10 @@ async def _grpo_step(
         if gate_set.cells is not None:  # the vector is in the stored plan's question order (evals.combine_stored_evals)
             row["cells"] = mcq_cells(
                 [qid for shard in plan for qid in shard], list(challenger), gate_set.cells, gate_set.tail_ids
+            )
+        if gate_set.rule_cost_pairs is not None:
+            row["rule_cost"] = rule_cost_record(
+                [qid for shard in plan for qid in shard], list(challenger), gate_set.rule_cost_pairs
             )
         return "row", (row, None)
     (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]

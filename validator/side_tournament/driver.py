@@ -43,6 +43,8 @@ Stages, in order (what in the database says the stage is done; the returned name
                too, until 9 are clean or round 1 is exhausted; a held one waits SIDE_REVIEW_HOLD_HOURS after round 1's
                evals) -> publish (_publish_round: winner = the first in the ranking whose repo is full weights,
                advancers = the reviewed field).        done: side_round_results.published_at
+               Then, beside the later rounds, one step per cycle of the round 1 winner's rule-cost audit
+               (_rule_cost_audit: round_terms.run_rule_cost_step), information only: never a score, never waited on.
   r2           the same for round 1's reviewed field (2 x H100, 2 h; r2-terms: the held-out IF accuracy of up to 9), cut to
                the top 3 (already reviewed: nobody new).
   final        final.run_final_step each cycle with round 2's three advancers, from round 2's published start for the next
@@ -1299,6 +1301,17 @@ async def _crown_held(tournament_id: str, db) -> bool:
         return False
 
 
+async def _rule_cost_audit(run: _Run, result: dict) -> None:
+    """One step of the round 1 winner's rule-cost audit (round_terms.run_rule_cost_step), information only: it runs beside
+    the later rounds, never holds them, and does nothing once stored, without a winner or when it is off."""
+    if not round_terms.RULE_COST_AUDIT_ENABLED or not result.get("winner_hotkey") or not result.get("winner_repo"):
+        return
+    try:
+        await round_terms.run_rule_cost_step(run.tournament_id, result["winner_hotkey"], result["winner_repo"], run.config)
+    except Exception as e:  # noqa: BLE001 - run_rule_cost_step never raises; belt and braces, the rounds go on
+        logger.error(f"Side tournament {run.tournament_id}: the rule-cost audit step failed: {e}")
+
+
 async def _rounds_and_final(run: _Run, r1_players: list[str] | None, final_step, now: datetime) -> str:
     tid, db = run.tournament_id, run.db
     previous: dict | None = None
@@ -1307,6 +1320,8 @@ async def _rounds_and_final(run: _Run, r1_players: list[str] | None, final_step,
         result = await side_sql.get_side_round_result(tid, n, db)
         if result is not None and result.get("published_at"):
             previous = result
+            if n == round_terms.RULE_COST_ROUND:
+                await _rule_cost_audit(run, result)
             continue
         task_id = await _round_task_id(tid, n, db)
         if task_id is None:
