@@ -208,3 +208,19 @@ def test_the_audit_draws_the_validators_stratified_code_pool_and_never_a_train_o
     assert sum(q.startswith("s") for q in drawn) <= 69 * pool.STRONG_MAX_DRAWN_SHARE
     validator = [pool.Candidate(id=q, prompt="p", answer="a", **pool.candidate_tags(e)) for q, e in extras.items()]
     assert splits == pool.draw_stage_pool(validator, "seed", "code", exclude={"s0", "w0"})
+
+
+def test_the_audit_refuses_a_tagged_set_with_too_few_drawable_strong_questions(tmp_path, monkeypatch, capsys):
+    """Pin-time check (M1): a complete audit records whether the validator's code pool can be drawn with the audit's
+    exclusions and the production split sizes, and exits non-zero with the numbers when it cannot."""
+    monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=1")
+    set_dir = _write_set(tmp_path / "set", [DOUBLE, ECHO, ALWAYS_YES, ZERO])
+    assert audit.main(["--set", str(set_dir), "--workers", "1", "--parallel", "1"]) == 3
+    side = json.loads((set_dir / audit.SIDE_FILE).read_text())
+    assert not side["pool_draw"]["ok"] and side["pool_draw"]["stratified"] and side["pool_draw"]["strong_needed"] == 2
+    assert "do not pin it" in capsys.readouterr().err
+    tags = {f"s{i}": {"test_strength": "strong", "tier": "main"} for i in range(2)}
+    assert audit.pool_draw_check(tags, exclude=())["ok"]
+    assert not audit.pool_draw_check(tags, exclude={"s0"})["ok"]
+    sliced = audit.run(set_dir, set_dir, workers=1, parallel=1, every=2)
+    assert "pool_draw" not in sliced  # a slice says nothing about the draw

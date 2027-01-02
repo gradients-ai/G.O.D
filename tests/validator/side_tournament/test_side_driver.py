@@ -1633,6 +1633,53 @@ async def test_the_code_pool_is_drawn_stratified_and_never_draws_a_train_only_qu
     assert sum(r["question_id"].startswith("s") for r in drawn) <= 700 * pool.STRONG_MAX_DRAWN_SHARE
 
 
+async def test_a_tagged_code_set_too_small_for_its_splits_holds_every_pool_and_alerts_once(world, monkeypatch):
+    """A tagged set with fewer drawable strong-test questions than the splits need (pool.min_strong_needed) holds the draw
+    of every stage, and the operators are told once, with the numbers and the held stages, not only in the log."""
+    rows = [_tagged_code_row(f"s{i}", "strong") for i in range(100)]
+    rows += [_tagged_code_row(f"w{i}", "weak") for i in range(1500)]
+    _stage_set(monkeypatch, "code", rows, rows, audit=_audit(set()))
+    _real_code_loader(world, monkeypatch)
+    monkeypatch.setattr(driver, "_POOL_HOLD_ALERTED", set())
+    world.config.discord_url = "https://discord.invalid/webhook"
+    sent = []
+
+    async def fake_send(url, message):
+        sent.append(message)
+
+    monkeypatch.setattr(driver, "send_to_discord", fake_send)
+    world.add(A)
+    assert await step(world) == "pool-hold"
+    assert await step(world) == "pool-hold"
+    assert not world.pool  # neither IF nor maths is drawn while code cannot be
+    assert len(sent) == 1
+    assert "at least 668 drawable strong-test questions" in sent[0] and "50 of the 100" in sent[0]
+    assert "held: if, maths, code" in sent[0] and "SIDE_POOL_SPLITS_CODE" in sent[0]
+
+
+async def test_the_boilerplate_corpus_leaves_out_train_only_questions(monkeypatch):
+    """The answers scan's boilerplate filter counts document frequencies over the human problems only: train_only
+    (synthetic) rows stay candidates (known ids) but are not in the corpus."""
+    seen = {}
+
+    def spy_build(stage, pool_items, corpus_items=None):
+        seen["pool"] = [p for p, _ in pool_items]
+        seen["corpus"] = [p for p, _ in corpus_items]
+        return "index"
+
+    monkeypatch.setattr(driver.scan, "build_stage_index", spy_build)
+    candidates = [
+        pool.Candidate(id="m1", prompt="main one", answer="", test_strength="weak", tier="main"),
+        pool.Candidate(id="m2", prompt="main two", answer="", test_strength="strong", tier="main"),
+        pool.Candidate(id="r1", prompt="synthetic", answer="", test_strength="strong", tier=pool.TIER_TRAIN_ONLY),
+    ]
+    run = driver._Run(TID, SimpleNamespace(psql_db=None))
+    run._sources["code"] = driver.PoolSource(build_id=None, candidates=candidates, known_ids={c.id for c in candidates})
+    run.pool_rows["code"] = [{"question_id": "m1", "split": "final"}]
+    assert await run.index("code") == "index"
+    assert seen == {"pool": ["main one"], "corpus": ["main one", "main two"]}
+
+
 def _published_seeds(world):
     """What GET /v1/cascade/pool-seeds shows per stage, from the world's pool rows (side_sql.get_side_pool_seeds)."""
     out = {}

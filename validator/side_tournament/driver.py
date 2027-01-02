@@ -120,6 +120,7 @@ from validator.tournament.notifications import send_to_discord
 logger = get_logger(__name__)
 
 _OPERATOR_ALERTED: set[str] = set()  # process-local: a restart alerts again, which is fine for a slow final
+_POOL_HOLD_ALERTED: set[str] = set()  # tournaments whose pool hold on a set too small was alerted (process-local)
 
 # Off by default: merging this changes nothing in prod until the variable is set to "true".
 SIDE_TOURNAMENT_ENABLED_ENV = "SIDE_TOURNAMENT_ENABLED"
@@ -490,14 +491,15 @@ class _Run:
         return [c for c in (await self.source(stage)).candidates if c.id in ids]
 
     async def index(self, stage: str) -> scan.PoolIndex:
-        """The stage's n-gram index over its pool (scan.build_stage_index); the whole question set gives the boilerplate
-        filter its document frequencies."""
+        """The stage's n-gram index over its pool (scan.build_stage_index); the question set without its train_only
+        questions gives the boilerplate filter its document frequencies (the thresholds were tuned on the human problems:
+        thousands of synthetic rows would dilute them)."""
         if stage not in self._indexes:
             source = await self.source(stage)
             self._indexes[stage] = scan.build_stage_index(
                 stage,
                 ((c.prompt, c.grading_extra()) for c in await self.pool_candidates(stage)),
-                ((c.prompt, c.grading_extra()) for c in source.candidates),
+                ((c.prompt, c.grading_extra()) for c in source.candidates if c.tier != pool.TIER_TRAIN_ONLY),
             )
         return self._indexes[stage]
 
@@ -571,7 +573,10 @@ async def _draw_pools(run: _Run) -> str | None:
             drawn.append(
                 (item, source, seed, pool.draw_stage_pool(source.candidates, seed, item.stage, exclude=source.pool_excluded))
             )
-        except Exception as e:  # noqa: BLE001 - bucket down, too few questions, set or pool audit missing: retried
+        except pool.InsufficientCandidatesError as e:  # the pinned set cannot give these splits: no retry fixes it
+            await _alert_pool_hold(run, item.stage.value, [m.stage.value for m in missing], e)
+            return "pool-hold"
+        except Exception as e:  # noqa: BLE001 - bucket down, set or pool audit missing: retried
             logger.error(f"Side tournament {tid}: the {item.stage.value} pool cannot be drawn yet: {e}")
             return "pool-hold"
     for item, source, seed, splits in drawn:  # inserted only once every missing stage could be drawn
@@ -585,6 +590,25 @@ async def _draw_pools(run: _Run) -> str | None:
         logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref}), "
                     f"{len(pool.pool_ids(splits))} questions")  # fmt: skip
     return "pool"
+
+
+async def _alert_pool_hold(run: _Run, stage: str, held: list[str], error: Exception) -> None:
+    """Log and (once per tournament and process) send to the operators that the stage's pool cannot be drawn from its
+    pinned set with its split sizes, so no pool is drawn (every missing stage's pool is inserted only once all draw)."""
+    tid = run.tournament_id
+    splits_env = stages.POOL_SPLITS_ENV.format(stage=stage.upper())
+    message = (
+        f"Side tournament {tid}: the {stage} pool cannot be drawn from its pinned set: {error}. No pool is drawn "
+        f"(held: {', '.join(held)}) until the set or {splits_env} is fixed; retried every cycle."
+    )
+    logger.error(message)
+    if tid in _POOL_HOLD_ALERTED or not run.config.discord_url:
+        return
+    _POOL_HOLD_ALERTED.add(tid)
+    try:
+        await send_to_discord(run.config.discord_url, message)
+    except Exception as e:  # noqa: BLE001 - the log line is the record
+        logger.error(f"Failed to send the side pool-hold alert: {e}")
 
 
 async def _reject_file(run: _Run, row: dict, reason: str) -> None:

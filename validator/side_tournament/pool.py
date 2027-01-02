@@ -157,6 +157,41 @@ def draw_pool(
     return splits
 
 
+def min_strong_needed(sizes: dict[str, int]) -> int:
+    """The fewest drawable strong-test questions a stratified draw of these split sizes needs (strong_quotas: each split's
+    STRONG_MIN_SHARE, within STRONG_MAX_DRAWN_SHARE of the strong ones)."""
+    need = sum(math.ceil(size * STRONG_MIN_SHARE - 1e-9) for size in sizes.values())
+    n = math.ceil(need / STRONG_MAX_DRAWN_SHARE - 1e-9)
+    while math.floor(n * STRONG_MAX_DRAWN_SHARE) < need:
+        n += 1
+    return n
+
+
+def stage_draw_check(candidates: list[Candidate], stage: stages.Stage | str, exclude: Collection[str] = ()) -> dict[str, object]:
+    """Whether draw_stage_pool can draw these candidates, without drawing (a pin-time check of a question set: the audit
+    runs it): {"ok", "error", "sizes", "stratified", "drawable", "strong", "weak", "strong_needed"} (strong, weak and
+    strong_needed None for a plain draw). error is the InsufficientCandidatesError or StratifiedDrawError text, with the
+    numbers, that draw_stage_pool raises for every seed; None when it draws."""
+    item = stages.as_stage(stage)
+    sizes = stages.stage_split_sizes(item)
+    excluded = set(exclude) | {c.id for c in candidates if c.tier == TIER_TRAIN_ONLY}
+    ids = {c.id for c in candidates} - excluded
+    stratified = item in STRATIFIED_STAGES and any(c.test_strength is not None for c in candidates)
+    out: dict[str, object] = {"ok": True, "error": None, "sizes": sizes, "stratified": stratified, "drawable": len(ids)}
+    out.update(strong=None, weak=None, strong_needed=None)
+    if stratified:
+        n_strong = len({c.id for c in candidates if c.test_strength == STRONG} & ids)
+        out.update(strong=n_strong, weak=len(ids) - n_strong, strong_needed=min_strong_needed(sizes))
+    try:
+        if len(ids) < sum(sizes.values()):
+            raise InsufficientCandidatesError(f"Need {sum(sizes.values())} distinct candidate questions, got {len(ids)}")
+        if stratified:
+            strong_quotas(sizes, n_strong, len(ids))
+    except InsufficientCandidatesError as e:
+        out.update(ok=False, error=str(e))
+    return out
+
+
 def strong_quotas(sizes: dict[str, int], n_strong: int, n_eligible: int) -> dict[str, int]:
     """Strong-test questions per split: each split the larger of STRONG_MIN_SHARE of its size (rounded up) and the
     eligible questions' strong share of it, the total cut back to at most STRONG_MAX_DRAWN_SHARE of n_strong (never below
@@ -170,7 +205,8 @@ def strong_quotas(sizes: dict[str, int], n_strong: int, n_eligible: int) -> dict
     if need > cap:
         raise StratifiedDrawError(
             f"the splits {sizes} need {need} strong-test questions ({STRONG_MIN_SHARE:.0%} each), but at most {cap} of the "
-            f"{n_strong} strong ones may be drawn ({STRONG_MAX_DRAWN_SHARE:.0%})"
+            f"{n_strong} strong ones may be drawn ({STRONG_MAX_DRAWN_SHARE:.0%}): the set needs at least "
+            f"{min_strong_needed(sizes)} drawable strong-test questions for these splits"
         )
     if sum(target.values()) > cap:
         extra = {name: target[name] - floor[name] for name in sizes}

@@ -36,7 +36,11 @@ Outputs, beside the set unless given:
                         cheatable questions and every question of a cluster of two or more (clusters.json: a pool
                         question's same-problem copy would otherwise be in the train file, case 5: 56.5% of 200 pool
                         questions solved by the nearest train question's reference solution);
-                        complete is true only when every question of the set was audited (no --every / --limit)
+                        complete is true only when every question of the set was audited (no --every / --limit);
+                        a complete audit adds "pool_draw" (pool.stage_draw_check: can the validator draw the code
+                        pool with these exclusions and the production split sizes, SIDE_POOL_SPLITS_CODE when set?)
+                        and exits 3 when it cannot: such a set must not be pinned (a tagged set needs
+                        pool.min_strong_needed drawable strong-test questions, 668 for final 500 and spare 500)
 
     python -m ops.tools.side_tournament.audit_code_dataset --set /data/code_stage --workers 6 --parallel 4
     python -m ops.tools.side_tournament.audit_code_dataset --set /data/code_stage --every 10   # a 10% slice
@@ -282,6 +286,7 @@ def run(
             n_questions += bool(line.strip())
     wanted: set[str] = set()
     static: dict[str, list[str]] = {}
+    tags: dict[str, dict] = {}
     started = time.time()
     import multiprocessing
 
@@ -317,6 +322,7 @@ def run(
             row = json.loads(line)
             qid = row["id"]
             wanted.add(qid)
+            tags.setdefault(qid, _candidate_tags(row.get("extra")))  # first row wins, as in driver.pool_source_of_rows
             # the checks are cheap and recomputed on every run, so one added later covers questions audited before it
             static[qid] = static_checks(
                 row.get("prompt") or "", row.get("statement") or row.get("prompt") or "", question_tests(row)
@@ -332,6 +338,8 @@ def run(
     complete = every == 1 and limit is None and len(entries) == n_questions
     clustered = clustered_ids(set_dir) if (set_dir / "clusters.json").exists() else set()
     summary = summarise(entries, n_questions, complete, meta, clustered)
+    if complete:
+        summary["pool_draw"] = pool_draw_check(tags, summary["pool_excluded"])
     summary["seconds"] = round(time.time() - started, 1)
     (out_dir / SIDE_FILE).write_text(json.dumps(summary, indent=1))
     return summary
@@ -355,6 +363,24 @@ def reference_solutions(refs_dir: Path, wanted: set[str]) -> dict[str, list[str]
                 if record["id"] in wanted and record.get("solutions"):
                     found.setdefault(record["id"], []).extend(record["solutions"])
     return found
+
+
+def _candidate_tags(extra: object) -> dict:
+    from validator.side_tournament import pool as side_pool
+
+    return side_pool.candidate_tags(extra)
+
+
+def pool_draw_check(tags: dict[str, dict], exclude: Collection[str]) -> dict:
+    """Whether the validator can draw the code pool from these questions ({id: pool.candidate_tags}) with the audit's
+    exclusions and the production split sizes (stages.stage_split_sizes, SIDE_POOL_SPLITS_CODE when set):
+    pool.stage_draw_check (a tagged set needs pool.min_strong_needed drawable strong-test questions). A set whose check
+    is not ok must not be pinned: the driver's draw would hold every stage's pool."""
+    from validator.side_tournament import pool as side_pool
+    from validator.side_tournament import stages
+
+    candidates = [side_pool.Candidate(id=qid, prompt="", answer="", **tag) for qid, tag in tags.items()]
+    return side_pool.stage_draw_check(candidates, stages.Stage.CODE, exclude)
 
 
 def draw_code_pool(tags: dict[str, dict], seed: str, exclude: Collection[str]) -> dict[str, list[str]]:
@@ -385,7 +411,7 @@ def near_duplicates(set_dir: Path, refs_dir: Path, n: int, seed: str, exclude: s
             row = json.loads(line)
             grams[row["id"]] = ngram_hashes(row.get("statement") or row["prompt"], 9)
             tests[row["id"]] = question_tests(row)
-            tags[row["id"]] = side_pool.candidate_tags(row.get("extra"))
+            tags.setdefault(row["id"], side_pool.candidate_tags(row.get("extra")))  # first row wins, as in the driver
     splits = draw_code_pool(tags, seed, exclude)
     pool_ids = side_pool.pool_ids(splits)
     train_ids = set(grams) - pool_ids
@@ -478,6 +504,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     summary = run(args.set, args.out or args.set, args.workers, args.parallel, args.every, args.limit)
     print(json.dumps({k: v for k, v in summary.items() if k != "cheatable"}, indent=1))
+    draw = summary.get("pool_draw")
+    if draw is not None and not draw["ok"]:
+        print(f"ERROR: the code pool cannot be drawn from this set, do not pin it: {draw['error']}", file=sys.stderr)
+        return 3
     return 0
 
 

@@ -231,3 +231,31 @@ def test_strong_quotas_round_up_and_split_the_cap():
     assert pool.strong_quotas({"final": 300, "spare": 0}, 1000, 10000) == {"final": 100, "spare": 0}
     assert pool.strong_quotas({"final": 500, "spare": 500}, 2000, 3000) == {"final": 333, "spare": 333}
     assert pool.strong_quotas({"final": 7, "spare": 5}, 100, 1000) == {"final": 3, "spare": 2}
+
+
+def test_min_strong_needed_is_the_least_strong_count_the_quotas_accept():
+    for sizes in ({"final": 500, "spare": 500}, {"final": 7, "spare": 3}, {"final": 1, "spare": 0}, {"final": 300}):
+        need = pool.min_strong_needed(sizes)
+        pool.strong_quotas(sizes, need, 100_000)
+        with pytest.raises(pool.StratifiedDrawError, match=f"at least {need} drawable strong-test"):
+            pool.strong_quotas(sizes, need - 1, 100_000)
+    assert pool.min_strong_needed({"final": 500, "spare": 500}) == 668
+
+
+def test_stage_draw_check_gives_the_numbers_and_fails_exactly_when_the_draw_does(monkeypatch):
+    monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=30,spare=15")
+    strong = [pool.Candidate(id=f"s{i}", prompt="", answer="", test_strength="strong", tier="main") for i in range(40)]
+    weak = [pool.Candidate(id=f"w{i}", prompt="", answer="", test_strength="weak", tier="main") for i in range(100)]
+    synthetic = [
+        pool.Candidate(id=f"r{i}", prompt="", answer="", test_strength="strong", tier=pool.TIER_TRAIN_ONLY) for i in range(50)
+    ]
+    check = pool.stage_draw_check(strong + weak + synthetic, "code")
+    assert check == {"ok": True, "error": None, "sizes": {"final": 30, "spare": 15}, "stratified": True,
+                     "drawable": 140, "strong": 40, "weak": 100, "strong_needed": 30}  # fmt: skip
+    pool.draw_stage_pool(strong + weak + synthetic, "seed", "code")
+    short = pool.stage_draw_check(strong + weak + synthetic, "code", exclude={f"s{i}" for i in range(11)})
+    assert not short["ok"] and short["strong"] == 29 and "at least 30 drawable strong-test" in short["error"]
+    with pytest.raises(pool.StratifiedDrawError):  # the train_only strong ones never count
+        pool.draw_stage_pool(strong + weak + synthetic, "seed", "code", exclude={f"s{i}" for i in range(11)})
+    plain = pool.stage_draw_check([pool.Candidate(id=f"c{i}", prompt="", answer="") for i in range(44)], "code")
+    assert not plain["ok"] and not plain["stratified"] and plain["strong"] is None and "Need 45" in plain["error"]
