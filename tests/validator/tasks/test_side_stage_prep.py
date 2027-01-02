@@ -321,3 +321,46 @@ def test_json_lines_features_is_none_for_a_json_list(tmp_path):
     path = tmp_path / "list.json"
     path.write_text('[{"a": 1}]')
     assert preparation.json_lines_features(str(path)) is None
+
+
+async def test_a_pool_file_whose_first_sft_is_an_empty_list_loads_the_later_objects(tmp_path, monkeypatch):
+    """The maths pool shape: test rows without the columns, then `sft: []`, then lists of objects (and an int first
+    where a later row has a float, a struct key only a later row has)."""
+    path = tmp_path / "pool.jsonl"
+    rows = [
+        {"prompt": "a", "extra": "{}"},
+        {"prompt": "b", "extra": "{}", "rollouts": [], "sft": [], "n": 1},
+        {"prompt": "c", "extra": "{}", "rollouts": [{"output": "o", "reward": 1.0}], "sft": [{"output": "s"}], "n": 2.5},
+        {"prompt": "d", "extra": "{}", "rollouts": [{"output": "o", "reward": 0.5, "k": 3}], "sft": []},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    async def fetch(url, save_path):
+        return str(path)
+
+    monkeypatch.setattr(preparation, "fetch_s3_file", fetch)
+    monkeypatch.setattr(preparation, "JSON_LINES_BATCH_ROWS", 1)  # every row its own batch: types merge across batches
+    dataset = await preparation.load_dataset_from_s3("s3://pool.jsonl", all_columns=True)
+    assert len(dataset) == 4
+    assert dataset[0]["sft"] is None and dataset[1]["sft"] == [] and dataset[2]["sft"] == [{"output": "s"}]
+    assert dataset[2]["n"] == 2.5 and dataset[1]["n"] == 1
+    assert dataset[3]["rollouts"] == [{"output": "o", "reward": 0.5, "k": 3}]
+    assert dataset[2]["rollouts"] == [{"output": "o", "reward": 1.0, "k": None}]
+
+
+async def test_a_pool_file_with_a_line_over_2_mb_loads(tmp_path, monkeypatch):
+    """pyarrow's JSON reader refuses a line over about 1 MB; the stage loader does not use it."""
+    path = tmp_path / "pool.jsonl"
+    big = {"prompt": "q", "extra": "{}", "rollouts": [{"output": "x" * 100_000, "reward": 1.0} for _ in range(22)]}
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"prompt": "p", "extra": "{}"}) + "\n")
+        f.write(json.dumps(big) + "\n")
+    assert path.stat().st_size > 2_000_000
+
+    async def fetch(url, save_path):
+        return str(path)
+
+    monkeypatch.setattr(preparation, "fetch_s3_file", fetch)
+    dataset = await preparation.load_dataset_from_s3("s3://pool.jsonl", all_columns=True)
+    assert len(dataset) == 2 and dataset[0]["rollouts"] is None
+    assert len(dataset[1]["rollouts"]) == 22 and len(dataset[1]["rollouts"][0]["output"]) == 100_000

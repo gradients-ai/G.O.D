@@ -169,38 +169,90 @@ def _file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def json_lines_features(path: str) -> Features | None:
-    """The features of every column of a JSON lines file, each inferred from the first row where it is not null, so a
-    column that appears only after the loader's first block (datasets reads JSON in 10 MB blocks and infers the schema
-    from the first) is read as optional instead of failing the load. None when the file is not JSON lines (a JSON list)
-    or has no row. Streams the file: memory holds one row and one sample row per column."""
-    samples: dict[str, dict] = {}
-    seen: set[str] = set()
+JSON_LINES_BATCH_ROWS = 200  # rows held in Python at once by the JSON lines loader (a stage row can be over 1 MB)
+
+
+def _json_lines_rows(path: str):
+    """The JSON objects of a JSON lines file, one at a time; None first if the file is not JSON lines (a JSON list)."""
     with open(path, "rb") as f:
         for raw in f:
             line = raw.strip()
             if not line:
                 continue
             if line[:1] != b"{":
-                return None
-            row = json.loads(line)
-            seen.update(row)
-            for key, value in row.items():
-                if value is not None and key not in samples:
-                    samples[key] = {key: value}
-    if not seen:
+                yield None
+                return
+            yield json.loads(line)
+
+
+def _batch_schema(rows: list[dict]) -> pa.Schema:
+    """The schema of a batch of rows, every row's keys and every value's type unified (pa.array scans all values)."""
+    return pa.schema(list(pa.array(rows).type))
+
+
+def json_lines_features(path: str) -> Features | None:
+    """The features of every column of a JSON lines file, inferred from every row: per-batch schemas are unified with
+    permissive promotion (null or an empty list takes a later row's type, an int column a later float, a struct every
+    key any row has). So a column whose first value is [] or absent, or that appears only after the JSON loader's first
+    block, loads. None when the file is not JSON lines (a JSON list) or has no row. Streams the file: memory holds one
+    batch of rows (JSON_LINES_BATCH_ROWS) and the schema."""
+    schema: pa.Schema | None = None
+    batch: list[dict] = []
+
+    def merge(batch_rows: list[dict]) -> None:
+        nonlocal schema
+        batch_schema = _batch_schema(batch_rows)
+        schema = batch_schema if schema is None else pa.unify_schemas([schema, batch_schema], promote_options="permissive")
+
+    for row in _json_lines_rows(path):
+        if row is None:
+            return None
+        batch.append(row)
+        if len(batch) >= JSON_LINES_BATCH_ROWS:
+            merge(batch)
+            batch = []
+    if batch:
+        merge(batch)
+    if schema is None or not len(schema):
         return None
-    schema = pa.schema([pa.Table.from_pylist([samples.get(key, {key: None})]).schema.field(key) for key in sorted(seen)])
-    return Features.from_arrow_schema(schema)
+    return Features.from_arrow_schema(pa.schema(sorted(schema, key=lambda field: field.name)))
+
+
+def _json_lines_generator(path: str, columns: tuple[str, ...], fingerprint: str):
+    del fingerprint  # in gen_kwargs only, so datasets' cache never returns another file's rows
+    for row in _json_lines_rows(path):
+        if row is not None:
+            yield {column: row.get(column) for column in columns}
+
+
+def load_json_lines_dataset(path: str, fingerprint: str | None = None) -> Dataset | None:
+    """A JSON lines file as a Dataset with json_lines_features, read line by line with json (pyarrow's JSON reader
+    cannot parse a line over about 1 MB: 'CAPACITY: This parser can't support a document that big') and written to the
+    datasets cache in batches of JSON_LINES_BATCH_ROWS, so memory holds one batch. fingerprint (default: path, size and
+    mtime) keys the cache. None when the file is not JSON lines."""
+    features = json_lines_features(path)
+    if features is None:
+        return None
+    if fingerprint is None:
+        info = os.stat(path)
+        fingerprint = f"{os.path.abspath(path)}:{info.st_size}:{info.st_mtime_ns}"
+    return Dataset.from_generator(
+        _json_lines_generator,
+        features=features,
+        # a tuple: datasets shards a list in gen_kwargs into one generator call per item
+        gen_kwargs={"path": path, "columns": tuple(features), "fingerprint": fingerprint},
+        writer_batch_size=JSON_LINES_BATCH_ROWS,
+    )
 
 
 async def load_dataset_from_s3(
     dataset_url: str, max_file_size_bytes: int = None, expected_sha256: str | None = None, all_columns: bool = False
 ) -> Dataset | DatasetDict:
     """Load a dataset from S3 storage. With expected_sha256, a downloaded file of another hash is a DataFetchError (a
-    truncated or swapped download), so prep fetches it again instead of failing the task. all_columns: the loader is
-    given the features of every column of the file (json_lines_features), so rows that lack a column (a Cascade pool
-    file's test rows have no rollouts or SFT columns) load however many of them come first."""
+    truncated or swapped download), so prep fetches it again instead of failing the task. all_columns: a JSON lines
+    file is read by load_json_lines_dataset (the types of every row, no pyarrow JSON reader), so rows that lack a column
+    or hold [] where others hold objects (a Cascade pool file's test rows have no rollouts or SFT columns) and lines over
+    1 MB load."""
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             local_file_path = await fetch_s3_file(dataset_url, save_path=temp_dir)
@@ -213,8 +265,11 @@ async def load_dataset_from_s3(
                 if file_size > max_file_size_bytes:
                     raise ValueError(f"File size {file_size} exceeds max file size {max_file_size_bytes}")
 
-            features = await asyncio.to_thread(json_lines_features, local_file_path) if all_columns else None
-            dataset = load_dataset("json", data_files=local_file_path, split="train", features=features)
+            dataset = None
+            if all_columns:
+                dataset = await asyncio.to_thread(load_json_lines_dataset, local_file_path, expected_sha256)
+            if dataset is None:
+                dataset = load_dataset("json", data_files=local_file_path, split="train")
 
             return dataset
     except Exception as e:
