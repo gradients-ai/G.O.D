@@ -3,8 +3,10 @@
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 import sys
+from unittest import mock
 
 import pytest
 
@@ -247,7 +249,8 @@ def test_the_base_model_s_tokenizer_and_chat_template_are_served_never_the_repo_
     serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig(), original_model="base/model")
     assert subprocess.run(["bash", "-n", "-c", serve], capture_output=True).returncode == 0
     base_dir = "/root/models/base-" + hashlib.sha256(b"base/model").hexdigest()[:16]
-    assert "hf download base/model --include 'tokenizer*'" in serve and f"--local-dir {base_dir}" in serve
+    assert "hf download base/model --include 'tokenizer*' --include special_tokens_map.json" in serve
+    assert f"--local-dir {base_dir}" in serve
     assert f"--tokenizer {base_dir} --chat-template {base_dir}/{tb2_box.TEMPLATE_FILE}" in serve
     assert "org/m@abc123+tokenizer=base/model" in serve  # a server of the repo's own template is never kept
     assert "--tokenizer" not in tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig())
@@ -265,6 +268,51 @@ def test_the_base_model_s_tokenizer_and_chat_template_are_served_never_the_repo_
     assert template({"tokenizer_config.json": '{"chat_template": "T"}'}) == (0, "T")
     assert template({"tokenizer_config.json": '{"chat_template": [{"name": "default", "template": "D"}]}'}) == (0, "D")
     assert template({"tokenizer_config.json": "{}"}) == (5, None)  # no template: the serve step fails
+
+
+def test_the_base_tokenizer_download_asks_the_hf_cli_for_every_pattern():
+    """Review f040 H1: with one --include and many values, the hf CLI (huggingface_hub 1.x) took the other values as file
+    names and ignored --include, so tokenizer.json and tokenizer_config.json were never fetched."""
+    click_testing = pytest.importorskip("click.testing")
+    hf_download = pytest.importorskip("huggingface_hub.cli.download")
+    hf_app = pytest.importorskip("huggingface_hub.cli.hf").app
+    serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig(), original_model="base/model")
+    line = next(line for line in serve.splitlines() if "hf download base/model" in line)
+    args = shlex.split(line.split(">/dev/null")[0])
+    args = args[args.index("download") :]
+    seen: dict = {}
+
+    def record(**kwargs):
+        seen.update(kwargs)
+        return "/x"
+
+    with mock.patch.object(hf_download, "snapshot_download", record), mock.patch.object(
+        hf_download, "hf_hub_download", lambda **kwargs: pytest.fail(f"a single file download: {kwargs}")
+    ):
+        result = click_testing.CliRunner().invoke(hf_app, args)
+    assert result.exit_code == 0, result.output
+    assert seen["repo_id"] == "base/model" and seen["allow_patterns"] == list(tb2_box.TOKENIZER_FILES)
+
+
+def test_the_serve_step_fails_when_the_base_tokenizer_files_are_missing(tmp_path):
+    def check(*names: str) -> int:
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_text("{}")
+        return subprocess.run([sys.executable, "-c", tb2_box._TOKENIZER_CHECK_PY, str(folder)], capture_output=True).returncode
+
+    assert check("tokenizer_config.json", "tokenizer.json") == 0
+    assert check("tokenizer_config.json", "tokenizer.model") == 0
+    assert check("tokenizer_config.json", "vocab.json", "merges.txt") == 0
+    assert check("tokenizer_config.json", "qwen.tiktoken") == 0
+    assert check("special_tokens_map.json", "vocab.json", "merges.txt", "config.json") == 6  # what the old flag fetched
+    assert check("tokenizer.json") == 6
+    assert check("tokenizer_config.json", "vocab.json") == 6
+    assert check() == 6
+    assert subprocess.run([sys.executable, "-c", tb2_box._TOKENIZER_CHECK_PY, str(tmp_path / "none")]).returncode == 6
+    serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig(), original_model="base/model")
+    assert serve.index("tokenizer files missing") < serve.index("vllm serve")
 
 
 async def test_the_runner_serves_with_the_original_model_it_is_given():

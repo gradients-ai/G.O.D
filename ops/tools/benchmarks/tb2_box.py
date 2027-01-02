@@ -304,6 +304,15 @@ TOKENIZER_FILES = (
     "config.json",
 )
 TEMPLATE_FILE = "tb2-chat-template.jinja"
+# The downloaded base tokenizer must be whole: tokenizer_config.json (special and added tokens) and the vocabulary
+# (tokenizer.json, tokenizer.model, vocab.json with merges.txt, or a .tiktoken file). Exits 6, naming what is there,
+# so a serve never goes on with a partial tokenizer.
+_TOKENIZER_CHECK_PY = (
+    "import os,sys;d=sys.argv[1];f=set(os.listdir(d)) if os.path.isdir(d) else set()\n"
+    "v=('tokenizer.json' in f or 'tokenizer.model' in f or {'vocab.json','merges.txt'}<=f"
+    " or any(x.endswith('.tiktoken') for x in f))\n"
+    "if 'tokenizer_config.json' not in f or not v: print('files:',sorted(f)); sys.exit(6)"
+)
 # Write the base model's chat template to a file of its own: chat_template.jinja, else tokenizer_config.json's
 # chat_template (a string, or the "default" of a list of named templates). Exits 5 when the base model has none.
 _TEMPLATE_PY = (
@@ -331,10 +340,14 @@ def serve_script(repo: str, revision: str, gpus: int, serve: ServeConfig, origin
     base_setup, base_flags = "", ""
     if original_model:
         base_dir = f"{ROOT}/models/base-" + hashlib.sha256(original_model.encode()).hexdigest()[:16]
-        includes = "--include " + " ".join(shlex.quote(pattern) for pattern in TOKENIZER_FILES)  # one flag, many patterns
+        # One --include per pattern: the hf CLI (huggingface_hub 1.x) takes one value per flag, and extra values become
+        # file names, which make it ignore --include.
+        includes = " ".join(f"--include {shlex.quote(pattern)}" for pattern in TOKENIZER_FILES)
         base_setup = (
             f"rm -rf {base_dir}\n"
             f"{ROOT}/vllm/bin/hf download {shlex.quote(original_model)} {includes} --local-dir {base_dir} >/dev/null\n"
+            f"{ROOT}/vllm/bin/python -c {shlex.quote(_TOKENIZER_CHECK_PY)} {base_dir} || "
+            f'{{ echo "the base model {original_model}: tokenizer files missing after download"; exit 6; }}\n'
             f"{ROOT}/vllm/bin/python -c {shlex.quote(_TEMPLATE_PY)} {base_dir} || "
             f'{{ echo "the base model {original_model} has no chat template"; exit 5; }}\n'
         )
