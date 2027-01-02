@@ -15,11 +15,8 @@ columns).
 
 import hashlib
 import json
-import os
 import sqlite3
 import sys
-import time
-import urllib.parse
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -191,31 +188,8 @@ def rstar_reader(testcase_urls: list[str], sft_urls: list[str], rl_urls: list[st
     return read
 
 
-def _hf_fsspec_open(url: str, block_size: int):
-    """fsspec open of a parquet URL; Hugging Face requests carry HF_TOKEN when it is set (anonymous ones are rate
-    limited)."""
-    import fsspec
-
-    kwargs = {}
-    token = os.environ.get("HF_TOKEN")
-    if token and urllib.parse.urlparse(url).hostname == urllib.parse.urlparse(b.HF).hostname:
-        kwargs["headers"] = {"Authorization": f"Bearer {token}"}
-    return fsspec.open(url, "rb", block_size=block_size, **kwargs)
-
-
-def _retry_rate_limited(fn, what: str, attempts: int = b.HTTP_RATE_LIMIT_ATTEMPTS):
-    """Run fn(); a 429 or 5xx from the server is retried from scratch with backoff."""
-    from aiohttp.client_exceptions import ClientResponseError
-
-    for attempt in range(attempts):
-        try:
-            return fn()
-        except ClientResponseError as err:
-            if (err.status != 429 and err.status < 500) or attempt == attempts - 1:
-                raise
-            wait = min(300.0, 10.0 * 2**attempt)
-            print(f"HTTP {err.status} reading {what}; retry in {wait:.0f}s", file=sys.stderr)
-            time.sleep(wait)
+_hf_fsspec_open = b._hf_fsspec_open
+_retry_rate_limited = b._retry_rate_limited
 
 
 def _row_group_ranges(url: str) -> list[tuple[int, str, str]]:

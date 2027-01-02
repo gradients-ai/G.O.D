@@ -34,10 +34,14 @@ Steps (each resumable from --work):
   5. decontaminate against LiveCodeBench (all releases) by canonical key, title and statement 9-grams (and a
      train-only problem's seed); a matched problem's whole cluster is dropped.
   6. write questions.jsonl, clusters.json (to be published), decontamination.jsonl and manifest.json (with strong/weak
-     counts by tier and source).
+     counts by tier and source, and pool_draw: pool.stage_draw_check on the singleton main questions with the production
+     split sizes, an upper bound of the audit's; a full build that fails it exits 3, as such a set cannot be pinned).
 
-Reference solutions run in a child `python -I` with an empty environment, a temp cwd and CPU, memory, output-size and
-wall-clock limits. That is not network or filesystem isolation: run the build in a container with networking off.
+Reference solutions (verify and cross-exec) run in the eval grader's sandbox (code_tests_reward: an empty environment,
+network and pid namespaces where unshare works) with --grader-verify (the default), else in a child `python -I` with an
+empty environment, a temp cwd and CPU, memory, output-size and wall-clock limits, which is not network or filesystem
+isolation. The build itself streams from the hub (HF_TOKEN when set), so it cannot run with networking off: run it where
+nothing else private is reachable.
 Keep --workers x --memory-bytes under the box's RAM.
 
     python -m ops.tools.side_tournament.build_code_dataset --out /data/code_stage --verify --cross-exec --workers 16
@@ -811,18 +815,69 @@ def language_is(language: str) -> Callable:
     return keep
 
 
+def _hf_fsspec_open(url: str, block_size: int):
+    """fsspec open of a parquet URL; Hugging Face requests carry HF_TOKEN when it is set (anonymous ones are rate
+    limited)."""
+    import fsspec
+
+    kwargs = {}
+    token = os.environ.get("HF_TOKEN")
+    if token and urllib.parse.urlparse(url).hostname == urllib.parse.urlparse(HF).hostname:
+        kwargs["headers"] = {"Authorization": f"Bearer {token}"}
+    return fsspec.open(url, "rb", block_size=block_size, **kwargs)
+
+
+def _retry_rate_limited(fn, what: str, attempts: int = HTTP_RATE_LIMIT_ATTEMPTS):
+    """Run fn(); a 429 or 5xx from the server is retried from scratch with backoff."""
+    from aiohttp.client_exceptions import ClientResponseError
+
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except ClientResponseError as err:
+            if (err.status != 429 and err.status < 500) or attempt == attempts - 1:
+                raise
+            wait = min(300.0, 10.0 * 2**attempt)
+            print(f"HTTP {err.status} reading {what}; retry in {wait:.0f}s", file=sys.stderr)
+            time.sleep(wait)
+
+
 def iter_parquet_rows(
     urls: list[str], columns: tuple[str, ...], cursor: dict | None, batch_rows: int = 8, prune: dict | None = None
 ):
     """Rows of parquet files, a small batch at a time and only the needed columns (CodeContests+ row groups hold hundreds
-    of MB of tests; pre_buffer off keeps the reader from loading whole column chunks ahead); prune: prune_lists."""
-    import fsspec
+    of MB of tests; pre_buffer off keeps the reader from loading whole column chunks ahead); prune: prune_lists. Hub
+    reads carry HF_TOKEN when it is set (_hf_fsspec_open); a 429 or 5xx is retried with backoff from the last row given."""
+    try:
+        from aiohttp.client_exceptions import ClientResponseError
+    except ImportError:  # no HTTP filesystem: only local files can be read, and nothing is retried
+        ClientResponseError = ()  # noqa: N806
+
+    attempt = 0
+    while True:
+        try:
+            for record, cursor in _iter_parquet_rows_once(urls, columns, cursor, batch_rows, prune):
+                attempt = 0
+                yield record, cursor
+            return
+        except ClientResponseError as err:
+            if (err.status != 429 and err.status < 500) or attempt == HTTP_RATE_LIMIT_ATTEMPTS - 1:
+                raise
+            wait = min(300.0, 10.0 * 2**attempt)
+            print(f"HTTP {err.status} reading parquet rows; retry in {wait:.0f}s", file=sys.stderr)
+            time.sleep(wait)
+            attempt += 1
+
+
+def _iter_parquet_rows_once(
+    urls: list[str], columns: tuple[str, ...], cursor: dict | None, batch_rows: int = 8, prune: dict | None = None
+):
     import pyarrow.parquet as pq
 
     start_file, start_row = (cursor or {}).get("file", 0), (cursor or {}).get("row", 0)
     for file_index in range(start_file, len(urls)):
         skip = start_row if file_index == start_file else 0
-        with fsspec.open(urls[file_index], "rb", block_size=4 << 20) as f:
+        with _hf_fsspec_open(urls[file_index], 4 << 20) as f:
             pf = pq.ParquetFile(f, pre_buffer=False, buffer_size=1 << 20)
             wanted = [c for c in columns if c in pf.schema_arrow.names] if columns else None
             groups, row = [], 0
@@ -1347,19 +1402,19 @@ def _grader_passes(code: str, tests: list[dict]) -> tuple[bool, float]:
 
 def _verify_record(rec: dict, cfg: BuildConfig) -> dict | None:
     """The first (tests, reference) that passes: the merged large tests with each of the first verify_solutions
-    references, within reference_budget_s when the own tests (fallback_tests) can still be tried, then the own tests."""
+    references within reference_budget_s (also when they are the only tests: the eval grader's time limit must hold with
+    a margin under load), then the own tests (fallback_tests) when there are any."""
     attempts = [("merged", rec["tests"])]
     if rec.get("fallback_tests"):
         attempts.append(("own", rec["fallback_tests"]))
-    for n, (level, tests) in enumerate(attempts):
-        last = n == len(attempts) - 1
+    for level, tests in attempts:
         for i, code in enumerate(rec["solutions"][: cfg.verify_solutions]):
             if cfg.grader_verify:
                 passed, seconds = _grader_passes(code, tests)
             else:
                 started = time.monotonic()
                 passed, seconds = run_tests(code, tests, cfg), round(time.monotonic() - started, 3)
-            if passed and (last or seconds <= cfg.reference_budget_s):
+            if passed and (level == "own" or seconds <= cfg.reference_budget_s):
                 return {"solver": i, "tests": level, "seconds": seconds}
     return None
 
@@ -1380,7 +1435,7 @@ def verify_references(metas: dict[str, Meta], cfg: BuildConfig, work: Path) -> d
         return f"{meta.id}:{hashlib.sha256(blob.encode()).hexdigest()[:16]}"
 
     keyed = {key(m): m for m in metas.values() if read_line(m.path, m.offset)["solutions"]}
-    fields = (cfg.grader_verify, cfg.reference_budget_s, cfg.timeout_s, cfg.memory_bytes)
+    fields = (cfg.grader_verify, cfg.reference_budget_s, cfg.timeout_s, cfg.memory_bytes, "budget-on-merged-only-tests")
     cache = work / f"verify-{hashlib.sha256(repr(fields).encode()).hexdigest()[:10]}.jsonl"
     results = run_cached({k: job(m) for k, m in keyed.items()}, cache, cfg.workers, "verify")
     return {keyed[k].id: value for k, value in results.items()}
@@ -1592,21 +1647,34 @@ def cross_exec_pairs(
 def cross_exec_edges(
     metas: dict[str, Meta], sketches: dict, solvers: dict[str, int], edges: Edges, cfg: BuildConfig, work: Path
 ) -> int:
-    """Runs each candidate pair's solver on the target's tests; a pass on all of them is a (directed) same-problem edge."""
+    """Runs each candidate pair's solver on the target's tests; a pass on all of them is a (directed) same-problem edge.
+    With grader_verify the programs (third-party code) run in the eval grader's sandbox (_grader_passes: network and pid
+    namespaces where unshare works, so no program reads the builder's environment, HF_TOKEN included), else in run_tests.
+    The cache is keyed by the solver's code and the target's tests, so a changed merge or source is run again."""
     pairs = cross_exec_pairs(metas, sketches, solvers, edges.uf, cfg)
+    digests: dict[tuple[str, str], str] = {}
+
+    def digest(kind: str, qid: str) -> str:
+        if (kind, qid) not in digests:
+            rec = load_record(metas[qid])
+            value = rec["solutions"][solvers[qid]] if kind == "code" else rec["tests"]
+            digests[kind, qid] = hashlib.sha256(json.dumps(value).encode()).hexdigest()[:16]
+        return digests[kind, qid]
 
     def job(a: str, b: str) -> Callable[[], bool]:
         def run() -> bool:
-            code = load_record(metas[a])["solutions"][solvers[a]]
-            return run_tests(code, load_record(metas[b])["tests"], cfg)
+            code, tests = load_record(metas[a])["solutions"][solvers[a]], load_record(metas[b])["tests"]
+            return _grader_passes(code, tests)[0] if cfg.grader_verify else run_tests(code, tests, cfg)
 
         return run
 
-    cache = work / f"cross_exec-{_exec_fingerprint(cfg)}.jsonl"
-    results = run_cached({f"{a}>{b}": job(a, b) for a, b in pairs}, cache, cfg.workers, "cross-exec")
+    keyed = {f"{a}>{b}:{digest('code', a)}:{digest('tests', b)}": (a, b) for a, b in pairs}
+    fingerprint = hashlib.sha256(repr((_exec_fingerprint(cfg), cfg.grader_verify)).encode()).hexdigest()[:10]
+    cache = work / f"cross_exec-{fingerprint}.jsonl"
+    results = run_cached({key: job(a, b) for key, (a, b) in keyed.items()}, cache, cfg.workers, "cross-exec")
     for key, passed in sorted(results.items()):
         if passed:
-            a, b = key.split(">")
+            a, b = keyed[key]
             edges.add(a, b, "cross_exec", solver=a)  # a's solution solves b (also the easy side of easy/hard pairs)
     return len(pairs)
 
@@ -1788,6 +1856,17 @@ def strength_summary(counts: Counter) -> dict:
     return out
 
 
+def pool_draw_bound(tags: dict[str, dict]) -> dict:
+    """The code pool draw check (pool.stage_draw_check, the production split sizes) on the singleton-cluster questions
+    ({id: test_strength and tier}): an upper bound, as the audit's cheatable exclusions come on top, so a set that fails
+    it cannot be pinned."""
+    from validator.side_tournament import pool as side_pool
+    from validator.side_tournament import stages
+
+    candidates = [side_pool.Candidate(id=qid, prompt="", answer="", **tag) for qid, tag in tags.items()]
+    return side_pool.stage_draw_check(candidates, stages.Stage.CODE)
+
+
 def _cluster_check(sizes: dict[str, int], final: int, cfg: BuildConfig) -> tuple[str, float, list[str]]:
     if not final:
         return "ok", 0.0, []
@@ -1874,6 +1953,7 @@ def build(
     final = sum(len(members) for members in kept.values())
     kept_ids = {qid for members in kept.values() for qid in members}
     strength: Counter = Counter()
+    draw_tags: dict[str, dict] = {}  # the questions of singleton clusters: what the audit can let into a pool
     with open(out / "questions.jsonl", "w") as f:
         for cid in sorted(kept):
             members = kept[cid]
@@ -1882,6 +1962,8 @@ def build(
                 row = question_row(load_record(metas[qid]), cid, len(members), qid == representative, cfg)
                 row["reference_verified"] = metas[qid].verified
                 strength[(row["tier"], row["source"], row["test_strength"], len(members) == 1)] += 1
+                if len(members) == 1:
+                    draw_tags[qid] = {"test_strength": row["test_strength"], "tier": row["tier"]}
                 f.write(json.dumps(row) + "\n")
     cluster_map = {
         "schema_version": SCHEMA_VERSION,
@@ -1896,6 +1978,9 @@ def build(
     check, largest_share, warnings = _cluster_check({cid: len(m) for cid, m in kept.items()}, final, cfg)
     for kind, n in edges.skipped_buckets.items():
         warnings.append(f"{n} {kind} buckets over {cfg.max_bucket} members were not linked")
+    pool_draw = pool_draw_bound(draw_tags)
+    if not pool_draw["ok"]:
+        warnings.append(f"the code pool cannot be drawn from this set even before the audit's exclusions: {pool_draw['error']}")
     filter_counts: Counter = Counter()
     for s in sources.values():
         filter_counts.update(s["counts"])
@@ -1937,6 +2022,7 @@ def build(
         "merge": {k: v for k, v in sorted(merge_stats.items()) if k != "no_reference_after_merge"},
         "verify": dict(sorted(verify_stats.items())),
         "test_strength": strength_summary(strength),
+        "pool_draw": pool_draw,
         "clusters": {
             "count": len(kept),
             "size_distribution": {str(size): n for size, n in sorted(sizes.items())},
@@ -2033,6 +2119,9 @@ def main(argv: list[str] | None = None) -> int:
     if manifest["clusters"]["check"] == "fail":
         print(f"ERROR: {manifest['warnings'][0]}", file=sys.stderr)
         return 2
+    if not manifest["pool_draw"]["ok"] and args.limit is None:  # a sample build is expected to be too small
+        print(f"ERROR: do not pin this set: {manifest['pool_draw']['error']}", file=sys.stderr)
+        return 3
     return 0
 
 

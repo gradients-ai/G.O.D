@@ -1,5 +1,6 @@
 """Offline tests of the code-stage dataset builder (fixtures only, no network)."""
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -445,3 +446,52 @@ def test_lcb_row_drops_private_tests():
     ).encode()
     assert b._lcb_row(line) == {"question_id": "a", "question_content": "c", "public_test_cases": "[]"}
     assert b._lcb_row(json.dumps({"private_test_cases": "zz", "question_id": "b"}).encode()) == {"question_id": "b"}
+
+
+def test_the_cross_exec_cache_is_keyed_by_the_code_and_the_tests_it_ran(built):
+    """A reused --work never replays a result for other code or other tests: each key carries both digests."""
+    _, out = built
+    (cache,) = (out.parent / "work").glob("cross_exec-*.jsonl")
+    keys = [json.loads(line)["key"] for line in cache.read_text().splitlines()]
+    assert keys
+    for key in keys:
+        pair, code_digest, tests_digest = key.split(":")
+        assert ">" in pair and len(code_digest) == len(tests_digest) == 16
+
+
+def test_the_reference_budget_holds_when_the_merged_tests_are_the_only_tests():
+    """A reference slower than reference_budget_s on a problem's only tests is not kept (the grader's limit needs a
+    margin under load); with the problem's own tests to fall back on, those are tried without the budget."""
+    cfg = b.BuildConfig(grader_verify=False, reference_budget_s=0.0, timeout_s=2.0)
+    tests = [{"input": "2\n", "output": "4\n"}]
+    rec = {"tests": tests, "solutions": ["print(2 * int(input()))"]}
+    assert b._verify_record(rec, cfg) is None
+    assert b._verify_record({**rec, "fallback_tests": tests}, cfg)["tests"] == "own"
+    assert b._verify_record(rec, dataclasses.replace(cfg, reference_budget_s=60.0))["tests"] == "merged"
+
+
+def test_parquet_reads_carry_the_token_and_resume_after_a_rate_limit(monkeypatch):
+    import fsspec
+    from aiohttp.client_exceptions import ClientResponseError
+
+    opened = []
+    monkeypatch.setattr(fsspec, "open", lambda url, mode, **kwargs: opened.append((url, kwargs)))
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    b._hf_fsspec_open(f"{b.HF}/datasets/x/resolve/main/a.parquet", 1 << 20)
+    b._hf_fsspec_open("/local/a.parquet", 1 << 20)
+    assert opened[0][1]["headers"] == {"Authorization": "Bearer hf_test"} and "headers" not in opened[1][1]
+
+    calls = []
+
+    def once(urls, columns, cursor, batch_rows, prune):
+        calls.append(cursor)
+        start = (cursor or {}).get("row", 0)
+        for row in range(start + 1, 4):
+            if row == 2 and len(calls) == 1:
+                raise ClientResponseError(None, (), status=429)
+            yield {"n": row}, {"file": 0, "row": row}
+
+    monkeypatch.setattr(b, "_iter_parquet_rows_once", once)
+    monkeypatch.setattr(b.time, "sleep", lambda s: None)
+    assert [r["n"] for r, _ in b.iter_parquet_rows(["u"], ("n",), None)] == [1, 2, 3]
+    assert calls == [None, {"file": 0, "row": 1}]  # resumed after the last row given
