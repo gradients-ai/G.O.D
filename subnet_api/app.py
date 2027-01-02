@@ -151,7 +151,7 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         request: Request,
         tournament_id: Annotated[str, Query(pattern=r"^[A-Za-z0-9_-]{1,128}$")],
         stage: Annotated[str, Query(pattern=r"^(if|maths|code)$")],
-        file: Annotated[str, Query(pattern=r"^(manifest|train|test|pool_audit)$")],
+        file: Annotated[str, Query(pattern=r"^(manifest|questions|pool_audit)$")],
     ):
         """One file of a completed Cascade tournament's stage set, streamed from the validator (404 until completed)."""
         return await _validator(request).stream(

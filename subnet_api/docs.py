@@ -122,7 +122,8 @@ OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
         "tags": ["Tournaments"],
         "summary": "Cascade stage files",
         "description": (
-            "One file of a stage's question set, whole: `manifest`, `train`, `test` or (code) `pool_audit`, once the "
+            "One file of a stage's question set, whole: `manifest`, `questions` (the stage's one questions file) or "
+            "(code) `pool_audit`, once the "
             "tournament is completed (`404` before). With the pool seeds anyone can recompute the draw. Large; send "
             "`If-None-Match` with the `ETag` you have."
         ),
@@ -220,6 +221,7 @@ PARAMETERS: dict[str, str] = {
     "tournament_id": "Tournament id, e.g. `tourn_7057f4bd8e7bd216_20261026`.",
     "percentage_improvement": "How much better than the champion the challenger scored, in percent.",
     "stage": "Cascade stage: `if`, `maths` or `code`.",
+    "file": "Cascade stage file: `manifest`, `questions` or (code) `pool_audit`.",
 }
 
 

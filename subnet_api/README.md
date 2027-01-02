@@ -26,7 +26,7 @@ It forwards requests to the validator API on the same machine, keeps only allowl
 | `GET /tournament/active` | The running tournament of each type (`text`, `image`, `quant`, `cascade`). |
 | `GET /cascade/questions?stage=if\|maths\|code` | A Cascade stage's public training questions, streamed through uncached (the validator's `ETag` and `Cache-Control` are kept, `If-None-Match` is passed on). |
 | `GET /cascade/pool-seeds?tournament_id=` | A completed Cascade tournament's stage pool seeds and draw inputs; `404` until it is completed ([The pools](../docs/miner_cascade.md#the-pools)). |
-| `GET /cascade/stage-files?tournament_id=&stage=&file=` | One file of a completed Cascade tournament's stage set, whole (`manifest`, `train`, `test`, or `pool_audit` for code), streamed; `404` until it is completed. Miners' answers are never served ([Pool seeds](../docs/miner_cascade.md#pool-seeds)). |
+| `GET /cascade/stage-files?tournament_id=&stage=&file=` | One file of a completed Cascade tournament's stage set, whole (`manifest`, `questions`, or `pool_audit` for code), streamed; `404` until it is completed. Miners' answers are never served ([Pool seeds](../docs/miner_cascade.md#pool-seeds)). |
 | `GET /v1/performance/latest-tournament-weights`, `/weight-projection`, `/weight-projection-static`, `/last-boss-battle` | Weights and performance. |
 
 ## Run it on the validator

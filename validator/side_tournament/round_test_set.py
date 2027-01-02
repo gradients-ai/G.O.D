@@ -1,16 +1,16 @@
-"""The train and test split of a side tournament round task, from the rows of its stage's question set.
+"""The train and test split of a side tournament round task, from the rows of its stage's one questions file.
 
 Every row's question id is a key in its `extra` JSON: the stage's stages.question_id_key (Affine maths and code:
 `task_id`; IF: `id` by default). The round's test set is its pool split's questions (legacy: r1, r2, r3, 500 each; the
-cascade: r1 of the IF pool, r2 of the maths pool, final of the code pool), taken from the build's test pool or its train
-file (the pool is drawn from both). Every pool question of the round's stage, of any split, is dropped from the train file
-the miner gets: its train rows carry the gold answer. Another stage's pool rows are never looked at.
+cascade: r1 of the IF pool, r2 of the maths pool, final of the code pool), taken from the stage's questions file (the pool
+is drawn from it). Every pool question of the round's stage, of any split, is dropped from the train file the miner gets:
+its rows carry the gold answer. Every other question of the file is trainable. Another stage's pool rows are never looked
+at.
 """
 
 import json
 
 from datasets import Dataset
-from datasets import concatenate_datasets
 
 from validator.side_tournament import stages
 from validator.side_tournament.stages import POOL_SPLITS
@@ -21,7 +21,7 @@ QUESTION_ID_KEY = "task_id"  # the legacy (maths) key; stages.question_id_key(st
 
 
 class SideRoundTestSetError(ValueError):
-    """The build does not hold every question of the round's split, or the pool is not one build's."""
+    """The questions file does not hold every question of the round's split, or the pool is not one build's."""
 
 
 def round_split(round_number: int) -> str:
@@ -80,20 +80,20 @@ def test_question_ids(test_ds: Dataset, key: str = QUESTION_ID_KEY) -> list[str]
 
 
 def side_round_split(
-    train_ds: Dataset,
-    test_ds: Dataset,
+    questions_ds: Dataset,
     round_number: int,
     pool: list[dict],
     build_id: int | None,
     stage: str | None = None,
 ) -> tuple[Dataset, Dataset]:
-    """(train, test) of the round: train without any pool question of the round's stage, test exactly the round split's
-    questions (the test pool's row first when a question is in both files, in file order: test pool rows, then train rows).
+    """(train, test) of the round from its stage's one questions file: train is the file without any pool question of
+    the round's stage (every other question is trainable), test exactly the round split's questions (the first row of
+    each, in file order), without the stage's training-only columns (test_columns).
 
     pool is the tournament's side_pool rows (question_id, split, build_id and, once the cascade migration ran, stage).
     stage None: the stage whose pool holds the round's split (pool_stage); ids are read under that stage's key.
     Raises SideRoundTestSetError when the round's split is empty, the stage's pool was drawn from another build than the
-    task's, or a question of the split is in neither file.
+    task's, or a question of the split is not in the file.
     """
     split = round_split(round_number)
     stage = stages.as_stage(stage).value if stage is not None else pool_stage(round_number, pool)
@@ -106,31 +106,35 @@ def side_round_split(
     if build_id is not None and pool_builds != {build_id}:
         raise SideRoundTestSetError(f"The side pool is from build(s) {sorted(pool_builds)}, the task from build {build_id}")
     pool_ids = {row["question_id"] for row in pool}
-    test = question_rows(train_ds, test_ds, round_ids, what=f"{split} questions", key=key)
-    train_ids = _ids(train_ds, key)
-    train = train_ds.select([index for index, qid in enumerate(train_ids) if qid not in pool_ids])
+    test = question_rows(questions_ds, round_ids, what=f"{split} questions", key=key, stage=stage)
+    ids = _ids(questions_ds, key)
+    train = questions_ds.select([index for index, qid in enumerate(ids) if qid not in pool_ids])
     return train, test
 
 
+def test_columns(ds: Dataset, stage: str | None) -> list[str]:
+    """The columns a test row keeps: all of the file's but the stage's training-only ones (maths: the rollouts and SFT
+    traces, stages.StageSpec.rollouts_column and sft_column)."""
+    if stage is None:
+        return list(ds.column_names)
+    item = stages.spec(stage)
+    training_only = {name for name in (item.rollouts_column, item.sft_column) if name}
+    return [name for name in ds.column_names if name not in training_only]
+
+
 def question_rows(
-    train_ds: Dataset, test_ds: Dataset, ids: set[str], what: str = "questions", key: str = QUESTION_ID_KEY
+    questions_ds: Dataset, ids: set[str], what: str = "questions", key: str = QUESTION_ID_KEY, stage: str | None = None
 ) -> Dataset:
-    """One row per question id of ids, in the test file's columns: the test pool's row first when a question is in both
-    files, in file order (test pool rows, then train rows). A round's test set and its extension questions
-    (side_tournament.extensions) are cut the same way. Raises SideRoundTestSetError when a question is in neither file."""
+    """One row per question id of ids, the first row of each in file order, in the test columns (test_columns). A
+    round's test set and its extension questions (side_tournament.extensions) are cut the same way. Raises
+    SideRoundTestSetError when a question is not in the file."""
     taken: set[str] = set()
-
-    def pick(row_ids: list[str | None]) -> list[int]:
-        kept = []
-        for index, qid in enumerate(row_ids):
-            if qid in ids and qid not in taken:
-                taken.add(qid)
-                kept.append(index)
-        return kept
-
-    from_test = test_ds.select(pick(_ids(test_ds, key)))
-    from_train = train_ds.select(pick(_ids(train_ds, key))).select_columns(test_ds.column_names)
+    kept = []
+    for index, qid in enumerate(_ids(questions_ds, key)):
+        if qid in ids and qid not in taken:
+            taken.add(qid)
+            kept.append(index)
     missing = ids - taken
     if missing:
-        raise SideRoundTestSetError(f"{len(missing)} of the {len(ids)} {what} are in neither build file")
-    return concatenate_datasets([from_test, from_train.cast(from_test.features)]) if len(from_train) else from_test
+        raise SideRoundTestSetError(f"{len(missing)} of the {len(ids)} {what} are not in the questions file")
+    return questions_ds.select(kept).select_columns(test_columns(questions_ds, stage))

@@ -63,6 +63,13 @@ def _test(ids) -> Dataset:
     return Dataset.from_list([{"prompt": f"test {i}", "extra": _extra(i)} for i in ids])
 
 
+def _questions(test_ids=(), train_ids=()) -> Dataset:
+    """A stage's one questions file: the former test rows (no rollouts or SFT traces) first, then the train rows."""
+    rows = [{"prompt": f"test {i}", "extra": _extra(i), "rollouts": None, "sft": None} for i in test_ids]
+    rows += [{"prompt": f"train {i}", "extra": _extra(i), "rollouts": [], "sft": []} for i in train_ids]
+    return Dataset.from_list(rows)
+
+
 def _pool(r1=(), r2=(), final=(), build_id=BUILD_ID) -> list[dict]:
     rows = [("r1", i) for i in r1] + [("r2", i) for i in r2] + [("final", i) for i in final]
     return [{"question_id": f"q{i}", "split": split, "build_id": build_id} for split, i in rows]
@@ -177,29 +184,30 @@ class TestTrainingRequestAnswersUrl:
 
 
 class TestRoundSplit:
-    def test_the_test_set_is_exactly_the_round_split_and_the_pool_leaves_the_train_file(self):
+    def test_the_test_set_is_exactly_the_round_split_and_every_other_question_is_trainable(self):
         pool = _pool(r1=[11, 12, 3], r2=[13], final=[4])
-        train, test = side_round_split(_train(range(0, 10)), _test(range(10, 20)), 1, pool, BUILD_ID)
+        train, test = side_round_split(_questions(range(10, 20), range(0, 10)), 1, pool, BUILD_ID)
 
         assert sorted(json.loads(extra)["task_id"] for extra in test["extra"]) == ["q11", "q12", "q3"]
-        assert test.column_names == ["prompt", "extra"]
-        # q3 came from the train file, as a test row (prompt and extra only).
+        assert test.column_names == ["prompt", "extra"]  # the rollouts and SFT traces are training-only
         assert "train 3" in test["prompt"]
         train_ids = {json.loads(extra)["task_id"] for extra in train["extra"]}
-        assert train_ids == {f"q{i}" for i in range(10)} - {"q3", "q4"}
+        # the former test-file questions not drawn are trainable too
+        assert train_ids == {f"q{i}" for i in range(20)} - {"q11", "q12", "q3", "q13", "q4"}
+        assert "rollouts" in train.column_names
 
-    def test_a_question_in_both_files_is_taken_once_from_the_test_pool(self):
-        _, test = side_round_split(_train([1, 2]), _test([1, 2]), 1, _pool(r1=[1]), BUILD_ID)
+    def test_a_question_twice_in_the_file_is_taken_once_its_first_row(self):
+        _, test = side_round_split(_questions([1, 2], [1, 2]), 1, _pool(r1=[1]), BUILD_ID)
 
         assert test["prompt"] == ["test 1"]
 
     def test_a_missing_question_or_another_build_is_refused(self):
-        with pytest.raises(SideRoundTestSetError, match="neither build file"):
-            side_round_split(_train([1]), _test([2]), 1, _pool(r1=[1, 9]), BUILD_ID)
+        with pytest.raises(SideRoundTestSetError, match="not in the questions file"):
+            side_round_split(_questions([2], [1]), 1, _pool(r1=[1, 9]), BUILD_ID)
         with pytest.raises(SideRoundTestSetError, match="build"):
-            side_round_split(_train([1]), _test([2]), 1, _pool(r1=[1], build_id=3), BUILD_ID)
+            side_round_split(_questions([2], [1]), 1, _pool(r1=[1], build_id=3), BUILD_ID)
         with pytest.raises(SideRoundTestSetError, match="no r2 questions"):
-            side_round_split(_train([1]), _test([2]), 2, _pool(r1=[1]), BUILD_ID)
+            side_round_split(_questions([2], [1]), 2, _pool(r1=[1]), BUILD_ID)
 
 
 class TestPrep:
@@ -208,13 +216,13 @@ class TestPrep:
         pool = [dict(row, build_id=None, source_ref="side-maths:v1") for row in _pool(r1=[5, 6, 150], final=[7])]
         state = SimpleNamespace(uploads={}, registered=(1, pool), eval_sets=[])
         # the maths stage's frozen file set (a copy of an Affine build), never the live build
-        files = SimpleNamespace(source_ref="side-maths:v1", train_url="https://s3/train?sig=x", test_url="https://s3/test?sig=x")
+        files = SimpleNamespace(source_ref="side-maths:v1", url="https://s3/pool?sig=x")
 
         async def stage_files(stage):
             return files
 
-        async def load_stage_datasets(stage_files):
-            return _train(range(0, 100)), _test(range(100, 200))
+        async def load_stage_dataset(stage_files):
+            return _questions(range(100, 200), range(0, 100))
 
         async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
             return _train(range(0, 100)) if "train" in name else _test(range(100, 200))
@@ -229,7 +237,7 @@ class TestPrep:
 
         monkeypatch.setattr(preparation, "download_and_load_dataset", download)
         monkeypatch.setattr(preparation, "stage_files", stage_files)
-        monkeypatch.setattr(preparation, "load_stage_datasets", load_stage_datasets)
+        monkeypatch.setattr(preparation, "load_stage_dataset", load_stage_dataset)
         monkeypatch.setattr(preparation, "fresh_affine_grpo_task_data", AsyncMock(side_effect=AssertionError("no live build")))
         monkeypatch.setattr(preparation, "upload_file_to_minio", upload)
         monkeypatch.setattr(preparation, "reject_near_duplicate_dataset", AsyncMock())
@@ -248,8 +256,8 @@ class TestPrep:
         test = seams.uploads["test_data.json"]
         assert sorted(json.loads(row[data_cst.STANDARD_GRPO_EXTRA_COLUMN])["task_id"] for row in test) == ["q150", "q5", "q6"]
         train_ids = {json.loads(row[data_cst.STANDARD_GRPO_EXTRA_COLUMN])["task_id"] for row in seams.uploads["train_data.json"]}
-        assert not train_ids & {"q5", "q6", "q7"}
-        assert len(train_ids) == 97
+        assert not train_ids & {"q5", "q6", "q7", "q150"}
+        assert len(train_ids) == 200 - 4  # the whole file minus the drawn ids
 
     async def test_the_round_records_its_test_question_ids_in_test_file_order(self, seams):
         task = _grpo_task(status=TaskStatus.PREPARING_DATA)

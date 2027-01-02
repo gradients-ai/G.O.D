@@ -2,13 +2,14 @@
 
 The seeds are published once the tournament is completed (GET /cascade/pool-seeds?tournament_id=..., see
 docs/miner_cascade.md). Each stage's pool is pool.draw_stage_pool(candidates, seed, stage, exclude): candidates are every
-question of the stage's frozen question set (source_ref: its train and test file; code: its one questions file), exclude
+question of the stage's frozen question set (source_ref: its one questions file; IF and maths pool.jsonl, code
+questions.jsonl), exclude
 the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows).
 
     python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--api-url URL | --base-url URL] [--pool pool.json]
 
-seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, train and test file and,
-for code, its pool audit) is downloaded into a temporary directory from the public subnet API (--api-url, default
+seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, questions file and, for
+code, its pool audit) is downloaded into a temporary directory from the public subnet API (--api-url, default
 PUBLIC_API_URL: GET /cascade/stage-files?tournament_id=&stage=&file=, served once the tournament is completed), or with
 --base-url from a bucket that serves the stage keys publicly. The manifest must have the sha256 pinned in stages.py, and
 every file the sha256 its manifest gives. No key or credential is needed. Checks, per stage: the source_ref, the sha256
@@ -100,8 +101,7 @@ def bucket_file_urls(base_url: str) -> FileUrls:
     def url(dataset: stages.StageDataset, kind: str) -> str:
         names = {
             "manifest": stages.DATASET_MANIFEST_NAME,
-            "train": dataset.train_file,
-            "test": dataset.test_file,
+            "questions": dataset.questions_file,
             "pool_audit": dataset.pool_audit_file,
         }
         return public_url(base_url, dataset.prefix + names[kind])
@@ -158,20 +158,15 @@ def public_stage_source(stage: stages.Stage | str, urls: FileUrls, scratch: str)
     try:
         download(urls(dataset, "manifest"), local(stages.DATASET_MANIFEST_NAME))
         manifest = stage_data.checked_manifest(dataset, _read(local(stages.DATASET_MANIFEST_NAME)))
-        train_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.train_file)
-        test_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.test_file)
+        questions_sha256 = stage_data.manifest_file_sha256(manifest, dataset, dataset.questions_file)
         audit_excluded: frozenset[str] = frozenset()
         if dataset.pool_audit_key is not None:
             download(urls(dataset, "pool_audit"), local(dataset.pool_audit_file))
-            audit_excluded = stage_data.checked_audit_exclusions(dataset, _read(local(dataset.pool_audit_file)), test_sha256)
+            audit_excluded = stage_data.checked_audit_exclusions(dataset, _read(local(dataset.pool_audit_file)), questions_sha256)
     except DataFetchError as e:
         raise DrawMismatch(str(e)) from e
-    _checked_download(urls(dataset, "train"), local(dataset.train_file), train_sha256, name)
-    if dataset.test_file != dataset.train_file:
-        _checked_download(urls(dataset, "test"), local(dataset.test_file), test_sha256, name)
-    return pool_source_of_rows(
-        dataset.stage, _rows(local(dataset.test_file)), _rows(local(dataset.train_file)), dataset.source_ref, audit_excluded
-    )
+    _checked_download(urls(dataset, "questions"), local(dataset.questions_file), questions_sha256, name)
+    return pool_source_of_rows(dataset.stage, _rows(local(dataset.questions_file)), dataset.source_ref, audit_excluded)
 
 
 def check_stage(entry: dict, source, rows: list[dict] | None) -> dict[str, list[str]]:

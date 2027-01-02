@@ -1,14 +1,14 @@
 """Clean one stage answers file outside the tournament runner: a `python -m` worker.
 
-    python -m validator.side_tournament.prep_worker --raw RAW --train-ids TRAIN --pool-ids POOL [--out OUT]
+    python -m validator.side_tournament.prep_worker --raw RAW --known-ids KNOWN --pool-ids POOL [--out OUT]
 
 RAW is the miner's revealed answers file (a JSON list of {"id", "completion"[, "score"]}, at most clean.MAX_ANSWERS_BYTES,
-each row at most clean.MAX_ANSWERS_ROW_CHARS characters of JSON text). TRAIN and POOL hold one question id per line: the
-stage's train ids and its drawn pool ids. OUT (default RAW + ".cleaned.json") gets the cleaned rows as a JSON list, in the
-file's order, each with the miner's own "score" when it gave one (clean.clean_answers; never computed or changed here):
-the file reveal.upload_stage_answers stores. stdout gets one JSON object: {"cleaned_path", "clean": clean.CleanReport}.
-On failure stdout gets {"error": kind, "message"} and the exit code says what the caller does: 2 the file is not a valid
-answers file (reject it), 1 anything else (retry).
+each row at most clean.MAX_ANSWERS_ROW_CHARS characters of JSON text). KNOWN and POOL hold one question id per line: the
+ids of the stage's questions file and its drawn pool ids. OUT (default RAW + ".cleaned.json") gets the cleaned rows as a
+JSON list, in the file's order, each with the miner's own "score" when it gave one (clean.clean_answers; never computed or
+changed here): the file reveal.upload_stage_answers stores. stdout gets one JSON object: {"cleaned_path", "clean":
+clean.CleanReport}. On failure stdout gets {"error": kind, "message"} and the exit code says what the caller does: 2 the
+file is not a valid answers file (reject it), 1 anything else (retry).
 
 The file is streamed, never held whole: rows are parsed one by one (iter_json_list), cleaned with clean.clean_answers in
 pieces of PIECE_ROWS and written out as they come. Memory is a piece of rows.
@@ -160,14 +160,14 @@ def _check_deadline(deadline: float | None, step: str) -> None:
 
 def clean_file(
     raw_path: str,
-    train_ids: set[str],
+    known_ids: set[str],
     pool_ids: set[str],
     out_path: str | None = None,
     piece_rows: int = PIECE_ROWS,
     max_rows: int = clean.MAX_ANSWERS_ROWS,
     deadline: float | None = None,
 ) -> tuple[str, PrepReports]:
-    """Clean raw_path against the stage's train and pool ids and write the cleaned file, in the file's order; (its path,
+    """Clean raw_path against the stage's known and pool ids and write the cleaned file, in the file's order; (its path,
     the clean report). Raises clean.AnswersFormatError for a file that is not an answers file; out_path is then not
     written. A file of more than max_rows rows is an AnswersFormatError (read no further); one still being cleaned at
     deadline (time.monotonic()) is clean.AnswersTooSlow: both reject the file."""
@@ -182,7 +182,7 @@ def clean_file(
                 if clean_report.rows_submitted + len(piece) > max_rows:
                     raise clean.AnswersFormatError(f"the answers file {clean.too_many_rows_reason(max_rows)}")
                 _check_deadline(deadline, "cleaning")
-                cleaned, part = clean.clean_answers(piece, train_ids, pool_ids)
+                cleaned, part = clean.clean_answers(piece, known_ids, pool_ids)
                 for row in cleaned:
                     out.write(("" if first else ", ") + json.dumps(row, ensure_ascii=False))
                     first = False
@@ -198,12 +198,12 @@ def clean_file(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Clean one side tournament stage answers file.")
     parser.add_argument("--raw", required=True, help="the revealed answers file (JSON list)")
-    parser.add_argument("--train-ids", required=True, help="the stage's train question ids, one per line")
+    parser.add_argument("--known-ids", required=True, help="the ids of the stage's questions file, one per line")
     parser.add_argument("--pool-ids", required=True, help="the stage's pool question ids, one per line")
     parser.add_argument("--out", default=None, help="the cleaned file (default RAW.cleaned.json)")
     args = parser.parse_args(argv)
     try:
-        out_path, reports = clean_file(args.raw, _read_ids(args.train_ids), _read_ids(args.pool_ids), args.out)
+        out_path, reports = clean_file(args.raw, _read_ids(args.known_ids), _read_ids(args.pool_ids), args.out)
     except clean.AnswersFormatError as e:
         print(json.dumps({"error": "format", "message": str(e)}))
         return EXIT_FORMAT

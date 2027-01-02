@@ -49,7 +49,7 @@ from validator.side_tournament.round_test_set import side_round_split
 from validator.side_tournament.round_test_set import stage_pool_rows
 from validator.side_tournament.round_test_set import test_question_ids
 from validator.side_tournament.stage_data import StageFiles
-from validator.side_tournament.stage_data import load_stage_datasets
+from validator.side_tournament.stage_data import load_stage_dataset
 from validator.side_tournament.stage_data import stage_files
 from validator.side_tournament.stages import question_id_key
 from validator.tasks.datasets.affine_grpo_data import fresh_affine_grpo_task_data
@@ -968,7 +968,7 @@ async def prepare_text_task(
         # A round task's files are its stage's frozen set, fetched again at fresh urls with their hashes.
         stage_files = await _side_stage_files(side_stage, side_round[1]) if side_stage is not None else None
         if stage_files is not None:
-            task.training_data, task.test_data = stage_files.train_url, stage_files.test_url
+            task.training_data = task.test_data = stage_files.url  # one questions file: train and test are cut from it
         # An Affine GRPO task's stored urls may have expired: its build is fetched again at fresh urls, with its hashes.
         affine_data = (
             await fresh_affine_grpo_task_data(task.task_id, keypair, psql_db)
@@ -980,7 +980,7 @@ async def prepare_text_task(
         logger.info(redact_url_queries(f"Preparing train and test datasets. Train: {task.training_data}, Test: {task.test_data}"))
         try:
             if stage_files is not None:
-                train_ds, test_ds = await load_stage_datasets(stage_files)
+                train_ds = test_ds = await load_stage_dataset(stage_files)
             else:
                 train_ds = await download_and_load_dataset(
                     task.training_data,
@@ -998,7 +998,6 @@ async def prepare_text_task(
                 stage = side_stage
                 train_ds, test_ds = side_round_split(
                     train_ds,
-                    test_ds,
                     round_number,
                     pool,
                     affine_data.build_id if affine_data is not None else None,

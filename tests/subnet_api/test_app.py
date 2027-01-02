@@ -590,19 +590,20 @@ async def test_cascade_pool_seeds_pass_through_and_a_404_before_completion_stays
 @pytest.mark.asyncio
 async def test_cascade_stage_files_are_streamed_and_a_404_before_completion_stays_a_404() -> None:
     body = b'{"prompt": "p"}\n'
-    headers = {"content-type": "application/octet-stream", "etag": '"if-v-train"', "cache-control": "public"}
+    headers = {"content-type": "application/octet-stream", "etag": '"if-v-questions"', "cache-control": "public"}
     validator = FakeValidator()
     validator.routes["/v1/cascade/stage-files"] = httpx.Response(200, content=body, headers=headers)
-    params = {"tournament_id": "tourn_c", "stage": "if", "file": "train"}
+    params = {"tournament_id": "tourn_c", "stage": "if", "file": "questions"}
     async with client(validator) as api:
         served = await api.get("/cascade/stage-files", params=params)
         bad = [
             await api.get("/cascade/stage-files", params=params | {"file": "answers"}),
+            await api.get("/cascade/stage-files", params=params | {"file": "train"}),
             await api.get("/cascade/stage-files", params=params | {"stage": "r3"}),
             await api.get("/cascade/stage-files", params=params | {"tournament_id": "../x"}),
         ]
-    assert served.status_code == 200 and served.content == body and served.headers["etag"] == '"if-v-train"'
-    assert [r.status_code for r in bad] == [422, 422, 422]
+    assert served.status_code == 200 and served.content == body and served.headers["etag"] == '"if-v-questions"'
+    assert [r.status_code for r in bad] == [422, 422, 422, 422]
     assert [dict(c.url.params) for c in validator.calls] == [params]
 
     validator = FakeValidator()

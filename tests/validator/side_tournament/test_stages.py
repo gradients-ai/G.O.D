@@ -2,6 +2,7 @@ import json
 
 import pytest
 from datasets import Dataset
+from datasets import concatenate_datasets
 
 from validator.side_tournament import extensions
 from validator.side_tournament import round_test_set
@@ -142,6 +143,11 @@ def _ds(ids, key, tag):
     return Dataset.from_dict({"prompt": [f"{tag} {i}" for i in ids], "extra": [json.dumps({key: f"q{i}"}) for i in ids]})
 
 
+def _file(*parts):
+    """A stage's one questions file: the parts' rows in order."""
+    return concatenate_datasets(list(parts))
+
+
 def _rows(stage, build_id=None, **splits):
     return [
         {"question_id": f"q{i}", "split": split, "build_id": build_id, "stage": stage}
@@ -158,36 +164,36 @@ class TestStageRoundSplit:
         pool = _rows("if", r1=[1, 2], spare=[3]) + _rows("maths", build_id=7, r2=[4], spare=[5]) + _rows("code", final=[6])
         assert [pool_stage(n, pool) for n in (1, 2, 4)] == ["if", "maths", "code"]
 
-        train, test = side_round_split(_ds(range(10), "id", "train"), _ds([99], "id", "test"), 1, pool, None)
+        train, test = side_round_split(_file(_ds([99], "id", "test"), _ds(range(10), "id", "train")), 1, pool, None)
         assert sorted(round_test_set.test_question_ids(test, "id")) == ["q1", "q2"]
         # IF pool ids (q1-q3) leave the train file; the maths and code pool ids stay (another stage's question set).
-        assert {json.loads(e)["id"] for e in train["extra"]} == {f"q{i}" for i in range(10)} - {"q1", "q2", "q3"}
+        assert {json.loads(e)["id"] for e in train["extra"]} == {f"q{i}" for i in range(10)} - {"q1", "q2", "q3"} | {"q99"}
 
-        train, test = side_round_split(_ds(range(10), "task_id", "train"), _ds([4], "task_id", "test"), 2, pool, 7)
+        train, test = side_round_split(_file(_ds([4], "task_id", "test"), _ds(range(10), "task_id", "train")), 2, pool, 7)
         assert test["prompt"] == ["test 4"]
         assert {json.loads(e)["task_id"] for e in train["extra"]} == {f"q{i}" for i in range(10)} - {"q4", "q5"}
 
-        _, test = side_round_split(_ds(range(10), "task_id", "train"), _ds([99], "task_id", "test"), 4, pool, None)
+        _, test = side_round_split(_file(_ds([99], "task_id", "test"), _ds(range(10), "task_id", "train")), 4, pool, None)
         assert round_test_set.test_question_ids(test, "task_id") == ["q6"]
 
     def test_the_maths_build_check_ignores_other_stages(self):
         pool = _rows("if", r1=[1]) + _rows("maths", build_id=7, r2=[4])
-        side_round_split(_ds(range(5), "task_id", "train"), _ds([99], "task_id", "test"), 2, pool, 7)
+        side_round_split(_file(_ds([99], "task_id", "test"), _ds(range(5), "task_id", "train")), 2, pool, 7)
         with pytest.raises(SideRoundTestSetError, match="build"):
-            side_round_split(_ds(range(5), "task_id", "train"), _ds([99], "task_id", "test"), 2, pool, 8)
+            side_round_split(_file(_ds([99], "task_id", "test"), _ds(range(5), "task_id", "train")), 2, pool, 8)
 
     def test_the_if_key_is_configurable(self, monkeypatch):
         monkeypatch.setenv("SIDE_QUESTION_ID_KEY_IF", "prompt_id")
         pool = _rows("if", r1=[1])
-        _, test = side_round_split(_ds(range(3), "prompt_id", "train"), _ds([99], "prompt_id", "test"), 1, pool, None)
+        _, test = side_round_split(_file(_ds([99], "prompt_id", "test"), _ds(range(3), "prompt_id", "train")), 1, pool, None)
         assert test["prompt"] == ["train 1"]
-        with pytest.raises(SideRoundTestSetError, match="neither build file"):
-            side_round_split(_ds(range(3), "id", "train"), _ds([99], "id", "test"), 1, pool, None)
+        with pytest.raises(SideRoundTestSetError, match="not in the questions file"):
+            side_round_split(_file(_ds([99], "id", "test"), _ds(range(3), "id", "train")), 1, pool, None)
 
     def test_a_round_no_stage_holds_is_refused(self):
         pool = _rows("if", r1=[1])
         with pytest.raises(SideRoundTestSetError, match="no r2 questions"):
-            side_round_split(_ds([1], "id", "train"), _ds([99], "id", "test"), 2, pool, None)
+            side_round_split(_file(_ds([99], "id", "test"), _ds([1], "id", "train")), 2, pool, None)
         with pytest.raises(SideRoundTestSetError, match="not exactly one"):
             pool_stage(1, pool + _rows("code", r1=[2]))
 
@@ -215,11 +221,11 @@ class TestHeldOutGateSplits:
         pool = _rows("if", r1=[1, 2], spare=[3], gate_r2=[4, 5], gate_final=[6]) + _rows(
             "maths", build_id=7, r2=[10], spare=[11], gate_final=[12]
         )
-        train, test = side_round_split(_ds(range(15), "id", "train"), _ds([99], "id", "test"), 1, pool, None)
+        train, test = side_round_split(_file(_ds([99], "id", "test"), _ds(range(15), "id", "train")), 1, pool, None)
         assert sorted(round_test_set.test_question_ids(test, "id")) == ["q1", "q2"]  # the gate splits are not R1's test
         train_ids = {json.loads(e)["id"] for e in train["extra"]}
         assert not train_ids & {"q4", "q5", "q6"} and {"q10", "q12"} <= train_ids  # another stage's pool stays
-        train, test = side_round_split(_ds(range(15), "task_id", "train"), _ds([99], "task_id", "test"), 2, pool, 7)
+        train, test = side_round_split(_file(_ds([99], "task_id", "test"), _ds(range(15), "task_id", "train")), 2, pool, 7)
         assert round_test_set.test_question_ids(test, "task_id") == ["q10"]
         assert "q12" not in {json.loads(e)["task_id"] for e in train["extra"]}
         if_rows = [row for row in pool if row["stage"] == "if"]
@@ -236,6 +242,8 @@ def test_only_the_code_stage_pins_a_pool_audit(monkeypatch):
         monkeypatch.delenv(f"SIDE_DATASET_POOL_AUDIT_SHA256_{name}", raising=False)
         monkeypatch.delenv(f"SIDE_DATASET_PREFIX_{name}", raising=False)
         monkeypatch.delenv(f"SIDE_DATASET_VERSION_{name}", raising=False)
+    for name in ("IF", "MATHS"):  # their 2027-01-02 pool.jsonl sets are not pinned yet
+        monkeypatch.setenv(f"SIDE_DATASET_MANIFEST_SHA256_{name}", "c" * 64)
     code = stages.stage_dataset("code")
     assert code.pool_audit_key == "side/datasets/code/2027-01-01/cheatable.json"
     assert code.pool_audit_sha256 == "ace3ddff0116422b73dff7b36570c0b73372e51af14bfe6a4a89e696e6f61d42"
@@ -248,3 +256,24 @@ def test_only_the_code_stage_pins_a_pool_audit(monkeypatch):
     monkeypatch.setenv("SIDE_DATASET_POOL_AUDIT_FILE_IF", "cheatable.json")  # a file without its sha256
     with pytest.raises(stages.StageDatasetNotConfigured):
         stages.stage_dataset("if")
+
+
+def test_every_stage_has_one_questions_file_and_if_and_maths_hold_until_their_pool_file_is_pinned(monkeypatch):
+    """WanderingWeights, 2027-01-02: one pool file per stage, no train/test split."""
+    for name in ("CODE", "IF", "MATHS"):
+        for env in ("VERSION", "MANIFEST_SHA256", "PREFIX"):
+            monkeypatch.delenv(f"SIDE_DATASET_{env}_{name}", raising=False)
+    assert {item.stage.value: item.dataset_questions_file for item in stages.CASCADE} == {
+        "if": "pool.jsonl",
+        "maths": "pool.jsonl",
+        "code": "questions.jsonl",
+    }
+    assert stages.stage_dataset("code").questions_file == "questions.jsonl"
+    for stage in ("if", "maths"):
+        assert stages.spec(stage).dataset_version == "2027-01-02"
+        with pytest.raises(stages.StageDatasetNotConfigured):
+            stages.stage_dataset(stage)
+        monkeypatch.setenv(f"SIDE_DATASET_MANIFEST_SHA256_{stage.upper()}", "D" * 64)
+        dataset = stages.stage_dataset(stage)
+        assert dataset.prefix == f"side/datasets/{stage}/2027-01-02/" and dataset.questions_file == "pool.jsonl"
+        assert dataset.manifest_sha256 == "d" * 64

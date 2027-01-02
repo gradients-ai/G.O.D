@@ -6,11 +6,11 @@ manifest's own sha256 is pinned in stages.py (or by env), so the whole set is pi
 whose hash is not the manifest's, is a DataFetchError (the caller holds and retries; nothing is drawn, created or prepped
 from it).
 
-IF and maths: train.jsonl and test.jsonl (maths: a frozen copy of one content-service Affine GRPO build, with its
-rollouts and SFT columns in the train file). Code: one questions.jsonl, the task's train and test file both (prep keeps
-the round's pool rows as the test set and drops every pool question from the train file, round_test_set.side_round_split),
-and its pool audit cheatable.json (pinned by its own sha256, bucket only): the ids the pool draw excludes
-(pool_audit_exclusions).
+Every stage has one questions file (stages.StageDataset.questions_file; IF and maths pool.jsonl, code questions.jsonl):
+the draw's candidates, and the task's train and test file both (prep keeps the round's pool rows as the test set and
+drops every pool question from the train file, round_test_set.side_round_split). Maths is a frozen copy of one
+content-service Affine GRPO build, with its rollouts and SFT columns. Code also has its pool audit cheatable.json (pinned
+by its own sha256, bucket only): the ids the pool draw excludes (pool_audit_exclusions).
 
 Used by the pool draw (driver.load_stage_manifest_source), the task factory (stage_task.create_side_stage_task), prep
 (preparation.prepare_text_task, at fresh urls), the maths rollouts of the copy check (driver.load_rollout_chunks) and the
@@ -37,21 +37,15 @@ PRESIGN_SECONDS = 7 * 24 * 3600  # the bucket's presign maximum; prep presigns a
 
 @dataclass(frozen=True)
 class StageFiles:
-    """A stage's train and test file at presigned urls (never logged) with the sha256 its manifest gives them."""
+    """A stage's questions file at a presigned url (never logged) with the sha256 its manifest gives it."""
 
     dataset: stages.StageDataset
-    train_url: str
-    train_sha256: str
-    test_url: str
-    test_sha256: str
+    url: str
+    sha256: str
 
     @property
     def source_ref(self) -> str:
         return self.dataset.source_ref
-
-    @property
-    def one_file(self) -> bool:
-        return self.dataset.train_file == self.dataset.test_file
 
 
 def dataset_bucket() -> str:
@@ -91,35 +85,24 @@ def manifest_file_sha256(manifest: dict, dataset: stages.StageDataset, name: str
 
 
 async def stage_files(stage: stages.Stage | str) -> StageFiles:
-    """The stage's train and test file at fresh presigned urls, with their pinned hashes. Raises
+    """The stage's questions file at a fresh presigned url, with its pinned hash. Raises
     stages.StageDatasetNotConfigured while the stage has no version or manifest sha256, DataFetchError when the manifest
     cannot be read, is not the pinned one or lists a file without its hash."""
     dataset = stages.stage_dataset(stage)
     bucket = dataset_bucket()
     manifest = await _read_manifest(dataset, bucket)
-    train_sha256 = manifest_file_sha256(manifest, dataset, dataset.train_file)
-    test_sha256 = manifest_file_sha256(manifest, dataset, dataset.test_file)
-    train_url = await async_minio_client.get_presigned_url(bucket, dataset.prefix + dataset.train_file, PRESIGN_SECONDS)
-    test_url = (
-        train_url
-        if dataset.test_file == dataset.train_file
-        else await async_minio_client.get_presigned_url(bucket, dataset.prefix + dataset.test_file, PRESIGN_SECONDS)
-    )
+    sha256 = manifest_file_sha256(manifest, dataset, dataset.questions_file)
+    url = await async_minio_client.get_presigned_url(bucket, dataset.prefix + dataset.questions_file, PRESIGN_SECONDS)
     logger.info(f"Side stage {dataset.stage.value}: question set {dataset.source_ref} at {dataset.prefix}")
-    return StageFiles(dataset=dataset, train_url=train_url, train_sha256=train_sha256, test_url=test_url, test_sha256=test_sha256)
+    return StageFiles(dataset=dataset, url=url, sha256=sha256)
 
 
-async def load_stage_datasets(files: StageFiles):
-    """(train, test) datasets of the stage's files, each checked against its sha256 (a mismatch is a DataFetchError). A
-    one-file stage (code) downloads it once: train and test are the same dataset."""
+async def load_stage_dataset(files: StageFiles):
+    """The dataset of the stage's questions file, checked against its sha256 (a mismatch is a DataFetchError)."""
     from core.models.dataset_models import FileFormat
     from validator.tasks.datasets.preparation import download_and_load_dataset
 
-    train_ds = await download_and_load_dataset(files.train_url, FileFormat.S3, expected_sha256=files.train_sha256)
-    if files.one_file:
-        return train_ds, train_ds
-    test_ds = await download_and_load_dataset(files.test_url, FileFormat.S3, expected_sha256=files.test_sha256)
-    return train_ds, test_ds
+    return await download_and_load_dataset(files.url, FileFormat.S3, expected_sha256=files.sha256)
 
 
 async def pool_audit_exclusions(files: StageFiles) -> frozenset[str]:
@@ -139,7 +122,7 @@ async def pool_audit_exclusions(files: StageFiles) -> frozenset[str]:
                 raw = f.read()
         except Exception as e:  # noqa: BLE001 - the bucket is down or the audit is not uploaded: hold and retry
             raise DataFetchError(f"The {dataset.stage.value} stage pool audit {key} cannot be read: {e}") from e
-    return checked_audit_exclusions(dataset, raw, files.test_sha256)
+    return checked_audit_exclusions(dataset, raw, files.sha256)
 
 
 def checked_audit_exclusions(dataset: stages.StageDataset, raw: bytes, questions_sha256: str) -> frozenset[str]:
@@ -155,7 +138,7 @@ def checked_audit_exclusions(dataset: stages.StageDataset, raw: bytes, questions
         audit = json.loads(raw)
         if not isinstance(audit, dict):
             raise ValueError("not a JSON object")
-        # the questions file the pool is drawn from (code: train and test are the one file)
+        # the questions file the pool is drawn from
         excluded = pool.audit_excluded_ids(audit, questions_sha256)
     except ValueError as e:
         raise DataFetchError(f"The {dataset.stage.value} stage pool audit {key} cannot be used: {e}") from e

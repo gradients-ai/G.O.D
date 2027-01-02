@@ -30,13 +30,14 @@ async def create_side_stage_task(
     hours: float,
     source_ref: str | None = None,
 ) -> RawTask:
-    """A GrpoRawTask on AFFINE_GRPO_MODEL_ID from the stage's frozen file set (stage_data: train and test file at presigned
-    urls, which prep presigns again), graded by the stage's reward function (stages.reward_function_factory), with the
-    stage's extra GRPO columns and system prompt (StageSpec.rollouts_column, sft_column, system_prompt): maths keeps the
-    Affine build's rollouts and SFT columns and Affine's system prompt; IF and code have neither (their instructions are in
-    each prompt). Its ds is the file set's source_ref; a source_ref given (the pool's) that is not it raises ValueError and
-    stores nothing. Every stage task is OWN_PREVIOUS_ROUND (the 2xH100 pin, the model-prep skip and the full-weights
-    evaluation). Raises stages.StageDatasetNotConfigured (a NotImplementedError) while the stage's file set has no version.
+    """A GrpoRawTask on AFFINE_GRPO_MODEL_ID from the stage's frozen file set (stage_data: its questions file at a presigned
+    url, the task's train and test file both, which prep presigns again and cuts), graded by the stage's reward function
+    (stages.reward_function_factory), with the stage's extra GRPO columns and system prompt (StageSpec.rollouts_column,
+    sft_column, system_prompt): maths keeps the Affine build's rollouts and SFT columns and Affine's system prompt; IF and
+    code have neither (their instructions are in each prompt). Its ds is the file set's source_ref; a source_ref given
+    (the pool's) that is not it raises ValueError and stores nothing. Every stage task is OWN_PREVIOUS_ROUND (the 2xH100
+    pin, the model-prep skip and the full-weights evaluation). Raises stages.StageDatasetNotConfigured (a
+    NotImplementedError) while the stage's file set has no version.
     """
     stage = stages.as_stage(stage)
     item = stages.spec(stage)
@@ -48,8 +49,8 @@ async def create_side_stage_task(
         model_id=t_cst.AFFINE_GRPO_MODEL_ID,
         ds=files.source_ref,
         file_format=FileFormat.S3,
-        training_data=files.train_url,
-        test_data=files.test_url,
+        training_data=files.url,
+        test_data=files.url,
         field_prompt="prompt",
         extra_column="extra",
         field_rollouts=item.rollouts_column,

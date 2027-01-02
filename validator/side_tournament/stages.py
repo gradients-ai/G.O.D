@@ -18,7 +18,9 @@ set; a stage's pool holds the split its round tests on (r1, r2 or final), a spar
 cut and, for the IF and maths stages, the held-out splits later rounds add to their score (WanderingWeights, 2027-01-01:
 "not on the actual benchmark, but from the test set", "also not in R1"): the IF pool holds gate_r2 (round 2's held-out IF
 term) and gate_final (the final's), the maths pool gate_final (the final's held-out maths term). A held-out split is never a
-round's test set or a top-up, and like every pool question it is not in the train file.
+round's test set or a top-up. Each stage's question set is one file (WanderingWeights, 2027-01-02: "Just call it pool",
+"have them all together"): every question in it is a candidate for the draw, and the miners' training data is the whole
+file minus the week's drawn ids.
 
 A round's score is its stage's test score plus fixed weights times held-out accuracies (StageSpec.score_terms, the weights
 and the rule in score_terms.py): round 1 MMLU-Pro, round 2 held-out IF, the final held-out IF and held-out maths. No stage
@@ -138,10 +140,10 @@ class StageSpec:
     boss_benchmarks: tuple[str, ...] = field(default=())
     dataset_version: str | None = None  # the frozen stage file set's version (side_pool.source_ref); None until built
     # A "stage_manifest" stage's file set (stage_dataset): its manifest.json's sha256 pins every file (the manifest holds
-    # each file's sha256); the task's train and test files by name (code: one questions file for both).
+    # each file's sha256); the stage's one questions file by name: the draw's candidates, and minus the week's drawn ids
+    # the train file (IF and maths: pool.jsonl; code: questions.jsonl).
     dataset_manifest_sha256: str | None = None
-    dataset_train_file: str | None = None
-    dataset_test_file: str | None = None
+    dataset_questions_file: str | None = None
     # The stage's pool audit file in its file set and that file's sha256 (None: no audit, nothing excluded from the draw).
     # A stage with one pinned never draws without it (stage_data.pool_audit_exclusions).
     dataset_pool_audit_file: str | None = None
@@ -178,11 +180,13 @@ STAGES: dict[Stage, StageSpec] = {
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=R2_FIELD,
         score_terms=R1_TERMS,  # WanderingWeights, 2027-01-02: R1 adds MMLU-Pro accuracy
-        # The IF set built by build_if_dataset.py (58,091 questions), in side/datasets/if/2027-01-01/.
-        dataset_version="2027-01-01",
-        dataset_manifest_sha256="a921de6032b001f6223ed5dfdc44d40f1ab722087fa385453c069177f7e53b87",
-        dataset_train_file="train.jsonl",
-        dataset_test_file="test.jsonl",
+        # The IF set built by build_if_dataset.py (58,091 questions), its train.jsonl and test.jsonl of 2027-01-01 merged
+        # into one pool.jsonl by merge_stage_pool.py, in side/datasets/if/2027-01-02/.
+        dataset_version="2027-01-02",
+        # TODO(WanderingWeights): pin the 2027-01-02 manifest's sha256 once it is built and uploaded; until then the IF
+        # stage holds (StageDatasetNotConfigured), or set SIDE_DATASET_MANIFEST_SHA256_IF.
+        dataset_manifest_sha256=None,
+        dataset_questions_file="pool.jsonl",
     ),
     Stage.MATHS: StageSpec(
         stage=Stage.MATHS,
@@ -197,12 +201,14 @@ STAGES: dict[Stage, StageSpec] = {
         # WanderingWeights, 2027-01-02: R2 adds the R1 (IF) skill only, on the IF pool's held-out gate_r2 split
         score_terms=R2_TERMS,
         # A frozen copy of the content service's Affine GRPO build 8 (train 8,627 rows with rollouts and SFT traces, test
-        # 5,920 eligible questions), in side/datasets/maths/2027-01-01/ (WanderingWeights, 2027-01-01: "we can't rely on
-        # affine keeping that data public"). The task keeps the build's rollouts and SFT columns and Affine's system prompt.
-        dataset_version="2027-01-01",
-        dataset_manifest_sha256="f6c38327019b7800bb3cf3b14718b20a6852f509a5044e8c20a9b2704e523e93",
-        dataset_train_file="train.jsonl",
-        dataset_test_file="test.jsonl",
+        # 5,920 eligible questions, WanderingWeights, 2027-01-01: "we can't rely on affine keeping that data public"),
+        # merged into one pool.jsonl by merge_stage_pool.py (test rows first, then train), in side/datasets/maths/2027-01-02/.
+        # The task keeps the build's rollouts and SFT columns (empty on the former test rows) and Affine's system prompt.
+        dataset_version="2027-01-02",
+        # TODO(WanderingWeights): pin the 2027-01-02 manifest's sha256 once it is built and uploaded; until then the maths
+        # stage holds (StageDatasetNotConfigured), or set SIDE_DATASET_MANIFEST_SHA256_MATHS.
+        dataset_manifest_sha256=None,
+        dataset_questions_file="pool.jsonl",
         rollouts_column="rollouts",
         sft_column="sft",
         system_prompt="validator.tasks.synthetics.constants:AFFINE_GRPO_SYSTEM_PROMPT",
@@ -226,8 +232,7 @@ STAGES: dict[Stage, StageSpec] = {
         # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="f0a37d835b4a279382d4588a225008fc5682618d54b7019c428b66dff5cff726",
-        dataset_train_file="questions.jsonl",  # one file: the train file is it minus the pool, the test set its pool rows
-        dataset_test_file="questions.jsonl",
+        dataset_questions_file="questions.jsonl",  # the train file is it minus the pool, the test set its pool rows
         # audit_code_dataset.py's audit of that questions file (questions_sha256 c7e8cbf6..., reward 1/code-tests): 6,345
         # pool exclusions (18 cheatable plus every question of a near-duplicate cluster of two or more), 3,024 drawable
         dataset_pool_audit_file="cheatable.json",
@@ -363,14 +368,13 @@ class StageDatasetNotConfigured(NotImplementedError):
 
 @dataclass(frozen=True)
 class StageDataset:
-    """Where a "stage_manifest" stage's file set is: bucket keys of its manifest and of the task's train and test files."""
+    """Where a "stage_manifest" stage's file set is: bucket keys of its manifest and of its one questions file."""
 
     stage: Stage
     version: str
     prefix: str
     manifest_sha256: str
-    train_file: str
-    test_file: str
+    questions_file: str
     pool_audit_file: str | None = None
     pool_audit_sha256: str | None = None
 
@@ -421,8 +425,7 @@ def stage_dataset(stage: Stage | str) -> StageDataset:
         version=version,
         prefix=prefix,
         manifest_sha256=sha256.lower(),
-        train_file=item.dataset_train_file,
-        test_file=item.dataset_test_file,
+        questions_file=item.dataset_questions_file,
         pool_audit_file=audit_file or None,
         pool_audit_sha256=audit_sha256.lower() if audit_sha256 else None,
     )

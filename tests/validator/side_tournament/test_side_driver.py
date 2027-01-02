@@ -444,11 +444,11 @@ def world(monkeypatch):
 
     monkeypatch.setattr(clean, "clean_answers", slow_clean_answers)
 
-    async def fake_clean(raw_path, train_ids, pool_ids, out_path, deadline=None):
+    async def fake_clean(raw_path, known_ids, pool_ids, out_path, deadline=None):
         """The real streamed clean (prep_worker.clean_file), in small pieces so the deadline is checked often."""
         w.calls.append("clean:" + os.path.basename(os.path.dirname(raw_path)))
         _, reports = await asyncio.to_thread(
-            prep_worker.clean_file, raw_path, train_ids, pool_ids, out_path, piece_rows=16, deadline=deadline
+            prep_worker.clean_file, raw_path, known_ids, pool_ids, out_path, piece_rows=16, deadline=deadline
         )
         return reports.clean
 
@@ -461,7 +461,7 @@ def world(monkeypatch):
         return driver.PoolSource(
             build_id=None,
             candidates=QUESTIONS[stage],
-            train_ids=ids,
+            known_ids=ids,
             source_ref=f"side/datasets/{stage}/v1",
         )
 
@@ -1511,8 +1511,10 @@ async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatc
 
 
 def _stage_set(monkeypatch, stage, train_rows, test_rows, audit=None, audit_sha256=None):
-    """stage_data.stage_files / load_stage_datasets faked: the stage's file set is side-<stage>:v1. audit: the bytes of a
-    pinned pool audit in the bucket (MISSING: pinned but not stored), pinned at audit_sha256 (default: its own sha256)."""
+    """stage_data.stage_files / load_stage_dataset faked: the stage's file set is side-<stage>:v1, its one questions file
+    test_rows then train_rows (once when they are the same list), every row with every column (None where it has none).
+    audit: the bytes of a pinned pool audit in the bucket (MISSING: pinned but not stored), pinned at audit_sha256
+    (default: its own sha256)."""
     import hashlib
 
     from datasets import Dataset
@@ -1533,8 +1535,11 @@ def _stage_set(monkeypatch, stage, train_rows, test_rows, audit=None, audit_sha2
                 f.write(audit)
 
         monkeypatch.setattr(stage_data, "async_minio_client", SimpleNamespace(download_file=download_file))
-    dataset = stages.StageDataset(stages.as_stage(stage), "v1", prefix, "a" * 64, "train", "test", **pinned)
-    files = stage_data.StageFiles(dataset, "https://s3/train", "1" * 64, "https://s3/test", QUESTIONS_SHA256)
+    dataset = stages.StageDataset(stages.as_stage(stage), "v1", prefix, "a" * 64, "pool.jsonl", **pinned)
+    files = stage_data.StageFiles(dataset, "https://s3/pool", QUESTIONS_SHA256)
+    rows = list(test_rows) + ([] if train_rows is test_rows else list(train_rows))
+    columns = list(dict.fromkeys(name for row in rows for name in row))
+    rows = [{name: row.get(name) for name in columns} for row in rows]
 
     async def stage_files(name):
         assert stages.as_stage(name) == stages.as_stage(stage)
@@ -1542,14 +1547,14 @@ def _stage_set(monkeypatch, stage, train_rows, test_rows, audit=None, audit_sha2
 
     async def load(given):
         assert given is files
-        return Dataset.from_list(train_rows), Dataset.from_list(test_rows)
+        return Dataset.from_list(rows)
 
     monkeypatch.setattr(stage_data, "stage_files", stage_files)
-    monkeypatch.setattr(stage_data, "load_stage_datasets", load)
+    monkeypatch.setattr(stage_data, "load_stage_dataset", load)
 
 
 MISSING = object()
-QUESTIONS_SHA256 = "2" * 64  # the faked test file's (code: the questions file's) manifest sha256
+QUESTIONS_SHA256 = "2" * 64  # the faked questions file's manifest sha256
 
 
 def _code_row(qid):
@@ -1723,7 +1728,7 @@ async def test_the_recompute_reads_the_stage_files_from_the_public_api_by_defaul
 
     base, objects = _public_code_set(monkeypatch)
     api = recompute_pool_draw.PUBLIC_API_URL
-    kinds = {"manifest.json": "manifest", "questions.jsonl": "train", "cheatable.json": "pool_audit"}
+    kinds = {"manifest.json": "manifest", "questions.jsonl": "questions", "cheatable.json": "pool_audit"}
     served = {
         f"{api}/cascade/stage-files?tournament_id=t-1&stage=code&file={kinds[url.rsplit('/', 1)[1]]}": body
         for url, body in objects.items()
@@ -1741,7 +1746,7 @@ async def test_the_recompute_reads_the_stage_files_from_the_public_api_by_defaul
     with pytest.raises(SystemExit):
         recompute_pool_draw.main()
     dataset = stages.stage_dataset(stages.Stage.CODE)
-    assert used[0](dataset, "test") == f"{api}/cascade/stage-files?tournament_id=t-1&stage=code&file=test"
+    assert used[0](dataset, "questions") == f"{api}/cascade/stage-files?tournament_id=t-1&stage=code&file=questions"
     monkeypatch.setattr("sys.argv", ["recompute_pool_draw", str(seeds), "--base-url", base])
     with pytest.raises(SystemExit):
         recompute_pool_draw.main()
@@ -1792,7 +1797,7 @@ async def test_the_if_pool_source_is_the_stage_file_set(monkeypatch):
 
     assert source.build_id is None and source.source_ref == "side-if:v1"
     assert {c.id for c in source.candidates} == {"i1", "i2", "i3"}
-    assert source.train_ids == {"i1", "i2"}
+    assert source.known_ids == {"i1", "i2", "i3"}  # every question of the one file: answers on any of them are kept
     # the scan's texts: the prompt and the constraint arguments
     assert {c.id: (c.prompt, c.answer) for c in source.candidates}["i3"] == ("Write about i3.", "orchid")
 
@@ -1889,17 +1894,17 @@ def _maths_row(qid, answer, rollouts=None):
 
 async def test_the_maths_pool_source_is_the_stage_file_set(monkeypatch):
     """The maths stage reads its frozen file set (no content service): extra is the Affine build's JSON string, the gold
-    answer reaches the scan index, train_ids are the train file's."""
+    answer reaches the scan index, known_ids are every question of its one file."""
     _stage_set(monkeypatch, "maths", [_maths_row("t2", "7", ["x"])], [_maths_row("t1", "42")])
     for source in (await driver.load_stage_source(SimpleNamespace(), "maths"), await driver.load_pool_source(SimpleNamespace())):
         assert source.build_id is None and source.source_ref == "side-maths:v1"
         texts = {c.id: (c.prompt, c.answer) for c in source.candidates}
         assert texts == {"t1": ("What is t1?", "42"), "t2": ("What is t2?", "7")}
-        assert source.train_ids == {"t2"}
+        assert source.known_ids == {"t1", "t2"}
         assert {c.id: c.grading_extra() for c in source.candidates}["t1"] == {"answer": "42"}
 
 
-async def test_maths_rollouts_come_from_the_stage_train_file(monkeypatch):
+async def test_maths_rollouts_come_from_the_stage_questions_file(monkeypatch):
     train = [_maths_row(f"t{n}", "1", [f"out {n} a", f"out {n} b"]) for n in range(5)] + [_maths_row("t9", "1", [])]
     _stage_set(monkeypatch, "maths", train, [_maths_row("e1", "2")])
     chunks = list(await driver.load_rollout_chunks(None, "side-maths:v1", {"t1", "t3", "t9", "e1"}, chunk_rows=1))

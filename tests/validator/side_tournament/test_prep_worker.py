@@ -111,7 +111,7 @@ def _run_worker(tmp_path, raw, train, pool, env=None):
     train_path = _write(tmp_path / "train.txt", "\n".join(sorted(train)) + "\n")
     pool_path = _write(tmp_path / "pool.txt", "\n".join(sorted(pool)) + "\n")
     command = [sys.executable, "-m", "validator.side_tournament.prep_worker", "--raw", raw]
-    command += ["--train-ids", train_path, "--pool-ids", pool_path]
+    command += ["--known-ids", train_path, "--pool-ids", pool_path]
     done = subprocess.run(command, capture_output=True, text=True, cwd=REPO_ROOT, env=env, timeout=170)
     return done.returncode, json.loads(done.stdout.strip().splitlines()[-1]), done.stderr
 

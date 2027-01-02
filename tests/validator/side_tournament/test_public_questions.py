@@ -45,6 +45,13 @@ CODE_ROW = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _pinned_pool_files(monkeypatch):
+    """The IF and maths 2027-01-02 pool.jsonl sets are not pinned in stages.py yet: pin them by env here."""
+    for name in ("IF", "MATHS"):
+        monkeypatch.setenv(f"SIDE_DATASET_MANIFEST_SHA256_{name}", "c" * 64)
+
+
 def _write_jsonl(path, rows) -> str:
     data = "".join(json.dumps(row) + "\n" for row in rows).encode()
     path.write_bytes(data)
@@ -78,10 +85,10 @@ def test_a_row_without_a_question_id_is_left_out():
 
 def test_the_projected_file_is_one_json_object_with_every_public_row(tmp_path):
     sha = _write_jsonl(
-        tmp_path / "train.jsonl", [MATHS_ROW, {"prompt": "no id", "extra": "{}"}, MATHS_ROW | {"extra": '{"task_id": "m-2"}'}]
+        tmp_path / "pool.jsonl", [MATHS_ROW, {"prompt": "no id", "extra": "{}"}, MATHS_ROW | {"extra": '{"task_id": "m-2"}'}]
     )
     out = tmp_path / "out.json"
-    n = public_questions.project_file(stages.Stage.MATHS, "2027-01-01", str(tmp_path / "train.jsonl"), sha, str(out))
+    n = public_questions.project_file(stages.Stage.MATHS, "2027-01-01", str(tmp_path / "pool.jsonl"), sha, str(out))
     body = json.loads(out.read_text())
     assert n == 2
     assert body["stage"] == "maths" and body["version"] == "2027-01-01" and body["id_field"] == "extra.task_id"
@@ -90,18 +97,18 @@ def test_the_projected_file_is_one_json_object_with_every_public_row(tmp_path):
     assert "rollouts" not in out.read_text()
 
 
-def test_an_empty_train_file_projects_to_an_empty_list(tmp_path):
-    sha = _write_jsonl(tmp_path / "train.jsonl", [])
+def test_an_empty_questions_file_projects_to_an_empty_list(tmp_path):
+    sha = _write_jsonl(tmp_path / "pool.jsonl", [])
     out = tmp_path / "out.json"
-    public_questions.project_file(stages.Stage.IF, "v", str(tmp_path / "train.jsonl"), sha, str(out))
+    public_questions.project_file(stages.Stage.IF, "v", str(tmp_path / "pool.jsonl"), sha, str(out))
     assert json.loads(out.read_text())["questions"] == []
 
 
-def test_a_train_file_that_is_not_the_pinned_one_is_refused(tmp_path):
-    _write_jsonl(tmp_path / "train.jsonl", [IF_ROW])
+def test_a_questions_file_that_is_not_the_pinned_one_is_refused(tmp_path):
+    _write_jsonl(tmp_path / "pool.jsonl", [IF_ROW])
     out = tmp_path / "out.json"
     with pytest.raises(DataFetchError):
-        public_questions.project_file(stages.Stage.IF, "v", str(tmp_path / "train.jsonl"), "0" * 64, str(out))
+        public_questions.project_file(stages.Stage.IF, "v", str(tmp_path / "pool.jsonl"), "0" * 64, str(out))
     assert not out.exists()
 
 
@@ -110,14 +117,14 @@ def _if_row(qid: str) -> dict:
 
 
 def _mock_bucket(monkeypatch, tmp_path, stage, files_by_name: dict[str, bytes]):
-    """The stage's frozen set in a fake bucket: stage_files answers the pinned hashes, download_file the file bodies."""
+    """The stage's frozen set in a fake bucket: stage_files answers the pinned hash, download_file the file bodies."""
     from validator.side_tournament import stage_data
 
     monkeypatch.setenv(public_questions.CACHE_DIR_ENV, str(tmp_path / "cache"))
     monkeypatch.setattr(public_questions, "_files", {})
     dataset = stages.stage_dataset(stage)
     sha = {name: hashlib.sha256(body).hexdigest() for name, body in files_by_name.items()}
-    files = SimpleNamespace(dataset=dataset, train_sha256=sha[dataset.train_file], test_sha256=sha[dataset.test_file])
+    files = SimpleNamespace(dataset=dataset, sha256=sha.get(dataset.questions_file, "0" * 64))
     monkeypatch.setattr(stage_data, "stage_files", AsyncMock(return_value=files))
     downloads = []
 
@@ -135,53 +142,40 @@ def _jsonl(rows) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_the_set_is_built_once_from_the_train_file_without_test_rows(tmp_path, monkeypatch):
-    dataset, downloads = _mock_bucket(
-        monkeypatch, tmp_path, stages.Stage.IF, {"train.jsonl": _jsonl([IF_ROW]), "test.jsonl": _jsonl([_if_row("t-1")])}
-    )
+async def test_the_set_is_built_once_from_the_whole_pool_file(tmp_path, monkeypatch):
+    dataset, downloads = _mock_bucket(monkeypatch, tmp_path, stages.Stage.IF, {"pool.jsonl": _jsonl([_if_row("t-1"), IF_ROW])})
     first = await public_questions.question_set_file("if")
     second = await public_questions.question_set_file(stages.Stage.IF)
     assert first == second
-    assert downloads == [dataset.prefix + dataset.train_file, dataset.prefix + dataset.test_file]
+    assert downloads == [dataset.prefix + "pool.jsonl"]
     body = json.loads(open(first.path).read())
-    assert [q["id"] for q in body["questions"]] == ["if-1"]
-    assert "t-1" not in open(first.path).read()
-    assert first.etag.startswith('"if-2027-01-01-')
+    assert [q["id"] for q in body["questions"]] == ["t-1", "if-1"]  # every question: the week's draw is never known
+    assert first.etag.startswith('"if-2027-01-02-')
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", [stages.Stage.IF, stages.Stage.MATHS])
-async def test_no_held_out_id_can_appear_even_when_the_train_file_repeats_it(tmp_path, monkeypatch, stage):
-    """The held-out questions (the test file, the set the pool's test and gate splits are held out in) are never served,
-    not even when a train row carries a held-out id."""
+async def test_every_question_is_served_once_even_when_the_file_repeats_it(tmp_path, monkeypatch, stage):
     key = stages.question_id_key(stage)
-    train_ids = [f"q-{i}" for i in range(20)]
-    heldout = [f"h-{i}" for i in range(10)] + ["q-3", "q-7"]  # two ids in both files
+    ids = [f"q-{i}" for i in range(20)]
 
-    def row(qid):
-        return {"prompt": f"Question {qid}", "extra": json.dumps({key: qid, "answer": "1"})}
+    def row(qid, prompt="Question"):
+        return {"prompt": f"{prompt} {qid}", "extra": json.dumps({key: qid, "answer": "1"})}
 
-    _mock_bucket(
-        monkeypatch,
-        tmp_path,
-        stage,
-        {"train.jsonl": _jsonl([row(q) for q in train_ids + ["h-2"]]), "test.jsonl": _jsonl([row(q) for q in heldout])},
-    )
+    _mock_bucket(monkeypatch, tmp_path, stage, {"pool.jsonl": _jsonl([row(q) for q in ids] + [row("q-3", "Again")])})
     found = await public_questions.question_set_file(stage)
-    served = [q["id"] for q in json.loads(open(found.path).read())["questions"]]
-    assert not set(served) & set(heldout)
-    assert set(served) == set(train_ids) - set(heldout)
+    served = json.loads(open(found.path).read())["questions"]
+    assert [q["id"] for q in served] == ids
+    assert {q["id"]: q["prompt"] for q in served}["q-3"] == "Question q-3"  # the first row of the id
 
 
 @pytest.mark.asyncio
-async def test_a_test_file_that_is_not_the_pinned_one_is_refused(tmp_path, monkeypatch):
+async def test_a_pool_file_that_is_not_the_pinned_one_is_refused(tmp_path, monkeypatch):
     from validator.side_tournament import stage_data
 
-    _mock_bucket(monkeypatch, tmp_path, stages.Stage.IF, {"train.jsonl": _jsonl([IF_ROW]), "test.jsonl": b"x"})
+    _mock_bucket(monkeypatch, tmp_path, stages.Stage.IF, {"pool.jsonl": _jsonl([IF_ROW])})
     files = await stage_data.stage_files(stages.Stage.IF)
-    stage_data.stage_files.return_value = SimpleNamespace(
-        dataset=files.dataset, train_sha256=files.train_sha256, test_sha256="0" * 64
-    )
+    stage_data.stage_files.return_value = SimpleNamespace(dataset=files.dataset, sha256="0" * 64)
     with pytest.raises(DataFetchError):
         await public_questions.question_set_file(stages.Stage.IF)
     assert not list((tmp_path / "cache").glob("*.json"))
@@ -321,14 +315,17 @@ def _mock_stage_files(monkeypatch, tmp_path, stage, files_by_name: dict[str, byt
 
 @pytest.mark.asyncio
 async def test_each_stage_file_is_served_whole_checked_and_downloaded_once(tmp_path, monkeypatch):
-    train, test = _jsonl([IF_ROW]), _jsonl([_if_row("t-1")])
-    bodies = {stages.DATASET_MANIFEST_NAME: b'{"files": {}}', "train.jsonl": train, "test.jsonl": test}
+    questions = _jsonl([IF_ROW, _if_row("t-1")])
+    bodies = {stages.DATASET_MANIFEST_NAME: b'{"files": {}}', "pool.jsonl": questions}
     dataset, downloads = _mock_stage_files(monkeypatch, tmp_path, stages.Stage.IF, bodies)
-    for kind, body in (("manifest", bodies[stages.DATASET_MANIFEST_NAME]), ("train", train), ("test", test)):
+    for kind, body in (("manifest", bodies[stages.DATASET_MANIFEST_NAME]), ("questions", questions)):
         found = await public_questions.stage_file("if", kind)
-        assert open(found.path, "rb").read() == body  # whole: the test file's held-out rows are in it
+        assert open(found.path, "rb").read() == body  # whole
         assert await public_questions.stage_file(stages.Stage.IF, kind) == found
-    assert downloads == [dataset.prefix + name for name in (stages.DATASET_MANIFEST_NAME, "train.jsonl", "test.jsonl")]
+    assert downloads == [dataset.prefix + name for name in (stages.DATASET_MANIFEST_NAME, "pool.jsonl")]
+    for kind in ("train", "test"):  # no stage has a train/test split
+        with pytest.raises(public_questions.StageFileMissing):
+            await public_questions.stage_file("if", kind)
     with pytest.raises(public_questions.StageFileMissing):
         await public_questions.stage_file("if", "pool_audit")  # the if stage has none
     with pytest.raises(public_questions.StageFileMissing):
@@ -339,14 +336,12 @@ async def test_each_stage_file_is_served_whole_checked_and_downloaded_once(tmp_p
 async def test_a_stage_file_that_is_not_the_pinned_one_is_refused_and_not_cached(tmp_path, monkeypatch):
     from validator.side_tournament import stage_data
 
-    _mock_stage_files(monkeypatch, tmp_path, stages.Stage.IF, {"train.jsonl": _jsonl([IF_ROW]), "test.jsonl": b"x"})
+    _mock_stage_files(monkeypatch, tmp_path, stages.Stage.IF, {"pool.jsonl": b"x"})
     files = await stage_data.stage_files(stages.Stage.IF)
-    stage_data.stage_files.return_value = SimpleNamespace(
-        dataset=files.dataset, train_sha256=files.train_sha256, test_sha256="0" * 64
-    )
+    stage_data.stage_files.return_value = SimpleNamespace(dataset=files.dataset, sha256="0" * 64)
     with pytest.raises(DataFetchError):
-        await public_questions.stage_file(stages.Stage.IF, "test")
-    assert not list((tmp_path / "cache" / "stage_files").glob("*test*"))
+        await public_questions.stage_file(stages.Stage.IF, "questions")
+    assert not list((tmp_path / "cache" / "stage_files").glob("*questions*"))
 
 
 @pytest.mark.asyncio
@@ -360,7 +355,7 @@ async def test_the_code_pool_audit_is_served_checked_against_its_pin(tmp_path, m
 
 
 STAGE_SEEDS = {
-    "if": dict(SEEDS[0], source_ref=stages.stage_dataset(stages.Stage.IF).source_ref),
+    "if": dict(SEEDS[0], source_ref="side-if:2027-01-02"),  # the pinned version (stages.py)
     "code": dict(SEEDS[0], stage="code", source_ref="side-code:an-older-version"),
 }
 
@@ -382,7 +377,7 @@ def files_client(monkeypatch, tmp_path):
         state.reads.append((stage.value, kind))
         if kind == "pool_audit":
             raise public_questions.StageFileMissing("no pool audit")
-        return public_questions.QuestionSetFile(stage=stage, version="v", path=str(path), etag='"if-v-train-abc"')
+        return public_questions.QuestionSetFile(stage=stage, version="v", path=str(path), etag='"if-v-questions-abc"')
 
     monkeypatch.setattr(cascade_endpoint.tournament_sql, "get_tournament", get_tournament)
     monkeypatch.setattr(cascade_endpoint.side_sql, "get_side_pool_seeds", AsyncMock(return_value=list(STAGE_SEEDS.values())))
@@ -393,7 +388,7 @@ def files_client(monkeypatch, tmp_path):
     return TestClient(app), state
 
 
-def _stage_file_url(stage="if", file="train", tournament_id="t-1") -> str:
+def _stage_file_url(stage="if", file="questions", tournament_id="t-1") -> str:
     return f"/v1/cascade/stage-files?tournament_id={tournament_id}&stage={stage}&file={file}"
 
 
@@ -408,8 +403,8 @@ def test_the_stage_files_are_a_404_until_the_tournament_is_completed_then_served
     state.status = TournamentStatus.COMPLETED
     response = client.get(_stage_file_url(), headers=AUTH)
     assert response.status_code == 200 and response.content == _jsonl([IF_ROW])
-    assert response.headers["etag"] == '"if-v-train-abc"'
-    assert client.get(_stage_file_url(), headers=AUTH | {"If-None-Match": '"if-v-train-abc"'}).status_code == 304
+    assert response.headers["etag"] == '"if-v-questions-abc"'
+    assert client.get(_stage_file_url(), headers=AUTH | {"If-None-Match": '"if-v-questions-abc"'}).status_code == 304
 
 
 def test_only_the_pinned_version_of_a_stage_the_tournament_drew_is_served(files_client):
@@ -429,7 +424,7 @@ def test_no_other_file_and_no_other_tournament_is_served(files_client):
 
     client, state = files_client
     state.status = TournamentStatus.COMPLETED
-    for file in ("answers", "cleaned", "../answers"):
+    for file in ("answers", "cleaned", "../answers", "train", "test"):
         assert client.get(_stage_file_url(file=file), headers=AUTH).status_code == 422
     assert client.get(_stage_file_url(tournament_id="nope"), headers=AUTH).status_code == 404
     assert client.get(_stage_file_url()).status_code in (401, 403)
@@ -444,4 +439,4 @@ def test_the_stage_files_read_only_the_sets_own_keys():
 
     source = inspect.getsource(public_questions.stage_file)
     assert "answers" not in source.replace("Miners' answers", "")
-    assert set(public_questions.STAGE_FILE_KINDS) == {"manifest", "train", "test", "pool_audit"}
+    assert set(public_questions.STAGE_FILE_KINDS) == {"manifest", "questions", "pool_audit"}

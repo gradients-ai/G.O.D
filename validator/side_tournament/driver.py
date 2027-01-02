@@ -192,12 +192,12 @@ class EmbeddingScanUnavailable(RuntimeError):
 @dataclass
 class PoolSource:
     """A stage's question set: every candidate question with its reference text (maths: the gold answer), the ids of its
-    train file, and where it came from: the frozen stage file set (source_ref). build_id (side_pool.build_id) is None: no
-    stage reads a live Affine build."""
+    questions file (known_ids: an answers row on any other id is dropped), and where it came from: the frozen stage file
+    set (source_ref). build_id (side_pool.build_id) is None: no stage reads a live Affine build."""
 
     build_id: int | None
     candidates: list[pool.Candidate]
-    train_ids: set[str]
+    known_ids: set[str]
     source_ref: str | None = None
     pool_excluded: frozenset[str] = frozenset()  # ids the pool draw never takes (code: its audit's, pool_audit_exclusions)
     # benchmark n-grams common in the set (our template phrases): the stage's answers scan ignores them (contamination)
@@ -210,10 +210,11 @@ class PoolSource:
 async def load_rollout_chunks(
     config: Config, source_ref: str | None, ids: set[str], chunk_rows: int = 500
 ) -> Iterator[dict[str, list[str]]]:
-    """The public rollouts (the maths train file's "rollouts" column, a list of {output, reward, round}) of the question ids
-    in `ids`, as an iterator of {question id: [output, ...]} dicts of at most chunk_rows ids each, read from the
-    memory-mapped train file a slice at a time, so the whole column is never held. The file is the maths stage's frozen
-    set (stage_data.stage_files), which must be source_ref (the maths pool's) when given, else ValueError."""
+    """The public rollouts (the maths questions file's "rollouts" column, a list of {output, reward, round}; empty on a row
+    without any) of the question ids in `ids`, as an iterator of {question id: [output, ...]} dicts of at most chunk_rows
+    ids each, read from the memory-mapped questions file a slice at a time, so the whole column is never held. The file is
+    the maths stage's frozen set (stage_data.stage_files), which must be source_ref (the maths pool's) when given, else
+    ValueError."""
     from validator.side_tournament import stage_data
     from validator.side_tournament.round_test_set import question_id
 
@@ -222,7 +223,7 @@ async def load_rollout_chunks(
     files = await stage_data.stage_files(stage)
     if source_ref is not None and source_ref != files.source_ref:
         raise ValueError(f"The maths pool was drawn from {source_ref}, the stage's question set is {files.source_ref}")
-    train_ds, _ = await stage_data.load_stage_datasets(files)
+    train_ds = await stage_data.load_stage_dataset(files)
     key = stages.question_id_key(stage)
 
     def chunks() -> Iterator[dict[str, list[str]]]:
@@ -252,9 +253,9 @@ async def load_rollout_chunks(
 
 async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> PoolSource:
     """A stage's question set from its frozen stage file set (stage_data.stage_files: the manifest pinned by sha256, every
-    file checked against its hash). Every question of the train and test file (code: the one questions file) is a
-    candidate, its texts the scan's (scan.pool_texts: maths the prompt and the gold answer, IF the prompt and the
-    constraint arguments, code the legend and the tests); train_ids are the train file's; pool_excluded the ids its pinned
+    file checked against its hash). Every question of the stage's one questions file is a candidate, its texts the scan's
+    (scan.pool_texts: maths the prompt and the gold answer, IF the prompt and the constraint arguments, code the legend and
+    the tests); known_ids are the file's; pool_excluded the ids its pinned
     pool audit keeps out of the draw (code; stage_data.pool_audit_exclusions) and, for IF and maths, the questions
     overlapping IFEval, maths, BeyondAIME or MMLU-Pro (contamination.question_set_check). Raises
     stages.StageDatasetNotConfigured (a NotImplementedError) while the stage has no version, DataFetchError while the set
@@ -263,13 +264,12 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
 
     stage = stages.as_stage(stage)
     files = await stage_data.stage_files(stage)
-    train_ds, test_ds = await stage_data.load_stage_datasets(files)
+    questions_ds = await stage_data.load_stage_dataset(files)
     pool_excluded = await stage_data.pool_audit_exclusions(files)
     return await asyncio.to_thread(
         pool_source_of_rows,
         stage,
-        zip(test_ds["prompt"], test_ds["extra"], strict=True),
-        zip(train_ds["prompt"], train_ds["extra"], strict=True),
+        zip(questions_ds["prompt"], questions_ds["extra"], strict=True),
         files.source_ref,
         pool_excluded,
     )
@@ -277,13 +277,12 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
 
 def pool_source_of_rows(
     stage: stages.Stage | str,
-    test_rows: Iterable[tuple[object, object]],
-    train_rows: Iterable[tuple[object, object]],
+    rows: Iterable[tuple[object, object]],
     source_ref: str | None,
     audit_excluded: Collection[str] = frozenset(),
 ) -> PoolSource:
-    """A stage's PoolSource from the (prompt, extra) rows of its test and train file (code: the one questions file, twice):
-    every question with an id is a candidate, test rows first; pool_excluded is audit_excluded plus, for IF and maths,
+    """A stage's PoolSource from the (prompt, extra) rows of its questions file: every question with an id is a candidate
+    (its first row, in file order) and a known id; pool_excluded is audit_excluded plus, for IF and maths,
     the questions overlapping a crown benchmark (contamination.question_set_check). The pool draw and
     ops/tools/side_tournament/recompute_pool_draw.py both build their candidates here."""
     from validator.side_tournament.round_test_set import question_id
@@ -291,22 +290,16 @@ def pool_source_of_rows(
     stage = stages.as_stage(stage)
     key = stages.question_id_key(stage)
     candidates: dict[str, pool.Candidate] = {}
-    train_ids: set[str] = set()
-    for name, rows in (("test", test_rows), ("train", train_rows)):
-        for prompt, extra in rows:
-            qid = question_id(extra, key)
-            if qid is None:
-                continue
-            if name == "train":
-                train_ids.add(qid)
-            if qid not in candidates:
-                question, answer = scan.pool_texts(stage, str(prompt), extra)
-                candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
+    for prompt, extra in rows:
+        qid = question_id(extra, key)
+        if qid is not None and qid not in candidates:
+            question, answer = scan.pool_texts(stage, str(prompt), extra)
+            candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
     bench = contamination.question_set_check(stage, [(c.id, c.prompt) for c in candidates.values()], source_ref)
     return PoolSource(
         build_id=None,
         candidates=list(candidates.values()),
-        train_ids=train_ids,
+        known_ids=set(candidates),
         source_ref=source_ref,
         pool_excluded=frozenset(audit_excluded) | bench.pool_excluded,
         benchmark_common=bench.common,
@@ -340,12 +333,13 @@ async def load_extension_records(
     files = await stage_data.stage_files(stage)
     if getattr(task, "ds", None) != files.source_ref:
         raise ValueError(f"The {stage.value} task was made from {task.ds}, the stage's question set is {files.source_ref}")
-    train_ds, test_ds = await stage_data.load_stage_datasets(files)
+    questions_ds = await stage_data.load_stage_dataset(files)
     key = stages.question_id_key(stage)
     # The stage files carry the raw "extra" column (stage_task); a task read back from the database names the standard
     # column (extra_data) instead, which would leave "extra" unrenamed and the ids dropped from the records.
     raw = task.model_copy(update={"extra_column": "extra"})
-    rows = standardize_grpo_column_names(question_rows(train_ds, test_ds, set(question_ids), "extension questions", key=key), raw)
+    picked = question_rows(questions_ds, set(question_ids), "extension questions", key=key, stage=stage.value)
+    rows = standardize_grpo_column_names(picked, raw)
     return change_to_json_format(rows, columns_for_split(task, pick_columns_to_sample(task, rows), rows), task)
 
 
@@ -373,13 +367,13 @@ async def run_embedding_scan_job(
 
 
 async def clean_stage_file(
-    raw_path: str, train_ids: set[str], pool_ids: set[str], out_path: str, deadline: float | None = None
+    raw_path: str, known_ids: set[str], pool_ids: set[str], out_path: str, deadline: float | None = None
 ) -> clean.CleanReport:
-    """Clean a stage file against its train and pool ids, streamed and off the event loop (prep_worker.clean_file); no
+    """Clean a stage file against its known and pool ids, streamed and off the event loop (prep_worker.clean_file); no
     row is graded. Raises clean.AnswersFormatError when the file is not an answers file or over clean.MAX_ANSWERS_ROWS,
     clean.AnswersTooSlow past deadline (time.monotonic()): the caller rejects it. Other errors leave the file uncleaned
     (retried)."""
-    _, reports = await asyncio.to_thread(prep_worker.clean_file, raw_path, train_ids, pool_ids, out_path, deadline=deadline)
+    _, reports = await asyncio.to_thread(prep_worker.clean_file, raw_path, known_ids, pool_ids, out_path, deadline=deadline)
     return reports.clean
 
 
@@ -596,7 +590,7 @@ async def _clean_one(run: _Run, row: dict) -> None:
         out_path = os.path.join(scratch, "cleaned.json")
         try:
             report = await clean_stage_file(
-                raw_path, source.train_ids, run.pool_ids(stage), out_path, deadline=_budget_deadline()
+                raw_path, source.known_ids, run.pool_ids(stage), out_path, deadline=_budget_deadline()
             )
         except clean.AnswersTooSlow as e:
             await _reject_file(run, row, f"cleaning took over {SIDE_ANSWERS_FILE_BUDGET_SECONDS:g} s ({e})")

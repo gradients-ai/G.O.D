@@ -34,7 +34,7 @@ async def get_cascade_questions(
     request: Request,
     stage: Stage = Query(..., description="The cascade stage: if, maths or code"),
 ) -> Response:
-    """The stage's public question set (its train file's questions; never the pool, gate splits or test files)."""
+    """The stage's public question set (every question of its one questions file; never which ones a week drew)."""
     try:
         questions = await public_questions.question_set_file(stage)
     except StageDatasetNotConfigured:
@@ -72,10 +72,10 @@ async def get_cascade_stage_file(
     request: Request,
     tournament_id: str = Query(..., description="The completed Cascade tournament id"),
     stage: Stage = Query(..., description="The cascade stage: if, maths or code"),
-    file: str = Query(..., pattern="^(manifest|train|test|pool_audit)$", description="manifest, train, test or pool_audit"),
+    file: str = Query(..., pattern="^(manifest|questions|pool_audit)$", description="manifest, questions or pool_audit"),
     config: Config = Depends(get_config),
 ) -> Response:
-    """One file of the stage's question set, whole (public_questions.stage_file: the manifest, the train and test file,
+    """One file of the stage's question set, whole (public_questions.stage_file: the manifest, the questions file,
     and for code its pool audit), once the tournament is completed (signed off), never before: with the pool seeds anyone can then
     recompute the draw (ops/tools/side_tournament/recompute_pool_draw.py). Served only for the set the tournament drew
     from (its source_ref), which must be the one pinned now. Miners' answers are never served. 404 before completion, for

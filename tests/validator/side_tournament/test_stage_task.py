@@ -33,17 +33,15 @@ from validator.tournament.gpu_requirements import GpuRequirement
 SHA = "a" * 64
 
 
-def _files(stage: str, one_file: bool = False) -> stage_data.StageFiles:
+def _files(stage: str) -> stage_data.StageFiles:
     dataset = stages.StageDataset(
         stage=stages.as_stage(stage),
         version="v1",
         prefix=f"side/datasets/{stage}/v1/",
         manifest_sha256=SHA,
-        train_file="questions.jsonl" if one_file else "train.jsonl",
-        test_file="questions.jsonl" if one_file else "test.jsonl",
+        questions_file=stages.spec(stage).dataset_questions_file,
     )
-    test_url = "https://s3/train?sig=x" if one_file else "https://s3/test?sig=x"
-    return stage_data.StageFiles(dataset, "https://s3/train?sig=x", SHA, test_url, SHA)
+    return stage_data.StageFiles(dataset, f"https://s3/{stage}?sig=x", SHA)
 
 
 @pytest.fixture
@@ -56,7 +54,7 @@ def seams(monkeypatch):
     affine = AsyncMock(side_effect=AssertionError("no live Affine build"))
     monkeypatch.setattr(stage_task, "add_task", add)
     monkeypatch.setattr(scheduler, "create_affine_grpo_task", affine)
-    files = {"if": _files("if"), "maths": _files("maths"), "code": _files("code", one_file=True)}
+    files = {"if": _files("if"), "maths": _files("maths"), "code": _files("code")}
 
     async def stage_files(stage):
         return files[stages.as_stage(stage).value]
@@ -76,7 +74,7 @@ async def test_maths_is_a_task_on_the_frozen_build_copy_with_its_rollouts_sft_an
     assert task.field_rollouts == "rollouts" and task.field_sft == "sft"
     assert task.system_prompt == synth_cst.AFFINE_GRPO_SYSTEM_PROMPT
     assert task.ds == "side-maths:v1"
-    assert task.training_data == seams.files["maths"].train_url and task.test_data == seams.files["maths"].test_url
+    assert task.training_data == task.test_data == seams.files["maths"].url  # one file: prep cuts both from it
     assert task.hours_to_complete == 2.0
     assert [r.reward_func for r in task.reward_functions] == [math_answer_reward_function().reward_func]
     assert is_absolutely_scored_grpo(task)
@@ -96,7 +94,7 @@ async def test_if_and_code_tasks_are_grpo_tasks_on_the_affine_model_with_the_sta
     assert task.training_start_point == TrainingStartPoint.OWN_PREVIOUS_ROUND
     assert task.field_rollouts is None and task.field_sft is None
     assert task.ds == f"side-{stage}:v1"
-    assert task.training_data == seams.files[stage].train_url and task.test_data == seams.files[stage].test_url
+    assert task.training_data == task.test_data == seams.files[stage].url
     assert task.hours_to_complete == 2.0
     assert len(task.reward_functions) == 1 and uses(task.reward_functions)
     other = uses_code_tests_reward if stage == "if" else uses_if_constraints_reward

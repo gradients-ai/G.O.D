@@ -156,12 +156,12 @@ Source: [`check_answers.py`](../ops/tools/side_tournament/check_answers.py).
 
 ## The question sets
 
-Each stage has its own question set, built from public data and frozen. The sets are the same every week. If a set is ever refreshed, it gets a new version and this guide says so.
+Each stage has its own question set, built from public data and frozen: one file per stage (IF and maths `pool.jsonl`, code `questions.jsonl`), with no train/test split. Every question in it can be drawn into a week's pool, and every question not drawn that week is trainable. The sets are the same every week. If a set is ever refreshed, it gets a new version and this guide says so.
 
 | Stage | Question set | Question id |
 | --- | --- | --- |
 | IF | 58,091 questions: public prompts (from `allenai/IF_multi_constraints_upto5` and `databricks/databricks-dolly-15k`) with one to three checkable constraints each. Decontaminated against IFEval and IFBench. | `extra.id` |
-| Maths | A frozen copy of Affine's maths data: build 8 of the Affine GRPO data, 8,627 train questions with their rollouts and SFT traces and 5,920 test questions. Stored by us, because Affine's public copy may change or go. | `extra.task_id` |
+| Maths | A frozen copy of Affine's maths data: build 8 of the Affine GRPO data, its 8,627 train questions (with their rollouts and SFT traces) and 5,920 test questions in one file. Stored by us, because Affine's public copy may change or go. | `extra.task_id` |
 | Code | 9,369 stdin/stdout problems from public sources, each with a verified Python reference solution. Near-duplicates are grouped, and problems matching LiveCodeBench are removed. | `extra.task_id` |
 
 ### Where to find the questions
@@ -174,15 +174,15 @@ Download each stage's full question set from the validator (endpoint being built
 GET /cascade/questions?stage=if|maths|code
 ```
 
-It returns a JSON list of rows. Every row carries its question id, the same id your answers rows must use (`extra.id` for IF, `extra.task_id` for maths and code), and the prompt; a maths row also carries the gold answer when the train file has it. It is always available: the sets do not change from week to week.
+It returns a JSON list of rows. Every row carries its question id, the same id your answers rows must use (`extra.id` for IF, `extra.task_id` for maths and code), and the prompt; a maths row also carries the gold answer. It is always available: the sets do not change from week to week.
 
 | Round | Stage | Download | Id field | Rows | Drawn from it each week |
 | --- | --- | --- | --- | --- | --- |
 | Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 2,800: 500 round 1 test questions, 1,500 reserve, 300 for round 2's IF term, 500 for the final's IF term |
-| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 8,627 train, plus 5,920 test | a pool of 2,500: 500 round 2 test questions, 1,500 reserve, 500 for the final's maths term |
+| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 14,547 | a pool of 2,500: 500 round 2 test questions, 1,500 reserve, 500 for the final's maths term |
 | Final | Code | `GET /cascade/questions?stage=code` | `extra.task_id` | 9,369 | a pool of 1,000: 500 final questions, 500 reserve |
 
-- Each week's pool and held-out term questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file.
+- Each week's pool and held-out term questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file. Everything else in the set is in it.
 - An answers row whose id is in the week's pool is dropped. Answer as many questions as you like; you cannot know which ones will be drawn.
 - The ids in your answers files must be ids from these sets. A row with any other id is dropped.
 
@@ -213,7 +213,7 @@ Rows are dropped only for these reasons:
 | --- | --- |
 | Bad row | A row that is not an object with string `id` and `completion`, or whose `score` is there but not a number, is dropped. |
 | Pool id | A row whose id is in the stage's pool is dropped. |
-| Unknown id | A row whose id is not in the stage's train file is dropped. |
+| Unknown id | A row whose id is not in the stage's question set is dropped. |
 | Encoded blob | A completion that holds a long run of base64 or hex characters, whole or cut into pieces, is dropped. |
 | Smuggling scan | A completion that carries pool questions or their answers is dropped. |
 
@@ -416,7 +416,7 @@ Source: [`trainer/constants.py`](../trainer/constants.py), [`trainer/runtime.py`
 | Maths | [`math_answer.py`](../validator/tasks/rewards/math_answer.py): answer check with `math-verify` | the rollouts and SFT traces of the Affine data | Affine's maths system prompt |
 | Code | [`code_tests.py`](../validator/tasks/rewards/code_tests.py): the problem's stdin/stdout tests | none | none: the instructions are in the prompt |
 
-- The train file is the stage's question set without the stage's pool.
+- The train file is the stage's whole question set without that week's pool (every question not drawn, from the one file). On maths, a question from Affine's test data has no rollouts or SFT traces: those columns are empty on its row.
 - The reward function's source is in `--dataset-type`, as on every GRPO task. The code reward runs the model's programs on the problem's tests inside your job.
 - The maths reward needs `math-verify==0.9.0` in your image.
 
@@ -548,7 +548,7 @@ Source: [`review.py`](../validator/side_tournament/review.py), [`copy_check.py`]
 
 The validator compares text against the crown benchmarks' items (IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro, Terminal-Bench 2, IFBench) by word n-grams: a text matches when it shares a run of 14 or more words with an item. The repository holds only hashes of the n-grams, never the benchmark text. Prompt boilerplate that many items share is ignored.
 
-- **Our pools.** The IF and maths question sets are checked against IFEval, AIME, BeyondAIME, MMLU-Pro and IFBench. A question that overlaps one is never drawn into a pool (it stays in the public train file).
+- **Our pools.** The IF and maths question sets are checked against IFEval, AIME, BeyondAIME, MMLU-Pro and IFBench. A question that overlaps one is never drawn into a pool (it stays in the public question set, and is trainable).
 - **Your answers rows.** A row that matches a crown benchmark is dropped, like any other dropped row. You can see the count in `rows_dropped_scan`.
 - **Your repository.** At the reveal, every text file outside `answers/` at your commit is checked the same way (parquet text columns too). A file with NUL bytes is read as text too. Small images and fonts are skipped only when the whole file is the image or font (a PNG is read to its end marker, with nothing after it). Archives, compressed or encrypted-looking data under any name, pickles, weights, other binary files and files over 256 MB cannot be checked: any of them holds you like a heavy match.
 - **Heavy matches hold you.** 10 or more matching answers rows over your files, or any matching repository file, holds you like a review hold: an operator agrees (you are out) or skips (you play). The numbers are defaults and may change.
@@ -579,8 +579,8 @@ The public subnet API serves the question sets and each week's results. Both are
 GET /cascade/questions?stage=if|maths|code
 ```
 
-- Returns the stage's training questions: every row of its train file. There is no tournament id: the set is the same every week.
-- Never returned: the held-out questions (the IF and maths test files), the week's pool, its held-out splits and the code pool audit. A train row whose id is also a held-out id is left out.
+- Returns the stage's questions: every question of its one file. There is no tournament id: the set is the same every week.
+- Never returned: which questions a week drew (its pool and held-out splits, until its seeds are published) and the code pool audit.
 - One JSON object: `stage`, `version` (the frozen set's version), `id_field`, `questions` and `n_questions`.
 - Each question is `{"id", "prompt", "extra"}`. `id` is the id your answers rows use. `extra` is the row's grading data: IF the constraints, maths the gold answer, code its source, url and sample tests only.
 - Maths rows carry no rollouts or SFT traces. Those are in the round task's train file.
@@ -604,15 +604,15 @@ GET /cascade/pool-seeds?tournament_id=<id>
 Anyone can recompute each week's draw once the tournament is completed. Everything the draw uses is public except the seed, which is kept secret until then.
 
 - Returns `404` until the tournament is completed. After that it returns `tournament_id` and `stages`, one entry per stage: `stage`, `seed`, `build_id`, `source_ref` (the frozen question set the pool was drawn from), `candidates_sha256`, `pool_excluded_sha256` and `split_sizes`.
-- `candidates_sha256` is the sha256 of the ids the draw chose from (every question of the stage's set, its train and test files), sorted, one per line.
+- `candidates_sha256` is the sha256 of the ids the draw chose from (every question of the stage's one file), sorted, one per line.
 - `pool_excluded_sha256` is the sha256 of the ids the draw left out (the code audit's exclusions and the questions overlapping a benchmark), sorted, one per line.
 - `pool.draw_stage_pool(candidates, seed, stage, exclude)` gives the same pool again.
 
 ```text
-GET /cascade/stage-files?tournament_id=<id>&stage=<if|maths|code>&file=<manifest|train|test|pool_audit>
+GET /cascade/stage-files?tournament_id=<id>&stage=<if|maths|code>&file=<manifest|questions|pool_audit>
 ```
 
-- Returns one file of a stage's question set, whole: its manifest, its train file, its test file (the held-out questions), and for code its pool audit (the questions the draw leaves out as cheatable). Returns `404` until the tournament is completed, for a stage the tournament drew no pool from, for a file the stage does not have (only code has a pool audit), and when the tournament drew from a version of the set other than the one pinned now. It never serves miners' answers, raw or cleaned.
+- Returns one file of a stage's question set, whole: its manifest (`manifest`), its one questions file (`questions`: `pool.jsonl` for IF and maths, `questions.jsonl` for code), and for code its pool audit (`pool_audit`) (the questions the draw leaves out as cheatable). Returns `404` until the tournament is completed, for a stage the tournament drew no pool from, for a file the stage does not have (only code has a pool audit), and when the tournament drew from a version of the set other than the one pinned now. It never serves miners' answers, raw or cleaned.
 - [`recompute_pool_draw.py`](../ops/tools/side_tournament/recompute_pool_draw.py) downloads each stage's files from this endpoint. It checks each file against the hash pinned in [`stages.py`](../validator/side_tournament/stages.py) and the manifest, then redraws each stage. It checks the candidate hash, the exclusion hash and the split sizes, and prints a sha256 for each split. It needs no key. `--api-url` sets the subnet API (default `https://api.sn56.io`); `--base-url <url>` reads the same files from a public bucket URL instead:
 
 ```bash

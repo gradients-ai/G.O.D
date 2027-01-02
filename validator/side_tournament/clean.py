@@ -129,10 +129,10 @@ def valid_score(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) -> tuple[list[dict], CleanReport]:
+def clean_answers(answers: list, known_ids: set[str], pool_ids: set[str]) -> tuple[list[dict], CleanReport]:
     """Keeps every row, several per id allowed; drops rows with bad schema (a "score" that is not a number included),
-    unknown ids, pool ids and blobs. A kept row is {"id", "completion"} plus the miner's "score" unchanged when it gave
-    one (stages.ANSWER_ROW_SCORE_KEY); nothing is graded."""
+    unknown ids (not in the stage's questions file, known_ids), pool ids (drawn this week) and blobs. A kept row is
+    {"id", "completion"} plus the miner's "score" unchanged when it gave one (stages.ANSWER_ROW_SCORE_KEY); nothing is graded."""
     report = CleanReport(rows_submitted=len(answers))
     cleaned: list[dict] = []
     for row in answers:
@@ -147,7 +147,7 @@ def clean_answers(answers: list, valid_train_ids: set[str], pool_ids: set[str]) 
         if question_id in pool_ids:
             report.dropped_pool += 1
             continue
-        if question_id not in valid_train_ids:
+        if question_id not in known_ids:
             report.dropped_unknown_id += 1
             continue
         completion = strip_hidden_chars(row["completion"])

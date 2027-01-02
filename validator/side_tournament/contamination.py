@@ -12,9 +12,9 @@ when it holds MIN_NGRAMS distinct indexed n-grams.
 Three uses:
   question sets  check_question_set, when a stage's question set is loaded for the pool draw (driver.
                  load_stage_manifest_source): IF and maths questions overlapping IFEval, maths, BeyondAIME, MMLU-Pro or
-                 IFBench (POOL_BENCHMARKS) are never drawn into a pool (they stay in the public train file). Benchmark n-grams in
-                 more than COMMON_MAX_DOCS of the set's questions are our own template phrases, ignored here and by the
-                 answers scan of that stage.
+                 IFBench (POOL_BENCHMARKS) are never drawn into a pool (they stay in the public questions file,
+                 trainable). Benchmark n-grams in more than COMMON_MAX_DOCS of the set's questions are our own template
+                 phrases, ignored here and by the answers scan of that stage.
   answers rows   scan_rows, in the driver's scan step: a row matching any benchmark is dropped (counted in
                  rows_dropped_scan, scan.MinerScanReport.dropped_benchmark); the per-benchmark counts are stored in
                  side_submission_answers.benchmark_scan.

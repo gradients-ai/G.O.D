@@ -1,23 +1,21 @@
 """The public question set of a Cascade stage, served by GET /v1/cascade/questions?stage=if|maths|code, and the stage's
 whole file set once a tournament is completed (stage_file, GET /v1/cascade/stage-files).
 
-The question set is the stage's train file: every row of it, whatever week it is (the weekly pool is drawn after the entry
-deadline, so no row is known to be in it when it is served). Not in it: the IF and maths test files (the held-out
-questions: a train row whose id is also in the test file is left out too, so no held-out id can appear), the pool, its gate
-splits, the code pool audit, and the maths rollouts and SFT traces (the round task's train file carries them). Those files
-(the stage's manifest, train and test file, and the code pool audit) are served whole by stage_file only for a completed
-tournament, so anyone can recompute its draw (ops/tools/side_tournament/recompute_pool_draw.py). Miners' answers files
-(raw or cleaned) are never served: stage_file reads only the stage set's own keys. A code row
-keeps only its sample tests: the rest of its tests grade the final. Code has one questions file (train and test are the
-same file), so its whole file is its training set.
+The question set is the stage's one questions file (IF and maths pool.jsonl, code questions.jsonl): every row of it,
+whatever week it is (the weekly pool is drawn from it after the entry deadline, with a secret seed, so no row is known to
+be in it when it is served). Not in it: the week's pool, the code pool audit, and the maths rollouts and SFT traces (the
+round task's train file carries them). The stage's files (its manifest, questions file and the code pool audit) are
+served whole by stage_file only for a completed tournament, so anyone can recompute its draw
+(ops/tools/side_tournament/recompute_pool_draw.py). Miners' answers files (raw or cleaned) are never served: stage_file
+reads only the stage set's own keys. A code row keeps only its sample tests: the rest of its tests grade the final.
 
 A row is {"id", "prompt", "extra"}: id is the stage's question id (stages.question_id_key: extra.id for IF, extra.task_id
 for maths and code), the id an answers row must use; extra is the row's extra JSON (IF: the constraints; maths: the gold
 answer; code: source, url and the sample tests).
 
 The set is frozen (stages.stage_dataset pins it by its manifest's sha256), so the projected file is built once per stage and
-version: the train file (and, for IF and maths, the test file) is downloaded, checked against its pinned sha256 and
-projected line by line into a cache file (memory stays flat; the maths train file is over 1 GB). Later requests serve that
+version: the questions file is downloaded, checked against its pinned sha256 and projected line by line into a cache file
+(memory stays flat; the maths file is over 1 GB). Later requests serve that
 file."""
 
 import asyncio
@@ -25,7 +23,6 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Collection
 from dataclasses import dataclass
 
 from core.logging import get_logger
@@ -58,7 +55,7 @@ def cache_dir() -> str:
 
 
 def public_row(stage: stages.Stage, row: dict) -> dict | None:
-    """The public form of a train file row; None for a row with no question id."""
+    """The public form of a questions file row; None for a row with no question id."""
     extra = extra_dict(row.get("extra"))
     qid = extra.get(stages.question_id_key(stage))
     if qid is None:
@@ -92,43 +89,30 @@ def _json_lines(path: str):
                 yield json.loads(line)
 
 
-def heldout_ids(stage: stages.Stage, test_path: str, expected_sha256: str) -> set[str]:
-    """The question ids of a stage's test file (the held-out questions), after checking it against its pinned sha256."""
-    actual = _sha256(test_path)
-    if actual != expected_sha256:
-        raise DataFetchError(f"The {stage.value} stage test file has sha256 {actual}, pinned {expected_sha256}")
-    key = stages.question_id_key(stage)
-    ids = set()
-    for row in _json_lines(test_path):
-        qid = extra_dict(row.get("extra")).get(key) if isinstance(row, dict) else None
-        if qid is not None:
-            ids.add(str(qid))
-    return ids
-
-
 def project_file(
     stage: stages.Stage,
     version: str,
-    train_path: str,
+    questions_path: str,
     expected_sha256: str,
     out_path: str,
-    excluded_ids: Collection[str] = frozenset(),
 ) -> int:
-    """Check train_path against its pinned sha256 and write its public rows to out_path (through a temp file, so a half
-    written file is never served), leaving out every row whose id is in excluded_ids (the held-out ids). Returns the
-    number of questions. Raises DataFetchError on a hash mismatch."""
-    actual = _sha256(train_path)
+    """Check questions_path against its pinned sha256 and write its public rows to out_path (through a temp file, so a
+    half written file is never served), the first row of each id. Returns the number of questions. Raises DataFetchError
+    on a hash mismatch."""
+    actual = _sha256(questions_path)
     if actual != expected_sha256:
-        raise DataFetchError(f"The {stage.value} stage train file has sha256 {actual}, pinned {expected_sha256}")
+        raise DataFetchError(f"The {stage.value} stage questions file has sha256 {actual}, pinned {expected_sha256}")
     tmp = f"{out_path}.{os.getpid()}.tmp"
     n = 0
+    seen: set[str] = set()
     with open(tmp, "w", encoding="utf-8") as out:
         head = {"stage": stage.value, "version": version, "id_field": f"extra.{stages.question_id_key(stage)}"}
         out.write(json.dumps(head, ensure_ascii=False)[:-1] + ', "questions": [')
-        for row in _json_lines(train_path):
+        for row in _json_lines(questions_path):
             public = public_row(stage, row) if isinstance(row, dict) else None
-            if public is None or public["id"] in excluded_ids:
+            if public is None or public["id"] in seen:
                 continue
+            seen.add(public["id"])
             out.write(("\n" if n == 0 else ",\n") + json.dumps(public, ensure_ascii=False))
             n += 1
         out.write(f'\n], "n_questions": {n}}}\n')
@@ -161,19 +145,14 @@ async def question_set_file(stage: stages.Stage | str) -> QuestionSetFile:
         if key in _files and os.path.exists(_files[key].path):
             return _files[key]
         files = await stage_data.stage_files(stage)  # reads and checks the pinned manifest
-        tag = f"{stage.value}-{dataset.version}-{files.train_sha256[:16]}-p{PROJECTION_VERSION}"
+        tag = f"{stage.value}-{dataset.version}-{files.sha256[:16]}-p{PROJECTION_VERSION}"
         directory = cache_dir()
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, f"{tag}.json")
         if not os.path.exists(path):
             with tempfile.TemporaryDirectory(dir=directory) as scratch:
-                train_path = await _download(stage, dataset, dataset.train_file, scratch)
-                excluded: set[str] = set()
-                if dataset.test_file != dataset.train_file:
-                    test_path = await _download(stage, dataset, dataset.test_file, scratch)
-                    excluded = await asyncio.to_thread(heldout_ids, stage, test_path, files.test_sha256)
-                    os.remove(test_path)
-                n = await asyncio.to_thread(project_file, stage, dataset.version, train_path, files.train_sha256, path, excluded)
+                questions_path = await _download(stage, dataset, dataset.questions_file, scratch)
+                n = await asyncio.to_thread(project_file, stage, dataset.version, questions_path, files.sha256, path)
             logger.info(f"Cascade public questions: {stage.value} {dataset.version}, {n} questions")
         _files[key] = QuestionSetFile(stage=stage, version=dataset.version, path=path, etag=f'"{tag}"')
         return _files[key]
@@ -181,7 +160,7 @@ async def question_set_file(stage: stages.Stage | str) -> QuestionSetFile:
 
 # --- The stage's whole file set, for a completed tournament (GET /v1/cascade/stage-files) -------------------------------
 
-STAGE_FILE_KINDS = ("manifest", "train", "test", "pool_audit")
+STAGE_FILE_KINDS = ("manifest", "questions", "pool_audit")
 
 
 class StageFileMissing(LookupError):
@@ -200,7 +179,7 @@ def _checked_sha256(path: str, expected: str, what: str) -> None:
 
 async def stage_file(stage: stages.Stage | str, kind: str) -> QuestionSetFile:
     """One file of the stage's pinned set on disk, whole, checked against its pin (the manifest against stages.py, the
-    train and test file against the manifest, the pool audit against its own pin), downloaded once per version. Only
+    questions file against the manifest, the pool audit against its own pin), downloaded once per version. Only
     the set's own keys (stages.StageDataset) are read. Raises StageFileMissing for a kind the stage has not,
     stages.StageDatasetNotConfigured without a pinned set, DataFetchError when a file cannot be read or is not the
     pinned one."""
@@ -224,8 +203,7 @@ async def stage_file(stage: stages.Stage | str, kind: str) -> QuestionSetFile:
             name, sha256 = dataset.pool_audit_file, dataset.pool_audit_sha256
         else:
             files = await stage_data.stage_files(stage)  # reads and checks the pinned manifest
-            name = dataset.train_file if kind == "train" else dataset.test_file
-            sha256 = files.train_sha256 if kind == "train" else files.test_sha256
+            name, sha256 = dataset.questions_file, files.sha256
         directory = os.path.join(cache_dir(), "stage_files")
         os.makedirs(directory, exist_ok=True)
         tag = f"{stage.value}-{dataset.version}-{kind}-{sha256[:16]}"

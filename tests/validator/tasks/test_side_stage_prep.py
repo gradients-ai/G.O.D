@@ -1,6 +1,6 @@
 """Prep of an IF, maths or code round task of the side tournament cascade (preparation.prepare_text_task, side branch).
 
-The task's files are its stage's frozen set, fetched again at fresh urls and checked against the manifest's sha256; the
+The task's file is its stage's one questions file, fetched again at a fresh url and checked against the manifest's sha256; the
 test set is the stage's round split, the train file has no pool question of that stage, and the eval set is recorded.
 A task not registered on its round yet is held (DataFetchError); a pool of another question set fails prep. Also the
 stage file set itself (stage_data: manifest pinned by sha256) and the per-stage question id key of the sharded eval.
@@ -33,9 +33,8 @@ from validator.tournament import constants as t_cst
 
 
 SHA = "b" * 64
-TRAIN_URL = "https://s3/side/datasets/if/v1/train.jsonl?sig=fresh"
-TEST_URL = "https://s3/side/datasets/if/v1/test.jsonl?sig=fresh"
-ROUND_IDS = ["if-3", "if-7", "if-104"]  # r1: two from train, one from test
+POOL_URL = "https://s3/side/datasets/if/v1/pool.jsonl?sig=fresh"
+ROUND_IDS = ["if-3", "if-7", "if-104"]  # r1: two former train rows, one former test row
 SPARE_IDS = ["if-5", "if-101"]
 
 
@@ -55,16 +54,15 @@ def _pool(stage: str, round_ids: list[str], spare_ids: list[str], split: str, so
     return rows
 
 
-def _files(stage: str, one_file: bool) -> stage_data.StageFiles:
+def _files(stage: str) -> stage_data.StageFiles:
     dataset = stages.StageDataset(
         stage=stages.as_stage(stage),
         version="v1",
         prefix=f"side/datasets/{stage}/v1/",
         manifest_sha256=SHA,
-        train_file="questions.jsonl" if one_file else "train.jsonl",
-        test_file="questions.jsonl" if one_file else "test.jsonl",
+        questions_file=stages.spec(stage).dataset_questions_file,
     )
-    return stage_data.StageFiles(dataset, TRAIN_URL, "1" * 64, TRAIN_URL if one_file else TEST_URL, "2" * 64)
+    return stage_data.StageFiles(dataset, POOL_URL, "1" * 64)
 
 
 def _task(stage: str) -> GrpoRawTask:
@@ -91,10 +89,11 @@ def _task(stage: str) -> GrpoRawTask:
 @pytest.fixture
 def seams(monkeypatch):
     state = SimpleNamespace(
-        files={"if": _files("if", one_file=False), "code": _files("code", one_file=True)},
+        files={"if": _files("if"), "code": _files("code")},
         data={
-            "if": {TRAIN_URL: [_if_row(i) for i in range(100)], TEST_URL: [_if_row(i) for i in range(100, 110)]},
-            "code": {TRAIN_URL: [_code_row(i) for i in range(60)]},
+            # the IF pool file: the former test rows (100-109) first, then the former train rows
+            "if": {POOL_URL: [_if_row(i) for i in [*range(100, 110), *range(100)]]},
+            "code": {POOL_URL: [_code_row(i) for i in range(60)]},
         },
         stage="if",
         side_round=None,
@@ -134,19 +133,20 @@ def _ids(rows: list[dict], key: str) -> list[str]:
     return [json.loads(row[cst.STANDARD_GRPO_EXTRA_COLUMN])[key] for row in rows]
 
 
-async def test_an_if_task_tests_on_its_round_split_and_trains_without_any_pool_question(seams):
+async def test_an_if_task_tests_on_its_round_split_and_trains_on_every_other_question(seams):
     seams.side_round = (1, _pool("if", ROUND_IDS, SPARE_IDS, "r1", "side-if:v1"))
     task = _task("if")
     await preparation.prepare_text_task(task, keypair=None, psql_db="db")
 
-    # the stage files at fresh urls, each checked against the manifest's hash
-    assert seams.downloads == [(TRAIN_URL, "1" * 64), (TEST_URL, "2" * 64)]
+    # the stage's one file at a fresh url, checked against the manifest's hash, downloaded once
+    assert seams.downloads == [(POOL_URL, "1" * 64)]
     test_ids = _ids(seams.uploads["test_data.json"], "id")
     assert sorted(test_ids) == sorted(ROUND_IDS)
-    assert test_ids == ["if-104", "if-3", "if-7"]  # test file rows first, then train rows, in file order
+    assert test_ids == ["if-104", "if-3", "if-7"]  # in file order
     train_ids = set(_ids(seams.uploads["train_data.json"], "id"))
     assert not train_ids & set(ROUND_IDS + SPARE_IDS)
-    assert len(train_ids) == 100 - 3  # if-3, if-7, if-5 of train are in the pool (if-101, if-104 are test rows)
+    assert len(train_ids) == 110 - 5  # the whole file minus the drawn ids, the former test rows included
+    assert {"if-100", "if-109"} <= train_ids
     [(task_id, recorded_ids, set_hash)] = seams.recorded
     assert task_id == str(task.task_id) and recorded_ids == test_ids and len(set_hash) == 64
     assert "rollouts" not in seams.uploads["train_data.json"][0]
@@ -158,7 +158,7 @@ async def test_a_code_task_splits_its_one_questions_file(seams):
     seams.side_round = (4, _pool("code", round_ids, ["c-9"], "final", "side-code:v1"))
     await preparation.prepare_text_task(_task("code"), keypair=None, psql_db="db")
 
-    assert seams.downloads == [(TRAIN_URL, "1" * 64)]  # one file, downloaded once
+    assert seams.downloads == [(POOL_URL, "1" * 64)]  # one file, downloaded once
     assert _ids(seams.uploads["test_data.json"], "task_id") == round_ids
     train_ids = set(_ids(seams.uploads["train_data.json"], "task_id"))
     assert not train_ids & {*round_ids, "c-9"} and len(train_ids) == 56
@@ -179,9 +179,9 @@ async def test_a_pool_of_another_question_set_fails_prep(seams):
     assert seams.downloads == [] and seams.recorded == []
 
 
-async def test_a_question_of_the_split_in_neither_file_fails_prep(seams):
+async def test_a_question_of_the_split_not_in_the_file_fails_prep(seams):
     seams.side_round = (1, _pool("if", [*ROUND_IDS, "if-999"], SPARE_IDS, "r1", "side-if:v1"))
-    with pytest.raises(SideRoundTestSetError, match="neither"):
+    with pytest.raises(SideRoundTestSetError, match="not in the questions file"):
         await preparation.prepare_text_task(_task("if"), keypair=None, psql_db="db")
     assert seams.recorded == []
 
@@ -211,7 +211,7 @@ def _manifest(files: dict[str, str]) -> bytes:
 
 @pytest.fixture
 def if_set(monkeypatch):
-    manifest = _manifest({"train.jsonl": "1" * 64, "test.jsonl": "2" * 64})
+    manifest = _manifest({"pool.jsonl": "1" * 64})
     bucket = FakeBucket({"side/datasets/if/v7/manifest.json": manifest})
     monkeypatch.setattr(stage_data, "async_minio_client", bucket)
     monkeypatch.setenv("SIDE_DATASET_VERSION_IF", "v7")
@@ -220,11 +220,19 @@ def if_set(monkeypatch):
     return bucket
 
 
-async def test_stage_files_are_presigned_with_the_manifests_hashes(if_set):
+async def test_the_stage_file_is_presigned_with_the_manifests_hash(if_set):
     files = await stage_data.stage_files("if")
     assert files.source_ref == "side-if:v7"
-    assert (files.train_sha256, files.test_sha256) == ("1" * 64, "2" * 64)
-    assert if_set.presigned == ["side/datasets/if/v7/train.jsonl", "side/datasets/if/v7/test.jsonl"]
+    assert files.sha256 == "1" * 64
+    assert if_set.presigned == ["side/datasets/if/v7/pool.jsonl"]
+
+
+async def test_a_manifest_without_the_pool_file_is_refused(if_set, monkeypatch):
+    manifest = _manifest({"train.jsonl": "1" * 64, "test.jsonl": "2" * 64})  # an old two-file set
+    if_set.objects["side/datasets/if/v7/manifest.json"] = manifest
+    monkeypatch.setenv("SIDE_DATASET_MANIFEST_SHA256_IF", hashlib.sha256(manifest).hexdigest())
+    with pytest.raises(DataFetchError, match="pool.jsonl"):
+        await stage_data.stage_files("if")
 
 
 async def test_a_manifest_of_another_hash_is_refused(if_set, monkeypatch):
@@ -252,8 +260,9 @@ def test_a_stage_without_a_version_is_not_configured(monkeypatch):
     )
     with pytest.raises(stages.StageDatasetNotConfigured):
         stages.stage_dataset("if")
+    monkeypatch.setenv("SIDE_DATASET_MANIFEST_SHA256_MATHS", "e" * 64)
     maths = stages.stage_dataset("maths")  # a frozen copy of an Affine build, like the other stages
-    assert maths.source_ref == "side-maths:2027-01-01" and maths.prefix == "side/datasets/maths/2027-01-01/"
+    assert maths.source_ref == "side-maths:2027-01-02" and maths.prefix == "side/datasets/maths/2027-01-02/"
 
 
 # --- sharded_eval: question ids per stage ------------------------------------------------------------------------------
