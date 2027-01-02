@@ -102,7 +102,7 @@ def seams(monkeypatch):
         uploads={},
     )
 
-    async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None):
+    async def download(name, file_format, max_file_size_bytes=None, expected_sha256=None, all_columns=False):
         state.downloads.append((name, expected_sha256))
         return Dataset.from_list(state.data[state.stage][name])
 
@@ -283,3 +283,41 @@ def test_shard_records_of_an_if_eval_set_find_the_if_ids():
         [records[2], records[0]],
         [records[1]],
     ]
+
+
+def _pool_lines(path, n_plain: int, n_full: int) -> None:
+    """A stage pool file: n_plain test rows without rollouts or SFT columns (about 1 KB each), then n_full train rows."""
+    with open(path, "w", encoding="utf-8") as f:
+        for i in range(n_plain):
+            f.write(json.dumps({"prompt": "p" * 1000, "extra": json.dumps({"task_id": f"t{i}"})}) + "\n")
+        for i in range(n_full):
+            row = {
+                "prompt": "q",
+                "extra": json.dumps({"task_id": f"r{i}"}),
+                "rollouts": [{"completion": "c", "reward": 1.0}],
+                "sft": "answer",
+            }
+            f.write(json.dumps(row) + "\n")
+
+
+async def test_a_pool_file_whose_first_block_has_no_rollouts_loads_every_column(tmp_path, monkeypatch):
+    """12 MB of rows without rollouts/sft first (over the JSON loader's 10 MB block) still loads."""
+    path = tmp_path / "pool.jsonl"
+    _pool_lines(path, 12_000, 3)
+
+    async def fetch(url, save_path):
+        return str(path)
+
+    monkeypatch.setattr(preparation, "fetch_s3_file", fetch)
+    with pytest.raises(Exception):  # noqa: B017 - the plain loader infers the schema from the first block only
+        await preparation.load_dataset_from_s3("s3://pool.jsonl")
+    dataset = await preparation.load_dataset_from_s3("s3://pool.jsonl", all_columns=True)
+    assert len(dataset) == 12_003 and {"prompt", "extra", "rollouts", "sft"} <= set(dataset.column_names)
+    assert dataset[0]["rollouts"] is None and dataset[0]["sft"] is None
+    assert dataset[-1]["rollouts"] == [{"completion": "c", "reward": 1.0}] and dataset[-1]["sft"] == "answer"
+
+
+def test_json_lines_features_is_none_for_a_json_list(tmp_path):
+    path = tmp_path / "list.json"
+    path.write_text('[{"a": 1}]')
+    assert preparation.json_lines_features(str(path)) is None

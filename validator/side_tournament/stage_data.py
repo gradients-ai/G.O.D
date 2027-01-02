@@ -98,11 +98,12 @@ async def stage_files(stage: stages.Stage | str) -> StageFiles:
 
 
 async def load_stage_dataset(files: StageFiles):
-    """The dataset of the stage's questions file, checked against its sha256 (a mismatch is a DataFetchError)."""
+    """The dataset of the stage's questions file, checked against its sha256 (a mismatch is a DataFetchError), every
+    column read as optional (a row without rollouts or SFT columns loads wherever it is in the file)."""
     from core.models.dataset_models import FileFormat
     from validator.tasks.datasets.preparation import download_and_load_dataset
 
-    return await download_and_load_dataset(files.url, FileFormat.S3, expected_sha256=files.sha256)
+    return await download_and_load_dataset(files.url, FileFormat.S3, expected_sha256=files.sha256, all_columns=True)
 
 
 async def pool_audit_exclusions(files: StageFiles) -> frozenset[str]:

@@ -13,8 +13,10 @@ from collections.abc import Mapping
 from math import ceil
 from pathlib import Path
 
+import pyarrow as pa
 from datasets import Dataset
 from datasets import DatasetDict
+from datasets import Features
 from datasets import concatenate_datasets
 from datasets import load_dataset
 from pydantic import BaseModel
@@ -167,11 +169,38 @@ def _file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+def json_lines_features(path: str) -> Features | None:
+    """The features of every column of a JSON lines file, each inferred from the first row where it is not null, so a
+    column that appears only after the loader's first block (datasets reads JSON in 10 MB blocks and infers the schema
+    from the first) is read as optional instead of failing the load. None when the file is not JSON lines (a JSON list)
+    or has no row. Streams the file: memory holds one row and one sample row per column."""
+    samples: dict[str, dict] = {}
+    seen: set[str] = set()
+    with open(path, "rb") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            if line[:1] != b"{":
+                return None
+            row = json.loads(line)
+            seen.update(row)
+            for key, value in row.items():
+                if value is not None and key not in samples:
+                    samples[key] = {key: value}
+    if not seen:
+        return None
+    schema = pa.schema([pa.Table.from_pylist([samples.get(key, {key: None})]).schema.field(key) for key in sorted(seen)])
+    return Features.from_arrow_schema(schema)
+
+
 async def load_dataset_from_s3(
-    dataset_url: str, max_file_size_bytes: int = None, expected_sha256: str | None = None
+    dataset_url: str, max_file_size_bytes: int = None, expected_sha256: str | None = None, all_columns: bool = False
 ) -> Dataset | DatasetDict:
     """Load a dataset from S3 storage. With expected_sha256, a downloaded file of another hash is a DataFetchError (a
-    truncated or swapped download), so prep fetches it again instead of failing the task."""
+    truncated or swapped download), so prep fetches it again instead of failing the task. all_columns: the loader is
+    given the features of every column of the file (json_lines_features), so rows that lack a column (a Cascade pool
+    file's test rows have no rollouts or SFT columns) load however many of them come first."""
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             local_file_path = await fetch_s3_file(dataset_url, save_path=temp_dir)
@@ -184,7 +213,8 @@ async def load_dataset_from_s3(
                 if file_size > max_file_size_bytes:
                     raise ValueError(f"File size {file_size} exceeds max file size {max_file_size_bytes}")
 
-            dataset = load_dataset("json", data_files=local_file_path, split="train")
+            features = await asyncio.to_thread(json_lines_features, local_file_path) if all_columns else None
+            dataset = load_dataset("json", data_files=local_file_path, split="train", features=features)
 
             return dataset
     except Exception as e:
@@ -373,10 +403,13 @@ async def download_and_load_dataset(
     file_format: FileFormat,
     max_file_size_bytes: int = cst.MAX_FILE_SIZE_BYTES,
     expected_sha256: str | None = None,
+    all_columns: bool = False,
 ) -> Dataset:
-    """expected_sha256 (S3 files only) is the hash the downloaded file must have (load_dataset_from_s3)."""
+    """expected_sha256 and all_columns (S3 files only): see load_dataset_from_s3."""
     if file_format == FileFormat.S3:
-        dataset = await load_dataset_from_s3(dataset_name, max_file_size_bytes, expected_sha256=expected_sha256)
+        dataset = await load_dataset_from_s3(
+            dataset_name, max_file_size_bytes, expected_sha256=expected_sha256, all_columns=all_columns
+        )
     else:
         try:
             revision = resolve_code_free_hub_dataset(dataset_name)
