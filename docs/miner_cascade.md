@@ -276,7 +276,7 @@ A gate checks that a new model did not lose an earlier stage's skill.
 | --- | --- | --- | --- |
 | 1 (IF) | the candidate against the round's start model | held-out test (IF) and a MMLU-Pro regression check | the held-out test ranks the entrants; the regression check must not fall by more than its allowance |
 | 2 (maths) | the candidate against the round's start model | held-out test (maths) and a held-out IF regression check (300 held-out IF questions) | the held-out test ranks the entrants; the regression check must not fall by more than its allowance |
-| Final (code) | the challenger against the final's start model | held-out test (code) among the entrants, and IF and AIME regression checks | the held-out test ranks the two finalists; no regression check falls by more than its allowance |
+| Final (code) | the challenger against the final's start model | held-out test (code) among the entrants, and IF and maths regression checks | the held-out test ranks the two finalists; no regression check falls by more than its allowance |
 | Final (code), from week 2, after the checks above pass | the challenger against the boss's stored scores | the crown benchmarks | the crown, see [The final and the boss](#the-final-and-the-boss) |
 
 - A held-out slice is graded with its stage's own reward function, with the same prompts as that stage's round.
@@ -296,7 +296,7 @@ Round 2 keeps two finalists. The final trains both.
 
 **The final round.** Both finalists train on the code stage, 4 hours on 4 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. Both are scored on the code pool's 500 final questions. The better by mean is the challenger and the other the runner-up. The boss does not train.
 
-**The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF regression check and the AIME regression check (see [Gates](#gates)). If it fails, the boss holds.
+**The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF regression check and the maths regression check (see [Gates](#gates)). If it fails, the boss holds.
 
 **The boss.** From week 2 the boss is the current Cascade champion: it plays no round. It is the model the champion won with: its trained model from the week it took the title. Nothing is trained or evaluated again for it: its scores on the crown benchmarks were measured and stored in that week, and they are reused every week it holds.
 
@@ -305,14 +305,14 @@ Round 2 keeps two finalists. The final trains both.
 | Benchmark | Questions |
 | --- | --- |
 | IFEval | 300 |
-| AIME (2025) | 30 |
+| Maths (AIME 2026, HMMT Feb 2026, HMMT Nov 2025) | 93 |
 | BeyondAIME | 100 |
-| LiveCodeBench | 100 |
+| LiveCodeBench | 82 |
 | MMLU-Pro | 500 |
 | Terminal-Bench 2 | 30 tasks |
 | IFBench | 294 |
 
-- Each question is answered several times, and its score is the mean: 16 samples per question on AIME, BeyondAIME and LiveCodeBench, 4 on IFEval, MMLU-Pro and IFBench ([Benchmark settings](#benchmark-settings)), and 5 runs per Terminal-Bench 2 task. The two models are compared question by question on the same questions.
+- Each question is answered several times, and its score is the mean: 8 samples per question on maths and BeyondAIME, 4 on LiveCodeBench, IFEval, MMLU-Pro and IFBench ([Benchmark settings](#benchmark-settings)), and 5 runs per Terminal-Bench 2 task. The two models are compared question by question on the same questions.
 - Each benchmark is one head-to-head, decided as a GRPO task is in the [main tournaments](miner.md): it is a **win** when the challenger is ahead by at least 1 point and a 99% paired bootstrap says the lead is above zero. A non-win is **ahead** when the challenger's score is higher, **level** otherwise, and **beyond** when the boss itself passes that test against the challenger.
 - **The challenger takes the crown** under the main tournaments' crown rule over all 7 crown benchmarks: at most 2 may be non-wins, no non-win may be beyond, and, with 2 non-wins, at least one must be ahead.
 - Every benchmark needs a result for both models, and a missing result never decides the crown, for either side. A benchmark that fails to run (no free node, a rental or grading failure, on the boss's side or the challenger's) is retried with a growing wait; the operators are told, and after a set number of failures it is parked until a person retries it or decides the final. The same holds for the regression checks. A boss with no stored score on a benchmark (its first measurement failed) is measured again on the final it defends.
@@ -336,19 +336,53 @@ The crown benchmarks are generated the same way for every model, with the settin
 
 | Benchmark | Questions | Samples per question | Temperature | Top-p | Top-k | Max new tokens | Thinking |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| AIME (2025) | 30 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
-| BeyondAIME | 100 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
-| LiveCodeBench | 100 | 16 | 1.0 | 0.95 | 20 | 32768 | on |
+| Maths (AIME 2026, HMMT Feb 2026, HMMT Nov 2025) | 93 | 8 | 1.0 | 0.95 | 20 | 65536 | on |
+| BeyondAIME | 100 | 8 | 1.0 | 0.95 | 20 | 65536 | on |
+| LiveCodeBench | 82 | 4 | 0.6 | 0.95 | 20 | 81920 | on |
 | IFEval | 300 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 | MMLU-Pro | 500 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 | IFBench | 294 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 
 - A question's score is the mean over its samples. A sample that repeats itself in a loop scores 0.
+- Maths is one benchmark over every problem of AIME 2026, HMMT February 2026 and HMMT November 2025 (`MathArena/aime_2026`, `MathArena/hmmt_feb_2026`, `MathArena/hmmt_nov_2025`, each at a pinned revision). Maths and BeyondAIME are graded with math-verify on the last `\boxed{}` after the last `</think>`. The final's maths regression check uses the same 93 problems, on the usual evaluation settings.
+- A boss's stored score counts only if it was measured with the settings above. After a change of a benchmark's questions or settings, the boss is measured again on its next defence.
 - There is no time limit. Every sample runs to its end, and a benchmark run is never stopped before it is done. The limits that apply are the benchmarks' own rules: the max new tokens above, the time limit of each LiveCodeBench test program, and on Terminal-Bench 2 the agent's 15 minutes per trial and the served context of 131,072 tokens. A run ends early only when it is dead: its process exited without results, or its node could not be reached for 30 minutes in a row. It is then started again on another node after a wait, a set number of times, then parked for a person.
+- Every benchmark is read at a pinned revision: IFEval `google/IFEval`, MMLU-Pro `TIGER-Lab/MMLU-Pro` (500 questions of its test split), LiveCodeBench `livecodebench/code_generation_lite` (`release_latest`, v6: every stdin problem released after 1 February 2025), BeyondAIME `ByteDance-Seed/BeyondAIME`; the revisions are in [`constants.py`](../ops/tools/benchmarks/constants.py).
 - IFBench is `allenai/IFBench_test` at a pinned revision. Its checks are our port of IFBench's verifiers ([`ifbench_checks.py`](../validator/tasks/rewards/ifbench_checks.py)): prompt-level strict, on the text after the last `</think>`. The 6 prompts that use `words:start_verb` (it needs a part-of-speech tagger) are left out. Two changes from IFBench: an answer with no letter or digit fails every check about words, and a sentence with none fails every check about sentences (so `!!!!` does not pass them vacuously); and an answer over 1,000,000 characters scores 0. The numbers compare two models graded here; they are not the published IFBench scores.
 - Terminal-Bench 2 runs 30 seeded tasks, 5 runs each, on its own rented node per model, with no token: the model must be public. Once a model's runs are back, 8 of its tasks drawn at random are run 3 times again on a second, independently rented node (another machine). If the two nodes' pass rates on them disagree beyond a set tolerance, that model's result is held until a person checks it.
 - The generation runs on a rented node with vLLM and the public script [`cascade_runner.py`](../ops/tools/benchmarks/cascade_runner.py). It checks the hash of every weight file against the hub at the pinned revision before it generates, and it holds no secret: the node gets no token, so it downloads only public models. The finalist's model is made public before its run.
-- The validator grades the raw outputs itself, then re-runs a random slice of questions on its usual evaluation pods. If the two disagree beyond a set tolerance, the result is held until a person checks it.
+- The validator grades the raw outputs itself, then re-runs a random slice of questions on its usual evaluation pods, with the same samples per question and settings as the node. If the two disagree beyond a set tolerance, the result is held until a person checks it.
+
+### Run the crown benchmarks yourself
+
+The crown runner is public, and you can run it on your own model with the settings above. You need a GPU box with a G.O.D checkout, the GRPO evaluator's requirements (`pip install -r ops/docker/requirements/grpo-evaluator.txt`, then `pip install --no-deps -e .`) and, to write the job and grade, the validator's Python environment ([developer guide](developer.md)). The validator uses 4 H100s; the runner starts one vLLM engine per GPU, so fewer GPUs only take longer. Your model must be public, or `HUGGINGFACE_TOKEN` must be set.
+
+1. Write the job. It holds the crown questions, each benchmark's samples and settings, and the hash of every weight file of your model at its current revision:
+
+   ```python
+   import asyncio
+   from ops.tools.benchmarks import constants as bcst
+   from validator.side_tournament import gates, lium, sharded_eval, stages
+
+   repo, start_model = "you/your-model", "<the start model>"  # its tokenizer and chat template render the prompts
+   revision = asyncio.run(sharded_eval.hub_revision(repo))
+   benches = lium.crown_benches(stages.SIDE_FINAL_ROUND_NUMBER, list(bcst.CROWN_SAMPLES_PER_ITEM))
+   job = asyncio.run(lium.build_job("local", gates.model_label(repo, revision), repo, revision, start_model, benches))
+   open("job.json", "w").write(job.model_dump_json())
+   ```
+
+2. Generate: `python -m ops.tools.benchmarks.cascade_runner --job job.json --out out/`. It checks the weights, then writes the raw answers to `out/results.json` and `out/DONE` when it is done.
+3. Grade, in the same Python session as step 1, with a code grader on the local Docker (`SIDE_CODE_GRADER_BACKEND=docker`):
+
+   ```python
+   import json
+   graded = asyncio.run(lium.grade_results("local", job, json.load(open("out/results.json")), benches))
+   print({name: sum(g.scores.values()) / len(g.scores) for name, g in graded.items()})
+   ```
+
+   Until the new GRPO evaluator image is published, grading also needs `SIDE_CODE_GRADER_IMAGE` set to an image built from your G.O.D checkout (`docker build -f ops/docker/grpo-evaluator.dockerfile -t local/grpo-evaluator .`, then `SIDE_CODE_GRADER_IMAGE=local/grpo-evaluator`).
+
+The runner covers every crown benchmark except Terminal-Bench 2, which runs on its own node ([`tb2_box.py`](../ops/tools/benchmarks/tb2_box.py), see the [benchmarks README](../ops/tools/benchmarks/README.md)). At the settings above one model is 6,248 requests.
 
 ## What your code receives
 

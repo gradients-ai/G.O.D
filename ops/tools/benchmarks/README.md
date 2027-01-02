@@ -6,13 +6,14 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 
 | Module | Item | Scorer |
 | --- | --- | --- |
-| `maths.py` | AIME-style problem, 16 samples (`load_items`: AIME 2025; `load_beyond_aime_items`: BeyondAIME, 100 problems at a pinned revision, keyed by row index) | repo's `math_boxed_answer_reward` (math-verify), mean over samples |
+| `maths.py` | AIME-style problem, 16 samples in this harness (`load_maths_items`: the crown's maths pool, AIME 2026 + HMMT Feb 2026 + HMMT Nov 2025, 93 problems at pinned revisions (`constants.MATHS_SOURCES`), keyed `<source>:<row index>`; `load_beyond_aime_items`: BeyondAIME, 100 problems at a pinned revision, keyed by row index) | repo's `math_boxed_answer_reward` (math-verify), mean over samples |
 | `lcb.py` | stdin-style LiveCodeBench problem (`livecodebench/code_generation_lite` jsonl files read at a pinned revision, `constants.LCB_REVISION`; the repo's loader script is never run) | last python block run by the code stage's reward (`validator/tasks/rewards/code_tests.py`): `python -I`, empty environment, time, memory and output limits, no network where `unshare` works |
-| `ifeval.py` | IFEval prompt | the IF stage's checks (`validator/tasks/rewards/if_checks.py`, without its content check) for 24 of IFEval's 25 instruction ids (not `language:response_language`); items with other ids or unusable kwargs are dropped for both models. Not the official scorer; not comparable with published numbers |
+| `ifeval.py` | IFEval prompt (`google/IFEval` at a pinned revision, `constants.IFEVAL_REVISION`) | the IF stage's checks (`validator/tasks/rewards/if_checks.py`, without its content check) for 24 of IFEval's 25 instruction ids (not `language:response_language`); items with other ids or unusable kwargs are dropped for both models. Not the official scorer; not comparable with published numbers |
+| `mmlu_pro.py` | MMLU-Pro question (`TIGER-Lab/MMLU-Pro` test split at a pinned revision, `constants.MMLU_PRO_REVISION`) | `mmlu_pro_reward`: the option letter picked after the last `</think>` against the gold letter, mean over samples |
 | `ifbench.py` | IFBench prompt (`allenai/IFBench_test` at a pinned revision, the crown's 7th benchmark) | `validator/tasks/rewards/ifbench_checks.py`, a stdlib port of IFBench's verifiers, for 57 of its 58 test instruction ids (not `words:start_verb`, which needs a POS tagger); items with other ids or unusable kwargs are dropped for both models (294 of 300 kept). Not the official scorer; not comparable with published numbers |
 | `tb2.py` | Terminal-Bench 2 task, 5 runs | resolved rate over runs, via an injectable `TB2Runner` |
 | `tb2_box.py` | the runner: TB2 on a rented GPU box | `TB2BoxRunner(box, suite_url=...)`, see below |
-| `cascade_runner.py` | the crown runner, public, no secrets: vLLM generation only, for a `CrownJob` file | hash-checks every weight file against the job, writes raw generations to `results.json`; the validator grades (`validator/side_tournament/lium.py`) |
+| `cascade_runner.py` | the crown runner, public, no secrets: vLLM generation only, for a `CrownJob` file (per benchmark its samples per item and decoding, `constants.CROWN_SAMPLES_PER_ITEM` and `CROWN_DECODING`) | hash-checks every weight file against the job, writes raw generations to `results.json`; the validator grades (`validator/side_tournament/lium.py`) |
 
 `gates.aa_noise(...)` simulates two identical models and reports the lower-bound spread and false-fail rate, to size the margins.
 
@@ -22,7 +23,7 @@ Constants (sizes, margins, allowances, dataset ids) are in `constants.py`. The T
 - Needs a rented box with Docker + network: TB2, through `tb2_box.TB2BoxRunner`. LCB programs get network, pid and user namespaces from `unshare` where it works; set `SIDE_CODE_REQUIRE_ISOLATION=1` to refuse to grade unless programs have no network. The side tournament's LCB gate grades through the code grader instead ([code tasks](../../../validator/evaluation/README.md#code-tasks)). They can still read world-readable files.
 
 ## Stubbed or unverified
-- `tb2_box.py` has only run against a fake box; its first real run is the one TB2 task of test run T-CASCADE. Dataset ids and column names (`constants.py`) were not checked against the hub, except BeyondAIME and IFBench (checked 2027-01-01); loaders import `datasets` lazily and are untested.
+- `tb2_box.py` has only run against a fake box; its first real run is the one TB2 task of test run T-CASCADE. Dataset ids, revisions and column names (`constants.py`) were checked against the hub for the maths sources, IFEval and MMLU-Pro (2027-01-02), and BeyondAIME and IFBench (2027-01-01); loaders import `datasets` (4.x) lazily and are untested.
 - LCB uses public tests only and drops functional-signature problems. The crown's 7th benchmark is IFBench (`CROWN_SEVENTH_BENCHMARK`).
 - Loaders return the whole pool; the caller wires them into `BenchmarkConfig.loaders`.
 - A/A noise has only been simulated, not measured on real models.
