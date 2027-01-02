@@ -199,7 +199,7 @@ def min_strong_needed(sizes: dict[str, int]) -> int:
 
 def checkable_quotas(sizes: dict[str, int]) -> dict[str, int]:
     """Checkable questions per split of an IF draw: CHECKABLE_SHARE of each of CHECKABLE_SPLITS (rounded down), 0 for the
-    others (the held-out splits draw from every question left over)."""
+    others (the held-out splits draw from the plain questions left over)."""
     return {name: math.floor(size * CHECKABLE_SHARE + 1e-9) if name in CHECKABLE_SPLITS else 0 for name, size in sizes.items()}
 
 
