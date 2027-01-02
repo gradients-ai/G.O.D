@@ -18,6 +18,12 @@ one of CHECKABLE_PREFIXES. That key is the id of the Tulu-3 SFT mixture row the 
      ai2-adapt-dev/tulu_v3.9_open_math_2_gsm8k_50k carries it (its problem, expected_answer columns; the subset is the
      OpenMathInstruct-2 rows the mixture took, so OpenMathInstruct-2 itself, 14M rows, is not streamed), by the problem's
      base_id. Both present and not equal as numbers: not checkable. No reference found: counted, still checkable.
+  4. Gold filters (GOLD_FILTER_REASONS, each counted per source): the question (the base prompt) must ask for exactly
+     one number from its own text, else stem_reason names why (multi_part, figure, multiple_choice, asks_non_number,
+     several_answers, plus_minus); and the source's worked solution must reach the gold, else solution_reason names
+     why (plus_minus, several_answers, rounded, inexact_step, worked_disagrees, no_worked_answer). The worked value is
+     the last code output (NuminaMath-TIR) or the last "= number" before the box (GSM8K-style), compared with the gold
+     by math-verify (math_answer.py's comparer: 62.5 is not 62). A filtered row is not checkable.
 
 A checkable row is built again from its base prompt (same base_id, source and source_id, new id): rules from
 answer_item_rules.draw_rules(base prompt, None, Random(f"{PUBLIC_SEED}:checkable:{base_id}"), NUMBER, gold) (a primary
@@ -47,6 +53,7 @@ upload). Files are read line by line and parquet batch by batch. Stdlib plus pya
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -85,16 +92,6 @@ CHECKABLE_PREFIXES = {
 OVERLAP_WORDS = 14  # a shared run of 14 words (the contamination index's rule: two chained 13-grams)
 MAX_DECIMALS = 4
 READ_BYTES = 1 << 20
-NOT_CHECKABLE_REASONS = (
-    "unresolved",
-    "ambiguous",
-    "text_mismatch",
-    "no_base_prompt",
-    "no_box",
-    "not_a_number",
-    "reference_disagrees",
-    "duplicate_base",
-)
 
 
 class CheckableBuildError(ValueError):
@@ -160,6 +157,282 @@ def same_number(a: str, b: str) -> bool:
         return Fraction(a) == Fraction(b)
     except (ValueError, ZeroDivisionError):
         return False
+
+
+# ---- gold filters: a gold that parses as one number is kept only when the question asks for exactly that one number
+
+
+_PAREN_MARK = r"(?<![\w^)\]}'])[(（]\s*MARK\s*[)）]"
+_MULTI_PART = (
+    ("1", "2"),
+    ("I", "II"),
+    ("i", "ii"),
+    ("a", "b"),
+)
+_LINE_PARTS = re.compile(r"(?m)^\s*(?:\$?\(?\s*)?(?:1|a)\s*[.)]\s+\S[\s\S]*^\s*(?:\$?\(?\s*)?(?:2|b)\s*[.)]\s+\S")
+_PART_WORD = re.compile(r"\b[Pp]art\s*\(?\s*(?:[1-9]|[A-Da-d]|I{1,3}|one|two|three)\b")
+_CIRCLED = re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]")
+_BLANK = re.compile(r"(?:\\?_){3,}|\(\s*\)|（\s*）")
+_QUESTION = re.compile(r"\?(?=\s|$|[\"')\]$])|？")
+_FIGURE = re.compile(
+    r"\b(?:diagrams?|pictured|illustrated|fig\.|figure\s*\d|Venn|(?:as|is|are)\s+shown|shown\s+(?:below|above|here|in|on)"
+    r"|(?:the|this|that|following|given|adjacent|accompanying|attached|below|above)\s+(?:figures?|pictures?(?!\s+frames?)"
+    r"|illustrations?|drawings?|images?|charts?|graphs?(?!\s+of\b)|plots?)|(?:following|in the|from the|using the)\s+tables?"
+    r"|(?:figures?|pictures?|images?|charts?|tables?|graphs?|grids?)\s+(?:below|above|shown|here))\b|\[asy\]",
+    re.IGNORECASE,
+)
+_TABLE_GIVEN = re.compile(r"(?m)^\s*\|.*\|.*\|\s*$|\\begin\{(?:tabular|array)\}")
+_CHOICE_LINE = re.compile(r"(?m)^\s*\(?\s*([A-E])\s*[.):：]\s*\S")
+_CHOICE_INLINE = re.compile(r"(?<![\w^])\(\s*([A-E])\s*\)|\\textbf\{\s*\(\s*([A-E])\s*\)|\$\\mathrm\{\(?([A-E])\)?\}")
+_NON_NUMBER_ASK = re.compile(
+    r"^\s*(?:who|whom|whose|which\s+(?:one|person|team|store|option|company|is|of\s+the\s+(?:two|three|following)\b)"
+    r"|is|are|was|were|does|do|did|can|could|will|would|should|has|have|prove|show|determine\s+whether|explain)\b",
+    re.IGNORECASE,
+)
+_SQUARE_ROOT_ASK = re.compile(r"(?<!arithmetic )\bsquare roots?\b(?! of (?:the )?(?:arithmetic))", re.IGNORECASE)
+_SEVERAL_ASK = re.compile(
+    r"\b(?:find|determine|list|what are|give)\b[^.?]{0,40}\ball\b|\ball (?:the )?(?:possible|real|integer|positive|negative)?\s*"
+    r"(?:values|solutions|roots|pairs|triples|numbers|integers)\b",
+    re.IGNORECASE,
+)
+_SEVERAL_SUMMED = re.compile(
+    r"\b(?:sum|product|number|count|how many|total|average|mean|largest|smallest|greatest|least|maximum|minimum)\b", re.I
+)
+_PLUS_MINUS = re.compile(r"\\pm\b|\\mp\b|±|∓|\+/-")
+_ROUNDING = re.compile(
+    r"\bround(?:s|ed|ing)?\b(?![- ]trips?)|\bapproximat\w*|\\approx|≈|\bnearest\b|\bwhole numbers?\b|\btruncat\w*"
+    r"|\bfloor\b|\bceil\w*"
+    r"|(?:can ?not|can't|cannot|couldn't|could not|don't|do not|doesn't|does not|isn't|is not|aren't|are not|won't|will not)"
+    r"\s+(?:\w+\s+){0,3}(?:(?:a |an )?(?:fraction|half|part|partial|decimal|non-?integer|fractional)\b|\d*\.\d+ (?:of|an?)\b)"
+    r"|\bfraction(?:al)? (?:of an? |part)|\binteger division\b|\bremainder\b|\bnot (?:a )?(?:whole|integer)\b"
+    r"|\bassum\w* (?:that )?(?:\w+ )?(?:has|have|had|is|are|gets?|got)\s+\d",
+    re.IGNORECASE,
+)
+_ASSIGNED_NUMBER = re.compile(r"=\s*\\?\$?\s*(-?\d[\d,]*(?:\.\d+)?)(?![\d.,]*\s*[*/x×^(+\-−÷])")
+_OUTPUT_BLOCK = re.compile(r"```output\s*\n(.*?)```", re.DOTALL)
+_CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+GOLD_FILTER_REASONS = (
+    "multi_part",
+    "figure",
+    "multiple_choice",
+    "asks_non_number",
+    "several_answers",
+    "plus_minus",
+    "rounded",
+    "inexact_step",
+    "worked_disagrees",
+    "no_worked_answer",
+)
+NOT_CHECKABLE_REASONS = (
+    "unresolved",
+    "ambiguous",
+    "text_mismatch",
+    "no_base_prompt",
+    "no_box",
+    "not_a_number",
+    "reference_disagrees",
+    "duplicate_base",
+    *GOLD_FILTER_REASONS,
+)
+
+
+def _last_question(stem: str) -> str:
+    """The sentence the stem ends its ask with: the last one that ends in a question mark, else the last sentence."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.?!？。])\s+", stem.strip()) if s.strip()]
+    asks = [s for s in sentences if s.endswith(("?", "？"))]
+    return (asks or sentences or [""])[-1]
+
+
+def stem_reason(stem: str) -> str | None:
+    """Why the question is not one ask with one number answer a solver can reach from its text, None when it is.
+
+    multi_part: several parts ((1)/(2), (a)/(b), (I)/(II), circled numbers, "Part 1", numbered lines, two or more
+    answer blanks, two or more question marks); figure: a figure, diagram, picture, chart or table the text refers to
+    and does not give (an inline markdown or LaTeX table counts as given for a table); multiple_choice: lettered
+    options; asks_non_number: the ask is who / which one / yes-no / a proof; several_answers: it asks for all the values
+    or solutions (not their sum, count or extremum); plus_minus: it asks for a square root (two answers, the arithmetic
+    square root excepted)."""
+    text = stem
+    lines = {m.group(1) for m in _CHOICE_LINE.finditer(text)}
+    inline = {next(g for g in m.groups() if g) for m in _CHOICE_INLINE.finditer(text)}
+    if {"A", "B"} <= lines or {"A", "B"} <= inline:
+        return "multiple_choice"
+    for marks in _MULTI_PART:
+        if all(re.search(_PAREN_MARK.replace("MARK", re.escape(mark)), text) for mark in marks):
+            return "multi_part"
+    if _PART_WORD.search(text) or len(_CIRCLED.findall(text)) >= 2 or _LINE_PARTS.search(text):
+        return "multi_part"
+    if len(_BLANK.findall(text)) >= 2 or len(_QUESTION.findall(text)) >= 2:
+        return "multi_part"
+    figure = _FIGURE.search(text)
+    if figure and not (re.search(r"table", figure.group(0), re.I) and _TABLE_GIVEN.search(text)):
+        return "figure"
+    ask = _last_question(text)
+    if _NON_NUMBER_ASK.search(ask):
+        return "asks_non_number"
+    several = _SEVERAL_ASK.search(ask)
+    if several and not _SEVERAL_SUMMED.search(ask):
+        return "several_answers"
+    if _SQUARE_ROOT_ASK.search(ask):
+        return "plus_minus"
+    return None
+
+
+def _prose(solution: str) -> str:
+    """The solution without its code and output blocks."""
+    return _CODE_BLOCK.sub(" ", solution)
+
+
+def worked_answer(solution: str, name: str) -> str | None:
+    """The final value the worked solution computes before it states the box: the last line of the last code output
+    block (NuminaMath-TIR, whose solutions run Python), else the last "= number" of the text before the last
+    \\boxed{ (the GSM8K-style solutions' arithmetic; a box written straight after "=" is that value itself); None when
+    there is none."""
+    cut = solution.rfind("\\boxed{")
+    head = solution[:cut] if cut != -1 else solution
+    if name == NUMINA:
+        outputs = _OUTPUT_BLOCK.findall(head) or _OUTPUT_BLOCK.findall(solution)
+        if outputs:
+            lines = [line.strip() for line in outputs[-1].strip().splitlines() if line.strip()]
+            return lines[-1] if lines else None
+    if cut != -1 and re.search(r"=\s*\\?\$?\s*$", head):
+        return last_boxed(solution)
+    found = _ASSIGNED_NUMBER.findall(_prose(head))
+    return found[-1].replace(",", "") if found else None
+
+
+_WORKED_NUMBER = re.compile(r"(?<![\w./])-?\d+(?:/\d+|\.\d+(?:[eE][-+]?\d+)?|[eE][-+]?\d+)?(?![\w./])")
+
+
+def _close(value: str, gold: str) -> bool:
+    """A printed float equals the gold to float noise (1e-9 relative): 1.0000000000000002 is 1, 6.666666666666667 is 20/3
+    and not 6.67."""
+    try:
+        got = float(Fraction(value)) if "/" in value else float(value)
+        want = float(Fraction(gold))
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return False
+    return abs(got - want) <= 1e-9 * max(1.0, abs(want))
+
+
+def worked_agrees(worked: str, gold: str) -> bool:
+    """The worked value equals the gold: by validator/tasks/rewards/math_answer.py's comparer (math-verify, so 62.5 is
+    not 62) or, for a printed float, to float noise. A worked line that prints several numbers (a tuple, a dict of
+    solved symbols, a labelled line) agrees when one of them is the gold; one with none disagrees."""
+    from math_verify import parse
+    from math_verify import verify
+
+    value = worked.strip().rstrip(".").strip("$").strip()
+    value = re.sub(r"Fraction\((-?\d+),\s*(\d+)\)", r"\1/\2", value)
+    if _close(value, gold) or _mv_equal(parse, verify, value, gold):
+        return True
+    return any(_close(n, gold) for n in _WORKED_NUMBER.findall(value))
+
+
+def _mv_equal(parse, verify, value: str, gold: str) -> bool:
+    try:
+        got = parse("\\boxed{" + value + "}")
+        want = parse("\\boxed{" + gold + "}")
+        return bool(got and want and verify(want, got))
+    except Exception:
+        return False
+
+
+def _boxed_all(text: str) -> list[str]:
+    out, start = [], text.find("\\boxed{")
+    while start != -1:
+        depth, index = 1, start + len("\\boxed{")
+        while index < len(text) and depth:
+            if text[index] == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            depth += {"{": 1, "}": -1}.get(text[index], 0)
+            index += 1
+        if depth == 0:
+            out.append(text[start + len("\\boxed{") : index - 1])
+        start = text.find("\\boxed{", index)
+    return out
+
+
+_STEP_LHS = re.compile(r"[\d.,$\s+\-*/×÷−()x]*$")
+_STEP_RHS = re.compile(r"\s*\\?\$?\s*(-?\d[\d,]*(?:\.\d+)?)(?![\d.,]*\s*[*/×x÷^+\-−(%])")
+STEP_TOLERANCE = Fraction(1, 10**6)  # relative: a float printed to 16 digits passes, 2/3 written 0.67 or 0.6666 does not
+
+
+def _arithmetic(node: ast.AST) -> Fraction:
+    if isinstance(node, ast.Expression):
+        return _arithmetic(node.body)
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return Fraction(str(node.value))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return -_arithmetic(node.operand)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        left, right = _arithmetic(node.left), _arithmetic(node.right)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        return left / right
+    raise ValueError("not plain arithmetic")
+
+
+def inexact_step(prose: str) -> str | None:
+    """The first written step "a op b ... = c" of plain numbers (+ - * / x, $ and thousands commas allowed) whose c is
+    not its left side exactly (to STEP_TOLERANCE), None when every such step holds: a GSM8K-style solution that writes
+    230 / 3 = 76.67 or 24 / 7 = 3 went on with a rounded or wrong value. Steps with a word or symbol in them are
+    skipped."""
+    for eq in re.finditer("=", prose):
+        lhs = _STEP_LHS.search(prose[max(0, eq.start() - 160) : eq.start()]).group(0).lstrip()
+        start = eq.start() - len(lhs)
+        token = re.search(r"(\S*)(\s*)$", prose[:start])
+        joined = token.group(1) and not token.group(2)  # "a_{10} + 1": the step is part of a longer term
+        if (joined and token.group(1)[-1].isalnum()) or re.search(r"^\\|[_{}^%\\]$", token.group(1)):  # "\\cdot 20 + 7"
+            continue
+        rhs = _STEP_RHS.match(prose, eq.end())
+        if not rhs:
+            continue
+        expression = lhs.replace("$", "").replace(",", "").replace("×", "*").replace("÷", "/").replace("−", "-")
+        expression = re.sub(r"(?<=[\d)])\s*x\s*(?=\(?\d)", " * ", expression).strip()
+        if "x" in expression or not re.search(r"\d\s*[-+*/]\s*\(?\s*\d", expression):
+            continue
+        try:
+            value = _arithmetic(ast.parse(expression, mode="eval"))
+        except (SyntaxError, ValueError, ZeroDivisionError):
+            continue
+        stated = Fraction(rhs.group(1).replace(",", ""))
+        if abs(value - stated) > STEP_TOLERANCE * max(1, abs(value)):
+            return prose[start : rhs.end()].strip()
+    return None
+
+
+def solution_reason(solution: str, stem: str, gold: str, name: str) -> str | None:
+    """Why the source's worked solution does not support its boxed gold, None when it does.
+
+    plus_minus: the solution's prose writes a plus-minus before the gold's magnitude (the answer has two signs);
+    several_answers: it boxes two or more different values; rounded: it rounds, approximates, truncates or drops a
+    fraction on the way and the question does not ask for that (round / nearest / approximately / whole / estimate in
+    the stem); inexact_step (GSM8K-style only, whose solutions are plain arithmetic): a written arithmetic step does not
+    hold exactly (inexact_step()); worked_disagrees: its final worked value (worked_answer) is not the gold
+    (worked_agrees); no_worked_answer: it shows no worked value at all."""
+    prose = _prose(solution)
+    magnitude = gold.lstrip("-")
+    if re.search("(?:" + _PLUS_MINUS.pattern + r")\s*\\?\(?\s*" + re.escape(magnitude) + r"(?![\d./])", prose):
+        return "plus_minus"
+    boxed = {parse_gold(v) or v.strip() for v in _boxed_all(solution)}
+    if len(boxed) > 1:
+        return "several_answers"
+    if _ROUNDING.search(prose) and not re.search(r"\bround|\bnearest\b|\bapproximat|\bwhole\b|\bestimat", stem, re.I):
+        return "rounded"
+    if name == GSM8K and inexact_step(prose) is not None:
+        return "inexact_step"
+    worked = worked_answer(solution, name)
+    if worked is None:
+        return "no_worked_answer"
+    if not worked_agrees(worked, gold):
+        return "worked_disagrees"
+    return None
 
 
 # ---- overlap with the maths pool
@@ -256,6 +529,7 @@ class SourceRow:
     user: str
     gold_raw: str | None
     base: str
+    solution: str = ""
 
 
 def read_tulu(path: str, wanted_ids: set[str], wanted_bases: set[str]) -> tuple[dict[str, SourceRow], dict[str, list[str]]]:
@@ -274,7 +548,7 @@ def read_tulu(path: str, wanted_ids: set[str], wanted_bases: set[str]) -> tuple[
             by_base.setdefault(bid, []).append(rid)
         if rid in wanted_ids or bid in wanted_bases:
             assistant = _turn(row.get("messages"), "assistant", last=True) or ""
-            by_id[rid] = SourceRow(user=user, gold_raw=last_boxed(assistant), base=bid)
+            by_id[rid] = SourceRow(user=user, gold_raw=last_boxed(assistant), base=bid, solution=assistant)
     return by_id, by_base
 
 
@@ -451,8 +725,9 @@ def build(
         "built_at": built_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "description": (
             "The IF pool with its maths-prompt rows rebuilt as checkable IF questions (answer_rules reward) where the "
-            "source's reference answer is one number; every other row copied byte for byte; rows overlapping the maths "
-            "pool dropped. ops/tools/side_tournament/build_checkable_if.py."
+            "source's reference answer is one number, the question asks for that one number and the source's worked "
+            "solution reaches it; every other row copied byte for byte; rows overlapping the maths pool dropped. "
+            "ops/tools/side_tournament/build_checkable_if.py."
         ),
         "sources": source_info or {},
         "config": {
@@ -461,6 +736,12 @@ def build(
             "max_decimals": MAX_DECIMALS,
             "answer_only": air.CHECKABLE_IF_ANSWER_ONLY,
             "content": air.ANSWER_ROW_CONTENT,
+            "gold_filters": {
+                "reasons": list(GOLD_FILTER_REASONS),
+                "comparer": "math-verify (validator/tasks/rewards/math_answer.py), printed floats to 1e-9 relative",
+                "step_tolerance": str(STEP_TOLERANCE),
+                "rule": "stem_reason, then solution_reason (build_checkable_if.py); a filtered row stays a plain IF row",
+            },
             "second_reference": (
                 f"{GSM8K} only: expected_answer of nvidia/OpenMathInstruct-2 as {GSM8K_REF_DATASET} carries it"
                 if reference_path
@@ -485,6 +766,11 @@ def build(
                     )
                 }
                 for name, s in stats.items()
+            },
+            "gold_filtered": {
+                "total": sum(s[r] for s in stats.values() for r in GOLD_FILTER_REASONS),
+                "per_reason": {r: sum(s[r] for s in stats.values()) for r in GOLD_FILTER_REASONS},
+                "per_source": {name: sum(s[r] for r in GOLD_FILTER_REASONS) for name, s in stats.items()},
             },
             "overlap_dropped": sum(overlap.values()),
             "overlap": dict(sorted(overlap.items())),
@@ -549,6 +835,9 @@ def _judge(sid, bid, name, by_id, by_base, reference, base_text, seen_bases, s) 
         s["base_prompt_from_source"] += 1
         if base_id(text) != bid:
             return "no_base_prompt", None, None
+    reason = stem_reason(text) or solution_reason(source.solution, text, gold, name)
+    if reason is not None:
+        return reason, None, None
     return None, gold, {"base_id": bid, "source": "if_multi", "source_id": sid, "prompt": text}
 
 
