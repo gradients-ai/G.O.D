@@ -202,6 +202,9 @@ class PoolSource:
     pool_excluded: frozenset[str] = frozenset()  # ids the pool draw never takes (code: its audit's, pool_audit_exclusions)
     # benchmark n-grams common in the set (our template phrases): the stage's answers scan ignores them (contamination)
     benchmark_common: frozenset[int] = frozenset()
+    # the (prompt, id) of every row with an id whose normalised prompt another id shares (round_test_set.prompt_twins):
+    # a drawn id's twins leave the week's answers as they leave its train file
+    shared_prompts: tuple[tuple[str, str], ...] = ()
 
 
 # --- Injectable edges: the parts that need the network, a GPU or the bucket. Tests replace them. ----------------------------
@@ -283,15 +286,20 @@ def pool_source_of_rows(
 ) -> PoolSource:
     """A stage's PoolSource from the (prompt, extra) rows of its questions file: every question with an id is a candidate
     (its first row, in file order) and a known id; pool_excluded is audit_excluded plus, for IF and maths,
-    the questions overlapping a crown benchmark (contamination.question_set_check). The pool draw and
+    the questions overlapping a crown benchmark (contamination.question_set_check); shared_prompts the rows whose
+    normalised prompt another id shares (round_test_set.prompt_twins). The pool draw and
     ops/tools/side_tournament/recompute_pool_draw.py both build their candidates here."""
+    from validator.side_tournament.round_test_set import normalised_prompt
     from validator.side_tournament.round_test_set import question_id
 
     stage = stages.as_stage(stage)
     key = stages.question_id_key(stage)
     candidates: dict[str, pool.Candidate] = {}
+    by_prompt: dict[str, dict[str, str]] = {}
     for prompt, extra in rows:
         qid = question_id(extra, key)
+        if qid is not None:
+            by_prompt.setdefault(normalised_prompt(prompt), {}).setdefault(qid, str(prompt))
         if qid is not None and qid not in candidates:
             question, answer = scan.pool_texts(stage, str(prompt), extra)
             candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
@@ -303,6 +311,7 @@ def pool_source_of_rows(
         source_ref=source_ref,
         pool_excluded=frozenset(audit_excluded) | bench.pool_excluded,
         benchmark_common=bench.common,
+        shared_prompts=tuple((text, qid) for ids in by_prompt.values() if len(ids) > 1 for qid, text in ids.items()),
     )
 
 
@@ -449,6 +458,14 @@ class _Run:
     def pool_ids(self, stage: str) -> set[str]:
         return {row["question_id"] for row in self.pool_rows.get(stage, [])}
 
+    async def dropped_ids(self, stage: str) -> set[str]:
+        """The ids whose answers rows are dropped this week: the stage's pool ids and their prompt twins (the same
+        question under another id), as the round's train file drops them (round_test_set.side_round_split)."""
+        from validator.side_tournament.round_test_set import prompt_twins
+
+        ids = self.pool_ids(stage)
+        return ids | prompt_twins((await self.source(stage)).shared_prompts, ids)
+
     def _source_ref(self, stage: str) -> str | None:
         refs = {row.get("source_ref") for row in self.pool_rows.get(stage, [])}
         return next(iter(refs)) if len(refs) == 1 else None
@@ -590,7 +607,7 @@ async def _clean_one(run: _Run, row: dict) -> None:
         out_path = os.path.join(scratch, "cleaned.json")
         try:
             report = await clean_stage_file(
-                raw_path, source.known_ids, run.pool_ids(stage), out_path, deadline=_budget_deadline()
+                raw_path, source.known_ids, await run.dropped_ids(stage), out_path, deadline=_budget_deadline()
             )
         except clean.AnswersTooSlow as e:
             await _reject_file(run, row, f"cleaning took over {SIDE_ANSWERS_FILE_BUDGET_SECONDS:g} s ({e})")

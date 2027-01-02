@@ -4,11 +4,14 @@ Every row's question id is a key in its `extra` JSON: the stage's stages.questio
 `task_id`; IF: `id` by default). The round's test set is its pool split's questions (legacy: r1, r2, r3, 500 each; the
 cascade: r1 of the IF pool, r2 of the maths pool, final of the code pool), taken from the stage's questions file (the pool
 is drawn from it). Every pool question of the round's stage, of any split, is dropped from the train file the miner gets:
-its rows carry the gold answer. Every other question of the file is trainable. Another stage's pool rows are never looked
-at.
+its rows carry the gold answer; so is every other id whose prompt is the same text as a pool question's after
+normalised_prompt (the same question under two ids, prompt_twins). Every other question of the file is trainable. Another
+stage's pool rows are never looked at.
 """
 
 import json
+from collections.abc import Collection
+from collections.abc import Iterable
 
 from datasets import Dataset
 
@@ -65,6 +68,28 @@ def question_id(extra: object, key: str = QUESTION_ID_KEY) -> str | None:
     return str(value) if value is not None else None
 
 
+PROMPT_COLUMN = "prompt"  # a stage questions file's prompt column
+
+
+def normalised_prompt(prompt: object) -> str:
+    """A prompt compared for identity: lower case, every run of whitespace one space, no leading or trailing space."""
+    return " ".join(str(prompt).lower().split())
+
+
+def prompt_twins(rows: Iterable[tuple[object, str | None]], drawn: Collection[str]) -> set[str]:
+    """The ids, not in drawn, of every (prompt, id) row whose normalised prompt is a drawn id's: the same question under
+    another id. They leave the week's train file and answers with the drawn ids."""
+    by_prompt: dict[str, set[str]] = {}
+    for prompt, qid in rows:
+        if qid is not None:
+            by_prompt.setdefault(normalised_prompt(prompt), set()).add(qid)
+    twins: set[str] = set()
+    for ids in by_prompt.values():
+        if len(ids) > 1 and not ids.isdisjoint(drawn):
+            twins.update(ids)
+    return twins - set(drawn)
+
+
 def _ids(ds: Dataset, key: str = QUESTION_ID_KEY) -> list[str | None]:
     return [question_id(extra, key) for extra in ds[EXTRA_COLUMN]]
 
@@ -87,8 +112,8 @@ def side_round_split(
     stage: str | None = None,
 ) -> tuple[Dataset, Dataset]:
     """(train, test) of the round from its stage's one questions file: train is the file without any pool question of
-    the round's stage (every other question is trainable), test exactly the round split's questions (the first row of
-    each, in file order), without the stage's training-only columns (test_columns).
+    the round's stage and their prompt_twins (every other question is trainable), test exactly the round split's
+    questions (the first row of each, in file order), without the stage's training-only columns (test_columns).
 
     pool is the tournament's side_pool rows (question_id, split, build_id and, once the cascade migration ran, stage).
     stage None: the stage whose pool holds the round's split (pool_stage); ids are read under that stage's key.
@@ -108,6 +133,8 @@ def side_round_split(
     pool_ids = {row["question_id"] for row in pool}
     test = question_rows(questions_ds, round_ids, what=f"{split} questions", key=key, stage=stage)
     ids = _ids(questions_ds, key)
+    if PROMPT_COLUMN in questions_ds.column_names:
+        pool_ids |= prompt_twins(zip(questions_ds[PROMPT_COLUMN], ids), pool_ids)
     train = questions_ds.select([index for index, qid in enumerate(ids) if qid not in pool_ids])
     return train, test
 

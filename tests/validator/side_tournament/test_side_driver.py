@@ -1978,3 +1978,18 @@ async def test_the_maths_and_if_pools_never_draw_a_question_overlapping_a_crown_
     assert source.pool_excluded == {"t2"} and {c.id for c in source.candidates} == {"t1", "t2", "e1"}
     _stage_set(monkeypatch, "if", [_if_row("i1", "lantern")], [{**_if_row("i2", "orchid"), "prompt": BENCH_ITEM}])
     assert (await driver.load_stage_source(SimpleNamespace(), "if")).pool_excluded == {"i2"}
+
+
+async def test_a_drawn_questions_twins_are_dropped_from_the_answers(monkeypatch):
+    """An answers row on another id with the drawn question's prompt (case, whitespace aside) is
+    dropped, as the train file drops it (round_test_set.side_round_split)."""
+    rows = [_maths_row(qid, "1") for qid in ("t1", "t2", "t3")]
+    rows.append({"prompt": "  what IS t1? ", "extra": json.dumps({"answer": "1", "task_id": "t9"})})
+    source = driver.pool_source_of_rows("maths", ((r["prompt"], r["extra"]) for r in rows), "side-maths:v1")
+    assert sorted(qid for _, qid in source.shared_prompts) == ["t1", "t9"]
+    run = driver._Run(TID, SimpleNamespace(psql_db=None))
+    run.pool_rows["maths"] = [{"question_id": "t1", "split": "r2"}]
+    run._sources["maths"] = source
+    assert await run.dropped_ids("maths") == {"t1", "t9"}
+    run.pool_rows["maths"] = [{"question_id": "t2", "split": "r2"}]
+    assert await run.dropped_ids("maths") == {"t2"}
