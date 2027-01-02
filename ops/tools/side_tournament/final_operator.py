@@ -29,7 +29,7 @@ release-shards: drop the stale rows only (final.release_stale_shard_rows): their
 and the final runs those shards again. A row with a live deployment is never touched: delete the deployment first if it
 is stuck. A row on a provider that cannot be listed (Basilica or dstack settings missing here) is never stale.
 conclude: record the verdict from what the final holds now (final.conclude_final_by_operator): the evaluated finalist with
-the better mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
+the best mean is the challenger and takes the crown only if its checks passed (week 1: it wins); refused while a crown
 hold is pending (decide it with ops.tools.side_tournament.crown_hold) or when no finalist was evaluated (use fail).
 fail: record a verdict with no winner and no payout rows (final.fail_final_by_operator): the Cascade pool burns for this
 edition and the sitting champion holds.

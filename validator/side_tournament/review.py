@@ -1,8 +1,8 @@
 """Code review of the Cascade tournament entrants that reach round 2, before round 2.
 
 WanderingWeights, 2027-01-01: only the cheap automatic checks (clean, the n-gram and embedding scans, the copy check) run on
-every entry before round 1. This review runs on round 1's top 8 (the driver passes their hotkeys): one it catches is
-replaced by the next from round 1, who is reviewed too, until 8 are clean or round 1's field is exhausted.
+every entry before round 1. This review runs on round 1's top 9 (stages.R2_FIELD; the driver passes their hotkeys): one it
+catches is replaced by the next from round 1, who is reviewed too, until 9 are clean or round 1's field is exhausted.
 
 Runs the same challenger code review as the main tournaments (validator.infrastructure.challenger_code_review, with the
 side_rules block of its config, which lets the script read the validator-placed answers file at ANSWERS_PATH and nothing
@@ -337,7 +337,7 @@ async def review_side_submissions(
     hotkeys: set[str] | frozenset[str] | None = None,
 ) -> SideReviewResult:
     """Review every enrolled entrant whose review is not resolved yet; hotkeys given: only those (the driver: round 1's
-    top 8 and their replacements). Returns where each miner stands."""
+    top 9 and their replacements). Returns where each miner stands."""
     result = SideReviewResult()
     # The miner's GitHub token (private repos) is stored with its participant row at enrolment, as in the main tournaments.
     tokens = {p.hotkey: p.github_token for p in await get_tournament_participants(tournament_id, psql_db)}

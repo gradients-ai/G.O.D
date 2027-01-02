@@ -8,10 +8,10 @@ turns the flags into holds, stores the result and tells an operator. A hold is t
 code_review = needs_review with the reason (prefixed with the stage), so the miner is out of round 1 until
 `python -m ops.tools.tournament.code_review --side agree|skip` resolves it.
 
-Order with the code review: this runs before round 1, before any code review (which runs after round 1 on its top 8).
+Order with the code review: this runs before round 1, before any code review (which runs after round 1 on its top 9).
 The hold is placed on an entry with no review status yet (or a clean one, for a tournament whose review ran first); an
 entry already held or resolved keeps its status, and the copy result is recorded in copy_check next to it. An operator's
-skip keeps the copy check's reason, so the code review still runs on that entry if it reaches round 1's top 8
+skip keeps the copy check's reason, so the code review still runs on that entry if it reaches round 1's top 9
 (review.review_side_submissions). Only the later commit is held in a pair, both on a tie.
 
 The "ran" marker is copy_checked_at on the stage's side_submission_answers rows, written in the same transaction as the

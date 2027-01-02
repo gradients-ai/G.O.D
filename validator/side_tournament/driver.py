@@ -2,13 +2,13 @@
 active side tournament by one step. The stage is derived from the database on every call, never from memory, so a cycle can
 run every few minutes and again after a validator restart, and a step that already happened does nothing.
 
-The cascade (stages.py, decisions of 2027-01-01): round 1 IF (every entrant, no cap), round 2 maths (round 1's top 8),
- the code round (the final, round 4: round 2's top 2). Every entrant submits once, before round 1: one repo (script) at one
- commit, whose answers/<stage>/*.json are its answers (repo_answers.py; one side_submission_answers row per stage that has
- files). The cheap checks (clean, scan, copy check) run on every entry before round 1; the Claude code review runs after
- round 1, on its top 8 only. No boss plays a round: the code round's winner meets the boss's stored benchmark scores (the
- crown, final.py). Relay: every player of a round starts from the same start model, the previous round's winner
- (side_round_results).
+The cascade (stages.py, decisions of 2027-01-01 and 2027-01-02): round 1 IF (every entrant, no cap), round 2 maths
+(round 1's top 9), the code round (the final, round 4: round 2's top 3). Every entrant submits once, before round 1: one
+repo (script) at one commit, whose answers/<stage>/*.json are its answers (repo_answers.py; one side_submission_answers
+row per stage that has files). The cheap checks (clean, scan, copy check) run on every entry before round 1; the Claude
+code review runs after round 1, on its top 9 only. No boss plays a round: the code round's winner meets the boss's
+stored benchmark scores (the crown, final.py). Relay: every player of a round starts from the same start model, the
+previous round's winner (side_round_results).
 
 Stages, in order (what in the database says the stage is done; the returned names are for logs and tests):
 
@@ -36,13 +36,13 @@ Stages, in order (what in the database says the stage is done; the returned name
                every live entrant is ready, excluded, or held past SIDE_REVIEW_HOLD_HOURS after the draw.
   r1           start model stored (side_sql.start_side_round) -> round task (rounds.create_side_round_task, every ready
                entrant from the start model, each with its IF answers file; 2 x H100, 1 h) -> trainings and evaluations ->
-               evals.collect_round_evals -> cut (extensions.round_cut: top 8) -> review (_review_field: the code review of
-               round 1's top 8, review.review_side_submissions and review.review_side_stages for those hotkeys; a caught
-               one is replaced by the next by mean, reviewed too, until 8 are clean or round 1 is exhausted; a held one
+               evals.collect_round_evals -> cut (extensions.round_cut: top 9) -> review (_review_field: the code review of
+               round 1's top 9, review.review_side_submissions and review.review_side_stages for those hotkeys; a caught
+               one is replaced by the next by mean, reviewed too, until 9 are clean or round 1 is exhausted; a held one
                waits SIDE_REVIEW_HOLD_HOURS after round 1's evals) -> gates (ROUND_GATES, build plan C7) -> publish
                (_publish_round: winner, advancers = the reviewed field).        done: side_round_results.published_at
-  r2           the same for round 1's reviewed field (2 x H100, 2 h), cut to the top 2 (already reviewed: nobody new).
-  final        final.run_final_step each cycle with round 2's two advancers, from round 2's published start for the next
+  r2           the same for round 1's reviewed field (2 x H100, 2 h), cut to the top 3 (already reviewed: nobody new).
+  final        final.run_final_step each cycle with round 2's three advancers, from round 2's published start for the next
                round, until it returns True; then the tournament completes. It is never stopped for time: past
                final_stage_hours() after round 2 was published the operators are alerted once and the final keeps
                running; an operator may conclude or fail it (ops/tools/side_tournament/final_operator.py) only while
@@ -889,7 +889,7 @@ async def _prepare_miners(run: _Run, now: datetime) -> list[str] | None:
             await side_sql.mark_side_answers_rejected(tid, row["hotkey"], row["stage"], reason, run.db)
         files = await _stage_files(run, entries)
 
-    # No code review here: it runs after round 1 on its top 8 (_review_field).
+    # No code review here: it runs after round 1 on its top stages.R2_FIELD (_review_field).
     if not await _copy_checks(run, entries, now, grace_end):
         return None
     # a benchmark hold (like the copy check) keeps the entry out of the roster
@@ -998,7 +998,7 @@ async def _review_field(run: _Run, n: int, cut: advance.CutResult, now: datetime
     commit, review.review_side_submissions and review.review_side_stages for those hotkeys only); an excluded one, a
     rejected entry, or one held past SIDE_REVIEW_HOLD_HOURS after the round's evals is replaced by the next, who is
     reviewed too; a hold still in its window keeps its place and the field waits for the operator. A review error is a
-    hold (decision Q7): fails closed. After round 1 this is the code review of its top 8; after round 2 everyone was
+    hold (decision Q7): fails closed. After round 1 this is the code review of its top stages.R2_FIELD; after round 2 everyone was
     reviewed already, so it only drops an entrant an operator excluded since."""
     tid, keep = run.tournament_id, advance.ROUND_KEEP[n]
     ranking = _ranking(cut)
@@ -1106,7 +1106,7 @@ async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result
 
 async def _final(run: _Run, last: dict, final_step, now: datetime) -> str:
     """The final (code round): round 2's advancers (its top stages.FINAL_FIELD, reviewed), from round 2's published start
-    for the next round (its winner, or its start carried forward), then the crown of the better of them by mean against
+    for the next round (its winner, or its start carried forward), then the crown of the best of them by mean against
     the boss's stored scores (final.run_final_step)."""
     tid, db = run.tournament_id, run.db
     n = last["round_number"]
@@ -1159,7 +1159,7 @@ def tb2_hours() -> float:
 
 def final_stage_hours(environ: dict[str, str] | None = None) -> float:
     """The final's time budget in hours (SIDE_FINAL_STAGE_HOURS when set, a positive number), an alert threshold only: the
-    finalists' training one after the other (FINAL_FIELD x SIDE_FINAL_HOURS), the code eval, the regression gates, then
+    finalists' training (FINAL_FIELD at once on the box: SIDE_FINAL_HOURS per wave), the code eval, the regression gates, then
     the crown benchmarks, whose two branches run at once: every Lium attempt of the crown runner at its estimate
     (lium.LIUM_RUN_ESTIMATE_S) and the Runpod slice, and TB2 when it runs (tb2_hours); the longer counts. Times
     SIDE_FINAL_BUDGET_MARGIN. A retry after a failure (gates.retry_delay_s) and a parked benchmark are not in it: those
@@ -1176,9 +1176,10 @@ def final_stage_hours(environ: dict[str, str] | None = None) -> float:
         logger.error(f"{SIDE_FINAL_STAGE_HOURS_ENV}={override!r} is not a positive number of hours: the computed budget is used")
     from ops.tools.benchmarks import constants as bcst
     from validator.side_tournament import lium
-    from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
+    from validator.tournament import gpu_requirements as gpu
 
-    training = stages.FINAL_FIELD * SIDE_FINAL_HOURS
+    at_once = max(1, gpu.SIDE_BOX_GPU_COUNT // gpu.SIDE_FINAL_GPU_REQUIREMENT.gpu_count)
+    training = math.ceil(stages.FINAL_FIELD / at_once) * gpu.SIDE_FINAL_HOURS
     crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600 + SIDE_FINAL_VERIFY_HOURS
     tb2 = tb2_hours() if bcst.GATE_TB2_ENABLED else 0.0
     steps = training + SIDE_FINAL_EVAL_HOURS + SIDE_FINAL_GATE_HOURS + max(crown, tb2)

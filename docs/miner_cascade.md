@@ -26,7 +26,7 @@ Read [miner.md](miner.md) first for how repositories, images, the miner service 
 | Dockerfile | the validator builds `ops/docker/standalone-text-trainer.dockerfile` from your repository, as in the text tournament |
 | Enrolment | the shared checks (full commit SHA, obfuscation scan, licence files on the default branch, one entry per IP, GitHub account and coldkey over the whole entry window: a later hotkey that shares one with an entrant already recorded is excluded; an entrant's coldkey and IP are the ones its node had when its commit was recorded) |
 | Questions | each stage's full question set from `GET /cascade/questions?stage=if\|maths\|code` ([Where to find the questions](#where-to-find-the-questions)) |
-| Rounds | round 1 IF (every entrant, top 8 go on), round 2 maths (top 2 go on), the final code (those 2), then the crown against the boss's stored benchmark scores. The boss plays no round |
+| Rounds | round 1 IF (every entrant, top 9 go on), round 2 maths (top 3 go on), the final code (those 3, one winner), then the crown against the boss's stored benchmark scores. The boss plays no round |
 | Start model | `gradients-io-tournaments/affine-challenge-starting-point` in round 1, then the previous round's winning model |
 | Task score | accuracy on the round's questions: the mean of the stage's 0-or-1 grade over 4 samples per question, higher is better |
 | Entry fee | TBD. The enrolment code charges none today |
@@ -46,9 +46,9 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Pools drawn | After every entrant's answers are read | One hidden pool per stage, from one new secret. |
 | Clean, scan | After the draw | Each file is cleaned and scanned against its stage's pool. Answers are not graded. A file not through 6 hours (placeholder) after the draw is rejected. |
 | Cheap checks | After that | Only the cheap checks run before round 1: the enrolment checks, the answers scans and the copy check. |
-| Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 8. Then the Claude code review of those 8: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
-| Round 2 (maths) | After round 1 is published and its top 8 are reviewed | Training 2 hours on 2 H100s, then evaluation, top-ups if needed, the top 2. |
-| Final (code) | After round 2 is published | Each of the 2 finalists trains 4 hours on 4 H100s, then its checks, the crown and the verdict. No benchmark is ever stopped before it is done: the code evaluation, the checks, the crown benchmarks and the re-check have no time limit, and the final waits for them. The final has a time budget, an estimate of both trainings one after the other and of every step after them, with a margin (about 36 hours; Terminal-Bench 2 runs alongside the other crown benchmarks). It is an alert, not a stop: past it the operators are told and the final keeps running. If the final cannot finish (for example a step that keeps failing), an operator may retry its parked benchmarks, conclude it from what it has (the better evaluated finalist is the challenger and takes the crown only if its checks passed) or fail it (no winner, no payout, the champion holds), but only while none of its benchmark runs is running. |
+| Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 9. Then the Claude code review of those 9: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
+| Round 2 (maths) | After round 1 is published and its top 9 are reviewed | Training 2 hours on 2 H100s (in batches), then evaluation, top-ups if needed, the top 3. |
+| Final (code) | After round 2 is published | The 3 finalists train at the same time, 4 hours (placeholder) on 2 H100s each, then the checks, the crown and the verdict. No benchmark is ever stopped before it is done: the code evaluation, the checks, the crown benchmarks and the re-check have no time limit, and the final waits for them. The final has a time budget, an estimate of the trainings (one window, all three at once) and of every step after them, with a margin (about 31 hours; Terminal-Bench 2 runs alongside the other crown benchmarks). It is an alert, not a stop: past it the operators are told and the final keeps running. If the final cannot finish (for example a step that keeps failing), an operator may retry its parked benchmarks, conclude it from what it has (the better evaluated finalist is the challenger and takes the crown only if its checks passed) or fail it (no winner, no payout, the champion holds), but only while none of its benchmark runs is running. |
 | Sign-off | After the verdict (or when nobody is left to play) | The validator records the winner and stops. A person signs the tournament off, as the main tournaments are signed off each Friday; only then is it **completed**. |
 
 Round hours will be set per week from measured step times (TBD).
@@ -230,15 +230,15 @@ Source: [`clean.py`](../validator/side_tournament/clean.py), [`scan.py`](../vali
 
 | Round | Stage | Players | Keeps | Starts from |
 | --- | --- | --- | --- | --- |
-| 1 | IF | every ready entrant (no cap) | top 8, then reviewed | `gradients-io-tournaments/affine-challenge-starting-point` |
-| 2 | Maths | round 1's top 8 (after the review) | top 2 | round 1's winning model |
-| Final | Code | round 2's top 2 | the better is the challenger | round 2's winning model |
+| 1 | IF | every ready entrant (no cap) | top 9, then reviewed | `gradients-io-tournaments/affine-challenge-starting-point` |
+| 2 | Maths | round 1's top 9 (after the review) | top 3 | round 1's winning model |
+| Final | Code | round 2's top 3 | the best is the challenger | round 2's winning model |
 
 - There is no round 3. The final is stored as round 4.
 - **Relay.** Every player of a round starts from the same model: the previous round's winner. You never train on from your own earlier output.
 - **The boss plays no round.** It has no answers file and does not train. It is met only at the crown, through its stored benchmark scores.
-- **GPUs and hours.** Round 1: 2 H100s for 1 hour. Round 2: 2 H100s for 2 hours. Final: 4 H100s for 4 hours.
-- **The Claude review.** Only the cheap checks run before round 1. The Claude code review runs on round 1's top 8. An entry it catches is replaced by the next one in the ranking, which is reviewed too, until 8 are clean or the field is exhausted. A review that cannot run does not pass the entry (fail closed).
+- **GPUs and hours.** Round 1: 2 H100s for 1 hour. Round 2: 2 H100s for 2 hours. Final: 2 H100s each for 4 hours, the 3 finalists at once on one 8-GPU box. The hours are placeholders.
+- **The Claude review.** Only the cheap checks run before round 1. The Claude code review runs on round 1's top 9. An entry it catches is replaced by the next one in the ranking, which is reviewed too, until 9 are clean or the field is exhausted. A review that cannot run does not pass the entry (fail closed).
 - A player with no result on the round (training failed, no model, an adapter, a failed evaluation) has no scores and does not advance.
 - **Questions.** Round 1 is scored on questions of the IF set, round 2 on the maths set, the final on the code set, each drawn from the set you can download ([Where to find the questions](#where-to-find-the-questions)). Each round's job gets your answers from that stage's folder only: round 1 from `answers/if/`, round 2 from `answers/maths/`, the final from `answers/code/`.
 
@@ -274,7 +274,7 @@ A gate checks that a new model did not lose an earlier stage's skill.
 | --- | --- | --- | --- |
 | 1 (IF) | the candidate against the round's start model | held-out test (IF) and a MMLU-Pro regression check | the held-out test ranks the entrants; the regression check must not fall by more than its allowance |
 | 2 (maths) | the candidate against the round's start model | held-out test (maths) and a held-out IF regression check (300 held-out IF questions) | the held-out test ranks the entrants; the regression check must not fall by more than its allowance |
-| Final (code) | the challenger against the final's start model | held-out test (code) among the entrants, and IF and maths regression checks | the held-out test ranks the two finalists; no regression check falls by more than its allowance |
+| Final (code) | the challenger against the final's start model | held-out test (code) among the entrants, and IF and maths regression checks | the held-out test ranks the three finalists; no regression check falls by more than its allowance |
 | Final (code), from week 2, after the checks above pass | the challenger against the boss's stored scores | the crown benchmarks | the crown, see [The final and the boss](#the-final-and-the-boss) |
 
 - A held-out slice is graded with its stage's own reward function, with the same prompts as that stage's round.
@@ -290,9 +290,9 @@ Source: [`gates.py`](../validator/side_tournament/gates.py), [`ops/tools/benchma
 
 ## The final and the boss
 
-Round 2 keeps two finalists. The final trains both.
+Round 2 keeps three finalists. The final trains all three at once.
 
-**The final round.** Both finalists train on the code stage, 4 hours on 4 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. Both are scored on the code pool's 500 final questions. The better by mean is the challenger and the other the runner-up. The boss does not train.
+**The final round.** The three finalists train on the code stage at the same time, 4 hours (placeholder) on 2 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. All three are scored on the code pool's 500 final questions, side by side. The best by mean is the challenger and the second the runner-up. The boss does not train.
 
 **The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF regression check and the maths regression check (see [Gates](#gates)). If it fails, the boss holds.
 
@@ -423,7 +423,7 @@ Source: [`trainer/constants.py`](../trainer/constants.py), [`trainer/runtime.py`
 | --- | --- | --- |
 | Round 1 (IF) | 2 H100s | 1 |
 | Round 2 (maths) | 2 H100s | 2 |
-| Final (code) | 4 H100s | 4 (placeholder, TBD) |
+| Final (code) | 2 H100s (3 finalists at once) | 4 (placeholder, TBD) |
 
 Source: [`get_tournament_gpu_requirement`](../validator/tournament/gpu_requirements.py).
 
@@ -499,7 +499,7 @@ The [Policy](miner.md#policy) of the main tournaments applies, with one exceptio
 
 ### Code review
 
-After round 1's evaluations, round 1's top 8 go through the same challenger code review as the main tournaments ([Code review before round 2](miner.md#code-review-before-round-2)), with this tournament's rules: the `side_rules` of [`challenger_code_review_config.json`](../validator/infrastructure/challenger_code_review_config.json).
+After round 1's evaluations, round 1's top 9 go through the same challenger code review as the main tournaments ([Code review before round 2](miner.md#code-review-before-round-2)), with this tournament's rules: the `side_rules` of [`challenger_code_review_config.json`](../validator/infrastructure/challenger_code_review_config.json).
 
 - The reviewer allows: reading the file at `ANSWERS_PATH`, its `"score"` field, branching on `SIDE_STAGE`, and adding a fresh adapter to the start model while you train.
 - The reviewer must be able to say how your script uses the answers rows. Keep that code short and plain.

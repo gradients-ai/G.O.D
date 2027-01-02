@@ -3,6 +3,7 @@
 from core.constants.environments import TrainingStartPoint
 from core.logging import get_logger
 from core.models.task_models import TaskType
+from validator.side_tournament import stages as _side_stages
 from validator.tasks.models import AnyTypeRawTask
 from validator.tasks.models import EnvRawTask
 from validator.tasks.models import InstructTextRawTask
@@ -19,19 +20,22 @@ TOURNAMENT_GPU_THRESHOLD_FOR_8X_H100 = 40.0
 TOURNAMENT_DPO_GPU_MULTIPLIER = 3
 TOURNAMENT_GRPO_GPU_MULTIPLIER = 2
 TOURNAMENT_KL_GPU_MULTIPLIER = 2
-# The Cascade tournament's round shape, GPUs and training hours per entrant (WanderingWeights, 2027-01-01; everything fits
-# one 8x H100 box). Change a round's shape here only (he may move R1 to 1 GPU x 2 h):
+# The Cascade tournament's round shape, GPUs and training hours per entrant (WanderingWeights, 2027-01-01 and 2027-01-02;
+# everything fits one 8x H100 box). Change a round's shape here only (he may move R1 to 1 GPU x 2 h):
 #   round 1 (IF, every entrant, in batches on the box)     SIDE_R1_GPU_REQUIREMENT x SIDE_R1_HOURS
-#   round 2 (maths, R1's top 8)                            SIDE_R2_GPU_REQUIREMENT x SIDE_R2_HOURS
-#   code round (the final, R2's top 2: side final.py)      SIDE_FINAL_GPU_REQUIREMENT x SIDE_FINAL_HOURS
+#   round 2 (maths, R1's top 9, in batches on the box)     SIDE_R2_GPU_REQUIREMENT x SIDE_R2_HOURS
+#   code round (the final, R2's top 3, all at once)        SIDE_FINAL_GPU_REQUIREMENT x SIDE_FINAL_HOURS
+# The final's finalists (stages.FINAL_FIELD, 3) train side by side: 3 x 2 H100 = 6 of the box's SIDE_BOX_GPU_COUNT, in one
+# window of SIDE_FINAL_HOURS, with 2 GPUs spare (checked below).
 # A side round task is told apart by its stage (the task's ds, side_stage_of_ds), so two rounds may share their hours.
 SIDE_R1_GPU_REQUIREMENT = GpuRequirement.H100_2X
 SIDE_R1_HOURS = 1.0
 SIDE_R2_GPU_REQUIREMENT = GpuRequirement.H100_2X
 SIDE_R2_HOURS = 2.0
-SIDE_FINAL_GPU_REQUIREMENT = GpuRequirement.H100_4X
+SIDE_FINAL_GPU_REQUIREMENT = GpuRequirement.H100_2X
 SIDE_FINAL_HOURS = 4.0  # placeholder (WanderingWeights, 2027-01-01)
 SIDE_MAX_GPU_COUNT = 4  # "absolute max is 4x" per entrant
+SIDE_BOX_GPU_COUNT = 8  # the Cascade tournament's training box: one 8x H100
 # stage value (validator/side_tournament/stages.Stage) -> its round's GPUs per entrant
 SIDE_STAGE_GPU_REQUIREMENTS: dict[str, GpuRequirement] = {
     "if": SIDE_R1_GPU_REQUIREMENT,
@@ -40,6 +44,8 @@ SIDE_STAGE_GPU_REQUIREMENTS: dict[str, GpuRequirement] = {
 }
 if any(item.gpu_count > SIDE_MAX_GPU_COUNT for item in SIDE_STAGE_GPU_REQUIREMENTS.values()):
     raise ValueError(f"A Cascade round is set above {SIDE_MAX_GPU_COUNT} GPUs per entrant")
+if _side_stages.FINAL_FIELD * SIDE_FINAL_GPU_REQUIREMENT.gpu_count > SIDE_BOX_GPU_COUNT:
+    raise ValueError(f"The Cascade final's {_side_stages.FINAL_FIELD} finalists do not fit one {SIDE_BOX_GPU_COUNT}-GPU box")
 
 
 def side_stage_of_ds(ds: str | None) -> str | None:

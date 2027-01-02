@@ -102,7 +102,7 @@ CODE_GRADING_START_SLACK_SECONDS = 1800
 # e.g. ssh://grader@10.0.0.5; unset: the local daemon), SIDE_CODE_GRADER_CPUS the CPUs each grading container gets,
 # SIDE_CODE_GRADER_IMAGE its image (default: the GRPO evaluator image), SIDE_CODE_GRADER_MEMORY its memory limit (docker
 # syntax; default from its CPUs, see CODE_GRADER_MEMORY_BASE_GB) and SIDE_CODE_GRADER_CONCURRENCY how many containers
-# this validator runs there at once (default stages.FINAL_FIELD: the final's code files are graded side by side).
+# this validator runs there at once (default stages.FINAL_FIELD: the final's models are evaluated side by side).
 CODE_GRADER_BACKEND_ENV = "SIDE_CODE_GRADER_BACKEND"
 CODE_GRADER_DOCKER_HOST_ENV = "SIDE_CODE_GRADER_DOCKER_HOST"
 CODE_GRADER_CPUS_ENV = "SIDE_CODE_GRADER_CPUS"

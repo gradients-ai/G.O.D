@@ -302,7 +302,8 @@ class DockerNetworkNoneRunner:
 
 def default_concurrency() -> int:
     """Grading containers at once when SIDE_CODE_GRADER_CONCURRENCY is unset: the final's field (stages.FINAL_FIELD), so
-    the code answers files of every entrant of the final are graded at the same time, one container each."""
+    the code evaluations of the final's models (the test set, never miners' answers files) are graded at the same time,
+    one container each."""
     from validator.side_tournament import stages
 
     return stages.FINAL_FIELD

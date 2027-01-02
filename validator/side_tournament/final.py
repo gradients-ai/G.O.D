@@ -1,7 +1,7 @@
 """Final (the code round), crown and verdict of the Cascade tournament (plan steps 16 and 18, decisions D4, D6 and D7, the
 crown and the round shape of 2027-01-01).
 
-run_final_step(tournament_id, finalists, config, start_model_repo) takes round 2's advancers (stages.FINAL_FIELD, 2, best
+run_final_step(tournament_id, finalists, config, start_model_repo) takes round 2's advancers (stages.FINAL_FIELD, 3, best
 first; the cascade in stages.py: R1 IF, R2 maths, the final code). start_model_repo is the relay's start model (round 2's
 published winner, or its start carried forward). It advances the final one step per call from what the database holds,
 and returns True once the verdict is recorded (a later call returns True at once, so the driver may call it every loop):
@@ -9,10 +9,10 @@ and returns True once the verdict is recorded (a later call returns True at once
 1. the boss plays no round and does not train (WanderingWeights, 2027-01-01): it is the previous champion's final model
    (boss_reference_repo) and its stored benchmark scores;
 2. the final task is created (rounds.create_side_round_task, round 4, the code stage) for the finalists: SIDE_FINAL_HOURS
-   on 4 x H100 each (gpu_requirements), from start_model_repo, each with its code answers file;
+   on 2 x H100 each, all at once (gpu_requirements), from start_model_repo, each with its code answers file;
 3. once its training has settled, every finalist that trained is evaluated on the code pool's final split (sharded_eval),
    all at once; a finalist whose eval fails FINAL_EVAL_ATTEMPTS times is out, as a failed training is (every one failing
-   parks the final for an operator); the better by mean is the challenger (ties by hotkey), the other the runner-up;
+   parks the final for an operator); the best by mean is the challenger (ties by hotkey), the second the runner-up;
 4. the challenger's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
    heldout:if and maths, no_regression_rule, as round 2), from week 2;
 5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, maths,
@@ -213,7 +213,7 @@ def place_payouts(
 ) -> list[tuple[int, str, float]]:
     """The payout rows (place, hotkey, share of miner emissions).
 
-    Week 1 (no champion): 1st the challenger (the code round's better finalist), 2nd the runner-up (the other) at the
+    Week 1 (no champion): 1st the challenger (the code round's best finalist), 2nd the runner-up (the second best) at the
     base share. Week 2+, the challenger takes the crown: 1st the challenger, 2nd the old boss's owner at the base share
     (bot default of 2027-01-01, as in the main tournaments where the old boss holds 2nd). Week 2+, the boss holds: 1st the
     boss's owner, 2nd the challenger at the base share plus SIDE_SECOND_PLACE_WIN_BONUS per crown benchmark it won against
@@ -300,12 +300,12 @@ async def _final_task_id(tournament_id: str, config: Config) -> str | None:
 # capacity, a pod or hub error, the code grader down, a bug: anything else). Each kind has its own attempt row, keyed
 # (SIDE_FINAL_ROUND_NUMBER, label), with the gates' backoff, so a restart keeps the counts:
 # - final_eval_label(hotkey), the finalist's own failures: after FINAL_EVAL_ATTEMPTS of them that finalist is out of the
-#   final ("its final eval failed"), as a failed training is, the operators are told, and the other finalist is judged
-#   alone. When every trained finalist is out this way the final is parked for an operator (final_operator retry resets
+#   final ("its final eval failed"), as a failed training is, the operators are told, and the other finalists are judged
+#   without it. When every trained finalist is out this way the final is parked for an operator (final_operator retry resets
 #   the counts, or fail).
 # - final_eval_infra_label(hotkey), our failures: never count against the finalist. Retried for ever with the backoff
 #   (doubling up to gates.GATE_RETRY_MAX_S); the operators are told from the FINAL_EVAL_ATTEMPTS-th on, once per try. The
-#   final waits: no verdict is drawn on the other finalist while one's eval fails through us.
+#   final waits: no verdict is drawn on the other finalists while one's eval fails through us.
 FINAL_EVAL_ATTEMPTS = bcst.GATE_EVAL_ATTEMPTS
 FINAL_EVAL_LABEL_PREFIX = "final-eval:"
 FINAL_EVAL_INFRA_LABEL_PREFIX = "final-eval-infra:"
@@ -376,7 +376,7 @@ async def _evaluate_finalists(
                     config,
                     f"Side final {tournament_id}: finalist {hotkey} is OUT of the final: its model failed its final eval "
                     f"{FINAL_EVAL_ATTEMPTS} times, each reported by the evaluator as the repo's own failure (last: "
-                    f"{state.get('last_error')}). The other finalist is judged alone. To evaluate it again: python -m "
+                    f"{state.get('last_error')}). The other finalists are judged without it. To evaluate it again: python -m "
                     f"ops.tools.side_tournament.final_operator retry {tournament_id} --final-evals",
                 )
         elif polled.state == benchmark_jobs.FAILED:
@@ -620,8 +620,8 @@ async def run_final_step(
     """Advance the final by one step; True once the verdict is recorded. Idempotent: every step reads the database first.
     finalists: round 2's advancers, best first (at most stages.FINAL_FIELD are played); each trains the code round from
     start_model_repo (None: the task's own model); the boss does not train. answers_urls: hotkey -> its cleaned code-stage
-    answers file, set on the final task when it is created. The challenger is the finalist that trained with the better
-    mean on the final split, the runner-up the other (a finalist whose training failed ranks after one that trained)."""
+    answers file, set on the final task when it is created. The challenger is the finalist that trained with the best
+    mean on the final split, the runner-up the second (a finalist whose training failed ranks after one that trained)."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         return True
@@ -833,7 +833,7 @@ async def _refuse_while_live(tournament_id: str, db) -> None:
 
 async def conclude_final_by_operator(tournament_id: str, finalists: list[str], config: Config) -> str:
     """Record the verdict from what the final holds now, for a final past its budget. The challenger is the evaluated
-    finalist with the better mean; it takes the crown only if its checks passed (week 2+: gates_passed True; a crown
+    finalist with the best mean; it takes the crown only if its checks passed (week 2+: gates_passed True; a crown
     never decided is not won, the boss holds); week 1 it wins. FinalOperatorError when no finalist was evaluated (use
     fail), a crown hold is still pending (decide it with crown_hold first) or a benchmark run is live (live_benchmark_runs).
     Returns the verdict text."""

@@ -777,19 +777,19 @@ async def _evaluate_round_one(world, vectors):
     return await step(world)
 
 
-async def test_the_code_review_runs_after_round_one_on_its_top_eight_and_the_next_replaces_a_caught_one(world):
-    hotkeys = [f"h{i}" for i in range(advance.ROUND_KEEP[1] + 1)]  # 9: one more than round 1 keeps
+async def test_the_code_review_runs_after_round_one_on_its_top_nine_and_the_next_replaces_a_caught_one(world):
+    hotkeys = [f"h{i}" for i in range(advance.ROUND_KEEP[1] + 1)]  # 10: one more than round 1 keeps
     for h in hotkeys:
         world.add(h)
     world.review_status = {"h1": "needs_review", "h2": "accepted"}
     assert await _to_round_one(world) == "r1-created"
     assert world.created(1) == hotkeys and "review" not in world.calls  # everyone plays round 1 unreviewed
     assert await _evaluate_round_one(world, _ranked_vectors(hotkeys)) == "r1-published"
-    # round 1's top 8 reviewed first; h1 (held past the window) and h2 (excluded) out, so h8 moves up and is reviewed too
-    assert world.reviewed == hotkeys[:8] + ["h8"] and world.calls.count("review") == 2
-    assert world.results[1]["advanced_hotkeys"] == ["h0", "h3", "h4", "h5", "h6", "h7", "h8"]
+    # round 1's top 9 reviewed first; h1 (held past the window) and h2 (excluded) out, so h9 moves up and is reviewed too
+    assert world.reviewed == hotkeys[:9] + ["h9"] and world.calls.count("review") == 2
+    assert world.results[1]["advanced_hotkeys"] == ["h0", "h3", "h4", "h5", "h6", "h7", "h8", "h9"]
     assert await step(world) == "r2-created"
-    assert world.created(2) == ["h0", "h3", "h4", "h5", "h6", "h7", "h8"]
+    assert world.created(2) == ["h0", "h3", "h4", "h5", "h6", "h7", "h8", "h9"]
     assert world.calls.count("review") == 2  # round 2 reviews nobody new
 
 
@@ -1112,7 +1112,7 @@ async def test_full_cascade_walk_relays_the_winner_without_the_boss(world):
     await _publish_round_one(world, _r1_vectors())
     r1 = world.results[1]
     assert r1["winner_hotkey"] == "h1" and r1["winner_repo"] == repo(1, "h1") and not r1["carried_forward"]
-    # a field of 5 is within round 1's top 8: everyone advances, once reviewed
+    # a field of 5 is within round 1's top 9: everyone advances, once reviewed
     assert r1["winner_revision"] == f"sha-{repo(1, 'h1')[-8:]}" and r1["advanced_hotkeys"] == hotkeys
     assert sorted(world.reviewed) == hotkeys
     assert r1["gates"]["status"] == "not_built" and r1["gates_passed"] is None
@@ -1126,18 +1126,20 @@ async def test_full_cascade_walk_relays_the_winner_without_the_boss(world):
     task2 = world.task_of(2)
     assert world.answers_urls[(task2, "h2")].endswith(f"{TID}/maths/h2/cleaned.json")
     assert await step(world) == "r2-training"
-    world.settle_round(2, {"h1": [1.0] * 19 + [0.0], "h2": [1.0] * 20, "h3": [0.0] * 20, "h4": [0.0] * 20, "h5": [0.0] * 20})
+    world.settle_round(
+        2, {"h1": [1.0] * 19 + [0.0], "h2": [1.0] * 20, "h3": [1.0] * 16 + [0.0] * 4, "h4": [0.0] * 20, "h5": [0.0] * 20}
+    )
     assert await step(world) == "r2-evals"
     assert await step(world) == "r2-published"
     r2 = world.results[2]
-    assert r2["winner_hotkey"] == "h2" and r2["advanced_hotkeys"] == ["h2", "h1"]  # round 2 keeps 2
+    assert r2["winner_hotkey"] == "h2" and r2["advanced_hotkeys"] == ["h2", "h1", "h3"]  # round 2 keeps 3
 
-    # the final (code round): round 2's two advancers, both from round 2's winner, each with its code answers
+    # the final (code round): round 2's three advancers, all from round 2's winner, each with its code answers
     assert await step(world) == "final"
     call = world.final_calls[-1]
-    assert call["finalists"] == ["h2", "h1"] and BOSS not in call["finalists"]
+    assert call["finalists"] == ["h2", "h1", "h3"] and BOSS not in call["finalists"]
     assert call["start"] == repo(2, "h2") and world.results[FINAL]["stage"] == "code"
-    assert call["answers_urls"] == {h: f"https://s3/{reveal.cleaned_object_key(TID, h, 'code')}" for h in ("h2", "h1")}
+    assert call["answers_urls"] == {h: f"https://s3/{reveal.cleaned_object_key(TID, h, 'code')}" for h in ("h2", "h1", "h3")}
     world.final_done = True
     world.verdict = {"winner_hotkey": "h2", "verdict_text": "h2 takes the crown"}
     assert await step(world) == "awaiting-sign-off"
@@ -1413,7 +1415,7 @@ async def test_an_operator_verdict_past_the_budget_leaves_the_tournament_to_the_
 
 
 async def test_a_final_past_12_hours_still_runs_within_its_budget(world):
-    """Two finalists training one after the other already take 8 h: the budget covers training, the code eval, the
+    """The finalists' training (all three at once) already takes 4 h: the budget covers training, the code eval, the
     gates and every Lium attempt, so the final is still called 13 h after round 2."""
     world.add("h1")
     assert await _to_round_one(world) == "r1-created"
@@ -1431,11 +1433,13 @@ async def test_a_final_past_12_hours_still_runs_within_its_budget(world):
 def test_the_final_budget_covers_every_step(monkeypatch):
     from ops.tools.benchmarks import constants as bcst
     from validator.side_tournament import lium
-    from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
+    from validator.tournament import gpu_requirements as gpu
 
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", False)
+    # the three finalists train at once: 3 x 2 H100 fit the 8-GPU box, one window
+    assert stages.FINAL_FIELD * gpu.SIDE_FINAL_GPU_REQUIREMENT.gpu_count <= gpu.SIDE_BOX_GPU_COUNT
     parts = (
-        stages.FINAL_FIELD * SIDE_FINAL_HOURS
+        gpu.SIDE_FINAL_HOURS
         + driver.SIDE_FINAL_EVAL_HOURS
         + driver.SIDE_FINAL_GATE_HOURS
         + lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600
@@ -1447,7 +1451,7 @@ def test_the_final_budget_covers_every_step(monkeypatch):
     # TB2 (both models at once, then each one's verification) runs alongside the crown runner: the longer branch counts
     crown = lium.LIUM_ATTEMPTS * lium.LIUM_RUN_ESTIMATE_S / 3600 + driver.SIDE_FINAL_VERIFY_HOURS
     with_tb2 = driver.final_stage_hours({})
-    assert with_tb2 >= parts - crown + max(crown, driver.tb2_hours()) and with_tb2 == 35.83
+    assert with_tb2 >= parts - crown + max(crown, driver.tb2_hours()) and with_tb2 == 30.83
     assert driver.tb2_hours() == (lium.tb2_run_estimate_s() + lium.tb2_verify_estimate_s()) / 3600
     assert driver.final_stage_hours({"SIDE_FINAL_STAGE_HOURS": "50"}) == 50.0
     for bad in ("x", "-3", "0", "nan"):  # a bad override is logged and the computed budget used
@@ -1455,7 +1459,7 @@ def test_the_final_budget_covers_every_step(monkeypatch):
 
 
 async def test_round_keep_is_the_cascade_cut():
-    assert advance.ROUND_KEEP == {1: stages.R2_FIELD, 2: stages.FINAL_FIELD} == {1: 8, 2: 2}
+    assert advance.ROUND_KEEP == {1: stages.R2_FIELD, 2: stages.FINAL_FIELD} == {1: 9, 2: 3}
     assert driver.SIDE_ROUND_NUMBERS == (1, 2) and driver.FINAL_STAGE.round_number == FINAL
     assert [item.stage.value for item in driver.CASCADE_ROUNDS] == ["if", "maths"]
 

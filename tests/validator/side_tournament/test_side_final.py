@@ -1,8 +1,9 @@
 """Side tournament final (the code round), crown and verdict (validator/side_tournament/final.py) and the rounds' GPU tiers.
 
-- The final is the cascade's code round for round 2's top 2 (stages.FINAL_FIELD), from the relay's start model, each with
-  its code-stage answers file, SIDE_FINAL_HOURS on SIDE_FINAL_GPU_REQUIREMENT (4 x H100) each. The boss does not train.
-- The challenger is the finalist that trained with the better mean on the code pool's final split; the other is the
+- The final is the cascade's code round for round 2's top 3 (stages.FINAL_FIELD), from the relay's start model, each with
+  its code-stage answers file, SIDE_FINAL_HOURS on SIDE_FINAL_GPU_REQUIREMENT (2 x H100) each, all at once. The boss does
+  not train.
+- The challenger is the finalist that trained with the best mean on the code pool's final split; the second is the
   runner-up (a finalist whose training failed ranks after one that trained).
 - Week 1 (no previous champion): no crown, no regression check. The challenger wins, is paid 1st (the runner-up 2nd),
   becomes the champion, and its crown benchmark vectors are evaluated alone and stored (they are the boss's once it holds).
@@ -43,6 +44,7 @@ from validator.tournament.models import TournamentParticipant
 TID = "tourn_side_20261231"
 PREV_TID = "tourn_side_20261224"
 A, B, C = "5Aaaaaaaaaaaaaaaa", "5Bbbbbbbbbbbbbbbb", "5Ccccccccccccccc"  # C: the previous champion
+D = "5Ddddddddddddddd"
 BOSS = EMISSION_BURN_HOTKEY
 TASK_ID = str(uuid.uuid4())
 N = 400
@@ -442,13 +444,13 @@ async def test_week_two_finalist_passing_the_regression_checks_and_the_crown_win
 
 
 @pytest.mark.asyncio
-async def test_the_code_round_trains_round_two_s_top_two(monkeypatch):
+async def test_the_code_round_trains_round_two_s_top_three(monkeypatch):
     world = World(PREVIOUS)
     config = world.install(monkeypatch)
-    assert await _step(config, finalists=(A, B, C)) is False  # at most stages.FINAL_FIELD play
+    assert await _step(config, finalists=(A, B, D, C)) is False  # at most stages.FINAL_FIELD play
     number, hotkeys, hours, start, answers = world.create_args
     assert (number, hours, start) == (4, gpu_requirements.SIDE_FINAL_HOURS, START)
-    assert hotkeys == [A, B]  # round 2's top 2; the boss does not train
+    assert hotkeys == [A, B, D]  # round 2's top 3; the boss does not train
     assert answers == URLS
     assert BOSS not in world.participants  # the final never adds the boss
     results = await _drive(world, config)
@@ -848,7 +850,9 @@ def test_each_round_has_its_own_gpus_and_hours():
     g = gpu_requirements
     assert (g.SIDE_R1_GPU_REQUIREMENT, g.SIDE_R1_HOURS) == (GpuRequirement.H100_2X, 1.0)  # R1 IF: 2 H100 x 1 h
     assert (g.SIDE_R2_GPU_REQUIREMENT, g.SIDE_R2_HOURS) == (GpuRequirement.H100_2X, 2.0)  # R2 maths: 2 H100 x 2 h
-    assert (g.SIDE_FINAL_GPU_REQUIREMENT, g.SIDE_FINAL_HOURS) == (GpuRequirement.H100_4X, 4.0)  # code: 4 H100 x 4 h
+    assert (g.SIDE_FINAL_GPU_REQUIREMENT, g.SIDE_FINAL_HOURS) == (GpuRequirement.H100_2X, 4.0)  # code: 2 H100 x 4 h
+    # the final's three train at once on one 8x H100 box: 3 x 2 = 6, 2 spare
+    assert final.stages.FINAL_FIELD * g.SIDE_FINAL_GPU_REQUIREMENT.gpu_count == 6 <= g.SIDE_BOX_GPU_COUNT == 8
     assert max(item.gpu_count for item in g.SIDE_STAGE_GPU_REQUIREMENTS.values()) <= g.SIDE_MAX_GPU_COUNT == 4
     assert set(g.SIDE_STAGE_GPU_REQUIREMENTS) == {item.stage.value for item in final.stages.CASCADE}
     assert _side_requirement("if", g.SIDE_R1_HOURS) == g.SIDE_R1_GPU_REQUIREMENT
@@ -882,10 +886,10 @@ def test_side_stage_of_ds_reads_the_stage_source_ref():
         assert gpu_requirements.side_stage_of_ds(ds) is None
 
 
-def test_the_final_task_by_hours_alone_gets_four_gpus():
+def test_the_final_task_by_hours_alone_gets_its_two_gpus():
     kwargs = dict(model_id=AFFINE_GRPO_MODEL_ID, training_start_point=TrainingStartPoint.OWN_PREVIOUS_ROUND)
     final_req = gpu_requirements.get_tournament_gpu_requirement(TaskType.GRPOTASK, 0, hours_to_complete=4.0, **kwargs)
-    assert final_req == GpuRequirement.H100_4X  # "absolute max is 4x"
+    assert final_req == gpu_requirements.SIDE_FINAL_GPU_REQUIREMENT == GpuRequirement.H100_2X
     round_req = gpu_requirements.get_tournament_gpu_requirement(TaskType.GRPOTASK, 0, hours_to_complete=2.0, **kwargs)
     assert round_req == GpuRequirement.H100_2X
     plain = gpu_requirements.get_tournament_gpu_requirement(

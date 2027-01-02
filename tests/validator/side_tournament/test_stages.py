@@ -25,8 +25,8 @@ class TestRegistry:
         assert [(item.round_number, item.stage.value) for item in stages.CASCADE] == [(1, "if"), (2, "maths"), (4, "code")]
         assert stages.CASCADE_ROUND_NUMBERS == (1, 2, SIDE_FINAL_ROUND_NUMBER)
         assert [item.is_final for item in stages.CASCADE] == [False, False, True]
-        assert [item.keep_after for item in stages.CASCADE] == [8, 2, None]
-        assert (stages.R2_FIELD, stages.FINAL_FIELD) == (8, 2)
+        assert [item.keep_after for item in stages.CASCADE] == [9, 3, None]
+        assert (stages.R2_FIELD, stages.FINAL_FIELD) == (9, 3)
 
     def test_round_to_stage_and_back(self):
         assert [stages.stage_of_round(n) for n in (1, 2, 4)] == [stages.Stage.IF, stages.Stage.MATHS, stages.Stage.CODE]

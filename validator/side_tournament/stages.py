@@ -2,13 +2,14 @@
 factory and the checks read (build plan C1, with the decisions of 2027-01-01).
 
     round            stage            field in          GPUs per entrant   hours   cut
-    round 1          IF      ('if')     every entrant     2 x H100           1       top 8 (R2_FIELD)
-    round 2          maths   ('maths')  R1's top 8        2 x H100           2       top 2 (FINAL_FIELD)
-    final (round 4)  code    ('code')   R2's top 2        4 x H100           4       the code winner, then the crown
+    round 1          IF      ('if')     every entrant     2 x H100           1       top 9 (R2_FIELD)
+    round 2          maths   ('maths')  R1's top 9        2 x H100           2       top 3 (FINAL_FIELD)
+    final (round 4)  code    ('code')   R2's top 3        2 x H100           4       the code winner, then the crown
 
-(WanderingWeights, 2027-01-01; the GPUs and hours are constants in validator/tournament/gpu_requirements.py, SIDE_R1_*,
-SIDE_R2_* and SIDE_FINAL_*.) Round 1 has no entrant cap: its players train in batches on the tournament GPUs. The Claude
-code review runs before round 2 on round 1's top 8 (driver), not before round 1. There is no round 3: the final keeps
+(WanderingWeights, 2027-01-01 and 2027-01-02: "9 -> 3 -> 1"; the GPUs and hours are constants in
+validator/tournament/gpu_requirements.py, SIDE_R1_*, SIDE_R2_* and SIDE_FINAL_*; hours are placeholders.) Round 1 has no
+entrant cap: its players train in batches on the tournament GPUs; the final's 3 train at once (3 x 2 of the box's 8). The
+Claude code review runs before round 2 on round 1's top 9 (driver), not before round 1. There is no round 3: the final keeps
 SIDE_FINAL_ROUND_NUMBER (4), the key the lifecycle, the orchestrator and the final already use for the final task. The
 boss trains in no round; the code round's winner meets its stored benchmark scores (the crown, final.py). Each miner
 submits once, before round 1: one repo (script) and one answers file per stage. Each stage has its own hidden pool,
@@ -84,10 +85,11 @@ DATASET_POOL_AUDIT_FILE_ENV = "SIDE_DATASET_POOL_AUDIT_FILE_{stage}"
 DATASET_POOL_AUDIT_SHA256_ENV = "SIDE_DATASET_POOL_AUDIT_SHA256_{stage}"
 
 ROUND_QUESTIONS = 500  # decision 2027-01-01: 500 questions per round and in the final
-# The field of each round after round 1 (WanderingWeights, 2027-01-01): round 1's top 8 play round 2 (reviewed first, a
-# caught one replaced by the next from round 1); round 2's top 2 play the code round (2 x 4 H100: one 8x box).
-R2_FIELD = 8
-FINAL_FIELD = 2
+# The field of each round after round 1 (WanderingWeights, 2027-01-02: "9 -> 3 -> 1"): round 1's top 9 play round 2
+# (reviewed first, a caught one replaced by the next from round 1); round 2's top 3 play the code round (3 x 2 H100 at
+# once on one 8x box, gpu_requirements.SIDE_FINAL_*).
+R2_FIELD = 9
+FINAL_FIELD = 3
 TOP_UP_QUESTIONS = 500  # one top-up of an undecided cut (extensions.EXTENSION_QUESTIONS)
 GATE_QUESTIONS = 300  # bot default: each held-out gate split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
 
