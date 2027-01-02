@@ -300,6 +300,27 @@ class DockerNetworkNoneRunner:
         return output.model_copy(update={"held_seconds": held_seconds})
 
 
+def default_concurrency() -> int:
+    """Grading containers at once when SIDE_CODE_GRADER_CONCURRENCY is unset: the final's field (stages.FINAL_FIELD), so
+    the code answers files of every entrant of the final are graded at the same time, one container each."""
+    from validator.side_tournament import stages
+
+    return stages.FINAL_FIELD
+
+
+def configured_concurrency(environ: dict[str, str] | None = None) -> int:
+    """SIDE_CODE_GRADER_CONCURRENCY, else default_concurrency(). CodeGraderNotConfigured when it is not an integer >= 1."""
+    environ = os.environ if environ is None else environ
+    raw = (environ.get(vcst.CODE_GRADER_CONCURRENCY_ENV) or "").strip()
+    try:
+        concurrency = int(raw) if raw else default_concurrency()
+    except ValueError as e:
+        raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_CONCURRENCY_ENV} is an integer: {e}") from e
+    if concurrency < 1:
+        raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_CONCURRENCY_ENV} must be at least 1")
+    return concurrency
+
+
 def runner_from_env(environ: dict[str, str] | None = None) -> CodeGradingRunner | None:
     """The configured runner, or None when SIDE_CODE_GRADER_BACKEND is unset. CodeGraderNotConfigured for a bad setting."""
     environ = os.environ if environ is None else environ
@@ -310,11 +331,11 @@ def runner_from_env(environ: dict[str, str] | None = None) -> CodeGradingRunner 
         raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_BACKEND_ENV}={backend!r}: only {vcst.CODE_GRADER_DOCKER_BACKEND!r}")
     try:
         cpus = int(environ.get(vcst.CODE_GRADER_CPUS_ENV, ""))
-        concurrency = int(environ.get(vcst.CODE_GRADER_CONCURRENCY_ENV) or 1)
     except ValueError as e:
-        raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_CPUS_ENV} and {vcst.CODE_GRADER_CONCURRENCY_ENV} are integers: {e}")
-    if cpus < 1 or concurrency < 1:
-        raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_CPUS_ENV} and {vcst.CODE_GRADER_CONCURRENCY_ENV} must be at least 1")
+        raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_CPUS_ENV} is an integer: {e}") from e
+    if cpus < 1:
+        raise CodeGraderNotConfigured(f"{vcst.CODE_GRADER_CPUS_ENV} must be at least 1")
+    concurrency = configured_concurrency(environ)
     return DockerNetworkNoneRunner(
         cpus=cpus,
         image=environ.get(vcst.CODE_GRADER_IMAGE_ENV) or docker_cst.GRPO_EVALUATOR_DOCKER_IMAGE,

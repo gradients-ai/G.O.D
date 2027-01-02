@@ -599,10 +599,21 @@ def test_no_grader_is_configured_until_the_backend_is_set():
     )
 
 
+def test_the_grader_runs_one_container_per_finalist_by_default():
+    """The final's code answers files are graded side by side (WanderingWeights, 2 Jan): one container per entrant."""
+    from validator.side_tournament import stages
+
+    runner = code_grader.runner_from_env({vcst.CODE_GRADER_BACKEND_ENV: "docker", vcst.CODE_GRADER_CPUS_ENV: "8"})
+    assert runner.concurrency == stages.FINAL_FIELD == code_grader.configured_concurrency({})
+    assert code_grader.configured_concurrency({vcst.CODE_GRADER_CONCURRENCY_ENV: "1"}) == 1
+
+
 @pytest.mark.parametrize(
     "environ",
     [
         {vcst.CODE_GRADER_BACKEND_ENV: "kubernetes", vcst.CODE_GRADER_CPUS_ENV: "8"},
+        {vcst.CODE_GRADER_BACKEND_ENV: "docker", vcst.CODE_GRADER_CPUS_ENV: "8", vcst.CODE_GRADER_CONCURRENCY_ENV: "0"},
+        {vcst.CODE_GRADER_BACKEND_ENV: "docker", vcst.CODE_GRADER_CPUS_ENV: "8", vcst.CODE_GRADER_CONCURRENCY_ENV: "x"},
         {vcst.CODE_GRADER_BACKEND_ENV: "docker"},
         {vcst.CODE_GRADER_BACKEND_ENV: "docker", vcst.CODE_GRADER_CPUS_ENV: "0"},
         {vcst.CODE_GRADER_BACKEND_ENV: "docker", vcst.CODE_GRADER_CPUS_ENV: "many"},
