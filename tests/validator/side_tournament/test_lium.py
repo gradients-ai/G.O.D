@@ -1434,7 +1434,7 @@ async def test_results_refused_by_our_slice_check_are_held_and_told_once_and_kep
 
     async def refusing(*args, **kwargs):
         finish_env.runpod_calls.append(args[2])
-        raise lium.CrownResultsError("maths: the Runpod slice did not run with the box's settings")
+        raise lium.CrownCheckRefused("maths: the Runpod slice did not run with the box's settings")
 
     monkeypatch.setattr(lium, "runpod_slice_scores", refusing)
     job = finish_env.job
@@ -1461,10 +1461,52 @@ async def test_results_refused_by_our_slice_check_are_held_and_told_once_and_kep
     async def rows(tid, db, benchmark=None, round_number=None):
         return [{"hotkey": "org/fin", "details": finish_env.statuses["org/fin"]}]
 
+    dropped = []
+
+    async def drop_shards(tid, hotkey, db):
+        dropped.append((tid, hotkey))
+        return 1
+
     monkeypatch.setattr(lium.side_sql, "get_side_benchmarks", rows)
+    monkeypatch.setattr(lium.side_sql, "delete_finished_side_eval_shards", drop_shards)
     rentals = lium.MemoryRentals()
     assert await lium.reset_crown_status("t1", 3, None, rentals=rentals) == ["org/fin"]
+    # review M1 (f040663b): the refused slice's stored shard rows go, so the retry runs the slice again, not reuses it
+    assert dropped == [("t1", lium.VERIFY_LABEL_PREFIX + "org/fin")]
     again = finish_env.statuses["org/fin"]
     assert again["status"] == lium.CHECKING_BENCHMARKS and again["results_path"] == checking["results_path"]
     assert prefix + lium.RESULTS_FILE in finish_env.bucket.files  # not moved aside
     assert not (await rentals.get(lium._crown_pod_name(runner.job_sha256(job))) or {}).get("held_executors")
+
+
+async def test_a_results_file_that_cannot_be_used_is_held_as_in_doubt_not_trusted(finish_env, monkeypatch):
+    """Review L1 (f040663b): only our own check's refusal keeps the results and the node; a results file that cannot be
+    used (not this job's, no generations) is held with results_trusted False, so a retry sets it aside."""
+    from validator.side_tournament import benchmark_jobs
+    from validator.side_tournament import gates
+
+    monkeypatch.setattr(benchmark_jobs, "GRACE_S", 0.5)
+    alerts = []
+
+    async def alert(config, message):
+        alerts.append(message)
+
+    async def unusable(path, job):
+        raise lium.CrownResultsError("the results file is not of this job")
+
+    monkeypatch.setattr(gates, "alert_operators", alert)
+    monkeypatch.setattr(lium, "read_bucket_results", unusable)
+    job = finish_env.job
+    prefix = lium.bucket_prefix("t1", "org/fin")
+    finish_env.statuses["org/fin"] = {
+        "job_sha256": runner.job_sha256(job),
+        "status": lium.CHECKING_BENCHMARKS,
+        "results_path": prefix + lium.RESULTS_FILE,
+        "from_lium": True,
+        "lium_executor": "e-good",
+    }
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
+    held = finish_env.statuses["org/fin"]
+    assert held["status"] == lium.BENCHMARKS_HELD and held["results_trusted"] is False
+    assert "cannot be used" in held["reason"] and len(alerts) == 1 and "another node" in alerts[0]

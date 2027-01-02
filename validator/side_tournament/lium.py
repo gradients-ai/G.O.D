@@ -532,6 +532,11 @@ class CrownResultsError(RuntimeError):
     """A results file that cannot be used: another job, a missing or malformed generation, a grading failure."""
 
 
+class CrownCheckRefused(CrownResultsError):
+    """The node's results were graded, then refused on our side: the Runpod slice ran with other settings, or the stored
+    gate plan is another set. The results are not in doubt (results_trusted); our check is."""
+
+
 @dataclass(frozen=True)
 class LiumConfig:
     api_key: str
@@ -1542,7 +1547,7 @@ async def runpod_slice_scores(
         repo=repo, revision=revision, decoding=canonical_settings_json(expected), test_set_sha256=set_hash
     ).digest()
     if combined.run_fingerprint != fingerprint:  # e.g. an evaluator image that does not read GRPO_EVAL_DECODING
-        raise CrownResultsError(f"{bench.name}: the Runpod slice did not run with the box's settings")
+        raise CrownCheckRefused(f"{bench.name}: the Runpod slice did not run with the box's settings")
     by_id = dict(zip(combined.question_ids, combined.scores))
     return [by_id[qid] for qid in slice_ids]
 
@@ -1556,7 +1561,7 @@ async def store_vectors(
     if not sets:
         plan = await sharded_eval.plan_sharded_eval(tournament_id, bench.key, bench.gate_set.question_ids, db)
     if evals.question_set_sha256(plan) != bench.gate_set.set_hash:
-        raise CrownResultsError(f"{bench.name}: the stored gate plan is another set")
+        raise CrownCheckRefused(f"{bench.name}: the stored gate plan is another set")
     set_hash = bench.gate_set.set_hash
     run_fingerprint = evals.EvalFingerprint(
         repo=repo, revision=revision, decoding=canonical_settings_json(settings), test_set_sha256=set_hash
@@ -1877,20 +1882,33 @@ async def crown_benchmarks_step(
         )
         if polled.state == benchmark_jobs.FAILED:
             if isinstance(polled.error, CrownResultsError):
-                # Graded, then refused on our side (the Runpod slice ran with other settings, e.g. an evaluator image that
-                # does not read GRPO_EVAL_DECODING, or the stored plan is another set): every later step would refuse it
-                # the same way. Held for a person, told once; the node's results are not in doubt (results_trusted: an
-                # operator retry keeps them and the node).
-                reason = f"the results at {path} were graded but refused: {polled.error}"
                 latest = await _status(tournament_id, round_number, label, db) or status
-                held = {**base, **latest, "status": BENCHMARKS_HELD, "reason": reason, "results_trusted": True}
+                if isinstance(polled.error, CrownCheckRefused):
+                    # Graded, then refused on our side (the Runpod slice ran with other settings, e.g. an evaluator image
+                    # that does not read GRPO_EVAL_DECODING, or the stored plan is another set): every later step would
+                    # refuse it the same way. Held for a person, told once; the node's results are not in doubt
+                    # (results_trusted: an operator retry keeps them and the node, and runs the slice again).
+                    reason = f"the results at {path} were graded but refused: {polled.error}"
+                    held = {**base, **latest, "status": BENCHMARKS_HELD, "reason": reason, "results_trusted": True}
+                    advice = (
+                        f"check that the evaluator image reads GRPO_EVAL_DECODING, then python -m "
+                        f"ops.tools.side_tournament.final_operator retry {tournament_id} (the results and the node are "
+                        f"kept, the Runpod slice runs again)"
+                    )
+                else:
+                    # The results file itself cannot be used (not JSON, another job, no or unreadable generations): it is
+                    # what is in doubt. A retry sets it aside and does not rent that node again.
+                    reason = f"the results at {path} cannot be used: {polled.error}"
+                    held = {**base, **latest, "status": BENCHMARKS_HELD, "reason": reason, "results_trusted": False}
+                    advice = (
+                        f"look at the results file, then python -m ops.tools.side_tournament.final_operator retry "
+                        f"{tournament_id} (a new run on another node)"
+                    )
                 await _set_status(tournament_id, round_number, label, held, db)
                 await gates.alert_operators(
                     config,
                     f"Crown benchmarks {tournament_id} {label}: HELD, {reason}. Not tried again until an operator acts: "
-                    f"check that the evaluator image reads GRPO_EVAL_DECODING, then python -m "
-                    f"ops.tools.side_tournament.final_operator retry {tournament_id} (the results and the node are kept), "
-                    f"or fail {tournament_id}",
+                    f"{advice}, or fail {tournament_id}",
                 )
             else:
                 await _count_failure(tournament_id, round_number, label, status, "finish_failures", polled.error, config)
@@ -1962,9 +1980,11 @@ async def reset_crown_status(tournament_id: str, round_number: int, db, rentals:
                 await hold_executor(rentals, _crown_pod_name(details["job_sha256"]), str(details["lium_executor"]))
         fresh = {"reset_at": gates._now().isoformat()}
         if details.get("status") == BENCHMARKS_HELD and details.get("results_trusted"):
-            # graded results refused on our side: checked again from the bucket, no new run
+            # graded results refused on our side: checked again from the bucket, no new run. The refused Runpod slice's
+            # stored shard rows are dropped, so the slice runs again (with the mended image) instead of being reused.
             kept = ("job_sha256", "job_path", "results_path", "from_lium", "lium_executor", "slice")
             fresh.update({key: details[key] for key in kept if key in details}, status=CHECKING_BENCHMARKS)
+            await side_sql.delete_finished_side_eval_shards(tournament_id, f"{VERIFY_LABEL_PREFIX}{row['hotkey']}", db)
         await _set_status(tournament_id, round_number, row["hotkey"], fresh, db)
         reset.append(row["hotkey"])
     return reset

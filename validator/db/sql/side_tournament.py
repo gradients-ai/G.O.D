@@ -809,6 +809,22 @@ async def drop_stale_side_eval_shard(
         return bool(status) and status.split()[-1] == "1"
 
 
+async def delete_finished_side_eval_shards(tournament_id: str, hotkey: str, psql_db: PSQLDB) -> int:
+    """Drop every shard row of one ledger hotkey (any round number) that is not running, so the next run of those shards
+    runs again instead of reusing a stored result (lium.reset_crown_status: a refused Runpod slice). The count dropped."""
+    async with await psql_db.connection() as connection:
+        connection: Connection
+        status = await connection.execute(
+            f"""
+            DELETE FROM {cst.SIDE_EVAL_SHARDS_TABLE}
+            WHERE tournament_id = $1 AND hotkey = $2 AND status <> 'running'
+            """,
+            tournament_id,
+            hotkey,
+        )
+        return int(status.split()[-1]) if status else 0
+
+
 async def release_side_eval_shards_of_ended_tournaments(psql_db: PSQLDB) -> int:
     """Drop the running shard rows of completed or cancelled tournaments (no step re-attaches to them): their GPU
     reservations stop counting against the eval cap. The number dropped."""
