@@ -1256,6 +1256,23 @@ async def test_a_winner_repo_that_is_not_full_weights_is_passed_over(world):
     r1 = world.results[1]
     assert r1["winner_hotkey"] == "h2"
     assert r1["candidates_tried"][0]["rejected"].startswith("has adapter_config.json")
+    assert r1["advanced_hotkeys"] == ["h2"]  # an adapter fails the round: not carried to round 2
+    assert await step(world) == "r2-created"
+    assert world.created(2) == ["h2"] and world.starts[2] == repo(1, "h2")
+
+
+async def test_an_adapter_upload_in_round_one_fails_its_eval_and_is_not_in_round_two(world):
+    """Full weights only: no adapters (LoRA/PEFT). h1 uploads an adapter: the evaluator refuses it (the repo's own
+    failure, single_grpo_absolute.FULL_WEIGHTS_ONLY_REASON), so h1 has no round 1 vector, is not in the cut and does not
+    play round 2."""
+    for h in ("h1", "h2", "h3"):
+        world.add(h)
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h2": [1.0] * 8 + [0.0] * 2, "h3": [1.0] * 5 + [0.0] * 5})  # h1: eval failed
+    r1 = world.results[1]
+    assert r1["winner_hotkey"] == "h2" and "h1" not in r1["advanced_hotkeys"]
+    assert await step(world) == "r2-created"
+    assert "h1" not in world.created(2) and world.starts[2] == repo(1, "h2")
 
 
 async def test_a_boss_row_in_a_round_is_never_a_winner_an_advancer_or_a_player(world):

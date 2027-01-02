@@ -1396,6 +1396,9 @@ async def build_job(
     tournament_id: str, label: str, repo: str, revision: str, original_model: str, benches: list[CrownBench]
 ) -> CrownJob:
     files = await asyncio.to_thread(HUB_FILE_HASHES, repo, revision)
+    adapters = sorted(n for n in files if n == "adapter_config.json" or n.rsplit("/", 1)[-1].startswith("adapter_model."))
+    if adapters:  # never reached by a finalist (its final eval refuses adapters): full weights only, no LoRA/PEFT
+        raise CrownResultsError(f"{repo}@{revision[:12]} is an adapter ({', '.join(adapters[:3])}): full weights only")
     if not any(name.endswith(".safetensors") for name in files):
         raise CrownResultsError(f"{repo}@{revision[:12]} lists no safetensors weights")
     return CrownJob(

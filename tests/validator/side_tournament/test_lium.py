@@ -1510,3 +1510,12 @@ async def test_a_results_file_that_cannot_be_used_is_held_as_in_doubt_not_truste
     held = finish_env.statuses["org/fin"]
     assert held["status"] == lium.BENCHMARKS_HELD and held["results_trusted"] is False
     assert "cannot be used" in held["reason"] and len(alerts) == 1 and "another node" in alerts[0]
+
+
+async def test_the_crown_job_refuses_an_adapter_repo(monkeypatch):
+    """Full weights only: a repo with adapter files never gets a crown job (its safetensors are an adapter's)."""
+    monkeypatch.setattr(
+        lium, "HUB_FILE_HASHES", lambda repo, revision: {"adapter_config.json": None, "adapter_model.safetensors": None}
+    )
+    with pytest.raises(lium.CrownResultsError, match="full weights only"):
+        await lium.build_job("t1", "org/fin", "org/fin", "a" * 40, "org/base", [])

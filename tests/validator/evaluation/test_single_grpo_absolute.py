@@ -432,6 +432,26 @@ def test_lora_is_refused_unmerged_when_full_weights_are_required(sga, hub):
     assert FakeSampler.instances == []
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"adapter_model.safetensors": b""},  # adapter weights without their config
+        {"adapter_config.json": b"{}"},  # a config beside full weights
+        {"sub/adapter_model.bin": b""},
+    ],
+)
+def test_any_adapter_file_fails_a_full_weights_eval_with_the_miner_facing_reason(sga, hub, extra):
+    """The Cascade tournament: full weights only, no adapters (LoRA/PEFT); an adapter upload fails the round (the repo's
+    fault, never ours), even with full weights beside it."""
+    hub.repos[SUBMISSION] = {**full_model_files(), **extra}
+
+    evaluation_error, error = failure(sga.generate(job().model_copy(update={"require_full_weights": True})))
+
+    assert evaluation_error is False
+    assert sga.FULL_WEIGHTS_ONLY_REASON in error and "adapter" in error
+    assert FakeSampler.instances == []
+
+
 def test_full_weights_are_checked_against_the_original_model_when_required(sga, hub):
     """Full weights descend from the original model through every round, so the fine-tune check and the tensor checks
     still compare against it."""

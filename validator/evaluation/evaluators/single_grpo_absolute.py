@@ -90,6 +90,9 @@ from validator.evaluation.model_checks import model_is_a_finetune
 logger = get_logger(__name__)
 
 LORA_CONFIG_FILE = "adapter_config.json"
+LORA_WEIGHTS_PREFIX = "adapter_model."  # adapter_model.safetensors / .bin: PEFT adapter weights
+# MINER-FACING (the Cascade tournament): the reason an adapter upload fails its round.
+FULL_WEIGHTS_ONLY_REASON = "full weights only: no adapters (LoRA/PEFT); an adapter upload fails the round"
 CONFIG_FILE = "config.json"
 SAFETENSORS_INDEX_FILE = "model.safetensors.index.json"
 # Shard names are downloaded as allow_patterns: plain file names only, so no glob character or path reaches the hub client.
@@ -505,11 +508,15 @@ def _model_to_serve(job: GrpoGenerationJob, original_config: dict, max_model_len
     if job.repo == job.original_model:
         return ModelToServe(path=job.repo, is_finetune=False)
     listing = _fetch_from_submission("repo could not be listed", lambda: _list_repo(job.repo))
+    adapter_files = sorted(
+        name for name in listing.files if name == LORA_CONFIG_FILE or name.rsplit("/", 1)[-1].startswith(LORA_WEIGHTS_PREFIX)
+    )
+    if job.require_full_weights and adapter_files:
+        # The miner trained from its own starting model, not original_model: merging there would score another model.
+        # Never merged, whatever else the repo holds (adapter_config.json or adapter_model.* alone is enough).
+        raise SubmissionUnusable(f"{', '.join(adapter_files[:3])} found: {FULL_WEIGHTS_ONLY_REASON}")
     if LORA_CONFIG_FILE not in listing.files:
         return _full_model(job, listing, original_config, max_model_len, work_dir)
-    if job.require_full_weights:
-        # The miner trained from its own starting model, not original_model: merging there would score another model.
-        raise SubmissionUnusable(f"{LORA_CONFIG_FILE} found: this task takes full weights only, not a LoRA adapter")
     merged_dir = _merge_lora(job.repo, listing.sha, job.original_model, work_dir)
     original_tensors, _ = _remote_tensors(job.original_model, None)
     _check_merged_weights(merged_dir, original_tensors, original_config)

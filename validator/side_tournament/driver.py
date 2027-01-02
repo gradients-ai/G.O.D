@@ -1059,7 +1059,10 @@ async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result
     field_ is the round's reviewed advancers (_review_field). Candidates (winner_candidates) are tried in order: the
     trained repo must be full weights (its hub revision is pinned), then the round's gates (ROUND_GATES) must pass. The
     first that passes wins; its model is every player's start model in the next round. Nobody passes: carried forward
-    (the next round starts from this round's start model). The advancers advance either way."""
+    (the next round starts from this round's start model). The advancers advance either way, but a candidate whose repo
+    is not full weights (an adapter, D10: full weights only) fails the round and is not carried to the next one. (An
+    adapter upload's eval already fails, single_grpo_absolute FULL_WEIGHTS_ONLY_REASON, so it has no vector and is not
+    in the cut; this check is the relay's own.)"""
     tid, n, db = run.tournament_id, item.round_number, run.db
     vectors = await extensions.combined_round_vectors(tid, n, db)
     tried: list[dict] = []
@@ -1089,7 +1092,7 @@ async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result
         winner_hotkey=winner[0] if winner else None,
         winner_repo=winner[1] if winner else None,
         winner_revision=winner[2] if winner else None,
-        advanced_hotkeys=list(field_),
+        advanced_hotkeys=[h for h in field_ if h not in {t["hotkey"] for t in tried if t["rejected"]}],
         gates=winner[3].gates if winner else None,
         gates_passed=(winner[3].passed if winner[3].ran else None) if winner else False,
         candidates_tried=tried,

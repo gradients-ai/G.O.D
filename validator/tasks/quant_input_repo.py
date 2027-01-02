@@ -61,6 +61,9 @@ async def full_model_rejection(repo_id: str) -> str | None:
     files = set(await asyncio.to_thread(list_repo_files, repo_id, token=HUGGINGFACE_TOKEN))
     if QUANT_ADAPTER_CONFIG_FILENAME in files:
         return f"has {QUANT_ADAPTER_CONFIG_FILENAME} (a LoRA adapter)"
+    adapter_weights = sorted(name for name in files if name.rsplit("/", 1)[-1].startswith("adapter_model."))
+    if adapter_weights:
+        return f"has {adapter_weights[0]} (LoRA/PEFT adapter weights)"
     if QUANT_MODEL_CONFIG_FILENAME not in files:
         return f"has no {QUANT_MODEL_CONFIG_FILENAME}"
 

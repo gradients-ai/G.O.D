@@ -258,7 +258,7 @@ Source: [`advance.py`](../validator/side_tournament/advance.py), [`extensions.py
 The round's winner gives every player's start model in the next round.
 
 1. The advancers are tried in order of mean on the round's questions, best first.
-2. A candidate whose model is not full weights is skipped.
+2. A candidate whose model is not full weights (an adapter) is skipped, and it does not advance either.
 3. The next candidate must pass the round's gates ([Gates](#gates)).
 4. The first that passes wins.
 
@@ -435,7 +435,7 @@ Training has no internet, as in [Container limits](miner.md#container-limits). M
 
 Write the model to your output directory, as in the text [output contract](miner_text.md#output-contract).
 
-- **Full weights every round.** A LoRA adapter is not accepted: it is a failed evaluation, with no result. Most tournament scripts default to LoRA: change that, or merge the adapter into the model before you save.
+- **Full weights only: no adapters (LoRA/PEFT). An adapter upload fails the round.** A repository with `adapter_config.json` or any `adapter_model.*` file, or without full model weights, is refused at evaluation with the reason "full weights only": it has no result, does not advance and is never a start model, a finalist or a crown model. The validator never merges an adapter. Most tournament scripts default to LoRA: change that, or merge the adapter into the model yourself before you save.
 - The full model keeps the start model's architecture and context window, and loads with `trust_remote_code` off.
 - A round's winning model becomes every player's start model in the next round.
 
@@ -639,7 +639,7 @@ Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 
 **My push was refused.** GitHub refuses a file over 100 MB and a push over 2 GB. Split big files, and push the stages one at a time.
 
-**Can I train with LoRA?** Yes, but save full weights. An adapter has no result and cannot win.
+**Can I train with LoRA?** Yes, but save full weights (merge before you save). An adapter upload fails the round.
 
 **Can I start from my own round 1 model?** No. Every player starts from the round's start model.
 
