@@ -30,8 +30,8 @@ MMLU_PRO_QUESTIONS = 500
 MMLU_PRO_MARGIN = 0.02
 
 # Per benchmark: the paired 99% lower bound of (challenger - boss), recorded next to its margin. The bootstrap itself (99%,
-# seeded) is validator.side_tournament.advance.accuracy_gap_lower_bound. It is reported per benchmark; the final's pass/fail is
-# gates.uplift_rule below.
+# seeded) is validator.side_tournament.advance.accuracy_gap_lower_bound. It is reported per benchmark. gates.uplift_rule below is
+# this stand-alone tool's own check; the Cascade tournament keeps no pass/fail gate (crown.py rule, round score terms).
 
 # The final gate (D6, WanderingWeights 2026-12-26): the average uplift (challenger mean - boss mean) over the benchmarks must be
 # above 0, at most one benchmark may regress (uplift below 0), and that regression may be no larger than the benchmark's

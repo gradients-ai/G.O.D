@@ -24,8 +24,9 @@ question aligned with it. A model's term total c = sum(weight x accuracy) is add
 per-question test vector (its mean moves by c), so the paired test stays on the test split and the paired differences
 shift by the models' term difference (shift_vectors). Nothing clips a vector to [0, 1], so a shifted vector may exceed 1.
 
-A term whose eval fails closed after its attempts (gates.record_failure) counts 0 for that model, with the reason stored
-and the operators alerted once (round_terms).
+A term counts 0 only when the evaluator charges the failure to the model itself (its repo attempts run out). A failure on
+our side never counts against a player: the term is retried, then parked and the round held until an operator re-measures
+or drops it (round_terms, final_operator terms-show / terms-retry / terms-drop).
 """
 
 from dataclasses import dataclass
