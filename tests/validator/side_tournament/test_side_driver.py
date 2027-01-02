@@ -57,15 +57,18 @@ def rid(n):
 
 def _questions(stage):
     p = PREFIX[stage]
-    return [
-        pool.Candidate(
-            id=f"{p}{i}", prompt=f"{stage} item {i}: what is {i} plus {i * 7} in the sum of things number {i}?", answer=str(i * 8)
-        )
-        for i in range(N_QUESTIONS)
-    ]
+    out = []
+    for i in range(N_QUESTIONS):
+        # the IF draw needs checkable questions (pool.CHECKABLE_STAGES); theirs share no 14-word run with a maths prompt
+        checkable = stage == "if" and i % 2 == 1
+        tail = f"{i} things" if checkable else f"things number {i}"
+        prompt = f"{stage} item {i}: what is {i} plus {i * 7} in the sum of {tail}?"
+        out.append(pool.Candidate(id=f"{p}{i}", prompt=prompt, answer=str(i * 8), checkable=True if checkable else None))
+    return out
 
 
 QUESTIONS = {stage: _questions(stage) for stage in STAGES}
+REAL_CHECK_TERM_SOURCES = driver.check_term_sources
 
 
 def _good_answers(stage, step=3):
@@ -535,6 +538,7 @@ def world(monkeypatch):
     monkeypatch.setattr(review, "review_side_stages", fake_review_stages)
     monkeypatch.setattr(driver, "clean_stage_file", fake_clean)
     monkeypatch.setattr(driver, "load_stage_source", fake_source)
+    monkeypatch.setattr(driver, "check_term_sources", lambda: None)  # no SuperGPQA file here
     monkeypatch.setattr(driver, "run_embedding_scan_job", fake_embed)
     monkeypatch.setattr(driver, "check_winner_model", fake_check)
     monkeypatch.setattr(rounds, "create_side_round_task", fake_create)
@@ -1558,7 +1562,7 @@ async def test_the_code_pool_never_draws_an_audit_excluded_question(world, monke
     world.add(A)
     assert await step(world) == "pool"
     code = {r["question_id"] for r in world.pool if r["stage"] == "code"}
-    assert code == {f"c{i}" for i in range(1100)} - CODE_EXCLUDED  # every drawable one, no excluded one
+    assert code <= {f"c{i}" for i in range(1100)} - CODE_EXCLUDED and len(code) == stages.spec("code").pool_size  # none excluded
     for stage in ("if", "maths"):  # unchanged: their full pools from their own sets
         rows = [r for r in world.pool if r["stage"] == stage]
         assert len(rows) == stages.spec(stage).pool_size and all(r["question_id"].startswith(PREFIX[stage]) for r in rows)
@@ -1590,7 +1594,7 @@ async def test_the_code_pool_is_drawn_stratified_and_never_draws_a_train_only_qu
     by_split: dict[str, list[str]] = {}
     for r in drawn:
         by_split.setdefault(r["split"], []).append(r["question_id"])
-    assert set(by_split) == {"final", "spare"}
+    assert set(by_split) == {"final"}
     for ids in by_split.values():
         assert sum(q.startswith("s") for q in ids) >= len(ids) * pool.STRONG_MIN_SHARE
     assert sum(r["question_id"].startswith("s") for r in drawn) <= 700 * pool.STRONG_MAX_DRAWN_SHARE
@@ -1616,8 +1620,37 @@ async def test_a_tagged_code_set_too_small_for_its_splits_holds_every_pool_and_a
     assert await step(world) == "pool-hold"
     assert not world.pool  # neither IF nor maths is drawn while code cannot be
     assert len(sent) == 1
-    assert "at least 668 drawable strong-test questions" in sent[0] and "50 of the 100" in sent[0]
+    assert "at least 334 drawable strong-test questions" in sent[0] and "50 of the 100" in sent[0]
     assert "held: if, maths, code" in sent[0] and "SIDE_POOL_SPLITS_CODE" in sent[0]
+
+
+async def test_a_missing_or_wrong_mcq_source_file_holds_every_pool_and_alerts_once(world, monkeypatch, tmp_path):
+    """Review L5 (c8950806): round 1's MCQ term reads the SuperGPQA file after training; a missing or wrong file is found
+    at the draw (driver.check_term_sources) and holds every pool with the pool-hold alert naming SIDE_SUPERGPQA_PATH."""
+    from ops.tools.benchmarks import supergpqa
+
+    monkeypatch.setattr(driver, "check_term_sources", REAL_CHECK_TERM_SOURCES)
+    monkeypatch.setattr(driver, "_POOL_HOLD_ALERTED", set())
+    monkeypatch.delenv("SIDE_SUPERGPQA_PATH", raising=False)
+    world.config.discord_url = "https://discord.invalid/webhook"
+    sent = []
+
+    async def fake_send(url, message):
+        sent.append(message)
+
+    monkeypatch.setattr(driver, "send_to_discord", fake_send)
+    world.add(A)
+    assert await step(world) == "pool-hold" and not world.pool
+    wrong = tmp_path / "SuperGPQA-all.jsonl"
+    wrong.write_text("{}\n")
+    monkeypatch.setenv("SIDE_SUPERGPQA_PATH", str(wrong))
+    assert await step(world) == "pool-hold" and not world.pool
+    assert len(sent) == 1 and "SuperGPQA is not configured" in sent[0] and "until SIDE_SUPERGPQA_PATH is fixed" in sent[0]
+    assert "held: if, maths, code" in sent[0]
+    with pytest.raises(driver.TermSourceUnavailable, match="not the pinned"):
+        driver.check_term_sources()
+    monkeypatch.setattr(supergpqa, "check_file", lambda: str(wrong))
+    assert await step(world) == "pool"
 
 
 async def test_the_boilerplate_corpus_leaves_out_train_only_questions(monkeypatch):

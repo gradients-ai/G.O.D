@@ -39,8 +39,8 @@ class TestRegistry:
     def test_each_stage_tests_on_its_rounds_split(self):
         for item in stages.CASCADE:
             assert item.split == stages.round_split_name(item.round_number)
-            assert list(item.split_sizes)[:2] == [item.split, stages.SPARE_SPLIT]
-            assert set(item.split_sizes) - {item.split, stages.SPARE_SPLIT} <= set(stages.GATE_SPLITS)
+            assert list(item.split_sizes)[0] == item.split and stages.SPARE_SPLIT not in item.split_sizes  # no reserve
+            assert set(item.split_sizes) - {item.split} <= set(stages.GATE_SPLITS)
             assert item.split_sizes[item.split] == (stages.R1_IF_QUESTIONS if item.round_number == 1 else 500)
             assert set(item.split_sizes) <= set(stages.POOL_SPLITS)
 
@@ -93,18 +93,18 @@ class TestRegistry:
         assert stages.question_id_key("code") == "task_id"
 
     def test_split_sizes_override(self, monkeypatch):
-        assert stages.stage_split_sizes("code") == {"final": 500, "spare": 500}
-        monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "spare=20, final=300")
+        assert stages.stage_split_sizes("code") == {"final": 500}
+        monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "spare=20, final=300")  # an override may add a reserve
         assert stages.stage_split_sizes("code") == {"final": 300, "spare": 20}
         monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=300")
-        assert stages.stage_split_sizes("code") == {"final": 300, "spare": 0}
+        assert stages.stage_split_sizes("code") == {"final": 300}
         for bad in ("r1=300,spare=5", "final=0", "final=3,final=4", "final", "bogus=1", "final=-1"):
             monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", bad)
             with pytest.raises(ValueError):
                 stages.stage_split_sizes("code")
-        assert stages.stage_split_sizes("if") == {"r1": 300, "spare": 900, "gate_r2": 300, "gate_final": 500}
+        assert stages.stage_split_sizes("if") == {"r1": 300, "gate_r2": 300, "gate_final": 500}
         monkeypatch.setenv("SIDE_POOL_SPLITS_IF", "r1=400,gate_final=50")  # a gate split left out keeps its default
-        assert stages.stage_split_sizes("if") == {"r1": 400, "spare": 0, "gate_r2": 300, "gate_final": 50}
+        assert stages.stage_split_sizes("if") == {"r1": 400, "gate_r2": 300, "gate_final": 50}
         monkeypatch.setenv("SIDE_POOL_SPLITS_MATHS", "r2=500,spare=10,gate_final=20")
         assert stages.stage_split_sizes("maths") == {"r2": 500, "spare": 10, "gate_final": 20}
         for stage, bad in (("maths", "r2=5,gate_r2=3"), ("code", "final=5,gate_final=3")):  # not a split of that pool
@@ -218,7 +218,9 @@ class TestHeldOutGateSplits:
 
         for stage in stages.Stage:
             monkeypatch.delenv(f"SIDE_POOL_SPLITS_{stage.value.upper()}", raising=False)
-        cands = [pool_mod.Candidate(id=f"q{i}", prompt=f"p{i}", answer="") for i in range(3000)]
+        cands = [
+            pool_mod.Candidate(id=f"q{i}", prompt=f"p{i}", answer="", checkable=True if i % 2 else None) for i in range(3000)
+        ]
         for stage in ("if", "maths"):
             splits = pool_mod.draw_stage_pool(cands, pool_mod.derive_seed("s", "t", stage), stage)
             gate_names = [name for name in splits if name in stages.GATE_SPLITS]

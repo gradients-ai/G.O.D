@@ -40,7 +40,7 @@ Outputs, beside the set unless given:
                         a complete audit adds "pool_draw" (pool.stage_draw_check: can the validator draw the code
                         pool with these exclusions and the production split sizes, SIDE_POOL_SPLITS_CODE when set?)
                         and exits 3 when it cannot: such a set must not be pinned (a tagged set needs
-                        pool.min_strong_needed drawable strong-test questions, 668 for final 500 and spare 500)
+                        pool.min_strong_needed drawable strong-test questions, 334 for final 500)
 
     python -m ops.tools.side_tournament.audit_code_dataset --set /data/code_stage --workers 6 --parallel 4
     python -m ops.tools.side_tournament.audit_code_dataset --set /data/code_stage --every 10   # a 10% slice

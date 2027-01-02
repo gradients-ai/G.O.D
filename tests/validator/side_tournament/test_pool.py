@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 
@@ -8,7 +9,8 @@ from validator.side_tournament import stages
 
 
 def _cands(n):
-    return [pool.Candidate(id=f"q{i}", prompt=f"p{i}", answer=f"a{i}") for i in range(n)]
+    """Half tagged checkable: the IF stage's draw needs them (pool.CHECKABLE_STAGES); the other draws ignore the tag."""
+    return [pool.Candidate(id=f"q{i}", prompt=f"p{i}", answer=f"a{i}", checkable=True if i % 2 else None) for i in range(n)]
 
 
 def test_sizes_and_disjoint():
@@ -85,15 +87,14 @@ def test_stage_pools_have_their_stage_sizes_and_disjoint_splits(no_split_overrid
         assert list(splits)[0] == stages.spec(stage).split
         ids = [i for v in splits.values() for i in v]
         assert len(ids) == len(set(ids)) == stages.spec(stage).pool_size
-    assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "code").items()} == {"final": 500, "spare": 500}
+    assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "code").items()} == {"final": 500}
     assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "if").items()} == {
         "r1": 300,
-        "spare": 900,
         "gate_r2": 300,
         "gate_final": 500,
     }
     maths = pool.draw_stage_pool(_cands(3000), "s", "maths")
-    assert {k: len(v) for k, v in maths.items()} == {"r2": 500, "spare": 1500, "gate_final": 500}
+    assert {k: len(v) for k, v in maths.items()} == {"r2": 500, "gate_final": 500}
 
 
 def test_stage_draw_is_deterministic_and_differs_per_stage_seed(no_split_overrides):
@@ -129,7 +130,7 @@ def test_excluded_ids_are_never_drawn_and_the_draw_stays_deterministic():
     assert splits == pool.draw_stage_pool(list(reversed(cands)), "s", stages.Stage.CODE, exclude=exclude)
     assert pool.draw_stage_pool(cands, "s", stages.Stage.CODE) == pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude=())
     with pytest.raises(pool.InsufficientCandidatesError):
-        pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude={f"q{i}" for i in range(600)})
+        pool.draw_stage_pool(cands, "s", stages.Stage.CODE, exclude={f"q{i}" for i in range(1001)})
 
 
 def test_the_published_id_hashes_are_of_the_distinct_sorted_ids():
@@ -170,29 +171,37 @@ def _strong_counts(splits):
 def test_code_draw_takes_a_third_strong_per_split(no_split_overrides):
     cands = _tagged(700, 5000)  # 12% strong: the one-third floor binds
     splits = pool.draw_stage_pool(cands, "seed", "code")
-    assert {k: len(v) for k, v in splits.items()} == {"final": 500, "spare": 500}
-    assert _strong_counts(splits) == {"final": 167, "spare": 167}
+    assert {k: len(v) for k, v in splits.items()} == {"final": 500}
+    assert _strong_counts(splits) == {"final": 167}
     assert splits == pool.draw_stage_pool(list(reversed(cands)), "seed", "code")
     assert splits != pool.draw_stage_pool(cands, "other", "code")
     ids = pool.pool_ids(splits)
-    assert len(ids) == 1000
+    assert len(ids) == 500
+
+
+def test_a_spare_split_the_override_adds_takes_its_own_strong_share(monkeypatch):
+    monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=500,spare=500")
+    splits = pool.draw_stage_pool(_tagged(700, 5000), "seed", "code")
+    assert _strong_counts(splits) == {"final": 167, "spare": 167}
+    splits = pool.draw_stage_pool(_tagged(1500, 500), "seed", "code")  # 75% strong would be 750 each; the cap is 750
+    assert _strong_counts(splits) == {"final": 375, "spare": 375}
 
 
 def test_code_draw_follows_a_larger_strong_share_up_to_half_of_the_strong(no_split_overrides):
     splits = pool.draw_stage_pool(_tagged(3000, 3000), "seed", "code")  # 50% strong, cap 1,500: proportional
-    assert _strong_counts(splits) == {"final": 250, "spare": 250}
-    splits = pool.draw_stage_pool(_tagged(1500, 500), "seed", "code")  # 75% strong would be 750; the cap is 750
-    assert _strong_counts(splits) == {"final": 375, "spare": 375}
-    splits = pool.draw_stage_pool(_tagged(1200, 800), "seed", "code")  # 60% would be 600; the cap is 600
-    assert sum(_strong_counts(splits).values()) == 600
+    assert _strong_counts(splits) == {"final": 250}
+    splits = pool.draw_stage_pool(_tagged(1500, 500), "seed", "code")  # 75% strong, cap 750: proportional
+    assert _strong_counts(splits) == {"final": 375}
+    splits = pool.draw_stage_pool(_tagged(400, 400), "seed", "code")  # 50% would be 250; the cap is 200
+    assert sum(_strong_counts(splits).values()) == 200
 
 
 def test_code_draw_fails_loudly_when_the_cap_cannot_be_met(no_split_overrides):
-    with pytest.raises(pool.StratifiedDrawError, match="at most 333"):
-        pool.draw_stage_pool(_tagged(667, 5000), "seed", "code")  # needs 334, half of 667 is 333
-    assert sum(_strong_counts(pool.draw_stage_pool(_tagged(668, 5000), "seed", "code")).values()) == 334
+    with pytest.raises(pool.StratifiedDrawError, match="at most 166"):
+        pool.draw_stage_pool(_tagged(333, 5000), "seed", "code")  # needs 167, half of 333 is 166
+    assert sum(_strong_counts(pool.draw_stage_pool(_tagged(334, 5000), "seed", "code")).values()) == 167
     with pytest.raises(pool.InsufficientCandidatesError):  # too few questions at all
-        pool.draw_stage_pool(_tagged(900, 50), "seed", "code")
+        pool.draw_stage_pool(_tagged(400, 50), "seed", "code")
 
 
 def test_code_draw_takes_more_strong_when_weak_ones_run_short(monkeypatch):
@@ -203,18 +212,20 @@ def test_code_draw_takes_more_strong_when_weak_ones_run_short(monkeypatch):
 
 def test_train_only_questions_are_never_drawn(no_split_overrides):
     cands = _tagged(700, 5000, n_train_only=20000)
-    for stage in ("code", "if"):
-        assert not any(i.startswith("t") for i in pool.pool_ids(pool.draw_stage_pool(cands, "seed", stage)))
+    checkable = [dataclasses.replace(c, checkable=True if n % 2 else None) for n, c in enumerate(cands)]  # IF needs them
+    for stage, drawn_from in (("code", cands), ("if", checkable)):
+        assert not any(i.startswith("t") for i in pool.pool_ids(pool.draw_stage_pool(drawn_from, "seed", stage)))
     # excluded ids and train-only ones do not count towards the strong cap
+    pool.draw_stage_pool(_tagged(340, 5000, n_train_only=1000), "seed", "code")
     with pytest.raises(pool.StratifiedDrawError):
-        pool.draw_stage_pool(_tagged(700, 5000), "seed", "code", exclude={f"s{i}" for i in range(100)})
+        pool.draw_stage_pool(_tagged(340, 5000, n_train_only=1000), "seed", "code", exclude={f"s{i}" for i in range(10)})
 
 
 def test_untagged_code_sets_and_other_stages_keep_the_plain_draw(no_split_overrides):
     plain = pool.draw_pool(_cands(3000), "seed", sizes=stages.stage_split_sizes("code"))
     assert pool.draw_stage_pool(_cands(3000), "seed", "code") == plain
     cands = _tagged(100, 3000)
-    assert pool.draw_stage_pool(cands, "seed", "if") == pool.draw_pool(cands, "seed", sizes=stages.stage_split_sizes("if"))
+    assert pool.draw_stage_pool(cands, "seed", "maths") == pool.draw_pool(cands, "seed", sizes=stages.stage_split_sizes("maths"))
 
 
 def test_candidate_tags_read_the_question_row_extra():
@@ -240,6 +251,7 @@ def test_min_strong_needed_is_the_least_strong_count_the_quotas_accept():
         with pytest.raises(pool.StratifiedDrawError, match=f"at least {need} drawable strong-test"):
             pool.strong_quotas(sizes, need - 1, 100_000)
     assert pool.min_strong_needed({"final": 500, "spare": 500}) == 668
+    assert pool.min_strong_needed(stages.stage_split_sizes("code")) == 334
 
 
 def test_stage_draw_check_gives_the_numbers_and_fails_exactly_when_the_draw_does(monkeypatch):

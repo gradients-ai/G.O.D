@@ -208,7 +208,7 @@ def test_train_only_rows_are_tagged_and_the_seed_copy_of_a_main_problem_is_dropp
     assert strength["by_tier"]["train_only"]["weak"] == 2
     # the pin-time bound: the singleton main questions against the production splits (far too few in a test set)
     draw = manifest["pool_draw"]
-    assert not draw["ok"] and draw["sizes"] == {"final": 500, "spare": 500} and "Need 1000" in draw["error"]
+    assert not draw["ok"] and draw["sizes"] == {"final": 500} and "Need 500" in draw["error"]
     assert draw["drawable"] <= strength["singleton_main"]["strong"] + strength["singleton_main"]["weak"]
     assert any("cannot be drawn" in w for w in manifest["warnings"])
 

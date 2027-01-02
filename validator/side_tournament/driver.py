@@ -319,6 +319,29 @@ def pool_source_of_rows(
     )
 
 
+class TermSourceUnavailable(RuntimeError):
+    """A file a round's score term reads later (round 1's MCQ term: the harder source's pinned local copy) is missing or
+    not the pinned one."""
+
+
+def check_term_sources() -> None:
+    """Round 1's MCQ term's harder source (bcst.MCQ_TERM_HARD_SOURCE: SuperGPQA, env SIDE_SUPERGPQA_PATH, or GPQA, env
+    SIDE_GPQA_PATH) is there and is the pinned file; TermSourceUnavailable otherwise. Run before the pools are drawn, so a
+    missing file holds the draw with the pool-hold alert instead of being found when round 1's term evals start, after
+    every entrant has trained."""
+    from ops.tools.benchmarks import constants as bcst
+    from ops.tools.benchmarks import gpqa
+    from ops.tools.benchmarks import supergpqa
+
+    if not any(term.benchmark == gates.MCQ_TERM for term in stages.spec(stages.Stage.IF).score_terms):
+        return
+    check = {"supergpqa": supergpqa.check_file, "gpqa": gpqa.check_file}[gates.mcq_sources()[1]]
+    try:
+        check()
+    except (gpqa.GpqaUnavailableError, supergpqa.SuperGpqaUnavailableError) as e:
+        raise TermSourceUnavailable(f"round 1's MCQ term ({bcst.MCQ_TERM_HARD_SOURCE}) cannot read its source: {e}") from e
+
+
 async def load_stage_source(config: Config, stage: stages.Stage | str) -> PoolSource:
     """A stage's question set (IF, maths and code alike): its frozen stage file set (load_stage_manifest_source)."""
     return await load_stage_manifest_source(config, stages.as_stage(stage))
@@ -563,6 +586,12 @@ async def _draw_pools(run: _Run) -> str | None:
     missing = [item for item in stages.CASCADE if not run.pool_rows.get(item.stage.value)]
     if not missing:
         return None
+    if any(item.stage == stages.Stage.IF for item in missing):
+        try:
+            await asyncio.to_thread(check_term_sources)
+        except TermSourceUnavailable as e:  # missing or not the pinned file: held and alerted, retried every cycle
+            await _alert_pool_hold(run, stages.Stage.IF.value, [m.stage.value for m in missing], e, fix=_term_source_env())
+            return "pool-hold"
     secret = pool.make_seed()
     drawn = []
     for item in missing:
@@ -626,14 +655,23 @@ async def _guard_maths_overlap(run: _Run, source: PoolSource) -> PoolSource:
     return dataclasses.replace(source, pool_excluded=source.pool_excluded | frozenset(overlap))
 
 
-async def _alert_pool_hold(run: _Run, stage: str, held: list[str], error: Exception) -> None:
+def _term_source_env() -> str:
+    """The env var of the MCQ term's harder source file."""
+    from ops.tools.benchmarks import constants as bcst
+
+    return {"supergpqa": bcst.SUPERGPQA_PATH_ENV, "gpqa": bcst.GPQA_PATH_ENV}.get(bcst.MCQ_TERM_HARD_SOURCE, "its file")
+
+
+async def _alert_pool_hold(run: _Run, stage: str, held: list[str], error: Exception, fix: str | None = None) -> None:
     """Log and (once per tournament and process) send to the operators that the stage's pool cannot be drawn from its
-    pinned set with its split sizes, so no pool is drawn (every missing stage's pool is inserted only once all draw)."""
+    pinned set with its split sizes (or, fix given, that a file a term reads is missing: fix names it), so no pool is
+    drawn (every missing stage's pool is inserted only once all draw)."""
     tid = run.tournament_id
-    splits_env = stages.POOL_SPLITS_ENV.format(stage=stage.upper())
+    what = f"the {stage} pool cannot be drawn from its pinned set" if fix is None else "no pool can be drawn yet"
+    fix = fix or f"the set or {stages.POOL_SPLITS_ENV.format(stage=stage.upper())}"
     message = (
-        f"Side tournament {tid}: the {stage} pool cannot be drawn from its pinned set: {error}. No pool is drawn "
-        f"(held: {', '.join(held)}) until the set or {splits_env} is fixed; retried every cycle."
+        f"Side tournament {tid}: {what}: {error}. No pool is drawn "
+        f"(held: {', '.join(held)}) until {fix} is fixed; retried every cycle."
     )
     logger.error(message)
     if tid in _POOL_HOLD_ALERTED or not run.config.discord_url:

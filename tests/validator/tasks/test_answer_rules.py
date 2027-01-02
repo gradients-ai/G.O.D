@@ -367,6 +367,13 @@ def test_as_fraction():
     assert score("Final answer: 0.75\nAs a fraction: 6/8", row) == 0.25  # not in lowest terms
     assert score("Final answer: 3/4", row) == 0.25  # only inside the answer sentence
     assert score("Final answer: 0.75 or \\frac{3}{4}", row) == 1.0
+    assert score("Final answer: 0.75\n3/4", row) == 1.0  # the fraction alone on the next line (review M1, c8950806)
+
+
+def test_a_fraction_opening_the_next_line_leaves_the_answer_read():
+    first = number_row(["own:answer_first"], [{}], answer="12")
+    assert score("Final answer: 12\n3/4 of 16 is 12, so that is the result.", first) == 1.0
+    assert score("Final answer: 12\n\n1/2 + 1/2 = 1 is not needed here.", number_row(answer="12")) == 1.0
 
 
 def test_confidence_line_before_the_answer_line():

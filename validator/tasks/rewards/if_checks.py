@@ -107,10 +107,40 @@ def if_constraints_reward(completions, extra_data=None, _validate=False, _list_c
     def blank_line_paragraphs(text):
         return [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
 
+    # Every pattern on a reply is linear: three rules are read line by line (line_findall), a closing fence and a << >>
+    # title by find, so a long whitespace run or a run of << cannot make the engine retry it from every position.
+    space = re.compile(r"\s")
+    space_run = re.compile(r"\s*")
+
+    def line_findall(rest, text):
+        # re.findall(r"^\s*" + rest, text, re.MULTILINE), one try per whitespace run: rest never matches from a
+        # whitespace character or always matches where the run ends, so the greedy run is the only split that can match
+        found = []
+        start, taken, run_end, failed = 0, 0, -1, -1
+        while True:
+            if start >= taken:
+                if start > run_end:
+                    run_end = space_run.match(text, start).end()
+                if run_end != failed:
+                    match = rest.match(text, run_end)
+                    if match:
+                        found.append(match.group(1) if rest.groups else text[start : match.end()])
+                        taken = match.end()
+                    else:
+                        failed = run_end
+            newline = text.find("\n", start)
+            if newline < 0:
+                return found
+            start = newline + 1
+
     def json_value(text):
         value = text.strip()
         value = re.sub(r"^```(?:json|JSON)?\s*", "", value)
-        value = re.sub(r"\s*```$", "", value)
+        if value.endswith("```"):  # re.sub(r"\s*```$", "", value): the value ends in a non-space, so $ is its end
+            end = len(value) - 3
+            while end and space.match(value, end - 1):
+                end -= 1
+            value = value[:end]
         try:
             return json.loads(value)
         except ValueError:
@@ -162,15 +192,15 @@ def if_constraints_reward(completions, extra_data=None, _validate=False, _list_c
     def postscript(r, k):
         marker = str(k["postscript_marker"]).strip()
         if marker.upper() == "P.P.S":
-            pattern = r"^\s*p\.\s?p\.\s?s\.?(.*)$"
+            pattern = r"p\.\s?p\.\s?s\.?(.*)$"
         elif marker.upper() == "P.S.":
-            pattern = r"^\s*p\.\s?s\.(.*)$"
+            pattern = r"p\.\s?s\.(.*)$"
         else:
-            pattern = r"^\s*" + re.escape(marker.lower()) + r"(.*)$"
-        return any(has_word(rest) for rest in re.findall(pattern, r.lower(), flags=re.MULTILINE))
+            pattern = re.escape(marker.lower()) + r"(.*)$"
+        return any(has_word(rest) for rest in line_findall(re.compile(pattern, re.MULTILINE), r.lower()))
 
     def number_bullet_lists(r, k):
-        bullets = re.findall(r"^\s*\*[^\*].*$", r, re.MULTILINE) + re.findall(r"^\s*-.*$", r, re.MULTILINE)
+        bullets = line_findall(re.compile(r"\*[^\*].*$", re.MULTILINE), r) + line_findall(re.compile(r"-.*$", re.MULTILINE), r)
         return len(bullets) == int(k["num_bullets"]) and all(has_word(b) for b in bullets)
 
     def constrained_response(r, k):
@@ -193,8 +223,27 @@ def if_constraints_reward(completions, extra_data=None, _validate=False, _list_c
         value = json_value(r)
         return isinstance(value, (dict, list)) and bool(value) and any(has_word(s) for s in json_strings(value))
 
+    def titles(r):
+        # re.findall(r"<<([^\n]+?)>>", r): the first >> from two characters after the << on its line; none on that line
+        # means none for any later << of the line either
+        found = []
+        start, line_end = 0, -1
+        while True:
+            opening = r.find("<<", start)
+            if opening < 0:
+                return found
+            if line_end < opening:
+                line_end = r.find("\n", opening)
+                line_end = len(r) if line_end < 0 else line_end
+            closing = r.find(">>", opening + 3, line_end)
+            if closing < 0:
+                start = line_end + 1
+                continue
+            found.append(r[opening + 2 : closing])
+            start = closing + 2
+
     def title(r, k):
-        return any(has_word(t) for t in re.findall(r"<<([^\n]+?)>>", r))
+        return any(has_word(t) for t in titles(r))
 
     def two_responses(r, k):
         parts = r.split("******")

@@ -51,6 +51,9 @@ class ValidatorConfig(BaseConfig):
     image_build_registry: str | None = None
     image_build_registry_username: str | None = None
     image_build_registry_password: str | None = None
+    # The Cascade tournament: the local copy of round 1's MCQ term's harder source (ops/tools/benchmarks/supergpqa.py,
+    # checked by sha256 before the pools are drawn); None leaves it unset and the Cascade pool draw holds.
+    side_supergpqa_path: str | None = None
 
 
 @dataclass

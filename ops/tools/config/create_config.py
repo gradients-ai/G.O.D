@@ -91,8 +91,7 @@ def generate_trainer_config() -> dict[str, Any]:
             "(default: ~/.local/share/god-trainer/quant_decode): "
         )
         or None,
-        image_registry_username=input("📦 Enter the image registry read-only username (from the image build box): ")
-        or None,
+        image_registry_username=input("📦 Enter the image registry read-only username (from the image build box): ") or None,
         image_registry_password=input("📦 Enter the image registry read-only password: ") or None,
     )
 
@@ -159,6 +158,9 @@ def generate_validator_config(dev: bool = False) -> dict[str, Any]:
     s3_region = input("🎯 Enter s3 region (default: us-east-1): ") or "us-east-1"
     discord_url = input("🎯 Enter your discord webhook url (optional): ") or None
     image_build = prompt_image_build_config()
+    side_supergpqa_path = (
+        input("📚 Cascade tournament: path of the local SuperGPQA-all.jsonl (SIDE_SUPERGPQA_PATH, optional): ") or None
+    )
 
     frontend_api_key = generate_secure_password() if not frontend_api_key else frontend_api_key
     trainer_api_key = generate_secure_password(32) if not trainer_api_key else trainer_api_key
@@ -193,6 +195,7 @@ def generate_validator_config(dev: bool = False) -> dict[str, Any]:
         database_url=database_url,
         postgres_profile=postgres_profile,
         discord_webhook=discord_url,
+        side_supergpqa_path=side_supergpqa_path,
         **image_build,
     )
     return vars(config)

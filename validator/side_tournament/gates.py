@@ -24,8 +24,8 @@ then failed closed.
 
 Held-out sets ("heldout:<stage>", WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test set",
 "also not in R1"): the set is the stage's pool split for this round (stages.gate_split_name: gate_r2 in round 2,
-gate_final in the final), drawn with the pool and, like every pool question, never in a train file, a round's test set or
-the spare. Its records are cut from the stage's pinned question set exactly as that stage's round task's test records are
+gate_final in the final), drawn with the pool and, like every pool question, never in a train file or a round's test
+set. Its records are cut from the stage's pinned question set exactly as that stage's round task's test records are
 (HELDOUT_RECORDS: driver.load_stage_records), graded by the stage's own reward function (StageSpec.reward_function)
 and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only read an
 earlier stage.
@@ -383,13 +383,20 @@ def mcq_cell_names(hard_source: str | None = None) -> tuple[str, ...]:
 
 def _mmlu_pro_outside_crown(pool: list[BenchmarkItem], what: str, size: int) -> tuple[list[BenchmarkItem], str]:
     """(the MMLU-Pro pool without the crown's fixed mmlu_pro set, that set's hash); GateSetError when the pool repeats
-    ids or fewer than size items are left."""
+    ids or fewer than size items are left. Left out by id and by question text (supergpqa.question_key: MMLU-Pro repeats
+    some questions under other ids), and one item kept per question text (the first in pool order)."""
     ids = [item.id for item in pool]
     if len(set(ids)) != len(ids):
         raise GateSetError(f"{what}: the MMLU-Pro item pool repeats ids")
     crown = select_items(pool, GATE_SIZES["mmlu_pro"], benchmark_seed(public_gate_seed(), "mmlu_pro"))
     taken = {item.id for item in crown}
-    rest = [item for item in pool if item.id not in taken]
+    seen = {supergpqa.question_key(item.data["question"]) for item in crown}
+    rest = []
+    for item in pool:
+        key = supergpqa.question_key(item.data["question"])
+        if item.id not in taken and key not in seen:
+            seen.add(key)
+            rest.append(item)
     if len(rest) < size:
         raise GateSetError(f"{what}: {len(rest)} MMLU-Pro items outside the crown set, fewer than {size}")
     return rest, evals.question_set_sha256(evals.split_into_shards([item.id for item in crown]))

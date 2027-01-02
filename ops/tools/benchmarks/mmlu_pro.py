@@ -34,10 +34,13 @@ def mmlu_pro_reward(completions, extra_data=None, **kwargs):
     import re
 
     version = "1"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    # Linear: no two unbounded whitespace runs meet (an optional token between two \s* is written (?:token\s*)?), and
+    # letter_end is "\s*\)?(?![A-Za-z])" split into its outcomes, so a long run cannot be retried at every split.
+    letter_end = r"(?:\s*\)(?![A-Za-z])|\s*(?![A-Za-z\s])|\s*(?=\s)|(?![A-Za-z]))"
     rules = (
-        re.compile(r"(?i:answer\s+is)\s*:?\s*\(?\s*([A-J])\s*\)?(?![A-Za-z])"),
+        re.compile(r"(?i:answer\s+is)\s*(?::\s*)?(?:\(\s*)?([A-J])" + letter_end),
         re.compile(r"\\boxed\{\s*(?:\\text\{\s*)?\(?([A-J])\)?\s*\}"),
-        re.compile(r"(?i:answer)\s*:\s*\(?\s*([A-J])\s*\)?(?![A-Za-z])"),
+        re.compile(r"(?i:answer)\s*:\s*(?:\(\s*)?([A-J])" + letter_end),
     )
 
     def final_answer(text):

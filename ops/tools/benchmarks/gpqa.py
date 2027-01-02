@@ -54,10 +54,10 @@ def item_from_row(row: dict) -> BenchmarkItem | None:
     )
 
 
-def load_items(path: str | None = None, sha256: str = cst.GPQA_SHA256) -> list[BenchmarkItem]:
-    """Every item of the pinned local GPQA file (path, else env cst.GPQA_PATH_ENV). Raises GpqaUnavailableError when no
-    path is set, the file is missing or its sha256 is not the pinned one. Rows item_from_row refuses are left out (the
-    pinned file gives cst.GPQA_ITEMS items)."""
+def check_file(path: str | None = None, sha256: str = cst.GPQA_SHA256) -> str:
+    """The path of the pinned local GPQA file (path, else env cst.GPQA_PATH_ENV); GpqaUnavailableError when no path is
+    set, the file is missing or its sha256 is not the pinned one. The pool draw runs it as a preflight when GPQA is the
+    harder source (driver.check_term_sources)."""
     path = path or os.getenv(cst.GPQA_PATH_ENV, "").strip()
     if not path:
         raise GpqaUnavailableError(
@@ -69,6 +69,14 @@ def load_items(path: str | None = None, sha256: str = cst.GPQA_SHA256) -> list[B
     found = _sha256(path)
     if found != sha256:
         raise GpqaUnavailableError(f"GPQA file {path} has sha256 {found}, not the pinned {sha256} ({cst.GPQA_REVISION})")
+    return path
+
+
+def load_items(path: str | None = None, sha256: str = cst.GPQA_SHA256) -> list[BenchmarkItem]:
+    """Every item of the pinned local GPQA file (check_file). Raises GpqaUnavailableError when no path is set, the file
+    is missing or its sha256 is not the pinned one. Rows item_from_row refuses are left out (the pinned file gives
+    cst.GPQA_ITEMS items)."""
+    path = check_file(path, sha256)
     with open(path, newline="", encoding="utf-8") as f:
         items = [item for item in map(item_from_row, csv.DictReader(f)) if item is not None]
     if len({item.id for item in items}) != len(items):

@@ -66,8 +66,11 @@ _TAIL = r'''
         r"(?:(?i:final\s+answer)\*{0,2}\s*(?:(?i:is)\s*)?(?:\*{1,2}\s*)?(?:[:=]\s*)?|(?<![A-Za-z])(?i:answer)\*{0,2}\s*:\s*)"
         r"(?:\*{1,2}\s*)?(?:(?:\\\(|\$)\s*)?(?:\\boxed\{\s*)?(?:\$\s*)?(" + number_text + r")"
     )
-    # after the number read: it was the front of a longer number (an exponent, a power, a product, a mixed fraction)
-    number_goes_on = re.compile(r"[eE][-+]?\d|\s{0,3}(?:\^|\\times|\\cdot|\u00d7)|\s{1,3}\d+\s{0,3}/\s{0,3}\d")
+    # after the number read: it was the front of a longer number (an exponent, a power, a product, a mixed fraction), on
+    # the same line (spaces and tabs only: a fraction opening the next line is not part of the answer)
+    number_goes_on = re.compile(
+        r"[eE][-+]?\d|[ \t]{0,3}(?:\^|\\times|\\cdot|\u00d7|[xX][ \t]{0,3}\d)|[ \t]{1,3}\d+[ \t]{0,3}/[ \t]{0,3}\d"
+    )
     letter_value = re.compile(r"\s*(?:(?i:the\s+answer\s+is)\s*(?::\s*)?)?(?:\(\s*)?([A-J])(?:\s*(?:\)\.?|\.))?\s*")
     # mmlu_pro_reward's three letter rules, in its order, written to be linear with the same matches (letter and span);
     # used for where the answer sentence sits. The grade is mmlu_pro_reward's own, on the reply with each whitespace run

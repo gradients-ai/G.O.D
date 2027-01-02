@@ -176,9 +176,16 @@ def test_a_hostile_reply_grades_in_under_a_second_on_every_rule(name):
 
 def test_the_number_reader_refuses_the_front_of_a_longer_number():
     pick = PARTS["pick"]
-    for text in ("Final answer: 1.5e3", "Final answer: 10^3", "Final answer: 3 1/2", "Final answer: 1.5 \\times 10^3"):
+    for text in ("Final answer: 1.5e3", "Final answer: 10^3", "Final answer: 3 1/2", "Final answer: 1.5 \\times 10^3",
+                 "Final answer: 5 x 10^3", "Final answer: 5x10^3", "Final answer: 0x1F"):  # fmt: skip
         assert pick(text, {}, "number", [])[0] is None, text
-    for text, want in (("Final answer: 42.", "42"), ("Final answer: 3/4", "3/4"), ("Final answer: **42** eggs", "42")):
+    for text, want in (("Final answer: 42.", "42"), ("Final answer: 3/4", "3/4"), ("Final answer: **42** eggs", "42"),
+                       ("Final answer: 5 xylophones", "5")):  # fmt: skip
+        assert pick(text, {}, "number", [])[0] == want, text
+    # review M1 (c8950806): what opens the next line is not part of the number
+    for text, want in (("Final answer: 0.75\n3/4", "0.75"), ("Final answer: 12\n3/4 of 16 is 12, so that is the result.", "12"),
+                       ("Final answer: 12\n\n1/2 + 1/2 = 1 is not needed here.", "12"), ("Final answer: 12\n\\times 2", "12"),
+                       ("Final answer: 5\nx 10", "5")):  # fmt: skip
         assert pick(text, {}, "number", [])[0] == want, text
 
 

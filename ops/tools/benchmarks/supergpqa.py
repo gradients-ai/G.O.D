@@ -71,10 +71,10 @@ def item_from_row(row: dict) -> BenchmarkItem | None:
     )
 
 
-def load_items(path: str | None = None, sha256: str = cst.SUPERGPQA_SHA256) -> list[BenchmarkItem]:
-    """Every item of the pinned local SuperGPQA file (path, else env cst.SUPERGPQA_PATH_ENV). Raises
-    SuperGpqaUnavailableError when no path is set, the file is missing, its sha256 is not the pinned one or it repeats a
-    uuid. Rows item_from_row refuses are left out."""
+def check_file(path: str | None = None, sha256: str = cst.SUPERGPQA_SHA256) -> str:
+    """The path of the pinned local SuperGPQA file (path, else env cst.SUPERGPQA_PATH_ENV); SuperGpqaUnavailableError
+    when no path is set, the file is missing or its sha256 is not the pinned one. The pool draw runs it as a preflight
+    (driver.check_term_sources)."""
     path = path or os.getenv(cst.SUPERGPQA_PATH_ENV, "").strip()
     if not path:
         raise SuperGpqaUnavailableError(
@@ -88,6 +88,13 @@ def load_items(path: str | None = None, sha256: str = cst.SUPERGPQA_SHA256) -> l
         raise SuperGpqaUnavailableError(
             f"SuperGPQA file {path} has sha256 {found}, not the pinned {sha256} ({cst.SUPERGPQA_REVISION})"
         )
+    return path
+
+
+def load_items(path: str | None = None, sha256: str = cst.SUPERGPQA_SHA256) -> list[BenchmarkItem]:
+    """Every item of the pinned local SuperGPQA file (check_file). Raises SuperGpqaUnavailableError when no path is set,
+    the file is missing, its sha256 is not the pinned one or it repeats a uuid. Rows item_from_row refuses are left out."""
+    path = check_file(path, sha256)
     items = []
     with open(path, encoding="utf-8") as f:
         for line in f:

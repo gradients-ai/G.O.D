@@ -33,7 +33,7 @@ BREAD = (
 )
 
 
-# ---- the IF draw: round 1's test split and the spare half checkable
+# ---- the IF draw: round 1's test split (and a spare an override adds) half checkable
 
 
 def _if_candidates(n_checkable: int, n_plain: int) -> list[pool.Candidate]:
@@ -42,13 +42,19 @@ def _if_candidates(n_checkable: int, n_plain: int) -> list[pool.Candidate]:
     ]
 
 
-def test_every_r1_and_spare_split_is_half_checkable_and_the_held_out_splits_keep_the_plain_draw():
+@pytest.mark.parametrize("override", [None, "r1=300,spare=900"])
+def test_every_r1_and_spare_split_is_half_checkable_and_the_held_out_splits_keep_the_plain_draw(monkeypatch, override):
+    if override:
+        monkeypatch.setenv("SIDE_POOL_SPLITS_IF", override)
+    else:
+        monkeypatch.delenv("SIDE_POOL_SPLITS_IF", raising=False)
     candidates = _if_candidates(2000, 6000)
     splits = pool.draw_stage_pool(candidates, "seed-1", stages.Stage.IF)
     sizes = stages.stage_split_sizes(stages.Stage.IF)
     assert {name: len(ids) for name, ids in splits.items()} == sizes
+    assert (stages.SPARE_SPLIT in sizes) == bool(override)
     for name in pool.CHECKABLE_SPLITS:
-        assert sum(qid.startswith("c") for qid in splits[name]) == sizes[name] // 2
+        assert sum(qid.startswith("c") for qid in splits.get(name, [])) == sizes.get(name, 0) // 2
     held = splits[stages.GATE_SPLIT_R2] + splits[stages.GATE_SPLIT_FINAL]
     assert 0 < sum(qid.startswith("c") for qid in held) < len(held)  # drawn from what is left, both kinds
     assert len(pool.pool_ids(splits)) == sum(sizes.values())  # disjoint
@@ -61,7 +67,7 @@ def test_every_r1_and_spare_split_is_half_checkable_and_the_held_out_splits_keep
 
 def test_too_few_checkable_questions_raise_and_the_pin_time_check_says_so():
     need = sum(pool.checkable_quotas(stages.stage_split_sizes(stages.Stage.IF)).values())
-    assert need == 150 + 450  # half of r1 (300) and of the spare (900)
+    assert need == 150  # half of r1 (300)
     short = _if_candidates(need - 1, 8000)
     with pytest.raises(pool.CheckableDrawError, match="checkable"):
         pool.draw_stage_pool(short, "s", stages.Stage.IF)
@@ -72,11 +78,16 @@ def test_too_few_checkable_questions_raise_and_the_pin_time_check_says_so():
     assert pool.stage_draw_check(_if_candidates(need, 8000), stages.Stage.IF, exclude={"c00000"})["ok"] is False
 
 
-def test_an_if_set_without_checkable_tags_and_the_maths_stage_keep_the_plain_draw():
+def test_an_if_set_without_checkable_tags_holds_the_draw_and_the_maths_stage_keeps_the_plain_draw():
+    """Review M2 (c8950806): an IF set that is not the gold-filtered checkable pool (no checkable tag, as the pinned
+    2027-01-02 set) is a CheckableDrawError, the pool-hold alert's error, never the plain draw in silence."""
     plain = _if_candidates(0, 5000)
-    assert pool.draw_stage_pool(plain, "s", stages.Stage.IF) == pool.draw_pool(
-        plain, "s", sizes=stages.stage_split_sizes(stages.Stage.IF)
-    )
+    with pytest.raises(pool.CheckableDrawError, match="no checkable question"):
+        pool.draw_stage_pool(plain, "s", stages.Stage.IF)
+    check = pool.stage_draw_check(plain, stages.Stage.IF)
+    assert check["ok"] is False and check["checkable_quota"] is True and check["checkable"] == 0
+    assert "not the gold-filtered checkable pool" in check["error"]
+    assert pool.draw_pool(plain, "s", sizes=stages.stage_split_sizes(stages.Stage.IF))  # the plain draw only when asked
     tagged = _if_candidates(3000, 3000)
     sizes = stages.stage_split_sizes(stages.Stage.MATHS)
     assert pool.draw_stage_pool(tagged, "s", stages.Stage.MATHS) == pool.draw_pool(tagged, "s", sizes=sizes)
@@ -241,6 +252,29 @@ def test_the_mcq_items_are_150_150_75_75_and_none_of_the_crown_items(source):
     assert set(term.question_ids).isdisjoint(crown.question_ids) and term.excluded_set_hash == crown.set_hash
     assert term.reward_function.reward_func == answer_rules_reward_function().reward_func
     assert gates.tournament_own_set(gates.MCQ_TERM) and gates.GATE_BENCHMARK_INDEX[gates.MCQ_TERM] == 10
+
+
+def test_the_mmlu_pro_draw_leaves_out_a_crown_question_under_another_id_and_repeats_no_question_text():
+    """Review L1 (c8950806): MMLU-Pro repeats questions under other ids; the draw leaves out every item with a crown item's
+    question text (supergpqa.question_key) and keeps one item per question text."""
+    base = _mmlu_pool()
+    rows = [(item.data["question"].upper() + "  ", item.data["options"]) for item in base[::3]]  # twins, other ids
+    rows += [("A repeated question?", ["x", "y", "z", "w"]), ("a repeated QUESTION", ["x", "y", "z", "w"])] * 20
+    twins = [mmlu_pro.item_from_row({"question_id": 10_000 + n, "question": q, "options": o, "answer": "A"})
+             for n, (q, o) in enumerate(rows)]  # fmt: skip
+    pool_items = base + twins
+    key = {item.id: supergpqa.question_key(item.data["question"]) for item in pool_items}
+    loaders = dict(LOADERS, mmlu_pro=lambda: list(pool_items))
+    crown = set(gates.build_gate_set("mmlu_pro", gates.public_gate_seed(), loaders).question_ids)
+    crown_keys = {key[i] for i in crown}
+    assert any(key[item.id] in crown_keys for item in pool_items if item.id not in crown)  # a crown question under another id
+    rest, _ = gates._mmlu_pro_outside_crown(pool_items, "test", 10)
+    rest_keys = [key[item.id] for item in rest]
+    assert len(rest_keys) == len(set(rest_keys)) and not crown_keys & set(rest_keys)
+    assert len(rest) == len({key[item.id] for item in pool_items} - crown_keys)
+    term = gates.build_mcq_term_set("if-seed", loaders)
+    drawn = [key[i] for i in term.question_ids if i in key]
+    assert len(drawn) == len(set(drawn)) == bcst.MCQ_TERM_MMLU_PRO and not crown_keys & set(drawn)
 
 
 @HARD_SOURCES
@@ -410,15 +444,21 @@ def test_the_supergpqa_loader_fails_closed_without_the_pinned_file_and_reads_eve
 
 # sha256 per crown benchmark of its grader's source and build_gate_set's records on the fixture pools, computed at the
 # commit before the answer-items change (44dde409). A change here changes a crown benchmark's prompts, items or grader.
+# ifeval and mmlu_pro (and MMLU_PRO_REWARD_BEFORE) were re-pinned when their reply patterns were rewritten to be linear
+# (review M3/M4 at c8950806): the grader source text changed, the records did not, and the grades are identical, shown
+# against the old patterns by tests/validator/tasks/test_crown_graders_linear.py. The values before the rewrite:
+# ifeval 3a9679a5b0cc1e9de2bba2e4d73d47c8db637a6f2033c11ca30e2ca3920e0fd3,
+# mmlu_pro d4efeafbbdf26febab045eddfdcf106b5954bff4257fcb16d58d58d76d405d6f,
+# MMLU_PRO_REWARD_BEFORE f9ae395de1d850d93e15a02c6ef448828b50c3cf7e95f345d873fb7adae0f05e.
 CROWN_FINGERPRINT_BEFORE = {
-    "ifeval": "3a9679a5b0cc1e9de2bba2e4d73d47c8db637a6f2033c11ca30e2ca3920e0fd3",
+    "ifeval": "908cc6a9faff5c15424198b4e1e155fa0843347629d16b711432243575ce8902",
     "lcb": "8e92c506b273ade2099593498d7a44fe0f7308674485723d6482fe7279973bd9",
     "maths": "eb74f19c310f2b8940daa00dd6be7f2a51bbddf083695a037c70b67595c50ce0",
     "beyond_aime": "ba79294d92dcf75405b9951c2b6c5910bc69eedbc0f0d044c6f77b498e342613",
-    "mmlu_pro": "d4efeafbbdf26febab045eddfdcf106b5954bff4257fcb16d58d58d76d405d6f",
+    "mmlu_pro": "3246f828d438b9930efe00bd5ecca07e380576181bf9db52cd136f63452f5e5a",
     "ifbench": "50e906c7833948b2e4848ae23ad959d0ea2556dae4911b302d7ea1f464b5949b",
 }
-MMLU_PRO_REWARD_BEFORE = "f9ae395de1d850d93e15a02c6ef448828b50c3cf7e95f345d873fb7adae0f05e"
+MMLU_PRO_REWARD_BEFORE = "06ef4b912601fec829bed0e225902d9dca0941a958300c53d719eb5b187ac639"
 MMLU_PRO_SUFFIX_BEFORE = "9fa8f9fe38d5612f43418025f8efe3bc84daa1022b9914f789cb57cddfcd9822"
 
 
