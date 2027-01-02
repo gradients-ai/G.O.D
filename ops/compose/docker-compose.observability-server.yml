@@ -70,7 +70,9 @@ services:
       retries: 3
 
   # The only way in to the training Loki. Push needs the trainers' LOKI_USERNAME/LOKI_PASSWORD
-  # (.htpasswd, written by `task deploy-observability-server`); the public may only run queries.
+  # (.htpasswd, written by ops/observability/write_loki_htpasswd.sh, which every task that starts this
+  # runs first); the public may only run queries. create_host_path: false makes `up` fail if .htpasswd
+  # is missing, instead of Docker creating a directory there that breaks every push.
   loki-gateway:
     container_name: god-loki-gateway
     image: nginx:1.27-alpine
@@ -79,7 +81,12 @@ services:
       - "3101:3101"
     volumes:
       - ../observability/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ../observability/nginx/.htpasswd:/etc/nginx/.htpasswd:ro
+      - type: bind
+        source: ../observability/nginx/.htpasswd
+        target: /etc/nginx/.htpasswd
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       - loki-training
     networks:

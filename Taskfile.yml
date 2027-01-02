@@ -37,6 +37,11 @@ tasks:
       - pm2 delete trainer-gpu-monitor || true
       - pm2 start bash --name trainer -- -c 'ENV=DEV uvicorn trainer.asgi:app --host 0.0.0.0 --port 8001 --env-file .trainer.env --log-level debug'
 
+  loki-htpasswd:
+    desc: "Write the loki-gateway push login (ops/observability/nginx/.htpasswd) from .vali.env's LOKI_USERNAME/LOKI_PASSWORD"
+    cmds:
+      - ./ops/observability/write_loki_htpasswd.sh .vali.env
+
   dbdown:
     cmds:
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml run dbmate --wait down
@@ -47,10 +52,12 @@ tasks:
 
   setup:
     cmds:
+      - task: loki-htpasswd
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml -f ops/compose/docker-compose.dev.yml up -d --build
 
   validator_dev:
     cmds:
+      - task: loki-htpasswd
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml -f ops/compose/docker-compose.dev.yml up -d --build --remove-orphans
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml -f ops/compose/docker-compose.dev.yml  run dbmate --wait up
       - ./ops/validator_ops/start_validator.sh
@@ -64,6 +71,7 @@ tasks:
     cmds:
       - . $HOME/.venv/bin/activate
       - ./ops/validator_ops/setup_grafana.sh
+      - task: loki-htpasswd
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml up -d --build --remove-orphans
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml rm -f -v grafana
       - docker compose --env-file .vali.env -f ops/compose/docker-compose.yml up grafana -d
@@ -179,17 +187,9 @@ tasks:
         LOKI_USERNAME=${LOKI_USERNAME:-trainer}
         LOKI_PASSWORD=${LOKI_PASSWORD}
         EOF
-      - |
-        # Loki push credentials for loki-gateway, rewritten on every deploy so a changed
-        # LOKI_PASSWORD in .vali.env always takes effect.
-        export $(cat .vali.env | grep -v '^#' | xargs)
-        mkdir -p ops/observability/nginx
-        if command -v htpasswd >/dev/null 2>&1; then
-          htpasswd -b -B -c ops/observability/nginx/.htpasswd ${LOKI_USERNAME:-trainer} ${LOKI_PASSWORD} 2>/dev/null
-        else
-          docker run --rm -v $(pwd)/ops/observability/nginx:/work httpd:alpine htpasswd -b -B -c /work/.htpasswd ${LOKI_USERNAME:-trainer} ${LOKI_PASSWORD}
-        fi
-        chmod 644 ops/observability/nginx/.htpasswd
+      # Loki push login for loki-gateway, rewritten on every deploy so a changed LOKI_PASSWORD in
+      # .vali.env always takes effect.
+      - task: loki-htpasswd
       - docker compose -f ops/compose/docker-compose.observability-server.yml --env-file .env.observability up -d
       - |
         export $(cat .vali.env | grep -v '^#' | xargs)

@@ -216,6 +216,7 @@ else
   if [[ WITH_AUTOUPDATES -eq 1 ]]; then
     . $HOME/.venv/bin/activate
   else
+    ./ops/observability/write_loki_htpasswd.sh .vali.env
     docker compose --env-file .vali.env -f ops/compose/docker-compose.yml up -d --build
   fi
 fi
