@@ -1261,7 +1261,9 @@ class LiumTB2Runner:
             user, host, port = pod.ssh_target()
             box = self._box_factory(user, host, port, self._cfg.ssh_key_path)
             wait = {"on_progress": rental.on_progress, **(self._wait or {})}
-            runner = tb2_box.TB2BoxRunner(box, suite_url=self._suite_url, wait=wait)
+            runner = tb2_box.TB2BoxRunner(
+                box, suite_url=self._suite_url, wait=wait, original_model=gates.GATE_ORIGINAL_MODEL
+            )  # the base model's tokenizer and chat template, never the challenger's
             evaluation = await runner.evaluate(model_repo, revision, task_ids, runs, first_run)  # the pod is deleted next
             evaluation.node = {"executor_id": pod.node_id(), "host": host, "pod_id": pod.id}
             return evaluation

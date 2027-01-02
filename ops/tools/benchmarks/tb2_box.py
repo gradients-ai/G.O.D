@@ -292,13 +292,53 @@ def _model_dir(repo: str, revision: str) -> str:
     return f"{ROOT}/models/" + hashlib.sha256(f"{repo}@{revision}".encode()).hexdigest()[:16]
 
 
-def serve_script(repo: str, revision: str, gpus: int, serve: ServeConfig) -> str:
+# The base model's files that make up its tokenizer and chat template (downloaded with --include; config.json lets the
+# tokenizer load on its own). Nothing else of the base model is downloaded.
+TOKENIZER_FILES = (
+    "tokenizer*",
+    "special_tokens_map.json",
+    "chat_template*",
+    "vocab*",
+    "merges.txt",
+    "*.tiktoken",
+    "config.json",
+)
+TEMPLATE_FILE = "tb2-chat-template.jinja"
+# Write the base model's chat template to a file of its own: chat_template.jinja, else tokenizer_config.json's
+# chat_template (a string, or the "default" of a list of named templates). Exits 5 when the base model has none.
+_TEMPLATE_PY = (
+    "import json,os,sys;d=sys.argv[1];j=os.path.join(d,'chat_template.jinja');t=None\n"
+    "if os.path.exists(j): t=open(j).read()\n"
+    "else:\n"
+    " t=json.load(open(os.path.join(d,'tokenizer_config.json'))).get('chat_template')\n"
+    " if isinstance(t,list): t=next((x.get('template') for x in t if x.get('name')=='default'),None)\n"
+    "if not t: sys.exit(5)\n"
+    f"open(os.path.join(d,'{TEMPLATE_FILE}'),'w').write(t)"
+)
+
+
+def serve_script(repo: str, revision: str, gpus: int, serve: ServeConfig, original_model: str | None = None) -> str:
     """Stop the served model, download repo@revision ($HF_TOKEN if set), serve it on every GPU (data parallel), wait until
     it answers, and check that a chat request with a tool returns tool_calls (the parser check of C67). A server of
     repo@revision that is already up and answering is left as it is (a runner re-attached after a restart must not
-    restart the model under a running job)."""
+    restart the model under a running job).
+
+    original_model: the base model whose tokenizer and chat template are served (--tokenizer, --chat-template), never
+    the repo's own: a chat template is code, and one in a challenger's repo could add text to chosen task instructions.
+    None serves the repo's own (a stand-alone benchmark run of a model, no crown)."""
     model_dir = _model_dir(repo, revision)
-    served = shlex.quote(f"{repo}@{revision}")
+    served = shlex.quote(f"{repo}@{revision}" + (f"+tokenizer={original_model}" if original_model else ""))
+    base_setup, base_flags = "", ""
+    if original_model:
+        base_dir = f"{ROOT}/models/base-" + hashlib.sha256(original_model.encode()).hexdigest()[:16]
+        includes = "--include " + " ".join(shlex.quote(pattern) for pattern in TOKENIZER_FILES)  # one flag, many patterns
+        base_setup = (
+            f"rm -rf {base_dir}\n"
+            f"{ROOT}/vllm/bin/hf download {shlex.quote(original_model)} {includes} --local-dir {base_dir} >/dev/null\n"
+            f"{ROOT}/vllm/bin/python -c {shlex.quote(_TEMPLATE_PY)} {base_dir} || "
+            f'{{ echo "the base model {original_model} has no chat template"; exit 5; }}\n'
+        )
+        base_flags = f"--tokenizer {base_dir} --chat-template {base_dir}/{TEMPLATE_FILE} "
     gen = shlex.quote(json.dumps(serve.generation_config))
     smoke = shlex.quote(
         json.dumps(
@@ -334,7 +374,7 @@ rm -f {ROOT}/tb2-vllm.model
 [ -e {ROOT}/tb2-vllm.pid ] && {{ kill $(cat {ROOT}/tb2-vllm.pid) 2>/dev/null || true; rm -f {ROOT}/tb2-vllm.pid; }}
 for i in $(seq 1 60); do curl -sf localhost:{port}/v1/models >/dev/null || break; sleep 5; done
 {ROOT}/vllm/bin/hf download {shlex.quote(repo)} --revision {shlex.quote(revision)} --local-dir {model_dir} >/dev/null
-nohup {ROOT}/vllm/bin/vllm serve {model_dir} --served-model-name model --host 0.0.0.0 --port {port} \\
+{base_setup}nohup {ROOT}/vllm/bin/vllm serve {model_dir} {base_flags}--served-model-name model --host 0.0.0.0 --port {port} \\
   --max-model-len {serve.max_model_len} --gpu-memory-utilization {serve.gpu_memory_utilization} \\
   --tool-call-parser {serve.tool_call_parser} --reasoning-parser {serve.reasoning_parser} --enable-auto-tool-choice \\
   --enable-prefix-caching --override-generation-config {gen} --data-parallel-size {gpus} < /dev/null > {ROOT}/tb2-vllm.log 2>&1 &
@@ -531,8 +571,11 @@ class TB2BoxRunner:
         agent_timeout_s: int = cst.TB2_AGENT_TIMEOUT_S,
         tasks_per_gpu: int = cst.TB2_TASKS_PER_GPU,
         wait: dict | None = None,
+        original_model: str | None = None,
     ):
-        """wait: wait_for_background's chunk_s, reconnect_s and unreachable_s (tests shorten them)."""
+        """wait: wait_for_background's chunk_s, reconnect_s and unreachable_s (tests shorten them). original_model: the
+        base model whose tokenizer and chat template are served (serve_script); the crown always sets it."""
+        self._original_model = original_model
         self._wait = {"chunk_s": WAIT_CHUNK_S, "reconnect_s": BOX_RECONNECT_S, "unreachable_s": BOX_UNREACHABLE_S, **(wait or {})}
         self._box = box
         self._suite_url = suite_url
@@ -595,6 +638,7 @@ class TB2BoxRunner:
             "tasks_per_gpu": self._tasks_per_gpu,
             "max_model_len": self._serve.max_model_len,
             "generation_config": self._serve.generation_config,
+            "tokenizer": self._original_model or "the model's own",
             "gpus": facts.get("gpus"),
             "gpu_name": facts.get("gpu_name"),
         }
@@ -605,7 +649,9 @@ class TB2BoxRunner:
         facts = await self.prepare()
         env = {"HF_TOKEN": self._hf_token} if self._hf_token else None
         self._served = None
-        await self._run("serve", serve_script(repo, revision, facts["gpus"], self._serve), SERVE_TIMEOUT_S, env=env)
+        await self._run(
+            "serve", serve_script(repo, revision, facts["gpus"], self._serve, self._original_model), SERVE_TIMEOUT_S, env=env
+        )
         self._served = (repo, revision)
 
     async def _job(self, job: str, task_ids: list[str], n_concurrent: int) -> dict[str, Trial]:

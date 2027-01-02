@@ -972,8 +972,9 @@ class FakeTB2BoxRunner:
     made: list = []
     fail = False
 
-    def __init__(self, box, suite_url, hf_token=None, wait=None):
+    def __init__(self, box, suite_url, hf_token=None, wait=None, original_model=None):
         self.box, self.suite_url, self.hf_token, self.wait = box, suite_url, hf_token, wait
+        self.original_model = original_model
         FakeTB2BoxRunner.made.append(self)
 
     async def evaluate(self, model_repo, revision, task_ids, runs, first_run=0):
@@ -1029,6 +1030,9 @@ async def test_tb2_on_lium_rents_one_node_per_model_with_no_token_and_deletes_it
     assert (got.model_repo, got.revision, got.task_ids, len(got.runs)) == ("org/fin", "r1", ["task-a", "task-b"], 2)
     made = tb2_fake.made[-1]
     assert made.suite_url == SUITE_URL and made.hf_token is None
+    from validator.side_tournament import gates
+
+    assert made.original_model == gates.GATE_ORIGINAL_MODEL  # the base model's tokenizer and template, never the finalist's
     assert {k: v for k, v in made.wait.items() if k != "on_progress"} == WAIT and callable(made.wait["on_progress"])
     assert boxes == [("root", "h", 2200, str(tmp_path / "key"))]
     assert ("POST", "/api/executors/e/rent") in calls and ("DELETE", "/api/pods/pod1") in calls

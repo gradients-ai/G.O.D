@@ -1,8 +1,10 @@
 """The TB2 box runner (ops/tools/benchmarks/tb2_box.py, build plan C8) against a fake box: no box, no network, no Docker."""
 
+import hashlib
 import json
 import re
 import subprocess
+import sys
 
 import pytest
 
@@ -238,6 +240,40 @@ def test_serving_the_model_already_served_leaves_the_server_running():
     serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig())
     keep = serve.index('tb2-vllm.model 2>/dev/null)" = org/m@abc123')
     assert keep < serve.index("kill $(cat /root/tb2-vllm.pid)") and "echo org/m@abc123 > /root/tb2-vllm.model" in serve
+
+
+def test_the_base_model_s_tokenizer_and_chat_template_are_served_never_the_repo_s(tmp_path):
+    """Review H4 (H5 for TB2): the challenger's repo may carry a chat template that adds text to chosen instructions."""
+    serve = tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig(), original_model="base/model")
+    assert subprocess.run(["bash", "-n", "-c", serve], capture_output=True).returncode == 0
+    base_dir = "/root/models/base-" + hashlib.sha256(b"base/model").hexdigest()[:16]
+    assert "hf download base/model --include 'tokenizer*'" in serve and f"--local-dir {base_dir}" in serve
+    assert f"--tokenizer {base_dir} --chat-template {base_dir}/{tb2_box.TEMPLATE_FILE}" in serve
+    assert "org/m@abc123+tokenizer=base/model" in serve  # a server of the repo's own template is never kept
+    assert "--tokenizer" not in tb2_box.serve_script("org/m", "abc123", 8, tb2_box.ServeConfig())
+
+    def template(files: dict) -> tuple[int, str | None]:
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
+        folder.mkdir()
+        for name, text in files.items():
+            (folder / name).write_text(text)
+        code = subprocess.run([sys.executable, "-c", tb2_box._TEMPLATE_PY, str(folder)]).returncode
+        out = folder / tb2_box.TEMPLATE_FILE
+        return code, out.read_text() if out.exists() else None
+
+    assert template({"chat_template.jinja": "J", "tokenizer_config.json": '{"chat_template": "T"}'}) == (0, "J")
+    assert template({"tokenizer_config.json": '{"chat_template": "T"}'}) == (0, "T")
+    assert template({"tokenizer_config.json": '{"chat_template": [{"name": "default", "template": "D"}]}'}) == (0, "D")
+    assert template({"tokenizer_config.json": "{}"}) == (5, None)  # no template: the serve step fails
+
+
+async def test_the_runner_serves_with_the_original_model_it_is_given():
+    box = CollectingBox()
+    runner = _runner(box, original_model="base/model")
+    await runner.evaluate("org/m", "rev1", ["a"], 1)
+    serves = [command for kind, command, _ in box.calls if kind == "serve"]
+    assert serves and all("--tokenizer /root/models/base-" in command for command in serves)
+    assert runner.tooling()["tokenizer"] == "base/model"
 
 
 async def test_job_names_are_deterministic_so_a_restart_collects_the_same_jobs():
