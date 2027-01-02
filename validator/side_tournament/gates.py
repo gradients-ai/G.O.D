@@ -565,9 +565,10 @@ def _attempt_gate(state: dict | None, park: bool, now: datetime, what: str) -> t
     return "go", None
 
 
-async def reset_gate_attempts(tournament_id: str, db) -> int:
-    """An operator retry: every attempt row of the tournament back to no failure, no backoff, not parked; the number reset."""
-    rows = await side_sql.get_side_gate_attempts(tournament_id, db)
+async def reset_gate_attempts(tournament_id: str, db, skip: Callable[[str], bool] | None = None) -> int:
+    """An operator retry: every attempt row of the tournament (but those whose label skip picks) back to no failure, no
+    backoff, not parked; the number reset."""
+    rows = [row for row in await side_sql.get_side_gate_attempts(tournament_id, db) if skip is None or not skip(row["label"])]
     for row in rows:
         details = {"failures": 0, "reset_at": _now().isoformat()}
         await side_sql.set_side_gate_attempt(tournament_id, row["round_number"], row["key"], row["label"], details, db)

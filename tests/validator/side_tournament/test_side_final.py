@@ -18,6 +18,7 @@
 - The verdict text lists outcomes and differences against the boss, never a model's own score.
 """
 
+import asyncio
 import json
 import random
 import uuid
@@ -27,6 +28,8 @@ import pytest
 
 from core.constants.environments import TrainingStartPoint
 from core.models.task_models import TaskType
+from validator.evaluation.errors import EvaluationInfraError
+from validator.evaluation.errors import RepoEvaluationFailed
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
@@ -628,8 +631,9 @@ async def test_a_finalist_whose_training_failed_leaves_the_other_as_the_challeng
     assert "its final training failed" in world.verdict["verdict_text"]
 
 
-def _failing_eval(world: World, monkeypatch, bad: set[str]):
-    """run_sharded_grpo_eval raises for the finalists in bad (a model that cannot be evaluated, R15), counting tries."""
+def _failing_eval(world: World, monkeypatch, bad: set[str], infra: set[str] = frozenset(), heal_after: int | None = None):
+    """run_sharded_grpo_eval raises for the finalists in bad (a model that cannot be evaluated, R15: the evaluator's own
+    error for the repo) and in infra (a fault of ours: no GPU offers), counting tries; infra heals after heal_after tries."""
     tries: dict[str, int] = {}
     good = final.sharded_eval.run_sharded_grpo_eval
 
@@ -637,7 +641,10 @@ def _failing_eval(world: World, monkeypatch, bad: set[str]):
         hotkey = next(h for h in world.vectors if repo.endswith(h[:8]))
         tries[hotkey] = tries.get(hotkey, 0) + 1
         if hotkey in bad:
-            raise final.SideEvalError(f"shard combine failed for {hotkey[:8]}")
+            # raises ShardCombineError from it
+            final.evals.combine_shards([["q"]], {0: RepoEvaluationFailed("model does not load: bad safetensors")})
+        if hotkey in infra and (heal_after is None or tries[hotkey] <= heal_after):
+            final.evals.combine_shards([["q"]], {0: EvaluationInfraError("Runpod: no offers for 8xH200")})
         return await good(task, repo, plan, records, seed_key, ledger=ledger, eval_key=eval_key)
 
     monkeypatch.setattr(final.sharded_eval, "run_sharded_grpo_eval", run_eval)
@@ -648,12 +655,68 @@ def _failing_eval(world: World, monkeypatch, bad: set[str]):
 async def test_a_finalist_whose_eval_keeps_failing_is_out_and_the_other_is_judged(monkeypatch):
     world = World(PREVIOUS)
     config = world.install(monkeypatch)
+    alerts = []
+
+    async def alert(cfg, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(final.gates, "alert_operators", alert)
     tries = _failing_eval(world, monkeypatch, {A})
     results = await _drive(world, config, calls=20)
     assert results[-1] is True  # the verdict comes: A's failures never stall it
     assert tries[A] == final.FINAL_EVAL_ATTEMPTS and tries[B] == 1  # B evaluated alongside, not after A
     assert world.verdict["winner_hotkey"] == B and A not in world.candidates
     assert "its final eval failed" in world.verdict["verdict_text"]
+    assert len(alerts) == 1 and f"finalist {A} is OUT" in alerts[0]  # a drop is always told
+
+
+@pytest.mark.asyncio
+async def test_infra_faults_never_drop_a_finalist_they_are_retried_and_alerted(monkeypatch):
+    """Runpod has no offers for A's eval: it never counts against A, the final waits (no verdict on B alone) and the
+    operators are told; once the fault clears A is evaluated and judged as usual."""
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    alerts = []
+
+    async def alert(cfg, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(final.gates, "alert_operators", alert)
+    tries = _failing_eval(world, monkeypatch, set(), infra={A})
+    results = await _drive(world, config, calls=20)
+    assert not any(results) and world.verdict is None  # never judged on B because of our fault
+    assert tries[A] > final.FINAL_EVAL_ATTEMPTS and A not in world.candidates
+    assert alerts and all("no fault of the finalist" in a for a in alerts)
+    assert len(alerts) == tries[A] - final.FINAL_EVAL_ATTEMPTS + 1  # from the 3rd failure on, once per try
+
+
+@pytest.mark.asyncio
+async def test_a_finalist_evaluated_after_an_infra_outage_is_judged_as_usual(monkeypatch):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    monkeypatch.setattr(final.gates, "alert_operators", lambda cfg, message: asyncio.sleep(0))
+    tries = _failing_eval(world, monkeypatch, set(), infra={A}, heal_after=final.FINAL_EVAL_ATTEMPTS + 2)
+    results = await _drive(world, config, calls=30)
+    assert results[-1] is True and tries[A] == final.FINAL_EVAL_ATTEMPTS + 3
+    assert A in world.candidates and world.verdict["winner_hotkey"] == A  # A has the better mean
+    assert "its final eval failed" not in world.verdict["verdict_text"]
+
+
+def test_only_the_evaluator_s_error_for_the_repo_is_the_finalist_s_fault():
+    def combined(error):
+        try:
+            final.evals.combine_shards([["a"], ["b"]], {0: error, 1: EvaluationInfraError("hub 503")})
+        except final.evals.ShardCombineError as raised:
+            return raised
+
+    assert final.is_finalist_fault(combined(RepoEvaluationFailed("not full weights"))) is False  # one shard was ours
+    try:
+        final.evals.combine_shards([["a"], ["b"]], {0: RepoEvaluationFailed("x"), 1: RepoEvaluationFailed("x")})
+    except final.evals.ShardCombineError as raised:
+        assert final.is_finalist_fault(raised) is True
+    assert final.is_finalist_fault(final.SideEvalError("Shard 0: no eval GPU capacity after 7200 s")) is False
+    assert final.is_finalist_fault(EvaluationInfraError("code grader down")) is False
+    assert final.is_finalist_fault(None) is False
 
 
 @pytest.mark.asyncio
@@ -671,7 +734,9 @@ async def test_every_finalist_eval_failing_parks_the_final_for_an_operator(monke
     results = await _drive(world, config, calls=20)
     assert not any(results) and world.verdict is None  # likely ours, not theirs: no verdict drawn from it
     assert tries == {A: final.FINAL_EVAL_ATTEMPTS, B: final.FINAL_EVAL_ATTEMPTS}  # no retry for ever
-    assert len(alerts) == 1 and "PARKED" in alerts[0]
+    assert len(alerts) == 3  # each drop told once, then the park once
+    assert {h for h in (A, B) if any(f"finalist {h} is OUT" in a for a in alerts[:2])} == {A, B}
+    assert "PARKED" in alerts[2]
 
 
 @pytest.mark.asyncio
@@ -1114,3 +1179,19 @@ async def test_an_operator_retry_resets_parked_benchmarks_and_can_rerun_tb2(monk
     assert [text for path, text in world.bucket.items() if path.startswith(prefix + "held-")] == ['{"held": true}']
     assert in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")]["failures"] == 0
     assert "parked" not in in_memory_benchmark_attempts[(TID, 4, 4001, "gate:org/boss@r")]
+
+
+@pytest.mark.asyncio
+async def test_an_operator_retry_keeps_a_dropped_finalist_out_unless_asked(monkeypatch, in_memory_benchmark_attempts):
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    world.candidates[B] = {"hotkey": B, "repo": "org/b", "gates_passed": None, "gates": None}
+    rnd = final.SIDE_FINAL_ROUND_NUMBER
+    own, ours = (TID, rnd, rnd, final.final_eval_label(A)), (TID, rnd, rnd, final.final_eval_infra_label(B))
+    in_memory_benchmark_attempts[own] = {"failures": final.FINAL_EVAL_ATTEMPTS}
+    in_memory_benchmark_attempts[ours] = {"failures": 5}
+    await final.retry_final_benchmarks(TID, config)
+    assert in_memory_benchmark_attempts[own]["failures"] == final.FINAL_EVAL_ATTEMPTS  # A stays out
+    assert in_memory_benchmark_attempts[ours]["failures"] == 0  # our faults are reset
+    await final.retry_final_benchmarks(TID, config, rerun_final_evals=True)
+    assert in_memory_benchmark_attempts[own]["failures"] == 0

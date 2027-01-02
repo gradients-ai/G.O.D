@@ -7,7 +7,7 @@ Usage:
     python -m ops.tools.side_tournament.final_operator show     <tournament_id>
     python -m ops.tools.side_tournament.final_operator conclude <tournament_id>
     python -m ops.tools.side_tournament.final_operator fail     <tournament_id> --reason TEXT
-    python -m ops.tools.side_tournament.final_operator retry    <tournament_id> [--tb2]
+    python -m ops.tools.side_tournament.final_operator retry    <tournament_id> [--tb2] [--final-evals]
     python -m ops.tools.side_tournament.final_operator shards   <tournament_id>
     python -m ops.tools.side_tournament.final_operator release-shards <tournament_id>
 
@@ -16,7 +16,9 @@ its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows w
 runner's and TB2 verification's status rows).
 retry: start the parked benchmarks again (final.retry_final_benchmarks): every failure count and backoff reset, held or
 parked crown runs restarted; --tb2 also drops the final's TB2 runs and verifications so TB2 runs again on new rentals
-(after a held TB2 verification, too few scored tasks or different tooling). It also clears the Lium rentals' failed-node
+(after a held TB2 verification, too few scored tasks or different tooling). A finalist dropped because its own model
+failed its final eval stays out unless --final-evals is given (or no finalist has an evaluated candidate row, the
+parked all-failed final): then its final eval is tried again. It also clears the Lium rentals' failed-node
 lists (a node that failed for a reason not its own may be rented again); a node whose results were held is never rented
 again for that job, and a held crown run's results file is moved aside (held-<time>-results.json) so only fresh results
 are checked.
@@ -50,7 +52,7 @@ from types import SimpleNamespace
 from ops.tools.tournament.code_review import _database_url
 
 
-async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool = False) -> str:
+async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool = False, rerun_final_evals: bool = False) -> str:
     import validator.db.sql.side_tournament as side_sql
     from validator.side_tournament import final
     from validator.side_tournament import stages
@@ -71,7 +73,9 @@ async def run(command: str, tournament_id: str, reason: str, db, rerun_tb2: bool
     config = SimpleNamespace(psql_db=db)
     if command == "retry":
         try:
-            return await final.retry_final_benchmarks(tournament_id, config, rerun_tb2=rerun_tb2)
+            return await final.retry_final_benchmarks(
+                tournament_id, config, rerun_tb2=rerun_tb2, rerun_final_evals=rerun_final_evals
+            )
         except final.FinalOperatorError as error:
             raise SystemExit(f"Not done: {error}") from None
     try:
@@ -95,13 +99,20 @@ async def main() -> None:
     parser.add_argument("tournament_id")
     parser.add_argument("--reason", default="", help="fail: why the final cannot finish (stored in the verdict)")
     parser.add_argument("--tb2", action="store_true", help="retry: also run the final's TB2 again (drops its TB2 runs)")
+    parser.add_argument(
+        "--final-evals", action="store_true", help="retry: also evaluate again a finalist dropped for its own failed final eval"
+    )
     args = parser.parse_args()
     if args.command == "fail" and not args.reason.strip():
         parser.error("fail needs --reason")
     db = PSQLDB(from_env=False, connection_string=_database_url())
     await db.connect()
     try:
-        print(await run(args.command, args.tournament_id, args.reason.strip(), db, rerun_tb2=args.tb2))
+        print(
+            await run(
+                args.command, args.tournament_id, args.reason.strip(), db, rerun_tb2=args.tb2, rerun_final_evals=args.final_evals
+            )
+        )
     finally:
         await db.close()
 

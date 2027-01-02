@@ -34,6 +34,7 @@ from core.logging import get_logger
 from validator.db.database import PSQLDB
 from validator.db.sql.submissions_and_scoring import get_per_example_losses_for_task
 from validator.db.sql.tasks import get_nodes_assigned_to_task
+from validator.evaluation.errors import RepoEvaluationFailed
 from validator.side_tournament.stages import SIDE_FINAL_ROUND_NUMBER  # noqa: F401 - re-exported, the one definition
 
 
@@ -130,13 +131,18 @@ def combine_shards(plan: list[list[str]], results: Mapping[int, ShardResult | Ba
     if unknown:
         raise ShardCombineError(f"Results for shards {unknown}, which the plan of {len(plan)} shards does not have")
 
+    # A failed shard is the error's cause (raise ... from), so a caller can tell the repo's own failure
+    # (RepoEvaluationFailed) from ours; when shards failed for both kinds of reason, the cause is one that is not the repo's.
+    failed = [(index, result) for index, result in sorted(results.items()) if isinstance(result, BaseException)]
+    if failed:
+        index, error = next(((i, e) for i, e in failed if not isinstance(e, RepoEvaluationFailed)), failed[0])
+        raise ShardCombineError(f"Shard {index} of {len(plan)} failed: {error}") from error
+
     shard_results: list[ShardResult] = []
     for index, planned in enumerate(plan):
         result = results.get(index)
         if result is None:
             raise ShardCombineError(f"Shard {index} of {len(plan)} has no result")
-        if isinstance(result, BaseException):
-            raise ShardCombineError(f"Shard {index} of {len(plan)} failed: {result}")
         if result.shard != index:
             raise ShardCombineError(f"Shard {index}'s result is labelled shard {result.shard}")
         if len(result.scores) != len(result.question_ids):

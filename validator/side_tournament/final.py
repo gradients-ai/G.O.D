@@ -63,6 +63,7 @@ from core.constants.credentials import RAYONLABS_HF_USERNAME
 from core.logging import get_logger
 from ops.tools.benchmarks import constants as bcst
 from validator.app.config import Config
+from validator.evaluation.errors import RepoEvaluationFailed
 from validator.scoring.constants import EMISSION_BURN_HOTKEY
 from validator.scoring.constants import EMISSION_CASCADE_SHARE
 from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
@@ -294,12 +295,20 @@ async def _final_task_id(tournament_id: str, config: Config) -> str | None:
     return str(tasks[0].task_id) if tasks else None
 
 
-# A finalist's final eval is tried at most this many times (attempt rows keyed (SIDE_FINAL_ROUND_NUMBER,
-# final_eval_label(hotkey)), with the gates' backoff, so a restart keeps the count); then that finalist is out of the final
-# ("its final eval failed"), as a failed training is, and the other finalist is judged alone. When every trained finalist's
-# eval failed this often the final is parked for an operator (final_operator retry resets the counts, or fail).
+# A finalist's final eval fails either through the finalist's own model (the evaluator reported an error for the repo:
+# it does not load, its weights are not full or not finite, RepoEvaluationFailed) or through ours (no GPU offers or
+# capacity, a pod or hub error, the code grader down, a bug: anything else). Each kind has its own attempt row, keyed
+# (SIDE_FINAL_ROUND_NUMBER, label), with the gates' backoff, so a restart keeps the counts:
+# - final_eval_label(hotkey), the finalist's own failures: after FINAL_EVAL_ATTEMPTS of them that finalist is out of the
+#   final ("its final eval failed"), as a failed training is, the operators are told, and the other finalist is judged
+#   alone. When every trained finalist is out this way the final is parked for an operator (final_operator retry resets
+#   the counts, or fail).
+# - final_eval_infra_label(hotkey), our failures: never count against the finalist. Retried for ever with the backoff
+#   (doubling up to gates.GATE_RETRY_MAX_S); the operators are told from the FINAL_EVAL_ATTEMPTS-th on, once per try. The
+#   final waits: no verdict is drawn on the other finalist while one's eval fails through us.
 FINAL_EVAL_ATTEMPTS = bcst.GATE_EVAL_ATTEMPTS
 FINAL_EVAL_LABEL_PREFIX = "final-eval:"
+FINAL_EVAL_INFRA_LABEL_PREFIX = "final-eval-infra:"
 _FINAL_EVAL_PARK_ALERTED: set[str] = set()  # process-local: a restart alerts again
 
 
@@ -307,13 +316,31 @@ def final_eval_label(hotkey: str) -> str:
     return f"{FINAL_EVAL_LABEL_PREFIX}{hotkey}"
 
 
+def final_eval_infra_label(hotkey: str) -> str:
+    return f"{FINAL_EVAL_INFRA_LABEL_PREFIX}{hotkey}"
+
+
+def is_finalist_fault(error: BaseException | str | None) -> bool:
+    """True only when the evaluator judged the finalist's repo and reported it failing (RepoEvaluationFailed, anywhere in
+    the error's cause or context chain, as sharded_eval's ShardCombineError carries it); anything else is ours."""
+    seen: set[int] = set()
+    current = error if isinstance(error, BaseException) else None
+    while current is not None and id(current) not in seen:
+        if isinstance(current, RepoEvaluationFailed):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 async def _evaluate_finalists(
     tournament_id: str, task_id: str, trained: list[str], config: Config
 ) -> tuple[bool, dict[str, str]]:
     """Start or poll the final eval of every trained finalist without a stored one, all at once (one finalist never waits
-    on another's). (done, failed): failed maps a finalist whose eval failed FINAL_EVAL_ATTEMPTS times to why; done is True
-    once every trained finalist is evaluated or failed. SideEvalError when the final's test file or plan is wrong (the
-    task's fault, not a finalist's: retried)."""
+    on another's). (done, failed): failed maps a finalist whose own eval failed FINAL_EVAL_ATTEMPTS times to why; done is
+    True once every trained finalist is evaluated or failed. A failure that is not the finalist's is retried with backoff
+    and alerted, never counted toward failed. SideEvalError when the final's test file or plan is wrong (the task's
+    fault, not a finalist's: retried)."""
     db = config.psql_db
     done = {row["hotkey"] for row in await side_sql.get_side_evals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)}
     attempts = await gates._attempts(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
@@ -325,9 +352,10 @@ async def _evaluate_finalists(
             continue
         state = attempts.get((SIDE_FINAL_ROUND_NUMBER, final_eval_label(hotkey)))
         gate, _ = gates._attempt_gate(state, False, now, "the final eval")
+        infra_state = attempts.get((SIDE_FINAL_ROUND_NUMBER, final_eval_infra_label(hotkey)))
         if gate == "closed":
             failed[hotkey] = f"its final eval failed {FINAL_EVAL_ATTEMPTS} times (last: {(state or {}).get('last_error')})"
-        elif gate == "go":
+        elif gate == "go" and gates._due(infra_state, now):
             due.append(hotkey)
     todo = [hotkey for hotkey in trained if hotkey not in done and hotkey not in failed]
     if not todo:
@@ -337,13 +365,34 @@ async def _evaluate_finalists(
     plan, records, task = await _final_plan(tournament_id, task_id, bool(done), db)
     for hotkey in due:
         polled = await _poll_final_eval(tournament_id, task_id, hotkey, task, plan, records, db)
-        if polled.state == benchmark_jobs.FAILED:
+        if polled.state == benchmark_jobs.FAILED and is_finalist_fault(polled.error):
             state = await gates.record_failure(
                 tournament_id, SIDE_FINAL_ROUND_NUMBER, SIDE_FINAL_ROUND_NUMBER, final_eval_label(hotkey), polled.error,
                 config, False, f"the final eval of {hotkey[:8]}", attempts,
             )  # fmt: skip
             if int(state.get("failures") or 0) >= FINAL_EVAL_ATTEMPTS:
                 failed[hotkey] = f"its final eval failed {FINAL_EVAL_ATTEMPTS} times (last: {state.get('last_error')})"
+                await gates.alert_operators(
+                    config,
+                    f"Side final {tournament_id}: finalist {hotkey} is OUT of the final: its model failed its final eval "
+                    f"{FINAL_EVAL_ATTEMPTS} times, each reported by the evaluator as the repo's own failure (last: "
+                    f"{state.get('last_error')}). The other finalist is judged alone. To evaluate it again: python -m "
+                    f"ops.tools.side_tournament.final_operator retry {tournament_id} --final-evals",
+                )
+        elif polled.state == benchmark_jobs.FAILED:
+            state = await gates.record_failure(
+                tournament_id, SIDE_FINAL_ROUND_NUMBER, SIDE_FINAL_ROUND_NUMBER, final_eval_infra_label(hotkey),
+                polled.error, config, False, f"the final eval of {hotkey[:8]} (not the finalist's fault)", attempts,
+            )  # fmt: skip
+            failures = int(state.get("failures") or 0)
+            if failures >= FINAL_EVAL_ATTEMPTS:
+                await gates.alert_operators(
+                    config,
+                    f"Side final {tournament_id}: the final eval of {hotkey} failed {failures} times through no fault of "
+                    f"the finalist (last: {state.get('last_error')}). It is not counted against the finalist; the final "
+                    f"waits and retries it (next in {gates.retry_delay_s(failures) / 60:.0f} min). Operators: python -m "
+                    f"ops.tools.side_tournament.final_operator show|retry|fail {tournament_id}",
+                )
         elif polled.state == benchmark_jobs.DONE:
             done.add(hotkey)
             logger.info(f"Side final {tournament_id}: evaluated {hotkey[:8]}")
@@ -829,8 +878,12 @@ async def fail_final_by_operator(tournament_id: str, reason: str, config: Config
     return text
 
 
-async def retry_final_benchmarks(tournament_id: str, config: Config, rerun_tb2: bool = False) -> str:
-    """An operator retry of a parked final: every gate attempt row back to no failure (gates.reset_gate_attempts), every
+async def retry_final_benchmarks(
+    tournament_id: str, config: Config, rerun_tb2: bool = False, rerun_final_evals: bool = False
+) -> str:
+    """An operator retry of a parked final: every gate attempt row back to no failure (gates.reset_gate_attempts; a
+    finalist's own final eval failures (final_eval_label) only with rerun_final_evals or while no finalist has a candidate
+    row, so a retry for another reason never puts a dropped finalist back in the middle of the crown), every
     held or parked crown run started over (lium.reset_crown_status: a held run's results file moved aside and its node
     never rented again for it), the Lium rentals' failed-node lists cleared (lium.clear_failed_nodes: a node whose run
     failed for a reason not its own may be rented again; a held node stays excluded) and, with rerun_tb2, the final's TB2
@@ -843,7 +896,10 @@ async def retry_final_benchmarks(tournament_id: str, config: Config, rerun_tb2: 
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         raise FinalOperatorError("a verdict is already recorded")
     await _refuse_while_live(tournament_id, db)
-    attempts = await gates.reset_gate_attempts(tournament_id, db)
+    keep_drops = not rerun_final_evals and bool(await side_sql.get_side_final_candidates(tournament_id, db))
+    attempts = await gates.reset_gate_attempts(
+        tournament_id, db, skip=(lambda label: label.startswith(FINAL_EVAL_LABEL_PREFIX)) if keep_drops else None
+    )
     crown = await lium.reset_crown_status(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
     dropped, tb2_held = 0, []
     if rerun_tb2:
