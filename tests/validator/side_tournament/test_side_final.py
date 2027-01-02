@@ -136,6 +136,7 @@ class World:
         self.uplift_calls: list[tuple[str, str]] = []
         self.term_totals: dict[str, float] = {}  # finalist -> its term total (sum of weight x held-out accuracy)
         self.term_calls: list[dict] = []  # the repos of each term step
+        self.term_week_one: list[bool] = []  # the week_one each term step was given
         self.terms_wait = False  # the finalists' term evals are still running
         # benchmark -> gain over the start model; the held-out gain matches the crown's jump (final.crown_mismatch)
         self.heldout_gain: dict[str, float] = {"heldout:if": 0.25}
@@ -278,9 +279,10 @@ class World:
             world.uplift_calls.append((challenger_repo, start_repo))
             return {name: world.heldout_gain.get(name, 0.0) for name in ("heldout:if", "heldout:maths")}
 
-        async def terms_step(tid, number, players, means, config):
+        async def terms_step(tid, number, players, means, config, week_one=False):
             """round_terms.run_terms_step: every finalist's term row at once, unless the evals are still running."""
             world.term_calls.append(dict(players))
+            world.term_week_one.append(week_one)
             assert number == final.SIDE_FINAL_ROUND_NUMBER
             if world.terms_wait:
                 return False
@@ -454,6 +456,7 @@ async def test_week_two_finalist_passing_the_regression_checks_and_the_crown_win
     # stored first scores)
     assert world.uplift_calls == [(A_REPO, START)]
     assert world.gate_calls == [(A_REPO, CROWNED_MODEL)]
+    assert world.term_week_one and not any(world.term_week_one)  # the 0-term alert offers terms-retry before the verdict
     row = world.candidates[A]
     assert row["gates"]["heldout_uplifts"] == {"heldout:if": 0.25, "heldout:maths": 0.0} and row["gates"]["crown"]["crowned"]
     assert "regression" not in row["gates"]
@@ -826,6 +829,7 @@ async def test_week_one_the_finalist_wins_and_its_benchmark_scores_are_stored_as
     assert (world.verdict["champion_hotkey"], world.verdict["champion_tournament_id"]) == (A, TID)
     assert [(p, h) for p, h, _ in world.payouts] == [(1, A), (2, B)]
     assert world.uplift_calls == []  # no held-out uplift run in week 1
+    assert world.term_week_one and all(world.term_week_one)  # the 0-term alert: the 0 stands
     assert world.gate_calls == [(A_REPO, None)]  # the finalist alone on the crown benchmarks: stored, nothing compared
     gates_row = world.candidates[A]["gates"]
     assert gates_row["crown"] is None and gates_row["stored"]["benchmarks"] == list(CROWN)
@@ -1140,6 +1144,32 @@ async def test_terms_drop_refuses_a_player_whose_terms_are_stored_unless_forced(
     out = await final_operator.run("terms-drop", TID, "on purpose", config.psql_db, hotkey=A, round_number=4, force=True)
     assert "dropped by an operator" in out
     assert (await final.final_state(TID, [A, B], config.psql_db))["terms"]["dropped"] == {A: "on purpose"}
+
+
+async def test_terms_drop_refuses_a_hotkey_that_is_not_an_entrant_of_the_round(monkeypatch):
+    """A mistyped --hotkey (no test vector in the round) is refused without --force, and nothing is dropped; a real
+    entrant still missing its terms is dropped as usual."""
+    from ops.tools.side_tournament import final_operator
+
+    world = World(None)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A], B: world.vectors[B]}
+    world.candidates = {h: {"hotkey": h, "repo": "r", "gates_passed": None, "gates": None} for h in (A, B)}
+    _store_terms(world, A, total=0.3)
+
+    async def round_result(tid, n, db):
+        return {"advanced_hotkeys": [A, B]}
+
+    monkeypatch.setattr(final.side_sql, "get_side_round_result", round_result)
+    typo = B[:-1] + ("x" if B[-1] != "x" else "y")
+    with pytest.raises(SystemExit, match=f"{typo} has no test vector in round 4: not an entrant"):
+        await final_operator.run("terms-drop", TID, "typo", config.psql_db, hotkey=typo, round_number=4)
+    with pytest.raises(SystemExit, match="not an entrant"):  # --force never makes a stranger droppable either
+        await final_operator.run("terms-drop", TID, "typo", config.psql_db, hotkey=typo, round_number=4, force=True)
+    state = await final.final_state(TID, [A, B], config.psql_db)
+    assert state["terms"]["dropped"] == {} and state["terms"]["missing"] == [B] and state["terms"]["stored"] == [A]
+    out = await final_operator.run("terms-drop", TID, "pod never starts", config.psql_db, hotkey=B, round_number=4)
+    assert "dropped by an operator" in out
 
 
 async def test_the_final_step_leaves_a_finalist_dropped_at_its_terms_out_of_the_ranking(monkeypatch):

@@ -323,6 +323,14 @@ def test_json_lines_features_is_none_for_a_json_list(tmp_path):
     assert preparation.json_lines_features(str(path)) is None
 
 
+@pytest.mark.parametrize("bad", ['{"prompt": "cut off', '["not", "an", "object"]'])
+def test_a_bad_json_line_raises_with_its_line_number_in_the_file(tmp_path, bad):
+    path = tmp_path / "pool.jsonl"
+    path.write_text('{"prompt": "a"}\n\n{"prompt": "b"}\n' + bad + '\n{"prompt": "c"}\n')  # the blank line counts
+    with pytest.raises(preparation.JsonLinesError, match=rf"{path.name} line 4: not a"):
+        preparation.load_json_lines_dataset(str(path))
+
+
 async def test_a_pool_file_whose_first_sft_is_an_empty_list_loads_the_later_objects(tmp_path, monkeypatch):
     """The maths pool shape: test rows without the columns, then `sft: []`, then lists of objects (and an int first
     where a later row has a float, a struct key only a later row has)."""

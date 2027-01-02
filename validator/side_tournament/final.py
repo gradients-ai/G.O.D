@@ -698,7 +698,12 @@ async def run_final_step(
     raw = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
     repos = {h: _repo(await task_sql.get_expected_repo_name(UUID(task_id), h, db)) for h in trained}
     if not await round_terms.run_terms_step(
-        tournament_id, SIDE_FINAL_ROUND_NUMBER, repos, {h: _mean(raw.get(h) or []) for h in trained}, config
+        tournament_id,
+        SIDE_FINAL_ROUND_NUMBER,
+        repos,
+        {h: _mean(raw.get(h) or []) for h in trained},
+        config,
+        week_one=week_one,
     ):
         return False  # the finalists' held-out term evals run at once (or are held: never ranked on a missing term)
     dropped = await round_terms.dropped_players(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
@@ -981,8 +986,11 @@ async def drop_term_player_by_operator(
     _term_players_round(round_number)
     await _refuse_once_decided(tournament_id, round_number, db)
     await _refuse_while_live(tournament_id, db)
-    if hotkey not in await _term_players(tournament_id, round_number, db):
-        raise FinalOperatorError(f"{hotkey} has no test vector in round {round_number}: not a player of its terms")
+    if hotkey not in await _term_players(tournament_id, round_number, db):  # a mistyped hotkey: never dropped, forced or not
+        raise FinalOperatorError(
+            f"{hotkey} has no test vector in round {round_number}: not an entrant of the round, not a player of its terms "
+            "(a wrong hotkey? terms-show lists the players)"
+        )
     stored = (await round_terms.get_term_rows(tournament_id, round_number, db)).get(hotkey)
     if stored is not None and not stored.get(round_terms.DROPPED_KEY) and not force:
         raise FinalOperatorError(

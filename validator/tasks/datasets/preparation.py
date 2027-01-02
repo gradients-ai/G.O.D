@@ -172,17 +172,31 @@ def _file_sha256(path: str) -> str:
 JSON_LINES_BATCH_ROWS = 200  # rows held in Python at once by the JSON lines loader (a stage row can be over 1 MB)
 
 
+class JsonLinesError(ValueError):
+    """A line of a JSON lines file that is not a JSON object; the message gives the file and its line number (1-based)."""
+
+
 def _json_lines_rows(path: str):
-    """The JSON objects of a JSON lines file, one at a time; None first if the file is not JSON lines (a JSON list)."""
+    """The JSON objects of a JSON lines file, one at a time; None first if the file is not JSON lines (its first line
+    does not open an object: a JSON list). JsonLinesError on a later bad line (not JSON, or JSON but not an object), with
+    its line number in the file."""
     with open(path, "rb") as f:
-        for raw in f:
+        first = True
+        for number, raw in enumerate(f, start=1):
             line = raw.strip()
             if not line:
                 continue
-            if line[:1] != b"{":
+            if first and line[:1] != b"{":
                 yield None
                 return
-            yield json.loads(line)
+            first = False
+            try:
+                row = json.loads(line)
+            except ValueError as e:  # JSONDecodeError, UnicodeDecodeError
+                raise JsonLinesError(f"{path} line {number}: not a JSON object, invalid JSON ({e})") from e
+            if not isinstance(row, dict):
+                raise JsonLinesError(f"{path} line {number}: not a JSON object ({type(row).__name__})")
+            yield row
 
 
 def _batch_schema(rows: list[dict]) -> pa.Schema:
@@ -229,7 +243,7 @@ def load_json_lines_dataset(path: str, fingerprint: str | None = None) -> Datase
     """A JSON lines file as a Dataset with json_lines_features, read line by line with json (pyarrow's JSON reader
     cannot parse a line over about 1 MB: 'CAPACITY: This parser can't support a document that big') and written to the
     datasets cache in batches of JSON_LINES_BATCH_ROWS, so memory holds one batch. fingerprint (default: path, size and
-    mtime) keys the cache. None when the file is not JSON lines."""
+    mtime) keys the cache. None when the file is not JSON lines. JsonLinesError on a bad line, with its line number."""
     features = json_lines_features(path)
     if features is None:
         return None

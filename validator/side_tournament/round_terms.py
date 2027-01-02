@@ -176,17 +176,45 @@ async def _term_result(tournament_id: str, round_number: int, repo: str, term: S
     }
 
 
+def zero_term_next_step(tournament_id: str, round_number: int, hotkey: str, week_one: bool = False) -> str:
+    """What happens to a term counted 0 for the model's own failure, and what an operator can still do (the alert's tail).
+    Rounds 1 and 2: cut on it; terms-retry --hotkey measures it again until the round is published. The final ranks the
+    finalists on it in this same step. Week 1 the challenger's stored benchmark runs start in that step and the verdict
+    follows as soon as they finish (no crown, no hold), and terms-retry is refused while a benchmark run is live and once a
+    verdict is recorded: the 0 stands. From week 2 the verdict waits for the challenger's uplift and crown runs (and a crown
+    hold): terms-retry --hotkey still works while no benchmark run is live and no verdict is recorded, and the final then
+    ranks again on the new terms."""
+    retry = (
+        f"python -m ops.tools.side_tournament.final_operator terms-retry {tournament_id} --round {round_number} "
+        f"--hotkey {hotkey}"
+    )
+    if round_number != stages.SIDE_FINAL_ROUND_NUMBER:
+        return f"The round is cut on it; to measure again before the round is published: {retry}"
+    if week_one:
+        return (
+            "The final ranks the finalists on it now and, week 1 (no crown), the verdict follows the challenger's benchmark "
+            "runs at once; a retry is refused while those runs are live and once the verdict is recorded: the 0 stands."
+        )
+    return (
+        "The final ranks the finalists on it now; the verdict waits for the challenger's uplift and crown runs. Until the "
+        f"verdict is recorded, and while no benchmark run of the tournament is live (final_operator show), {retry} "
+        "measures it again and the final ranks again on the new terms; otherwise the 0 stands."
+    )
+
+
 async def run_terms_step(
     tournament_id: str,
     round_number: int,
     players: dict[str, str],
     test_means: dict[str, float],
     config,
+    week_one: bool = False,
 ) -> bool:
     """One step of the round's term evals. players: hotkey -> its trained repo, every player with a test vector;
     test_means: hotkey -> its mean on the round's own test split (stored beside the terms). True once every player has its
     row; False while a term eval runs, retries or is parked (call again: the round is held). A round without terms is done
-    at once. Every (player, term) without a result is started or polled at once."""
+    at once. Every (player, term) without a result is started or polled at once. week_one (the final only): no champion
+    yet, which the alert on a term counted 0 reads (zero_term_next_step)."""
     terms = round_terms(round_number)
     if not terms:
         return True
@@ -231,17 +259,9 @@ async def run_terms_step(
         failed = {name: entry["error"] for name, entry in record["terms"].items() if entry["error"]}
         if failed:
             shown = "; ".join(f"{name}: {why}" for name, why in failed.items())
-            if round_number == stages.SIDE_FINAL_ROUND_NUMBER:  # ranked in this same step: a retry would come too late
-                after = "The final ranks the finalists on it now: the 0 stands."
-            else:
-                after = (
-                    "The round is cut on it; to measure again before the round is published: python -m "
-                    f"ops.tools.side_tournament.final_operator terms-retry {tournament_id} --round {round_number} "
-                    f"--hotkey {hotkey}"
-                )
             await gates.alert_operators(
                 config,
                 f"Cascade {tournament_id}: round {round_number} score term(s) of {hotkey} count 0: the evaluator charged "
-                f"the model's own failure ({shown}). {after}",
+                f"the model's own failure ({shown}). {zero_term_next_step(tournament_id, round_number, hotkey, week_one)}",
             )
     return all(hotkey in stored for hotkey in players)

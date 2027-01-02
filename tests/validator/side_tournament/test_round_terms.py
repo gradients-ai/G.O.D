@@ -78,8 +78,8 @@ def world(monkeypatch):
     return w
 
 
-async def _step(w, n, players=PLAYERS, means=MEANS):
-    return await round_terms.run_terms_step(TID, n, players, means, w.config)
+async def _step(w, n, players=PLAYERS, means=MEANS, week_one=False):
+    return await round_terms.run_terms_step(TID, n, players, means, w.config, week_one=week_one)
 
 
 async def test_round_1_evaluates_every_entrant_alone_on_mmlu_pro_and_stores_the_parts(world):
@@ -138,15 +138,26 @@ async def test_a_term_the_evaluator_charges_to_the_model_counts_zero_with_its_re
     world.accuracy = {("org/r1-h1", "heldout:if"): 0.8, ("org/r1-h1", "heldout:maths"): 0.4}
     world.repo_fault = {("org/r1-h2", "heldout:maths"): "the heldout:maths eval of gate:org/r1-h2@rev failed 3 times"}
     world.accuracy[("org/r1-h2", "heldout:if")] = 0.6
-    assert await _step(world, FINAL) is True
+    assert await _step(world, FINAL, week_one=True) is True
     h2 = next(r for r in world.rows if r["hotkey"] == "h2")["details"]
     assert h2["terms"]["heldout:maths"]["accuracy"] is None and h2["terms"]["heldout:maths"]["contribution"] == 0.0
     assert h2["terms"]["heldout:maths"]["repo_fault"] is True and "failed 3 times" in h2["terms"]["heldout:maths"]["error"]
     assert h2["terms"]["heldout:if"]["error"] is None and h2["term_total"] == pytest.approx(0.25 * 0.6)  # the other term stands
     assert len(world.alerts) == 1 and "h2" in world.alerts[0] and "count 0" in world.alerts[0]
-    # the final ranks on it in this same step: the alert does not offer a retry that would be refused
-    assert "terms-retry" not in world.alerts[0] and "the 0 stands" in world.alerts[0]
-    assert await _step(world, FINAL) is True and len(world.alerts) == 1  # alerted once: the stored row ends it
+    # week 1: ranked in this same step and the verdict follows the challenger's runs: no retry offered, the 0 stands
+    assert "terms-retry" not in world.alerts[0] and "week 1" in world.alerts[0] and "the 0 stands" in world.alerts[0]
+    assert await _step(world, FINAL, week_one=True) is True and len(world.alerts) == 1  # alerted once: the stored row ends it
+
+
+async def test_from_week_2_a_final_term_charged_to_the_model_offers_a_retry_before_the_verdict(world):
+    """From week 2 the verdict waits for the challenger's uplift and crown runs: terms-retry --hotkey still applies."""
+    world.accuracy = {("org/r1-h1", "heldout:if"): 0.8, ("org/r1-h1", "heldout:maths"): 0.4}
+    world.repo_fault = {("org/r1-h2", "heldout:maths"): "the model has no full weights"}
+    assert await _step(world, FINAL) is True
+    assert len(world.alerts) == 1 and "count 0" in world.alerts[0]
+    assert f"terms-retry tourn-terms --round {FINAL} --hotkey h2" in world.alerts[0]
+    assert "Until the verdict is recorded" in world.alerts[0] and "no benchmark run" in world.alerts[0]
+    assert "week 1" not in world.alerts[0]
 
 
 async def test_a_round_term_charged_to_the_model_offers_a_retry_before_the_round_is_published(world):
