@@ -1,0 +1,24 @@
+name: incentive-ci
+# Runs incentive_tests/ on this repository's own scoring code. A pull request whose change to the place ladder pays a cheat,
+# breaks a pool's arithmetic or pays a place outside the paid ranks turns red.
+# No secrets, no write permissions; validator/scoring/tournaments.py runs exactly as in the repository's own unit tests.
+on:
+  pull_request:
+  push:
+    branches: [main, incentive-ci]
+permissions:
+  contents: read
+jobs:
+  incentives:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: swiftbotlabs/incentive-ci@v0.4.9
+        with:
+          path: incentive_tests
+          python-version: "3.12"
+          # the only thing the scoring path needs; no database, no chain client, no bittensor. minio is stubbed by the kit.
+          install: pydantic==2.13.4
+          # this repository's own addopts use pytest-random-order, which the kit does not install
+          args: -o addopts=
+          json: incentive-results.json
