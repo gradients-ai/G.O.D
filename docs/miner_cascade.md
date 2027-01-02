@@ -199,6 +199,7 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 - Every pool question, held-out term questions included, is removed from that stage's train file.
 - A held-out term question is never a round's test question or a top-up.
+- The code pool is drawn by test strength: at least a third of the final's questions and of the reserve have strong tests (a test input of 10,000 characters or more, which a slow program fails), more when the set holds a larger share, and at most half of the set's strong-test questions are drawn, so the rest stay in the train file. Each code question's `extra` carries its `test_strength` (`strong` or `weak`) and `tier`; a `train_only` question is never drawn.
 - Each stage's seed is published once the tournament is completed, never before, because the IF pool's held-out splits are used again in round 2 and in the final ([Pool seeds](#pool-seeds)).
 
 Source: [`STAGES`](../validator/side_tournament/stages.py), [`pool.py`](../validator/side_tournament/pool.py).
