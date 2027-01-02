@@ -240,6 +240,21 @@ def test_zlib_xored_high_entropy_data_and_data_after_an_image_hold_the_entry(ind
     assert out["files_scanned"] == 1
 
 
+def test_many_small_unverified_images_past_the_repo_budget_hold_the_entry(index, tmp_path, monkeypatch):
+    """JPEG, GIF, ICO and font files are checked by their ends only, so they are skipped up to a total
+    per repo; the rest are not scanned (held). Verified formats (PNG) do not count."""
+    import os
+
+    monkeypatch.setattr(contamination, "UNVERIFIED_IMAGE_MAX_TOTAL_BYTES", 5000)
+    for n in range(3):
+        (tmp_path / f"p{n}.jpg").write_bytes(b"\xff\xd8\xff" + os.urandom(2000) + b"\xff\xd9")
+    (tmp_path / "f.gif").write_bytes(b"GIF89a" + os.urandom(100) + b";")
+    (tmp_path / "logo.png").write_bytes(_png())
+    out = contamination.scan_repo(tmp_path, index)
+    assert out["binary_skipped"] == ["f.gif", "logo.png", "p0.jpg", "p1.jpg"]
+    assert out["not_scanned"] == ["p2.jpg (over the repo's unverified image budget: not scanned)"]
+
+
 def test_a_long_file_is_matched_across_read_pieces(index, tmp_path, monkeypatch):
     monkeypatch.setattr(contamination, "REPO_READ_CHARS", 64)  # the item spans many pieces
     (tmp_path / "notes.txt").write_text(("filler " * 50) + IFEVAL_ITEM + (" filler" * 50))

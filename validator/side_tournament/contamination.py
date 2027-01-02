@@ -111,8 +111,12 @@ _SERIALIZED_MAGIC = (
 _RAR_SIGNATURES = (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")
 _BZIP2_BLOCK = b"1AY&SY"  # 0x314159265359, the first block; an empty stream starts with 0x177245385090
 _BZIP2_EMPTY = b"\x17rE8P\x90"
-# Formats with no cheap structural check (and a stream with no magic at all) are skipped only up to this size.
+# Formats with no cheap structural check (and a stream with no magic at all) are skipped only up to this size each, and
+# only up to UNVERIFIED_IMAGE_MAX_TOTAL_BYTES per repo together: past that they are listed as not scanned (the entry is
+# held), so many small files cannot carry data between them.
 UNVERIFIED_IMAGE_MAX_BYTES = 256 * 1024
+UNVERIFIED_IMAGE_MAX_TOTAL_BYTES = 1024 * 1024
+UNVERIFIED_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".gif", ".ico", ".ttf", ".otf"})
 _SAMPLE_BYTES = 64 * 1024
 # A sample is binary when its Shannon entropy is above this (bits per byte; compressed and encrypted data sit near 8,
 # text near 4.5), or when more than _NONTEXT_SHARE of its characters are control bytes or invalid UTF-8 (XORed text).
@@ -375,7 +379,7 @@ def _is_image(path: Path, suffix: str) -> bool:
     """The file is the image or font its suffix says, checked by structure, so a real header with other data after the
     image is not one: PNG chunks walked to IEND with nothing after, WEBP, BMP and WOFF by their length field. JPEG (ending
     in EOI), GIF (in its trailer), ICO and TrueType/OpenType fonts have no such cheap check: they are skipped only up to
-    UNVERIFIED_IMAGE_MAX_BYTES."""
+    UNVERIFIED_IMAGE_MAX_BYTES (and UNVERIFIED_IMAGE_MAX_TOTAL_BYTES per repo, scan_repo)."""
     data = path.read_bytes()
     size = len(data)
     if suffix == ".png":
@@ -502,6 +506,7 @@ def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
         "binary_skipped": [],
         "benchmarks": list(index.names),
     }
+    unverified_bytes = 0
     if not len(index):
         return out
     for folder, dirs, files in os.walk(root, followlinks=False):
@@ -520,6 +525,12 @@ def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
             try:
                 suffix = path.suffix.lower()
                 if suffix in SKIPPED_BINARY_SUFFIXES and size <= SKIPPED_BINARY_MAX_BYTES and _is_image(path, suffix):
+                    if suffix in UNVERIFIED_IMAGE_SUFFIXES:
+                        unverified_bytes += size
+                        if unverified_bytes > UNVERIFIED_IMAGE_MAX_TOTAL_BYTES:
+                            if len(out["not_scanned"]) < MAX_LISTED:
+                                out["not_scanned"].append(f"{rel} (over the repo's unverified image budget: not scanned)")
+                            continue
                     if len(out["binary_skipped"]) < MAX_LISTED:
                         out["binary_skipped"].append(rel)
                     continue
