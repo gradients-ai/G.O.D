@@ -15,8 +15,11 @@ columns).
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
+import time
+import urllib.parse
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -188,11 +191,41 @@ def rstar_reader(testcase_urls: list[str], sft_urls: list[str], rl_urls: list[st
     return read
 
 
-def _row_group_ranges(url: str) -> list[tuple[int, str, str]]:
+def _hf_fsspec_open(url: str, block_size: int):
+    """fsspec open of a parquet URL; Hugging Face requests carry HF_TOKEN when it is set (anonymous ones are rate
+    limited)."""
     import fsspec
+
+    kwargs = {}
+    token = os.environ.get("HF_TOKEN")
+    if token and urllib.parse.urlparse(url).hostname == urllib.parse.urlparse(b.HF).hostname:
+        kwargs["headers"] = {"Authorization": f"Bearer {token}"}
+    return fsspec.open(url, "rb", block_size=block_size, **kwargs)
+
+
+def _retry_rate_limited(fn, what: str, attempts: int = b.HTTP_RATE_LIMIT_ATTEMPTS):
+    """Run fn(); a 429 or 5xx from the server is retried from scratch with backoff."""
+    from aiohttp.client_exceptions import ClientResponseError
+
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except ClientResponseError as err:
+            if (err.status != 429 and err.status < 500) or attempt == attempts - 1:
+                raise
+            wait = min(300.0, 10.0 * 2**attempt)
+            print(f"HTTP {err.status} reading {what}; retry in {wait:.0f}s", file=sys.stderr)
+            time.sleep(wait)
+
+
+def _row_group_ranges(url: str) -> list[tuple[int, str, str]]:
+    return _retry_rate_limited(lambda: _row_group_ranges_once(url), url.rsplit("/", 1)[-1])
+
+
+def _row_group_ranges_once(url: str) -> list[tuple[int, str, str]]:
     import pyarrow.parquet as pq
 
-    with fsspec.open(url, "rb", block_size=1 << 16) as f:
+    with _hf_fsspec_open(url, 1 << 16) as f:
         md = pq.ParquetFile(f).metadata
         names = [md.schema.column(c).name for c in range(md.num_columns)]
         col = names.index("problem_id")
@@ -206,7 +239,6 @@ def _row_group_ranges(url: str) -> list[tuple[int, str, str]]:
 def build_openr1_index(db: sqlite3.Connection, submission_urls: list[str], wanted: set[str] | None) -> Counter:
     """problem id -> accepted Python 3 / PyPy 3 submissions (Python 3 first, then by time used). With wanted (a sample
     build), only the row groups whose problem_id range can hold a wanted id are read."""
-    import fsspec
     import pyarrow.parquet as pq
 
     stats: Counter = Counter()
@@ -219,13 +251,16 @@ def build_openr1_index(db: sqlite3.Connection, submission_urls: list[str], wante
             continue
         db.execute("DELETE FROM ref WHERE shard = ?", (name,))
         groups = [g for g, lo, hi in _row_group_ranges(url) if wanted is None or any(lo <= w <= hi for w in wanted)]
-        rows = []
-        if groups:
-            with fsspec.open(url, "rb", block_size=4 << 20) as f:
+
+        def read_shard(url=url, groups=groups, name=name) -> tuple[list, int]:
+            rows, read = [], 0
+            if not groups:
+                return rows, read
+            with _hf_fsspec_open(url, 4 << 20) as f:
                 pf = pq.ParquetFile(f, pre_buffer=False, buffer_size=1 << 20)
                 for batch in pf.iter_batches(batch_size=512, row_groups=groups, columns=columns):
                     for r in batch.to_pylist():
-                        stats["submissions_read"] += 1
+                        read += 1
                         lang = r.get("programmingLanguage")
                         if r.get("verdict") != "OK" or lang not in PYTHON_LANGUAGES or not r.get("source"):
                             continue
@@ -233,6 +268,10 @@ def build_openr1_index(db: sqlite3.Connection, submission_urls: list[str], wante
                             continue
                         rank = PYTHON_LANGUAGES.index(lang) * 1e9 + float(r.get("timeConsumedMillis") or 0)
                         rows.append((r["problem_id"], rank, r["source"], None, lang, name))
+            return rows, read
+
+        rows, read = _retry_rate_limited(read_shard, url.rsplit("/", 1)[-1])
+        stats["submissions_read"] += read
         db.executemany("INSERT INTO ref VALUES (?,?,?,?,?,?)", rows)
         db.execute("INSERT INTO done VALUES (?)", (name,))
         db.commit()
