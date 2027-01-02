@@ -57,6 +57,16 @@ class TestRegistry:
         with pytest.raises(stages.UnknownStageError):
             stages.gate_split_name(1)  # R1 is ungated
 
+    def test_each_round_has_its_score_terms_and_no_regression_gate(self):
+        # WanderingWeights, 2027-01-02: R1 MMLU-Pro; R2 held-out IF; the final held-out IF and held-out maths (never the
+        # public maths benchmark, a crown benchmark only)
+        terms = {item.round_number: [t.benchmark for t in item.score_terms] for item in stages.CASCADE}
+        assert terms == {1: ["mmlu_pro"], 2: ["heldout:if"], SIDE_FINAL_ROUND_NUMBER: ["heldout:if", "heldout:maths"]}
+        assert not hasattr(stages.STAGES[stages.Stage.IF], "gate_benchmarks")
+        assert "maths" in stages.STAGES[stages.Stage.CODE].boss_benchmarks  # the public maths stays a crown benchmark
+        # a held-out term reads a split of an earlier stage's pool, drawn for that round
+        assert stages.HELDOUT_GATE_INDEX == {"if": 5, "maths": 6}
+
     def test_held_out_gate_keys_name_their_stage(self):
         for name, index in stages.HELDOUT_GATE_INDEX.items():
             for n in (2, SIDE_FINAL_ROUND_NUMBER):

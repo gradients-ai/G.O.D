@@ -1,4 +1,4 @@
-"""MMLU-Pro gate (the general regression check, decision 2027-01-01): 10-option multiple choice, exact letter match.
+"""MMLU-Pro (round 1's score term, a crown benchmark): 10-option multiple choice, exact letter match.
 
 The reward (mmlu_pro_reward) is self-contained and stdlib-only, so it ships as a GRPO task's reward function source and
 grades on the evaluator pod like the stage rewards. The answer is read from the text after the last </think>, in this

@@ -28,7 +28,7 @@ Read [miner.md](miner.md) first for how repositories, images, the miner service 
 | Questions | each stage's full question set from `GET /cascade/questions?stage=if\|maths\|code` ([Where to find the questions](#where-to-find-the-questions)) |
 | Rounds | round 1 IF (every entrant, top 9 go on), round 2 maths (top 3 go on), the final code (those 3, one winner), then the crown against the boss's stored benchmark scores. The boss plays no round |
 | Start model | `gradients-io-tournaments/affine-challenge-starting-point` in round 1, then the previous round's winning model |
-| Task score | accuracy on the round's questions: the mean of the stage's 0-or-1 grade over 4 samples per question, higher is better |
+| Task score | accuracy on the round's questions: the mean of the stage's 0-or-1 grade over 4 samples per question, higher is better. A round's score adds fixed weights times held-out accuracies ([The round score](#the-round-score)) |
 | Entry fee | TBD. The enrolment code charges none today |
 | Status | not running. The validator loop is off until `SIDE_TOURNAMENT_ENABLED` is set |
 
@@ -48,7 +48,7 @@ The validator moves each tournament one step every 5 minutes (placeholder). Ever
 | Cheap checks | After that | Only the cheap checks run before round 1: the enrolment checks, the answers scans and the copy check. |
 | Round 1 (IF) | When every entrant is ready, excluded, or held for 6 hours (placeholder) after the draw | Training 1 hour on 2 H100s (no cap on entrants, they train in batches), then evaluation, top-ups if needed, the top 9. Then the Claude code review of those 9: an entry caught is replaced by the next in round 1's ranking, who is reviewed too. A review that cannot run holds the entry (fail closed). |
 | Round 2 (maths) | After round 1 is published and its top 9 are reviewed | Training 2 hours on 2 H100s (in batches), then evaluation, top-ups if needed, the top 3. |
-| Final (code) | After round 2 is published | The 3 finalists train at the same time, 4 hours (placeholder) on 2 H100s each, then the checks, the crown and the verdict. No benchmark is ever stopped before it is done: the code evaluation, the checks, the crown benchmarks and the re-check have no time limit, and the final waits for them. The final has a time budget, an estimate of the trainings (one window, all three at once) and of every step after them, with a margin (about 31 hours; Terminal-Bench 2 runs alongside the other crown benchmarks). It is an alert, not a stop: past it the operators are told and the final keeps running. If the final cannot finish (for example a step that keeps failing), an operator may retry its parked benchmarks, conclude it from what it has (the better evaluated finalist is the challenger and takes the crown only if its checks passed) or fail it (no winner, no payout, the champion holds), but only while none of its benchmark runs is running. |
+| Final (code) | After round 2 is published | The 3 finalists train at the same time, 4 hours (placeholder) on 2 H100s each, then the held-out terms, the crown and the verdict. No benchmark is ever stopped before it is done: the code evaluation, the term evaluations, the crown benchmarks and the re-check have no time limit, and the final waits for them. The final has a time budget, an estimate of the trainings (one window, all three at once) and of every step after them, with a margin (about 31 hours; Terminal-Bench 2 runs alongside the other crown benchmarks). It is an alert, not a stop: past it the operators are told and the final keeps running. If the final cannot finish (for example a step that keeps failing), an operator may retry its parked benchmarks, conclude it from what it has (the better evaluated finalist is the challenger and takes the crown only if its crown checks passed) or fail it (no winner, no payout, the champion holds), but only while none of its benchmark runs is running. |
 | Sign-off | After the verdict (or when nobody is left to play) | The validator records the winner and stops. A person signs the tournament off, as the main tournaments are signed off each Friday; only then is it **completed**. |
 
 Round hours will be set per week from measured step times (TBD).
@@ -178,28 +178,28 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 | Round | Stage | Download | Id field | Rows | Drawn from it each week |
 | --- | --- | --- | --- | --- | --- |
-| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 2,600: 500 round 1 test questions, 1,500 reserve, 300 for round 2's IF gate, 300 for the final's IF gate |
-| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 8,627 train, plus 5,920 test | a pool of 2,300: 500 round 2 test questions, 1,500 reserve, 300 for the final's maths gate |
+| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 2,600: 500 round 1 test questions, 1,500 reserve, 300 for round 2's IF term, 300 for the final's IF term |
+| Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 8,627 train, plus 5,920 test | a pool of 2,300: 500 round 2 test questions, 1,500 reserve, 300 for the final's maths term |
 | Final | Code | `GET /cascade/questions?stage=code` | `extra.task_id` | 9,369 | a pool of 1,000: 500 final questions, 500 reserve |
 
-- Each week's pool and gate questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file.
+- Each week's pool and held-out term questions are drawn from these sets after the entry deadline, with a new secret, and removed from that week's train file.
 - An answers row whose id is in the week's pool is dropped. Answer as many questions as you like; you cannot know which ones will be drawn.
 - The ids in your answers files must be ids from these sets. A row with any other id is dropped.
 
 ### The pools
 
 - After every entrant's answers are read the validator makes a new secret and draws each stage's pool with its own seed. Nobody can know a pool when writing answers.
-- A pool holds the round's test questions (500), a reserve for top-ups, and for IF and maths the held-out gate questions.
+- A pool holds the round's test questions (500), a reserve for top-ups, and for IF and maths the held-out questions of the score terms.
 
-| Stage | Round test questions | Reserve | Held-out gate questions |
+| Stage | Round test questions | Reserve | Held-out term questions |
 | --- | --- | --- | --- |
-| IF | 500 | 1,500 | 300 for round 2's gate, 300 for the final's gate |
-| Maths | 500 | 1,500 | 300 for the final's gate |
+| IF | 500 | 1,500 | 300 for round 2's term, 300 for the final's term |
+| Maths | 500 | 1,500 | 300 for the final's term |
 | Code | 500 (the final) | 500 | none |
 
-- Every pool question, gate questions included, is removed from that stage's train file.
-- A gate question is never a round's test question or a top-up.
-- Each stage's seed is published once the tournament is completed, never before, because the IF pool's gate splits are used again in round 2 and in the final ([Pool seeds](#pool-seeds)).
+- Every pool question, held-out term questions included, is removed from that stage's train file.
+- A held-out term question is never a round's test question or a top-up.
+- Each stage's seed is published once the tournament is completed, never before, because the IF pool's held-out splits are used again in round 2 and in the final ([Pool seeds](#pool-seeds)).
 
 Source: [`STAGES`](../validator/side_tournament/stages.py), [`pool.py`](../validator/side_tournament/pool.py).
 
@@ -244,9 +244,9 @@ Source: [`clean.py`](../validator/side_tournament/clean.py), [`scan.py`](../vali
 
 ### The cut
 
-- **Scoring.** Each model is scored on the round's 500 test questions ([Scoring](#scoring)).
-- **Ranking.** By mean accuracy, best first.
-- **The test.** The cut compares the last miner kept with the first one dropped, paired on the same questions with a bootstrap. It is decided when the one-sided lower bound of (last kept minus first dropped) is above zero.
+- **Scoring.** Each model is scored on the round's 500 test questions ([Scoring](#scoring)) and on the round's held-out terms ([The round score](#the-round-score)).
+- **Ranking.** By round score (the test mean plus the weighted terms), best first.
+- **The test.** The cut compares the last miner kept with the first one dropped, paired on the same test questions with a bootstrap, after each model's term total is added to its score on every question ([The round score](#the-round-score)). It is decided when the one-sided lower bound of (last kept minus first dropped) is above zero.
 - A round with no more miners than it keeps needs no test: all advance.
 - **Top-ups.** When the cut is not decided, the round's models are scored on 500 more questions from the stage's reserve, and the cut is tested again on all of them. This repeats until the cut is decided or the reserve is used up. Then the top by mean go through.
 - **The level.** Each test runs at 1 - 1% / L, where L is the most tests the round can have. With the 1,500-question reserve, L is 4, so each test runs at 99.75%. The chance of a wrong cut stays about 1% per round.
@@ -257,44 +257,52 @@ Source: [`advance.py`](../validator/side_tournament/advance.py), [`extensions.py
 
 The round's winner gives every player's start model in the next round.
 
-1. The advancers are tried in order of mean on the round's questions, best first.
+1. The advancers are tried in order of round score, best first.
 2. A candidate whose model is not full weights (an adapter) is skipped, and it does not advance either.
-3. The next candidate must pass the round's gates ([Gates](#gates)).
-4. The first that passes wins.
+3. The first candidate with a full-weights model wins.
 
-If nobody passes, the next round starts from this round's start model again. The advancers advance either way.
+If nobody has a full-weights model, the next round starts from this round's start model again. The advancers advance either way.
 
 **Head-to-heads.** The boss plays no round, so there is no round head-to-head against it. The +5 bonus comes only from the crown's benchmark wins ([Payout](#payout)).
 
-### Gates
+### The round score
 
-A gate checks that a new model did not lose an earlier stage's skill.
+A round's score is its stage's test score plus fixed weights times held-out accuracies, as the Affine task adds its IFEval term (final = A + w x I):
 
-| Round | Compared | Gates | Rule |
-| --- | --- | --- | --- |
-| 1 (IF) | the candidate against the round's start model | held-out test (IF) and a MMLU-Pro regression check | the held-out test ranks the entrants; the regression check must not fall by more than its allowance |
-| 2 (maths) | the candidate against the round's start model | held-out test (maths) and a held-out IF regression check (300 held-out IF questions) | the held-out test ranks the entrants; the regression check must not fall by more than its allowance |
-| Final (code) | the challenger against the final's start model | held-out test (code) among the entrants, and IF and maths regression checks | the held-out test ranks the three finalists; no regression check falls by more than its allowance |
-| Final (code), from week 2, after the checks above pass | the challenger against the boss's stored scores | the crown benchmarks | the crown, see [The final and the boss](#the-final-and-the-boss) |
+| Round | Test score | Terms added |
+| --- | --- | --- |
+| 1 (IF) | the IF test mean | w x MMLU-Pro accuracy (500 public items) |
+| 2 (maths) | the maths test mean | w x held-out IF accuracy (300 questions, the IF pool's round 2 split) |
+| Final (code) | the code test mean | w x held-out IF accuracy (300 questions, the IF pool's final split) + w x held-out maths accuracy (300 questions, the maths pool's final split) |
 
-- A held-out slice is graded with its stage's own reward function, with the same prompts as that stage's round.
-- Round 2 and the final use different IF slices, so the final's IF check questions were never evaluated before the final.
-- Each public benchmark's items are drawn once, with one fixed seed, so every round, model and week sees the same items. Set sizes are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
-- A model's score on a public benchmark is measured once and then reused, across weeks too. Only the challenger is evaluated each week.
-- A held-out slice is new every tournament, so both models are evaluated on it every time.
-- LiveCodeBench is graded like the code stage: the GPU only generates, and the same sandboxed CPU grader runs the tests.
-- An allowance is set just above that gate's run-to-run noise. The values are TBD. Until they are measured, the code uses a placeholder from the set's size.
-- A gate that fails to run fails the gate.
+The public maths benchmark (AIME, HMMT) is a crown benchmark only, never a term.
 
-Source: [`gates.py`](../validator/side_tournament/gates.py), [`ops/tools/benchmarks/gates.py`](../ops/tools/benchmarks/gates.py).
+| Weight | Term | Value |
+| --- | --- | --- |
+| `SIDE_R1_MMLU_PRO_WEIGHT` | round 1, MMLU-Pro | 0.25 (placeholder) |
+| `SIDE_R2_HELDOUT_IF_WEIGHT` | round 2, held-out IF | 0.25 (placeholder) |
+| `SIDE_FINAL_HELDOUT_IF_WEIGHT` | final, held-out IF | 0.25 (placeholder) |
+| `SIDE_FINAL_HELDOUT_MATHS_WEIGHT` | final, held-out maths | 0.25 (placeholder) |
+
+- **Fixed weights.** Each weight is set offline before the week from robust spreads over a set of models: w = 0.25 x MAD(stage test score) / MAD(held-out score), where MAD is the median absolute deviation. The target share of 0.25 keeps a term from dominating. A weight is never computed from the week's entrants.
+- **Caps.** Every weight is held between 0.0 and 0.5. A constant outside that range stops the validator at start-up.
+- **Worked example.** Round 2: maths test 0.62, held-out IF 0.80, w 0.25 gives 0.62 + 0.25 x 0.80 = 0.82.
+- **The cut.** The cut stays per question on the round's test questions, because the held-out parts are not paired with them. A model's term total (the sum of weight x accuracy) is added to its score on every test question, so its mean is its round score and the paired differences between two models move by the difference of their term totals. A model can lose on the test questions and still advance on its terms.
+- **Held-out sets.** A held-out split is graded with its stage's own reward function, with the same prompts as that stage's round. Round 2 and the final use different IF splits, so the final's IF questions were never evaluated before the final. The split is new every tournament.
+- **Evaluation.** Every player of a round with a test score is evaluated on its terms before the cut: round 1 every entrant, round 2 up to 9, the final the 3 finalists at once. Each model is evaluated alone, on the same fixed items and settings. A player whose model is an adapter or has no full weights has no test score and no terms.
+- **A term that cannot be measured.** If a term's evaluation fails 3 times, or its set cannot be built, it counts 0 for that model. The reason is stored and the operators are told once. The other terms and the test score stand.
+- **Stored parts.** For each round and player the validator stores the test mean, each term's accuracy and weight, and the combined score, so the weights can be calibrated again.
+- LiveCodeBench, like the code stage, is graded by the same sandboxed CPU grader; it is a crown benchmark.
+
+Source: [`score_terms.py`](../validator/side_tournament/score_terms.py), [`round_terms.py`](../validator/side_tournament/round_terms.py), [`gates.py`](../validator/side_tournament/gates.py).
 
 ## The final and the boss
 
 Round 2 keeps three finalists. The final trains all three at once.
 
-**The final round.** The three finalists train on the code stage at the same time, 4 hours (placeholder) on 2 H100s each, from round 2's winning model (or, if nobody passed round 2's gates, round 2's start model), each with its code answers file. All three are scored on the code pool's 500 final questions, side by side. The best by mean is the challenger and the second the runner-up. The boss does not train. A finalist whose model the evaluator reports as failing 3 times (it does not load, its weights are not full or not finite) is out of the final. A failure on our side never counts against a finalist: it is retried. If one finalist's evaluation keeps failing while the others' finished the same way, an operator may take that finalist out, and the final goes on with the others.
+**The final round.** The three finalists train on the code stage at the same time, 4 hours (placeholder) on 2 H100s each, from round 2's winning model (or, if nobody had a full-weights model in round 2, round 2's start model), each with its code answers file. All three are scored on the code pool's 500 final questions and on the final's two held-out terms, side by side. The best by round score ([The round score](#the-round-score)) is the challenger and the second the runner-up. The boss does not train. A finalist whose model the evaluator reports as failing 3 times (it does not load, its weights are not full or not finite) is out of the final. A failure on our side never counts against a finalist: it is retried. If one finalist's evaluation keeps failing while the others' finished the same way, an operator may take that finalist out, and the final goes on with the others.
 
-**The regression checks.** From week 2 the challenger's model must first pass the final's gates against the final's start model: the IF regression check and the maths regression check (see [Gates](#gates)). If it fails, the boss holds.
+**The held-out terms.** The final's terms are part of the round score. From week 2 the challenger's held-out IF and held-out maths accuracies are also measured against the final's start model, for the crown hold ([Fair play and review](#fair-play-and-review)).
 
 **The boss.** From week 2 the boss is the current Cascade champion: it plays no round. It is the model the champion won with: its trained model from the week it took the title. Nothing is trained or evaluated again for it: its scores on the crown benchmarks were measured and stored in that week, and they are reused every week it holds.
 
@@ -313,16 +321,16 @@ Round 2 keeps three finalists. The final trains all three at once.
 - Each question is answered several times, and its score is the mean: 8 samples per question on maths and BeyondAIME, 4 on LiveCodeBench, IFEval, MMLU-Pro and IFBench ([Benchmark settings](#benchmark-settings)), and 5 runs per Terminal-Bench 2 task. The two models are compared question by question on the same questions.
 - Each benchmark is one head-to-head, decided as a GRPO task is in the [main tournaments](miner.md): it is a **win** when the challenger is ahead by at least 1 point and a 99% paired bootstrap says the lead is above zero. A non-win is **ahead** when the challenger's score is higher, **level** otherwise, and **beyond** when the boss itself passes that test against the challenger.
 - **The challenger takes the crown** under the main tournaments' crown rule over all 7 crown benchmarks: at most 2 may be non-wins, no non-win may be beyond, and, with 2 non-wins, at least one must be ahead.
-- Every benchmark needs a result for both models, and a missing result never decides the crown, for either side. A benchmark that fails to run (no free node, a rental or grading failure, on the boss's side or the challenger's) is retried with a growing wait; the operators are told, and after a set number of failures it is parked until a person retries it or decides the final. The same holds for the regression checks. A boss with no stored score on a benchmark (its first measurement failed) is measured again on the final it defends.
+- Every benchmark needs a result for both models, and a missing result never decides the crown, for either side. A benchmark that fails to run (no free node, a rental or grading failure, on the boss's side or the challenger's) is retried with a growing wait; the operators are told, and after a set number of failures it is parked until a person retries it or decides the final. The same holds for the held-out measurement against the start model. A boss with no stored score on a benchmark (its first measurement failed) is measured again on the final it defends.
 - Set sizes and dataset ids are in [`ops/tools/benchmarks/constants.py`](../ops/tools/benchmarks/constants.py).
 
 | Week | The challenger wins when |
 | --- | --- |
 | Week 1 | always. There is no boss yet. It becomes the champion, and its model's scores on the crown benchmarks are measured and stored: they are the boss's from week 2 (a score that could not be measured is measured on its first defence). Terminal-Bench 2 is not run in week 1: its set is each tournament's own, so the boss runs it on every final it defends. |
-| From week 2 | it passes the regression checks and takes the crown. Otherwise the boss holds and its owner stays champion. |
+| From week 2 | it takes the crown. Otherwise the boss holds and its owner stays champion. |
 
 - From week 2, if the challenger's final training fails, the boss holds. In week 1, if every finalist's final training fails, there is no winner and no payout (the Cascade pool burns) and no champion yet.
-- If the champion has no trained model (its final training failed in week 1), there are no boss scores: a challenger that passes the regression checks wins, and its scores are stored.
+- If the champion has no trained model (its final training failed in week 1), there are no boss scores: the challenger wins, and its scores are stored.
 - Planned: from week 2, round 1 starts from the previous champion's final model. Today round 1 starts from the task's model.
 - The verdict lists each benchmark's result and the gap to the boss in points, never a model's own score.
 
@@ -342,7 +350,7 @@ The crown benchmarks are generated the same way for every model, with the settin
 | IFBench | 294 | 4 | 1.0 | 0.95 | 20 | 32768 | on |
 
 - A question's score is the mean over its samples. A sample that repeats itself in a loop scores 0.
-- Maths is one benchmark over every problem of AIME 2026, HMMT February 2026 and HMMT November 2025 (`MathArena/aime_2026`, `MathArena/hmmt_feb_2026`, `MathArena/hmmt_nov_2025`, each at a pinned revision). Maths and BeyondAIME are graded with math-verify on the last `\boxed{}` after the last `</think>`. The final's maths regression check uses the same 93 problems, on the usual evaluation settings.
+- Maths is one benchmark over every problem of AIME 2026, HMMT February 2026 and HMMT November 2025 (`MathArena/aime_2026`, `MathArena/hmmt_feb_2026`, `MathArena/hmmt_nov_2025`, each at a pinned revision). Maths and BeyondAIME are graded with math-verify on the last `\boxed{}` after the last `</think>`. The final's held-out maths term is a split of the maths pool, graded with the maths stage's reward function; it is not these 93 problems.
 - A boss's stored score counts only if it was measured with the settings above. After a change of a benchmark's questions or settings, the boss is measured again on its next defence.
 - There is no time limit. Every sample runs to its end, and a benchmark run is never stopped before it is done. The limits that apply are the benchmarks' own rules: the max new tokens above, the time limit of each LiveCodeBench test program, and on Terminal-Bench 2 the agent's 15 minutes per trial and the served context of 131,072 tokens. A run ends early only when it is dead: its process exited without results, or its node could not be reached for 30 minutes in a row. It is then started again on another node after a wait, a set number of times, then parked for a person.
 - Every benchmark is read at a pinned revision: IFEval `google/IFEval`, MMLU-Pro `TIGER-Lab/MMLU-Pro` (500 questions of its test split), LiveCodeBench `livecodebench/code_generation_lite` (`release_latest`, v6: every stdin problem released after 1 February 2025), BeyondAIME `ByteDance-Seed/BeyondAIME`; the revisions are in [`constants.py`](../ops/tools/benchmarks/constants.py).
@@ -534,7 +542,7 @@ The validator compares text against the crown benchmarks' items (IFEval, AIME, B
 - **Your repository.** At the reveal, every text file outside `answers/` at your commit is checked the same way (parquet text columns too). A file with NUL bytes is read as text too. Small images and fonts are skipped only when the whole file is the image or font (a PNG is read to its end marker, with nothing after it). Archives, compressed or encrypted-looking data under any name, pickles, weights, other binary files and files over 256 MB cannot be checked: any of them holds you like a heavy match.
 - **Heavy matches hold you.** 10 or more matching answers rows over your files, or any matching repository file, holds you like a review hold: an operator agrees (you are out) or skips (you play). The numbers are defaults and may change.
 
-The crown has a hold of its own. If the challenger's crown benchmark scores jump over the boss's stored scores (5 points on average, or 10 on one benchmark) but the final's held-out gates, our own test splits, show no matching gain, the crown is held for an operator instead of awarded. An operator then awards it or lets the boss hold.
+The crown has a hold of its own. If the challenger's crown benchmark scores jump over the boss's stored scores (5 points on average, or 10 on one benchmark) but the final's held-out sets, our own test splits, show no matching gain over the final's start model, the crown is held for an operator instead of awarded. An operator then awards it or lets the boss hold.
 
 Source: [`contamination.py`](../validator/side_tournament/contamination.py), [`final.py`](../validator/side_tournament/final.py) (`crown_mismatch`).
 
@@ -561,7 +569,7 @@ GET /cascade/questions?stage=if|maths|code
 ```
 
 - Returns the stage's training questions: every row of its train file. There is no tournament id: the set is the same every week.
-- Never returned: the held-out questions (the IF and maths test files), the week's pool, its gate splits and the code pool audit. A train row whose id is also a held-out id is left out.
+- Never returned: the held-out questions (the IF and maths test files), the week's pool, its held-out splits and the code pool audit. A train row whose id is also a held-out id is left out.
 - One JSON object: `stage`, `version` (the frozen set's version), `id_field`, `questions` and `n_questions`.
 - Each question is `{"id", "prompt", "extra"}`. `id` is the id your answers rows use. `extra` is the row's grading data: IF the constraints, maths the gold answer, code its source, url and sample tests only.
 - Maths rows carry no rollouts or SFT traces. Those are in the round task's train file.
@@ -615,13 +623,13 @@ A Cascade tournament's details carry the usual fields plus a `cascade` block:
 | --- | --- |
 | `week_one` | No boss yet. |
 | `boss_hotkey`, `boss_tournament_id` | The champion who owns the boss, and the tournament its model and stored benchmark scores are from. |
-| `stages[]` | Round 1 (IF), round 2 (maths) and the final (round 4, code): `round_number`, `stage`, `status` (`pending`, `active`, `published`), `published_at`, `n_questions` (top-ups included), `start_model` (`repo`, `revision`), `winner_hotkey`, `carried_forward`, `gates_passed`. |
+| `stages[]` | Round 1 (IF), round 2 (maths) and the final (round 4, code): `round_number`, `stage`, `status` (`pending`, `active`, `published`), `published_at`, `n_questions` (top-ups included), `start_model` (`repo`, `revision`), `winner_hotkey`, `carried_forward`, `gates_passed` (always null: no round has a pass/fail check). |
 | `stages[].entrants[]` | `hotkey`, `score` (the mean score on every question of the round), `rank`, `advanced`, `rejected`. |
 | `final` | `challenger_hotkey`, `runner_up_hotkey`, `comparisons[]`, `wins`, `needed`, `of`, `verdict` (`pending`, `crowned`, `boss_holds`, `week_one`), `verdict_text`, `champion_hotkey`. |
 | `final.comparisons[]` | One per crown benchmark: `benchmark`, `label`, `delta` (the challenger's lead over the boss in score points, 0.021 = 2.1 points), `lower_bound`, `outcome` (`win`, `tie`, `loss`, `pending`) and `crown_outcome` (the crown rule's own word: `win`, `within_smaller`, `within_larger`, `beyond`). `challenger_score` and `boss_score` are always null: a model's own benchmark score is not published. |
 | `prize` | `emission_share` (the Cascade share of miner emissions), `final` (the verdict is recorded), `places[]` (`position`, `hotkey`, `share` of this tournament's prize, `bonus_wins`), `of_total` (the fraction of all miner emissions the verdict pays, once final). |
 
-Never served: answers, their urls or keys, the pool, per-question or per-item scores, the copy check, code review or gate detail, and the candidates tried.
+Never served: answers, their urls or keys, the pool, per-question or per-item scores, the copy check, code review or benchmark detail, and the candidates tried.
 
 Source: [`dashboard.py`](../validator/side_tournament/dashboard.py).
 

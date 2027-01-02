@@ -4,14 +4,9 @@ Same items for both models (one seeded draw per benchmark). Per benchmark, the p
 repo's paired 99% bootstrap (validator.side_tournament.advance.accuracy_gap_lower_bound) and the lower bound is recorded next
 to its margin. Whether the challenger passes is uplift_rule (D6): average uplift above 0, at most one regression, within that
 benchmark's allowance (constants.BENCHMARK_ALLOWANCES).
-
-The side tournament's per-round gates (validator/side_tournament/gates.py, DP4) use no_regression_rule instead: no gate
-benchmark may fall by more than its allowance against the round's start model. noise_allowance is the placeholder
-allowance of a benchmark whose run-to-run noise is not measured yet (constants.GATE_ALLOWANCES).
 """
 
 import asyncio
-import math
 from collections.abc import Awaitable
 from collections.abc import Callable
 
@@ -30,8 +25,6 @@ from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import items_digest
 from ops.tools.benchmarks.common import select_items
 from ops.tools.benchmarks.constants import BENCHMARK_ALLOWANCES
-from ops.tools.benchmarks.constants import GATE_ALLOWANCE_STEP
-from ops.tools.benchmarks.constants import GATE_NOISE_SDS
 from validator.side_tournament.advance import accuracy_gap_lower_bound
 
 
@@ -43,8 +36,6 @@ RUNNERS: dict[str, RunFn] = {
     "ifeval": ifeval.run,
     "mmlu_pro": mmlu_pro.run,
 }
-# Two allowances closer than this are equal: a drop of exactly the allowance is within it despite float rounding.
-_ALLOWANCE_TOLERANCE = 1e-9
 
 
 class GateResults(BaseModel):
@@ -99,58 +90,6 @@ def uplift_rule(
     if not average > 0:
         return UpliftVerdict(passed=False, reason="the average uplift is not above 0", **verdict)
     return UpliftVerdict(passed=True, reason="passed", **verdict)
-
-
-class RegressionVerdict(BaseModel):
-    passed: bool
-    reason: str
-    uplifts: dict[str, float] = Field(default_factory=dict)  # challenger mean - boss mean, in score units
-    allowances: dict[str, float] = Field(default_factory=dict)
-    dropped: list[str] = Field(default_factory=list)  # benchmarks with an uplift below 0 (within or beyond the allowance)
-    regressed: list[str] = Field(default_factory=list)  # benchmarks that fell by more than their allowance
-
-
-def no_regression_rule(
-    per_benchmark: dict[str, dict],
-    allowances: dict[str, float | None],
-    benchmarks: tuple[str, ...] | None = None,
-) -> RegressionVerdict:
-    """The per-round gate (DP4), pure: passes when no benchmark falls by more than its allowance.
-
-    per_benchmark[name] holds challenger_mean (the round's candidate) and boss_mean (the round's start model), scores in
-    [0, 1]. The benchmarks checked are `benchmarks` (default: every benchmark in allowances). A drop of exactly the
-    allowance is within it. Fails closed: a benchmark that is missing, has an error or no scores, or has no allowance (None
-    or absent), fails the gate, and so does an empty benchmark list. No average: a gain elsewhere never buys a regression."""
-    names = tuple(allowances) if benchmarks is None else tuple(benchmarks)
-    if not names:
-        return RegressionVerdict(passed=False, reason="no benchmark")
-    uplifts: dict[str, float] = {}
-    used: dict[str, float] = {}
-    for name in names:
-        row = per_benchmark.get(name) or {}
-        challenger, boss = row.get("challenger_mean"), row.get("boss_mean")
-        if row.get("error") or challenger is None or boss is None:
-            return RegressionVerdict(passed=False, reason=f"{name} has no result", uplifts=uplifts, allowances=used)
-        allowance = allowances.get(name)
-        if allowance is None:
-            return RegressionVerdict(passed=False, reason=f"{name} has no allowance", uplifts=uplifts, allowances=used)
-        uplifts[name] = float(challenger) - float(boss)
-        used[name] = float(allowance)
-    dropped = sorted(name for name, uplift in uplifts.items() if uplift < 0)
-    regressed = [name for name in dropped if -uplifts[name] > used[name] + _ALLOWANCE_TOLERANCE]
-    verdict = dict(uplifts=uplifts, allowances=used, dropped=dropped, regressed=regressed)
-    if regressed:
-        return RegressionVerdict(passed=False, reason=f"{', '.join(regressed)} regress beyond the allowance", **verdict)
-    return RegressionVerdict(passed=True, reason="passed", **verdict)
-
-
-def noise_allowance(n_items: int, samples_per_item: int, sds: float = GATE_NOISE_SDS, step: float = GATE_ALLOWANCE_STEP) -> float:
-    """Placeholder allowance from worst-case binomial noise: sds x the sd of the difference of two means over n_items items
-    with samples_per_item samples each at p = 0.5 (sqrt(0.5 / (n k))), rounded up to a multiple of step."""
-    if n_items <= 0 or samples_per_item <= 0:
-        raise ValueError(f"noise_allowance needs items and samples, got {n_items} and {samples_per_item}")
-    noise = sds * math.sqrt(0.5 / (n_items * samples_per_item))
-    return round(math.ceil(noise / step - 1e-9) * step, 10)
 
 
 def gate_verdict(challenger: list[float], boss: list[float], margin: float) -> dict:

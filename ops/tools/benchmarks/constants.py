@@ -47,38 +47,16 @@ BENCHMARK_ALLOWANCES = {
     "ifeval": 0.02,  # measure: A/A noise not yet measured (placeholder, 2 points)
 }
 
-# --- The side tournament's gates on the GRPO eval path (validator/side_tournament/gates.py, build plan C7) ---------------
-# After rounds 1 and 2 (the round's winning candidate against the round's start model): gates.no_regression_rule (DP4:
-# no gate benchmark may fall by more than its allowance). In the final (the challenger against the boss): gates.uplift_rule
-# (D6: average uplift above 0, at most one regression, within its allowance) over the final's gate benchmarks. Items are
-# scored by the absolute GRPO evaluator (k samples per item at its own decoding,
+# --- The side tournament's benchmarks on the GRPO eval path (validator/side_tournament/gates.py, build plan C7) ------------
+# Items are scored by the absolute GRPO evaluator (k samples per item at its own decoding,
 # validator.evaluation.constants.GRPO_EVAL_SAMPLES_PER_PROMPT), not by this harness's runners.
 #
-# The gate benchmarks per round (WanderingWeights, 2027-01-01): regression checks against the round's start model
-# (stages.StageSpec.gate_benchmarks): R1 mmlu_pro; R2 heldout:if (a held-out slice of the IF stage's own pool); the final
-# heldout:if and maths. Then the crown (WanderingWeights, 2027-01-01): the finalist against the boss's stored scores on
-# the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro, ifbench (the 7th, decided
-# 2027-01-02), plus tb2 (GATE_TB2_ENABLED): seven), each a paired head-to-head decided by the main tournaments'
-# crown rule (validator/tournament/crown.py). The allowances below are for the regression gates; the crown uses its own.
-#
-# D6 limit (WanderingWeights 2026-12-26): a benchmark's allowance sits just above its run-to-run noise, the published
-# figure where one exists, else measured. A float here is that figure. None: NOT MEASURED YET (placeholder): the gate uses
-# the worst-case binomial noise of its own set (gates.noise_allowance: the sd of the difference of two means over n items
-# with k samples each at p = 0.5, rounded up to GATE_ALLOWANCE_STEP), e.g. 500 MMLU-Pro items at k = 4: 1.6 -> 2 points;
-# 30 AIME problems: 6.5 points. Replace each None with an A/A measurement on this eval path.
-GATE_ALLOWANCES: dict[str, float | None] = {
-    "tb2": BENCHMARK_ALLOWANCES["tb2"],  # derived from published run-to-run noise (see BENCHMARK_ALLOWANCES)
-    "ifeval": None,  # placeholder: binomial bound, no published run-to-run figure for this checker
-    "ifbench": None,  # placeholder: binomial bound, no published run-to-run figure for this checker
-    "maths": None,  # placeholder: binomial bound
-    "beyond_aime": None,  # placeholder: binomial bound
-    "lcb": None,  # placeholder: binomial bound
-    "mmlu_pro": None,  # placeholder: binomial bound (the MMLU-Pro paper's ~2 points is prompt sensitivity, not run-to-run)
-    "heldout:if": None,  # placeholder: binomial bound (the IF stage's held-out gate slice)
-    "heldout:maths": None,  # placeholder: binomial bound (the maths stage's held-out gate slice)
-}
-GATE_NOISE_SDS = 1.0  # placeholder: allowance = this many noise sds (then rounded up): "just above the noise"
-GATE_ALLOWANCE_STEP = 0.005
+# Each round's score terms (WanderingWeights, 2027-01-02; validator/side_tournament/score_terms.py, stages.StageSpec.score_terms):
+# R1 mmlu_pro; R2 heldout:if (a held-out slice of the IF stage's own pool); the final heldout:if and heldout:maths, each
+# an accuracy added to the round's score at a fixed weight. The crown (WanderingWeights, 2027-01-01): the finalist against the
+# boss's stored scores on the crown benchmarks (StageSpec.boss_benchmarks: ifeval, maths (AIME), beyond_aime, lcb, mmlu_pro,
+# ifbench (the 7th, decided 2027-01-02), plus tb2 (GATE_TB2_ENABLED): seven), each a paired head-to-head decided by the main
+# tournaments' crown rule (validator/tournament/crown.py).
 # TB2 is a crown benchmark (team decision, 2027-01-01): on. It runs on its own Lium rental per model
 # (validator.side_tournament.gates.tb2_runner: lium.LiumTB2Runner, which needs the Lium settings and CASCADE_TB2_SUITE_URL);
 # without a runner TB2 fails the crown closed (beyond: no crown that week).
@@ -87,7 +65,7 @@ GATE_TB2_ENABLED = True
 # in stages.StageSpec.boss_benchmarks. With TB2 the crown is over seven benchmarks, the main tournaments' crown rule
 # (validator/tournament/constants.CROWN_TASKS).
 # The crown mismatch check (bot default, 2027-01-01; validator/side_tournament/final.crown_mismatch): a finalist that takes the
-# crown with a large jump over the boss's stored crown scores, but no matching jump on the final's held-out gates (our own
+# crown with a large jump over the boss's stored crown scores, but no matching jump on the final's held-out sets (our own
 # test splits, heldout:*, its uplift over the final's start model), is held for human review instead of crowned.
 # A broad jump: the mean improvement over the crown benchmarks is at least CROWN_MISMATCH_MEAN_JUMP, and the held-out uplift
 # is below CROWN_MISMATCH_HELDOUT_SHARE of it. A spike: one crown benchmark improves by at least CROWN_MISMATCH_SPIKE_JUMP
@@ -97,8 +75,8 @@ CROWN_MISMATCH_HELDOUT_SHARE = 0.25
 CROWN_MISMATCH_SPIKE_JUMP = 0.10
 CROWN_MISMATCH_SPIKE_HELDOUT_MIN = 0.01
 # Bot default: a gate eval of one model that fails this many times (counted in the database, validator/side_tournament/
-# gates.py attempt rows) fails a round's gate closed; in the final (park mode) the operators are alerted then, and the
-# eval is retried with backoff until gates.GATE_PARK_AFTER failures park it for an operator.
+# gates.py attempt rows) fails that benchmark closed (a score term then counts 0); in the final (park mode) the operators
+# are alerted then, and the eval is retried with backoff until gates.GATE_PARK_AFTER failures park it for an operator.
 GATE_EVAL_ATTEMPTS = 3
 # TB2 verification (validator/side_tournament/gates.py, bot defaults): the node that ran a model's TB2 is checked by running
 # TB2_VERIFY_TASKS of its tasks, drawn at random after its runs came back, TB2_VERIFY_RUNS times on a second, independently
@@ -114,7 +92,7 @@ TB2_VERIFY_MIN_TOLERANCE = 0.15
 # --- The crown benchmark runner (validator/side_tournament/lium.py, ops/tools/benchmarks/cascade_runner.py) -------------
 # Product owner, 2027-01-01: "use lium, it's cheaper for the benchmarks". "lium": the crown benchmarks are generated on a
 # secure Lium node the validator rents (lium.crown_benchmarks_step), graded by the validator and checked against a Runpod
-# re-run of a random slice. "runpod": the GRPO eval path (gates.run_round_gates), as the regression gates run.
+# re-run of a random slice. "runpod": the GRPO eval path (gates.run_round_gates).
 CROWN_RUNNER = "lium"
 # Samples generated per item on the crown runner (product owner, 2027-01-01; maths, beyond_aime and lcb WanderingWeights,
 # 2027-01-02: the settings of our comparison run against Affine's published table, C68). An item's score is the mean over

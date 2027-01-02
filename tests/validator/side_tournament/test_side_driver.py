@@ -121,6 +121,10 @@ class World:
         self.ext_scores = None
         self.rejected_repos: dict[str, str] = {}
         self.source_broken: set[str] = set()
+        self.terms: dict[int, dict[str, float]] = {}  # round -> hotkey -> its stored term total (score_terms rows)
+        self.term_totals: dict[tuple[int, str], float] = {}  # what the fake term step stores for (round, hotkey)
+        self.term_calls: list[tuple[int, dict, dict]] = []  # (round, players, test means) of each term step
+        self.terms_wait = False  # the term evals are still running
 
     def add(self, hotkey, answers=None, stages_=STAGES):
         self.submissions[hotkey] = dict(
@@ -153,7 +157,6 @@ class World:
 
 @pytest.fixture
 def world(monkeypatch):
-    monkeypatch.setattr(driver, "ROUND_GATES", driver.gates_not_built)  # the real gates: test_side_gates.py
     monkeypatch.setattr(driver, "SIDE_REVIEW_HOLD_HOURS", 0.0)  # no wait unless a test sets one; the Q7 wait: test_side_review.py
     for name in ("_COPY_FILE_FAILURES", "_COPY_STAGE_FAILURES", "_FILE_LAST_ERROR"):  # process-local
         monkeypatch.setattr(driver, name, {})
@@ -498,6 +501,22 @@ def world(monkeypatch):
             raise RuntimeError("no text champion script")
         w.boss_entered += 1
 
+    async def fake_terms(tid, n, players, means, config):
+        """round_terms.run_terms_step: stores each player's term total at once unless the evals are still running."""
+        w.term_calls.append((n, dict(players), dict(means)))
+        if w.terms_wait:
+            return False
+        w.terms.setdefault(n, {}).update({h: w.term_totals.get((n, h), 0.0) for h in players})
+        return True
+
+    async def fake_benchmarks(tid, db, benchmark=None, round_number=None):
+        return [
+            dict(hotkey=h, round_number=n, benchmark="score_terms", details={"term_total": c})
+            for n, totals in w.terms.items()
+            if round_number in (None, n)
+            for h, c in totals.items()
+        ]
+
     async def fake_check(repo):
         w.calls.append(f"check:{repo}")
         if repo in w.rejected_repos:
@@ -521,6 +540,8 @@ def world(monkeypatch):
     monkeypatch.setattr(rounds, "create_side_round_task", fake_create)
     monkeypatch.setattr(evals, "collect_round_evals", fake_collect)
     monkeypatch.setattr(evals, "get_round_vectors", fake_vectors)
+    monkeypatch.setattr(driver.round_terms, "run_terms_step", fake_terms)
+    monkeypatch.setattr(side_sql, "get_side_benchmarks", fake_benchmarks)
     monkeypatch.setattr(driver, "async_minio_client", SimpleNamespace(get_public_url=lambda bucket, key: f"https://s3/{key}"))
     fake_final_module = SimpleNamespace(run_final_step=fake_final, ensure_boss_participant=fake_ensure_boss, BOSS_HOTKEY=BOSS)
     monkeypatch.setitem(sys.modules, "validator.side_tournament.final", fake_final_module)
@@ -1115,7 +1136,7 @@ async def test_full_cascade_walk_relays_the_winner_without_the_boss(world):
     # a field of 5 is within round 1's top 9: everyone advances, once reviewed
     assert r1["winner_revision"] == f"sha-{repo(1, 'h1')[-8:]}" and r1["advanced_hotkeys"] == hotkeys
     assert sorted(world.reviewed) == hotkeys
-    assert r1["gates"]["status"] == "not_built" and r1["gates_passed"] is None
+    assert r1["gates"] is None and r1["gates_passed"] is None  # no regression check runs in any round
     assert not r1["winner_is_boss"] and r1["boss_head_to_heads"] is None
 
     # round 2 (maths): round 1's reviewed field, every one from round 1's winner, the non-winners included
@@ -1189,62 +1210,54 @@ async def test_a_restart_in_every_stage_does_nothing_twice(world):
     assert sum(c.startswith("copy_check:") for c in world.calls) == 3
 
 
-async def test_rank_one_failing_the_gates_publishes_rank_two(world, monkeypatch):
+async def test_the_winner_is_the_best_combined_score_not_the_best_test_score(world):
     for h in ("h1", "h2", "h3"):
         world.add(h)
-    gated = []
-
-    async def gates(tid, n, start_repo, hotkey, candidate_repo, config):
-        gated.append((n, start_repo, hotkey))
-        if hotkey == "h1":
-            return driver.GateOutcome(passed=False, gates={"lcb": "regressed"})
-        return driver.GateOutcome(passed=True, gates={"lcb": "ok"})
-
-    monkeypatch.setattr(driver, "ROUND_GATES", gates)
     assert await _to_round_one(world) == "r1-created"
-    await _publish_round_one(world, {"h1": [1.0] * 10, "h2": [1.0] * 8 + [0.0] * 2, "h3": [0.0] * 10})
+    world.term_totals = {(1, "h2"): 0.25 * 0.8, (1, "h1"): 0.25 * 0.1}  # h2: +0.20, h1: +0.025
+    await _publish_round_one(world, {"h1": [0.7] * 10, "h2": [0.6] * 10, "h3": [0.0] * 10})
     r1 = world.results[1]
-    assert r1["winner_hotkey"] == "h2" and r1["gates_passed"] is True and r1["gates"] == {"lcb": "ok"}
-    assert [(c["hotkey"], c["gates_passed"]) for c in r1["candidates_tried"]] == [("h1", False), ("h2", True)]
-    assert gated == [(1, driver.BASE_START_MODEL, "h1"), (1, driver.BASE_START_MODEL, "h2")]
-    assert r1["advanced_hotkeys"] == ["h1", "h2", "h3"]  # the gates pick the winner, not the advancers
+    assert r1["winner_hotkey"] == "h2"  # 0.80 against 0.725: h1 wins the test split and loses the round
+    assert [c["hotkey"] for c in r1["candidates_tried"]] == ["h2"] and r1["gates"] is None
+    players, means = world.term_calls[0][1], world.term_calls[0][2]
+    assert sorted(players) == ["h1", "h2", "h3"] and means["h1"] == pytest.approx(0.7)  # the test means, terms not added yet
+    assert r1["advanced_hotkeys"] == ["h2", "h1", "h3"]
     assert await step(world) == "r2-created"
     assert world.starts[2] == repo(1, "h2")
 
 
-async def test_nobody_passing_carries_the_start_model_forward(world, monkeypatch):
+async def test_nobody_with_full_weights_carries_the_start_model_forward(world):
     for h in ("h1", "h2"):
         world.add(h)
-
-    async def gates(tid, n, start_repo, hotkey, candidate_repo, config):
-        return driver.GateOutcome(passed=False, gates={"maths": "regressed"})
-
-    monkeypatch.setattr(driver, "ROUND_GATES", gates)
     assert await _to_round_one(world) == "r1-created"
+    world.rejected_repos = {repo(1, "h1"): "has adapter_config.json", repo(1, "h2"): "has adapter_config.json"}
     await _publish_round_one(world, {"h1": [1.0] * 10, "h2": [0.0] * 10})
     r1 = world.results[1]
-    assert r1["carried_forward"] and r1["winner_hotkey"] is None and r1["gates_passed"] is False
-    assert [c["hotkey"] for c in r1["candidates_tried"]] == ["h1", "h2"]  # both advancers were tried, no boss
-    assert await step(world) == "r2-created"
-    assert world.starts[2] == driver.BASE_START_MODEL and world.created(2) == ["h1", "h2"]
+    assert r1["carried_forward"] and r1["winner_hotkey"] is None
+    assert [c["hotkey"] for c in r1["candidates_tried"]] == ["h1", "h2"]  # both were tried, no boss
+    assert world.calls.count("check:" + repo(1, "h1")) == 1  # the only check a candidate meets
 
 
-async def test_gates_still_running_hold_the_round_until_they_finish(world, monkeypatch):
+async def test_term_evals_still_running_hold_the_round_before_its_cut(world):
     world.add("h1")
-    state = {"done": False}
-
-    async def gates(tid, n, start_repo, hotkey, candidate_repo, config):
-        return driver.GateOutcome(passed=True, gates={"ok": 1}) if state["done"] else None
-
-    monkeypatch.setattr(driver, "ROUND_GATES", gates)
+    world.terms_wait = True
     assert await _to_round_one(world) == "r1-created"
     world.settle_round(1, {"h1": [1.0] * 10})
     assert await step(world) == "r1-evals"
-    assert [await step(world) for _ in range(2)] == ["r1-gates"] * 2
-    assert world.results[1]["published_at"] is None
-    state["done"] = True
+    assert [await step(world) for _ in range(2)] == ["r1-terms"] * 2
+    assert world.results[1]["published_at"] is None and len(world.term_calls) == 2  # called again each cycle
+    assert not any(c.startswith("check:") for c in world.calls)  # no cut, no winner before every term is stored
+    world.terms_wait = False
     assert await step(world) == "r1-published"
     assert world.results[1]["winner_hotkey"] == "h1"
+
+
+async def test_the_boss_and_a_player_without_a_repo_get_no_term_eval(world):
+    for h in ("h1", "h2"):
+        world.add(h)
+    assert await _to_round_one(world) == "r1-created"
+    await _publish_round_one(world, {"h1": [1.0] * 10, "h2": [0.5] * 10, driver.BOSS_HOTKEY: [0.9] * 10})
+    assert sorted(world.term_calls[0][1]) == ["h1", "h2"]
 
 
 async def test_a_winner_repo_that_is_not_full_weights_is_passed_over(world):
@@ -1479,11 +1492,6 @@ async def test_round_keep_is_the_cascade_cut():
     assert advance.ROUND_KEEP == {1: stages.R2_FIELD, 2: stages.FINAL_FIELD} == {1: 9, 2: 3}
     assert driver.SIDE_ROUND_NUMBERS == (1, 2) and driver.FINAL_STAGE.round_number == FINAL
     assert [item.stage.value for item in driver.CASCADE_ROUNDS] == ["if", "maths"]
-
-
-async def test_the_default_gate_hook_does_not_stop_a_candidate_and_says_so():
-    outcome = await driver.gates_not_built(TID, 1, "base", "h1", "repo", None)
-    assert outcome.passed and not outcome.ran and outcome.gates["status"] == "not_built"
 
 
 async def test_a_stage_loader_without_a_configured_question_set_holds(monkeypatch):

@@ -6,6 +6,11 @@ have their own ids, so one stage's questions are never another's reserve or "use
 may still keep models out of the cut (ignore_hotkeys): they are evaluated on every extension, so the round's ranking
 (combined_round_vectors) covers the same questions as the cut.
 
+Score terms (score_terms.py, round_terms.py): a round's score is its test score plus each model's term total c. The cut
+stays per question on the round's test split (and its extensions); each model's vector is shifted by its stored c
+(score_terms.shift_vectors) before ranking and before the paired test, so the paired differences move by the models' term
+difference and the ranking is by combined score. The driver stores every player's terms before the cut (round_terms).
+
 After a round's evals land, round_cut looks at the cut (advance.cut_round) on every question the round has been tested on
 so far. When the paired test does not separate the last kept miner from the first dropped one, the same round's trained
 models are evaluated on EXTENSION_QUESTIONS more pool questions never evaluated in this tournament, and the cut is looked
@@ -43,9 +48,11 @@ from core.logging import get_logger
 from validator.app.config import Config
 from validator.side_tournament import advance
 from validator.side_tournament import evals
+from validator.side_tournament import round_terms
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.side_tournament.pool import SPARE_SPLIT
+from validator.side_tournament.score_terms import shift_vectors
 
 
 logger = get_logger(__name__)
@@ -183,14 +190,14 @@ async def _evaluate_extension(
 
 async def combined_round_vectors(tournament_id: str, round_number: int, db) -> dict[str, list[float]]:
     """Every model's vector on the round's own test set followed by each of its extensions, in order, for the models that
-    have a vector on all of them (the questions the cut was decided on)."""
+    have a vector on all of them (the questions the cut was decided on), each shifted by the model's stored term total (the
+    round's score: a model's mean is its combined score)."""
     vectors = {hotkey: list(vec) for hotkey, vec in (await evals.get_round_vectors(tournament_id, round_number, db)).items()}
-    if round_number not in CUT_ROUND_NUMBERS:
-        return vectors
-    for key, _ in await _extension_plans(tournament_id, round_number, db):
-        stored = await evals.get_round_vectors(tournament_id, key, db)
-        vectors = {hotkey: vec + list(stored[hotkey]) for hotkey, vec in vectors.items() if hotkey in stored}
-    return vectors
+    if round_number in CUT_ROUND_NUMBERS:
+        for key, _ in await _extension_plans(tournament_id, round_number, db):
+            stored = await evals.get_round_vectors(tournament_id, key, db)
+            vectors = {hotkey: vec + list(stored[hotkey]) for hotkey, vec in vectors.items() if hotkey in stored}
+    return shift_vectors(vectors, await round_terms.term_totals(tournament_id, round_number, db))
 
 
 async def round_cut(
@@ -209,6 +216,7 @@ async def round_cut(
     every evaluated model before the next look (a model whose extension eval keeps failing holds the round). An empty field
     gives a result with nobody advanced."""
     db = config.psql_db
+    totals = await round_terms.term_totals(tournament_id, round_number, db)
     keep = advance.ROUND_KEEP[round_number]
     stage = _stage_of(round_number)
     evaluated = await evals.get_round_vectors(tournament_id, round_number, db)
@@ -218,7 +226,7 @@ async def round_cut(
             miners=[], advanced=[], keep=keep, status="no_test", confidence=None, lower_bound=None, n_questions=0, runner_up=None
         )
     if len(base) <= keep:
-        return advance.cut_round(base, keep, advance.ACCURACY_RULE.confidence, last_look=True)
+        return advance.cut_round(shift_vectors(base, totals), keep, advance.ACCURACY_RULE.confidence, last_look=True)
 
     reserve = reserve_ids(await side_sql.get_side_pool(tournament_id, db, stage=stage), final_split_available)
     earlier = await _used_ids(tournament_id, _stage_rounds([n for n in CUT_ROUND_NUMBERS if n < round_number], stage), db)
@@ -239,7 +247,7 @@ async def round_cut(
             vectors[hotkey].extend(stored[hotkey])
 
     looks = 1 + len(plans)
-    cut = advance.cut_round(vectors, keep, confidence, last_look=looks >= looks_allowed)
+    cut = advance.cut_round(shift_vectors(vectors, totals), keep, confidence, last_look=looks >= looks_allowed)
     logger.info(
         f"Side round {round_number} of {tournament_id}: look {looks} of {looks_allowed} at {confidence:.5f} on "
         f"{cut.n_questions} questions: {cut.status} (lower bound {cut.lower_bound})"
@@ -251,7 +259,7 @@ async def round_cut(
     ids = next_extension_ids(reserve, used)
     if not ids:  # the reserve went to another eval set since the round started: nothing left to add
         logger.warning(f"Side round {round_number} of {tournament_id}: no reserve question left; cut by mean")
-        return advance.cut_round(vectors, keep, confidence, last_look=True)
+        return advance.cut_round(shift_vectors(vectors, totals), keep, confidence, last_look=True)
     key = extension_key(round_number, len(plans) + 1)
     await sharded_eval.plan_sharded_eval(tournament_id, key, ids, db, task_id=task_id)
     logger.info(f"Side round {round_number} of {tournament_id}: cut undecided, extension {key} of {len(ids)} questions planned")

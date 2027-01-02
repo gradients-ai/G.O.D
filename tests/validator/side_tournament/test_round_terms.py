@@ -1,0 +1,137 @@
+"""The score terms of a round on an in-memory store (round_terms.py): every player's term evals run alone and at once, the
+parts are stored beside the combined score, a term that fails closed counts 0 with one alert, and nothing is evaluated twice."""
+
+from types import SimpleNamespace
+
+import pytest
+
+import validator.db.sql.side_tournament as side_sql
+from validator.side_tournament import gates
+from validator.side_tournament import round_terms
+from validator.side_tournament import stages
+
+
+TID = "tourn-terms"
+FINAL = stages.SIDE_FINAL_ROUND_NUMBER
+PLAYERS = {"h1": "org/r1-h1", "h2": "org/r1-h2", "h3": "org/r1-h3"}
+MEANS = {"h1": 0.60, "h2": 0.50, "h3": 0.40}
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = SimpleNamespace(rows=[], calls=[], alerts=[], accuracy={}, pending=set(), closed={}, boom=set())
+
+    async def insert(tid, hotkey, benchmark, score, db, run_index=0, item_scores=None, details=None, round_number=4):
+        w.rows.append(dict(hotkey=hotkey, benchmark=benchmark, score=score, details=details, round_number=round_number))
+
+    async def get(tid, db, benchmark=None, round_number=None):
+        return [r for r in w.rows if benchmark in (None, r["benchmark"]) and round_number in (None, r["round_number"])]
+
+    async def run_round_gates(tid, round_number, start_repo, candidate_repo, config, benchmarks=(), park=False):
+        w.calls.append((round_number, start_repo, candidate_repo, tuple(benchmarks), park))
+        (name,) = benchmarks
+        if candidate_repo in w.boom:
+            raise RuntimeError("hub down")
+        if (candidate_repo, name) in w.pending:
+            return None
+        run = gates.GateRun(round_number=round_number, benchmarks=[name])
+        if (candidate_repo, name) in w.closed:
+            return gates._closed(run, name, w.closed[(candidate_repo, name)])
+        run.per_benchmark[name] = {"challenger_mean": w.accuracy.get((candidate_repo, name), 0.5), "n_items": 10}
+        return run
+
+    async def alert(config, message):
+        w.alerts.append(message)
+
+    monkeypatch.setattr(side_sql, "insert_side_benchmark", insert)
+    monkeypatch.setattr(side_sql, "get_side_benchmarks", get)
+    monkeypatch.setattr(gates, "run_round_gates", run_round_gates)
+    monkeypatch.setattr(gates, "alert_operators", alert)
+    w.config = SimpleNamespace(psql_db=object())
+    return w
+
+
+async def _step(w, n, players=PLAYERS, means=MEANS):
+    return await round_terms.run_terms_step(TID, n, players, means, w.config)
+
+
+async def test_round_1_evaluates_every_entrant_alone_on_mmlu_pro_and_stores_the_parts(world):
+    world.accuracy = {("org/r1-h1", "mmlu_pro"): 0.40, ("org/r1-h2", "mmlu_pro"): 0.80, ("org/r1-h3", "mmlu_pro"): 0.0}
+    assert await _step(world, 1) is True
+    assert sorted(world.calls) == sorted((1, None, repo, ("mmlu_pro",), False) for repo in PLAYERS.values())  # alone, at once
+    by_hotkey = {r["hotkey"]: r for r in world.rows}
+    h2 = by_hotkey["h2"]["details"]
+    assert h2["test_mean"] == 0.50 and h2["term_total"] == pytest.approx(0.20) and h2["combined_score"] == pytest.approx(0.70)
+    assert h2["terms"]["mmlu_pro"] == {
+        "accuracy": 0.80,
+        "weight": 0.25,
+        "constant": "SIDE_R1_MMLU_PRO_WEIGHT",
+        "contribution": pytest.approx(0.20),
+        "error": None,
+    }
+    assert by_hotkey["h2"]["score"] == pytest.approx(0.70) and by_hotkey["h2"]["benchmark"] == round_terms.SCORE_TERMS_BENCHMARK
+    assert await round_terms.term_totals(TID, 1, world.config.psql_db) == {
+        "h1": pytest.approx(0.10), "h2": pytest.approx(0.20), "h3": 0.0
+    }  # fmt: skip
+
+
+async def test_round_2_worked_example_maths_0_62_and_held_out_if_0_80_is_0_82(world):
+    world.accuracy = {("org/x", "heldout:if"): 0.80}
+    assert await _step(world, 2, {"h1": "org/x"}, {"h1": 0.62}) is True
+    assert world.calls == [(2, None, "org/x", ("heldout:if",), False)]
+    assert world.rows[0]["details"]["combined_score"] == pytest.approx(0.82)
+
+
+async def test_the_final_runs_both_held_out_terms_of_all_finalists_in_one_step(world):
+    world.accuracy = {("org/r1-h1", "heldout:if"): 0.8, ("org/r1-h1", "heldout:maths"): 0.4}
+    assert await _step(world, FINAL) is True
+    assert len(world.calls) == 6  # 3 finalists x 2 terms, all started in the same step
+    assert {call[3] for call in world.calls} == {("heldout:if",), ("heldout:maths",)}
+    h1 = next(r for r in world.rows if r["hotkey"] == "h1")["details"]
+    assert h1["term_total"] == pytest.approx(0.25 * 0.8 + 0.25 * 0.4) and set(h1["terms"]) == {"heldout:if", "heldout:maths"}
+
+
+async def test_a_player_is_stored_only_once_all_its_terms_have_a_result_and_never_evaluated_again(world):
+    world.pending = {("org/r1-h3", "mmlu_pro")}
+    assert await _step(world, 1) is False
+    assert sorted(r["hotkey"] for r in world.rows) == ["h1", "h2"]  # the finished players are stored at once
+    world.calls.clear()
+    assert await _step(world, 1) is False
+    assert world.calls == [(1, None, "org/r1-h3", ("mmlu_pro",), False)]  # only the unfinished one is polled again
+    world.pending = set()
+    assert await _step(world, 1) is True and len(world.rows) == 3
+    world.calls.clear()
+    assert await _step(world, 1) is True and world.calls == []  # restart: everything is read from the database
+    assert len(world.rows) == 3
+
+
+async def test_a_term_that_fails_closed_counts_zero_with_its_reason_and_one_alert(world):
+    world.accuracy = {("org/r1-h1", "heldout:if"): 0.8, ("org/r1-h1", "heldout:maths"): 0.4}
+    world.closed = {("org/r1-h2", "heldout:maths"): "the eval of gate:org/r1-h2@rev failed 3 times"}
+    world.accuracy[("org/r1-h2", "heldout:if")] = 0.6
+    assert await _step(world, FINAL) is True
+    h2 = next(r for r in world.rows if r["hotkey"] == "h2")["details"]
+    assert h2["terms"]["heldout:maths"]["accuracy"] is None and h2["terms"]["heldout:maths"]["contribution"] == 0.0
+    assert "failed closed" in h2["terms"]["heldout:maths"]["error"]
+    assert h2["terms"]["heldout:if"]["error"] is None and h2["term_total"] == pytest.approx(0.25 * 0.6)  # the other term stands
+    assert len(world.alerts) == 1 and "h2" in world.alerts[0] and "count 0" in world.alerts[0]
+    assert await _step(world, FINAL) is True and len(world.alerts) == 1  # alerted once: the stored row ends it
+
+
+async def test_an_error_on_one_player_holds_only_that_player(world):
+    world.boom = {"org/r1-h2"}
+    assert await _step(world, 1) is False
+    assert sorted(r["hotkey"] for r in world.rows) == ["h1", "h3"]
+    world.boom = set()
+    assert await _step(world, 1) is True
+
+
+async def test_a_round_without_terms_is_done_at_once(world, monkeypatch):
+    monkeypatch.setattr(round_terms, "round_terms", lambda n: ())
+    assert await _step(world, 1) is True and world.calls == [] and world.rows == []
+
+
+def test_the_terms_of_each_round_are_the_stage_terms():
+    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mmlu_pro"]
+    assert [t.benchmark for t in round_terms.round_terms(2)] == ["heldout:if"]
+    assert [t.benchmark for t in round_terms.round_terms(FINAL)] == ["heldout:if", "heldout:maths"]

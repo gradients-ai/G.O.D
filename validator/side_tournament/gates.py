@@ -1,18 +1,20 @@
 """The side tournament's benchmark gates on the GRPO eval path (build plan C7).
 
-Regression gates: after a round the round's winning candidate is gated against the round's start model (driver.ROUND_GATES:
-driver_round_gates; in the final final._run_gates), ops.tools.benchmarks.gates.no_regression_rule (DP4: no benchmark falls
-by more than its allowance), on stages.StageSpec.gate_benchmarks (round_benchmarks; WanderingWeights, 2027-01-01): R1
-mmlu_pro; R2 heldout:if; the final heldout:if and maths (the crown's maths pool, bcst.MATHS_SOURCES).
+Score terms (WanderingWeights, 2027-01-02; score_terms.py, round_terms.py): a round's score is its stage's test score plus
+fixed weights times held-out accuracies, and the benchmarks here supply those accuracies: R1 mmlu_pro; R2 heldout:if; the
+final heldout:if and heldout:maths (the maths pool's gate_final split, graded by the maths stage's reward function). Each
+model's accuracy on a term is run_round_gates with no reference (start_repo None: the challenger only, its mean is the
+row's challenger_mean). No stage keeps a pass/fail regression check.
 
-Crown benchmarks (the final only): a finalist that passed its regression gates runs StageSpec.boss_benchmarks
+Crown benchmarks (the final only): a finalist runs StageSpec.boss_benchmarks
 (boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, ifbench (the 7th, decided 2027-01-02) and tb2
 (GATE_TB2_ENABLED, on): seven) against the boss reference model (final.boss_reference_repo), decided by crown_rule:
 the main tournaments' crown rule (validator/tournament/crown.py), one absolutely scored head-to-head per benchmark. The
 boss's vector on each is its first stored measurement on that set, from any tournament (see Storage), so it is not
 evaluated again; only the finalist is. A week with no boss model (week 1) runs the challenger alone (start_repo None), so
-its vectors are stored and found as the boss's once it holds the crown. Both kinds run through run_round_gates (the final
-calls it twice: once per list).
+its vectors are stored and found as the boss's once it holds the crown. The final also runs run_round_gates on its two
+held-out terms with the final's start model as the reference: the challenger's uplift over it (challenger_mean -
+boss_mean) is what final.crown_mismatch reads.
 
 Code grading: lcb is graded by code_tests like the code pool. A gate eval goes through the same path as the final's code
 pool eval (sharded_eval.run_sharded_grpo_eval, run_evaluation_basilica_grpo_absolute), which splits any task graded by
@@ -20,13 +22,13 @@ code_tests: the GPU pod only generates, and the configured code grader (validato
 SIDE_CODE_GRADER_BACKEND, the rented CPU box) grades. No grader configured: the lcb eval is an evaluation error, retried and
 then failed closed.
 
-Held-out gates ("heldout:<stage>", WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test set",
+Held-out sets ("heldout:<stage>", WanderingWeights, 2027-01-01: "not on the actual benchmark, but from the test set",
 "also not in R1"): the set is the stage's pool split for this round (stages.gate_split_name: gate_r2 in round 2,
 gate_final in the final), drawn with the pool and, like every pool question, never in a train file, a round's test set or
 a top-up. Its records are cut from the stage's pinned question set exactly as that stage's round task's test records are
 (HELDOUT_RECORDS: driver.load_extension_records), graded by the stage's own reward function (StageSpec.reward_function)
-and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only be gated on
-an earlier stage. Its allowance is the binomial placeholder (GATE_ALLOWANCES None) until a figure is set.
+and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only read an
+earlier stage.
 
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through tb2_runner (TB2_RUNNER when set, else the
 validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; without either TB2 has no result). Its set is a
@@ -55,12 +57,10 @@ if_checks (IFEval, without the minimum-content check), ifbench_checks (IFBench),
 mmlu_pro_reward (MMLU-Pro).
 
 Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval_key(round, GATE_BENCHMARK_INDEX[name]) in
-side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items); a regression gate on a
-benchmark the round also runs as a crown benchmark (the final's maths) has its own key (gate_key, REGRESSION_KEY_OFFSET),
-so the crown's vectors (other settings) never overwrite the regression check's. Models are stored under
+side_eval_sets / side_evals / side_eval_shards, one shard per set (each set is at most 500 items). Models are stored under
 a label "gate:<repo>@<hub revision>" in the hotkey column, so a vector is always tied to one revision. A model's vector
 on a set is reused from any gate key of the tournament holding the same benchmark's set with the same hash and the same
-label: round n's winner is round n+1's start model, so its vectors on a public benchmark both rounds gate on
+label: round n's winner is round n+1's start model, so its vectors on a public benchmark both rounds read
 are not evaluated again (a held-out set is another split each round, so it is never reused across rounds). On a public
 benchmark the boss role's vector is then looked up in other tournaments too (side_sql.get_first_side_eval_keys: its
 earliest stored eval with that label and set hash, at most CROSS_TOURNAMENT_LOOKUPS tried). Every gate eval of a public
@@ -74,10 +74,10 @@ run_round_gates is idempotent and does one step per call: it plans the missing s
 both vectors. A failed eval or run is counted in the database (attempt rows, side_sql.get_side_gate_attempts: a restart
 keeps the count) and retried after a backoff (retry_delay_s). What happens when a benchmark cannot give a result depends on
 the caller:
-- park False (the rounds' regression gates, the week-1 challenger-only run): it FAILS CLOSED. A benchmark with no GRPO
+- park False (the score terms, the week-1 challenger-only run): it FAILS CLOSED. A benchmark with no GRPO
   gate, a set that cannot be built, or a model whose eval failed GATE_EVAL_ATTEMPTS times gives that benchmark an error row
-  (the benchmarks not reached are marked not run), and both rules fail on an error row.
-- park True (the final from week 2: its regression checks and the crown): a missing result never decides anything, for
+  (the benchmarks not reached are marked not run); a score term with an error row counts 0 (round_terms).
+- park True (the final from week 2: its uplift run and the crown): a missing result never decides anything, for
   either side. The benchmark is retried with backoff; the operators are alerted (alert_operators: the log and the
   validator's webhook) once its eval failed GATE_EVAL_ATTEMPTS times; after GATE_PARK_AFTER failures, or on a condition no
   retry mends (no runner, different fingerprints or tooling, a held TB2 verification), it is parked: no run, an alert, and
@@ -105,7 +105,6 @@ from pydantic import BaseModel
 from pydantic import Field
 
 import validator.db.sql.side_tournament as side_sql
-import validator.evaluation.constants as vcst
 import validator.tournament.constants as t_cst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
@@ -119,8 +118,6 @@ from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import select_items
-from ops.tools.benchmarks.gates import no_regression_rule
-from ops.tools.benchmarks.gates import noise_allowance
 from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
@@ -157,10 +154,6 @@ GATE_BENCHMARK_INDEX = {
     "ifbench": 8,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
-# A round's regression gate on a benchmark that is also one of its crown benchmarks (the final's "maths") is stored under
-# its own key, the benchmark's index plus this: the crown stores its vectors under the plain index with the crown's own
-# settings (lium: 8 x 65,536 on maths) and must never overwrite the regression check's (the Runpod eval's), nor be read by it.
-REGRESSION_KEY_OFFSET = 50
 GATE_LABEL_PREFIX = "gate:"
 GATE_SEED_KEY = "side-gates"
 # The original model of every gate and crown eval (its tokenizer renders the prompts, its chat template and stop tokens are
@@ -398,18 +391,9 @@ def public_gate_seed() -> int:
     return int.from_bytes(hashlib.sha256(f"{GATE_SEED_KEY}:public:v{GATE_SET_VERSION}".encode()).digest()[:8], "big")
 
 
-def gate_key(round_number: int, benchmark: str, regression: bool = False) -> int:
-    """The eval set key of round_number's set of benchmark: stages.gate_eval_key of its GATE_BENCHMARK_INDEX, plus
-    REGRESSION_KEY_OFFSET for a regression gate (regression) on a benchmark the round also runs as a crown benchmark."""
-    index = GATE_BENCHMARK_INDEX[benchmark]
-    if regression and benchmark in boss_benchmarks(round_number):
-        index += REGRESSION_KEY_OFFSET
-    return stages.gate_eval_key(round_number, index)
-
-
-def round_benchmarks(round_number: int) -> tuple[str, ...]:
-    """The regression gates of a cascade round against its start model: its stage's gate_benchmarks."""
-    return tuple(stages.spec(stages.stage_of_round(round_number)).gate_benchmarks)
+def gate_key(round_number: int, benchmark: str) -> int:
+    """The eval set key of round_number's set of benchmark: stages.gate_eval_key of its GATE_BENCHMARK_INDEX."""
+    return stages.gate_eval_key(round_number, GATE_BENCHMARK_INDEX[benchmark])
 
 
 def boss_benchmarks(round_number: int) -> tuple[str, ...]:
@@ -431,28 +415,17 @@ def _seed_key(tournament_id: str, benchmark: str, set_hash: str) -> str:
     return f"{GATE_SEED_KEY}:{tournament_id}:{benchmark}:{set_hash[:16]}"
 
 
-def gate_allowance(benchmark: str, n_items: int) -> float | None:
-    """The benchmark's allowance: its GATE_ALLOWANCES figure, or (None there: not measured yet) the placeholder binomial
-    bound of its own set at the evaluator's samples per item. None for a benchmark without an entry (fails closed)."""
-    if benchmark not in bcst.GATE_ALLOWANCES:
-        return None
-    figure = bcst.GATE_ALLOWANCES[benchmark]
-    if figure is not None:
-        return float(figure)
-    return noise_allowance(n_items, vcst.GRPO_EVAL_SAMPLES_PER_PROMPT) if n_items > 0 else None
-
-
 def model_label(repo: str, revision: str) -> str:
     return f"{GATE_LABEL_PREFIX}{repo}@{revision}"
 
 
 class GateRun(BaseModel):
-    """What run_round_gates returns once it is done: per benchmark {challenger_mean, boss_mean, ...} or {error}."""
+    """What run_round_gates returns once it is done: per benchmark {challenger_mean, boss_mean, ...} or {error}; with no
+    reference model only the challenger's side ({challenger_mean, ...})."""
 
     round_number: int
     benchmarks: list[str]
     per_benchmark: dict[str, dict] = Field(default_factory=dict)
-    allowances: dict[str, float | None] = Field(default_factory=dict)
     failed: str | None = None  # the benchmark that failed the gate closed, if one did
     # per benchmark (challenger vector, boss vector) of per-item scores in [0, 1], paired item by item (the crown rule's
     # input); never stored or published (exclude)
@@ -648,15 +621,13 @@ async def _find_vector(
     db,
     other_tournaments: bool = False,
     accept: Callable[[list[dict]], bool] | None = None,
-    regression: bool = False,
 ):
     """label's vector on this round's set, else on the same benchmark's set of another round with the same hash, else
     (other_tournaments, public benchmarks only) its first stored vector on a set with that hash in another tournament
     (side_sql.get_first_side_eval_keys) that accept (when given) takes: (vector, fingerprints, key, tournament it came
-    from) or None. accept (label's side_evals rows -> bool) applies to the other tournaments' vectors only. regression:
-    the regression gates' keys (gate_key), never the crown's."""
-    keys = [gate_key(round_number, benchmark, regression)]
-    keys += [gate_key(n, benchmark, regression) for n in stages.CASCADE_ROUND_NUMBERS if n != round_number]
+    from) or None. accept (label's side_evals rows -> bool) applies to the other tournaments' vectors only."""
+    keys = [gate_key(round_number, benchmark)]
+    keys += [gate_key(n, benchmark) for n in stages.CASCADE_ROUND_NUMBERS if n != round_number]
     for key in keys:
         found = await _label_vector(tournament_id, key, label, set_hash, db)
         if found is not None:
@@ -978,13 +949,11 @@ async def _tb2_step(tournament_id: str, round_number: int, models: dict, seed: i
     return "row", row
 
 
-async def _grpo_step(
-    tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now, regression=False
-):
+async def _grpo_step(tournament_id: str, round_number: int, name: str, models: dict, start_repo, config, attempts, park, now):
     """One GRPO gate benchmark's part of a step: ("row", (row, vectors)), ("closed", reason), ("pending", jobs) or
-    ("waiting", None). regression: a regression gate (its own key, gate_key)."""
+    ("waiting", None)."""
     db = config.psql_db
-    key = gate_key(round_number, name, regression)
+    key = gate_key(round_number, name)
     what = f"the {name} gate set"
     gate, reason = _attempt_gate(attempts.get((key, BUILD_LABEL)), park, now, what)
     if gate == "closed":
@@ -1022,7 +991,6 @@ async def _grpo_step(
             db,
             other_tournaments=role == "boss",
             accept=accept,
-            regression=regression,
         )
         if vector is not None:
             found[role] = vector
@@ -1049,6 +1017,7 @@ async def _grpo_step(
     if "boss" not in models:  # challenger only: stored, nothing to compare
         challenger, _, c_key, _ = found["challenger"]
         row = {
+            "challenger_mean": sum(challenger) / len(challenger),
             "n_items": len(challenger),
             "seed": gate_set.seed,
             "set_hash": set_hash,
@@ -1056,6 +1025,8 @@ async def _grpo_step(
             "challenger_model": models["challenger"][0],
             "challenger_vector_from_key": c_key,
         }
+        if gate_set.split is not None:
+            row["split"] = gate_set.split
         return "row", (row, None)
     (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
     if c_prints != b_prints:
@@ -1089,35 +1060,29 @@ async def run_round_gates(
     start_repo: str | None,
     candidate_repo: str,
     config,
-    benchmarks: tuple[str, ...] | None = None,
+    benchmarks: tuple[str, ...] = (),
     park: bool = False,
-    regression: bool | None = None,
 ) -> GateRun | None:
-    """One step of the gates of candidate_repo (the challenger) against start_repo (the boss role: the round's start
-    model, or in the final's boss pass the boss reference model) on benchmarks (None: round_number's regression gates,
-    round_benchmarks). None while a run is running or still needed (call again); the GateRun once every benchmark has both
-    vectors or (park False) one failed closed. Idempotent: everything is read from the database, and every eval or run is
-    a background run (benchmark_jobs) the step only starts and polls. park: see the module docstring (the final from week
-    2: a benchmark without a result is retried, then parked for an operator, never closed).
+    """One step of the benchmarks of candidate_repo (the challenger) against start_repo (the boss role: the boss reference
+    model for the crown benchmarks, the final's start model for the uplift run) on benchmarks. None while a run is running
+    or still needed (call again); the GateRun once every benchmark has both vectors or (park False) one failed closed.
+    Idempotent: everything is read from the database, and every eval or run is a background run (benchmark_jobs) the step
+    only starts and polls. park: see the module docstring (the final from week 2: a benchmark without a result is retried,
+    then parked for an operator, never closed).
 
     On a public benchmark the boss role's vector is also looked up in other tournaments (its first stored vector on the
     same set, same label), so it is evaluated once and then reused every week; the challenger is always evaluated in
     this tournament. A reused vector whose eval-set fingerprints differ from the challenger's is evaluated again here. A
     boss with no valid vector (its eval failed in an earlier week) is evaluated in this tournament.
 
-    start_repo None: the challenger only (the final's week 1, no boss yet): its vectors are evaluated and stored, so a
-    later week finds them as the boss's; each row holds the challenger's side only and nothing is compared. TB2 is skipped
-    then (TB2_NO_BOSS_SKIP).
-
-    regression (default: benchmarks None, the round's regression gates): the vectors are read and stored under the
-    regression gates' keys (gate_key), apart from the crown's on the same benchmark."""
+    start_repo None: the challenger only (a score term, or the final's week 1, no boss yet): its vectors are evaluated and
+    stored, so a later week finds them as the boss's; each row holds the challenger's side only (challenger_mean) and
+    nothing is compared. TB2 is skipped then (TB2_NO_BOSS_SKIP)."""
     db = config.psql_db
-    if regression is None:
-        regression = benchmarks is None
-    names = list(round_benchmarks(round_number) if benchmarks is None else benchmarks)
+    names = list(benchmarks)
     run = GateRun(round_number=round_number, benchmarks=names)
     if not names:
-        run.per_benchmark["-"] = {"error": "the round has no gate benchmark"}
+        run.per_benchmark["-"] = {"error": "no benchmark given"}
         return run
     repos = [candidate_repo] if start_repo is None else [candidate_repo, start_repo]
     try:
@@ -1148,18 +1113,16 @@ async def run_round_gates(
                 vectors = value.pop("_vectors", None)
                 if vectors is not None:
                     run.vectors[name] = vectors
-                run.allowances[name] = gate_allowance(name, value["n_items"])
                 run.per_benchmark[name] = value
         else:
             kind, value = await _grpo_step(
-                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now, regression
+                tournament_id, round_number, name, models, GATE_ORIGINAL_MODEL, config, attempts, park, now
             )
             if kind == "row":
                 row, vectors = value
                 run.per_benchmark[name] = row
                 if vectors is not None:
                     run.vectors[name] = vectors
-                    run.allowances[name] = gate_allowance(name, row["n_items"])
         if kind == "closed":
             if not park:
                 return _closed(run, name, value)
@@ -1180,7 +1143,7 @@ async def run_round_gates(
         await _park(
             tournament_id,
             round_number,
-            gate_key(round_number, name, regression) if name in GATE_BENCHMARK_INDEX else stages.gate_eval_key(round_number, 0),
+            gate_key(round_number, name) if name in GATE_BENCHMARK_INDEX else stages.gate_eval_key(round_number, 0),
             name,
             reason,
             config,
@@ -1189,31 +1152,6 @@ async def run_round_gates(
     if jobs or parked or waiting:
         return None
     return run
-
-
-def gate_record(run: GateRun, verdict: dict) -> dict:
-    """The gates as a round stores them: the rule's verdict and, per benchmark, the set and models, never a mean."""
-    hidden = {"challenger_mean", "boss_mean"}
-    per_benchmark = {name: {k: v for k, v in row.items() if k not in hidden} for name, row in run.per_benchmark.items()}
-    return {**verdict, "benchmarks": run.benchmarks, "per_benchmark": per_benchmark}
-
-
-async def driver_round_gates(
-    tournament_id: str, round_number: int, start_model_repo: str, hotkey: str, candidate_repo: str, config
-):
-    """driver.ROUND_GATES: run_round_gates, then no_regression_rule (DP4). None while the gates are still running."""
-    from validator.side_tournament.driver import GateOutcome  # the driver imports this module
-
-    if not round_benchmarks(round_number):  # an ungated round: no pods, the candidate is not stopped
-        return GateOutcome(passed=True, gates={"status": "none", "note": "round has no gates"}, ran=False)
-    run = await run_round_gates(tournament_id, round_number, start_model_repo, candidate_repo, config)
-    if run is None:
-        return None
-    verdict = no_regression_rule(run.per_benchmark, run.allowances, benchmarks=tuple(run.benchmarks))
-    if run.failed is not None:
-        verdict = verdict.model_copy(update={"passed": False, "reason": run.closed_reason()})
-    logger.info(f"Side gates {tournament_id} round {round_number} of {hotkey[:8]}: {verdict.reason}")
-    return GateOutcome(passed=verdict.passed, gates={"rule": "no_regression", **gate_record(run, verdict.model_dump())})
 
 
 def crown_head_to_head(benchmark: str, challenger: list[float], boss: list[float]) -> HeadToHead:

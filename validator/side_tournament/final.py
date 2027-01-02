@@ -12,16 +12,21 @@ and returns True once the verdict is recorded (a later call returns True at once
    on 2 x H100 each, all at once (gpu_requirements), from start_model_repo, each with its code answers file;
 3. once its training has settled, every finalist that trained is evaluated on the code pool's final split (sharded_eval),
    all at once; a finalist whose eval fails FINAL_EVAL_ATTEMPTS times is out, as a failed training is (every one failing
-   parks the final for an operator); the best by mean is the challenger (ties by hotkey), the second the runner-up;
-4. the challenger's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
-   heldout:if and maths, no_regression_rule, as round 2), from week 2;
-5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, maths,
+   parks the final for an operator);
+4. the finalists' score terms (round_terms.run_terms_step on StageSpec.score_terms: the held-out IF and held-out maths
+   accuracies, the 3 finalists in parallel, each term a challenger-only gates.run_round_gates); a term that fails closed
+   counts 0, with the operators alerted. The round score is the code test mean plus each weight times its accuracy
+   (score_terms.py); the best by round score is the challenger (ties by hotkey), the second the runner-up. No regression
+   check runs;
+5. the challenger's held-out uplift over the final's start model (week 2+, for the crown hold: gates.run_round_gates with
+   the start model as the reference on the two held-out terms; challenger_mean - boss_mean per benchmark), then
+   the crown (week 2+): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, maths,
    BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench) against the boss reference model
    (boss_reference_repo: the champion's final model of the tournament it won). The boss's vector on each benchmark is its
    first stored measurement (gates: reused from any tournament on the same fixed set), so only the challenger is evaluated
    (and the boss where it has no valid stored vector: it is measured again on this final).
    gates.crown_rule decides: the main tournaments' crown rule (validator/tournament/crown.py), each benchmark an absolutely
-   scored paired head-to-head (per item the mean over its samples), over all seven. From week 2 the checks and the crown
+   scored paired head-to-head (per item the mean over its samples), over all seven. From week 2 the uplift run and the crown
    run in park mode (gates module docstring): a benchmark without a result, on either side, is retried, the operators
    are alerted and it is parked; no verdict is recorded until every result exists or an operator retries, concludes or
    fails the final (final_operator). A missing result never decides the crown. A crown
@@ -37,7 +42,7 @@ and returns True once the verdict is recorded (a later call returns True at once
 7. the verdict, with the champion it leaves (the next edition's boss) and two payout rows (D7, place_payouts: the main
    tournaments' rule, 2nd place plus a bonus per crown benchmark the challenger won against the boss's stored scores, see
    place_payouts). Week 1: the challenger wins and becomes the champion, the runner-up is 2nd. Week 2+: a challenger that
-   passed the regression checks and took the crown wins and becomes the champion; otherwise the boss holds and its owner
+   took the crown wins and becomes the champion; otherwise the boss holds and its owner
    stays champion. The text lists per-benchmark outcomes and differences, never a model's own score.
 
 A step that cannot complete (a failed eval or benchmark run) is logged and left for the next call. Nothing here stops a
@@ -70,11 +75,13 @@ from validator.scoring.constants import TOURNAMENT_SECOND_PLACE_MAX_SHARE
 from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import gates
+from validator.side_tournament import round_terms
 from validator.side_tournament import rounds
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.evals import SideEvalError
+from validator.side_tournament.score_terms import shift_vectors
 from validator.tournament.gpu_requirements import SIDE_FINAL_HOURS
 from validator.tournament.models import HeadToHeadOutcome
 from validator.tournament.models import TrainingStatus
@@ -106,11 +113,12 @@ CROWN_HOLD_PENDING, CROWN_HOLD_AWARDED, CROWN_HOLD_DENIED = "pending", "awarded"
 _CROWN_HOLD_ALERTED: set[str] = set()  # process-local: a restart alerts again
 
 
-def crown_mismatch(crown: dict, regression: dict | None) -> dict | None:
+def crown_mismatch(crown: dict, uplifts: dict[str, float] | None) -> dict | None:
     """Why a won crown is held for human review, or None: the finalist's crown benchmark improvements over the boss's
     stored scores jump (mean >= CROWN_MISMATCH_MEAN_JUMP, or one >= CROWN_MISMATCH_SPIKE_JUMP) but the final's held-out
-    gates (regression uplifts of heldout:*, over the start model) show no matching jump (below CROWN_MISMATCH_HELDOUT_SHARE
-    of the mean jump, or below CROWN_MISMATCH_SPIKE_HELDOUT_MIN for a spike; no held-out measurement counts as none)."""
+    sets (uplifts: heldout:* name -> the finalist's accuracy minus the start model's, see _heldout_uplifts) show no matching
+    jump (below CROWN_MISMATCH_HELDOUT_SHARE of the mean jump, or below CROWN_MISMATCH_SPIKE_HELDOUT_MIN for a spike; no
+    held-out measurement counts as none)."""
     improvements = {
         name: float(row["improvement"])
         for name, row in ((crown or {}).get("benchmarks") or {}).items()
@@ -127,8 +135,7 @@ def crown_mismatch(crown: dict, regression: dict | None) -> dict | None:
         needed.append(bcst.CROWN_MISMATCH_SPIKE_HELDOUT_MIN)
     if not needed:
         return None
-    uplifts = ((regression or {}).get("uplifts")) or {}
-    heldout = [float(value) for name, value in uplifts.items() if name.startswith(gates.HELDOUT_PREFIX)]
+    heldout = [float(value) for name, value in (uplifts or {}).items() if name.startswith(gates.HELDOUT_PREFIX)]
     heldout_jump = sum(heldout) / len(heldout) if heldout else None
     if heldout_jump is not None and heldout_jump >= max(needed):
         return None
@@ -237,7 +244,7 @@ def place_payouts(
 
 def crown_wins(gate_view: dict | str | None) -> dict[str, bool]:
     """crown benchmark -> whether the challenger won it against the boss's stored scores (gates.crown_record outcome
-    "win"), from its stored gate view. Empty when no crown ran (week 1, no boss model, or the regression checks failed)."""
+    "win"), from its stored gate view. Empty when no crown ran (week 1 or no boss model)."""
     if isinstance(gate_view, str):  # update_side_final_gates passes json.dumps(...) to a JSONB column with a JSON codec
         gate_view = json.loads(gate_view)
     crown = (gate_view or {}).get("crown") or {}
@@ -267,9 +274,6 @@ def verdict_text(
         if candidate["gates_passed"] is None:
             continue
         lines.append(f"- {candidate['hotkey']}: {'passed' if candidate['gates_passed'] else 'failed'} ({gates.get('reason')})")
-        regression = gates.get("regression") or {}
-        if regression:
-            lines.append(f"  regression check against the start model: {regression.get('reason')}")
         crown = gates.get("crown") or {}
         for name, row in (crown.get("benchmarks") or {}).items():
             improvement = row.get("improvement")
@@ -474,11 +478,23 @@ async def boss_reference_repo(previous: dict | None, config: Config) -> str | No
     return row["repo"] if row is not None else None
 
 
-async def _regression_scores(tournament_id: str, challenger_repo: str, start_repo: str, config: Config) -> gates.GateRun | None:
-    """One step of the final's regression checks: gates.run_round_gates on the final's gate_benchmarks, the challenger
-    against the final's start model, in park mode (a missing result is retried, then parked for an operator, never a
-    failed check). None while the gate evals run or while parked."""
-    return await gates.run_round_gates(tournament_id, SIDE_FINAL_ROUND_NUMBER, start_repo, challenger_repo, config, park=True)
+async def _heldout_uplifts(tournament_id: str, challenger_repo: str, start_repo: str, config: Config) -> dict[str, float] | None:
+    """The challenger's uplift over the final's start model on each held-out term (gates.run_round_gates with the start model
+    as the reference: challenger_mean - boss_mean per benchmark), for crown_mismatch. The finalist's vectors are already
+    stored by its term evals; the start model's are evaluated once and reused. Park mode (a missing result is retried, then
+    parked for an operator). None while the evals run or while parked."""
+    names = tuple(term.benchmark for term in round_terms.round_terms(SIDE_FINAL_ROUND_NUMBER))
+    run = await gates.run_round_gates(
+        tournament_id, SIDE_FINAL_ROUND_NUMBER, start_repo, challenger_repo, config, benchmarks=names, park=True
+    )
+    if run is None:
+        return None
+    if run.failed is not None:  # park mode gives none; a measurement without a result decides nothing
+        logger.error(f"Side final {tournament_id}: the held-out uplift has no result ({run.closed_reason()}): waiting")
+        return None
+    return {
+        name: float(run.per_benchmark[name]["challenger_mean"]) - float(run.per_benchmark[name]["boss_mean"]) for name in names
+    }
 
 
 async def _benchmark_scores(
@@ -532,35 +548,22 @@ async def _benchmark_scores(
     )
 
 
-def _regression_view(rule: dict) -> dict:
-    return {key: rule.get(key) for key in ("passed", "reason", "uplifts", "allowances", "dropped", "regressed")}
-
-
 async def _run_gates(
     tournament_id: str, challenger_repo: str, start_repo: str | None, boss_repo: str | None, config: Config
 ) -> tuple[bool, dict] | None:
-    """The challenger's checks, one step per call; None while a pass's gate evals still run.
+    """The challenger's checks, one step per call; None while a pass's evals still run.
 
-    start_repo set: first the regression checks against it (no_regression_rule); a failure is the result. boss_repo set:
-    then the crown against the boss reference (gates.crown_rule), which is the result. boss_repo None (no boss model: week 1,
-    or a champion without a final model): the challenger's crown benchmark vectors are evaluated and stored, and the result
-    is a pass whatever that run shows (a benchmark that fails closed there is only recorded). The view holds "regression",
-    "crown" and "stored" (each None when not run), never a model's own score."""
-    from ops.tools.benchmarks.gates import no_regression_rule
-
-    regression = None
-    if start_repo is not None and gates.round_benchmarks(SIDE_FINAL_ROUND_NUMBER):
-        run = await _regression_scores(tournament_id, challenger_repo, start_repo, config)
-        if run is None:
+    boss_repo set: the crown against the boss reference (gates.crown_rule) is the result; start_repo set (week 2+): first
+    the challenger's held-out uplift over the start model (_heldout_uplifts), which crown_mismatch reads. boss_repo None
+    (no boss model: week 1, or a champion without a final model): the challenger's crown benchmark vectors are evaluated and
+    stored, and the result is a pass whatever that run shows (a benchmark that fails closed there is only recorded). The
+    view holds "heldout_uplifts", "crown" and "stored" (each None when not run), never a model's own score. No regression
+    check runs: the held-out terms are part of the round score (round_terms)."""
+    uplifts = None
+    if start_repo is not None and boss_repo is not None:
+        uplifts = await _heldout_uplifts(tournament_id, challenger_repo, start_repo, config)
+        if uplifts is None:
             return None
-        if run.failed is not None:  # park mode gives none; a check without a result is never a failed check
-            logger.error(f"Side final {tournament_id}: the regression checks have no result ({run.closed_reason()}): waiting")
-            return None
-        check = no_regression_rule(run.per_benchmark, run.allowances, benchmarks=tuple(run.benchmarks))
-        regression = _regression_view(check.model_dump())
-        if not check.passed:
-            reason = f"regression check: {check.reason}"
-            return False, {"passed": False, "reason": reason, "regression": regression, "crown": None, "stored": None}
     run = await _benchmark_scores(tournament_id, challenger_repo, boss_repo, config)
     if run is None:
         return None
@@ -569,7 +572,7 @@ async def _run_gates(
         reason = run.closed_reason() or "every crown benchmark stored" + (f" ({', '.join(skipped)} skipped)" if skipped else "")
         stored = {"benchmarks": run.benchmarks, "reason": reason}
         reason = "no boss model: the challenger takes the title, its benchmark scores are stored as the boss's"
-        return True, {"passed": True, "reason": reason, "regression": regression, "crown": None, "stored": stored}
+        return True, {"passed": True, "reason": reason, "heldout_uplifts": uplifts, "crown": None, "stored": stored}
     verdict, results, missing = gates.crown_rule(run)
     if run.failed is not None or missing:  # park mode gives none; a crown benchmark without a result decides nothing
         logger.error(f"Side final {tournament_id}: crown benchmarks without a result ({run.closed_reason() or missing}): waiting")
@@ -577,8 +580,8 @@ async def _run_gates(
     crown = gates.crown_record(verdict, results, missing)
     passed = verdict.crowned and run.failed is None
     reason = f"crown: {run.closed_reason() or verdict.reason}"
-    view = {"passed": passed, "reason": reason, "regression": regression, "crown": crown, "stored": None}
-    hold = crown_mismatch(crown, regression) if passed else None
+    view = {"passed": passed, "reason": reason, "heldout_uplifts": uplifts, "crown": crown, "stored": None}
+    hold = crown_mismatch(crown, uplifts) if passed else None
     if hold is not None:  # not awarded until a person looks: stored as not passed, with the hold pending
         hold.update(status=CROWN_HOLD_PENDING, crown_reason=reason)
         return False, {**view, "passed": False, "reason": f"crown held for human review: {hold['reason']}", "crown_hold": hold}
@@ -632,7 +635,8 @@ async def run_final_step(
     finalists: round 2's advancers, best first (at most stages.FINAL_FIELD are played); each trains the code round from
     start_model_repo (None: the task's own model); the boss does not train. answers_urls: hotkey -> its cleaned code-stage
     answers file, set on the final task when it is created. The challenger is the finalist that trained with the best
-    mean on the final split, the runner-up the second (a finalist whose training failed ranks after one that trained)."""
+    round score (the final split's mean plus the score terms), the runner-up the second (a finalist whose training failed
+    ranks after one that trained)."""
     db = config.psql_db
     if await side_sql.get_side_final_verdict(tournament_id, db) is not None:
         return True
@@ -697,7 +701,13 @@ async def run_final_step(
         absent.update(failed)
         trained = [h for h in trained if h not in failed]
 
-    vectors = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    raw = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    repos = {h: _repo(await task_sql.get_expected_repo_name(UUID(task_id), h, db)) for h in trained}
+    if not await round_terms.run_terms_step(
+        tournament_id, SIDE_FINAL_ROUND_NUMBER, repos, {h: _mean(raw.get(h) or []) for h in trained}, config
+    ):
+        return False  # the finalists' held-out term evals run at once
+    vectors = shift_vectors(raw, await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db))
     ranked = sorted(trained, key=lambda h: (-_mean(vectors.get(h) or []), h))
     ranked += [h for h in placed if h not in trained]
     challenger, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
@@ -707,7 +717,7 @@ async def run_final_step(
         try:
             reference = await boss_reference_repo(previous, config)
             start_repo = None
-            if not week_one:  # week 1: the challenger takes the title, no regression check
+            if not week_one:  # week 1: the challenger takes the title, no crown, no uplift run
                 start_repo = start_model_repo or (await task_sql.get_task(UUID(task_id), db)).model_id
             outcome = await _run_gates(tournament_id, candidate["repo"], start_repo, reference, config)
         except Exception as error:  # a benchmark run that cannot finish is retried, never a verdict
@@ -734,7 +744,7 @@ class FinalOperatorError(RuntimeError):
 
 async def live_benchmark_runs(tournament_id: str, db) -> list[str]:
     """The final's benchmark runs that are live now, one line each: the tournament's Runpod shard evals still running
-    (side_eval_shards, any round: the final eval, the regression checks, the crown's Runpod slice) and every live Cascade
+    (side_eval_shards, any round: the final eval, the term evals, the crown's Runpod slice) and every live Cascade
     pod on Lium (crown benchmarks, TB2; lium.live_cascade_pods: one Cascade tournament rents at a time). Raises when Lium
     cannot be asked: that is never taken as "none"."""
     from validator.side_tournament import lium
@@ -797,10 +807,13 @@ async def release_stale_shard_rows(tournament_id: str, db, listing=None) -> list
 
 async def final_state(tournament_id: str, finalists: list[str], db) -> dict:
     """What the final holds now, for the operator: the verdict, the candidates (gates passed, a crown hold), the
-    evaluated finalists by mean and the live benchmark runs. Never a model's own score beyond the finalists' order."""
+    evaluated finalists by round score and the live benchmark runs. Never a model's own score beyond the finalists' order."""
     verdict = await side_sql.get_side_final_verdict(tournament_id, db)
     candidates = await side_sql.get_side_final_candidates(tournament_id, db)
-    vectors = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
+    vectors = shift_vectors(
+        await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db),
+        await round_terms.term_totals(tournament_id, SIDE_FINAL_ROUND_NUMBER, db),
+    )
     evaluated = sorted((h for h in finalists if vectors.get(h)), key=lambda h: (-_mean(vectors[h]), h))
     return {
         "verdict": None if verdict is None else verdict.get("verdict_text"),
@@ -844,7 +857,7 @@ async def _refuse_while_live(tournament_id: str, db) -> None:
 
 async def conclude_final_by_operator(tournament_id: str, finalists: list[str], config: Config) -> str:
     """Record the verdict from what the final holds now, for a final past its budget. The challenger is the evaluated
-    finalist with the best mean; it takes the crown only if its checks passed (week 2+: gates_passed True; a crown
+    finalist with the best round score; it takes the crown only if its checks passed (week 2+: gates_passed True; a crown
     never decided is not won, the boss holds); week 1 it wins. FinalOperatorError when no finalist was evaluated (use
     fail), a crown hold is still pending (decide it with crown_hold first) or a benchmark run is live (live_benchmark_runs).
     Returns the verdict text."""

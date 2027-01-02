@@ -11,6 +11,7 @@ import validator.db.sql.side_tournament as side_sql
 from validator.side_tournament import advance
 from validator.side_tournament import evals
 from validator.side_tournament import extensions
+from validator.side_tournament import round_terms
 
 
 TID = "tourn-x"
@@ -90,7 +91,9 @@ def _near_tie(n=500, field=R1_KEEP + 3):
 
 @pytest.fixture
 def store(monkeypatch):
-    s = SimpleNamespace(pool=_cascade_pool(), eval_sets={}, vectors={}, evaluated=[], ext_scores=None, stages=[])
+    s = SimpleNamespace(
+        pool=_cascade_pool(), eval_sets={}, vectors={}, evaluated=[], ext_scores=None, stages=[], terms={}
+    )  # terms: round -> {hotkey: term total}
 
     async def get_pool(tid, db, split=None, stage=None):
         s.stages.append(stage)
@@ -111,6 +114,15 @@ def store(monkeypatch):
         for h in hotkeys:
             s.vectors.setdefault(key, {})[h] = s.ext_scores(h, n_q)
 
+    async def benchmarks(tid, db, benchmark=None, round_number=None):
+        return [
+            dict(hotkey=h, round_number=n, benchmark=round_terms.SCORE_TERMS_BENCHMARK, details={"term_total": c})
+            for n, totals in s.terms.items()
+            if round_number in (None, n)
+            for h, c in totals.items()
+        ]
+
+    monkeypatch.setattr(side_sql, "get_side_benchmarks", benchmarks)
     monkeypatch.setattr(side_sql, "get_side_pool", get_pool)
     monkeypatch.setattr(side_sql, "get_side_eval_sets", get_sets)
     monkeypatch.setattr(side_sql, "replace_side_eval_sets", replace_sets)
@@ -264,3 +276,37 @@ async def test_an_if_extension_eval_shards_if_records_by_extra_id(monkeypatch):
     task_id = "00000000-0000-0000-0000-000000000001"
     await extensions._evaluate_extension(TID, 1, key, plan, task_id, ["h1"], config, load_records)
     assert calls == [key]
+
+
+# --- the score terms shift each model's vector by its term total ----------------------------------------------------------
+
+
+async def test_the_cut_ranks_by_test_score_plus_the_term_total_so_a_test_loser_can_advance(store):
+    """A model that loses on the test split but wins on its terms advances; the paired test runs on the shifted vectors."""
+    n = 200
+    store.vectors[1] = {f"top{i}": [0.9] * n for i in range(R1_KEEP - 1)}
+    store.vectors[1]["a"] = [0.6] * n  # the best test score of the last two...
+    store.vectors[1]["b"] = [0.5] * n  # ...and the one it loses to on test
+    store.terms[1] = {"b": 0.25 * 0.8, "a": 0.25 * 0.1}  # b: +0.20, a: +0.025; a 0.625 against b 0.70
+    cut = await extensions.round_cut(TID, 1, "task-1", SimpleNamespace(psql_db=object()), load_records=None)
+    assert cut is not None and cut.decided
+    assert "b" in cut.advanced and "a" not in cut.advanced
+    means = {m.hotkey: m.mean for m in cut.miners}
+    assert means["b"] == pytest.approx(0.70) and means["a"] == pytest.approx(0.625)
+
+
+async def test_the_shifted_vectors_keep_the_paired_differences_on_the_test_split(store):
+    """Adding a constant per model leaves the per-question differences between two equal-term models untouched, and moves
+    them by the terms' difference otherwise: an undecided gap of 1 answer is decided by a term gap."""
+    store.vectors[1] = _near_tie()
+    store.ext_scores = lambda h, n: [0.0 if h == "next" or h.startswith("low") else 1.0] * n
+    store.terms[1] = {"cut": 0.10}  # the last kept model now leads the first dropped one by 10 points on every question
+    cut = await extensions.round_cut(TID, 1, "task-1", SimpleNamespace(psql_db=object()), load_records=None)
+    assert cut is not None and cut.status == "decided" and "cut" in cut.advanced
+
+
+async def test_combined_round_vectors_carry_the_term_total_in_every_entry(store):
+    store.vectors[1] = {"a": [0.5, 1.0], "b": [0.0, 0.5]}
+    store.terms[1] = {"a": 0.1}
+    combined = await extensions.combined_round_vectors(TID, 1, object())
+    assert combined == {"a": pytest.approx([0.6, 1.1]), "b": [0.0, 0.5]}  # no row: a total of 0; nothing clips to [0, 1]

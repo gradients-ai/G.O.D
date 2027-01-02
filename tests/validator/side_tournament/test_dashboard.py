@@ -38,8 +38,9 @@ def _result(n, stage, advanced=None, winner=None, published=True, **extra):
     }
 
 
-def _patch(monkeypatch, *, submissions, results, scores, counts, candidates, verdict, payouts, previous):
+def _patch(monkeypatch, *, submissions, results, scores, counts, candidates, verdict, payouts, previous, terms=()):
     sql = dashboard.side_sql
+    monkeypatch.setattr(sql, "get_side_benchmarks", AsyncMock(return_value=list(terms)))  # the score_terms rows
     monkeypatch.setattr(sql, "get_side_submissions", AsyncMock(return_value=submissions))
     monkeypatch.setattr(sql, "get_side_round_results", AsyncMock(return_value=results))
     monkeypatch.setattr(sql, "get_side_final_candidates", AsyncMock(return_value=candidates))
@@ -63,7 +64,7 @@ def _sub(hotkey, rejected=False):
 CROWN = {
     "passed": True,
     "reason": "crown: crowned",
-    "regression": {"passed": True, "reason": "ok", "uplifts": {"heldout:if": 0.01}},
+    "heldout_uplifts": {"heldout:if": 0.01},
     "crown": {
         "crowned": True,
         "benchmarks": {
@@ -279,3 +280,29 @@ async def test_week_one_has_no_boss_and_no_crown(monkeypatch):
 def test_the_details_response_carries_the_cascade_block():
     fields = TournamentDetailsResponse.model_fields
     assert "cascade" in fields and fields["cascade"].default is None
+
+
+@pytest.mark.asyncio
+async def test_a_round_score_is_the_test_mean_plus_the_score_terms(monkeypatch):
+    rows = [
+        {"hotkey": "a", "round_number": 1, "benchmark": "score_terms", "details": {"term_total": 0.02}},
+        {"hotkey": "b", "round_number": 1, "benchmark": "score_terms", "details": {"term_total": 0.20}},
+    ]
+    _patch(
+        monkeypatch,
+        submissions=[_sub("a"), _sub("b")],
+        results=[_result(1, "if", advanced=["a", "b"], winner="b")],
+        scores=[
+            {"round_number": 1, "hotkey": "a", "total": 300.0, "n": 500},  # 0.60 on the test split
+            {"round_number": 1, "hotkey": "b", "total": 250.0, "n": 500},  # 0.50
+        ],
+        counts={1: 500},
+        candidates=[],
+        verdict=None,
+        payouts=[],
+        previous=None,
+        terms=rows,
+    )
+    r1 = (await dashboard.cascade_details(TOURNAMENT, None)).stages[0]
+    assert [(e.hotkey, e.rank) for e in r1.entrants] == [("b", 1), ("a", 2)]  # the terms reorder the test ranking
+    assert r1.entrants[0].score == pytest.approx(0.70) and r1.entrants[1].score == pytest.approx(0.62)

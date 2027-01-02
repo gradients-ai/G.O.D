@@ -1,7 +1,8 @@
 """The Cascade block of the tournament details endpoint: each round's entrants, scores and outcome, the final's crown and the
 prize, read from the side tournament tables. The page that shows it computes nothing, so every number it needs is here.
 
-Served: hotkeys, mean round scores and ranks, advancement, entry rejection (a flag, never its reason), round outcomes, the
+Served: hotkeys, round scores (the test mean plus the score terms) and ranks, advancement, entry rejection (a flag, never
+its reason), round outcomes, the
 crown's per-benchmark outcome and lead over the boss, the verdict and the paid places. Never served: answers urls or object
 keys, pool ids, per-question or per-item scores, copy check, code review, gate detail or the candidates tried.
 
@@ -213,6 +214,12 @@ async def cascade_details(tournament: TournamentData, psql_db: PSQLDB) -> Cascad
     for row in score_rows:
         if row["n"]:
             scores.setdefault(int(row["round_number"]), {})[row["hotkey"]] = float(row["total"]) / int(row["n"])
+    from validator.side_tournament import round_terms  # imports the gates
+
+    for round_number, by_hotkey in scores.items():  # a round's score is its test mean plus the model's term total
+        totals = await round_terms.term_totals(tid, round_number, psql_db)
+        for hotkey in by_hotkey:
+            by_hotkey[hotkey] += totals.get(hotkey, 0.0)
     rejected = {s["hotkey"] for s in submissions if s.get("rejected_at") is not None or s.get("rejected_reason")}
 
     out_stages: list[CascadeStage] = []

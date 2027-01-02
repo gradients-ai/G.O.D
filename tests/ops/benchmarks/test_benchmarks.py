@@ -304,50 +304,6 @@ def test_aa_noise_reports_spread():
 # ---- the per-round gate rule (DP4)
 
 
-@pytest.mark.parametrize(
-    "uplifts, passed, reason, regressed",
-    [
-        (dict(lcb=0.05, maths=0.0, mmlu_pro=0.01), True, "passed", []),  # no drop
-        (dict(lcb=-0.02, maths=0.0, mmlu_pro=-0.01), True, "passed", []),  # drops inside (and at) the allowance
-        (dict(lcb=-0.03, maths=0.2, mmlu_pro=0.2), False, "lcb regress beyond the allowance", ["lcb"]),  # no averaging
-        (dict(lcb=-0.03, maths=-0.05, mmlu_pro=0.0), False, "lcb, maths regress beyond the allowance", ["lcb", "maths"]),
-    ],
-)
-def test_no_regression_rule_table(uplifts, passed, reason, regressed):
-    from ops.tools.benchmarks.gates import no_regression_rule
-
-    out = no_regression_rule(_scores(**uplifts), {"lcb": 0.02, "maths": 0.04, "mmlu_pro": 0.02})
-    assert (out.passed, out.reason, out.regressed) == (passed, reason, regressed)
-    assert out.dropped == sorted(name for name, uplift in uplifts.items() if uplift < 0)
-
-
-def test_no_regression_rule_fails_closed_on_missing_errored_or_unallowed_benchmarks():
-    from ops.tools.benchmarks.gates import no_regression_rule
-
-    allow = {"lcb": 0.02, "mmlu_pro": 0.02}
-    assert no_regression_rule(_scores(lcb=0.1), allow).reason == "mmlu_pro has no result"
-    errored = {**_scores(lcb=0.1), "mmlu_pro": {"error": "RuntimeError: no pool", "challenger_mean": 0.9, "boss_mean": 0.1}}
-    assert no_regression_rule(errored, allow).reason == "mmlu_pro has no result"
-    half = {**_scores(lcb=0.1), "mmlu_pro": {"challenger_mean": 0.5, "boss_mean": None}}
-    assert not no_regression_rule(half, allow).passed
-    assert (
-        no_regression_rule(_scores(lcb=0.1, mmlu_pro=0.1), {"lcb": 0.02, "mmlu_pro": None}).reason == "mmlu_pro has no allowance"
-    )
-    assert no_regression_rule(_scores(lcb=0.1), allow, benchmarks=("lcb", "tb2")).reason == "tb2 has no result"
-    assert no_regression_rule({}, {}).reason == "no benchmark"
-    assert no_regression_rule(_scores(lcb=0.1), allow, benchmarks=("lcb",)).passed  # only the listed benchmarks
-
-
-def test_noise_allowance_is_the_binomial_bound_rounded_up():
-    from ops.tools.benchmarks.gates import noise_allowance
-
-    assert noise_allowance(500, 4) == pytest.approx(0.02)  # 1.6 points -> 2
-    assert noise_allowance(30, 4) == pytest.approx(0.065)  # 6.45 points -> 6.5
-    assert noise_allowance(500, 4, sds=2.0) == pytest.approx(0.035)
-    with pytest.raises(ValueError):
-        noise_allowance(0, 4)
-
-
 # ---- MMLU-Pro
 
 

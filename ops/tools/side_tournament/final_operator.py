@@ -12,9 +12,9 @@ Usage:
     python -m ops.tools.side_tournament.final_operator shards   <tournament_id>
     python -m ops.tools.side_tournament.final_operator release-shards <tournament_id>
 
-show: the final's state (verdict, finalists, the evaluated ones best first, each candidate's gates and crown hold, and
-its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows with failures or parked, and the crown
-runner's and TB2 verification's status rows).
+show: the final's state (verdict, finalists, the evaluated ones best first by round score, each candidate's crown view
+and hold, and its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows with failures or parked,
+and the crown runner's and TB2 verification's status rows).
 retry: start the parked benchmarks again (final.retry_final_benchmarks): every failure count and backoff reset, held or
 parked crown runs restarted; --tb2 also drops the final's TB2 runs and verifications so TB2 runs again on new rentals
 (after a held TB2 verification, too few scored tasks or different tooling). A finalist dropped because its own model

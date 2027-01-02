@@ -315,5 +315,6 @@ async def get_round_vectors(tournament_id: str, round_number: int, psql_db: PSQL
 
 
 async def public_round_scores(tournament_id: str, round_number: int, psql_db: PSQLDB) -> list[PublicMinerScore]:
-    """The public view of a round: mean and n per miner only."""
+    """The public view of a round: mean and n per miner only, on the round's own test split (the score terms and the
+    combined score are stored apart, round_terms)."""
     return public_aggregates(await get_round_vectors(tournament_id, round_number, psql_db))

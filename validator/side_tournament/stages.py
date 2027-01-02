@@ -15,11 +15,14 @@ boss trains in no round; the code round's winner meets its stored benchmark scor
 submits once, before round 1: one repo (script) and one answers file per stage. Each stage has its own hidden pool,
 drawn after the deadline with its own seed (pool.derive_seed(secret, tournament_id, stage)) from that stage's question
 set; a stage's pool holds the split its round tests on (r1, r2 or final), a spare split for the top-ups of an undecided
-cut and, for the IF and maths stages, the held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01:
-"not on the actual benchmark, but from the test set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and
-gate_final (the final's), the maths pool gate_final (drawn, no gate reads it since the final's maths check is on the public
-maths benchmark).
-A gate split is never a round's test set or a top-up, and like every pool question it is not in the train file.
+cut and, for the IF and maths stages, the held-out splits later rounds add to their score (WanderingWeights, 2027-01-01:
+"not on the actual benchmark, but from the test set", "also not in R1"): the IF pool holds gate_r2 (round 2's held-out IF
+term) and gate_final (the final's), the maths pool gate_final (the final's held-out maths term). A held-out split is never a
+round's test set or a top-up, and like every pool question it is not in the train file.
+
+A round's score is its stage's test score plus fixed weights times held-out accuracies (StageSpec.score_terms, the weights
+and the rule in score_terms.py): round 1 MMLU-Pro, round 2 held-out IF, the final held-out IF and held-out maths. No stage
+keeps a pass/fail regression check.
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
@@ -36,10 +39,15 @@ from dataclasses import dataclass
 from dataclasses import field
 from enum import Enum
 
+from validator.side_tournament.score_terms import FINAL_TERMS
+from validator.side_tournament.score_terms import R1_TERMS
+from validator.side_tournament.score_terms import R2_TERMS
+from validator.side_tournament.score_terms import ScoreTerm
+
 
 SIDE_FINAL_ROUND_NUMBER = 4  # the final's round number (evals re-exports it)
 SPARE_SPLIT = "spare"
-# The held-out gate splits: round 2's gate (on the IF pool) and the final's (on the IF and maths pools). gates.py reads them.
+# The held-out splits: round 2's (on the IF pool) and the final's (on the IF and maths pools). gates.py reads them.
 GATE_SPLIT_R2 = "gate_r2"
 GATE_SPLIT_FINAL = "gate_final"
 GATE_SPLITS = (GATE_SPLIT_R2, GATE_SPLIT_FINAL)
@@ -119,10 +127,10 @@ class StageSpec:
     dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (the code round's winner, then the crown)
-    # Regression gates against the round's start model (gates.no_regression_rule), WanderingWeights, 2027-01-01: R1
-    # MMLU-Pro; R2 the held-out IF slice; the final the held-out IF slice and maths (the crown's
-    # maths pool: AIME 2026, HMMT Feb 2026, HMMT Nov 2025). Never the stage's own skill.
-    gate_benchmarks: tuple[str, ...] = field(default=())
+    # The round's additive score terms (score_terms.py, WanderingWeights, 2027-01-02): R1 MMLU-Pro; R2 the held-out IF
+    # split; the final the held-out IF split and the held-out maths split (the maths pool's gate_final, graded by the maths
+    # stage's reward function; never the public maths benchmark, a crown benchmark only). Never the stage's own skill.
+    score_terms: tuple[ScoreTerm, ...] = field(default=())
     # The final only: the crown benchmarks the finalist then runs against the boss's stored scores (gates.crown_rule; the
     # boss's vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks
     # adds tb2 when enabled (the 7th, IFBench, is decided and listed here).
@@ -168,7 +176,7 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
         keep_after=R2_FIELD,
-        gate_benchmarks=("mmlu_pro",),  # WanderingWeights, 2027-01-01: R1 checks MMLU-Pro does not regress
+        score_terms=R1_TERMS,  # WanderingWeights, 2027-01-02: R1 adds MMLU-Pro accuracy
         # The IF set built by build_if_dataset.py (58,091 questions), in side/datasets/if/2027-01-01/.
         dataset_version="2027-01-01",
         dataset_manifest_sha256="a921de6032b001f6223ed5dfdc44d40f1ab722087fa385453c069177f7e53b87",
@@ -185,8 +193,8 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
         keep_after=FINAL_FIELD,
-        # WanderingWeights, 2027-01-01: R2 is gated on the R1 (IF) skill only, on the IF pool's held-out gate_r2 slice
-        gate_benchmarks=("heldout:if",),
+        # WanderingWeights, 2027-01-02: R2 adds the R1 (IF) skill only, on the IF pool's held-out gate_r2 split
+        score_terms=R2_TERMS,
         # A frozen copy of the content service's Affine GRPO build 8 (train 8,627 rows with rollouts and SFT traces, test
         # 5,920 eligible questions), in side/datasets/maths/2027-01-01/ (WanderingWeights, 2027-01-01: "we can't rely on
         # affine keeping that data public"). The task keeps the build's rollouts and SFT columns and Affine's system prompt.
@@ -209,12 +217,10 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
-        # WanderingWeights, 2027-01-01: regression checks on the held-out IF slice (gate_final) and maths (the crown's
-        # maths pool) against the round's start model, then the crown against the boss's stored scores: IFEval, maths,
-        # BeyondAIME, LCB,
-        # MMLU-Pro, IFBench (the 7th, decided 2027-01-02) (+ TB2 when enabled). The maths pool's gate_final split is
-        # still drawn (kept out of the train file) but no gate reads it.
-        gate_benchmarks=("heldout:if", "maths"),
+        # WanderingWeights, 2027-01-02: the held-out IF (IF pool gate_final) and held-out maths (maths pool gate_final)
+        # terms; then the crown against the boss's stored scores: IFEval, maths, BeyondAIME, LCB, MMLU-Pro, IFBench (the
+        # 7th, decided 2027-01-02) (+ TB2 when enabled).
+        score_terms=FINAL_TERMS,
         boss_benchmarks=("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench"),
         # The code set built by build_code_dataset.py --verify --cross-exec (9,369 questions), in side/datasets/code/2027-01-01/.
         dataset_version="2027-01-01",
@@ -258,8 +264,8 @@ def round_split_name(round_number: int) -> str:
 
 
 def gate_split_name(round_number: int) -> str:
-    """The held-out gate split a round is gated on (in the earlier stages' pools): round 2 gate_r2, the final gate_final.
-    Raises UnknownStageError for a round with no held-out gate split (round 1: it gates on MMLU-Pro only)."""
+    """The held-out split a round's term reads (in the earlier stages' pools): round 2 gate_r2, the final gate_final.
+    Raises UnknownStageError for a round with no held-out split (round 1: its term is MMLU-Pro only)."""
     if round_number == 2:
         return GATE_SPLIT_R2
     if round_number == SIDE_FINAL_ROUND_NUMBER:
@@ -299,8 +305,8 @@ def parse_split_sizes(text: str) -> dict[str, int]:
 
 def stage_split_sizes(stage: Stage | str) -> dict[str, int]:
     """The stage pool's split sizes in draw order (the round's split, spare, the stage's gate splits); env
-    SIDE_POOL_SPLITS_<STAGE> overrides the defaults. A spare the override leaves out is 0; a gate split it leaves out keeps
-    its default (a gate split of 0 fails its gate closed). Raises ValueError when the override gives the round's split no
+    SIDE_POOL_SPLITS_<STAGE> overrides the defaults. A spare the override leaves out is 0; a held-out split it leaves out keeps
+    its default (a split of 0 gives its term 0). Raises ValueError when the override gives the round's split no
     question or names a split the stage's pool does not have."""
     item = spec(stage)
     override = os.getenv(_env_name(POOL_SPLITS_ENV, item.stage), "").strip()

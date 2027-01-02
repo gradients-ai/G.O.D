@@ -13,9 +13,9 @@ import pytest
 from ops.tools.benchmarks import constants as bcst
 from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
-from validator.side_tournament import driver
 from validator.side_tournament import evals
 from validator.side_tournament import gates
+from validator.side_tournament import round_terms
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.tasks.rewards.code_tests import code_tests_reward_function
@@ -25,9 +25,9 @@ from validator.tasks.rewards.math_answer import math_answer_reward_function
 from validator.tournament import constants as t_cst
 
 
-# The gate machinery tests gate R1, R2 and the final on public benchmarks only (the prod lists, WanderingWeights,
-# 2027-01-01: R1 mmlu_pro, R2 heldout:if, the final heldout:if and maths, then the crown against the boss on ifeval, maths,
-# beyond_aime, lcb, mmlu_pro, tb2 and ifbench; tests marked prod_gates). TB2 is off unless a test turns it on (it needs
+# The gate machinery tests run R1, R2 and the final on public benchmarks only (the prod terms, WanderingWeights,
+# 2027-01-02: R1 mmlu_pro, R2 heldout:if, the final heldout:if and heldout:maths, then the crown against the boss on ifeval,
+# maths, beyond_aime, lcb, mmlu_pro, tb2 and ifbench; tests marked prod_gates). TB2 is off unless a test turns it on (it needs
 # its box runner, a fake here).
 MACHINERY_BOSS_GATES = ("ifeval", "maths", "mmlu_pro")
 MACHINERY_GATES = {
@@ -37,19 +37,21 @@ MACHINERY_GATES = {
 }
 
 
+def machinery(round_number: int) -> tuple[str, ...]:
+    """The public benchmarks the machinery tests run as a round's terms (the prod terms are held-out sets or MMLU-Pro)."""
+    return MACHINERY_GATES[stages.stage_of_round(round_number)]
+
+
 @pytest.fixture(autouse=True)
 def _machinery_gates(request, monkeypatch):
     if request.node.get_closest_marker("prod_gates"):
         return
     patched = dict(stages.STAGES)
-    for stage, names in MACHINERY_GATES.items():
-        patched[stage] = dataclasses.replace(patched[stage], gate_benchmarks=names)
     patched[stages.Stage.CODE] = dataclasses.replace(patched[stages.Stage.CODE], boss_benchmarks=MACHINERY_BOSS_GATES)
     monkeypatch.setattr(stages, "STAGES", patched)
 
 
 BENCHMARK_OF_INDEX = {index: name for name, index in gates.GATE_BENCHMARK_INDEX.items()}
-BENCHMARK_OF_INDEX.update({index + gates.REGRESSION_KEY_OFFSET: name for index, name in list(BENCHMARK_OF_INDEX.items())})
 PROD_TB2_ENABLED = bcst.GATE_TB2_ENABLED  # before any fixture patches them
 TID = "tourn-gates"
 BASE, X, Y = "org/base", "org/x", "org/y"
@@ -185,6 +187,7 @@ def store(monkeypatch):
 
 
 async def _until_done(store, round_number, start, candidate, calls=6, tid=TID, benchmarks=None):
+    benchmarks = machinery(round_number) if benchmarks is None else benchmarks
     for _ in range(calls):
         run = await gates.run_round_gates(tid, round_number, start, candidate, store.config, benchmarks=benchmarks)
         if run is not None:
@@ -207,15 +210,15 @@ async def _boss_done(store, boss, candidate, tid=TID):
 
 
 @pytest.mark.prod_gates
-def test_round_benchmarks_are_the_agreed_lists(monkeypatch):
-    # WanderingWeights, 2027-01-01: regression checks against the start model: R1 MMLU-Pro; R2 the held-out IF slice; the
-    # final the held-out IF slice and maths (AIME). Then the crown: the finalist against the boss's stored scores on the
-    # seven of the main tournaments' crown rule: IFEval, AIME, BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench.
+def test_round_terms_and_crown_benchmarks_are_the_agreed_lists(monkeypatch):
+    # WanderingWeights, 2027-01-02: R1 adds MMLU-Pro; R2 the held-out IF split; the final the held-out IF and held-out maths
+    # splits. Then the crown: the finalist against the boss's stored scores on the seven of the main tournaments' crown
+    # rule: IFEval, AIME, BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench.
     assert PROD_TB2_ENABLED is True
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", PROD_TB2_ENABLED)
-    assert gates.round_benchmarks(1) == ("mmlu_pro",)
-    assert gates.round_benchmarks(2) == ("heldout:if",)
-    assert gates.round_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("heldout:if", "maths")
+    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mmlu_pro"]
+    assert [t.benchmark for t in round_terms.round_terms(2)] == ["heldout:if"]
+    assert [t.benchmark for t in round_terms.round_terms(stages.SIDE_FINAL_ROUND_NUMBER)] == ["heldout:if", "heldout:maths"]
     names = gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER)
     assert names == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench", "tb2")
     assert len(names) == t_cst.CROWN_TASKS
@@ -230,32 +233,18 @@ def test_the_crown_takes_tb2_only_when_enabled(monkeypatch):
 
 
 @pytest.mark.prod_gates
-def test_prod_gates_fit_the_key_space_and_have_an_allowance():
-    names = {name for n in stages.CASCADE_ROUND_NUMBERS for name in gates.round_benchmarks(n) + gates.boss_benchmarks(n)}
-    names |= {"tb2"}
-    assert names <= set(gates.GATE_BENCHMARK_INDEX) and names <= set(bcst.GATE_ALLOWANCES)
+def test_prod_terms_fit_the_key_space():
+    names = {t.benchmark for n in stages.CASCADE_ROUND_NUMBERS for t in round_terms.round_terms(n)}
+    names |= {name for n in stages.CASCADE_ROUND_NUMBERS for name in gates.boss_benchmarks(n)} | {"tb2"}
+    assert names <= set(gates.GATE_BENCHMARK_INDEX)
     assert len(set(gates.GATE_BENCHMARK_INDEX.values())) == len(gates.GATE_BENCHMARK_INDEX)
     assert max(gates.GATE_BENCHMARK_INDEX.values()) < stages.MAX_GATE_BENCHMARKS
-    assert bcst.GATE_ALLOWANCES["heldout:if"] is None and bcst.GATE_ALLOWANCES["heldout:maths"] is None  # placeholder
-
-
-async def test_an_ungated_round_passes_without_any_eval(monkeypatch):
-    patched = dict(stages.STAGES)
-    patched[stages.Stage.IF] = dataclasses.replace(patched[stages.Stage.IF], gate_benchmarks=())
-    monkeypatch.setattr(stages, "STAGES", patched)
-
-    async def no_run(*args, **kwargs):
-        raise AssertionError("an ungated round must not launch gate evals")
-
-    monkeypatch.setattr(gates, "run_round_gates", no_run)
-    outcome = await gates.driver_round_gates(TID, 1, BASE, "hk", X, SimpleNamespace())
-    assert outcome.passed is True and outcome.ran is False
 
 
 def test_tb2_joins_the_final_boss_benchmarks_only_when_enabled(monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
     assert gates.boss_benchmarks(stages.SIDE_FINAL_ROUND_NUMBER) == ("ifeval", "maths", "mmlu_pro", "tb2")
-    assert "tb2" not in gates.round_benchmarks(1) + gates.round_benchmarks(2) + gates.round_benchmarks(FINAL)
+    assert "tb2" not in {t.benchmark for n in stages.CASCADE_ROUND_NUMBERS for t in round_terms.round_terms(n)}
     assert "tb2" not in gates.boss_benchmarks(1) + gates.boss_benchmarks(2)
 
 
@@ -298,24 +287,16 @@ def test_build_gate_set_refuses_tb2_empty_pools_and_repeated_ids():
         gates.build_gate_set("maths", 1, {"maths": lambda: twice})
 
 
-def test_gate_allowance_uses_the_figure_else_the_binomial_placeholder(monkeypatch):
-    assert gates.gate_allowance("tb2", 30) == bcst.BENCHMARK_ALLOWANCES["tb2"]
-    assert gates.gate_allowance("mmlu_pro", 500) == pytest.approx(0.02)  # k = 4 samples per item
-    assert gates.gate_allowance("unknown", 500) is None
-    monkeypatch.setitem(bcst.GATE_ALLOWANCES, "lcb", 0.03)
-    assert gates.gate_allowance("lcb", 100) == 0.03
-
-
 # ---- run_round_gates
 
 
 async def test_both_models_are_scored_on_the_same_items_one_step_per_call(store):
     store.rates[(X, "lcb")] = 0.8
-    assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None  # step: plan and evaluate
+    assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None  # step: plan and evaluate
     keys = {stages.gate_eval_key(1, gates.GATE_BENCHMARK_INDEX[name]) for name in ("maths", "lcb", "mmlu_pro")}
     assert {key for _, key in store.sets} == keys
     assert len(store.eval_calls) == 6  # three sets x two models, all in the one step
-    run = await gates.run_round_gates(TID, 1, BASE, X, store.config)
+    run = await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))
     assert run is not None and run.benchmarks == ["maths", "lcb", "mmlu_pro"] and len(store.eval_calls) == 6
     for name in run.benchmarks:
         key = stages.gate_eval_key(1, gates.GATE_BENCHMARK_INDEX[name])
@@ -325,8 +306,7 @@ async def test_both_models_are_scored_on_the_same_items_one_step_per_call(store)
         assert len({seed for _, _, bench, seed in store.eval_calls if bench == name}) == 1  # and the same sampling seed
     lcb = run.per_benchmark["lcb"]
     assert (lcb["challenger_mean"], lcb["boss_mean"], lcb["n_items"]) == (0.8, 0.5, SIZE)
-    assert run.allowances["lcb"] == pytest.approx(0.115)  # binomial placeholder for 10 items at k = 4
-    again = await gates.run_round_gates(TID, 1, BASE, X, store.config)  # idempotent: nothing runs again
+    again = await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))  # idempotent: nothing runs again
     assert again == run and len(store.eval_calls) == 6
 
 
@@ -341,14 +321,14 @@ async def test_gate_evals_take_the_tokenizer_and_chat_template_of_the_pinned_bas
 
 async def test_restart_mid_gate_resumes_with_the_missing_eval_only(store, monkeypatch):
     store.fail[X] = 3  # X's three evals fail in the first step; the start model's land
-    assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
+    assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
     monkeypatch.setattr(gates, "_SET_CACHE", {})  # a validator restart: nothing in memory
     before = len(store.eval_calls)
-    assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
+    assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
     resumed = store.eval_calls[before:]
     assert sorted(bench for _, label, bench, _ in resumed) == ["lcb", "maths", "mmlu_pro"]
     assert {label for _, label, _, _ in resumed} == {gates.model_label(X, "rev-x1")}
-    run = await gates.run_round_gates(TID, 1, BASE, X, store.config)
+    run = await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))
     assert run is not None and all("error" not in row for row in run.per_benchmark.values())
 
 
@@ -358,32 +338,26 @@ async def test_a_benchmark_that_cannot_be_built_fails_closed(store, monkeypatch)
 
     monkeypatch.setitem(gates.GATE_LOADERS, "lcb", broken)
     for _ in range(bcst.GATE_EVAL_ATTEMPTS - 1):  # an outage is retried first, never a verdict at once
-        assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
-    run = await gates.run_round_gates(TID, 1, BASE, X, store.config)
+        assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
+    run = await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))
     assert run is not None and "no network" in run.per_benchmark["lcb"]["error"]
     assert run.per_benchmark["mmlu_pro"]["error"].startswith("not run")
-    outcome = await gates.driver_round_gates(TID, 1, BASE, "h1", X, store.config)
-    assert outcome.ran and outcome.passed is False and outcome.gates["reason"].startswith("lcb failed closed")
+    assert run.failed == "lcb" and run.closed_reason().startswith("lcb failed closed")
 
 
 async def test_tb2_enabled_without_a_runner_fails_the_final_closed(store, monkeypatch):
     monkeypatch.setattr(bcst, "GATE_TB2_ENABLED", True)
     run = await _boss_done(store, BASE, X)
     assert "no TB2 runner" in run.per_benchmark["tb2"]["error"]
-    from ops.tools.benchmarks.gates import uplift_rule
-
-    allowances = {name: value for name, value in run.allowances.items() if value is not None}
-    assert not uplift_rule(run.per_benchmark, tuple(run.benchmarks), allowances).passed
+    assert run.failed == "tb2"
 
 
 async def test_an_eval_that_keeps_failing_fails_closed(store):
     store.fail[X] = 100
     for _ in range(bcst.GATE_EVAL_ATTEMPTS):
-        assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
-    run = await gates.run_round_gates(TID, 1, BASE, X, store.config)
-    assert run is not None and "failed 3 times" in run.per_benchmark["maths"]["error"]
-    outcome = await gates.driver_round_gates(TID, 1, BASE, "h1", X, store.config)
-    assert outcome.passed is False
+        assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
+    run = await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))
+    assert run is not None and "failed 3 times" in run.per_benchmark["maths"]["error"] and run.failed == "maths"
 
 
 async def test_a_hub_error_is_retried_not_a_verdict(store, monkeypatch):
@@ -391,16 +365,16 @@ async def test_a_hub_error_is_retried_not_a_verdict(store, monkeypatch):
         raise OSError("hub down")
 
     monkeypatch.setattr(sharded_eval, "hub_revision", down)
-    assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
+    assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
     assert store.eval_calls == []
 
 
 async def test_different_eval_set_fingerprints_fail_closed(store):
-    assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
+    assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
     store.fingerprint = "other"
     store.revisions[X] = "rev-x2"  # X re-evaluated on a changed eval set
-    assert await gates.run_round_gates(TID, 1, BASE, X, store.config) is None
-    run = await gates.run_round_gates(TID, 1, BASE, X, store.config)
+    assert await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1)) is None
+    run = await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))
     assert "fingerprints" in run.per_benchmark["maths"]["error"]
 
 
@@ -443,27 +417,21 @@ async def test_no_reuse_for_another_set_hash(store, monkeypatch):
     assert run.per_benchmark["lcb"]["n_items"] == SIZE - 2
 
 
-# ---- the driver hook
+# ---- the score terms' challenger-only run
 
 
-def test_the_driver_hook_is_this_module():
-    assert driver.ROUND_GATES is gates.driver_round_gates
+async def test_a_challenger_only_run_gives_the_challengers_mean_and_compares_nothing(store):
+    store.rates[(X, "lcb")] = 0.8
+    assert await gates.run_round_gates(TID, 1, None, X, store.config, benchmarks=("lcb",)) is None
+    run = await gates.run_round_gates(TID, 1, None, X, store.config, benchmarks=("lcb",))
+    assert run is not None and run.failed is None and run.vectors == {}
+    assert run.per_benchmark["lcb"]["challenger_mean"] == 0.8 and "boss_mean" not in run.per_benchmark["lcb"]
+    assert gates.model_label(BASE, "rev-base") not in {call[1] for call in store.eval_calls}  # no reference is evaluated
 
 
-async def test_driver_hook_applies_no_regression_and_stores_no_mean(store):
-    store.rates[(X, "lcb")] = 0.2  # falls 30 points: beyond the 11.5-point placeholder allowance of 10 items
-    store.rates[(X, "maths")] = 1.0  # a big gain elsewhere does not buy it back
-    assert await gates.driver_round_gates(TID, 1, BASE, "h1", X, store.config) is None
-    outcome = await gates.driver_round_gates(TID, 1, BASE, "h1", X, store.config)
-    assert isinstance(outcome, driver.GateOutcome) and outcome.ran and outcome.passed is False
-    assert outcome.gates["rule"] == "no_regression" and outcome.gates["regressed"] == ["lcb"]
-    assert all("challenger_mean" not in row and "boss_mean" not in row for row in outcome.gates["per_benchmark"].values())
-    json.dumps(outcome.gates)  # stored as JSONB
-
-    store.rates[(Y, "lcb")] = 0.4  # a 10-point drop: inside the allowance
-    assert await gates.driver_round_gates(TID, 1, BASE, "h2", Y, store.config) is None  # the start model is reused
-    outcome = await gates.driver_round_gates(TID, 1, BASE, "h2", Y, store.config)
-    assert outcome.passed is True and outcome.gates["dropped"] == ["lcb"]
+async def test_a_run_without_benchmarks_has_no_result():
+    run = await gates.run_round_gates(TID, 1, None, X, SimpleNamespace(psql_db=None))
+    assert run.per_benchmark["-"]["error"] == "no benchmark given"
 
 
 # ---- tb2 on the TB2 box runner (build plan C8)
@@ -559,7 +527,7 @@ async def test_tb2_runs_both_models_on_the_same_seeded_tasks_and_stores_each_run
         10,
         [],
     )
-    assert row["set_hash"] == set_hash and run.allowances["tb2"] == bcst.GATE_ALLOWANCES["tb2"]
+    assert row["set_hash"] == set_hash
     stored = [r for r in store.benchmarks if r["benchmark"] == "tb2"]
     assert len(stored) == 2 * bcst.TB2_RUNS_PER_TASK and {r["round_number"] for r in stored} == {FINAL}
     assert {r["hotkey"] for r in stored} == {gates.model_label(X, "rev-x1"), gates.model_label(BASE, "rev-base")}
@@ -749,80 +717,60 @@ async def test_a_held_out_gate_set_refuses_its_own_or_a_later_stage_and_a_missin
 
 
 @pytest.mark.prod_gates
-async def test_round_2_gates_on_the_held_out_if_slice_end_to_end(held, monkeypatch):
-    held.rates[(Y, "heldout:if")] = 0.25  # the R2 candidate loses a quarter of the held-out IF slice
-    assert await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config) is None  # plan and evaluate both models
+async def test_round_2_term_is_the_held_out_if_split_of_the_player_alone(held, monkeypatch):
+    held.rates[(Y, "heldout:if")] = 0.25
+    terms = ("heldout:if",)
+    assert await gates.run_round_gates(TID, 2, None, Y, held.config, benchmarks=terms) is None  # plan and evaluate
     key = stages.gate_eval_key(2, gates.GATE_BENCHMARK_INDEX["heldout:if"])
     assert {k for _, k in held.sets} == {key}
     assert [row["question_ids"] for row in held.sets[(TID, key)]] == [_split_ids("if", "gate_r2")]
-    assert sorted(label for _, label, _, _ in held.eval_calls) == sorted(
-        [gates.model_label(X, "rev-x1"), gates.model_label(Y, "rev-y1")]
-    )
+    assert [label for _, label, _, _ in held.eval_calls] == [gates.model_label(Y, "rev-y1")]  # no start model is evaluated
     assert {task.task_id for task in held.eval_tasks} == {held.round_tasks[1].task_id}  # the IF round task's columns
-    assert len({seed for *_, seed in held.eval_calls}) == 1
 
-    monkeypatch.setattr(gates, "_SET_CACHE", {})  # a validator restart between the step and the verdict
-    outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
-    assert len(held.eval_calls) == 2  # nothing evaluated again: both vectors are stored
-    assert outcome.ran and outcome.passed is False and outcome.gates["regressed"] == ["heldout:if"]
-    row = outcome.gates["per_benchmark"]["heldout:if"]
-    assert row["split"] == "gate_r2" and row["n_items"] == HELD_SIZE and row["eval_key"] == key and row["seed"] is None
-    from ops.tools.benchmarks.gates import noise_allowance
-    from validator.evaluation import constants as vcst
-
-    assert outcome.gates["allowances"]["heldout:if"] == noise_allowance(HELD_SIZE, vcst.GRPO_EVAL_SAMPLES_PER_PROMPT)
-    assert "challenger_mean" not in row and "boss_mean" not in row
-
-    held.rates[(Y, "heldout:if")] = 0.5  # as good as the start model: passes
-    held.revisions[Y] = "rev-y2"
-    assert await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config) is None  # only the new revision runs
-    assert [label for _, label, _, _ in held.eval_calls[2:]] == [gates.model_label(Y, "rev-y2")]
-    outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
-    assert outcome.passed is True
+    monkeypatch.setattr(gates, "_SET_CACHE", {})  # a validator restart between the step and the result
+    run = await gates.run_round_gates(TID, 2, None, Y, held.config, benchmarks=terms)
+    assert len(held.eval_calls) == 1  # nothing evaluated again: the vector is stored
+    row = run.per_benchmark["heldout:if"]
+    assert run.failed is None and row["challenger_mean"] == 0.25 and row["split"] == "gate_r2"
+    assert row["n_items"] == HELD_SIZE and row["eval_key"] == key and row["seed"] is None
 
 
 @pytest.mark.prod_gates
-async def test_a_held_out_gate_without_its_split_fails_closed(held):
+async def test_a_held_out_term_without_its_split_fails_closed(held):
     held.pool = [row for row in held.pool if row["split"] != "gate_r2"]
-    outcome = await gates.driver_round_gates(TID, 2, X, "h1", Y, held.config)
-    assert outcome.passed is False and "no gate_r2 questions" in outcome.gates["reason"] and held.eval_calls == []
+    run = await gates.run_round_gates(TID, 2, None, Y, held.config, benchmarks=("heldout:if",))
+    assert run.failed == "heldout:if" and "no gate_r2 questions" in run.closed_reason() and held.eval_calls == []
 
 
 @pytest.mark.prod_gates
-async def test_the_final_regression_checks_are_held_out_if_and_maths_against_the_start_model(held):
-    run = await _until_done(held, FINAL, BASE, X)
-    assert run.benchmarks == ["heldout:if", "maths"] and run.failed is None
-    key = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX["heldout:if"])
-    assert [row["question_ids"] for row in held.sets[(TID, key)]] == [_split_ids("if", "gate_final")]
-    assert run.per_benchmark["heldout:if"]["split"] == "gate_final" and run.allowances["heldout:if"] is not None
-    assert {t.task_id for t in held.eval_tasks if t.system_prompt is None and t.ds == "side-if:v1"} == {
-        held.round_tasks[1].task_id
-    }
-    assert "heldout:maths" not in run.per_benchmark  # dropped from the final (its pool split is still drawn)
+async def test_the_final_terms_are_held_out_if_and_held_out_maths(held):
+    terms = tuple(t.benchmark for t in round_terms.round_terms(FINAL))
+    assert terms == ("heldout:if", "heldout:maths")
+    run = await _until_done(held, FINAL, None, X, benchmarks=terms)
+    assert run.benchmarks == list(terms) and run.failed is None
+    key_if = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX["heldout:if"])
+    key_maths = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX["heldout:maths"])
+    assert [row["question_ids"] for row in held.sets[(TID, key_if)]] == [_split_ids("if", "gate_final")]
+    assert [row["question_ids"] for row in held.sets[(TID, key_maths)]] == [_split_ids("maths", "gate_final")]
+    assert run.per_benchmark["heldout:if"]["split"] == run.per_benchmark["heldout:maths"]["split"] == "gate_final"
+    # the maths split is graded by the maths stage's own reward function and round task
+    maths_tasks = [t for t in held.eval_tasks if t.task_id == held.round_tasks[2].task_id]
+    assert maths_tasks and maths_tasks[0].reward_functions[0].reward_func == math_answer_reward_function().reward_func
+    assert key_maths != gates.gate_key(FINAL, "maths")  # never the public maths benchmark (a crown benchmark only)
 
 
 @pytest.mark.prod_gates
-async def test_the_crown_s_maths_vector_never_overwrites_the_final_regression_check_s(held):
-    """Review H3: maths is both a final regression gate (Runpod, 4 x 32,768) and a crown benchmark (Lium, 8 x 65,536).
-    The crown's store of the challenger's vector (other fingerprints) must not reach the regression check's key."""
-    first = await _until_done(held, FINAL, BASE, X)
-    regression_key = gates.gate_key(FINAL, "maths", regression=True)
-    crown_key = stages.gate_eval_key(FINAL, gates.GATE_BENCHMARK_INDEX["maths"])
-    assert regression_key != crown_key and first.per_benchmark["maths"]["eval_key"] == regression_key
-    assert (TID, crown_key) not in held.evals
-    calls = len(held.eval_calls)
-    label = gates.model_label(X, "rev-x1")
-    crown_rows = [
-        {**row, "round_number": crown_key, "eval_set_fingerprint": "crown-8x65536"}
-        for row in held.evals[(TID, regression_key)]
-        if row["hotkey"] == label
-    ]
-    held.evals[(TID, crown_key)] = crown_rows  # what lium.store_vectors writes for the crown
-    held.sets[(TID, crown_key)] = held.sets[(TID, regression_key)]
-    again = await _until_done(held, FINAL, BASE, X)  # the final recomputes the check on every step
-    assert again.failed is None and len(held.eval_calls) == calls
-    assert again.vectors["maths"] == first.vectors["maths"]
-    assert gates.gate_key(1, "maths", regression=True) == stages.gate_eval_key(1, gates.GATE_BENCHMARK_INDEX["maths"])
+async def test_the_final_s_uplift_run_compares_the_finalist_with_its_start_model(held):
+    """final._heldout_uplifts: the start model is the reference, the finalist's stored term vectors are reused."""
+    terms = tuple(t.benchmark for t in round_terms.round_terms(FINAL))
+    held.rates[(BASE, "heldout:if")] = 0.4
+    held.rates[(X, "heldout:if")] = 0.7
+    await _until_done(held, FINAL, None, X, benchmarks=terms)  # the finalist's term evals
+    before = len(held.eval_calls)
+    run = await _until_done(held, FINAL, BASE, X, benchmarks=terms)
+    assert {label for _, label, _, _ in held.eval_calls[before:]} == {gates.model_label(BASE, "rev-base")}  # only the start model
+    row = run.per_benchmark["heldout:if"]
+    assert row["challenger_mean"] > row["boss_mean"] > 0  # the uplift final.crown_mismatch reads
 
 
 # ---- the boss benchmarks: the boss reference's first stored scores, reused across tournaments
@@ -885,9 +833,9 @@ async def test_the_boss_reference_is_evaluated_once_then_reused_in_later_tournam
 
 @pytest.mark.prod_gates
 async def test_held_out_gates_are_evaluated_for_both_models_every_tournament(held):
-    await _until_done(held, FINAL, BASE, X)
+    await _until_done(held, FINAL, BASE, X, benchmarks=("heldout:if", "maths"))
     before = len(held.eval_calls)
-    run = await _until_done(held, FINAL, BASE, Y, tid=TID2)  # the same start model in another tournament
+    run = await _until_done(held, FINAL, BASE, Y, tid=TID2, benchmarks=("heldout:if", "maths"))  # another tournament
     new = held.eval_calls[before:]
     base = gates.model_label(BASE, "rev-base")
     assert sorted(label for _, label, bench, _ in new if bench == "heldout:if") == sorted(
@@ -927,7 +875,7 @@ async def test_a_held_out_if_gate_eval_is_given_its_gate_key_for_extra_id_record
     records = await held_records(held, key)
     with pytest.raises(evals.SideEvalError):
         sharded_eval.shard_records(records, [_split_ids("if", "gate_r2")])  # the default key finds none of them
-    run = await _until_done(held, 2, X, Y)
+    run = await _until_done(held, 2, X, Y, benchmarks=("heldout:if",))
     assert run.failed is None and keys == [key, key]
 
 
@@ -943,11 +891,12 @@ async def test_week_one_stores_the_finalists_vectors_and_they_are_the_boss_s_nex
     store.rates[(REF, "beyond_aime")] = 0.2
     names = gates.boss_benchmarks(FINAL)
     week1 = await _until_done(store, FINAL, None, REF, benchmarks=names)  # no boss: the finalist alone
-    assert week1.failed is None and week1.vectors == {} and week1.allowances == {}
+    assert week1.failed is None and week1.vectors == {}
     ref = gates.model_label(REF, "rev-ref")
     assert {label for _, label, _, _ in store.eval_calls} == {ref}
     assert sorted(bench for _, _, bench, _ in store.eval_calls) == sorted(CROWN)
     assert all("boss_mean" not in row and row["challenger_model"] == ref for row in week1.per_benchmark.values())
+    assert week1.per_benchmark["beyond_aime"]["challenger_mean"] == 0.2  # the challenger's own mean, for the score terms
 
     before = len(store.eval_calls)
     week2 = await _boss_done(store, REF, X, tid=TID2)  # REF now holds: its stored week-1 vectors are the boss's
@@ -1144,7 +1093,7 @@ async def test_failure_counts_survive_a_restart_and_back_off(store, monkeypatch,
 
 
 async def _until_step(store):
-    return await gates.run_round_gates(TID, 1, BASE, X, store.config)
+    return await gates.run_round_gates(TID, 1, BASE, X, store.config, benchmarks=machinery(1))
 
 
 async def test_a_gate_eval_is_a_background_run_the_step_only_polls(store, monkeypatch):
@@ -1161,7 +1110,7 @@ async def test_a_gate_eval_is_a_background_run_the_step_only_polls(store, monkey
     monkeypatch.setattr(gates.benchmark_jobs, "GRACE_S", 0.0)
     assert await _until_step(store) is None  # started, not waited on
     assert await _until_step(store) is None  # still running: not started twice
-    assert len(gates.benchmark_jobs.running("gate:")) == 2 * len(gates.round_benchmarks(1))  # both models, each benchmark
+    assert len(gates.benchmark_jobs.running("gate:")) == 2 * len(machinery(1))  # both models, each benchmark
     release.set()
     await asyncio.sleep(0.05)
     run = await _until_step(store)  # the runs stored their vectors themselves: the step finds them
