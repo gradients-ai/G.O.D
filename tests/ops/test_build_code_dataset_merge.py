@@ -262,3 +262,33 @@ def test_rstar_adapter():
     no_ref = joined.adapt_rstar({**row, "solutions": []})
     assert b.finalize(no_ref, b.BuildConfig(min_hidden_tests=3)) == "no_python_reference"
     assert isinstance(b.finalize(no_ref, b.BuildConfig(min_hidden_tests=3, train_only_without_reference=True)), dict)
+
+
+def test_function_call_rows_become_json_stdin_tasks():
+    pairs = [["foefet", "toffee"], ["ab", "cc"], ["Buckethead", "DeathCubeK"], ["abc", "cab"], ["x", "y"], ["aa", "a"]]
+    io = {"fn_name": "is_anagram", "inputs": pairs, "outputs": [[True], [False], [True], [True], [False], [False]]}
+    row = {
+        "id": 7,
+        "question": "Complete the function to return true if the two arguments are anagrams of each other.",
+        "solutions": ["def is_anagram(test, original):\n    return sorted(original.lower()) == sorted(test.lower())\n"],
+        "starter_code": "def is_anagram(test, original):",
+        "input_output": json.dumps(io),
+        "url": "",
+    }
+    assert b.adapt_taco(row) == "functional"  # off by default
+    cfg = b.BuildConfig(function_call=True, min_hidden_tests=3)
+    problem = b.adapt_taco(row, cfg)
+    assert problem.tests[0] == {"input": '["foefet", "toffee"]\n', "output": "true\n"}
+    assert problem.meta["fn_name"] == "is_anagram" and "json.dumps(result)" in problem.meta["prompt_suffix"]
+    assert "Starter code" in problem.meta["prompt_suffix"]
+    rec = b.finalize(problem, cfg)
+    assert all(b.run_tests(rec["solutions"][0], [t], b.BuildConfig(timeout_s=2.0)) for t in rec["tests"])
+    passed, _ = b._grader_passes(rec["solutions"][0], rec["tests"])
+    assert passed
+    row_out = b.question_row({**rec, "tests": rec["tests"]}, rec["id"], 1, True, cfg)
+    assert row_out["task_kind"] == "function_call" and row_out["prompt"].endswith(rec["meta"]["prompt_suffix"])
+    floats = {**io, "outputs": [[1.5]] * 6}
+    assert b.adapt_taco({**row, "input_output": json.dumps(floats)}, cfg) == "functional"  # a float needs a tolerance
+    klass = "class Solution:\n    def is_anagram(self, a, b):\n        return sorted(a.lower()) == sorted(b.lower())\n"
+    rec2 = b.finalize(b.adapt_taco({**row, "solutions": [klass]}, cfg), cfg)
+    assert b._grader_passes(rec2["solutions"][0], rec2["tests"])[0]

@@ -83,6 +83,19 @@ PROMPT_SUFFIX = (
     "\n\nWrite a Python 3 program that reads from standard input and writes to standard output. "
     "Put the whole program in one ```python code block."
 )
+# Function-call problems (function_call): graded as stdin/stdout like every other row (code_tests.py unchanged), the
+# call convention stated in the prompt, so the program holds its own driver.
+CALL_SUFFIX = (
+    "\n\nWrite a Python 3 program that defines the function `{fn}` described above, then reads one line from standard "
+    "input, a JSON array holding the function's arguments, calls `{fn}` with them and prints the result with "
+    "`print(json.dumps(result))`. Put the whole program in one ```python code block."
+)
+CALL_DRIVER = (
+    "\n\nimport json as _cascade_json, sys as _cascade_sys\n"
+    "_cascade_args = _cascade_json.loads(_cascade_sys.stdin.readline())\n"
+    "_cascade_fn = {fn} if '{fn}' in globals() else getattr(Solution(), '{fn}')\n"
+    "print(_cascade_json.dumps(_cascade_fn(*_cascade_args)))\n"
+)
 LCB_DATASET = "livecodebench/code_generation_lite"
 LCB_FILES = ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl")
 
@@ -124,6 +137,7 @@ class BuildConfig:
     sample_bucket: int = 0
     drop_constant_output: bool = True  # drop problems whose kept tests all expect the same output
     statement_special_judge: bool = True  # drop "print any of them" / float-tolerance statements (sources without checker)
+    function_call: bool = False  # keep TACO-style function-call problems as JSON-args stdin tasks (call_tests)
     ccplus_min_rate: float = 0.9  # CodeContests+ TPR and TNR floor (the authors' Verified subset uses 0.9)
     max_reference_solutions: int = 3
     # execution
@@ -361,37 +375,107 @@ def _solutions(value: Any) -> list[str]:
     return [code for code in (_code(s) for s in (items if isinstance(items, list) else [])) if code]
 
 
-def adapt_taco(row: dict) -> Problem | str:
-    if row.get("starter_code"):
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_ANY_ORDER = re.compile(r"any order|in any sequence|order (does not|doesn't) matter", re.I)
+
+
+def _has_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_has_float(v) for v in value)
+    if isinstance(value, dict):
+        return any(_has_float(v) for v in value.values())
+    return False
+
+
+def call_tests(value: Any) -> tuple[str, list[dict[str, str]]] | str:
+    """(fn_name, tests) of a TACO-style function-call problem ({"fn_name", "inputs": [[args]], "outputs": [[result]]}) as
+    stdin/stdout tests: the input a JSON array of the arguments, the output json.dumps of the result (what the
+    CALL_SUFFIX convention prints). A float result (needs a tolerance) or a value JSON cannot hold is "functional"."""
+    data = _loads(value)
+    if not isinstance(data, dict) or not isinstance(data.get("fn_name"), str) or not _IDENT.match(data["fn_name"]):
         return "functional"
-    tests = _io_tests(row.get("input_output"))
-    if isinstance(tests, str):
-        return tests
+    inputs, outputs = data.get("inputs"), data.get("outputs")
+    if not isinstance(inputs, list) or not isinstance(outputs, list) or len(inputs) != len(outputs):
+        return "unparseable"
+    tests = []
+    for args, out in zip(inputs, outputs):
+        if isinstance(out, list) and len(out) == 1:
+            out = out[0]
+        if not isinstance(args, list) or _has_float(out):
+            return "functional"
+        try:
+            tests.append({"input": json.dumps(args) + "\n", "output": json.dumps(out) + "\n"})
+        except (TypeError, ValueError):
+            return "functional"
+    return data["fn_name"], tests
+
+
+def _call_problem(tests_value: Any, statement: str, solutions: list[str], cfg: "BuildConfig | None") -> tuple | str:
+    """(tests, references with the driver appended, meta) of a function-call problem, or the drop reason."""
+    if cfg is None or not cfg.function_call:
+        return "functional"
+    if _ANY_ORDER.search(statement):
+        return "special_judge"
+    result = call_tests(tests_value)
+    if isinstance(result, str):
+        return result
+    fn, tests = result
+    driver = CALL_DRIVER.format(fn=fn)
+    return tests, [code + driver for code in solutions], {"fn_name": fn, "prompt_suffix": CALL_SUFFIX.format(fn=fn)}
+
+
+def adapt_taco(row: dict, cfg: "BuildConfig | None" = None) -> Problem | str:
+    meta = {"difficulty": row.get("difficulty"), "judge": row.get("source"), "date": row.get("date")}
+    statement, solutions = str(row.get("question") or ""), _solutions(row.get("solutions"))
+    if row.get("starter_code") or (
+        isinstance(_loads(row.get("input_output")), dict) and "fn_name" in _loads(row["input_output"])
+    ):
+        call = _call_problem(row.get("input_output"), statement, solutions, cfg)
+        if isinstance(call, str):
+            return call
+        tests, solutions, extra = call
+        starter = str(row.get("starter_code") or "").strip()
+        if starter and "\x60\x60\x60" not in starter:
+            extra["prompt_suffix"] = f"\n\nStarter code:\n\x60\x60\x60python\n{starter}\n\x60\x60\x60" + extra["prompt_suffix"]
+        meta.update(extra)
+    else:
+        tests = _io_tests(row.get("input_output"))
+        if isinstance(tests, str):
+            return tests
     return Problem(
         source="taco_verified",
         source_id=str(row.get("id")),
-        statement=str(row.get("question") or ""),
+        statement=statement,
         tests=tests,
-        solutions=_solutions(row.get("solutions")),
+        solutions=solutions,
         url=row.get("url") or None,
         title=row.get("name") or None,
-        meta={"difficulty": row.get("difficulty"), "judge": row.get("source"), "date": row.get("date")},
+        meta=meta,
     )
 
 
-def adapt_deepcoder(row: dict, source: str) -> Problem | str:
-    if row.get("starter_code"):
-        return "functional"
-    tests = _io_tests(row.get("tests"))
-    if isinstance(tests, str):
-        return tests
-    statement = _strip_prompt(str(row.get("problem") or ""))
+def adapt_deepcoder(row: dict, source: str, cfg: "BuildConfig | None" = None) -> Problem | str:
+    statement, solutions = _strip_prompt(str(row.get("problem") or "")), _solutions(row.get("solutions"))
+    data = _loads(row.get("tests"))
+    meta: dict[str, Any] = {}
+    if row.get("starter_code") or (isinstance(data, dict) and data.get("fn_name")):
+        call = _call_problem(data, statement, solutions, cfg)
+        if isinstance(call, str):
+            return call
+        tests, solutions, meta = call
+    else:
+        tests = _io_tests(row.get("tests"))
+        if isinstance(tests, str):
+            return tests
     return Problem(
         source=source,
         source_id=hashlib.sha256(statement.encode()).hexdigest()[:16],  # the dataset has no id column
         statement=statement,
         tests=tests,
-        solutions=_solutions(row.get("solutions")),
+        solutions=solutions,
+        meta=meta,
     )
 
 
@@ -790,7 +874,7 @@ class SourceSpec:
 
     def adapt(self, row: dict, cfg: BuildConfig) -> Problem | str:
         if self.name == "taco_verified":
-            return adapt_taco(row)
+            return adapt_taco(row, cfg)
         if self.name == "primeintellect":
             return adapt_primeintellect(row)
         if self.name.startswith("ccplus"):
@@ -799,7 +883,7 @@ class SourceSpec:
             from ops.tools.side_tournament import code_joined_sources as joined
 
             return joined.adapt_rstar(row) if self.kind == "rstar" else joined.adapt_openr1(row)
-        return adapt_deepcoder(row, self.name)
+        return adapt_deepcoder(row, self.name, cfg)
 
 
 _PI_COLUMNS = ("source", "in_source_id", "prompt", "gold_standard_solution", "verification_info", "metadata", "problem_id")
@@ -1072,8 +1156,12 @@ def merge_problem(qid: str, own: list[dict], donors: list[dict], cfg: BuildConfi
     index = _test_index(primary["tests"])
     solutions: list[str] = []
     reference_from = None
+    kind = (primary.get("meta") or {}).get("fn_name")
     for n, rec in enumerate(own + donors):
         borrowed = n >= len(own)
+        if n and (rec.get("meta") or {}).get("fn_name") != kind:
+            stats["merge_kind_mismatch"] += 1  # a function-call copy and a stdin copy test different programs
+            continue
         if n and _conflicts(index, rec["tests"]):
             stats["merge_conflicts"] += 1
             continue
@@ -1649,7 +1737,7 @@ def question_row(rec: dict, cluster_id: str, cluster_size: int, representative: 
     }
     return {
         "id": rec["id"],
-        "prompt": rec["statement"] + PROMPT_SUFFIX,
+        "prompt": rec["statement"] + ((rec.get("meta") or {}).get("prompt_suffix") or PROMPT_SUFFIX),
         "statement": rec["statement"],
         "title": rec["title"],
         "source": rec["source"],
@@ -1663,6 +1751,7 @@ def question_row(rec: dict, cluster_id: str, cluster_size: int, representative: 
         "max_test_input_chars": max_input_chars(tests),
         "test_strength": strength,
         "tier": tier,
+        "task_kind": "function_call" if (rec.get("meta") or {}).get("fn_name") else "stdin",
         "tests_from": (rec.get("merge") or {}).get("tests_from", [rec["source"]]),
         "reference_from": (rec.get("merge") or {}).get("reference_from"),
         "extra": json.dumps(extra),
