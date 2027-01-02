@@ -258,7 +258,7 @@ def test_only_the_code_stage_pins_a_pool_audit(monkeypatch):
         stages.stage_dataset("if")
 
 
-def test_every_stage_has_one_questions_file_and_if_and_maths_hold_until_their_pool_file_is_pinned(monkeypatch):
+def test_every_stage_has_one_questions_file_and_if_and_maths_are_pinned_to_their_pool_file(monkeypatch):
     """WanderingWeights, 2027-01-02: one pool file per stage, no train/test split."""
     for name in ("CODE", "IF", "MATHS"):
         for env in ("VERSION", "MANIFEST_SHA256", "PREFIX"):
@@ -269,11 +269,14 @@ def test_every_stage_has_one_questions_file_and_if_and_maths_hold_until_their_po
         "code": "questions.jsonl",
     }
     assert stages.stage_dataset("code").questions_file == "questions.jsonl"
-    for stage in ("if", "maths"):
+    pinned = {
+        "if": "2cdd1eecd1c7dc1659357f2704994876a7a91b269bc475b79b1d6d03643ec30a",
+        "maths": "cbd58f58c15637dd034c00bd656c6725cd2da70ca18bd2cea20b1dec5776ba83",
+    }
+    for stage, sha in pinned.items():
         assert stages.spec(stage).dataset_version == "2027-01-02"
-        with pytest.raises(stages.StageDatasetNotConfigured):
-            stages.stage_dataset(stage)
-        monkeypatch.setenv(f"SIDE_DATASET_MANIFEST_SHA256_{stage.upper()}", "D" * 64)
         dataset = stages.stage_dataset(stage)
         assert dataset.prefix == f"side/datasets/{stage}/2027-01-02/" and dataset.questions_file == "pool.jsonl"
-        assert dataset.manifest_sha256 == "d" * 64
+        assert dataset.manifest_sha256 == sha
+        monkeypatch.setenv(f"SIDE_DATASET_MANIFEST_SHA256_{stage.upper()}", "D" * 64)
+        assert stages.stage_dataset(stage).manifest_sha256 == "d" * 64

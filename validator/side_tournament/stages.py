@@ -183,9 +183,8 @@ STAGES: dict[Stage, StageSpec] = {
         # The IF set built by build_if_dataset.py (58,091 questions), its train.jsonl and test.jsonl of 2027-01-01 merged
         # into one pool.jsonl by merge_stage_pool.py, in side/datasets/if/2027-01-02/.
         dataset_version="2027-01-02",
-        # TODO(WanderingWeights): pin the 2027-01-02 manifest's sha256 once it is built and uploaded; until then the IF
-        # stage holds (StageDatasetNotConfigured), or set SIDE_DATASET_MANIFEST_SHA256_IF.
-        dataset_manifest_sha256=None,
+        # Also on HF (private): gradients-io-tournaments/aa-side-if-pool-2027-01-02@605a49ab.
+        dataset_manifest_sha256="2cdd1eecd1c7dc1659357f2704994876a7a91b269bc475b79b1d6d03643ec30a",
         dataset_questions_file="pool.jsonl",
     ),
     Stage.MATHS: StageSpec(
@@ -205,9 +204,8 @@ STAGES: dict[Stage, StageSpec] = {
         # merged into one pool.jsonl by merge_stage_pool.py (test rows first, then train), in side/datasets/maths/2027-01-02/.
         # The task keeps the build's rollouts and SFT columns (empty on the former test rows) and Affine's system prompt.
         dataset_version="2027-01-02",
-        # TODO(WanderingWeights): pin the 2027-01-02 manifest's sha256 once it is built and uploaded; until then the maths
-        # stage holds (StageDatasetNotConfigured), or set SIDE_DATASET_MANIFEST_SHA256_MATHS.
-        dataset_manifest_sha256=None,
+        # Also on HF (private): gradients-io-tournaments/aa-side-maths-pool-2027-01-02@e31eb42c.
+        dataset_manifest_sha256="cbd58f58c15637dd034c00bd656c6725cd2da70ca18bd2cea20b1dec5776ba83",
         dataset_questions_file="pool.jsonl",
         rollouts_column="rollouts",
         sft_column="sft",
