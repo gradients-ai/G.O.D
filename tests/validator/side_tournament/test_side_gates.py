@@ -1288,3 +1288,18 @@ async def test_a_term_eval_the_evaluator_charges_to_the_model_gives_an_error_row
     row = run.per_benchmark[gates.MMLU_PRO_TERM]
     assert row["repo_fault"] is True and "model's own failure" in row["error"]
     assert not any("PARKED" in m for m in alerts)
+
+
+async def test_two_players_parked_on_one_term_are_each_alerted_once(store, monkeypatch, alerts, in_memory_benchmark_attempts):
+    """Every player's term step runs at once on the same key; each park has its own record, so no cycle re-alerts."""
+    import asyncio
+
+    _if_pool(monkeypatch)
+    store.fail[X] = store.fail[Y] = 1000  # shard failures: ours
+    for _ in range(gates.GATE_PARK_AFTER + 2):
+        await asyncio.gather(_term_step(store, X), _term_step(store, Y))
+    parked = [m for m in alerts if "PARKED" in m]
+    assert len(parked) == 2
+    for _ in range(10):
+        assert await asyncio.gather(_term_step(store, X), _term_step(store, Y)) == [None, None]
+    assert len([m for m in alerts if "PARKED" in m]) == 2

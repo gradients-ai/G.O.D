@@ -619,14 +619,24 @@ async def record_failure(
     return state
 
 
-async def _park(tournament_id: str, round_number: int, key: int, benchmark: str, reason: str, config, attempts) -> None:
-    """Record that benchmark is parked (park mode) and alert the operators, once per reason."""
-    state = attempts.get((key, PARK_LABEL)) or {}
+def park_label(challenger: str) -> str:
+    """The park record's label of one challenger (its model label): players parked on one key at once (the score terms
+    of a round, every player's step in parallel) each keep their own record, so none overwrites another's and each is
+    alerted once per park (an operator retry resets the record)."""
+    return f"{PARK_LABEL}:{challenger}"
+
+
+async def _park(
+    tournament_id: str, round_number: int, key: int, benchmark: str, reason: str, config, attempts, challenger: str
+) -> None:
+    """Record that benchmark is parked (park mode) for challenger and alert the operators, once per park and reason."""
+    label = park_label(challenger)
+    state = attempts.get((key, label)) or {}
     if state.get("parked") == reason:
         return
     state = {"parked": reason, "benchmark": benchmark, "parked_at": _now().isoformat()}
-    await side_sql.set_side_gate_attempt(tournament_id, round_number, key, PARK_LABEL, state, config.psql_db)
-    attempts[(key, PARK_LABEL)] = state
+    await side_sql.set_side_gate_attempt(tournament_id, round_number, key, label, state, config.psql_db)
+    attempts[(key, label)] = state
     await alert_operators(
         config,
         f"Cascade {tournament_id}: {_held_subject(round_number).lower()} is PARKED on {benchmark}: {reason}. No result, "
@@ -1261,6 +1271,7 @@ async def run_round_gates(
             reason,
             config,
             attempts,
+            models["challenger"][0],
         )
     if jobs or parked or waiting:
         return None
