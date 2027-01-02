@@ -7,6 +7,7 @@ questions.jsonl), exclude
 the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows).
 
     python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--api-url URL | --base-url URL] [--pool pool.json]
+        [--mmlu-pro-term]
 
 seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, questions file and, for
 code, its pool audit) is downloaded into a temporary directory from the public subnet API (--api-url, default
@@ -15,7 +16,9 @@ PUBLIC_API_URL: GET /cascade/stage-files?tournament_id=&stage=&file=, served onc
 every file the sha256 its manifest gives. No key or credential is needed. Checks, per stage: the source_ref, the sha256
 of the candidate ids and of the excluded ids match the published ones, and the split sizes match; prints the sha256 of
 each split's sorted ids. With --pool (a JSON list of {"stage", "split", "question_id"} rows, e.g. an export of side_pool)
-the recomputed splits are also compared with it. Exit 1 on any mismatch. Writes nothing but its temporary files.
+the recomputed splits are also compared with it. With --mmlu-pro-term it also draws round 1's MMLU-Pro term items from
+the IF seed (mmlu_pro_term_draw; needs the validator's dependencies and the hub) and prints their ids and hashes. Exit 1
+on any mismatch. Writes nothing but its temporary files.
 """
 
 import argparse
@@ -180,6 +183,26 @@ def check_stage(entry: dict, source, rows: list[dict] | None) -> dict[str, list[
     return splits
 
 
+def mmlu_pro_term_draw(seeds: dict, build=None) -> dict:
+    """Round 1's MMLU-Pro term items, drawn again from the published IF pool seed (gates.build_mmlu_pro_term_set: the
+    MMLU-Pro test split at its pinned revision, without the crown's fixed 500): the draw seed, the sorted ids, the hash of
+    the drawn ids and of the crown set it leaves out. build (tests): replaces gates.build_mmlu_pro_term_set."""
+    if build is None:
+        from validator.side_tournament import gates
+
+        build = gates.build_mmlu_pro_term_set
+    entry = next((e for e in seeds["stages"] if stages.as_stage(e["stage"]).value == "if"), None)
+    if entry is None:
+        raise DrawMismatch("the seeds have no IF stage: the MMLU-Pro term is drawn from its seed")
+    drawn = build(entry["seed"])
+    return {
+        "seed": drawn.seed,
+        "question_ids": sorted(drawn.question_ids),
+        "set_hash": drawn.set_hash,
+        "excluded_set_hash": drawn.excluded_set_hash,
+    }
+
+
 def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> int:
     failed = False
     for entry in seeds["stages"]:
@@ -196,7 +219,7 @@ def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> i
     return 1 if failed else 0
 
 
-def _main(seeds_path: str, api_url: str, base_url: str | None, pool_path: str | None) -> int:
+def _main(seeds_path: str, api_url: str, base_url: str | None, pool_path: str | None, mmlu_pro_term: bool = False) -> int:
     with open(seeds_path) as f:
         seeds = json.load(f)
     rows = None
@@ -205,7 +228,14 @@ def _main(seeds_path: str, api_url: str, base_url: str | None, pool_path: str | 
             rows = json.load(f)
     urls = bucket_file_urls(base_url) if base_url else api_file_urls(api_url, seeds["tournament_id"])
     with tempfile.TemporaryDirectory() as scratch:
-        return run(seeds, urls, rows, scratch)
+        status = run(seeds, urls, rows, scratch)
+    if mmlu_pro_term:
+        term = mmlu_pro_term_draw(seeds)
+        print(
+            f"mmlu_pro_term: {len(term['question_ids'])} items, seed {term['seed']}, set_hash {term['set_hash']}, "
+            f"crown set left out {term['excluded_set_hash']}\n  ids: {' '.join(term['question_ids'])}"
+        )
+    return status
 
 
 def main() -> None:
@@ -214,8 +244,11 @@ def main() -> None:
     parser.add_argument("--api-url", default=PUBLIC_API_URL, help="the public subnet API (default %(default)s)")
     parser.add_argument("--base-url", default=None, help="read the stage files from this public bucket url instead")
     parser.add_argument("--pool", help="stored pool rows to compare with (JSON list of stage, split, question_id)")
+    parser.add_argument(
+        "--mmlu-pro-term", action="store_true", help="also draw round 1's MMLU-Pro term items (loads MMLU-Pro from the hub)"
+    )
     args = parser.parse_args()
-    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool))
+    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool, args.mmlu_pro_term))
 
 
 if __name__ == "__main__":

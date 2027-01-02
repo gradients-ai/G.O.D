@@ -391,7 +391,7 @@ async def _evaluate_finalists(
                 same_path = (
                     f" The final evals of {', '.join(others)} finished on the same path, so the fault may be this model's "
                     f"after all: to go on without it, python -m ops.tools.side_tournament.final_operator drop "
-                    f"{tournament_id} {hotkey} --reason TEXT."
+                    f"{tournament_id} --hotkey {hotkey} --reason TEXT."
                     if others
                     else ""
                 )

@@ -13,7 +13,8 @@ Usage:
     python -m ops.tools.side_tournament.final_operator release-shards <tournament_id>
     python -m ops.tools.side_tournament.final_operator terms-show  <tournament_id> [--round N]
     python -m ops.tools.side_tournament.final_operator terms-retry <tournament_id> [--round N] [--hotkey HOTKEY]
-    python -m ops.tools.side_tournament.final_operator terms-drop  <tournament_id> [--round N] --hotkey HOTKEY --reason TEXT [--force]
+    python -m ops.tools.side_tournament.final_operator terms-drop  <tournament_id> [--round N] --hotkey HOTKEY --reason TEXT
+        [--force]
 
 show: the final's state (verdict, finalists, the evaluated ones best first by round score, each candidate's crown view
 and hold, and its live benchmark runs: final.live_benchmark_runs, the benchmark attempt rows with failures or parked,

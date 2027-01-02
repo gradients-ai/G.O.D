@@ -472,7 +472,7 @@ Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a
 
 | Result | 1st | 2nd |
 | --- | --- | --- |
-| Week 1 | the challenger | the runner-up (the worse code finalist), 5% |
+| Week 1 | the challenger | the runner-up (the second finalist by round score), 5% |
 | The challenger takes the crown | the challenger | the old champion, 5% |
 | The boss holds | the champion who owns the boss | the challenger, 5% + 5 per crown benchmark won |
 

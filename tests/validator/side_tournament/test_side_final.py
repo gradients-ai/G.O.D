@@ -753,7 +753,7 @@ async def test_an_operator_drops_a_finalist_whose_eval_keeps_failing_through_us_
     _failing_eval(world, monkeypatch, set(), infra={A})
     results = await _drive(world, config, calls=8)
     assert not any(results) and world.verdict is None
-    assert any(f"final_operator drop {TID} {A}" in a and B[:8] in a for a in alerts)  # B finished on the same path
+    assert any(f"final_operator drop {TID} --hotkey {A}" in a and B[:8] in a for a in alerts)  # B finished on the same path
     with pytest.raises(final.FinalOperatorError, match="not a finalist"):
         await final.drop_finalist_by_operator(TID, [A, B], C, "typo", config)
     with pytest.raises(final.FinalOperatorError, match="already evaluated"):

@@ -1993,3 +1993,21 @@ async def test_a_drawn_questions_twins_are_dropped_from_the_answers(monkeypatch)
     assert await run.dropped_ids("maths") == {"t1", "t9"}
     run.pool_rows["maths"] = [{"question_id": "t2", "split": "r2"}]
     assert await run.dropped_ids("maths") == {"t2"}
+
+
+def test_the_recompute_tool_draws_the_mmlu_pro_term_from_the_published_if_seed(monkeypatch):
+    from ops.tools.benchmarks.common import BenchmarkItem
+    from ops.tools.side_tournament import recompute_pool_draw
+    from validator.side_tournament import gates
+
+    data = {"question": "Q", "answer": "B", "n_options": 4, "category": None}
+    items = [BenchmarkItem(f"{i}", f"Q{i}", {**data, "question": f"Q{i}"}) for i in range(12)]
+    monkeypatch.setitem(gates.GATE_SIZES, "mmlu_pro", 4)
+    loaders = {"mmlu_pro": lambda: items}
+    seeds = {"stages": [{"stage": "maths", "seed": "m-seed"}, {"stage": "if", "seed": "if-seed"}]}
+    term = recompute_pool_draw.mmlu_pro_term_draw(seeds, build=lambda seed: gates.build_mmlu_pro_term_set(seed, loaders))
+    stored = gates.build_mmlu_pro_term_set("if-seed", loaders)
+    assert term["set_hash"] == stored.set_hash and term["excluded_set_hash"] == stored.excluded_set_hash
+    assert term["question_ids"] == sorted(stored.question_ids) and term["seed"] == gates.term_draw_seed("if-seed")
+    with pytest.raises(recompute_pool_draw.DrawMismatch, match="no IF stage"):
+        recompute_pool_draw.mmlu_pro_term_draw({"stages": [{"stage": "maths", "seed": "m"}]})
