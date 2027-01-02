@@ -158,16 +158,17 @@ def grpo_requires_absolute_scoring(dataset_type: GrpoDatasetType) -> bool:
     Every GRPO dispatch entry point routes such a task to the absolute path whatever its caller asked for, and the
     within-batch functions refuse it.
 
-    Also True for a task graded by a side tournament stage reward (the IF constraints or the code tests reward): the
+    Also True for a task graded by a side tournament stage reward (the IF constraints, answer-rules or code tests reward): the
     cascade's IF and code round tasks have no rollout column but, like the maths round, need a per-question vector per model.
     """
     if dataset_type.field_rollouts or dataset_type.field_sft:
         return True
+    from validator.tasks.rewards.answer_rules import uses_answer_rules_reward
     from validator.tasks.rewards.code_tests import uses_code_tests_reward
     from validator.tasks.rewards.if_checks import uses_if_constraints_reward
 
     functions = dataset_type.reward_functions or []
-    return uses_code_tests_reward(functions) or uses_if_constraints_reward(functions)
+    return uses_code_tests_reward(functions) or uses_if_constraints_reward(functions) or uses_answer_rules_reward(functions)
 
 
 def is_absolutely_scored_grpo(task: RawTask) -> bool:
@@ -430,9 +431,7 @@ def freeform_penalty_policy(task: QuantFreeformRawTask) -> QuantFreeformPenalty:
     cap = base + task.bar_cap
     if task.penalty_curvature is None or task.penalty_knee is None:
         return QuantFreeformPenalty.cliff(cap, unit=task.penalty_unit)
-    return QuantFreeformPenalty(
-        knee=base + task.penalty_knee, curvature=task.penalty_curvature, cap=cap, unit=task.penalty_unit
-    )
+    return QuantFreeformPenalty(knee=base + task.penalty_knee, curvature=task.penalty_curvature, cap=cap, unit=task.penalty_unit)
 
 
 # The statuses of a task that has left data prep and can still be handed to miners. A compression task in one of them always has
