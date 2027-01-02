@@ -310,8 +310,8 @@ _CODE_HEAD = '''def code_rules_reward(
     import json
     import re
 
-    version = "1/code-rules"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
-    stdlib_modules = ("sys", "math", "collections", "heapq", "itertools", "bisect", "functools", "re", "string", "json")
+    version = "2/code-rules"  # noqa: F841  part of the source, so the function's hash changes with its behaviour
+    stdlib_modules = ("sys", "math", "collections", "heapq", "itertools", "bisect", "functools", "re", "string", "json", "typing", "__future__")
     first_words = (20, 120)
 
 '''
@@ -332,6 +332,8 @@ _CODE_TAIL = r'''
         line_end = r.find("\n", start)
         if line_end < 0 or line_end > close or r[start + 3 : line_end].rstrip(" \t") != "python":
             return None
+        if r[r.rfind("\n", 0, start) + 1 : start].strip(" \t"):
+            return None  # the opening fence does not open its line
         if r[r.rfind("\n", 0, close) + 1 : close].strip(" \t"):
             return None  # the closing fence does not open its line
         after_end = r.find("\n", close)

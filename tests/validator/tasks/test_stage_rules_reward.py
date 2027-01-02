@@ -291,3 +291,35 @@ def test_the_maths_gold_self_test_passes_on_a_set_with_ruled_rows():
     from validator.tasks.rewards.math_answer import math_answer_reward_function
 
     assert grpo_absolute._gold_pass_score(math_answer_reward_function(), ruled) == 1.0  # the plain grader: unchanged
+
+
+# ---- review f781ac4f fixes ----------------------------------------------------------------------------------------------
+
+ARG_STRLEN = 131072  # Linux MAX_ARG_STRLEN: the longest single env string a pod's exec accepts
+ENV_HEADROOM = 2048  # fail here well before a pod would fail at exec
+
+
+@pytest.mark.parametrize("factory", [stage_rules.code_rules_reward_function, stage_rules.math_rules_reward_function])
+def test_the_stage_dataset_type_fits_one_env_string(factory):
+    """docker_evaluation passes DATASET_TYPE as one env string; over MAX_ARG_STRLEN the pod never starts."""
+    dataset_type = GrpoDatasetType(field_prompt="prompt", reward_functions=[factory()], extra_column="extra")
+    assert len(dataset_type.model_dump_json().encode()) < ARG_STRLEN - ENV_HEADROOM
+
+
+def test_both_stdlib_lists_agree():
+    listed = stage_rules.CODE_RULES_REWARD_SOURCE.split("stdlib_modules = (", 1)[1].split(")", 1)[0]
+    assert tuple(name.strip().strip('"') for name in listed.split(",")) == sir.STDLIB_MODULES
+
+
+def test_typed_starter_code_keeps_stdlib_only():
+    typed = (
+        "from __future__ import annotations\nfrom typing import List\n\n\n"
+        "def solve(xs: List[int]) -> int:\n    return sum(xs)\n"
+    )
+    row = _code_row(["own:stdlib_only"], [{}])
+    assert CODE["rule_results"](_fence(typed), row) == {"own:single_code_block": True, "own:stdlib_only": True}
+
+
+def test_the_opening_fence_must_open_its_line():
+    assert CODE["split_code"]("Here: " + _fence()) is None
+    assert CODE["split_code"]("Here:\n  " + _fence()) is not None

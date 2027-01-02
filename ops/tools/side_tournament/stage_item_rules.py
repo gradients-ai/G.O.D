@@ -48,8 +48,10 @@ HEADING_PAIRS = {MATHS: (("Working", "Result"),), CODE: (("Approach", "Code"), (
 CODE_HEADING = "Code"  # the code block goes under this heading (own:md_headings on code)
 FUNCTION_NAMES = ("solve", "main", "run")  # own:named_function
 # own:stdlib_only: the modules a ruled program may import. json is in the list because the function-call rows' prompt asks
-# for print(json.dumps(result)).
-STDLIB_MODULES = ("sys", "math", "collections", "heapq", "itertools", "bisect", "functools", "re", "string", "json")
+# for print(json.dumps(result)); typing and __future__ because their starter code may be typed (List[int]).
+STDLIB_MODULES = (
+    "sys", "math", "collections", "heapq", "itertools", "bisect", "functools", "re", "string", "json", "typing", "__future__"
+)  # fmt: skip
 MAX_LINES_RANGE = (60, 120)  # own:max_lines: the program's non-blank lines at most N (at least 40; see the docs)
 CODE_FIRST_WORDS = (20, 120)  # own:code_position "first": the prose words after the block
 

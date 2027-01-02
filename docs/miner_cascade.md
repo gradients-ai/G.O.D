@@ -598,7 +598,7 @@ Maths second rules (percent of second slots):
 | `punctuation:punctuation_exclamation` | The IFEval check | 10 |
 | `detectable_format:number_highlighted_sections` (1-3) | The IFEval check | 10 |
 
-**Code: how the program is given.** Every ruled code question first asks: "Reply with exactly one fenced code block, opened with ```python, holding the whole program; put any explanation outside it. The rules below about your text apply to the words outside the code block." That is `own:single_code_block`, always the first rule: the reply holds exactly two ` ``` ` fences; the first opens a line that reads ` ```python ` (trailing spaces or tabs allowed); the closing fence starts its line and nothing follows it on that line. The program is the text between them; the prose is everything outside. The tests run the program as on every code question (the grader's last fenced block is this one block). Prose rules read the prose only; code rules read the program's text only, by scanning its lines: the program is never run, imported or parsed for a rule.
+**Code: how the program is given.** Every ruled code question first asks: "Reply with exactly one fenced code block, opened with ```python, holding the whole program; put any explanation outside it. The rules below about your text apply to the words outside the code block." That is `own:single_code_block`, always the first rule: the reply holds exactly two ` ``` ` fences; the first is alone at the start of a line that reads ` ```python ` (spaces or tabs before it, and trailing spaces or tabs, allowed); the closing fence starts its line and nothing follows it on that line. The program is the text between them; the prose is everything outside. The tests run the program as on every code question (the grader's last fenced block is this one block). Prose rules read the prose only; code rules read the program's text only, by scanning its lines: the program is never run, imported or parsed for a rule.
 
 Code primary rules (core):
 
@@ -610,7 +610,7 @@ Code primary rules (core):
 | `own:complexity_line` | In the prose, a line `Time complexity: O(...)` (optional `**` around it) | 13 |
 | `own:named_function` | A program line starting `def NAME(` (NAME one of `solve`, `main`, `run`, no indentation), and a later line that calls `NAME(` | 12 |
 | `own:docstring` | The first line starting `def ` is followed (after blank lines) by a `"""` or `'''` string of at least 5 words | 10 |
-| `own:stdlib_only` | Every `import X` / `from X import` names only `sys`, `math`, `collections`, `heapq`, `itertools`, `bisect`, `functools`, `re`, `string`, `json` (or their submodules); no `__import__` and no `importlib` anywhere in the program | 10 |
+| `own:stdlib_only` | Every `import X` / `from X import` names only `sys`, `math`, `collections`, `heapq`, `itertools`, `bisect`, `functools`, `re`, `string`, `json`, `typing`, `__future__` (or their submodules); no `__import__` and no `importlib` anywhere in the program | 10 |
 | `own:max_lines` | At most N non-blank program lines (N 60-120) | 5 |
 | the tail | `keywords:existence` (1-3 words), `detectable_content:postscript` (the IFEval checks, on the prose) | 5 |
 
@@ -643,7 +643,7 @@ Phrasings (one is drawn per rule; IFEval rules use the IF set's templates in [`b
 | Code | `own:complexity_line` | Outside the code block, add a line "Time complexity: O(...)" that states the time complexity of your program. / State the time complexity on its own line outside the code, written as "Time complexity: O(...)". |
 | Code | `own:named_function` | In the program, write the solution as a top-level function def {name}(...) (no indentation before def) and call {name}( on a later line. / Put the solution in a function named {name}, defined at the top level of the program, and call it on a later line of the program. |
 | Code | `own:docstring` | Give the first top-level function of the program a docstring of at least five words: a triple-quoted string on the line right after its def line. / The first function defined at the top level of the program must open with a triple-quoted docstring of at least five words, on the line after the def. |
-| Code | `own:stdlib_only` | Import only from these standard library modules: sys, math, collections, heapq, itertools, bisect, functools, re, string, json (no other import, no \_\_import\_\_, no importlib). |
+| Code | `own:stdlib_only` | Import only from these standard library modules: sys, math, collections, heapq, itertools, bisect, functools, re, string, json, typing, \_\_future\_\_ (no other import, no \_\_import\_\_, no importlib). |
 | Code | `own:max_lines` | Keep the program to at most {n} non-blank lines. / The program may have no more than {n} lines that are not blank. |
 | Code | `own:explanation_budget` | Keep the text outside the code block to at most {n} words. / Use no more than {n} words outside the code block. |
 | Code | `own:stem_quote` | Outside the code block, quote in double quotes at least {n} consecutive words of the problem statement. / In your text outside the code, include a quotation of at least {n} consecutive words from the problem, in "double quotes". |
