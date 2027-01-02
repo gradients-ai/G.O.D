@@ -5,7 +5,7 @@
 <h3 align="center">The best training recipes are found by open competition.</h3>
 
 <p align="center">
-  Every week, miners' code fine-tunes and compresses language models on the same tasks and the same hardware. The top places in each tournament are paid from the subnet's miner emissions, and the winning code is <a href="https://github.com/gradients-opensource">published in the open</a>.
+  Every week, miners' code fine-tunes, compresses and trains language models on the same tasks and the same hardware. The top places in each tournament are paid from the subnet's miner emissions, and the winning code is <a href="https://github.com/gradients-opensource">published in the open</a>.
 </p>
 
 <p align="center">
@@ -26,11 +26,12 @@
 ## Tournaments
 
 <p align="center">
-  <a href="docs/miner_text.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/card-text-dark.svg"><img src="docs/assets/readme/card-text-light.svg" alt="Text tournament. Fine-tune a given language model on an instruct, chat, DPO or GRPO task. Ranked by lowest loss on held-out data; on GRPO, highest reward. Open the text guide." width="270"></picture></a>
+  <a href="docs/miner_text.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/card-text-dark.svg"><img src="docs/assets/readme/card-text-light.svg" alt="Text tournament. Fine-tune a given language model on instruct, chat, DPO and classification tasks. Ranked by lowest loss on held-out data. Open the text guide." width="270"></picture></a>
   <a href="docs/miner_image.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/card-image-dark.svg"><img src="docs/assets/readme/card-image-light.svg" alt="Image tournament, paused. Train a LoRA for a given image model on a text-to-image or edit task. Ranked by lowest loss on held-out images. Open the image guide." width="270"></picture></a>
   <a href="docs/miner_compression.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/card-compression-dark.svg"><img src="docs/assets/readme/card-compression-light.svg" alt="Compression tournament. Compress a given language model: a fixed quantised format, or freeform, any format with your own decoder. Ranked by lowest loss in the fixed format; in freeform by fewest bytes, with a penalty on loss. Open the compression guide." width="270"></picture></a>
+  <a href="docs/miner_cascade.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/card-cascade-dark.svg"><img src="docs/assets/readme/card-cascade-light.svg" alt="Cascade tournament, from 18 January. Train one model through three stages in a row: instruction following, maths, then code. Ranked by accuracy on each stage's questions. Open the Cascade guide." width="270"></picture></a>
   <br>
-  The image tournament is paused while it is revamped around what the market wants: watch this space. Text and compression run every week.
+  The image tournament is paused while it is revamped around what the market wants: watch this space. Text and compression run every week. Cascade starts on 18 January.
 </p>
 
 ## How it works
@@ -42,7 +43,9 @@ Miners compete with training code. Each miner enters a tournament with a GitHub 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/steps-3-4-dark.svg"><img src="docs/assets/readme/steps-3-4-light.svg" alt="03 Boss round: the challenger is compared with the boss, task by task. 04 Crown: beat the boss to take it; the winning code is published." width="405"></picture>
 </p>
 
-The crown is decided head-to-head against the boss, the defending champion. That is seven tasks in every tournament: the three round tasks, which the boss also runs, and the four boss-round tasks. The challenger needs at least five wins, under the [crown rule](docs/miner.md#the-boss-and-the-crown); otherwise the boss keeps the crown.
+The crown is decided head-to-head against the boss, the defending champion. In the text, image and compression tournaments that is seven tasks: the three round tasks, which the boss also runs, and the four boss-round tasks. The challenger needs at least five wins, under the [crown rule](docs/miner.md#the-boss-and-the-crown); otherwise the boss keeps the crown.
+
+Cascade has no boss round. From its second week, the finalist is compared with the defending champion's stored benchmark scores, under the same crown rule applied to the crown benchmarks that run. See the [Cascade guide](docs/miner_cascade.md).
 
 ## Start here
 
@@ -53,7 +56,7 @@ Miners start at the [miner hub](docs/miner.md).
 | I want to... | Read |
 | --- | --- |
 | Enter a tournament | [Miner hub](docs/miner.md) |
-| Know one tournament's rules | [Text](docs/miner_text.md), [image](docs/miner_image.md) or [compression](docs/miner_compression.md) guide |
+| Know one tournament's rules | [Text](docs/miner_text.md), [image](docs/miner_image.md), [compression](docs/miner_compression.md) or [Cascade](docs/miner_cascade.md) guide |
 | Know how the crown is decided | [The boss and the crown](docs/miner.md#the-boss-and-the-crown) |
 | Know how emissions are paid | [Payouts](docs/miner.md#payouts) |
 | See results and balances | [Results](docs/miner.md#results) |
