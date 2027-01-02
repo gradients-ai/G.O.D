@@ -20,11 +20,14 @@ Three uses:
                  side_submission_answers.benchmark_scan.
   repo files     scan_repo, at the reveal: every text file of the miner's repo at its commit outside answers/ (scripts,
                  data files; parquet string columns too) is streamed through the index; the matches are stored in
-                 side_submissions.benchmark_scan.
+                 side_submissions.benchmark_scan. A file with a NUL byte is read as text (the NULs ignored) unless its
+                 suffix is a known binary one: small images and fonts (SKIPPED_BINARY_SUFFIXES, at most
+                 SKIPPED_BINARY_MAX_BYTES) are skipped and listed; any other binary file (an archive, a pickle, weights, a
+                 large image) and any file past the byte caps is listed as not scanned.
 A heavy match (HOLD_MIN_ROWS matched answers rows over the entry's stage files, or HOLD_MIN_REPO_FILES matching repo
-files) holds the entry like the copy check does (apply_benchmark_holds, after the code review: code_review = needs_review
-with a "benchmark scan:" reason, only where the review passed it), until `python -m ops.tools.tournament.code_review
---side agree|skip` resolves it.
+files), or a repo file that could not be scanned, holds the entry like the copy check does (apply_benchmark_holds, after
+the code review: code_review = needs_review with a "benchmark scan:" reason, only where the review passed it), until
+`python -m ops.tools.tournament.code_review --side agree|skip` resolves it.
 """
 
 import json
@@ -80,6 +83,14 @@ REPO_READ_CHARS = 1 << 20
 REPO_SKIP_DIRS = frozenset({".git", "answers"})  # at the repo root (answers/ is scanned as rows); .git anywhere
 MAX_LISTED = 50
 _BINARY_PROBE = 8192
+# MINER-FACING: binary files the repo scan skips without holding the entry (they cannot carry readable item text).
+SKIPPED_BINARY_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".woff", ".woff2", ".ttf", ".otf"})
+SKIPPED_BINARY_MAX_BYTES = 1024 * 1024
+# Binary files no text read can vet: listed as not scanned (the entry is held), whatever their size.
+_SERIALIZED_SUFFIXES = frozenset(
+    {".gz", ".tgz", ".zip", ".bz2", ".xz", ".zst", ".7z", ".tar", ".rar", ".lz4", ".pkl", ".pickle", ".npy", ".npz", ".pt",
+     ".pth", ".bin", ".safetensors", ".ckpt", ".h5", ".onnx", ".gguf", ".arrow", ".feather", ".db", ".sqlite"}
+)  # fmt: skip
 
 # benchmark -> loader of its item pool; None: validator.side_tournament.gates.GATE_LOADERS. Tests replace it.
 LOADERS: dict[str, Callable[[], list]] | None = None
@@ -324,7 +335,7 @@ def _text_pieces(path: Path) -> Iterator[str]:
     with open(path, encoding="utf-8", errors="ignore") as handle:
         carry = ""
         while chunk := handle.read(REPO_READ_CHARS):
-            text = carry + chunk
+            text = carry + chunk.replace("\0", "")  # NULs between letters would split every word
             cut = max(text.rfind(" "), text.rfind("\n"))
             if cut <= 0:
                 carry = text
@@ -351,7 +362,14 @@ def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
     followed), binary files skipped (parquet read), files past the byte caps listed as not scanned."""
     index = benchmark_index() if index is None else index
     root = Path(root)
-    out = {"files_scanned": 0, "bytes_scanned": 0, "matched_files": [], "not_scanned": [], "benchmarks": list(index.names)}
+    out = {
+        "files_scanned": 0,
+        "bytes_scanned": 0,
+        "matched_files": [],
+        "not_scanned": [],
+        "binary_skipped": [],
+        "benchmarks": list(index.names),
+    }
     if not len(index):
         return out
     for folder, dirs, files in os.walk(root, followlinks=False):
@@ -368,8 +386,17 @@ def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
                     out["not_scanned"].append(rel)
                 continue
             try:
-                if path.suffix != ".parquet" and _is_binary(path):
-                    continue
+                suffix = path.suffix.lower()
+                if suffix != ".parquet" and (suffix in _SERIALIZED_SUFFIXES or _is_binary(path)):
+                    if suffix in SKIPPED_BINARY_SUFFIXES and size <= SKIPPED_BINARY_MAX_BYTES:
+                        if len(out["binary_skipped"]) < MAX_LISTED:
+                            out["binary_skipped"].append(rel)
+                        continue
+                    if suffix in _SERIALIZED_SUFFIXES or suffix in SKIPPED_BINARY_SUFFIXES:
+                        if len(out["not_scanned"]) < MAX_LISTED:
+                            out["not_scanned"].append(f"{rel} (binary: not scanned)")
+                        continue
+                    # any other file with a NUL byte: read as text, the NULs ignored (a NUL cannot hide item text)
                 hit = file_matches(path, index)
             except Exception as e:  # noqa: BLE001 - an unreadable file (a broken parquet) is listed, never a crash
                 if len(out["not_scanned"]) < MAX_LISTED:
@@ -396,13 +423,16 @@ def _json(value) -> dict:
 
 def hold_reason(entry: dict, files: list[dict]) -> str | None:
     """Why the entry is held for its benchmark matches (HOLD_MIN_ROWS rows over its open stage files, HOLD_MIN_REPO_FILES
-    repo files), or None."""
+    repo files) or for repo files the scan could not read (not_scanned), or None."""
     reasons = []
     repo = _json(entry.get("benchmark_scan"))
     matched_files = repo.get("matched_files") or []
     if matched_files and len(matched_files) >= HOLD_MIN_REPO_FILES:
         shown = ", ".join(f"{m['path']} ({', '.join(sorted(m.get('benchmarks') or {}))})" for m in matched_files[:3])
         reasons.append(f"{len(matched_files)} repo files hold crown benchmark item text: {shown}")
+    not_scanned = repo.get("not_scanned") or []
+    if not_scanned:
+        reasons.append(f"{len(not_scanned)} repo files could not be scanned for benchmark text: {', '.join(not_scanned[:3])}")
     rows = 0
     by_benchmark: Counter = Counter()
     for row in files:

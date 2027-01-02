@@ -156,7 +156,28 @@ def test_the_repo_scan_reads_every_text_file_but_answers_and_git(index, tmp_path
         {"path": "data/extra.parquet", "benchmarks": {"lcb": len(LCB_ITEM.split()) - 12}},
         {"path": "train.py", "benchmarks": {"mmlu_pro": len(MMLU_ITEM.split()) - 12}},
     ]
-    assert out["files_scanned"] == 3 and out["not_scanned"] == ["broken.parquet (ArrowInvalid)"]
+    assert out["files_scanned"] == 3
+    assert out["not_scanned"] == ["broken.parquet (ArrowInvalid)", "weights.bin (binary: not scanned)"]
+
+
+def test_binary_looking_files_are_read_as_text_or_listed_and_hold_the_entry(index, tmp_path):
+    """Review M5 (red team R13): a text file with a NUL near its start, NULs between its letters, an archive or weights
+    are no longer skipped silently; only small images and fonts are."""
+    import gzip
+
+    (tmp_path / "items.txt").write_bytes(b"\0" + AIME_ITEM.encode())
+    (tmp_path / "spread.txt").write_bytes("\0".join(LCB_ITEM).encode())
+    (tmp_path / "items.txt.gz").write_bytes(gzip.compress(AIME_ITEM.encode()))
+    (tmp_path / "adapter.safetensors").write_bytes(b"{}" + b"\0" * 64)
+    (tmp_path / "logo.png").write_bytes(b"\x89PNG\0\0" + b"x" * 100)
+    out = contamination.scan_repo(tmp_path, index)
+    assert sorted(m["path"] for m in out["matched_files"]) == ["items.txt", "spread.txt"]
+    assert sorted(out["not_scanned"]) == ["adapter.safetensors (binary: not scanned)", "items.txt.gz (binary: not scanned)"]
+    assert out["binary_skipped"] == ["logo.png"]
+    unscanned = {"hotkey": "a", "benchmark_scan": json.dumps({"matched_files": [], "not_scanned": out["not_scanned"]})}
+    assert "could not be scanned" in contamination.hold_reason(unscanned, [])
+    skipped_only = {"hotkey": "a", "benchmark_scan": json.dumps({"matched_files": [], "binary_skipped": ["logo.png"]})}
+    assert contamination.hold_reason(skipped_only, []) is None
 
 
 def test_a_long_file_is_matched_across_read_pieces(index, tmp_path, monkeypatch):

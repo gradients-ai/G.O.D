@@ -15,6 +15,8 @@ Cascade stages (build plan C10). Each stage's answers file is scanned against th
     code    statement legend + test inputs and outputs      13       dropped (df)           off / off
             + decoded literals and hidden-test phrases (decode_literals, test_inputs: a row's escapes, base64 pieces and
             number lists read, and 3 hidden-test inputs or small numeric tests of one pool question; W1-b case 6)
+            + rare-word containment (rare_words: most of a pool statement's rare words in one window, so filler
+            words, punctuation or reordering do not hide it) and ROT13, reversed, percent and hex forms of a row
 
 "Boilerplate" n-grams are those in more than boilerplate_max_share of the stage's question texts (and at least
 boilerplate_min_docs of them): "the first line contains a single integer n", the IF constraint templates ("your entire
@@ -64,6 +66,17 @@ _NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 FRAGMENT_WORDS = 5
 # An answer shorter than NGRAM words counts only with a question fragment this many words around it.
 FRAGMENT_WINDOW_WORDS = 40
+# MINER-FACING: rare-word containment (code, StageScanConfig.rare_words). A pool question's rare statement words are the
+# letter words of at least BAG_MIN_LETTERS letters in its legend found in at most BAG_MAX_DF_SHARE of the stage's question
+# statements (names, objects, terms of that story); a row with BAG_MIN_SHARE of them (at least BAG_MIN_WORDS) within one
+# window of BAG_WINDOW_WORDS words is dropped. It catches a statement with filler words, punctuation or line breaks put
+# between its words, or reordered, which no 13-gram matches. Bot defaults, to be measured on the built set (T-CODE).
+BAG_MIN_LETTERS = 4
+BAG_MAX_DF_SHARE = 0.002
+BAG_MIN_WORDS = 10
+BAG_MIN_SHARE = 0.6
+BAG_WINDOW_WORDS = 1024
+_BAG_WORD = re.compile(rf"[^\W\d_]{{{BAG_MIN_LETTERS},}}")
 # Placeholder: to be set on a held-out paraphrase set (D5: <= 1% false drops). See evaluate_threshold.
 EMBED_THRESHOLD = 0.85
 EMBED_BATCH_SIZE = 64
@@ -91,6 +104,12 @@ def words(text: str) -> list[str]:
         return []
     folded = unicodedata.normalize("NFKC", text).casefold().translate(_CONFUSABLES)
     return _WHITESPACE.sub(" ", folded).strip().split(" ")
+
+
+def bag_tokens(text: str) -> list[str]:
+    """The letter words of at least BAG_MIN_LETTERS letters, folded as words() folds them (NFKC, casefold, look-alikes)."""
+    folded = unicodedata.normalize("NFKC", text).casefold().translate(_CONFUSABLES)
+    return _BAG_WORD.findall(folded)
 
 
 def chunk_spans(n_words: int, chunk_words: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP_WORDS) -> list[tuple[int, int]]:
@@ -157,6 +176,9 @@ class PoolIndex:
         # small all-numeric tests (code), matched on a row's numbers: same shape as _inputs
         self._pairs: dict[int, dict[int, int]] = {}
         self._input_phrases: list[tuple[str, ...]] = []
+        # rare words (code): word -> the pool question numbers whose statement has it, and each question's rare word count
+        self._bag: dict[str, list[int]] = {}
+        self._bag_sizes: dict[int, int] = {}
         self.n_questions = 0
 
     def add(self, question: str, answer: str) -> None:
@@ -191,6 +213,34 @@ class PoolIndex:
         table = tables.setdefault(len(toks), {})
         h = _phrase_hash(toks)
         table[h] = question_number if table.get(h, question_number) == question_number else -1
+
+    def add_rare_words(self, question_number: int, rare: Iterable[str]) -> None:
+        """Index a pool question's rare statement words (bag_words, rare in the stage's question set) for the containment
+        match (bag_hit); a question with fewer than BAG_MIN_WORDS of them is not indexed."""
+        rare = set(rare)
+        if len(rare) < BAG_MIN_WORDS:
+            return
+        self._bag_sizes[question_number] = len(rare)
+        for word in rare:
+            self._bag.setdefault(word, []).append(question_number)
+
+    def bag_hit(self, text: str) -> bool:
+        """True when a window of the text holds BAG_MIN_SHARE of one pool question's rare statement words (and at least
+        BAG_MIN_WORDS): its statement, whatever was put between, around or in place of its other words (filler words,
+        punctuation, reordering, a paraphrase that keeps the names and terms)."""
+        if not self._bag:
+            return False
+        toks = bag_tokens(text)
+        for start, end in chunk_spans(len(toks), BAG_WINDOW_WORDS, BAG_WINDOW_WORDS // 2):
+            counts: dict[int, int] = {}
+            for word in set(toks[start:end]):
+                for question in self._bag.get(word, ()):
+                    counts[question] = counts.get(question, 0) + 1
+            for question, count in counts.items():
+                size = self._bag_sizes[question]
+                if count >= BAG_MIN_WORDS and count >= BAG_MIN_SHARE * size:
+                    return True
+        return False
 
     def drop_public_phrases(self, texts: Iterable[str]) -> int:
         """Stop matching the test phrases these texts hold (the question set's statements: a pool question's test that
@@ -279,12 +329,21 @@ def row_ngram_hit(completion: str, index: PoolIndex, chunk_words: int = CHUNK_WO
     toks = words(completion)
     if any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap)):
         return True
+    if index.bag_hit(completion):
+        return True
     if not index.decode_literals:
         return False
     decoded = decoded_texts(completion)
-    for text in decoded:
+    # the letter transforms (ROT13, reversed, percent) count by words only: their numbers are not the row's
+    for text in (*decoded, *transformed_texts(completion)):
+        if index.bag_hit(text):
+            return True
         # A decoded text's numbers alone ("(1, 4), (1, 5)" read as "1 4 1 5") match generic number runs of the pool's
         # tests: only n-grams with a word count here; tests of numbers are the test phrases' (test_inputs_hit).
+        toks = [t if not _NUMBER.fullmatch(t) else "\x00" for t in words(text)]
+        if any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap)):
+            return True
+    for text in transformed_texts(completion):
         toks = [t if not _NUMBER.fullmatch(t) else "\x00" for t in words(text)]
         if any(index.chunk_hit(toks[a:b]) for a, b in chunk_spans(len(toks), chunk_words, overlap)):
             return True
@@ -309,7 +368,13 @@ _BASE64_MIN_CHARS = 64
 # a run of at least 16 integers separated by commas (a byte or character-code list)
 _INT_RUN = re.compile(r"\d{1,7}(?:\s*,\s*\d{1,7}){15,}")
 _DIGITS = re.compile(r"\d+")
+_HEX_TEXT = re.compile(r"[0-9a-fA-F]+")
+_PERCENT = re.compile(r"%[0-9a-fA-F]{2}")
+PERCENT_MIN_ESCAPES = 16
 MAX_DECODED_CHARS = 1 << 22  # per decoded text: a row cannot make the scan decode without bound
+_ROT13 = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm"
+)
 
 
 def _char(code: int) -> str:
@@ -338,6 +403,8 @@ def _base64_texts(text: str) -> Iterator[str]:
         joined = "".join(_BASE64_PIECE.findall(match.group(0))).replace("=", "")
         if len(joined) < _BASE64_MIN_CHARS or joined.isdigit():
             continue
+        if _HEX_TEXT.fullmatch(joined) and len(joined) % 2 == 0:  # hex pieces: the bytes they spell
+            yield bytes.fromhex(joined[: 2 * MAX_DECODED_CHARS]).decode("utf-8", errors="ignore")
         if len(joined) % 4 == 1:  # not a whole base64 text: its last character cannot be decoded
             joined = joined[:-1]
         try:
@@ -357,9 +424,21 @@ def _int_texts(text: str) -> Iterator[str]:
             yield "".join(_char(code) for code in codes)
 
 
+def transformed_texts(text: str) -> Iterator[str]:
+    """The text as the simple letter transforms would hide it: ROT13, reversed, and percent-decoded (when it holds at
+    least PERCENT_MIN_ESCAPES %XX escapes)."""
+    from urllib.parse import unquote
+
+    yield text.translate(_ROT13)
+    yield text[::-1]
+    if sum(1 for _ in itertools.islice(_PERCENT.finditer(text), PERCENT_MIN_ESCAPES)) >= PERCENT_MIN_ESCAPES:
+        yield unquote(text[:MAX_DECODED_CHARS])
+
+
 def decoded_texts(text: str) -> list[str]:
-    """What a row's literals say once read: the text as literals (literal_text), each base64 run (its pieces joined) and
-    each integer list decoded, each of those read as literals in turn. One level: a decoded text is not decoded again."""
+    """What a row's literals say once read: the text as literals (literal_text), each base64 run (its pieces joined; hex
+    pieces as hex too) and each integer list decoded, each of those read as literals in turn. One level: a decoded text is
+    not decoded again."""
     out = [literal_text(text)]
     for decoded in (*_base64_texts(text), *_int_texts(text)):
         out.append(decoded)
@@ -380,6 +459,7 @@ class StageScanConfig:
     embed_threshold: float  # stage 2 (embedding) threshold; placeholder until tuned on a GPU (D5)
     decode_literals: bool = False  # also match the texts decoded from a row's literals (decoded_texts)
     test_inputs: bool = False  # index each pool question's test inputs (PoolIndex.add_test_inputs)
+    rare_words: bool = False  # index each pool question's rare statement words (PoolIndex.add_rare_words)
 
 
 # Per-stage settings. Only code is checked on real data, and only on a small set: the 414-problem code question set sample
@@ -423,6 +503,7 @@ STAGE_SCAN: dict[stages.Stage, StageScanConfig] = {
         embed_threshold=EMBED_THRESHOLD,
         decode_literals=True,
         test_inputs=True,
+        rare_words=True,
     ),
 }
 MAX_TEST_WORDS = 256  # per test input and per test output indexed for the code stage (bounds the index)
@@ -567,6 +648,19 @@ def build_stage_index(
         for number, (_, extra) in enumerate(pool_items):
             index.add_test_inputs(number, test_pairs(extra, hidden_only=True))
         index.drop_public_phrases(str(prompt) for prompt, _ in (pool_items if corpus_items is None else corpus_items))
+    if cfg.rare_words:
+        bags = [set(bag_tokens(question)) for question, _ in pairs]
+        wanted = set().union(*bags) if bags else set()
+        df: dict[str, int] = {}
+        corpus = pairs if corpus_items is None else (pool_texts(stage, prompt, extra) for prompt, extra in corpus_items)
+        n_docs = 0
+        for question, _ in corpus:
+            n_docs += 1
+            for word in set(bag_tokens(question)) & wanted:
+                df[word] = df.get(word, 0) + 1
+        limit = max(1.0, BAG_MAX_DF_SHARE * n_docs)
+        for number, bag in enumerate(bags):
+            index.add_rare_words(number, (word for word in bag if df.get(word, 0) <= limit))
     return index
 
 

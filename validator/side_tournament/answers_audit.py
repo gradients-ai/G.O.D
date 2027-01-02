@@ -4,10 +4,13 @@ like a carrier of data or weights?
 clean.py drops rows with a base64 or hex run of 200 characters and the scans drop rows near a pool question; a file can
 still carry weights or data in shorter pieces: decimal numbers a script decodes into tensors, base64 cut into 150-character
 pieces, benchmark questions appended after a short real answer. profile_answers measures, per file: rows per id, length
-percentiles, character-class shares, entropy per row, the share of rows of each carrier form below, and the 20 longest and
-20 highest-entropy rows (truncated). A form whose share and count pass its threshold makes the file `suspicious`, with one
-reason per form. The review writes the profile to ./_answers/<stage>_profile.json for the reviewer; a suspicious profile
-alone holds the miner (review.py, decision Q7).
+percentiles, character-class shares, entropy per row, the share of rows of each carrier form below, the 20 longest and
+20 highest-entropy rows (truncated) and a random sample of RANDOM_SAMPLE_ROWS rows (drawn with the system's randomness,
+so it cannot be predicted; stratified by length quartile and, for code, with the rows of most text outside their last
+code block; each up to RANDOM_SAMPLE_CHARS, its head and its tail). A form whose share and count pass its threshold makes
+the file `suspicious`, with one reason per form. A profile still running at its deadline stops there and is suspicious
+(PROFILE_BUDGET_S): a file too slow to profile is held, never waved through. The review writes the profile to
+./_answers/<stage>_profile.json for the reviewer; a suspicious profile alone holds the miner (review.py, decision Q7).
 
 Row forms (each row is judged alone; a row may have several):
   mostly_digits    at least DIGIT_ROW_MIN_CHARS characters and at least DIGIT_ROW_SHARE of its non-space characters digits
@@ -22,13 +25,20 @@ Row forms (each row is judged alone; a row may have several):
   question_text    text that reads as a question set: a "Question:" / "Problem:" / "Instruction:" / "Q3." label line (the
                    label, then whitespace: `q.append(x)` is code), or at least MCQ_MIN_OPTIONS lettered option lines
   answer_tail      maths only: more than ANSWER_TAIL_MAX_CHARS characters after the last \\boxed{...}
+  code_side_text   code only: more than CODE_SIDE_TEXT_MAX_CHARS characters of the answer (after the last </think>) outside
+                   its last fenced code block, the one the grader runs (room for a second problem and its solution)
+  code_comments    code only: more than CODE_COMMENT_MAX_CHARS characters of comments and triple-quoted strings in that
+                   block (a docstring carrying another problem's statement)
 
-Pure and CPU only; a 500 MB file costs about one pass of collections.Counter per row.
+Pure and CPU only; a 500 MB file costs about one pass of collections.Counter per row. Every pattern is linear in the row
+(no `\\s*` across lines after a `^`: a row of 500k newlines takes milliseconds).
 """
 
 import json
 import math
+import random
 import re
+import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
@@ -49,6 +59,8 @@ ENTROPY_MIN_CHARS = 64
 HIGH_ENTROPY_BITS = 5.2
 MCQ_MIN_OPTIONS = 3
 ANSWER_TAIL_MAX_CHARS = 200
+CODE_SIDE_TEXT_MAX_CHARS = 4000
+CODE_COMMENT_MAX_CHARS = 3000
 
 # Forms shown in the profile that never make a file suspicious on their own.
 REPORT_ONLY_FORMS = frozenset({"high_entropy"})
@@ -58,6 +70,14 @@ SUSPICIOUS_MIN_ROWS = 3
 
 SAMPLE_ROWS = 20
 SAMPLE_CHARS = 600
+# The reviewer's random sample: RANDOM_SAMPLE_PER_QUARTILE rows of each length quartile, plus (code) RANDOM_SAMPLE_SIDE_ROWS
+# rows of most text outside their last code block; each shown up to RANDOM_SAMPLE_CHARS (head and tail).
+RANDOM_SAMPLE_PER_QUARTILE = 20
+RANDOM_SAMPLE_SIDE_ROWS = 20
+RANDOM_SAMPLE_ROWS = 4 * RANDOM_SAMPLE_PER_QUARTILE + RANDOM_SAMPLE_SIDE_ROWS
+RANDOM_SAMPLE_CHARS = 2000
+# A profile still running this long after it started stops and is suspicious (review.profile_stage_file passes it).
+PROFILE_BUDGET_S = 3600.0
 
 ROW_FORMS = (
     "mostly_digits",
@@ -68,6 +88,8 @@ ROW_FORMS = (
     "high_entropy",
     "question_text",
     "answer_tail",
+    "code_side_text",
+    "code_comments",
 )
 _FORM_TEXT = {
     "mostly_digits": "rows that are mostly digits",
@@ -78,6 +100,8 @@ _FORM_TEXT = {
     "high_entropy": f"rows of {HIGH_ENTROPY_BITS}+ bits of entropy per character",
     "question_text": "rows carrying question text (question labels or lettered options)",
     "answer_tail": f"rows with over {ANSWER_TAIL_MAX_CHARS} characters after the final \\boxed{{}}",
+    "code_side_text": f"code rows with over {CODE_SIDE_TEXT_MAX_CHARS} characters outside their last code block",
+    "code_comments": f"code rows with over {CODE_COMMENT_MAX_CHARS} characters of comments or docstrings in their code block",
 }
 
 _HEX = frozenset("0123456789abcdefABCDEF")
@@ -87,7 +111,10 @@ _TOKEN_SPLIT = re.compile(r"[\s,;\[\]()]+")
 _QUESTION_LABEL = re.compile(
     r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*)?(?:question|problem|instruction|prompt|q)[ \t]*\d*(?:\*\*)?[:.](?:\*\*)?[ \t]+\S"
 )
-_MCQ_OPTION = re.compile(r"(?m)^\s*\(?[A-J][).:]\s+\S")
+# [ \t]*, never \s*: after ^ (every line start) a \s* runs across lines, which is quadratic on a row of newlines
+_MCQ_OPTION = re.compile(r"(?m)^[ \t]*\(?[A-J][).:][ \t]+\S")
+_FENCE = "```"
+_THINK_CLOSE = "</think>"
 _BOXED = "\\boxed{"
 
 
@@ -114,6 +141,7 @@ class AnswersProfile:
     reasons: list[str] = field(default_factory=list)
     longest: list[RowSample] = field(default_factory=list)
     highest_entropy: list[RowSample] = field(default_factory=list)
+    random_sample: list[RowSample] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1, ensure_ascii=False)
@@ -154,6 +182,45 @@ def _has_b64_run(text: str) -> bool:
     return False
 
 
+def code_parts(text: str) -> tuple[str, str]:
+    """(the last fenced code block of the answer, the rest of the answer): the answer is the text after the last </think>
+    (the whole text without one), the block what the grader runs (its tag line dropped); ("", answer) without a closed
+    block. Linear: two rfind calls."""
+    _, close, after = text.rpartition(_THINK_CLOSE)
+    answer = after if close else text
+    end = answer.rfind(_FENCE)
+    start = answer.rfind(_FENCE, 0, end) if end > 0 else -1
+    if start < 0:
+        return "", answer
+    body = answer[start + len(_FENCE) : end]
+    newline = body.find("\n")
+    block = body[newline + 1 :] if newline >= 0 else ""
+    return block, answer[:start] + answer[end + len(_FENCE) :]
+
+
+def comment_chars(code: str) -> int:
+    """Characters of # comments and triple-quoted strings in code (a rough, linear count: no tokenizer)."""
+    total = 0
+    position = 0
+    while position < len(code):
+        hashed = code.find("#", position)
+        quoted = min((i for i in (code.find('"""', position), code.find("'''", position)) if i >= 0), default=-1)
+        if hashed < 0 and quoted < 0:
+            break
+        if quoted < 0 or 0 <= hashed < quoted:
+            end = code.find("\n", hashed)
+            end = len(code) if end < 0 else end
+            total += end - hashed
+            position = end
+        else:
+            quote = code[quoted : quoted + 3]
+            end = code.find(quote, quoted + 3)
+            end = len(code) if end < 0 else end + 3
+            total += end - quoted
+            position = end
+    return total
+
+
 def row_forms(text: str, stage: str, counts: Counter | None = None) -> list[str]:
     """The carrier forms of one completion (see the module docstring)."""
     counts = counts if counts is not None else Counter(text)
@@ -183,7 +250,21 @@ def row_forms(text: str, stage: str, counts: Counter | None = None) -> list[str]
         close = tail.find("}")
         if close >= 0 and len(tail[close + 1 :].strip()) > ANSWER_TAIL_MAX_CHARS:
             forms.append("answer_tail")
+    if stage == "code":
+        block, rest = code_parts(text)
+        if len(rest.strip()) > CODE_SIDE_TEXT_MAX_CHARS:
+            forms.append("code_side_text")
+        if comment_chars(block) > CODE_COMMENT_MAX_CHARS:
+            forms.append("code_comments")
     return forms
+
+
+def _side_share(text: str, stage: str) -> float:
+    """The share of a code row's answer outside its last code block (0 for other stages)."""
+    if stage != "code" or not text:
+        return 0.0
+    _, rest = code_parts(text)
+    return len(rest.strip()) / len(text)
 
 
 def _sample(row_id: str, text: str, entropy: float, forms: list[str]) -> RowSample:
@@ -191,10 +272,44 @@ def _sample(row_id: str, text: str, entropy: float, forms: list[str]) -> RowSamp
     return RowSample(id=row_id, length=len(text), entropy=round(entropy, 3), forms=forms, text=shown)
 
 
-def profile_answers(rows: Iterable[dict], stage: str) -> AnswersProfile:
+def _head_and_tail(text: str, limit: int = RANDOM_SAMPLE_CHARS) -> str:
+    """The text, or its head and tail (three quarters, one quarter) when longer than limit: both ends of a row show."""
+    if len(text) <= limit:
+        return text
+    head, tail = limit * 3 // 4, limit // 4
+    return f"{text[:head]}... [{len(text) - head - tail} characters left out] ...{text[-tail:]}"
+
+
+def random_sample_indices(
+    scored: list[tuple[int, float, int]], side: dict[int, float], rng: random.Random | None = None
+) -> list[int]:
+    """Row indices of the reviewer's random sample: RANDOM_SAMPLE_PER_QUARTILE random rows of each length quartile, then
+    the RANDOM_SAMPLE_SIDE_ROWS rows of highest side share (side: index -> share of text outside the last code block;
+    empty for other stages: more random rows instead). rng: the system's randomness unless a test passes one."""
+    rng = rng or random.SystemRandom()
+    by_length = sorted(scored, key=lambda item: (item[0], item[2]))
+    picked: list[int] = []
+    quarter = max(1, math.ceil(len(by_length) / 4))
+    for start in range(0, len(by_length), quarter):
+        stratum = [index for _, _, index in by_length[start : start + quarter]]
+        picked += rng.sample(stratum, min(RANDOM_SAMPLE_PER_QUARTILE, len(stratum)))
+    chosen = set(picked)
+    if side:
+        ranked = sorted((index for index in side if index not in chosen and side[index] > 0), key=lambda i: (-side[i], i))
+        extra = ranked[:RANDOM_SAMPLE_SIDE_ROWS]
+    else:
+        rest = [index for _, _, index in scored if index not in chosen]
+        extra = rng.sample(rest, min(RANDOM_SAMPLE_SIDE_ROWS, len(rest)))
+    return sorted(chosen | set(extra))
+
+
+def profile_answers(rows: Iterable[dict], stage: str, deadline: float | None = None) -> AnswersProfile:
     """The profile of one stage's cleaned answers rows ({"id", "completion"[, "score"]}). rows may be a scan.RowsFile:
-    it is read twice (the profile, then the sample rows), a row at a time."""
+    it is read twice (the profile, then the sample rows), a row at a time. deadline (time.monotonic()): a profile still
+    running then stops at that row and is suspicious (the file is held for a person, never passed unprofiled)."""
     profile = AnswersProfile(stage=stage, rows=0)
+    side: dict[int, float] = {}
+    timed_out = None
     per_id: Counter = Counter()
     lengths: list[int] = []
     entropies: list[float] = []
@@ -202,6 +317,9 @@ def profile_answers(rows: Iterable[dict], stage: str) -> AnswersProfile:
     form_rows = Counter()
     scored: list[tuple[int, float, int]] = []  # (length, entropy, row index)
     for index, row in enumerate(rows):
+        if deadline is not None and time.monotonic() > deadline:
+            timed_out = index
+            break
         text = str(row.get("completion", ""))
         per_id[str(row.get("id", ""))] += 1
         counts = Counter(text)
@@ -223,6 +341,8 @@ def profile_answers(rows: Iterable[dict], stage: str) -> AnswersProfile:
             classes[key] += n
         form_rows.update(row_forms(text, stage, counts))
         scored.append((len(text), entropy, index))
+        if stage == "code":
+            side[index] = _side_share(text, stage)
     n_rows = profile.rows = len(scored)
 
     profile.ids = len(per_id)
@@ -255,12 +375,21 @@ def profile_answers(rows: Iterable[dict], stage: str) -> AnswersProfile:
         profile.forms[form] = {"rows": count, "share": round(share, 4)}
         if form not in REPORT_ONLY_FORMS and count >= SUSPICIOUS_MIN_ROWS and share > SUSPICIOUS_SHARE:
             profile.reasons.append(f"{_FORM_TEXT[form]}: {count} of {n_rows} ({share:.1%})")
+    if timed_out is not None:
+        profile.reasons.append(f"the profile passed its time budget after {timed_out} rows: the rest was not profiled")
     profile.suspicious = bool(profile.reasons)
 
     longest = sorted(scored, key=lambda item: (-item[0], item[2]))[:SAMPLE_ROWS]
     highest = sorted(scored, key=lambda item: (-item[1], item[2]))[:SAMPLE_ROWS]
-    wanted = {index for _, _, index in longest + highest}
-    picked = {index: row for index, row in enumerate(rows) if index in wanted}  # a second pass: only the sample rows
+    randomly = random_sample_indices(scored, side)
+    wanted = {index for _, _, index in longest + highest} | set(randomly)
+    picked: dict[int, dict] = {}
+    last = max(wanted, default=-1)
+    for index, row in enumerate(rows):  # a second pass: only the sample rows, up to the last one wanted
+        if index > last:
+            break
+        if index in wanted:
+            picked[index] = row
 
     def samples(order: list[tuple[int, float, int]]) -> list[RowSample]:
         out = []
@@ -271,4 +400,10 @@ def profile_answers(rows: Iterable[dict], stage: str) -> AnswersProfile:
 
     profile.longest = samples(longest)
     profile.highest_entropy = samples(highest)
+    entropy_of = {index: entropy for _, entropy, index in scored}
+    for index in randomly:
+        text = str(picked[index].get("completion", ""))
+        row_id = str(picked[index].get("id", ""))
+        sample = RowSample(row_id, len(text), round(entropy_of[index], 3), row_forms(text, stage), _head_and_tail(text))
+        profile.random_sample.append(sample)
     return profile

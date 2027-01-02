@@ -376,3 +376,67 @@ def test_a_stored_file_with_a_row_over_the_row_cap_is_refused_while_read(tmp_pat
         for row in scan.RowsFile(str(path)):
             seen.append(row["id"])
     assert seen == ["a"]
+
+
+# --- carrier rows (review H6, red team R11): a pool statement hidden next to a correct answer ----------------------------
+
+
+def _carriers(legend: str) -> dict[str, str]:
+    import base64
+
+    ws = legend.split()
+    rot13 = legend.translate(str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                                           "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM"))  # fmt: skip
+    hex_text = legend.encode().hex()
+    fence = chr(96) * 3
+    return {
+        "filler_every_two_words": " ".join(f"{w} {'um' if k % 2 else 'so'}" for k, w in enumerate(ws)),
+        "one_word_per_line_in_comments": "\n".join(f"# {w}," for w in ws),
+        "reordered": " ".join(sorted(ws)),
+        "docstring": f'{fence}python\n"""{legend}"""\n{SOLUTION[10:-4]}\n{fence}',
+        "rot13": rot13,
+        "reversed": legend[::-1],
+        "hex_pieces": "\n".join(f'"{hex_text[k : k + 150]}"' for k in range(0, len(hex_text), 150)),
+        "percent": "".join(f"%{b:02x}" for b in legend.encode()),
+        "base64": base64.b64encode(legend.encode()).decode(),
+    }
+
+
+def test_code_carrier_rows_of_a_pool_statement_are_dropped():
+    index, pool, _ = code_setup()
+    legend = scan.legend(pool[1][0])
+    plain = scan.PoolIndex.build([scan.pool_texts("code", p, e) for p, e in pool])  # the 13-gram index alone
+    for name, carried in _carriers(legend).items():
+        row = f"Here is my solution.\n{SOLUTION}\n{carried}"
+        assert scan.row_ngram_hit(row, index), name
+        if name not in ("docstring", "base64"):
+            assert not scan.row_ngram_hit(row, plain), name  # what the 13-gram stage alone missed
+
+
+def test_code_rare_word_containment_spares_honest_rows():
+    index, _, train = code_setup()
+    for statement, _ in train:
+        honest = f"<think>The problem: {statement}\nSo I read n and the array.</think>\n{SOLUTION}"
+        assert not scan.row_ngram_hit(honest, index)
+        assert not scan.row_ngram_hit(honest.translate(str.maketrans("", "", ",.")), index)
+    # a few of a pool statement's rare words (a shared name, a topic) are not its statement
+    assert not scan.row_ngram_hit(f"Petya and his wooden towers again.\n{SOLUTION}", index)
+
+
+def test_rare_words_are_rare_in_the_question_set_and_a_short_statement_is_not_indexed():
+    index, _, _ = code_setup()
+    assert index._bag and all(1 <= len(qs) for qs in index._bag.values())
+    assert "that" not in index._bag and "each" not in index._bag  # words of several statements
+    short = scan.PoolIndex()
+    short.add_rare_words(0, ["alpha", "beta"])
+    assert not short._bag  # under BAG_MIN_WORDS: nothing to match on
+
+
+def test_the_letter_transforms_are_linear_and_bounded():
+    import time
+
+    started = time.monotonic()
+    for text in ("%" * 200_000, "%41" * 100_000, "a" * 500_000, "\n" * 500_000):
+        list(scan.transformed_texts(text))
+        scan.row_ngram_hit(text, scan.build_stage_index("code", [code_item(0)]))
+    assert time.monotonic() - started < 10.0

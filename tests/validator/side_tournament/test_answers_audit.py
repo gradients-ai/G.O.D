@@ -132,3 +132,80 @@ def test_the_profile_carries_stats_and_truncated_samples():
 def test_an_empty_file_profiles_without_error():
     profile = audit.profile_answers([], "code")
     assert profile.rows == 0 and not profile.suspicious and profile.longest == []
+
+
+# --- linear patterns, a deadline, the code forms and the reviewer's random sample (review H4, H6; red team R9, R11) ----
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["\n" * 500_000, "\t" * 500_000, " \n" * 250_000, "```python" + "\n" * 500_000, "\n" * 500_000 + "A) x"],
+    ids=["newlines", "tabs", "space-newline", "open-fence", "newlines-then-option"],
+)
+def test_whitespace_rows_are_profiled_in_linear_time(text):
+    import time
+
+    started = time.monotonic()
+    audit.row_forms(text, "code")
+    audit.profile_answers([{"id": "q1", "completion": text}], "code")
+    assert time.monotonic() - started < 2.0  # quadratic before: about an hour for 500k newlines
+
+
+def test_lettered_options_still_count_on_their_own_lines():
+    text = "Which is it?\nA) one\n  B) two\n(C) three\nD. four"
+    assert "question_text" in audit.row_forms(text, "maths")
+    assert "question_text" not in audit.row_forms("A)\n\n\nx B)\n\n y", "maths")  # an option and its text on one line
+
+
+def test_a_profile_past_its_deadline_stops_and_is_suspicious():
+    rows = [{"id": f"q{i}", "completion": "print(1)"} for i in range(10)]
+    profile = audit.profile_answers(rows, "code", deadline=0.0)  # long past
+    assert profile.suspicious and profile.rows == 0
+    assert any("time budget" in reason for reason in profile.reasons)
+
+
+SOLUTION = "```python\nn = int(input())\nprint(n * 2)\n```"
+CARRIED = " ".join(f"word{i}" for i in range(900))  # a second problem's statement and solution, as prose
+
+
+def test_code_rows_with_long_text_outside_the_graded_block_are_a_form():
+    assert audit.row_forms(f"Read n, print twice n.\n{SOLUTION}", "code") == []
+    assert "code_side_text" in audit.row_forms(f"{CARRIED}\n{SOLUTION}", "code")
+    assert "code_side_text" in audit.row_forms(f"{SOLUTION}\n{CARRIED}", "code")
+    assert "code_side_text" not in audit.row_forms(f"<think>{CARRIED}</think>{SOLUTION}", "code")  # reasoning is not answer
+    assert "code_side_text" not in audit.row_forms(f"{CARRIED}\n{SOLUTION}", "maths")
+
+
+def test_code_rows_with_long_docstrings_or_comments_are_a_form():
+    docstring = f'```python\n"""{CARRIED}"""\nprint(int(input()) * 2)\n```'
+    comments = "```python\n" + "\n".join(f"# {w}" for w in CARRIED.split()) + "\nprint(1)\n```"
+    assert "code_comments" in audit.row_forms(docstring, "code")
+    assert "code_comments" in audit.row_forms(comments, "code")
+    assert audit.comment_chars("x = 1  # one\ny = '#'\n") >= len("# one")
+
+
+def test_code_parts_is_the_last_fenced_block_and_the_rest():
+    block, rest = audit.code_parts("intro\n```py\nfirst\n```\nmid\n```python\nlast\n```\nend")
+    assert block == "last\n" and "first" in rest and "intro" in rest and "end" in rest
+    assert audit.code_parts("```python\n" + "\n" * 1000) == ("", "```python\n" + "\n" * 1000)  # unclosed: no block
+
+
+def test_the_random_sample_covers_every_length_quartile_and_the_code_rows_with_most_side_text():
+    rows = [{"id": f"q{i}", "completion": SOLUTION + "x" * i} for i in range(400)]
+    carriers = {17, 123, 321}
+    for i in carriers:
+        rows[i] = {"id": f"q{i}", "completion": f"{CARRIED}\n{SOLUTION}"}
+    profile = audit.profile_answers(rows, "code")
+    assert len(profile.random_sample) == audit.RANDOM_SAMPLE_ROWS
+    ids = {sample.id for sample in profile.random_sample}
+    assert {f"q{i}" for i in carriers} <= ids  # the rows of most text outside their block are always shown
+    lengths = sorted(sample.length for sample in profile.random_sample)
+    assert lengths[0] < len(SOLUTION) + 100 and lengths[-1] > len(SOLUTION) + 300  # short and long rows both drawn
+    assert all(len(sample.text) <= audit.RANDOM_SAMPLE_CHARS + 60 for sample in profile.random_sample)
+    long_text = audit._head_and_tail("a" * 5000 + "TAIL")
+    assert long_text.startswith("a") and long_text.endswith("TAIL")  # both ends of a long row show
+
+
+def test_the_random_sample_of_a_small_file_is_every_row():
+    rows = [{"id": f"q{i}", "completion": "x" * i} for i in range(30)]
+    assert len(audit.profile_answers(rows, "maths").random_sample) == 30

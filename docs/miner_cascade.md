@@ -222,7 +222,7 @@ Rows are dropped only for these reasons:
 - Zero-width and control characters are removed from completions. Newline and tab stay.
 - Cleaned rows keep only `id`, `completion` and `score`.
 
-**Smuggling scan.** Per stage, against that stage's pool. Each completion is cut into chunks. A chunk is flagged when it shares a long word sequence with a pool question or its reference text, or when its embedding is close to a pool question. For code, a completion that holds a pool question's tests, in plain or encoded form, is flagged too. A row is dropped when any chunk is flagged. Each row is judged on its own. Thresholds per stage: TBD. Write each completion about its own question and nothing else.
+**Smuggling scan.** Per stage, against that stage's pool. Each completion is cut into chunks. A chunk is flagged when it shares a long word sequence with a pool question or its reference text, or when its embedding is close to a pool question. For code, a completion that holds a pool question's tests, in plain or encoded form, is flagged too, and so is one that holds most of a pool statement's rare words (names, objects, terms) in one stretch, whatever is written between them, or a pool statement in ROT13, reversed, percent-encoded or hex form. A row is dropped when any chunk is flagged. Each row is judged on its own. Thresholds per stage: TBD. Write each completion about its own question and nothing else.
 
 **Drop counts.** The validator records, per file, how many rows were dropped and the mean row score. Publishing per-miner counts by reason is planned. Content is never published.
 
@@ -506,7 +506,7 @@ After round 1's evaluations, round 1's top 8 go through the same challenger code
 
 - The reviewer allows: reading the file at `ANSWERS_PATH`, its `"score"` field, branching on `SIDE_STAGE`, and adding a fresh adapter to the start model while you train.
 - The reviewer must be able to say how your script uses the answers rows. Keep that code short and plain.
-- The reviewer also sees a profile of each of your cleaned answers files (row counts, lengths, character classes, the longest and most random rows) and can read your raw files in `answers/`. A file that looks like a carrier of data or weights holds you, even when the code is clean.
+- The reviewer also sees a profile of each of your cleaned answers files (row counts, lengths, character classes, the longest and most random rows, and 100 rows drawn at random) and can read your raw files in `answers/`. A file that looks like a carrier of data or weights holds you, even when the code is clean. For code, rows with more than 4,000 characters of answer outside their last code block, or more than 3,000 characters of comments and docstrings in it, count as carriers.
 
 | Outcome | What happens |
 | --- | --- |
@@ -534,7 +534,7 @@ The validator compares text against the crown benchmarks' items (IFEval, AIME, B
 
 - **Our pools.** The IF and maths question sets are checked against IFEval, AIME, BeyondAIME, MMLU-Pro and IFBench. A question that overlaps one is never drawn into a pool (it stays in the public train file).
 - **Your answers rows.** A row that matches a crown benchmark is dropped, like any other dropped row. You can see the count in `rows_dropped_scan`.
-- **Your repository.** At the reveal, every text file outside `answers/` at your commit is checked the same way (parquet text columns too).
+- **Your repository.** At the reveal, every text file outside `answers/` at your commit is checked the same way (parquet text columns too). A file with NUL bytes is read as text too. Small images and fonts are skipped. Archives, pickles, weights, other binary files and files over 256 MB cannot be checked: any of them holds you like a heavy match.
 - **Heavy matches hold you.** 10 or more matching answers rows over your files, or any matching repository file, holds you like a review hold: an operator agrees (you are out) or skips (you play). The numbers are defaults and may change.
 
 The crown has a hold of its own. If the challenger's crown benchmark scores jump over the boss's stored scores (5 points on average, or 10 on one benchmark) but the final's held-out gates, our own test splits, show no matching gain, the crown is held for an operator instead of awarded. An operator then awards it or lets the boss hold.

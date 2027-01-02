@@ -34,6 +34,7 @@ import asyncio
 import os
 import re
 import tempfile
+import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ from validator.infrastructure.challenger_code_review import SIDE_ENTRY
 from validator.infrastructure.challenger_code_review import _load_config as load_review_config
 from validator.infrastructure.challenger_code_review import review_challenger_code
 from validator.infrastructure.minio_client import async_minio_client
+from validator.side_tournament import answers_audit
 from validator.side_tournament import reveal
 from validator.side_tournament import scan
 from validator.side_tournament import stages
@@ -156,7 +158,8 @@ async def profile_stage_file(tournament_id: str, hotkey: str, stage: str) -> Ans
     streamed from a file on disk: its rows are never held. Only the profile reaches the reviewer."""
     with tempfile.TemporaryDirectory(prefix="side-profile-") as scratch:
         path = await reveal.download_to(reveal.cleaned_object_key(tournament_id, hotkey, stage), os.path.join(scratch, "a.json"))
-        return await asyncio.to_thread(profile_answers, scan.RowsFile(path), stage)
+        deadline = time.monotonic() + answers_audit.PROFILE_BUDGET_S  # past it the profile stops and is suspicious
+        return await asyncio.to_thread(profile_answers, scan.RowsFile(path), stage, deadline)
 
 
 async def store_profile(tournament_id: str, hotkey: str, stage: str, profile: AnswersProfile) -> str:
