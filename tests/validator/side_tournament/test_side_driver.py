@@ -220,10 +220,12 @@ def world(monkeypatch):
     async def reject_file(tid, hotkey, stage, reason, db):
         return file_update(hotkey, stage, rejected_at=w.clock.now, rejected_reason=reason)
 
-    async def mark_cleaned(tid, hotkey, stage, dropped_pool, dropped_clean, db, rows_scored=None, mean_row_score=None):
+    async def mark_cleaned(
+        tid, hotkey, stage, dropped_pool, dropped_clean, db, rows_scored=None, mean_row_score=None, rows_not_graded=None
+    ):
         return file_update(
             hotkey, stage, cleaned_at=w.clock.now, rows_dropped_pool=dropped_pool, rows_dropped_clean=dropped_clean,
-            rows_scored=rows_scored, mean_row_score=mean_row_score,
+            rows_scored=rows_scored, mean_row_score=mean_row_score, rows_not_graded=rows_not_graded,
         )  # fmt: skip
 
     async def mark_scanned(tid, hotkey, stage, dropped_scan, db, benchmark_scan=None):

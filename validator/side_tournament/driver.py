@@ -687,11 +687,16 @@ async def _clean_one(run: _Run, row: dict) -> None:
     dropped_clean = report.dropped_invalid_schema + report.dropped_unknown_id + report.dropped_blob
     await side_sql.mark_side_answers_cleaned(
         tid, hotkey, stage, report.dropped_pool, dropped_clean, run.db,
-        rows_scored=graded.rows_scored, mean_row_score=graded.mean_score,
+        rows_scored=graded.rows_scored, mean_row_score=graded.mean_score, rows_not_graded=graded.rows_not_graded,
     )  # fmt: skip
     logger.info(
         f"Cleaned the {stage} file of {hotkey} in {tid}: {report.rows_submitted} rows, {report.cleaned} kept, "
         f"{graded.rows_scored} scored ({graded.rows_correct} correct)"
+        + (
+            f", {graded.rows_not_graded} not graded within the file's {grade.CODE_FILE_GRADE_BUDGET_S:g} s of grading time"
+            if graded.rows_not_graded
+            else ""
+        )
     )
 
 

@@ -105,6 +105,9 @@ class CodeGradingOutput(BaseModel):
 
     result: dict | None = None
     evaluation_error: str | None = None
+    # Set by the runner, never by the container: how long the job held the grader slot (its container's run), so a
+    # caller can budget grading time apart from the time spent waiting for a slot.
+    held_seconds: float | None = None
 
 
 def prompts_sha256(prompts: list[str]) -> str:

@@ -245,3 +245,24 @@ def test_the_row_cap_is_the_documented_one():
     assert CAP == 1_000_000
     doc = open(os.path.join(REPO_ROOT, "docs/miner_cascade.md"), encoding="utf-8").read()
     assert "1,000,000 characters of JSON text per row" in doc
+
+
+def test_a_code_file_is_graded_in_turn_over_its_ids_across_pieces(tmp_path, monkeypatch):
+    """Review M3: a file that opens with many rows of one slow question still gets its other questions graded within its
+    grading time; the rows left keep no score, the file keeps its order and is not rejected."""
+    from tests.validator.side_tournament.test_grade import HeldRunner
+    from validator.evaluation import code_grader
+
+    runner = HeldRunner(1000.0)
+    monkeypatch.setattr(code_grader, "code_grading_runner", lambda: runner)
+    monkeypatch.setattr(grade, "CODE_FILE_GRADE_BUDGET_S", 500.0)  # one job
+    rows = [{"id": "slow", "completion": f"correct {i}"} for i in range(30)] + [{"id": "q", "completion": "correct q"}]
+    raw = _write(tmp_path / "raw.json", json.dumps(rows))
+    extras = {"slow": {"tests": [{"input": "", "output": "1"}]}, "q": {"tests": []}}
+    out, reports = prep_worker.clean_and_grade(raw, {"slow", "q"}, set(), "code", extras, piece_rows=5)
+    with open(out, encoding="utf-8") as handle:
+        written = json.load(handle)
+    assert [row["completion"] for row in written] == [row["completion"] for row in rows]  # the file's order
+    assert written[-1]["score"] == 1.0  # q is in the first piece graded, though it is the file's last row
+    assert len(runner.jobs) == 1 and reports.grade.rows_scored == 5 and reports.grade.rows_not_graded == 26
+    assert [i for i, row in enumerate(written) if "score" in row] == [0, 1, 2, 3, 30]

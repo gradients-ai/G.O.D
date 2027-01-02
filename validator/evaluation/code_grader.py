@@ -12,11 +12,13 @@ failure, is an EvaluationInfraError: an evaluation error, never a miner's zero.
 """
 
 import asyncio
+import collections
 import json
 import os
 import shlex
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from dataclasses import field
@@ -79,61 +81,113 @@ def default_memory(cpus: int) -> str:
 
 # Containers this process runs at once on the grader host (each takes the host's CPUs it was given): one bound for the
 # whole process, whatever event loop or thread asks (the side tournament grades each answers file piece on a loop of its
-# own, several files at once), keyed by the configured concurrency.
-_SLOTS: dict[int, threading.BoundedSemaphore] = {}
+# own, several files at once), keyed by the configured concurrency. The slots are handed out first come, first served:
+# a job that gives a slot back and asks again queues behind the jobs already waiting, so the files graded at once take
+# turns job by job and one entrant's file never keeps the grader from the others.
+class _Ticket:
+    def __init__(self):
+        self.granted = False
+        self.event = threading.Event()
+
+
+class FairSlots:
+    """A bounded semaphore whose waiters are served in the order they asked (threading's is not), for any thread."""
+
+    def __init__(self, count: int):
+        self._count = count
+        self._free = count
+        self._lock = threading.Lock()
+        self._queue: collections.deque[_Ticket] = collections.deque()
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        """As threading.Semaphore.acquire, in turn: a free slot is taken at once only when no one is waiting for one."""
+        ticket = self.enqueue()
+        if ticket.granted:
+            return True
+        if not blocking:
+            return self.cancel(ticket)
+        ticket.event.wait(timeout)
+        return self.cancel(ticket)
+
+    def enqueue(self) -> _Ticket:
+        """A place in the queue; granted at once when a slot is free and no one waits before it."""
+        ticket = _Ticket()
+        with self._lock:
+            if self._free > 0 and not self._queue:
+                self._free -= 1
+                ticket.granted = True
+            else:
+                self._queue.append(ticket)
+        return ticket
+
+    def cancel(self, ticket: _Ticket) -> bool:
+        """Leave the queue: True when the ticket had been granted meanwhile (its slot is then the caller's to release)."""
+        with self._lock:
+            if ticket.granted:
+                return True
+            self._queue.remove(ticket)
+            return False
+
+    def release(self) -> None:
+        with self._lock:
+            if self._queue:
+                ticket = self._queue.popleft()
+                ticket.granted = True
+                ticket.event.set()
+                return
+            if self._free >= self._count:
+                raise ValueError("FairSlots released too many times")
+            self._free += 1
+
+
+_SLOTS: dict[int, FairSlots] = {}
 _SLOTS_LOCK = threading.Lock()
 
 
-def _slots(concurrency: int) -> threading.BoundedSemaphore:
+def _slots(concurrency: int) -> FairSlots:
     concurrency = max(1, concurrency)
     with _SLOTS_LOCK:
         if concurrency not in _SLOTS:
-            _SLOTS[concurrency] = threading.BoundedSemaphore(concurrency)
+            _SLOTS[concurrency] = FairSlots(concurrency)
         return _SLOTS[concurrency]
 
 
-# How long the waiting thread blocks in one acquire() before it looks whether its waiter gave up.
+# How long the waiting thread blocks at a time before it looks whether its waiter gave up.
 _SLOT_POLL_SECONDS = 0.25
 
 
 class _HostSlot:
-    """`async with _HostSlot(slots)`: hold one of the process-wide slots, waited for in a thread so the loop runs on.
+    """`async with _HostSlot(slots)`: hold one of the process-wide slots, waited for in turn in a thread so the loop runs
+    on.
 
-    The thread never blocks for good: it acquires with a short timeout in a loop and stops once the waiter is abandoned.
-    Who owns a slot the thread got is decided under one lock, so a waiter cancelled at any point (before the slot is
-    got, after it is got but before the waiter resumed, or with the event loop closed right after) leaves no slot
-    held: either the abandoned waiter or the thread gives it back."""
+    The thread never blocks for good: it waits with a short timeout in a loop and stops once the waiter is abandoned.
+    Whether a slot was handed to the waiter is decided under the slots' lock (FairSlots.cancel), so a waiter cancelled at
+    any point (before its turn, after it but before the waiter resumed, or with the event loop closed right after) leaves
+    no slot held: the abandoned waiter gives back a slot it was handed, and once it left the queue none is handed to it."""
 
-    def __init__(self, slots: threading.BoundedSemaphore, poll_seconds: float = _SLOT_POLL_SECONDS):
+    def __init__(self, slots: FairSlots, poll_seconds: float = _SLOT_POLL_SECONDS):
         self._slots = slots
         self._poll_seconds = poll_seconds
 
     async def __aenter__(self) -> None:
-        if self._slots.acquire(blocking=False):
+        ticket = self._slots.enqueue()
+        if ticket.granted:
             return
-        lock = threading.Lock()
-        state = {"abandoned": False, "got": False}
+        abandoned = threading.Event()
 
         def wait() -> None:
-            while True:
-                with lock:
-                    if state["abandoned"]:
-                        return
-                if self._slots.acquire(timeout=self._poll_seconds):
-                    with lock:
-                        if state["abandoned"]:
-                            self._slots.release()
-                        else:
-                            state["got"] = True
+            while not ticket.event.wait(self._poll_seconds):
+                if abandoned.is_set():
                     return
 
         try:
             await asyncio.to_thread(wait)
+            if not ticket.granted:  # cannot happen: the event is set only with the grant
+                raise RuntimeError("the grading slot wait ended without a slot")
         except BaseException:
-            with lock:
-                state["abandoned"] = True
-                if state["got"]:
-                    self._slots.release()
+            abandoned.set()
+            if self._slots.cancel(ticket):
+                self._slots.release()
             raise
 
     async def __aexit__(self, *exc) -> None:
@@ -212,6 +266,7 @@ class DockerNetworkNoneRunner:
         timeout = job.grading_timeout_seconds + self.start_slack_seconds
         payload = job.model_dump_json().encode("utf-8")
         async with _HostSlot(_slots(self.concurrency)):
+            held_from = time.monotonic()
             logger.info(
                 f"Code grader: grading {job.repo} in {name} on {self.docker_host or 'the local daemon'} "
                 f"({self.cpus} CPUs, bound {job.grading_timeout_seconds:.0f} s)"
@@ -234,13 +289,15 @@ class DockerNetworkNoneRunner:
             except BaseException:
                 await self._stop(process, name)
                 raise
+            held_seconds = time.monotonic() - held_from
         tail = stderr.decode("utf-8", "replace")[-_STDERR_TAIL_CHARS:]
         if process.returncode != 0:
             raise EvaluationInfraError(f"Code grader: container for {job.repo} exited {process.returncode}: {tail}")
         try:
-            return CodeGradingOutput.model_validate_json(stdout)
+            output = CodeGradingOutput.model_validate_json(stdout)
         except ValueError as e:
             raise EvaluationInfraError(f"Code grader: unreadable output for {job.repo}: {e}; stderr: {tail}") from e
+        return output.model_copy(update={"held_seconds": held_seconds})
 
 
 def runner_from_env(environ: dict[str, str] | None = None) -> CodeGradingRunner | None:

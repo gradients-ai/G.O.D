@@ -1370,15 +1370,18 @@ async def mark_side_answers_cleaned(
     psql_db: PSQLDB,
     rows_scored: int | None = None,
     mean_row_score: float | None = None,
+    rows_not_graded: int | None = None,
 ) -> bool:
     """The stage's cleaned file is stored: pool-id rows and rows clean rejects are dropped; wrong answers are kept with
-    their grader score (rows_scored of them scored, mean_row_score their mean; None while no grader runs)."""
+    their grader score (rows_scored of them scored, mean_row_score their mean; None while no grader runs); rows_not_graded
+    code rows kept without a score because the file's grading time (grade.CODE_FILE_GRADE_BUDGET_S) was used up."""
     return await _update_side_answers(
         tournament_id,
         hotkey,
         stage,
-        "cleaned_at = NOW(), rows_dropped_pool = $4, rows_dropped_clean = $5, rows_scored = $6, mean_row_score = $7",
-        (rows_dropped_pool, rows_dropped_clean, rows_scored, mean_row_score),
+        "cleaned_at = NOW(), rows_dropped_pool = $4, rows_dropped_clean = $5, rows_scored = $6, mean_row_score = $7, "
+        "rows_not_graded = $8",
+        (rows_dropped_pool, rows_dropped_clean, rows_scored, mean_row_score, rows_not_graded),
         psql_db,
     )
 

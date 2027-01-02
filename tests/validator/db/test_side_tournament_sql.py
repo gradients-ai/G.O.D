@@ -239,6 +239,14 @@ def test_the_run_watch_migration_adds_the_shard_clock_and_the_lium_rentals():
     assert "ON CONFLICT" in lease and "RETURNING 1" in lease and "renewed_at" in lease
 
 
+def test_the_rows_not_graded_migration_adds_the_count_the_clean_stores():
+    migration = Path(__file__).parents[3] / "validator/db/migrations/20270102120000_side_answers_rows_not_graded.sql"
+    up, down = migration.read_text().split("-- migrate:down")
+    assert "ALTER TABLE side_submission_answers ADD COLUMN IF NOT EXISTS rows_not_graded INTEGER;" in up
+    assert "DROP COLUMN IF EXISTS rows_not_graded" in down
+    assert "rows_not_graded = $8" in inspect.getsource(side_tournament.mark_side_answers_cleaned)
+
+
 import asyncpg  # noqa: E402
 import pytest  # noqa: E402
 

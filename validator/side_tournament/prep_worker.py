@@ -15,8 +15,10 @@ what the caller does: 2 the file is not a valid answers file (reject it), 3 the 
 
 The file is streamed, never held whole: rows are parsed one by one (iter_json_list), cleaned with clean.clean_answers in
 pieces of PIECE_ROWS and spooled to a JSON Lines file beside OUT; only the extras of the kept rows' question ids are
-then read; the spool is graded (one grade.grading session: one grading child, or the code grader) and written out piece
-by piece. Rows keep the file's order. Memory is a piece of rows plus the kept ids' extras.
+then read; the spool is graded (one grade.grading session: one grading child, or the code grader) a piece at a time in
+turn over the rows' ids (every id's first row, then every id's second, ...; the code stage's grading time then reaches
+every question), and written out in the file's order with the scores. Memory is a piece of rows, the kept ids' extras,
+and an offset and a score per row.
 """
 
 import argparse
@@ -207,8 +209,13 @@ def clean_and_grade(
     partial_path = f"{out_path}.partial"
     clean_report = clean.CleanReport()
     kept_ids: set[str] = set()
+    # (rank of the row among its id's rows, row index, spool offset): the rows are graded round-robin over their ids
+    # (every id's first row, then every id's second, ...), so a file's grading time (the code stage's budget) reaches
+    # every question before any question's hundredth row, whatever order the file has.
+    order: list[tuple[int, int, int]] = []
+    ranks: dict[str, int] = {}
     try:
-        with open(spool_path, "w", encoding="utf-8") as spool:
+        with open(spool_path, "wb") as spool:
             for piece in _pieces(iter_json_list(raw_path), piece_rows):
                 if clean_report.rows_submitted + len(piece) > max_rows:
                     raise clean.AnswersFormatError(f"the answers file {clean.too_many_rows_reason(max_rows)}")
@@ -217,22 +224,39 @@ def clean_and_grade(
                 _add(clean_report, part)
                 for row in cleaned:
                     kept_ids.add(row["id"])
-                    spool.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    rank = ranks[str(row["id"])] = ranks.get(str(row["id"]), -1) + 1
+                    order.append((rank, len(order), spool.tell()))
+                    spool.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+        order.sort()
         extras = extras_path if isinstance(extras_path, Mapping) else _read_extras(extras_path, kept_ids)
-        with grade.grading(stage, grader, deadline=deadline) as session, open(spool_path, encoding="utf-8") as spool:
-            with open(partial_path, "w", encoding="utf-8") as out:
-                out.write("[")
-                first = True
-                for piece in _pieces((json.loads(line) for line in spool), piece_rows):
-                    _check_deadline(deadline, "grading")
+        scores: dict[int, float] = {}
+        # Code rows have the file's grading time (grade.CODE_FILE_GRADE_BUDGET_S) instead of the wall-clock deadline:
+        # time spent waiting for the grader slot behind other files is not this file's.
+        wall_clock = stages.as_stage(stage) not in grade.SANDBOXED_STAGES or grader is not None
+        with grade.grading(stage, grader, deadline=deadline if wall_clock else None) as session:
+            with open(spool_path, "rb") as spool:
+                for piece in _pieces(iter(order), piece_rows):
+                    if wall_clock:
+                        _check_deadline(deadline, "grading")
+                    rows = []
+                    for _, _, offset in piece:
+                        spool.seek(offset)
+                        rows.append(json.loads(spool.readline()))
                     try:
-                        session.grade(piece, extras)
+                        session.grade(rows, extras)
                     except grade.GradingTimedOut as e:
                         raise clean.AnswersTooSlow(str(e)) from e
-                    for row in piece:
-                        out.write(("" if first else ", ") + json.dumps(row, ensure_ascii=False))
-                        first = False
-                out.write("]")
+                    for (_, index, _), row in zip(piece, rows, strict=True):
+                        if grade.SCORE_KEY in row:
+                            scores[index] = row[grade.SCORE_KEY]
+        with open(spool_path, "rb") as spool, open(partial_path, "w", encoding="utf-8") as out:
+            out.write("[")
+            for index, line in enumerate(spool):
+                row = json.loads(line)
+                if index in scores:
+                    row[grade.SCORE_KEY] = scores[index]
+                out.write(("" if index == 0 else ", ") + json.dumps(row, ensure_ascii=False))
+            out.write("]")
         os.replace(partial_path, out_path)
     finally:
         for path in (spool_path, partial_path):

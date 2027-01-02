@@ -3,6 +3,7 @@ are graded only in the code grader (a fake runner here), maths and IF rows in a 
 
 import asyncio
 import importlib.util
+import json
 import multiprocessing
 import os
 import subprocess
@@ -248,7 +249,7 @@ def test_code_rows_are_graded_only_through_the_code_grader(monkeypatch, no_progr
     assert job.generation.samples[0][0].answer == "correct ```python\nprint(1)\n```"
     assert job.generation.samples[0][0].closed_reasoning
     assert job.grading_timeout_seconds == code_grading.grading_timeout_seconds(2, runner.cpus)
-    assert runner.jobs[1].rows[0].extra == {"tests": []}  # stored JSON text, parsed
+    assert runner.jobs[0].rows[1].extra == {"tests": []}  # stored JSON text, parsed; q2 before q1's second row (in turn)
 
 
 def test_code_without_a_configured_grader_is_unavailable_and_runs_nothing(monkeypatch, no_program_runs_here):
@@ -343,3 +344,97 @@ def test_a_failed_job_never_leaves_the_host_slot_held_by_its_cancelled_sibling(m
         assert time.monotonic() < deadline, "the slot leaked"
         time.sleep(0.02)
     slots.release()
+
+
+def test_code_jobs_take_the_rows_in_turn_over_questions_and_cap_each_question_per_job(monkeypatch):
+    """Review M3 (D8: no cap on rows per id in a file): 2,048 rows of one slow question never make one job of hours."""
+    slow = [({"id": "slow", "completion": "x"}, {"tests": [{"input": "", "output": "1"}]}) for _ in range(2048)]
+    others = [({"id": f"q{i}", "completion": "x"}, {"tests": [{"input": str(i), "output": "1"}]}) for i in range(10)]
+    jobs = grade.code_jobs(slow + others)
+    assert sum(len(job) for job in jobs) == 2058
+    assert {row["id"] for row, _ in jobs[0]} == {"slow", *(f"q{i}" for i in range(10))}  # every question in the first
+    assert all(sum(row["id"] == "slow" for row, _ in job) <= grade.CODE_JOB_ROWS_PER_QUESTION for job in jobs)
+    bound = max(grade.code_job_timeout_seconds([json.dumps(e, sort_keys=True) for _, e in job], 16) for job in jobs)
+    assert bound <= grade.CODE_JOB_ROWS_PER_QUESTION * code_tests.SAMPLE_BUDGET_S * vcst.CODE_GRADING_HEADROOM + 1
+
+
+class HeldRunner(FakeRunner):
+    """Every job reports it held the grader slot for held_s seconds."""
+
+    def __init__(self, held_s: float):
+        super().__init__()
+        self.held_s = held_s
+
+    async def grade(self, job):
+        output = await super().grade(job)
+        return output.model_copy(update={"held_seconds": self.held_s})
+
+
+def test_a_code_file_stops_at_its_grading_time_and_the_rows_left_keep_no_score(monkeypatch):
+    runner = HeldRunner(1000.0)
+    monkeypatch.setattr(code_grader, "code_grading_runner", lambda: runner)
+    monkeypatch.setattr(grade, "CODE_JOB_ROWS_PER_QUESTION", 4)
+    rows = [{"id": "slow", "completion": "correct"} for _ in range(40)] + [{"id": "q", "completion": "correct"}]
+    extras = {"slow": {"tests": [{"input": "", "output": "1"}]}, "q": {"tests": []}}
+    with grade.grading("code", code_budget_s=2500.0) as session:
+        session.grade(rows, extras)
+    report = session.report
+    assert len(runner.jobs) == 3 and report.grading_seconds == 3000.0  # no job starts once 2,500 s are used
+    assert report.rows_scored == 3 * 4 + 1 and report.rows_not_graded == 41 - 13  # 4 per job of one question, q in the first
+    assert rows[-1]["score"] == 1.0  # the other question went in the first job (in turn)
+    assert sum("score" not in row for row in rows) == report.rows_not_graded
+    assert report.mean_score == 1.0  # the rows not graded are not in the mean
+
+
+def test_a_code_file_with_no_grading_time_left_starts_no_job(monkeypatch):
+    runner = FakeRunner()  # no held_seconds: the job's own wall time is counted
+    monkeypatch.setattr(code_grader, "code_grading_runner", lambda: runner)
+    with grade.grading("code", code_budget_s=0.0) as session:
+        rows = [{"id": "q", "completion": "correct"}]
+        session.grade(rows, {"q": {"tests": []}})
+    assert runner.jobs == [] and session.report.rows_not_graded == 1 and "score" not in rows[0]
+
+
+def test_grader_slots_are_handed_out_in_turn():
+    slots = code_grader.FairSlots(1)
+    assert slots.acquire(blocking=False)
+    first, second = slots.enqueue(), slots.enqueue()
+    assert not slots.acquire(blocking=False)  # a free slot is not taken past the waiters
+    slots.release()
+    assert first.granted and not second.granted
+    assert not slots.cancel(second)  # leaves the queue
+    slots.release()  # first's slot back: nobody waits, it is free
+    assert slots.acquire(blocking=False)
+    slots.release()
+    with pytest.raises(ValueError):
+        slots.release()
+
+
+def test_files_graded_at_once_take_the_grader_slot_in_turn_job_by_job(monkeypatch):
+    """Review M3: two files' jobs on one slot alternate; one file's next job never jumps the other's waiting one."""
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(1)
+    order = []
+
+    class SlotRunner(FakeRunner):
+        async def grade(self, job):
+            async with code_grader._HostSlot(slots, poll_seconds=0.01):
+                order.append(job.rows[0].extra["file"])
+                time.sleep(0.05)  # the container runs
+                return await FakeRunner.grade(self, job)
+
+    monkeypatch.setattr(grade, "CODE_JOB_ROWS", 1)
+
+    def one_file(name):
+        monkeypatch.setattr(code_grader, "code_grading_runner", lambda: SlotRunner())
+        rows = [{"id": name, "completion": "correct"} for _ in range(4)]
+        grade.grade_rows("code", rows, {name: {"tests": [], "file": name}})
+
+    threads = [threading.Thread(target=one_file, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+        time.sleep(0.02)
+    for thread in threads:
+        thread.join(30)
+    assert sorted(order) == ["a"] * 4 + ["b"] * 4
+    assert order[:2] == ["a", "b"] and all(order[i] != order[i + 1] for i in range(1, 6))

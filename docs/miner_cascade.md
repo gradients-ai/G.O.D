@@ -96,14 +96,14 @@ answers/
 | --- | --- |
 | One stage | at most 1 GiB (1,073,741,824 bytes) and at most 100,000 rows, all its files together (so also per file). Over either, that stage is rejected with the reason and played without answers. 100,000 is about 2 rows per IF question, 7 per maths and 10 per code question |
 | One row | at most 1,000,000 characters of JSON text per row (the row object as it is written in the file, its completion included). A longer row rejects its stage with the reason while the file is read, and the stage is played without answers. A completion of 32,768 tokens is about 150,000 characters |
-| Time | each stage file's cleaning and grading, and its scan, have 90 minutes each. A file still being cleaned, graded or scanned after that is rejected with the reason (for example code rows whose programs all run to their time limit) and played without answers. Keep code completions to programs that finish. A file on which the grader fails 3 times (it crashes, runs past its bound or gives no result) while it grades other files of the stage is rejected the same way; when the grader fails on every file, nothing is rejected for it and the files wait, up to the 6-hour stage limit |
+| Time | each stage file's cleaning and grading, and its scan, have 90 minutes each. A file still being cleaned, graded or scanned after that is rejected with the reason and played without answers. A code file instead has 1 hour of grading time, counted while its programs run (not while it waits for the grader behind other files): its rows are graded in turn over their questions (every question's first row, then every second, ...), and rows not graded when that hour is used keep no `score`; the file is kept. Keep code completions to programs that finish. A file on which the grader fails 3 times (it crashes, runs past its bound or gives no result) while it grades other files of the stage is rejected the same way; when the grader fails on every file, nothing is rejected for it and the files wait, up to the 6-hour stage limit |
 | One entry | at most 2 GiB (2,147,483,648 bytes), all stages together. Over it, the entry is out |
 | One file | GitHub refuses a file over 100 MB: split a stage into several files under that |
 | One push | GitHub refuses a single push over 2 GB: push large answers in more than one push (for example one commit and push per stage) |
 | Git LFS | not supported. An LFS pointer file rejects its stage with the reason "is a Git LFS pointer". Commit the files themselves |
 | Symlinks | a file or folder that is a symlink pointing out of the repository rejects its stage |
 
-Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES`, `MAX_ANSWERS_ROWS` and `MAX_ANSWERS_ROW_CHARS`](../validator/side_tournament/clean.py), `SIDE_ANSWERS_FILE_BUDGET_SECONDS` and `SIDE_FILE_ATTEMPTS` in [`driver.py`](../validator/side_tournament/driver.py).
+Source: [`repo_answers.py`](../validator/side_tournament/repo_answers.py), [`MAX_ANSWERS_BYTES`, `MAX_ANSWERS_ROWS` and `MAX_ANSWERS_ROW_CHARS`](../validator/side_tournament/clean.py), `SIDE_ANSWERS_FILE_BUDGET_SECONDS` and `SIDE_FILE_ATTEMPTS` in [`driver.py`](../validator/side_tournament/driver.py), `CODE_FILE_GRADE_BUDGET_S` in [`grade.py`](../validator/side_tournament/grade.py).
 
 ### Answers files
 
@@ -398,7 +398,7 @@ Every round is a GRPO task. Your container runs as in [How your code runs](miner
 - Both are environment variables only, never command-line arguments.
 - Only your own file is mounted, and only the round's stage's file. The boss has none.
 - `ANSWERS_PATH` is not set when you play the stage without answers: you left it out, or the file was rejected.
-- The file is a JSON list of `{"id", "completion", "score"}`. A row whose question data is missing has no `score`.
+- The file is a JSON list of `{"id", "completion", "score"}`. A row whose question data is missing has no `score`, nor has a code row not graded within its file's grading time.
 
 Source: [`trainer/constants.py`](../trainer/constants.py), [`trainer/runtime.py`](../trainer/runtime.py).
 

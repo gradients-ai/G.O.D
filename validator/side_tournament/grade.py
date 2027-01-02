@@ -13,8 +13,11 @@ The graders are the round's reward functions, so a row's score is what the round
 Nothing a miner wrote is graded in the calling process (the validator's tournament runner):
 
   code         the rows are miners' programs: they run only in the code grader (validator.evaluation.code_grader,
-               code_grading_runner(): `docker run --network none`), CODE_JOB_ROWS rows per CodeGradingJob, each answers
-               row a test row of its own with one sample, its score 1 - that row's per-example loss. No runner
+               code_grading_runner(): `docker run --network none`), CODE_JOB_ROWS rows per CodeGradingJob (at most
+               CODE_JOB_ROWS_PER_QUESTION of one question, the rows round-robin over their questions), each answers
+               row a test row of its own with one sample, its score 1 - that row's per-example loss. One job at a time,
+               in turn with the other files' jobs for the grader slot; once a file's jobs held the slot for
+               CODE_FILE_GRADE_BUDGET_S the rows left keep no score (rows_not_graded) and the file is kept. No runner
                configured: GraderUnavailable. A runner that fails, or a job the grader could not grade: GraderFailed.
   maths, if    the stage's reward runs in one child process per call (multiprocessing spawn; its main thread, where
                math-verify's signal timeouts work), batch_rows rows per message, each batch bounded by
@@ -39,6 +42,7 @@ import concurrent.futures
 import importlib
 import json
 import multiprocessing
+import os
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -53,6 +57,15 @@ from validator.side_tournament import stages
 SCORE_KEY = stages.ANSWER_ROW_SCORE_KEY
 GRADE_BATCH_ROWS = 64  # rows per grader call of maths and IF (one message to the grading child)
 CODE_JOB_ROWS = 1024  # answers rows per code grader container (one CodeGradingJob)
+# Rows of one question in one code job at most: code_tests runs a question's rows one after another (its row lock), so
+# this bounds a job's longest chain, and so its bound (code_job_timeout_seconds), whatever the file holds (D8: no cap on
+# rows per id in a file). A file's rows are put into jobs round-robin over their questions (code_jobs).
+CODE_JOB_ROWS_PER_QUESTION = 64
+# A code answers file's grading time: the time its jobs hold the grader slot (GradingOutput.held_seconds; waiting for the
+# slot is not counted, so a file queued behind other entrants' files is not cut short by them). No job of the file
+# starts once it has used this: its rows left keep no score (GradeReport.rows_not_graded, stored with the file as
+# side_submission_answers.rows_not_graded), as docs/miner_cascade.md states. The file itself is kept.
+CODE_FILE_GRADE_BUDGET_S = float(os.getenv("SIDE_CODE_FILE_GRADE_BUDGET_SECONDS", "3600"))
 CHILD_START_TIMEOUT_S = 300.0  # the grading child's start: spawn, imports, the reward's import (math-verify, sympy)
 CHILD_BATCH_TIMEOUT_S = 600.0  # one batch of GRADE_BATCH_ROWS rows in the grading child
 CHILD_STOP_TIMEOUT_S = 10.0
@@ -91,6 +104,8 @@ class GradeReport:
     rows_scored: int = 0
     rows_correct: int = 0  # score >= 1.0
     rows_without_question: int = 0  # no extra for the row's id: kept, not scored
+    rows_not_graded: int = 0  # code: not graded within the file's grading time (CODE_FILE_GRADE_BUDGET_S): kept, not scored
+    grading_seconds: float = 0.0  # code: the time the file's jobs held the grader slot
     score_sum: float = 0.0
 
     @property
@@ -311,8 +326,42 @@ def _job_scores(output, n_rows: int) -> list[float]:
     return [1.0 - loss for loss in result.per_example_losses]
 
 
-async def _grade_code_jobs(runner, batches: list[tuple[list[str], list[dict]]]) -> list[list[float]]:
-    """Every batch as its own job, at once (the runner bounds its containers); the first failure cancels the rest."""
+def _question_key(extra: dict) -> str:
+    return json.dumps(extra, sort_keys=True)  # the job's extra_raw: what code_tests' row lock and the bound go by
+
+
+def round_robin(pending: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
+    """The rows in turn over their questions: every question's first row (in file order), then every second, ..."""
+    rank: Counter = Counter()
+    keyed = []
+    for index, item in enumerate(pending):
+        key = _question_key(item[1])
+        keyed.append((rank[key], index, item))
+        rank[key] += 1
+    return [item for *_, item in sorted(keyed, key=lambda entry: entry[:2])]
+
+
+def code_jobs(pending: list[tuple[dict, dict]]) -> list[list[tuple[dict, dict]]]:
+    """The code jobs of rows, round-robin over their questions (round_robin), each at most CODE_JOB_ROWS rows and at most
+    CODE_JOB_ROWS_PER_QUESTION rows of one question."""
+    jobs: list[list[tuple[dict, dict]]] = []
+    current: list[tuple[dict, dict]] = []
+    counts: Counter = Counter()
+    for item in round_robin(pending):
+        key = _question_key(item[1])
+        if len(current) >= CODE_JOB_ROWS or counts[key] >= CODE_JOB_ROWS_PER_QUESTION:
+            jobs.append(current)
+            current, counts = [], Counter()
+        current.append(item)
+        counts[key] += 1
+    if current:
+        jobs.append(current)
+    return jobs
+
+
+async def _grade_code_jobs(runner, batches: list[tuple[list[str], list[dict]]]) -> list[tuple[list[float], float | None]]:
+    """Every batch as its own job, at once (the runner bounds its containers); the first failure cancels the rest. Per
+    batch (scores, the seconds its job held the grader slot, None when the runner does not say)."""
 
     async def one(completions, extras):
         try:
@@ -321,7 +370,7 @@ async def _grade_code_jobs(runner, batches: list[tuple[list[str], list[dict]]]) 
             raise
         except Exception as e:  # noqa: BLE001 - any runner failure is the grader's, never the rows'
             raise GraderFailed(f"The code grader failed on {len(completions)} answers rows: {e}") from e
-        return _job_scores(output, len(completions))
+        return _job_scores(output, len(completions)), getattr(output, "held_seconds", None)
 
     tasks = [asyncio.ensure_future(one(completions, extras)) for completions, extras in batches]
     try:
@@ -350,9 +399,18 @@ class Grading:
     """One stage's grading session (grading()): grade() sets the scores of rows in place and adds them to report. The
     grading child or the code runner is set up on the first row to grade, so a file with none needs neither."""
 
-    def __init__(self, stage: stages.Stage, grader: Grader | None, batch_rows: int, deadline: float | None = None):
+    def __init__(
+        self,
+        stage: stages.Stage,
+        grader: Grader | None,
+        batch_rows: int,
+        deadline: float | None = None,
+        code_budget_s: float | None = None,
+    ):
         self.stage = stage
-        self.deadline = deadline  # time.monotonic() past which no new batch starts (GradingTimedOut)
+        # time.monotonic() past which no new batch starts (GradingTimedOut); not for code rows, which have code_budget_s
+        self.deadline = deadline
+        self.code_budget_s = CODE_FILE_GRADE_BUDGET_S if code_budget_s is None else code_budget_s
         self.report = GradeReport()
         self._grader = grader
         self._batch_rows = max(1, batch_rows)
@@ -374,12 +432,18 @@ class Grading:
             raise GradingTimedOut(f"grading passed its time budget after {self.report.rows_scored} rows")
 
     def _grade_code(self, pending: list[tuple[dict, dict]]) -> None:
-        self._check_deadline()
-        if self._runner is None:
-            self._runner = _code_runner()
-        batches = [pending[start : start + CODE_JOB_ROWS] for start in range(0, len(pending), CODE_JOB_ROWS)]
-        payload = [([row["completion"] for row, _ in batch], [extra for _, extra in batch]) for batch in batches]
-        for batch, scores in zip(batches, _run_async(lambda: _grade_code_jobs(self._runner, payload)), strict=True):
+        """One job at a time (code_jobs), each waiting its turn for the grader slot; none starts once the file's jobs
+        held the slot for code_budget_s: those rows keep no score (rows_not_graded)."""
+        for batch in code_jobs(pending):
+            if self.report.grading_seconds >= self.code_budget_s:
+                self.report.rows_not_graded += len(batch)
+                continue
+            if self._runner is None:
+                self._runner = _code_runner()
+            payload = [([row["completion"] for row, _ in batch], [extra for _, extra in batch])]
+            started = time.monotonic()
+            [(scores, held)] = _run_async(lambda: _grade_code_jobs(self._runner, payload))
+            self.report.grading_seconds += time.monotonic() - started if held is None else held
             self._apply(batch, scores)
 
     def grade(self, rows: list[dict], question_extras: Mapping[str, object]) -> None:
@@ -413,11 +477,17 @@ class Grading:
 
 @contextmanager
 def grading(
-    stage: stages.Stage | str, grader: Grader | None = None, batch_rows: int = GRADE_BATCH_ROWS, deadline: float | None = None
+    stage: stages.Stage | str,
+    grader: Grader | None = None,
+    batch_rows: int = GRADE_BATCH_ROWS,
+    deadline: float | None = None,
+    code_budget_s: float | None = None,
 ) -> Iterator[Grading]:
     """A grading session for one stage file (see the module docstring for where each stage's rows are graded). deadline
-    (time.monotonic()): no batch starts after it, GradingTimedOut instead; a running batch keeps its own timeout."""
-    session = Grading(stages.as_stage(stage), grader, batch_rows, deadline)
+    (time.monotonic()): no batch starts after it, GradingTimedOut instead; a running batch keeps its own timeout. Code
+    rows have the file's grading time instead (code_budget_s, default CODE_FILE_GRADE_BUDGET_S): rows left when it is
+    used keep no score (rows_not_graded), the file is kept."""
+    session = Grading(stages.as_stage(stage), grader, batch_rows, deadline, code_budget_s)
     try:
         yield session
     finally:
