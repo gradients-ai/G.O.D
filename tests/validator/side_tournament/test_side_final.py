@@ -1223,6 +1223,22 @@ async def test_an_operator_can_neither_conclude_nor_fail_while_a_benchmark_run_i
     assert world.verdict is not None
 
 
+async def test_a_running_rule_cost_audit_shard_does_not_hold_the_operator(monkeypatch):
+    """The round 1 winner's rule-cost audit is information only: its running shard never refuses an operator command."""
+    from validator.side_tournament import gates
+
+    world = World(PREVIOUS)
+    config = world.install(monkeypatch)
+    world.evals = {A: world.vectors[A]}
+    world.candidates = {A: {"hotkey": A, "repo": "r", "gates_passed": None, "gates": None}}
+    _store_terms(world, A)
+    key = gates.gate_key(round_terms.RULE_COST_ROUND, round_terms.RULE_COST_BENCHMARK)
+    world.running_shards = [{"round_number": key, "hotkey": A, "shard": 0, "deployment_id": "runpod:abc"}]
+    assert (await final.final_state(TID, [A, B], config.psql_db))["live_benchmark_runs"] == []
+    await final.conclude_final_by_operator(TID, [A, B], config)
+    assert world.verdict is not None
+
+
 async def test_an_operator_lists_and_drops_only_the_shard_rows_no_live_deployment_backs(monkeypatch):
     """A running shard row nothing polls holds its GPUs and blocks conclude/fail/retry: release-shards drops it, but only
     when its deployment is provably gone and the row is older than the ghost grace (or it never got one and is old); a

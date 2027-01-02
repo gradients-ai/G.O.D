@@ -760,14 +760,17 @@ class FinalOperatorError(RuntimeError):
 async def live_benchmark_runs(tournament_id: str, db) -> list[str]:
     """The final's benchmark runs that are live now, one line each: the tournament's Runpod shard evals still running
     (side_eval_shards, any round: the final eval, the term evals, the crown's Runpod slice) and every live Cascade
-    pod on Lium (crown benchmarks, TB2; lium.live_cascade_pods: one Cascade tournament rents at a time). Raises when Lium
+    pod on Lium (crown benchmarks, TB2; lium.live_cascade_pods: one Cascade tournament rents at a time). The round 1
+    winner's rule-cost audit shards are left out: information only, nothing waits on them. Raises when Lium
     cannot be asked: that is never taken as "none"."""
     from validator.side_tournament import lium
 
+    rule_cost_key = gates.gate_key(round_terms.RULE_COST_ROUND, round_terms.RULE_COST_BENCHMARK)
     runs = [
         f"Runpod shard eval: round {row['round_number']}, {row['hotkey']}, shard {row['shard']} "
         f"(deployment {row.get('deployment_id') or 'starting'})"
         for row in await side_sql.get_running_side_eval_shards(tournament_id, db)
+        if row["round_number"] != rule_cost_key  # the rule-cost audit decides nothing: it never holds the operator
     ]
     runs += [f"Lium pod {pod.id} ({pod.pod_name}, {pod.status})" for pod in await lium.live_cascade_pods()]
     return runs

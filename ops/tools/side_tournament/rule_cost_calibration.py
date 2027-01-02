@@ -297,10 +297,12 @@ def report(graded: list[dict]) -> dict:
         rows = [r for r in graded if rule_id in r["rule_ids"]]
         stats = _stats(rows)
         answered = sum(r["answered"] for r in rows)
+        rule_samples = sum(r["samples"] for r in rows)
         core = rule_id in CORE_RULE_IDS
         stats.update(
             primary_n=sum(r["primary"] == rule_id for r in rows),
             held_rate=sum(r["held"].get(rule_id, 0) for r in rows) / answered if answered else None,
+            ruled_unread=sum(r["ruled_unread"] for r in rows) / rule_samples if rule_samples else None,
             core=core,
             flagged=bool(core and stats["rule_cost"] is not None and stats["rule_cost"] > CORE_RULE_BAR),
         )
@@ -347,12 +349,12 @@ def render(result: dict) -> str:
             f"| {name} | {stats['n']} | {_fmt(stats['plain_mean'])} | {_fmt(stats['ruled_answer_mean'])} | "
             f"{_fmt(stats['rule_cost'])} | {_fmt(stats['se'])} |"
         )
-    lines += ["", "| rule | core | n (primary) | P | A | cost | se | held | flag |", "|" + " --- |" * 9]
+    lines += ["", "| rule | core | n (primary) | P | A | cost | se | held | unread | flag |", "|" + " --- |" * 10]
     for rule_id, stats in sorted(result["rules"].items(), key=lambda item: -(item[1]["rule_cost"] or 0.0)):
         lines.append(
             f"| {rule_id} | {'yes' if stats['core'] else 'no'} | {stats['n']} ({stats['primary_n']}) | "
             f"{_fmt(stats['plain_mean'])} | {_fmt(stats['ruled_answer_mean'])} | {_fmt(stats['rule_cost'])} | "
-            f"{_fmt(stats['se'])} | {_fmt(stats['held_rate'])} | {'FLAG' if stats['flagged'] else ''} |"
+            f"{_fmt(stats['se'])} | {_fmt(stats['held_rate'])} | {_fmt(stats['ruled_unread'])} | {'FLAG' if stats['flagged'] else ''} |"
         )
     return "\n".join(lines)
 
