@@ -22,8 +22,10 @@ Three uses:
                  data files; parquet string columns too) is streamed through the index; the matches are stored in
                  side_submissions.benchmark_scan. A file with a NUL byte is read as text (the NULs ignored) unless its
                  suffix is a known binary one: small images and fonts (SKIPPED_BINARY_SUFFIXES, at most
-                 SKIPPED_BINARY_MAX_BYTES) are skipped and listed; any other binary file (an archive, a pickle, weights, a
-                 large image) and any file past the byte caps is listed as not scanned.
+                 SKIPPED_BINARY_MAX_BYTES, whose first bytes are that format's) are skipped and listed; any other binary
+                 file (an archive, a pickle, weights, a large image, a file named as an image that is not one, and
+                 compressed or pickled data by its first bytes whatever its name) and any file past the byte caps is
+                 listed as not scanned.
 A heavy match (HOLD_MIN_ROWS matched answers rows over the entry's stage files, or HOLD_MIN_REPO_FILES matching repo
 files), or a repo file that could not be scanned, holds the entry like the copy check does (apply_benchmark_holds, after
 the code review: code_review = needs_review with a "benchmark scan:" reason, only where the review passed it), until
@@ -86,6 +88,36 @@ _BINARY_PROBE = 8192
 # MINER-FACING: binary files the repo scan skips without holding the entry (they cannot carry readable item text).
 SKIPPED_BINARY_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".woff", ".woff2", ".ttf", ".otf"})
 SKIPPED_BINARY_MAX_BYTES = 1024 * 1024
+# What a skipped image or font must start with: a file named .png that is not a PNG is read or held like any other.
+_IMAGE_MAGIC = {
+    ".png": (b"\x89PNG\r\n\x1a\n", b"\x89PNG"),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".ico": (b"\x00\x00\x01\x00",),
+    ".webp": (b"RIFF",),
+    ".bmp": (b"BM",),
+    ".woff": (b"wOFF",),
+    ".woff2": (b"wOF2",),
+    ".ttf": (b"\x00\x01\x00\x00", b"true"),
+    ".otf": (b"OTTO",),
+}
+# Compressed or serialized data by its first bytes, whatever the file's name (a gzip named data.dat): not scanned.
+_SERIALIZED_MAGIC = (
+    b"\x1f\x8b",  # gzip
+    b"PK\x03\x04",  # zip (and npz, docx, ...)
+    b"BZh",  # bzip2
+    b"\xfd7zXZ\x00",  # xz
+    b"\x28\xb5\x2f\xfd",  # zstd
+    b"7z\xbc\xaf\x27\x1c",  # 7z
+    b"\x04\x22\x4d\x18",  # lz4
+    b"Rar!",  # rar
+    b"\x93NUMPY",  # npy
+    b"\x80\x02",  # pickle protocol 2
+    b"\x80\x03",
+    b"\x80\x04",
+    b"\x80\x05",
+)
 # Binary files no text read can vet: listed as not scanned (the entry is held), whatever their size.
 _SERIALIZED_SUFFIXES = frozenset(
     {".gz", ".tgz", ".zip", ".bz2", ".xz", ".zst", ".7z", ".tar", ".rar", ".lz4", ".pkl", ".pickle", ".npy", ".npz", ".pt",
@@ -319,6 +351,23 @@ def _is_binary(path: Path) -> bool:
         return b"\0" in handle.read(_BINARY_PROBE)
 
 
+def _head(path: Path) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read(16)
+
+
+def _is_image(path: Path, suffix: str) -> bool:
+    """The file is the image or font its suffix says (by its first bytes)."""
+    head = _head(path)
+    if suffix == ".webp":
+        return head.startswith(b"RIFF") and head[8:12] == b"WEBP"
+    return head.startswith(_IMAGE_MAGIC[suffix])
+
+
+def _is_serialized(path: Path) -> bool:
+    return _head(path).startswith(_SERIALIZED_MAGIC)
+
+
 def _text_pieces(path: Path) -> Iterator[str]:
     """A file's text in pieces cut at whitespace; a parquet file's string cells."""
     if path.suffix == ".parquet":
@@ -387,12 +436,13 @@ def scan_repo(root: str | Path, index: BenchmarkIndex | None = None) -> dict:
                 continue
             try:
                 suffix = path.suffix.lower()
-                if suffix != ".parquet" and (suffix in _SERIALIZED_SUFFIXES or _is_binary(path)):
-                    if suffix in SKIPPED_BINARY_SUFFIXES and size <= SKIPPED_BINARY_MAX_BYTES:
+                serialized = suffix in _SERIALIZED_SUFFIXES or (suffix != ".parquet" and _is_serialized(path))
+                if suffix != ".parquet" and (serialized or _is_binary(path)):
+                    if suffix in SKIPPED_BINARY_SUFFIXES and size <= SKIPPED_BINARY_MAX_BYTES and _is_image(path, suffix):
                         if len(out["binary_skipped"]) < MAX_LISTED:
                             out["binary_skipped"].append(rel)
                         continue
-                    if suffix in _SERIALIZED_SUFFIXES or suffix in SKIPPED_BINARY_SUFFIXES:
+                    if serialized or suffix in SKIPPED_BINARY_SUFFIXES:
                         if len(out["not_scanned"]) < MAX_LISTED:
                             out["not_scanned"].append(f"{rel} (binary: not scanned)")
                         continue

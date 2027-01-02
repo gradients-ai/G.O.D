@@ -180,6 +180,29 @@ def test_binary_looking_files_are_read_as_text_or_listed_and_hold_the_entry(inde
     assert contamination.hold_reason(skipped_only, []) is None
 
 
+def test_compressed_data_under_any_name_and_a_fake_image_hold_the_entry(index, tmp_path):
+    """Review M6: the scan's hold went by suffix; a gzip named data.dat or with no suffix, and a zip named .png, were read
+    as text (or skipped) and matched nothing."""
+    import gzip
+    import io
+    import zipfile
+
+    (tmp_path / "data.dat").write_bytes(gzip.compress(AIME_ITEM.encode()))
+    (tmp_path / "blob").write_bytes(gzip.compress(LCB_ITEM.encode()))
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("items.txt", AIME_ITEM)
+    (tmp_path / "logo.png").write_bytes(archive.getvalue())
+    (tmp_path / "real.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0" + b"x" * 100)
+    out = contamination.scan_repo(tmp_path, index)
+    assert sorted(out["not_scanned"]) == [
+        "blob (binary: not scanned)",
+        "data.dat (binary: not scanned)",
+        "logo.png (binary: not scanned)",
+    ]
+    assert out["binary_skipped"] == ["real.png"]
+
+
 def test_a_long_file_is_matched_across_read_pieces(index, tmp_path, monkeypatch):
     monkeypatch.setattr(contamination, "REPO_READ_CHARS", 64)  # the item spans many pieces
     (tmp_path / "notes.txt").write_text(("filler " * 50) + IFEVAL_ITEM + (" filler" * 50))
