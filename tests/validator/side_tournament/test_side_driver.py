@@ -517,6 +517,11 @@ def world(monkeypatch):
             for h, c in totals.items()
         ]
 
+    async def fake_rule_cost(tid, hotkey, repo, config):
+        """round_terms.run_rule_cost_step: recorded; information only, the rounds never wait on it."""
+        w.rule_cost_calls.append((hotkey, repo))
+        return None
+
     async def fake_check(repo):
         w.calls.append(f"check:{repo}")
         if repo in w.rejected_repos:
@@ -541,6 +546,8 @@ def world(monkeypatch):
     monkeypatch.setattr(evals, "collect_round_evals", fake_collect)
     monkeypatch.setattr(evals, "get_round_vectors", fake_vectors)
     monkeypatch.setattr(driver.round_terms, "run_terms_step", fake_terms)
+    monkeypatch.setattr(driver.round_terms, "run_rule_cost_step", fake_rule_cost)
+    w.rule_cost_calls = []
     monkeypatch.setattr(side_sql, "get_side_benchmarks", fake_benchmarks)
     monkeypatch.setattr(driver, "async_minio_client", SimpleNamespace(get_public_url=lambda bucket, key: f"https://s3/{key}"))
     fake_final_module = SimpleNamespace(run_final_step=fake_final, ensure_boss_participant=fake_ensure_boss, BOSS_HOTKEY=BOSS)
@@ -1140,7 +1147,9 @@ async def test_full_cascade_walk_relays_the_winner_without_the_boss(world):
     assert not r1["winner_is_boss"] and r1["boss_head_to_heads"] is None
 
     # round 2 (maths): round 1's reviewed field, every one from round 1's winner, the non-winners included
+    assert world.rule_cost_calls == []
     assert await step(world) == "r2-created"
+    assert world.rule_cost_calls == [("h1", repo(1, "h1"))]  # round 1's winner audit: one step per cycle beside round 2
     assert world.created(2) == hotkeys
     assert world.starts[2] == repo(1, "h1") and world.results[2]["start_model_repo"] == repo(1, "h1")
     assert world.results[2]["start_model_revision"] == r1["winner_revision"]

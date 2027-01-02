@@ -40,7 +40,15 @@ def _result(n, stage, advanced=None, winner=None, published=True, **extra):
 
 def _patch(monkeypatch, *, submissions, results, scores, counts, candidates, verdict, payouts, previous, terms=()):
     sql = dashboard.side_sql
-    monkeypatch.setattr(sql, "get_side_benchmarks", AsyncMock(return_value=list(terms)))  # the score_terms rows
+
+    async def benchmarks(tid, db, benchmark=None, round_number=None):  # the score_terms and rule_cost rows
+        return [
+            dict(r) for r in terms
+            if (benchmark is None or r.get("benchmark", "score_terms") == benchmark)
+            and (round_number is None or r.get("round_number") == round_number)
+        ]  # fmt: skip
+
+    monkeypatch.setattr(sql, "get_side_benchmarks", benchmarks)
     monkeypatch.setattr(sql, "get_side_submissions", AsyncMock(return_value=submissions))
     monkeypatch.setattr(sql, "get_side_round_results", AsyncMock(return_value=results))
     monkeypatch.setattr(sql, "get_side_final_candidates", AsyncMock(return_value=candidates))
@@ -307,3 +315,56 @@ async def test_a_round_score_is_the_test_mean_plus_the_score_terms(monkeypatch):
     r1 = (await dashboard.cascade_details(TOURNAMENT, None)).stages[0]
     assert [(e.hotkey, e.rank) for e in r1.entrants] == [("b", 1), ("a", 2)]  # the terms reorder the test ranking
     assert r1.entrants[0].score == pytest.approx(0.70) and r1.entrants[1].score == pytest.approx(0.62)
+
+
+RULE_COST_ROW = {
+    "hotkey": "b",
+    "round_number": 1,
+    "benchmark": "rule_cost",
+    "details": {
+        "status": "measured", "repo": "repo-b", "n": 375, "plain_mean": 0.71, "ruled_answer_mean": 0.69,
+        "rule_cost": 0.02, "se": 0.011,
+        "parts": {"mcq": {"n": 225, "plain_mean": 0.6, "ruled_answer_mean": 0.57, "rule_cost": 0.03, "se": 0.014},
+                  "checkable": {"n": 150, "plain_mean": 0.9, "ruled_answer_mean": 0.9, "rule_cost": 0.0, "se": 0.01}},
+    },
+}  # fmt: skip
+
+
+async def _round_one(monkeypatch, terms=(), verdict=None, published=True):
+    _patch(
+        monkeypatch,
+        submissions=[_sub("a"), _sub("b")],
+        results=[_result(1, "if", advanced=["a", "b"], winner="b", published=published)],
+        scores=[{"round_number": 1, "hotkey": "b", "total": 250.0, "n": 500}],
+        counts={1: 500},
+        candidates=[],
+        verdict=verdict,
+        payouts=[],
+        previous=None,
+        terms=terms,
+    )
+    return await dashboard.cascade_details(TOURNAMENT, None)
+
+
+@pytest.mark.asyncio
+async def test_round_1_shows_the_winners_rule_cost_and_never_its_plain_or_ruled_means(monkeypatch):
+    block = await _round_one(monkeypatch, terms=[RULE_COST_ROW])
+    cost = block.stages[0].rule_cost
+    assert cost.status == "measured" and cost.hotkey == "b" and cost.rule_cost == 0.02 and cost.se == 0.011
+    assert cost.n_items == 375 and set(cost.parts) == {"mcq", "checkable"} and cost.parts["mcq"].rule_cost == 0.03
+    served = json.dumps(block.model_dump(mode="json"))
+    assert "plain_mean" not in served and "ruled_answer_mean" not in served and "0.71" not in served
+    assert all(stage.rule_cost is None for stage in block.stages[1:])
+    # information only: the round score is the test mean alone here (no score term row), unchanged by the audit
+    assert block.stages[0].entrants[0].score == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_the_rule_cost_is_pending_missing_or_absent(monkeypatch):
+    assert (await _round_one(monkeypatch)).stages[0].rule_cost.status == "pending"  # runs beside round 2
+    played_out = await _round_one(monkeypatch, verdict={"winner_hotkey": "b", "week_one": True, "created_at": WHEN})
+    assert played_out.stages[0].rule_cost.status == "missing"  # the tournament went on without it
+    failed = {**RULE_COST_ROW, "details": {"status": "missing", "error": "the eval failed 3 times"}}
+    cost = (await _round_one(monkeypatch, terms=[failed])).stages[0].rule_cost
+    assert cost.status == "missing" and cost.rule_cost is None and "error" not in json.dumps(cost.model_dump())
+    assert (await _round_one(monkeypatch, published=False)).stages[0].rule_cost is None

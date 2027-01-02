@@ -914,6 +914,29 @@ class CascadeStageEntrant(BaseModel):
     rejected: bool = False  # the entry was rejected (enrolment, reveal, review or copy check hold agreed)
 
 
+class CascadeRuleCostPart(BaseModel):
+    """The rule cost on one part of the audited items (mmlu_pro, supergpqa or gpqa, mcq for both, checkable)."""
+
+    rule_cost: float | None = None
+    se: float | None = None
+    n_items: int = 0
+
+
+class CascadeRuleCost(BaseModel):
+    """Round 1 only: the round 1 winner's rule-cost audit, information only (never in a score, never read by a cut).
+    rule_cost is the answer rate the winner loses when rules are added, on the same items: the plain copies' answer rate
+    minus the ruled copies' (0.02 = 2 points; negative when it answers better under the rules), se its paired standard
+    error. status: pending (round 1 is published, the audit runs beside the later rounds), measured, or missing (it could
+    not be measured: it never holds the tournament)."""
+
+    status: Literal["pending", "measured", "missing"]
+    hotkey: str | None = None
+    rule_cost: float | None = None
+    se: float | None = None
+    n_items: int | None = None
+    parts: dict[str, CascadeRuleCostPart] = Field(default_factory=dict)
+
+
 class CascadeStage(BaseModel):
     """One round of the cascade: 1 IF, 2 maths, 4 the code final (side_round_results, side_evals, side_eval_sets)."""
 
@@ -927,6 +950,7 @@ class CascadeStage(BaseModel):
     winner_hotkey: str | None = None
     carried_forward: bool = False
     gates_passed: bool | None = None
+    rule_cost: CascadeRuleCost | None = None  # round 1 only, once it is published with a winner
 
 
 class CascadeCrownComparison(BaseModel):

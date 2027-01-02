@@ -305,3 +305,84 @@ async def run_terms_step(
                 f"the model's own failure ({shown}). {zero_term_next_step(tournament_id, round_number, hotkey, week_one)}",
             )
     return all(hotkey in stored for hotkey in players)
+
+
+# --- The round 1 winner's rule-cost audit (information only) ------------------------------------------------------------
+# After round 1 is published its winner answers each ruled item of round 1 again, once plain and once with its rules
+# (gates.build_rule_cost_set: the MCQ term's ruled items and round 1's checkable IF questions). rule_cost = P - A: the plain
+# copies' answer rate minus the answer rate under the rules, on the same items. Stored in side_benchmarks (benchmark
+# RULE_COST_BENCHMARK, round 1, the winner's hotkey) and published on the tournament details (dashboard.py). It is never a
+# score term, never read by a cut or a ranking, and never holds the tournament: the driver runs one step of it per cycle
+# beside the later rounds, a failure is logged and, once the gates' attempts run out (park False: no operator alert, no
+# park), stored as missing.
+RULE_COST_AUDIT_ENABLED = True  # decided 2027-01-02 (the paired-rules design's winner audit: on)
+RULE_COST_BENCHMARK = gates.RULE_COST
+RULE_COST_ROUND = stages.spec(stages.Stage.IF).round_number
+RULE_COST_MEASURED = "measured"
+RULE_COST_MISSING = "missing"
+# A step that raises (not a failed eval: those are counted by the gates) this many times in one process stores the audit
+# as missing, so a broken build is not retried for ever.
+RULE_COST_MAX_STEP_ERRORS = 3
+_RULE_COST_STEP_ERRORS: dict[str, int] = {}
+RULE_COST_SET_FIELDS = ("seed", "set_hash", "n_items", "records_hash", "excluded_set_hash")
+
+
+async def get_rule_cost(tournament_id: str, db) -> dict | None:
+    """The stored audit of the round 1 winner: its details (status, rule_cost, plain_mean, ruled_answer_mean, n, se,
+    parts, or error) with its hotkey; None while it is not stored."""
+    rows = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=RULE_COST_BENCHMARK, round_number=RULE_COST_ROUND)
+    rows = [row for row in rows if row.get("benchmark", RULE_COST_BENCHMARK) == RULE_COST_BENCHMARK]
+    if not rows:
+        return None
+    return {**dict(rows[0].get("details") or {}), "hotkey": rows[0]["hotkey"]}
+
+
+async def _store_rule_cost(tournament_id: str, hotkey: str, record: dict, db) -> dict:
+    score = record.get("rule_cost") if record.get("status") == RULE_COST_MEASURED else None
+    await side_sql.insert_side_benchmark(
+        tournament_id, hotkey, RULE_COST_BENCHMARK, float(score or 0.0), db, details=record, round_number=RULE_COST_ROUND,
+        replace=False,
+    )  # fmt: skip
+    return {**record, "hotkey": hotkey}
+
+
+async def run_rule_cost_step(tournament_id: str, hotkey: str, repo: str, config) -> dict | None:
+    """One step of the audit of round 1's winner (hotkey, its trained repo): the stored record once there is one; None
+    while it runs or retries. Never raises: every error is logged, and the tournament never waits on it. A step whose
+    gates call raises RULE_COST_MAX_STEP_ERRORS times in a row stores the audit as missing; a database error reading or
+    storing the record is only logged (the next cycle tries again)."""
+    db = config.psql_db
+    try:
+        stored = await get_rule_cost(tournament_id, db)
+    except Exception as error:  # noqa: BLE001 - information only
+        logger.error(f"Cascade {tournament_id}: the rule-cost audit cannot be read: {type(error).__name__}: {error}")
+        return None
+    if stored is not None:
+        return stored
+    try:
+        run = await gates.run_round_gates(
+            tournament_id, RULE_COST_ROUND, None, repo, config, benchmarks=(RULE_COST_BENCHMARK,), park=False
+        )
+    except Exception as error:  # noqa: BLE001 - information only: logged, never holds the tournament
+        errors = _RULE_COST_STEP_ERRORS[tournament_id] = _RULE_COST_STEP_ERRORS.get(tournament_id, 0) + 1
+        logger.error(f"Cascade {tournament_id}: the rule-cost audit step failed ({errors}): {type(error).__name__}: {error}")
+        if errors < RULE_COST_MAX_STEP_ERRORS:
+            return None
+        record = {"status": RULE_COST_MISSING, "repo": repo, "error": f"{type(error).__name__}: {error}"[:500]}
+    else:
+        _RULE_COST_STEP_ERRORS.pop(tournament_id, None)
+        if run is None:
+            return None
+        row = run.per_benchmark.get(RULE_COST_BENCHMARK) or {}
+        if row.get("rule_cost"):
+            record = {"status": RULE_COST_MEASURED, "repo": repo, **row["rule_cost"]}
+            record.update({name: row[name] for name in RULE_COST_SET_FIELDS if row.get(name) is not None})
+        else:
+            error = row.get("error") or run.closed_reason() or "no result"
+            logger.error(f"Cascade {tournament_id}: the round 1 winner's rule-cost audit has no result: {error}")
+            record = {"status": RULE_COST_MISSING, "repo": repo, "error": str(error)[:500]}
+    try:
+        return await _store_rule_cost(tournament_id, hotkey, record, db)
+    except Exception as error:  # noqa: BLE001
+        logger.error(f"Cascade {tournament_id}: the rule-cost audit could not be stored: {type(error).__name__}: {error}")
+        return None
