@@ -16,7 +16,8 @@ drawn after the deadline with its own seed (pool.derive_seed(secret, tournament_
 set; a stage's pool holds the split its round tests on (r1, r2 or final), a spare split for the top-ups of an undecided
 cut and, for the IF and maths stages, the held-out gate splits later rounds are gated on (WanderingWeights, 2027-01-01:
 "not on the actual benchmark, but from the test set", "also not in R1"): the IF pool holds gate_r2 (round 2's gate) and
-gate_final (the final's), the maths pool gate_final (drawn, no gate reads it since the final's maths check is on AIME).
+gate_final (the final's), the maths pool gate_final (drawn, no gate reads it since the final's maths check is on the public
+maths benchmark).
 A gate split is never a round's test set or a top-up, and like every pool question it is not in the train file.
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
@@ -116,7 +117,8 @@ class StageSpec:
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (the code round's winner, then the crown)
     # Regression gates against the round's start model (gates.no_regression_rule), WanderingWeights, 2027-01-01: R1
-    # MMLU-Pro; R2 the held-out IF slice; the final the held-out IF slice and maths (AIME). Never the stage's own skill.
+    # MMLU-Pro; R2 the held-out IF slice; the final the held-out IF slice and maths (the crown's
+    # maths pool: AIME 2026, HMMT Feb 2026, HMMT Nov 2025). Never the stage's own skill.
     gate_benchmarks: tuple[str, ...] = field(default=())
     # The final only: the crown benchmarks the finalist then runs against the boss's stored scores (gates.crown_rule; the
     # boss's vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks
@@ -204,8 +206,9 @@ STAGES: dict[Stage, StageSpec] = {
         dataset_source="stage_manifest",
         reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
         keep_after=None,
-        # WanderingWeights, 2027-01-01: regression checks on the held-out IF slice (gate_final) and maths (AIME) against
-        # the round's start model, then the crown against the boss's stored scores: IFEval, AIME, BeyondAIME, LCB,
+        # WanderingWeights, 2027-01-01: regression checks on the held-out IF slice (gate_final) and maths (the crown's
+        # maths pool) against the round's start model, then the crown against the boss's stored scores: IFEval, maths,
+        # BeyondAIME, LCB,
         # MMLU-Pro (+ TB2 when enabled, + a 7th still open). The maths pool's gate_final split is still drawn (kept out of
         # the train file) but no gate reads it.
         gate_benchmarks=("heldout:if", "maths"),

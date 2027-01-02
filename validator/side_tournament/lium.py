@@ -70,6 +70,7 @@ its pod ends the run as failed, and the retry rents another node.
 
 import asyncio
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -96,8 +97,10 @@ from pydantic import BaseModel
 
 import validator.db.sql.side_tournament as side_sql
 from core.logging import get_logger
+from core.models.grpo_eval_models import GrpoGenerationSettings
 from ops.tools.benchmarks import constants as bcst
 from ops.tools.benchmarks import tb2_box
+from ops.tools.benchmarks.cascade_runner import DECODING_FIELDS
 from ops.tools.benchmarks.cascade_runner import DONE_FILE
 from ops.tools.benchmarks.cascade_runner import FAILED_FILE
 from ops.tools.benchmarks.cascade_runner import PROGRESS_DIR
@@ -1401,6 +1404,7 @@ async def build_job(
                 question_ids=list(b.gate_set.question_ids),
                 prompts=[record[STANDARD_GRPO_PROMPT_COLUMN] for record in b.gate_set.records],
                 system_prompt=None,  # as gates._gate_task
+                decoding=dict(bcst.CROWN_DECODING.get(b.name, {})),
             )
             for b in benches
         ],
@@ -1496,11 +1500,28 @@ def slice_agrees(box: dict[str, list[float]], runpod: dict[str, list[float]]) ->
     return True, f"the slice agrees ({len(pooled)} items, mean difference {mean:+.3f})"
 
 
+def slice_decoding(job: CrownJob, name: str) -> dict[str, float | int]:
+    """The box's settings on a benchmark where they are not the eval path's (generation_settings): what the Runpod slice
+    re-run sets (GRPO_EVAL_DECODING), so both sides decode alike (samples per item, temperature, top-p, top-k, token cap;
+    the rest of a job's settings is the eval path's, build_job)."""
+    box, path = job.settings_for(name).model_dump(), generation_settings().model_dump()
+    return {key: box[key] for key in ("samples_per_prompt", *DECODING_FIELDS) if box[key] != path[key]}
+
+
 async def runpod_slice_scores(
-    tournament_id: str, bench: CrownBench, slice_ids: list[str], label: str, repo: str, revision: str, original_model: str, db
+    tournament_id: str,
+    bench: CrownBench,
+    slice_ids: list[str],
+    label: str,
+    repo: str,
+    revision: str,
+    original_model: str,
+    db,
+    decoding: dict[str, float | int] | None = None,
 ) -> list[float]:
     """The slice re-run on Runpod through the existing eval launch path (sharded_eval.run_sharded_grpo_eval, as a gate eval
-    runs: the eval path's own samples per item and seeds, an eval GPU reservation on its own ledger rows)."""
+    runs: the eval path's seeds, an eval GPU reservation on its own ledger rows), with decoding (slice_decoding: the box's
+    samples per item and decoding) over the eval path's settings."""
     task = _bench_task(tournament_id, bench, original_model)
     set_hash = evals.question_set_sha256([slice_ids])
     combined = await sharded_eval.run_sharded_grpo_eval(
@@ -1512,7 +1533,14 @@ async def runpod_slice_scores(
         resolve_revision=gates._pinned(revision),
         ledger=sharded_eval.ShardLedger(tournament_id, bench.key, f"{VERIFY_LABEL_PREFIX}{label}", db),
         eval_key=bench.key,
+        decoding=decoding,
     )
+    expected = GrpoGenerationSettings.model_validate({**generation_settings().model_dump(), **(decoding or {})})
+    fingerprint = evals.EvalFingerprint(
+        repo=repo, revision=revision, decoding=canonical_settings_json(expected), test_set_sha256=set_hash
+    ).digest()
+    if combined.run_fingerprint != fingerprint:  # e.g. an evaluator image that does not read GRPO_EVAL_DECODING
+        raise CrownResultsError(f"{bench.name}: the Runpod slice did not run with the box's settings")
     by_id = dict(zip(combined.question_ids, combined.scores))
     return [by_id[qid] for qid in slice_ids]
 
@@ -1564,18 +1592,44 @@ async def _set_status(tournament_id: str, round_number: int, label: str, details
     )
 
 
+def run_fingerprint(job: CrownJob, bench: CrownBench) -> str:
+    """The run fingerprint the job's vector on bench is stored with (store_vectors): its model, revision, the
+    benchmark's settings and the set."""
+    model = job.models[0]
+    return evals.EvalFingerprint(
+        repo=model.repo,
+        revision=model.revision,
+        decoding=canonical_settings_json(job.settings_for(bench.name)),
+        test_set_sha256=bench.gate_set.set_hash,
+    ).digest()
+
+
+def _made_with(expected: str, rows: list[dict]) -> bool:
+    return all(row.get("run_fingerprint") == expected for row in rows)
+
+
 async def _all_stored(
-    tournament_id: str, round_number: int, label: str, benches: list[CrownBench], db, other_tournaments: bool = False
+    tournament_id: str,
+    round_number: int,
+    label: str,
+    benches: list[CrownBench],
+    db,
+    other_tournaments: bool = False,
+    job: CrownJob | None = None,
 ) -> bool:
-    """label has a vector on every bench's set: in this tournament, or (other_tournaments: the boss) its first stored
-    one from any tournament (gates._find_vector, as the crown looks it up)."""
+    """label has a vector on every bench's set: in this tournament, or (other_tournaments: the boss) one stored in any
+    tournament (gates._find_vector, as the crown looks it up). With job, only a vector made with the job's model, revision
+    and settings counts (run_fingerprint): one from other settings (e.g. an earlier week's decoding) is measured again."""
     for bench in benches:
+        accept = None if job is None else functools.partial(_made_with, run_fingerprint(job, bench))
         if other_tournaments:
             found = await gates._find_vector(
-                tournament_id, round_number, bench.name, label, bench.gate_set.set_hash, db, other_tournaments=True
+                tournament_id, round_number, bench.name, label, bench.gate_set.set_hash, db, True, accept
             )
+            if found is not None and found[3] == tournament_id:  # accept applies to other tournaments' vectors only
+                found = await gates._label_vector(tournament_id, found[2], label, bench.gate_set.set_hash, db, accept)
         else:
-            found = await gates._label_vector(tournament_id, bench.key, label, bench.gate_set.set_hash, db)
+            found = await gates._label_vector(tournament_id, bench.key, label, bench.gate_set.set_hash, db, accept)
         if found is None:
             return False
     return True
@@ -1663,7 +1717,15 @@ async def _finish_held(
             await asyncio.gather(
                 *(
                     runpod_slice_scores(
-                        tournament_id, b, slices[b.name], model.label, model.repo, model.revision, job.original_model, db
+                        tournament_id,
+                        b,
+                        slices[b.name],
+                        model.label,
+                        model.repo,
+                        model.revision,
+                        job.original_model,
+                        db,
+                        slice_decoding(job, b.name),
                     )
                     for b in benches
                 )
@@ -1793,7 +1855,7 @@ async def crown_benchmarks_step(
     if state == BENCHMARKS_HELD:  # before the stored vectors: a hold is never overridden
         logger.warning(f"Crown benchmarks {tournament_id} {label}: held ({status.get('reason')}), waiting for a person")
         return False
-    if await _all_stored(tournament_id, round_number, label, benches, db, other_tournaments):
+    if await _all_stored(tournament_id, round_number, label, benches, db, other_tournaments, job):
         return True
     prefix = bucket_prefix(tournament_id, label)
     base = {"job_sha256": job_sha256(job), "job_path": prefix + JOB_OBJECT}

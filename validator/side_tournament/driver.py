@@ -280,7 +280,7 @@ async def load_stage_manifest_source(config: Config, stage: stages.Stage) -> Poo
     candidate, its texts the scan's (scan.pool_texts: maths the prompt and the gold answer, IF the prompt and the
     constraint arguments, code the legend and the tests); train_ids are the train file's; pool_excluded the ids its pinned
     pool audit keeps out of the draw (code; stage_data.pool_audit_exclusions) and, for IF and maths, the questions
-    overlapping IFEval, AIME, BeyondAIME or MMLU-Pro (contamination.question_set_check). Raises
+    overlapping IFEval, maths, BeyondAIME or MMLU-Pro (contamination.question_set_check). Raises
     stages.StageDatasetNotConfigured (a NotImplementedError) while the stage has no version, DataFetchError while the set
     or its pinned audit cannot be read or does not match: the pool stage holds with the reason."""
     from validator.side_tournament import stage_data

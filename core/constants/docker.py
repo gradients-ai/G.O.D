@@ -63,6 +63,10 @@ GRPO_GENERATE_ONLY_ENV = "GRPO_GENERATE_ONLY"
 # to its end (the token cap, a benchmark rule, still applies). Set by the dispatcher for the Cascade side tournament's
 # sharded evals (run_evaluation_basilica_grpo_absolute, time_limit=False), which are never stopped on a wall-clock limit.
 GRPO_EVAL_NO_TIME_LIMIT_ENV = "GRPO_EVAL_NO_TIME_LIMIT"
+# JSON object of generation settings over the evaluator's own (generation_settings): only samples_per_prompt,
+# temperature, top_p, top_k and max_new_tokens. Set by the dispatcher for the Cascade crown runner's Runpod slice re-run
+# (validator/side_tournament/lium.py runpod_slice_scores), so it decodes as the crown box did.
+GRPO_EVAL_DECODING_ENV = "GRPO_EVAL_DECODING"
 # Written last by the decode job, so its presence marks a complete upload.
 DECODED_MODEL_INDEX_NAME = "index.json"
 

@@ -5,7 +5,9 @@ HTTP is mocked (httpx.MockTransport), the node is a fake box, the bucket and DB 
   parks (awaiting_benchmarks). CASCADE_LIUM_MAX_USD is a spend alert, never a stop.
 - No wall-clock limit: a run is waited for until the runner exits; the node is deleted when the run finished (done or
   failed) or is dead (its process gone, the node unreachable), not when the validator is cancelled (re-attached by name).
-- The runner hashes the weights before generating. Samples: 16 for AIME, BeyondAIME, LCB; 4 for IFEval, MMLU-Pro, IFBench.
+- The runner hashes the weights before generating. Samples: 8 for maths and BeyondAIME, 4 for LCB, IFEval, MMLU-Pro and
+  IFBench; maths and BeyondAIME at 65,536 new tokens, LCB at 81,920 and temperature 0.6 (CROWN_DECODING), each request
+  with its own benchmark's settings, and the Runpod slice re-run with the same decoding.
 - TB2 runs on its own Lium node per model (LiumTB2Runner; tb2_box.TB2BoxRunner is a fake here): no token, deleted after.
 - A slice that disagrees with Runpod holds the result; a parked final resumes from a results file in the bucket.
 """
@@ -24,6 +26,7 @@ from core.models.grpo_eval_models import GrpoGenerationSettings
 from ops.tools.benchmarks import cascade_runner as runner
 from ops.tools.benchmarks import constants as bcst
 from ops.tools.benchmarks.tb2_box import BoxResult
+from validator.evaluation.grpo_generation import GrpoSample
 from validator.side_tournament import lium
 
 
@@ -142,7 +145,12 @@ ENV = {
 
 
 def test_sample_counts_are_the_agreed_ones():
-    assert bcst.CROWN_SAMPLES_PER_ITEM == {"maths": 16, "beyond_aime": 16, "lcb": 16, "ifeval": 4, "mmlu_pro": 4, "ifbench": 4}
+    assert bcst.CROWN_SAMPLES_PER_ITEM == {"maths": 8, "beyond_aime": 8, "lcb": 4, "ifeval": 4, "mmlu_pro": 4, "ifbench": 4}
+    assert bcst.CROWN_DECODING == {
+        "maths": {"max_new_tokens": 65_536},
+        "beyond_aime": {"max_new_tokens": 65_536},
+        "lcb": {"temperature": 0.6, "max_new_tokens": 81_920},
+    }
 
 
 def test_config_needs_key_price_limit_spend_alert_and_ssh_key(tmp_path):
@@ -839,6 +847,120 @@ def test_runner_refuses_bad_weights_before_generating(tmp_path):
     assert not (tmp_path / "out" / runner.RESULTS_FILE).exists()
 
 
+def test_each_benchmark_generates_with_its_own_decoding_in_one_engine_load(tmp_path):
+    content = b"{}"
+    files = {"config.json": runner.FileHash(sha256=hashlib.sha256(content).hexdigest())}
+    job = _job(files).model_copy(
+        update={
+            "models": [_job(files).models[0].model_copy(update={"benchmarks": ["maths", "ifeval"]})],
+            "benchmarks": [
+                runner.JobBenchmark(
+                    name="maths",
+                    seed_key="m",
+                    samples_per_item=2,
+                    question_ids=["a"],
+                    prompts=["p"],
+                    decoding={"max_new_tokens": 64},
+                ),
+                runner.JobBenchmark(name="ifeval", seed_key="i", samples_per_item=1, question_ids=["b", "c"], prompts=["q", "r"]),
+            ],
+        }
+    )
+
+    def download(model, model_dir, token):
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.json").write_bytes(content)
+
+    calls = []
+
+    def generate(model_dir, original, max_model_len, requests, settings, stop, deadline):
+        calls.append((max_model_len, requests, settings))
+        return [GrpoSample(text="x", capped=False, n_tokens=1) for _ in requests]
+
+    results = runner.run_job(
+        job,
+        tmp_path / "out",
+        tmp_path / "work",
+        generate=generate,
+        download=download,
+        tokenizer_loader=lambda *a: SimpleNamespace(chat_template=None, encode=lambda text, **kw: [1] * len(text)),
+        stop_tokens=lambda *a: [],
+    )
+    ((max_model_len, requests, settings),) = calls  # one engine load for both benchmarks
+    assert settings == job.settings
+    assert [(r.settings.max_new_tokens, r.settings.samples_per_prompt) for r in requests] == [(64, 2)] * 2 + [(16, 1)] * 2
+    assert max_model_len == len(requests[0].prompt_token_ids) + 64  # the longest prompt plus the largest cap
+    maths = results["generations"][runner.output_name(0, "maths")]
+    assert maths["settings"]["max_new_tokens"] == 64 and maths["settings"]["samples_per_prompt"] == 2
+    assert results["generations"][runner.output_name(0, "ifeval")]["settings"]["max_new_tokens"] == 16
+    assert job.settings_for("maths") == job.settings.model_copy(update={"max_new_tokens": 64, "samples_per_prompt": 2})
+
+
+def test_a_benchmark_may_only_set_decoding_fields():
+    with pytest.raises(ValueError):
+        runner.JobBenchmark(name="m", seed_key="s", samples_per_item=1, question_ids=[], prompts=[], decoding={"seed_rule": "x"})
+
+
+def test_the_crown_job_carries_each_benchmark_s_decoding_and_the_slice_re_runs_it():
+    from validator.evaluation.grpo_generation import generation_settings
+
+    names = ["maths", "beyond_aime", "lcb", "ifeval"]
+    job = runner.CrownJob(
+        tournament_id="t1",
+        original_model="org/base",
+        settings=generation_settings(),
+        models=[],
+        benchmarks=[
+            runner.JobBenchmark(
+                name=name,
+                seed_key="s",
+                samples_per_item=bcst.CROWN_SAMPLES_PER_ITEM[name],
+                question_ids=[],
+                prompts=[],
+                decoding=bcst.CROWN_DECODING.get(name, {}),
+            )
+            for name in names
+        ],
+    )
+    assert lium.slice_decoding(job, "maths") == {"samples_per_prompt": 8, "max_new_tokens": 65_536}
+    assert lium.slice_decoding(job, "beyond_aime") == {"samples_per_prompt": 8, "max_new_tokens": 65_536}
+    assert lium.slice_decoding(job, "lcb") == {"temperature": 0.6, "max_new_tokens": 81_920}
+    assert lium.slice_decoding(job, "ifeval") == {}  # the eval path's own settings
+    lcb = job.settings_for("lcb")
+    assert (lcb.samples_per_prompt, lcb.temperature, lcb.top_p, lcb.top_k, lcb.max_new_tokens) == (4, 0.6, 0.95, 20, 81_920)
+
+
+@pytest.mark.parametrize("honoured", [True, False])
+async def test_the_runpod_slice_must_report_the_box_s_settings(monkeypatch, honoured):
+    from validator.evaluation.grpo_generation import generation_settings
+    from validator.evaluation.grpo_scoring import canonical_settings_json
+    from validator.side_tournament import evals
+    from validator.side_tournament import sharded_eval
+
+    decoding = {"samples_per_prompt": 8, "max_new_tokens": 65_536}
+    ids = ["aime26:0", "hmmtf26:3"]
+    seen = {}
+
+    async def run(task, repo, plan, records, **kwargs):
+        seen.update(kwargs)
+        reported = generation_settings().model_copy(update=decoding if honoured else {})
+        fingerprint = evals.EvalFingerprint(
+            repo=repo, revision="rev", decoding=canonical_settings_json(reported), test_set_sha256=evals.question_set_sha256(plan)
+        ).digest()
+        return evals.CombinedEval(question_ids=list(plan[0]), scores=[1.0, 0.5], run_fingerprint=fingerprint, shards=[])
+
+    monkeypatch.setattr(sharded_eval, "run_sharded_grpo_eval", run)
+    monkeypatch.setattr(lium, "_bench_task", lambda *a: SimpleNamespace())
+    bench = SimpleNamespace(name="maths", key=41, gate_set=SimpleNamespace(records=[]))
+    call = lium.runpod_slice_scores("t1", bench, ids, "gate:org/m@rev", "org/m", "rev", "org/base", None, decoding)
+    if honoured:
+        assert await call == [1.0, 0.5]
+        assert seen["decoding"] == decoding
+    else:  # an evaluator that ignored GRPO_EVAL_DECODING: never compared with the box
+        with pytest.raises(lium.CrownResultsError):
+            await call
+
+
 # ---- Terminal-Bench 2 on Lium (lium.LiumTB2Runner: gates.tb2_runner when no TB2_RUNNER is set)
 
 SUITE_URL = "https://content.example.org/tb2/suite.tar.gz"
@@ -1124,6 +1246,7 @@ def finish_env(monkeypatch, tmp_path):
         stored=[],
         slices=[],
         runpod_calls=[],
+        runpod_decodings=[],
         release=asyncio.Event(),
         disagree=False,
         bucket=Bucket(),
@@ -1152,8 +1275,9 @@ def finish_env(monkeypatch, tmp_path):
         env.slices.append(picked)
         return picked
 
-    async def runpod(tid, b, slice_ids, label, repo, revision, original_model, db):
+    async def runpod(tid, b, slice_ids, label, repo, revision, original_model, db, decoding=None):
         env.runpod_calls.append(list(slice_ids))
+        env.runpod_decodings.append(decoding)
         await env.release.wait()
         return [0.0 if env.disagree else 1.0] * len(slice_ids)
 
@@ -1213,6 +1337,7 @@ async def test_a_crown_job_s_results_are_graded_and_checked_once_even_across_ste
     assert finish_env.statuses["org/fin"]["status"] == lium.CHECKING_BENCHMARKS
     assert len(finish_env.runpod_calls) == 1 and len(finish_env.slices) == 1
     assert finish_env.statuses["org/fin"]["slice"] == {"maths": finish_env.slices[0]}  # persisted before it is used
+    assert finish_env.runpod_decodings == [lium.slice_decoding(finish_env.job, "maths")]  # the box's decoding
     for _ in range(3):  # the next cycles: the run's own check is still going
         assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
     assert len(finish_env.runpod_calls) == 1 and benchmark_jobs.running("crown-finish:") == []

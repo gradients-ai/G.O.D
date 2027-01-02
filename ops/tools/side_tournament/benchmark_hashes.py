@@ -1,16 +1,17 @@
 """Build the Cascade tournament's benchmark hash file (validator/side_tournament/contamination.HASHES_PATH).
 
 The file holds the blake2b word n-gram hashes of every item of every crown benchmark (contamination.SCAN_BENCHMARKS), and
-never their text: IFEval, AIME, BeyondAIME, LiveCodeBench, MMLU-Pro and IFBench through their loaders
-(validator/side_tournament/gates.GATE_LOADERS, network and the datasets package needed), TB2 from a local clone of its
-task repo (ops/tools/benchmarks/constants.TB2_DATASET): each task's instruction (instruction.md, or the instruction of
-task.yaml) and its reference solution (solution/solve.sh, solution.sh).
+never their text: IFEval, maths (AIME 2026, HMMT Feb 2026, HMMT Nov 2025), BeyondAIME, LiveCodeBench, MMLU-Pro and
+IFBench through their loaders (validator/side_tournament/gates.GATE_LOADERS, network and the datasets package needed),
+TB2 from a local clone of its task repo (ops/tools/benchmarks/constants.TB2_DATASET): each task's instruction
+(instruction.md, or the instruction of task.yaml) and its reference solution (solution/solve.sh, solution.sh).
 
     python -m ops.tools.side_tournament.benchmark_hashes --tb2-repo /data/terminal-bench-2 \\
         [--out validator/side_tournament/benchmark_ngrams.npz]
 
-Commit the file it writes. Rebuild it when a benchmark's item set changes (a new LCB release, a new crown benchmark).
-Without --tb2-repo the file has no TB2 n-grams (printed). Side effects: downloads the benchmark pools, writes --out.
+Commit the file it writes. Rebuild it when a benchmark's item set changes (a new LCB release, a new crown benchmark, a new
+maths source). Without --tb2-repo the file has no TB2 n-grams (printed). Side effects: downloads the benchmark pools,
+writes --out.
 """
 
 import argparse

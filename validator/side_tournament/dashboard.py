@@ -36,7 +36,7 @@ BOSS_HOTKEY = EMISSION_BURN_HOTKEY  # final.BOSS_HOTKEY: the boss's participant 
 
 BENCHMARK_LABELS = {
     "ifeval": "IFEval",
-    "maths": "AIME",
+    "maths": "Maths",
     "beyond_aime": "BeyondAIME",
     "lcb": "LiveCodeBench",
     "mmlu_pro": "MMLU-Pro",

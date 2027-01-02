@@ -7,13 +7,16 @@ ops/docker/requirements/grpo-evaluator.txt, and the repo installed with --no-dep
     python -m ops.tools.benchmarks.cascade_runner --job job.json --out out/
 
 The job (CrownJob, written by validator/side_tournament/lium.py) names each model to run (repo, pinned hub
-revision, and the expected hash of every weight file) and each benchmark's prompts, sampling seed key and samples per
-item. For every model the runner downloads exactly those files at that revision, refuses to run when any file's hash
-differs from the job's (WeightsMismatch: LFS files by sha256, the others by their git blob sha1, as the hub lists them),
-renders the prompts with the original model's tokenizer and generates with the GRPO eval path's own engine
-(validator/evaluation/evaluators/single_grpo_absolute.generate_on_gpus: one vLLM engine per GPU, the eval path's decoding,
-seeds and loop rule), with the samples per item of each benchmark. Nothing is graded here: the validator grades the
-outputs itself and never reads a score from the box. There is no time limit (generation_timeout_s None, the job's
+revision, and the expected hash of every weight file) and each benchmark's prompts, sampling seed key, samples per item
+and decoding (the job's settings, with the benchmark's own decoding fields over them: JobBenchmark.decoding). For every
+model the runner downloads exactly those files at that revision, refuses to run when any file's hash differs from the
+job's (WeightsMismatch: LFS files by sha256, the others by their git blob sha1, as the hub lists them), renders the
+prompts with the original model's tokenizer and generates with the GRPO eval path's own engine
+(validator/evaluation/evaluators/single_grpo_absolute.generate_on_gpus: one vLLM engine per GPU, the eval path's seeds
+and loop rule), with the samples per item and decoding of each benchmark (every request carries its benchmark's
+settings, so one engine load per model serves them all; the engines' context is the longest prompt plus token cap of any
+of its benchmarks). Nothing is graded here: the validator grades the outputs itself and never reads a score from the
+box. There is no time limit (generation_timeout_s None, the job's
 default): every sample runs to its end (the token cap, max_new_tokens, is the benchmark's rule); a job that sets
 generation_timeout_s stops its generation there, its unfinished samples scored 0 as on the eval path.
 
@@ -45,6 +48,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import field_validator
 
 from core.models.grpo_eval_models import GrpoGenerationSettings
 
@@ -56,6 +60,8 @@ FAILED_FILE = "FAILED"
 PROGRESS_DIR = "progress"
 HF_TOKEN_ENV = "HUGGINGFACE_TOKEN"
 HASH_CHUNK_BYTES = 8 << 20
+# The generation settings a benchmark may set for itself (JobBenchmark.decoding); the rest are the job's.
+DECODING_FIELDS = ("temperature", "top_p", "top_k", "max_new_tokens")
 
 
 class WeightsMismatch(RuntimeError):
@@ -85,6 +91,16 @@ class JobBenchmark(BaseModel):
     question_ids: list[str]
     prompts: list[str]
     system_prompt: str | None = None
+    # This benchmark's decoding where it is not the job's settings (DECODING_FIELDS only), e.g. {"max_new_tokens": 65536}.
+    decoding: dict[str, float | int] = Field(default_factory=dict)
+
+    @field_validator("decoding")
+    @classmethod
+    def _known_fields(cls, value: dict[str, float | int]) -> dict[str, float | int]:
+        unknown = sorted(set(value) - set(DECODING_FIELDS))
+        if unknown:
+            raise ValueError(f"a benchmark cannot set {unknown}; only {list(DECODING_FIELDS)}")
+        return value
 
 
 class CrownJob(BaseModel):
@@ -100,7 +116,11 @@ class CrownJob(BaseModel):
         return next(item for item in self.benchmarks if item.name == name)
 
     def settings_for(self, name: str) -> GrpoGenerationSettings:
-        return self.settings.model_copy(update={"samples_per_prompt": self.benchmark(name).samples_per_item})
+        """The benchmark's settings: the job's, with its samples per item and its own decoding fields."""
+        bench = self.benchmark(name)
+        return GrpoGenerationSettings.model_validate(
+            {**self.settings.model_dump(), **bench.decoding, "samples_per_prompt": bench.samples_per_item}
+        )
 
 
 def job_sha256(job: CrownJob) -> str:
@@ -165,17 +185,29 @@ def download_model(model: JobModel, model_dir: Path, token: str | None) -> None:
 def build_requests(job: CrownJob, model: JobModel, rendered: dict[str, list]) -> tuple[list, dict[str, tuple[int, int]]]:
     """Every request of the model's benchmarks in one list (one engine load per model), and per benchmark the (first row,
     row count) of its rows in it. Each request's seed is the one the eval path's seed rule gives for its benchmark's seed
-    key and its row within the benchmark; only row_index is offset, so the engines' row dealing stays per row."""
+    key and its row within the benchmark, and it carries its benchmark's settings (settings_for); only row_index is
+    offset, so the engines' row dealing stays per row."""
     from validator.evaluation.grpo_generation import generation_requests
 
     requests, spans, offset = [], {}, 0
     for name in model.benchmarks:
         bench = job.benchmark(name)
+        settings = job.settings_for(name)
         local = generation_requests(rendered[name], bench.seed_key, bench.samples_per_item)
-        requests.extend(request.model_copy(update={"row_index": request.row_index + offset}) for request in local)
+        requests.extend(
+            request.model_copy(update={"row_index": request.row_index + offset, "settings": settings}) for request in local
+        )
         spans[name] = (offset, len(bench.prompts))
         offset += len(bench.prompts)
     return requests, spans
+
+
+def max_model_len(job: CrownJob, model: JobModel, rendered: dict[str, list]) -> int:
+    """The engines' context: the most any of the model's benchmarks needs (its longest prompt plus its token cap)."""
+    return max(
+        max(len(prompt.token_ids) for prompt in rendered[name]) + job.settings_for(name).max_new_tokens
+        for name in model.benchmarks
+    )
 
 
 def split_generation(job: CrownJob, model: JobModel, name: str, rendered: list, samples: list, chat_template: str):
@@ -278,9 +310,8 @@ def run_job(
         download(model, model_dir, token)
         checked = verify_weights(model_dir, model.files)
         requests, spans = build_requests(job, model, rendered)
-        longest = max(len(rendered[name][i].token_ids) for name in model.benchmarks for i in range(len(rendered[name])))
         samples = generate(
-            model_dir, job.original_model, longest + job.settings.max_new_tokens, requests, job.settings, stop_token_ids, deadline
+            model_dir, job.original_model, max_model_len(job, model, rendered), requests, job.settings, stop_token_ids, deadline
         )
         if len(samples) != len(requests):
             raise RuntimeError(f"{len(samples)} samples for {len(requests)} requests")

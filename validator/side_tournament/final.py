@@ -14,7 +14,7 @@ and returns True once the verdict is recorded (a later call returns True at once
    the better by mean is the challenger (ties by hotkey), the other the runner-up;
 4. the challenger's regression checks against the final's start model (gates.run_round_gates on StageSpec.gate_benchmarks:
    heldout:if and maths, no_regression_rule, as round 2), from week 2;
-5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, AIME,
+5. the crown (week 2+, regression checks passed): gates.run_round_gates on gates.boss_benchmarks (the seven: IFEval, maths,
    BeyondAIME, LCB, MMLU-Pro, TB2 and IFBench) against the boss reference model
    (boss_reference_repo: the champion's final model of the tournament it won). The boss's vector on each benchmark is its
    first stored measurement (gates: reused from any tournament on the same fixed set), so only the challenger is evaluated

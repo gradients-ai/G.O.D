@@ -94,21 +94,24 @@ class VllmSampler:
         detectors: dict[str, LoopDetector | None] = {}
         token_ids: dict[str, list[int]] = {}
         texts: dict[str, list[str]] = {}
+        skip_special: dict[str, bool] = {}
         for index, request in enumerate(requests):
             request_id = str(index)
+            decoding = request.settings or settings  # a request's own decoding (the crown runner), else the job's
             params = SamplingParams(
                 n=1,
-                temperature=settings.temperature,
-                top_p=settings.top_p,
-                top_k=settings.top_k,
-                max_tokens=settings.max_new_tokens,
+                temperature=decoding.temperature,
+                top_p=decoding.top_p,
+                top_k=decoding.top_k,
+                max_tokens=decoding.max_new_tokens,
                 seed=request.seed,
                 stop_token_ids=stop_token_ids,
-                skip_special_tokens=settings.skip_special_tokens,
+                skip_special_tokens=decoding.skip_special_tokens,
                 output_kind=RequestOutputKind.DELTA,
             )
             engine.add_request(request_id, TokensPrompt(prompt_token_ids=request.prompt_token_ids), params)
-            detectors[request_id] = LoopDetector(settings.loop_stop) if settings.loop_stop else None
+            detectors[request_id] = LoopDetector(decoding.loop_stop) if decoding.loop_stop else None
+            skip_special[request_id] = decoding.skip_special_tokens
             token_ids[request_id] = []
             texts[request_id] = []
 
@@ -132,7 +135,7 @@ class VllmSampler:
                 if stop is not None:
                     engine.abort_request([request_id])
                     kept = token_ids[request_id][:stop]
-                    text = self.tokenizer.decode(kept, skip_special_tokens=settings.skip_special_tokens)
+                    text = self.tokenizer.decode(kept, skip_special_tokens=skip_special[request_id])
                     samples[request_id] = GrpoSample(text=text, capped=False, looped=True, n_tokens=stop)
                 elif output.finished:
                     if completion.finish_reason not in SAMPLE_FINISH_REASONS:

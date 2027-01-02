@@ -1,7 +1,7 @@
 """Benchmark contamination checks of the Cascade tournament: the crown benchmarks' item text against our own question sets
 and against what a miner submits.
 
-One index (benchmark_index): word n-grams of every item of every crown benchmark (SCAN_BENCHMARKS: IFEval, AIME,
+One index (benchmark_index): word n-grams of every item of every crown benchmark (SCAN_BENCHMARKS: IFEval, maths,
 BeyondAIME, LiveCodeBench, MMLU-Pro, TB2, IFBench; the whole item pools, not only the drawn gate sets). Hashes are stable blake2b
 digests (scan._phrase_hash) kept as one sorted uint64 array. The repo holds them, never the text, in HASHES_PATH
 (built by ops/tools/side_tournament/benchmark_hashes.py, TB2 from a clone of its task repo); without that file the index
@@ -11,7 +11,7 @@ when it holds MIN_NGRAMS distinct indexed n-grams.
 
 Three uses:
   question sets  check_question_set, when a stage's question set is loaded for the pool draw (driver.
-                 load_stage_manifest_source): IF and maths questions overlapping IFEval, AIME, BeyondAIME, MMLU-Pro or
+                 load_stage_manifest_source): IF and maths questions overlapping IFEval, maths, BeyondAIME, MMLU-Pro or
                  IFBench (POOL_BENCHMARKS) are never drawn into a pool (they stay in the public train file). Benchmark n-grams in
                  more than COMMON_MAX_DOCS of the set's questions are our own template phrases, ignored here and by the
                  answers scan of that stage.
@@ -62,8 +62,8 @@ COMMON_MAX_DOCS = 10
 HOLD_MIN_ROWS = 10
 HOLD_MIN_REPO_FILES = 1
 HOLD_PREFIX = "benchmark scan:"
-# The crown benchmarks ("maths" is AIME). TB2's task instructions are in its git repo, not in a loader: its n-grams come
-# only from the hash file.
+# The crown benchmarks ("maths" is AIME 2026, HMMT Feb 2026 and HMMT Nov 2025, bcst.MATHS_SOURCES).
+# TB2's task instructions are in its git repo, not in a loader: its n-grams come only from the hash file.
 SCAN_BENCHMARKS = ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "tb2", "ifbench")
 # The committed hash file of every crown benchmark's n-grams (save_index; built by
 # ops/tools/side_tournament/benchmark_hashes.py). Hashes only: no benchmark text is stored in the repo.

@@ -278,6 +278,31 @@ def test_a_generation_of_another_repo_other_rows_or_other_seeds_is_refused():
         code_grading.check_generation(short, REPO, rows)
 
 
+def test_the_answer_size_cap_grows_with_a_higher_token_cap():
+    dataset_type = _dataset_type(EXPECTED_FN)
+    entry, rows = _generation_entry(dataset_type)
+    generation = code_grading.decode_generation(entry)
+    long_answer = "x" * (code_grading.MAX_ANSWER_CHARS + 1)
+    samples = [[row[0].model_copy(update={"answer": long_answer}), *row[1:]] for row in generation.samples]
+    over = generation.model_copy(update={"samples": samples})
+    with pytest.raises(code_grading.CodeGenerationError, match="size cap"):
+        code_grading.check_generation(over, REPO, rows)
+    higher = over.model_copy(update={"settings": over.settings.model_copy(update={"max_new_tokens": 81_920})})
+    code_grading.check_generation(higher, REPO, rows)  # 64 characters per token of its own cap
+
+
+def test_grpo_eval_decoding_sets_only_the_decoding_fields(monkeypatch):
+    monkeypatch.delenv(docker_cst.GRPO_EVAL_DECODING_ENV, raising=False)
+    assert grpo_absolute.eval_settings() == generation_settings()
+    monkeypatch.setenv(docker_cst.GRPO_EVAL_DECODING_ENV, json.dumps({"samples_per_prompt": 8, "max_new_tokens": 65_536}))
+    assert grpo_absolute.eval_settings() == generation_settings().model_copy(
+        update={"samples_per_prompt": 8, "max_new_tokens": 65_536}
+    )
+    monkeypatch.setenv(docker_cst.GRPO_EVAL_DECODING_ENV, json.dumps({"loop_stop": None}))
+    with pytest.raises(ValueError):
+        grpo_absolute.eval_settings()
+
+
 @pytest.mark.parametrize(
     "entry", [{code_grading.CODE_GENERATION_RESULT_KEY: "not base64!"}, {code_grading.CODE_GENERATION_RESULT_KEY: "aGVsbG8="}]
 )

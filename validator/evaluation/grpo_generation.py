@@ -54,6 +54,9 @@ class GrpoGenerationRequest(BaseModel):
     sample_index: int
     prompt_token_ids: list[int]
     seed: int
+    # This request's decoding when it is not the engine job's (the crown runner generates benchmarks with different
+    # decodings in one engine load, ops/tools/benchmarks/cascade_runner.py); None: the job's settings.
+    settings: GrpoGenerationSettings | None = None
 
 
 class GrpoSample(BaseModel):

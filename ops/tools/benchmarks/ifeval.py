@@ -83,10 +83,12 @@ def score_response(response: str, instruction_ids: list[str], kwargs_list: list[
     return 1.0 if constraints_hold(response, instruction_ids, kwargs_list) else 0.0
 
 
-def load_items(dataset_id: str = cst.IFEVAL_DATASET, split: str = "train") -> list[BenchmarkItem]:
+def load_items(
+    dataset_id: str = cst.IFEVAL_DATASET, split: str = "train", revision: str | None = cst.IFEVAL_REVISION
+) -> list[BenchmarkItem]:
     from datasets import load_dataset  # lazy: needs network and the datasets package
 
-    rows: Any = load_dataset(dataset_id, split=split)
+    rows: Any = load_dataset(dataset_id, split=split, revision=revision)
     items = [
         BenchmarkItem(
             id=str(row["key"]),

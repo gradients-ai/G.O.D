@@ -1,4 +1,5 @@
-"""Maths (AIME-style) gate: exact answer match, mean over samples per problem.
+"""Maths (AIME-style) gate: exact answer match, mean over samples per problem. The crown's maths pool is AIME 2026, HMMT
+February 2026 and HMMT November 2025 (load_maths_items, constants.MATHS_SOURCES); BeyondAIME is its own benchmark.
 
 The scorer is the repo's own GRPO answer reward (validator.tasks.rewards.math_answer): last balanced \\boxed{} after the
 final </think>, compared with math-verify, so the gate agrees with what the training reward calls correct.
@@ -24,15 +25,29 @@ def score_completions(completions: list[str], gold_answer: str) -> float:
     return sum(scores) / len(completions)
 
 
-def load_items(dataset_id: str = cst.MATHS_DATASET, split: str = "train", revision: str | None = None) -> list[BenchmarkItem]:
+def load_items(dataset_id: str, split: str = "train", revision: str | None = None, id_prefix: str = "") -> list[BenchmarkItem]:
     """Items of an AIME-style dataset (fields problem, answer). A row without an id column is keyed by its row index, so
-    pin the revision (the row order) where the dataset has no ids."""
+    pin the revision (the row order) where the dataset has no ids. id_prefix (with a ":") keeps ids apart in a pooled
+    benchmark."""
     from datasets import load_dataset  # lazy: needs network and the datasets package
 
     rows: Any = load_dataset(dataset_id, split=split, revision=revision)
+    prefix = f"{id_prefix}:" if id_prefix else ""
     return [
-        BenchmarkItem(id=str(row.get("id", i)), prompt=row["problem"] + PROMPT_SUFFIX, data={"answer": str(row["answer"])})
+        BenchmarkItem(
+            id=f"{prefix}{row.get('id', i)}", prompt=row["problem"] + PROMPT_SUFFIX, data={"answer": str(row["answer"])}
+        )
         for i, row in enumerate(rows)
+    ]
+
+
+def load_maths_items() -> list[BenchmarkItem]:
+    """The crown's maths pool: every problem of cst.MATHS_SOURCES at its pinned revision, keyed "<prefix>:<row index>"
+    (e.g. "aime26:0")."""
+    return [
+        item
+        for prefix, dataset_id, split, revision in cst.MATHS_SOURCES
+        for item in load_items(dataset_id, split=split, revision=revision, id_prefix=prefix)
     ]
 
 

@@ -206,10 +206,16 @@ def grpo_dataset_type(task: GrpoRawTask) -> GrpoDatasetType:
     )
 
 
-def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str, ledger: ShardLedger | None = None) -> ShardDispatch:
+def default_dispatch(
+    task: GrpoRawTask,
+    repo: str,
+    seed_key: str,
+    ledger: ShardLedger | None = None,
+    decoding: dict[str, float | int] | None = None,
+) -> ShardDispatch:
     """One absolute GRPO eval job of the repo on the shard file, full weights only, through the existing dispatch, with no
     wall-clock limit (time_limit=False). With a ledger the job's deployment id is stored on the shard's row and a given
-    deployment id is resumed."""
+    deployment id is resumed. decoding: generation settings over the evaluator's own (the crown slice re-run)."""
     from validator.evaluation.docker_evaluation import run_evaluation_basilica_grpo_absolute
 
     async def dispatch(shard: int, dataset_url: str, deployment_id: str | None = None) -> DockerEvaluationResults:
@@ -234,6 +240,7 @@ def default_dispatch(task: GrpoRawTask, repo: str, seed_key: str, ledger: ShardL
             require_full_weights=True,
             seed_key=f"{seed_key}:shard{shard}",
             time_limit=False,
+            decoding=decoding,
             **extra,
         )
 
@@ -361,6 +368,7 @@ async def run_sharded_grpo_eval(
     max_concurrent_shards: int | None = None,
     ledger: ShardLedger | None = None,
     eval_key: int | None = None,
+    decoding: dict[str, float | int] | None = None,
 ) -> CombinedEval:
     """Evaluate repo on every shard of the plan and combine, or raise ShardCombineError (a missing or failed shard, a
     changed revision, mismatched fingerprints). records are the prepared test file's records holding every planned
@@ -369,12 +377,13 @@ async def run_sharded_grpo_eval(
     With a ledger every shard takes an eval GPU reservation (waiting for capacity), is released when its job ends, is
     re-attached when its row says it was running (a restart) and is not run again when it already finished.
 
-    eval_key (default: the ledger's round_number, the eval set's key) picks the stage's question id key of the records."""
+    eval_key (default: the ledger's round_number, the eval set's key) picks the stage's question id key of the records.
+    decoding (default dispatch only): generation settings over the evaluator's own (the crown runner's slice re-run)."""
     set_hash = question_set_sha256(plan)
     if eval_key is None and ledger is not None:
         eval_key = ledger.round_number
     shard_files = shard_records(records, plan, eval_key)
-    dispatch = dispatch or default_dispatch(task, repo, seed_key, ledger)
+    dispatch = dispatch or default_dispatch(task, repo, seed_key, ledger, decoding)
     upload = upload or default_upload(f"{task.task_id}/{set_hash[:12]}")
     revision = await resolve_revision(repo)
     semaphore = asyncio.Semaphore(max_concurrent_shards or len(plan))

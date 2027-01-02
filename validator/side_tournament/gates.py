@@ -3,7 +3,7 @@
 Regression gates: after a round the round's winning candidate is gated against the round's start model (driver.ROUND_GATES:
 driver_round_gates; in the final final._run_gates), ops.tools.benchmarks.gates.no_regression_rule (DP4: no benchmark falls
 by more than its allowance), on stages.StageSpec.gate_benchmarks (round_benchmarks; WanderingWeights, 2027-01-01): R1
-mmlu_pro; R2 heldout:if; the final heldout:if and maths (AIME).
+mmlu_pro; R2 heldout:if; the final heldout:if and maths (the crown's maths pool, bcst.MATHS_SOURCES).
 
 Crown benchmarks (the final only): a finalist that passed its regression gates runs StageSpec.boss_benchmarks
 (boss_benchmarks: ifeval, maths, beyond_aime, lcb, mmlu_pro, tb2 (GATE_TB2_ENABLED, on) and ifbench
@@ -51,7 +51,7 @@ seed of GATE_SET_VERSION; benchmark_seed per benchmark), so every round, model a
 of a benchmark. Items come from the ops/tools/benchmarks loaders (GATE_LOADERS) and are written as GRPO eval records
 (prompt + extra_data JSON, extra_data carrying the question id under task_id) with the reward function that grades them:
 if_checks (IFEval, without the minimum-content check), ifbench_checks (IFBench), code_tests (LiveCodeBench), math_answer
-(AIME and BeyondAIME),
+(maths: AIME 2026, HMMT Feb 2026, HMMT Nov 2025; BeyondAIME),
 mmlu_pro_reward (MMLU-Pro).
 
 Storage: a round's gate set of a benchmark is an eval set under stages.gate_eval_key(round, GATE_BENCHMARK_INDEX[name]) in
@@ -85,6 +85,7 @@ A hub error resolving a revision is retried.
 """
 
 import asyncio
+import functools
 import hashlib
 import json
 import math
@@ -174,7 +175,7 @@ def _load_ifeval() -> list[BenchmarkItem]:
 GATE_LOADERS: dict[str, ItemLoader] = {
     "ifeval": _load_ifeval,
     "lcb": lcb.load_items,
-    "maths": maths.load_items,
+    "maths": maths.load_maths_items,
     "beyond_aime": maths.load_beyond_aime_items,
     "mmlu_pro": mmlu_pro.load_items,
     "ifbench": ifbench.load_items,
@@ -600,8 +601,11 @@ def _stored_plan(sets: list[dict]) -> list[list[str]]:
     return [list(row["question_ids"]) for row in sets]
 
 
-async def _label_vector(tournament_id: str, key: int, label: str, set_hash: str, db) -> tuple[list[float], list] | None:
-    """(vector, per-shard eval-set fingerprints) of label on the gate set stored under key, when that set has set_hash."""
+async def _label_vector(
+    tournament_id: str, key: int, label: str, set_hash: str, db, accept: Callable[[list[dict]], bool] | None = None
+) -> tuple[list[float], list] | None:
+    """(vector, per-shard eval-set fingerprints) of label on the gate set stored under key, when that set has set_hash
+    (and accept, when given, takes label's stored side_evals rows there)."""
     sets = await side_sql.get_side_eval_sets(tournament_id, key, db)
     if not sets:
         return None
@@ -611,17 +615,26 @@ async def _label_vector(tournament_id: str, key: int, label: str, set_hash: str,
     rows = [row for row in await side_sql.get_side_evals(tournament_id, key, db) if row["hotkey"] == label]
     if not rows or any((row.get("test_set_sha256") or set_hash) != set_hash for row in rows):
         return None
+    if accept is not None and not accept(rows):
+        return None
     _, vectors = evals.combine_stored_evals(plan, rows)
-    fingerprints = [row.get("eval_set_fingerprint") for row in sorted(rows, key=lambda row: row["shard"])]
-    return vectors[label], fingerprints
+    return vectors[label], _shard_fingerprints(rows)
 
 
 async def _find_vector(
-    tournament_id: str, round_number: int, benchmark: str, label: str, set_hash: str, db, other_tournaments: bool = False
+    tournament_id: str,
+    round_number: int,
+    benchmark: str,
+    label: str,
+    set_hash: str,
+    db,
+    other_tournaments: bool = False,
+    accept: Callable[[list[dict]], bool] | None = None,
 ):
     """label's vector on this round's set, else on the same benchmark's set of another round with the same hash, else
     (other_tournaments, public benchmarks only) its first stored vector on a set with that hash in another tournament
-    (side_sql.get_first_side_eval_keys): (vector, fingerprints, key, tournament it came from) or None."""
+    (side_sql.get_first_side_eval_keys) that accept (when given) takes: (vector, fingerprints, key, tournament it came
+    from) or None. accept (label's side_evals rows -> bool) applies to the other tournaments' vectors only."""
     index = GATE_BENCHMARK_INDEX[benchmark]
     keys = [stages.gate_eval_key(round_number, index)]
     keys += [stages.gate_eval_key(n, index) for n in stages.CASCADE_ROUND_NUMBERS if n != round_number]
@@ -635,10 +648,19 @@ async def _find_vector(
         label, set_hash, keys, db, exclude_tournament_id=tournament_id, limit=CROSS_TOURNAMENT_LOOKUPS
     )
     for other, key in stored:
-        found = await _label_vector(other, key, label, set_hash, db)
+        found = await _label_vector(other, key, label, set_hash, db, accept)
         if found is not None:
             return (*found, key, other)
     return None
+
+
+def _shard_fingerprints(rows: list[dict]) -> list:
+    return [row.get("eval_set_fingerprint") for row in sorted(rows, key=lambda row: row["shard"])]
+
+
+def _same_fingerprints(fingerprints: list, rows: list[dict]) -> bool:
+    """The stored rows are on these per-shard eval-set fingerprints."""
+    return _shard_fingerprints(rows) == list(fingerprints)
 
 
 def _pinned(revision: str):
@@ -965,8 +987,14 @@ async def _grpo_step(tournament_id: str, round_number: int, name: str, models: d
     set_hash = evals.question_set_sha256(plan)
 
     found, missing = {}, {}
-    for role, (label, repo, revision) in models.items():
-        vector = await _find_vector(tournament_id, round_number, name, label, set_hash, db, other_tournaments=role == "boss")
+    # the challenger first: a boss vector from another tournament is only reused on the challenger's eval-set fingerprints
+    for role, (label, repo, revision) in sorted(models.items(), key=lambda item: item[0] != "challenger"):
+        accept = None
+        if role == "boss" and "challenger" in found:
+            accept = functools.partial(_same_fingerprints, found["challenger"][1])
+        vector = await _find_vector(
+            tournament_id, round_number, name, label, set_hash, db, other_tournaments=role == "boss", accept=accept
+        )
         if vector is not None:
             found[role] = vector
         elif label not in missing:

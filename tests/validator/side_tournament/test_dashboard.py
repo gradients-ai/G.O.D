@@ -139,7 +139,7 @@ async def test_a_crowned_week_shows_every_stage_the_crown_and_the_prize(monkeypa
     assert (final.challenger_hotkey, final.runner_up_hotkey) == ("b", "a")
     assert [(c.benchmark, c.label, c.outcome, c.crown_outcome.value) for c in final.comparisons] == [
         ("ifeval", "IFEval", "win", "win"),
-        ("maths", "AIME", "tie", "within_smaller"),
+        ("maths", "Maths", "tie", "within_smaller"),
         ("lcb", "LiveCodeBench", "tie", "within_larger"),
     ]
     assert final.comparisons[0].delta == pytest.approx(0.021)

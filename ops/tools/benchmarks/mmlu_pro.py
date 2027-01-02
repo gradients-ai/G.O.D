@@ -142,10 +142,12 @@ def load_items_from_parquet(path: str, batch_size: int = 1000) -> list[Benchmark
     return items
 
 
-def load_items(dataset_id: str = cst.MMLU_PRO_DATASET, split: str = cst.MMLU_PRO_SPLIT) -> list[BenchmarkItem]:
+def load_items(
+    dataset_id: str = cst.MMLU_PRO_DATASET, split: str = cst.MMLU_PRO_SPLIT, revision: str | None = cst.MMLU_PRO_REVISION
+) -> list[BenchmarkItem]:
     from datasets import load_dataset  # lazy: needs network and the datasets package
 
-    rows: Any = load_dataset(dataset_id, split=split)
+    rows: Any = load_dataset(dataset_id, split=split, revision=revision)
     items = [item_from_row(dict(row)) for row in rows]
     return [item for item in items if item is not None]
 

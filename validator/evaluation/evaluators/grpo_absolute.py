@@ -19,6 +19,8 @@ model's: at it the engines stop, the unfinished samples score 0 and the model is
 finished no sample by then, or a generation process still running GRPO_EVAL_GENERATION_KILL_GRACE_SECONDS after it
 (killed then), is an evaluation error. GRPO_EVAL_NO_TIME_LIMIT ("1", the Cascade side tournament's sharded evals) turns
 the limit and the kill off: every sample runs to its end.
+GRPO_EVAL_DECODING (a JSON object, the Cascade crown runner's Runpod slice re-run) sets samples_per_prompt, temperature,
+top_p, top_k or max_new_tokens over the evaluator's settings (eval_settings), so the slice decodes as the crown box did.
 
 The reward functions and their weights are the task's (a customer's, on an organic job), never the submission's, so
 nothing they do is the miner's failed evaluation. Before any model is loaded the weights are checked and the functions
@@ -32,6 +34,7 @@ returns the wrong number of rewards or a non-finite one while grading a repo giv
 This module imports no torch or vLLM: the generation subprocess does. It is testable on CPU with generation mocked.
 """
 
+import json
 import logging
 import os
 import re
@@ -196,6 +199,22 @@ def _parsed_extra_data(rows: list[GrpoEvalRow], dataset_type: GrpoDatasetType) -
     return parse_extra_data([row.extra for row in rows])
 
 
+# The settings GRPO_EVAL_DECODING may set (core/constants/docker.py).
+DECODING_OVERRIDE_FIELDS = ("samples_per_prompt", "temperature", "top_p", "top_k", "max_new_tokens")
+
+
+def eval_settings() -> GrpoGenerationSettings:
+    """generation_settings, with GRPO_EVAL_DECODING's fields over it when set. Raises ValueError for any other field."""
+    raw = os.environ.get(core_cst.GRPO_EVAL_DECODING_ENV, "").strip()
+    settings = generation_settings()
+    if not raw:
+        return settings
+    override = json.loads(raw)
+    if not isinstance(override, dict) or set(override) - set(DECODING_OVERRIDE_FIELDS):
+        raise ValueError(f"{core_cst.GRPO_EVAL_DECODING_ENV} may only set {list(DECODING_OVERRIDE_FIELDS)}")
+    return GrpoGenerationSettings.model_validate({**settings.model_dump(), **override})
+
+
 def evaluate_repo(
     repo: str,
     original_model: str,
@@ -210,7 +229,7 @@ def evaluate_repo(
     """The repo's results-file entry: a GrpoEvalSuccess dump, an error string (the repo's failed evaluation: only a
     generation failure the submission caused) or an evaluation-error entry (not the miner's fault: an outage, our own
     fault, or the task's reward functions failing on this repo's answers)."""
-    settings = generation_settings()
+    settings = eval_settings()
     outcome = _generate(repo, original_model, rows, dataset_type, seed_key, settings, generate, require_full_weights)
     if not isinstance(outcome, GrpoGenerationOutput):
         return outcome
@@ -229,7 +248,7 @@ def generate_repo(
     """The repo's results-file entry on a generate-only run (GRPO_GENERATE_ONLY=1, code tasks): its CodeGeneration
     (code_grading.encode_generation), or the failure string or evaluation-error entry evaluate_repo would give. Nothing
     is graded."""
-    settings = generation_settings()
+    settings = eval_settings()
     outcome = _generate(repo, original_model, rows, dataset_type, seed_key, settings, generate, require_full_weights)
     if not isinstance(outcome, GrpoGenerationOutput):
         return outcome

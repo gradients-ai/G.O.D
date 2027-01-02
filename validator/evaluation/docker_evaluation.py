@@ -561,6 +561,7 @@ async def run_evaluation_basilica_grpo_absolute(
     seed_key: str | None = None,
     deployment_id_persister: Callable[[str, str], Awaitable[None]] | None = None,
     time_limit: bool = True,
+    decoding: dict[str, float | int] | None = None,
 ) -> DockerEvaluationResults:
     """Score each GRPO repo on its own: one deployment per repo on the GRPO evaluator image, no normalisation across repos.
 
@@ -577,6 +578,8 @@ async def run_evaluation_basilica_grpo_absolute(
     time_limit False (the side tournament's shards): no wall-clock limit anywhere: the evaluator's generation time limit
     is off (GRPO_EVAL_NO_TIME_LIMIT=1), the pod gets no max duration or TTL and the result is polled for as long as the
     deployment answers; only a deployment that stops answering (consecutive failed polls) or ends ends the eval.
+    decoding (the crown runner's Runpod slice re-run): generation settings over the evaluator's own, sent as
+    GRPO_EVAL_DECODING (grpo_absolute.eval_settings); None or empty: the evaluator's settings.
 
     Each deployment gets num_gpus GPUs (compute_required_gpus: GRPO_EVAL_GPU_COUNT) of the H100 family
     (GRPO_EVAL_GPU_MODELS, narrowed on Runpod to GRPO_EVAL_RUNPOD_INSTANCE_TYPES); the evaluator runs one engine per GPU.
@@ -625,6 +628,8 @@ async def run_evaluation_basilica_grpo_absolute(
         base_env[docker_cst.GRPO_GENERATE_ONLY_ENV] = "1"
     if not time_limit:
         base_env[docker_cst.GRPO_EVAL_NO_TIME_LIMIT_ENV] = "1"
+    if decoding:
+        base_env[docker_cst.GRPO_EVAL_DECODING_ENV] = json.dumps(decoding, sort_keys=True)
 
     def build_env_for_repo(repo: str) -> dict[str, str]:
         return {**base_env, "MODELS": repo}

@@ -4,8 +4,8 @@
 TB2_RUNS_PER_TASK = 5
 # D6 default, waits on WanderingWeights
 TB2_MARGIN = 0.03  # 3 points
-# D6 default, waits on WanderingWeights. More than MathArena/aime_2025 holds (30 problems): a draw takes all 30.
-MATHS_PROBLEMS = 60
+# WanderingWeights, 2027-01-02: every problem of the maths pool (MATHS_SOURCES: 30 + 33 + 30 = 93); a draw takes all.
+MATHS_PROBLEMS = 93
 # D6 default, waits on WanderingWeights
 MATHS_SAMPLES_PER_PROBLEM = 16
 # D6 default, waits on WanderingWeights
@@ -116,20 +116,31 @@ TB2_VERIFY_MIN_TOLERANCE = 0.15
 # secure Lium node the validator rents (lium.crown_benchmarks_step), graded by the validator and checked against a Runpod
 # re-run of a random slice. "runpod": the GRPO eval path (gates.run_round_gates), as the regression gates run.
 CROWN_RUNNER = "lium"
-# Samples generated per item on the crown runner (product owner, 2027-01-01). An item's score is the mean over them.
+# Samples generated per item on the crown runner (product owner, 2027-01-01; maths, beyond_aime and lcb WanderingWeights,
+# 2027-01-02: the settings of our comparison run against Affine's published table, C68). An item's score is the mean over
+# them.
 CROWN_SAMPLES_PER_ITEM = {
-    "maths": 16,  # AIME
-    "beyond_aime": 16,
-    "lcb": 16,
+    "maths": 8,  # AIME 2026, HMMT Feb 2026, HMMT Nov 2025 (avg@8)
+    "beyond_aime": 8,
+    "lcb": 4,
     "ifeval": 4,
     "mmlu_pro": 4,
     "ifbench": 4,
+}
+# A crown benchmark's decoding where it is not the GRPO eval path's (validator/evaluation/grpo_generation.
+# generation_settings: temperature 1.0, top-p 0.95, top-k 20, 32,768 new tokens, thinking on), WanderingWeights
+# 2027-01-02 (C68's settings). Only these fields may differ (cascade_runner.DECODING_FIELDS). The Runpod slice re-run of the
+# anti-fake check (lium.runpod_slice_scores) uses the same decoding and samples per item as the box.
+CROWN_DECODING: dict[str, dict[str, float | int]] = {
+    "maths": {"max_new_tokens": 65_536},
+    "beyond_aime": {"max_new_tokens": 65_536},
+    "lcb": {"temperature": 0.6, "max_new_tokens": 81_920},
 }
 # Bot estimate of the box's generation, for the final's time budget alert only (driver.final_stage_hours): the crown
 # runner has no time limit (WanderingWeights 2027-01-01: a benchmark is never stopped before it is done).
 CROWN_GENERATION_ESTIMATE_S = 6 * 60 * 60
 # The anti-fake check (lium.slice_agrees). Bot defaults: this many items per benchmark, drawn at random by the
-# validator and never told to the box, are re-run per model on Runpod (GRPO_EVAL_SAMPLES_PER_PROMPT samples each). Per
+# validator and never told to the box, are re-run per model on Runpod (with the box's samples per item and decoding). Per
 # model, the paired per-item difference (box - Runpod) must have a mean within max(CROWN_VERIFY_MIN_TOLERANCE, z x its
 # standard error), pooled over every slice item (z = CROWN_VERIFY_Z, two-sided 99%) and on each benchmark's slice alone
 # (z = CROWN_VERIFY_BENCHMARK_Z, two-sided 99.9%); any miss holds the Lium result (the final waits for a person). An honest
@@ -154,13 +165,22 @@ LCB_RELEASE_FILES = {
     "release_latest": ("test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl"),
 }
 LCB_MIN_CONTEST_DATE = "2025-02-01"  # D6 default: only problems released after this date (contamination window)
-MATHS_DATASET = "MathArena/aime_2025"  # AIME-style, fields: problem, answer
+# The crown's maths benchmark (WanderingWeights, 2027-01-02: the newest contests, pooled for statistical power): one pool of
+# (id prefix, dataset, split, revision). Verified 2027-01-02 (HF): each one split "train", columns problem_idx (int), answer
+# and problem (HMMT Feb 2026 also problem_type); AIME answers are integers, HMMT answers LaTeX expressions (math-verify
+# grades them). No id column: an item's id is its prefix and row index, so each revision (the row order) is pinned.
+MATHS_SOURCES = (
+    ("aime26", "MathArena/aime_2026", "train", "d61f486805306e6e6b5913504c07763a99e1b112"),  # 30 problems
+    ("hmmtf26", "MathArena/hmmt_feb_2026", "train", "589a53fe152febc0f4f99f3e561007bf8da8e664"),  # 33 problems
+    ("hmmtn25", "MathArena/hmmt_nov_2025", "train", "118dbfb45c4c9467c672268ed55166642897aa46"),  # 30 problems
+)
 # Verified 2027-01-01 (HF dataset API and datasets-server): one split "test", 100 rows, columns problem (string) and answer
 # (int64), no id column: an item's id is its row index, so the revision (the row order) is pinned.
 BEYOND_AIME_DATASET = "ByteDance-Seed/BeyondAIME"
 BEYOND_AIME_SPLIT = "test"
 BEYOND_AIME_REVISION = "c705198ae1043810b1e1693bd879250b51a7a523"
 IFEVAL_DATASET = "google/IFEval"  # D6 default
+IFEVAL_REVISION = "966cd89545d6b6acfd7638bc708b98261ca58e84"  # pinned 2027-01-02, the head of main
 # The IF gate's source (DG4: IFEval; IFBench is the crown's own benchmark).
 IF_GATE_DATASET = IFEVAL_DATASET
 # The crown's IFBench (verified 2027-01-01, HF dataset API): the IFBench test set, 300 prompts in one parquet file whose
@@ -171,6 +191,7 @@ IFBENCH_SPLIT = "train"
 IFBENCH_REVISION = "ed7c12452594b7028b15807b86d3938150b663ae"
 MMLU_PRO_DATASET = "TIGER-Lab/MMLU-Pro"  # test split: 12,032 questions, fields question_id, question, options, answer
 MMLU_PRO_SPLIT = "test"
+MMLU_PRO_REVISION = "b189ec765aa7ed75c8acfea42df31fdae71f97be"  # pinned 2027-01-02, the head of main
 
 # Generation.
 MATHS_TEMPERATURE = 0.6

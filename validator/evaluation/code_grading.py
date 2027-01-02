@@ -39,7 +39,8 @@ from validator.tasks.rewards.code_tests import SAMPLE_BUDGET_S
 CODE_GENERATION_RESULT_KEY = "code_generation"
 # A sample's answer is at most this many characters per token of the validator's token cap (a token decodes to a few
 # characters; 64 leaves room for long whitespace or punctuation tokens): 2 M characters at 32,768 tokens. Longer is not a
-# generation of these settings. It also bounds the answers rows the side tournament grades as one-sample generations
+# generation of these settings (a generation with a higher cap, the crown runner's, gets MAX_ANSWER_CHARS_PER_TOKEN x its
+# own cap). It also bounds the answers rows the side tournament grades as one-sample generations
 # (validator/side_tournament/grade.py): a row over it makes its batch an evaluation error.
 # MINER-FACING: a code answers row whose answer is longer than MAX_ANSWER_CHARS cannot be graded.
 MAX_ANSWER_CHARS_PER_TOKEN = 64
@@ -179,7 +180,8 @@ def check_generation(
 ) -> None:
     """CodeGenerationError unless the generation is repo's, on these rows in this order, with every sample's seed the
     seed rule gives, the settings' sample count on every row, one reasoning flag per row, and every answer within
-    MAX_ANSWER_CHARS and its token count within the settings' cap. expected_settings: the settings the caller asked the
+    the character cap (MAX_ANSWER_CHARS, or MAX_ANSWER_CHARS_PER_TOKEN x a higher token cap) and its token count within
+    the settings' cap. expected_settings: the settings the caller asked the
     pod for; the generation's must be the same (None: the generation's own settings give the sample count)."""
     if generation.repo != repo:
         raise CodeGenerationError(f"the generation is of {generation.repo}, not {repo}")
@@ -191,13 +193,14 @@ def check_generation(
         raise CodeGenerationError(f"the generation of {repo} has {len(generation.prompt_opens_reasoning)} reasoning flags")
     expected = generation.settings.samples_per_prompt
     max_tokens = generation.settings.max_new_tokens
+    max_chars = max(MAX_ANSWER_CHARS, MAX_ANSWER_CHARS_PER_TOKEN * max_tokens)
     for row_index, samples in enumerate(generation.samples):
         if len(samples) != expected:
             raise CodeGenerationError(f"row {row_index} of {repo} has {len(samples)} samples, not {expected}")
         for sample_index, sample in enumerate(samples):
             if sample.seed != sample_seed(generation.seed_key, row_index, sample_index):
                 raise CodeGenerationError(f"sample {sample_index} of row {row_index} of {repo} has the wrong seed")
-            if len(sample.answer) > MAX_ANSWER_CHARS or not 0 <= sample.n_tokens <= max_tokens:
+            if len(sample.answer) > max_chars or not 0 <= sample.n_tokens <= max_tokens:
                 raise CodeGenerationError(
                     f"sample {sample_index} of row {row_index} of {repo} is over the size cap "
                     f"({len(sample.answer)} characters, {sample.n_tokens} tokens)"
