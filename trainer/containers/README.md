@@ -15,6 +15,14 @@ Code that runs inside the support containers the trainer launches around a train
 
 With `UPLOAD_VERBATIM=1`, set by the runtime for compression tasks, the uploader uploads the output root as it is. It skips checkpoint-subfolder detection, `README.md` and `adapter_config.json` patching, tokenizer-config sanitising, and the training-state ignore patterns. The uploaded bytes then match `quant_manifest.json`.
 
+## Text dataset cache
+
+The train split of a text or compression task is kept at `/cache/datasets/{task_id}_train_data.json`, where the training container reads it.
+
+- Beside it, `{task_id}_train_data.source.json` records the URL it came from, without the query string.
+- The downloader reuses the file only when the record matches the job's dataset URL. Otherwise it downloads again, so a task whose dataset changes never trains on the old file.
+- The record is locked during the check and the download, so jobs of one task starting together download once.
+
 ## Image model cache layouts
 
 The downloader keeps two layouts for image models.

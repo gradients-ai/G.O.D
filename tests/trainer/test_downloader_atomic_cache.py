@@ -2,6 +2,7 @@ import json
 import os
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -226,6 +227,95 @@ async def test_hf_text_dataset_legacy_dir_without_marker_is_downloaded_again(mon
 
     assert len(fake.calls) == 1
     assert (tmp_path / "org--data/data/train-00000.parquet").is_file()
+
+
+class FakeS3:
+    """Serves the URL's path (the object key) as the file content and records each download."""
+
+    def __init__(self, tmp_dir: Path):
+        self.tmp_dir = tmp_dir
+        self.urls: list[str] = []
+
+    async def __call__(self, url: str) -> str:
+        self.urls.append(url)
+        local_path = self.tmp_dir / f"download-{len(self.urls)}.json"
+        local_path.write_text(json.dumps([{"key": urlsplit(url).path}]))
+        return str(local_path)
+
+
+@pytest.fixture
+def s3_cache(monkeypatch, tmp_path) -> tuple[FakeS3, Path]:
+    datasets = tmp_path / "datasets"
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    monkeypatch.setattr(cst, "CACHE_DATASETS_DIR", str(datasets))
+    fake = FakeS3(downloads)
+    monkeypatch.setattr(downloader, "download_s3_file", fake)
+    return fake, datasets
+
+
+def _cached_key(path: str) -> str:
+    return json.loads(Path(path).read_text())[0]["key"]
+
+
+@pytest.mark.asyncio
+async def test_s3_text_dataset_from_another_source_is_downloaded_again(s3_cache):
+    fake, datasets = s3_cache
+    first, _ = await downloader.download_text_dataset(
+        "task", "https://bucket.example/old_train_data.json?X-Amz-Signature=1", "s3", str(datasets)
+    )
+    second, _ = await downloader.download_text_dataset(
+        "task", "https://bucket.example/new_train_data.json?X-Amz-Signature=2", "s3", str(datasets)
+    )
+
+    assert first == second == str(datasets / "task_train_data.json")
+    assert len(fake.urls) == 2
+    assert _cached_key(second) == "/new_train_data.json"
+
+
+@pytest.mark.asyncio
+async def test_s3_text_dataset_from_the_same_object_is_reused_across_presigned_urls(s3_cache):
+    fake, datasets = s3_cache
+    await downloader.download_text_dataset(
+        "task", "https://bucket.example/train_data.json?X-Amz-Signature=1", "s3", str(datasets)
+    )
+    path, _ = await downloader.download_text_dataset(
+        "task", "https://bucket.example/train_data.json?X-Amz-Signature=2&X-Amz-Date=later", "s3", str(datasets)
+    )
+
+    assert len(fake.urls) == 1
+    assert _cached_key(path) == "/train_data.json"
+
+
+@pytest.mark.asyncio
+async def test_s3_text_dataset_cached_without_a_source_record_is_downloaded_again(s3_cache):
+    fake, datasets = s3_cache
+    datasets.mkdir()
+    (datasets / "task_train_data.json").write_text(json.dumps([{"key": "/unknown"}]))
+
+    path, _ = await downloader.download_text_dataset("task", "https://bucket.example/train_data.json", "s3", str(datasets))
+
+    assert len(fake.urls) == 1
+    assert _cached_key(path) == "/train_data.json"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_s3_text_dataset_download_is_not_reused(s3_cache, monkeypatch):
+    fake, datasets = s3_cache
+    await downloader.download_text_dataset("task", "https://bucket.example/old.json", "s3", str(datasets))
+
+    async def killed(url: str) -> str:
+        raise DownloadKilled()
+
+    monkeypatch.setattr(downloader, "download_s3_file", killed)
+    with pytest.raises(DownloadKilled):
+        await downloader.download_text_dataset("task", "https://bucket.example/new.json", "s3", str(datasets))
+
+    monkeypatch.setattr(downloader, "download_s3_file", fake)
+    path, _ = await downloader.download_text_dataset("task", "https://bucket.example/new.json", "s3", str(datasets))
+
+    assert fake.urls == ["https://bucket.example/old.json", "https://bucket.example/new.json"]
+    assert _cached_key(path) == "/new.json"
 
 
 def test_miner_dataset_legacy_dir_is_reused_and_new_download_is_atomic(monkeypatch, tmp_path):
