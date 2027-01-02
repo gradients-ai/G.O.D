@@ -1877,8 +1877,20 @@ async def crown_benchmarks_step(
         )
         if polled.state == benchmark_jobs.FAILED:
             if isinstance(polled.error, CrownResultsError):
-                logger.error(
-                    f"Crown benchmarks {tournament_id} {label}: the bucket results at {path} are unusable: {polled.error}"
+                # Graded, then refused on our side (the Runpod slice ran with other settings, e.g. an evaluator image that
+                # does not read GRPO_EVAL_DECODING, or the stored plan is another set): every later step would refuse it
+                # the same way. Held for a person, told once; the node's results are not in doubt (results_trusted: an
+                # operator retry keeps them and the node).
+                reason = f"the results at {path} were graded but refused: {polled.error}"
+                latest = await _status(tournament_id, round_number, label, db) or status
+                held = {**base, **latest, "status": BENCHMARKS_HELD, "reason": reason, "results_trusted": True}
+                await _set_status(tournament_id, round_number, label, held, db)
+                await gates.alert_operators(
+                    config,
+                    f"Crown benchmarks {tournament_id} {label}: HELD, {reason}. Not tried again until an operator acts: "
+                    f"check that the evaluator image reads GRPO_EVAL_DECODING, then python -m "
+                    f"ops.tools.side_tournament.final_operator retry {tournament_id} (the results and the node are kept), "
+                    f"or fail {tournament_id}",
                 )
             else:
                 await _count_failure(tournament_id, round_number, label, status, "finish_failures", polled.error, config)
@@ -1934,7 +1946,9 @@ async def crown_state(tournament_id: str, round_number: int, repo: str, db) -> s
 async def reset_crown_status(tournament_id: str, round_number: int, db, rentals: RentalStore | None = None) -> list[str]:
     """An operator retry: every held or parked crown run of the round starts over (no failure count, no backoff); the
     labels reset. A held run's results file is moved aside first (_set_aside_results: only fresh results are checked
-    after the retry) and the node they came from (lium_executor) is never rented again for the job (hold_executor)."""
+    after the retry) and the node they came from (lium_executor) is never rented again for the job (hold_executor),
+    unless the hold was on our side (results_trusted: graded results refused by our slice check's settings or plan): that
+    run is checked again from its results in the bucket, no new run."""
     rentals = rentals if rentals is not None else DbRentals(db)
     rows = await side_sql.get_side_benchmarks(tournament_id, db, benchmark=CROWN_STATUS_BENCHMARK, round_number=round_number)
     reset = []
@@ -1942,11 +1956,16 @@ async def reset_crown_status(tournament_id: str, round_number: int, db, rentals:
         details = row.get("details") or {}
         if details.get("status") == BENCHMARKS_DONE:
             continue
-        if details.get("status") == BENCHMARKS_HELD:
+        if details.get("status") == BENCHMARKS_HELD and not details.get("results_trusted"):
             await _set_aside_results(bucket_prefix(tournament_id, row["hotkey"]), details.get("results_path"))
             if details.get("lium_executor") and details.get("job_sha256"):
                 await hold_executor(rentals, _crown_pod_name(details["job_sha256"]), str(details["lium_executor"]))
-        await _set_status(tournament_id, round_number, row["hotkey"], {"reset_at": gates._now().isoformat()}, db)
+        fresh = {"reset_at": gates._now().isoformat()}
+        if details.get("status") == BENCHMARKS_HELD and details.get("results_trusted"):
+            # graded results refused on our side: checked again from the bucket, no new run
+            kept = ("job_sha256", "job_path", "results_path", "from_lium", "lium_executor", "slice")
+            fresh.update({key: details[key] for key in kept if key in details}, status=CHECKING_BENCHMARKS)
+        await _set_status(tournament_id, round_number, row["hotkey"], fresh, db)
         reset.append(row["hotkey"])
     return reset
 

@@ -1415,3 +1415,56 @@ async def test_grading_failures_alert_the_operators_at_the_gate_attempts(step_en
     for _ in range(bcst.GATE_EVAL_ATTEMPTS + 1):
         status = await lium._count_failure("t1", 3, "org/fin", status, "finish_failures", RuntimeError("x"), CONFIG)
     assert len(alerts) == 1 and "failed 3 times" in alerts[0]
+
+
+async def test_results_refused_by_our_slice_check_are_held_and_told_once_and_kept_for_a_retry(finish_env, monkeypatch):
+    """Review M2: the Runpod slice ran with other settings (an evaluator image that does not read GRPO_EVAL_DECODING).
+    Every later step would refuse it the same way: the run is held and the operators told, no loop; a retry checks the
+    same results again (no new Lium run, the node kept)."""
+    from validator.side_tournament import benchmark_jobs
+    from validator.side_tournament import gates
+
+    monkeypatch.setattr(benchmark_jobs, "GRACE_S", 0.5)
+    alerts = []
+
+    async def alert(config, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(gates, "alert_operators", alert)
+
+    async def refusing(*args, **kwargs):
+        finish_env.runpod_calls.append(args[2])
+        raise lium.CrownResultsError("maths: the Runpod slice did not run with the box's settings")
+
+    monkeypatch.setattr(lium, "runpod_slice_scores", refusing)
+    job = finish_env.job
+    prefix = lium.bucket_prefix("t1", "org/fin")
+    finish_env.bucket.files[prefix + lium.RESULTS_FILE] = json.dumps({"job_sha256": runner.job_sha256(job), "generations": {}})
+    checking = {
+        "job_sha256": runner.job_sha256(job),
+        "status": lium.CHECKING_BENCHMARKS,
+        "results_path": prefix + lium.RESULTS_FILE,
+        "from_lium": True,
+        "lium_executor": "e-good",
+    }
+    finish_env.statuses["org/fin"] = dict(checking)
+    monkeypatch.setattr(lium, "read_bucket_results", lambda path, j: asyncio.sleep(0, {"generations": {}}))
+    args = ("t1", 3, "org/fin", "org/base", ["maths"], CONFIG)
+    assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
+    held = finish_env.statuses["org/fin"]
+    assert held["status"] == lium.BENCHMARKS_HELD and held["results_trusted"] and "box's settings" in held["reason"]
+    assert len(alerts) == 1 and "HELD" in alerts[0] and "GRPO_EVAL_DECODING" in alerts[0]
+    for _ in range(3):  # no loop: held, nothing runs again, no second alert
+        assert await lium.crown_benchmarks_step(*args, environ=finish_env.environ) is False
+    assert len(finish_env.runpod_calls) == 1 and len(alerts) == 1 and finish_env.runs == []
+
+    async def rows(tid, db, benchmark=None, round_number=None):
+        return [{"hotkey": "org/fin", "details": finish_env.statuses["org/fin"]}]
+
+    monkeypatch.setattr(lium.side_sql, "get_side_benchmarks", rows)
+    rentals = lium.MemoryRentals()
+    assert await lium.reset_crown_status("t1", 3, None, rentals=rentals) == ["org/fin"]
+    again = finish_env.statuses["org/fin"]
+    assert again["status"] == lium.CHECKING_BENCHMARKS and again["results_path"] == checking["results_path"]
+    assert prefix + lium.RESULTS_FILE in finish_env.bucket.files  # not moved aside
+    assert not (await rentals.get(lium._crown_pod_name(runner.job_sha256(job))) or {}).get("held_executors")
