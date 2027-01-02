@@ -93,6 +93,10 @@ logger = get_logger(__name__)
 # The math answer reward is recognised by the name of the function its source defines (validator/tasks/rewards/
 # math_answer.py), which stays the same across versions of its body.
 MATH_ANSWER_REWARD_DEF = re.compile(rf"^def {math_boxed_answer_reward.__name__}\(", re.MULTILINE)
+# The Cascade maths stage's math_rules_reward (validator/tasks/rewards/stage_rules.py) holds the math answer reward's source
+# unchanged: its gold self-test is the same, except that a row with format rules (extra instruction_ids) passes at its
+# answer_only credit (a bare \boxed{gold} follows no rule).
+MATH_RULES_REWARD_DEF = re.compile(r"^def math_rules_reward\(", re.MULTILINE)
 GOLD_ANSWER_KEY = "answer"
 
 _GENERATION_RESULT = TypeAdapter(GrpoGenerationOutput | GrpoGenerationFailure)
@@ -388,7 +392,11 @@ def _check_gold_answers_grade(
     """For the math answer reward: the self-test rows' own gold answers as \\boxed{gold} must grade 1.0. ValueError when
     more than GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE of them do not (no gold answer, or one the checker cannot read
     back): a broken gold column fails every row, while one odd gold answer must not stop the whole evaluation."""
-    math_rewards = [function for function in reward_functions if MATH_ANSWER_REWARD_DEF.search(function.reward_func)]
+    math_rewards = [
+        function
+        for function in reward_functions
+        if MATH_ANSWER_REWARD_DEF.search(function.reward_func) or MATH_RULES_REWARD_DEF.search(function.reward_func)
+    ]
     if not math_rewards:
         return
     checked = rows[: len(sample_rows)]
@@ -399,12 +407,27 @@ def _check_gold_answers_grade(
         extra_data=None if dataset_type.extra_column is None else extra,
     )
     graded = grade_in_workers(math_rewards, sample_rows, [chunk], processes)
-    failing = [index for index, row in enumerate(graded) if any(reward != 1.0 for reward in row[0])]
+    passes = [[_gold_pass_score(function, item) for function in math_rewards] for item in extra]
+    failing = [index for index, row in enumerate(graded) if any(_gold_fails(r, passes[index][k]) for k, r in enumerate(row[0]))]
     if len(failing) > vcst.GRPO_EVAL_GOLD_SELF_TEST_MAX_FAILING_SHARE * len(checked):
         raise ValueError(
             f"the math answer reward does not grade the gold answer of test rows {failing} (of the first {len(checked)}) "
             f"as correct: the extra column's '{GOLD_ANSWER_KEY}' is missing or unreadable"
         )
+
+
+def _gold_fails(reward: float, pass_score: float) -> bool:
+    return reward != 1.0 if pass_score == 1.0 else reward < pass_score
+
+
+def _gold_pass_score(function: RewardFunction, item) -> float:
+    """The score \\boxed{gold} must reach: 1.0, or for math_rules_reward on a row with format rules its answer_only."""
+    if not MATH_RULES_REWARD_DEF.search(function.reward_func) or not isinstance(item, dict) or not item.get("instruction_ids"):
+        return 1.0
+    partial = item.get("answer_only")
+    if isinstance(partial, (int, float)) and not isinstance(partial, bool) and 0.0 <= partial < 1.0:
+        return float(partial)
+    return 1.0
 
 
 def _download_dataset(dataset_url: str) -> str:

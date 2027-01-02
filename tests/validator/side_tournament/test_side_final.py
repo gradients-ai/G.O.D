@@ -279,7 +279,7 @@ class World:
             world.uplift_calls.append((challenger_repo, start_repo))
             return {name: world.heldout_gain.get(name, 0.0) for name in ("heldout:if", "heldout:maths")}
 
-        async def terms_step(tid, number, players, means, config, week_one=False):
+        async def terms_step(tid, number, players, means, config, week_one=False, test_parts=None):
             """round_terms.run_terms_step: every finalist's term row at once, unless the evals are still running."""
             world.term_calls.append(dict(players))
             world.term_week_one.append(week_one)
@@ -366,6 +366,11 @@ class World:
         monkeypatch.setattr(final, "_benchmark_scores", scores)
         monkeypatch.setattr(final, "_heldout_uplifts", uplifts)
         monkeypatch.setattr(final.round_terms, "run_terms_step", terms_step)
+
+        async def no_parts(tid, number, vectors, db):
+            return None  # the ruled / plain parts read the code set (stage_rules); information only, not tested here
+
+        monkeypatch.setattr(final.stage_rules, "logged_round_test_parts", no_parts)
         monkeypatch.setattr(final.rounds, "create_side_round_task", create_task)
         monkeypatch.setattr(final.task_sql, "get_nodes_assigned_to_task", nodes)
         monkeypatch.setattr(final.task_sql, "get_task", get_task)

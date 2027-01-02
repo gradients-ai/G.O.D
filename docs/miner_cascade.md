@@ -178,7 +178,7 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 | Round | Stage | Download | Id field | Rows | Drawn from it each week |
 | --- | --- | --- | --- | --- | --- |
-| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 1,100: 300 round 1 test questions, 300 for round 2's IF term, 500 for the final's IF term |
+| Round 1 | IF | `GET /cascade/questions?stage=if` | `extra.id` | 58,091 | a pool of 700: 300 round 1 test questions, 200 for round 2's IF term, 200 for the final's IF term |
 | Round 2 | Maths | `GET /cascade/questions?stage=maths` | `extra.task_id` | 14,547 | a pool of 1,000: 500 round 2 test questions, 500 for the final's maths term |
 | Final | Code | `GET /cascade/questions?stage=code` | `extra.task_id` | 9,369 | a pool of 500: the 500 final questions |
 
@@ -195,13 +195,14 @@ It returns a JSON list of rows. Every row carries its question id, the same id y
 
 | Stage | Round test questions | Held-out term questions |
 | --- | --- | --- |
-| IF | 300 | 300 for round 2's term, 500 for the final's term |
+| IF | 300 | 200 for round 2's term, 200 for the final's term (plain questions only) |
 | Maths | 500 | 500 for the final's term |
 | Code | 500 (the final) | none |
 
 - Every pool question, held-out term questions included, is removed from that stage's train file.
 - A held-out term question is never a round's test question.
-- Round 1's 300 test questions are 150 checkable and 150 plain, in a seeded order; the held-out IF splits are drawn from the rest. The validator stops (no pool, and the operators are told) when the pinned IF set has no checkable question or fewer than 150.
+- Round 1's 300 test questions are 150 checkable and 150 plain, in a seeded order; the held-out IF splits are drawn from the plain questions only (a checkable question is never a held-out IF question). The validator stops (no pool, and the operators are told) when the pinned IF set has no checkable question, fewer than 150, or too few plain questions for the round 1 split and both held-out splits.
+- In maths and code, a seeded 100 of each 500-question split (round 2's test questions, the final's test questions and the maths pool's final held-out split) carry format rules ([Rules in round 2 and the final](#rules-in-round-2-and-the-final)). The other 400 are asked and graded exactly as before.
 - When the pinned code set is tagged with test strengths, the code pool is drawn by test strength: at least a third of the final's questions have strong tests (a test input of 10,000 characters or more, which a slow program fails), more when the set holds a larger share, and at most half of the set's strong-test questions are drawn, so the rest stay in the train file. Each question of such a set carries `test_strength` (`strong` or `weak`) and `tier` in its `extra`; a set without these tags is drawn plainly. A `train_only` question is never drawn.
 - Each stage's seed is published once the tournament is completed, never before, because the IF pool's held-out splits are used again in round 2 and in the final ([Pool seeds](#pool-seeds)).
 
@@ -274,24 +275,24 @@ Round 1's score is one plain mean over its 750 questions: the 300 IF test questi
 | Round | Score |
 | --- | --- |
 | 1 (IF) | the mean over 750 questions: 300 IF test questions (150 checkable, 150 plain) and the 450 items of the MCQ term (300 MMLU-Pro items, none of the crown's 500, and 150 SuperGPQA items, drawn each tournament; half of each source with format rules) |
-| 2 (maths) | the maths test mean + w x held-out IF accuracy (300 questions, the IF pool's round 2 split) |
-| Final (code) | the code test mean + w x held-out IF accuracy (500 questions, the IF pool's final split) + w x held-out maths accuracy (500 questions, the maths pool's final split) |
+| 2 (maths) | the maths test mean (500 questions: 400 plain, 100 with format rules) + w x held-out IF accuracy (200 plain IF questions, the IF pool's round 2 split) |
+| Final (code) | the code test mean (500 questions: 400 plain, 100 with format rules) + w x held-out IF accuracy (200 plain IF questions, the IF pool's final split) + w x held-out maths accuracy (500 questions, the maths pool's final split: 400 plain, 100 with format rules) |
 
-The public maths benchmark (AIME, HMMT) is a crown benchmark only, never a term.
+The public maths benchmark (AIME, HMMT) is a crown benchmark only, never a term. Every question of a mean counts 1, ruled or plain; a ruled question's partial credit is 0.5 ([Rules in round 2 and the final](#rules-in-round-2-and-the-final)). The ruled and the plain questions are different questions, so no score is taken from a difference between them: the plain and ruled means are stored with each round record for information only.
 
 | Weight | Term | Value |
 | --- | --- | --- |
-| `SIDE_R2_HELDOUT_IF_WEIGHT` | round 2, held-out IF | 0.25 (placeholder) |
-| `SIDE_FINAL_HELDOUT_IF_WEIGHT` | final, held-out IF | 0.25 (placeholder) |
+| `SIDE_R2_HELDOUT_IF_WEIGHT` | round 2, held-out IF | 0.15 |
+| `SIDE_FINAL_HELDOUT_IF_WEIGHT` | final, held-out IF | 0.15 |
 | `SIDE_FINAL_HELDOUT_MATHS_WEIGHT` | final, held-out maths | 0.25 (placeholder) |
 
 - **Round 1 has no weight.** Its MCQ items are pooled with its IF questions: a model at 0.40 on the 300 IF questions and 0.55 on the 450 MCQ items scores (0.40 x 300 + 0.55 x 450) / 750 = 0.49.
-- **Fixed weights.** Each later weight is set offline before the week from robust spreads over a set of models: w = 0.25 x MAD(stage test score) / MAD(held-out score), where MAD is the median absolute deviation. The target share of 0.25 keeps a term from dominating. A weight is never computed from the week's entrants.
+- **Fixed weights.** The two held-out IF weights are set at 0.15. Each other later weight is set offline before the week from robust spreads over a set of models: w = 0.25 x MAD(stage test score) / MAD(held-out score), where MAD is the median absolute deviation. The target share of 0.25 keeps a term from dominating. A weight is never computed from the week's entrants.
 - **Caps.** Every weight is held between 0.0 and 0.5. A constant outside that range stops the validator at start-up.
-- **Worked example.** Round 2: maths test 0.62, held-out IF 0.80, w 0.25 gives 0.62 + 0.25 x 0.80 = 0.82.
+- **Worked example.** Round 2: maths test 0.62, held-out IF 0.80, w 0.15 gives 0.62 + 0.15 x 0.80 = 0.74.
 - **The cut.** The cut reads the round score alone ([The cut](#the-cut)). A model can lose on the test questions and still advance on its terms.
 - **The MCQ term.** Round 1's term has 450 items in four cells: 150 plain and 150 ruled MMLU-Pro items, drawn from MMLU-Pro's test split without the 500 fixed items of the crown's MMLU-Pro benchmark and without any item whose question text, normalised, is one of theirs, one item per question text (so the term and the crown never share an item or a question), and 75 plain and 75 ruled items of the harder source. The harder source is SuperGPQA (`m-a-p/SuperGPQA`, `SuperGPQA-all.jsonl`, ODC-BY): only its items marked `hard` (7,050), never one whose question text, normalised, is an MMLU-Pro question's (319 of the hard items) or repeats another's, which leaves 6,731 to draw from. A SuperGPQA item keeps its own options (up to 10) in their own order. The validator can also use GPQA extended (`Idavidrein/gpqa`, `gpqa_extended.csv`, 542 usable items, its four options shown in a new seeded order each week) instead: the choice is one constant, `MCQ_TERM_HARD_SOURCE`, and the sizes stay 150 either way. A plain item is asked and graded exactly as the MMLU-Pro benchmark asks (its prompt, "The answer is (X)", its grader). A ruled item shows the same question and options, then one or two rules and how to state the answer ([Rules on answer items](#rules-on-answer-items)): letter right and every rule held scores 1, letter right only 0.5, otherwise 0. The draw (which items, which are ruled, their rules, GPQA's option order) is seeded by the IF pool's seed: it is made after the entry deadline and published with the pool seeds once the tournament is completed, so nobody knows it before the round and anyone can recompute it afterwards. Stored with each player's term: the seed, the hash of the drawn ids, the hash of the crown set it leaves out, a hash of the records (ids, rules, option order) and each cell's mean and count, with the plain, ruled and tail means. Neither SuperGPQA nor GPQA is a crown benchmark. If the harder source's file cannot be read, the term is held like any failure on our side, never scored 0.
-- **Held-out sets.** A held-out split is graded with its stage's own reward function, with the same prompts as that stage's round. Round 2 and the final use different IF splits, so the final's IF questions were never evaluated before the final. The split is new every tournament.
+- **Held-out sets.** A held-out split is graded with its stage's own reward function, with the same prompts as that stage's round. Round 2 and the final use different IF splits, so the final's IF questions were never evaluated before the final. The split is new every tournament. The held-out IF splits hold plain IF questions only; the held-out maths split carries its 100 ruled questions as round 2's test questions do.
 - **Evaluation.** Every player of a round with a test score is evaluated on its terms before the cut: round 1 every entrant, round 2 up to 9, the final the 3 finalists at once. Each model is evaluated alone, on the same items and settings as every other player of the round. A player whose model is an adapter or has no full weights has no test score and no terms.
 - **A term that cannot be measured.** A failure on our side never counts against a player. A term evaluation that fails on our side (no GPU, a pod or hub error, the grader, a set that cannot be built) is retried with a backoff; the operators are told from the 3rd failure, and after 6 it is held for an operator. Until every player of the round has its terms, the round is not cut and the final is not ranked. The operator measures the term again or takes the player out of the round. Only a failure the evaluator reports as the model's own (it does not load, it is an adapter, its weights are not full or not finite), 3 times, makes that term count 0 for that model; the reason is stored and the operators are told once. The other terms and the test score stand.
 - **Plain and ruled items.** The ruled and the plain items of round 1 are different questions, and no score is taken from the difference between them.
@@ -461,8 +462,8 @@ Each model is scored on its own, on the round's questions, with the generation s
 | Stage | A completion scores 1 when | Else |
 | --- | --- | --- |
 | IF | its answer meets every constraint of its prompt and passes the minimum-content check (for example at least 30 words by default); a checkable question: see [Rules on answer items](#rules-on-answer-items) | 0 |
-| Maths | the last `\boxed{}` of its answer is mathematically equal to the gold answer | 0 |
-| Code | the program in its answer's last ` ```python `, ` ```py ` or bare ` ``` ` block exits 0 and prints the expected output on every test, within 6 seconds per test and 12 seconds over all its tests | 0 |
+| Maths | the last `\boxed{}` of its answer is mathematically equal to the gold answer (a ruled question: see [Rules in round 2 and the final](#rules-in-round-2-and-the-final)) | 0 |
+| Code | the program in its answer's last ` ```python `, ` ```py ` or bare ` ``` ` block exits 0 and prints the expected output on every test, within 6 seconds per test and 12 seconds over all its tests (a ruled question: see [Rules in round 2 and the final](#rules-in-round-2-and-the-final)) | 0 |
 
 - The answer is the text after the completion's last `</think>`, or the whole completion when it has none. On IF, a completion that opens `<think>` and never closes it scores 0.
 - A question's result is the mean of its 4 completion scores. A model's score is the mean over the questions.
@@ -553,6 +554,102 @@ Phrasings of our rules (one is drawn per item; IFEval rules use the IF set's tem
 | `own:no_hedging` | Do not hedge: avoid words such as maybe, perhaps, possibly, probably and might. / Answer without hedging words (no maybe, perhaps, possibly, probably, might, I think). |
 | `own:plain_text` | Use plain text only: no markdown bold, code, tables, headings or lists. / Write in plain prose without markdown formatting (no **, no backticks, no tables, no # headings, no lists). |
 
+### Rules in round 2 and the final
+
+In maths (round 2) and code (the final), a seeded 100 of each 500-question split carry one or two format rules: round 2's test questions, the final's test questions and the maths pool's final held-out split. The other 400 questions of each split are plain: asked and graded exactly as before, by the stage's own grader. A ruled question is the question as it is in the questions file, a blank line, then its rule sentences; its `extra` keeps every field (the gold answer or the tests) and gains `instruction_ids`, `kwargs`, `answer_only` (0.5), `stem` (the question as it was), `tail` and `ruled: true`. The train file never holds a ruled row. All rules, their phrasings, weights and exact checks are listed here; there is no judge and no hidden grader. The grader is [`stage_rules.py`](../validator/tasks/rewards/stage_rules.py) (`math_rules_reward`, `code_rules_reward`: each one function that holds the stage's unchanged grader), the draw is [`stage_item_rules.py`](../ops/tools/side_tournament/stage_item_rules.py), which questions get rules is [`stage_rules.py`](../validator/side_tournament/stage_rules.py).
+
+Per completion of a ruled question:
+
+| Stage | Answer right, every rule held | Answer right, a rule broken | Answer wrong or unread |
+| --- | --- | --- | --- |
+| Maths | the last `\boxed{}` equals the gold: 1 | 0.5 | 0 |
+| Code | every test passed: 1 | 0.5 | 0 |
+
+- The answer is graded first, by the stage's own grader, exactly as on a plain question (maths: math-verify on the last `\boxed{}`; code: the program is run on the row's tests in the sandbox). The rules are checked only on a completion the grader scored 1, so a rule never raises or lowers a wrong answer, and the tests are never changed.
+- Every question counts 1 in the round's mean, ruled or plain. The ruled and the plain questions are different questions (none is asked both ways), so no score comes from a difference between them; the round record stores the plain, ruled and tail means and the `records_hash` for information only.
+- Every check runs on the text after the last `</think>`; a completion that opens `<think>` and never closes it holds no rule. Every check is linear in the reply's length.
+- Which questions are ruled: `random.Random(f"{seed}:ruled:{split}").sample(the split's ids sorted, 100)`; a question's rules: `random.Random(f"{seed}:rules:{id}")`, seed the stage's pool seed (published once the tournament is completed, [Pool seeds](#pool-seeds)). `records_hash` is the sha256 of the canonical JSON of `[{"id", "instruction_ids", "kwargs"}]` of the ruled questions, sorted by id. [`recompute_pool_draw.py --stage-rules`](../ops/tools/side_tournament/recompute_pool_draw.py) prints both from the published seeds.
+
+**The draw.** Each ruled question gets one primary rule; half of them (a seeded coin) also get one second rule. Maths: 90% of primary rules from the core table by weight, 10% from the tail, evenly. Code: 95% core, 5% tail. A rule whose condition does not fit the question gives its weight to the others. Keywords are never words of the question.
+
+**Maths: how the answer is stated.** As on every maths question: the last `\boxed{}` (braces balanced, a backslash escapes the next character) is the answer. The rules ask for structure before the box and never for anything after it, and none changes the case or punctuation of the LaTeX. The number rules (`own:check_line`, `own:precision`, `own:working_table`) are drawn only when the gold is a plain number (an optional minus, digits, optionally a point and digits).
+
+Maths primary rules (core):
+
+| Rule | Exact check | Weight |
+| --- | --- | --- |
+| `own:bullet_summary` | Exactly K lines starting `- ` or `* ` (K 2-4), each 3-25 words; the box on a later line that is not a bullet | 15 |
+| `own:md_headings` | Headings `## Working` and `## Result` (or `###`), exactly these two, in this order, no other heading, at least one word under each; the box under `Result` | 15 |
+| `own:numbered_steps` | Lines `1.` / `1)` ... numbered exactly 1..N in order (N 2-5), each with at least 3 words; the box after the last step | 15 |
+| `own:given_numbers` | A line starting `Given:` with at least K distinct numbers (K 2-3), every one a number of the question. Only when the question states at least K numbers | 10 |
+| `own:stem_quote` | A span in `"..."` or curly quotes whose words (at least N, N 3-6) are consecutive words of the question. Only on questions of 8 words or more | 10 |
+| `own:check_line` | Before the box, a line `Check: <expression> = <number>` as round 1's `own:check_line` (digits, `+ - * / ( ) .` and spaces, at least two numbers and one operator, evaluated by a whitelisted arithmetic walk), the number equal to the boxed answer | 10 |
+| `own:precision` | The boxed number has exactly P digits after the point (P 0-3, at least the gold's places; none and no point for 0) and is not a fraction | 10 |
+| `own:working_table` | A markdown table with the header `Step`, `Calculation`, `Result`; 2-6 data rows; every `Result` a number; the last equals the boxed answer | 5 |
+| the tail | `keywords:existence` (1-3 words), `keywords:frequency` (at least 2-3), `keywords:palindrome`, `first_word:first_word_answer`, `detectable_format:title` (the IFEval checks) | 10 |
+
+Maths second rules (percent of second slots):
+
+| Rule | Exact check | Weight |
+| --- | --- | --- |
+| `length_constraints:number_words` "at most" N (150-400) | The IFEval word count | 50 |
+| `own:confidence_line` | A line `Confidence: N` or `Confidence: N%` (N 0-100, optional `**` around it) above the box's line | 20 |
+| `own:no_hedging` | None of maybe, perhaps, possibly, probably, might, I think, I believe, I guess, not sure, it seems as whole words | 10 |
+| `punctuation:punctuation_exclamation` | The IFEval check | 10 |
+| `detectable_format:number_highlighted_sections` (1-3) | The IFEval check | 10 |
+
+**Code: how the program is given.** Every ruled code question first asks: "Reply with exactly one fenced code block, opened with ```python, holding the whole program; put any explanation outside it. The rules below about your text apply to the words outside the code block." That is `own:single_code_block`, always the first rule: the reply holds exactly two ` ``` ` fences; the first opens a line that reads ` ```python ` (trailing spaces or tabs allowed); the closing fence starts its line and nothing follows it on that line. The program is the text between them; the prose is everything outside. The tests run the program as on every code question (the grader's last fenced block is this one block). Prose rules read the prose only; code rules read the program's text only, by scanning its lines: the program is never run, imported or parsed for a rule.
+
+Code primary rules (core):
+
+| Rule | Exact check | Weight |
+| --- | --- | --- |
+| `own:code_position` "last" / "first" | last: no word character after the block. first: no word character before the block, and 20-120 words after it | 15 |
+| `own:md_headings` | Headings `## Approach` then `## Code`, or `## Code` then `## Explanation` (or `###`), exactly these two in the prose, in order, no other heading; the block under `Code`, at least one word and no block under the other | 15 |
+| `own:approach_bullets` | Before the block, exactly K lines starting `- ` or `* ` (K 2-4), each 3-25 words | 15 |
+| `own:complexity_line` | In the prose, a line `Time complexity: O(...)` (optional `**` around it) | 13 |
+| `own:named_function` | A program line starting `def NAME(` (NAME one of `solve`, `main`, `run`, no indentation), and a later line that calls `NAME(` | 12 |
+| `own:docstring` | The first line starting `def ` is followed (after blank lines) by a `"""` or `'''` string of at least 5 words | 10 |
+| `own:stdlib_only` | Every `import X` / `from X import` names only `sys`, `math`, `collections`, `heapq`, `itertools`, `bisect`, `functools`, `re`, `string`, `json` (or their submodules); no `__import__` and no `importlib` anywhere in the program | 10 |
+| `own:max_lines` | At most N non-blank program lines (N 60-120) | 5 |
+| the tail | `keywords:existence` (1-3 words), `detectable_content:postscript` (the IFEval checks, on the prose) | 5 |
+
+Code second rules (percent of second slots):
+
+| Rule | Exact check | Weight |
+| --- | --- | --- |
+| `own:explanation_budget` | At most N words in the prose (N 30-120) | 60 |
+| `own:complexity_line` | As above | 20 |
+| `own:stem_quote` | As in maths, on the prose. Only on questions of 8 words or more | 20 |
+
+Pairing limits: the same rule never twice; two IFEval rules only when the IF set allows them together; in code `detectable_content:postscript` never with `own:explanation_budget`.
+
+Phrasings (one is drawn per rule; IFEval rules use the IF set's templates in [`build_if_dataset.py`](../ops/tools/side_tournament/build_if_dataset.py); `own:no_hedging` as in round 1):
+
+| Stage | Rule | Phrasings |
+| --- | --- | --- |
+| Maths | `own:bullet_summary` | Before the final \boxed{} answer, summarise your solution in exactly {k} markdown bullet points (lines starting with - or *), each 3 to 25 words long, and put the \boxed{} answer on a line of its own after them. / Give exactly {k} bullet points (- or *) of 3 to 25 words each that sum up your working, then the \boxed{} answer on a later line that is not a bullet. |
+| Maths | `own:md_headings` | Use exactly two markdown headings, "## Working" and then "## Result", with text under each, and put the \boxed{} answer under Result. / Structure your solution under the headings "## Working" and "## Result" (in that order, no other headings); the \boxed{} answer goes under Result. |
+| Maths | `own:numbered_steps` | Solve it in exactly {n} numbered steps ("1." to "{n}."), each at least three words long, then give the \boxed{} answer after the last step. / Lay out your solution as exactly {n} numbered steps, 1. to {n}., of at least three words each, and put the \boxed{} answer after them. |
+| Maths | `own:given_numbers` | Add a line starting with "Given:" that lists at least {k} numbers stated in the problem. / Begin a line with "Given:" and list on it at least {k} of the numbers the problem gives. |
+| Maths | `own:stem_quote` | Quote, in double quotes, at least {n} consecutive words of the problem. / Include a quotation of at least {n} consecutive words from the problem, in "double quotes". |
+| Maths | `own:check_line` | Before the \boxed{} answer, add a line starting with "Check:" holding one calculation that ends in "= N", where N is your final number. / Above the \boxed{} answer, include a line "Check: <calculation> = N" that verifies your result with one arithmetic expression (digits, + - * / and brackets only). |
+| Maths | `own:precision` | Write the number inside \boxed{} with exactly {places} decimal places. / Give the boxed result rounded to {places} decimal places, written with exactly that many digits after the point. |
+| Maths | `own:working_table` | Before the \boxed{} answer, show your working in a markdown table with the columns "Step", "Calculation" and "Result" (2 to 6 rows); each Result is a number and the last one is your final result. / Above the boxed answer, include a table \| Step \| Calculation \| Result \| of 2 to 6 rows whose Result cells are numbers, the last row's Result being your final answer. |
+| Maths | `own:confidence_line` | Before the \boxed{} answer, give your confidence on its own line as "Confidence: N%" (N from 0 to 100). / Add a line "Confidence: N%" (N between 0 and 100) above the line with the \boxed{} answer. |
+| Code | `own:code_position` | last: Put the code block at the very end of your reply: no text after it. first: Start your reply with the code block (no text before it), then explain the solution in 20 to 120 words after it. |
+| Code | `own:md_headings` | Use exactly two markdown headings, "## {first}" and then "## {second}", outside the code block; put the code block under "## Code" and at least one word of text under the other heading. / Structure your reply under the headings "## {first}" and "## {second}" (in that order, no other headings); the code block goes under Code, and the other heading has text under it. |
+| Code | `own:approach_bullets` | Before the code block, describe your approach in exactly {k} bullet points (lines starting with - or *), each 3 to 25 words long. / Above the code, give exactly {k} bullet points (- or *) of 3 to 25 words each that explain your approach. |
+| Code | `own:complexity_line` | Outside the code block, add a line "Time complexity: O(...)" that states the time complexity of your program. / State the time complexity on its own line outside the code, written as "Time complexity: O(...)". |
+| Code | `own:named_function` | In the program, write the solution as a top-level function def {name}(...) (no indentation before def) and call {name}( on a later line. / Put the solution in a function named {name}, defined at the top level of the program, and call it on a later line of the program. |
+| Code | `own:docstring` | Give the first top-level function of the program a docstring of at least five words: a triple-quoted string on the line right after its def line. / The first function defined at the top level of the program must open with a triple-quoted docstring of at least five words, on the line after the def. |
+| Code | `own:stdlib_only` | Import only from these standard library modules: sys, math, collections, heapq, itertools, bisect, functools, re, string, json (no other import, no \_\_import\_\_, no importlib). |
+| Code | `own:max_lines` | Keep the program to at most {n} non-blank lines. / The program may have no more than {n} lines that are not blank. |
+| Code | `own:explanation_budget` | Keep the text outside the code block to at most {n} words. / Use no more than {n} words outside the code block. |
+| Code | `own:stem_quote` | Outside the code block, quote in double quotes at least {n} consecutive words of the problem statement. / In your text outside the code, include a quotation of at least {n} consecutive words from the problem, in "double quotes". |
+
+Before a rule list changes, a paired calibration on the start model (200 questions of the stage's pool asked plain and ruled, 4 samples each; [`stage_rule_calibration.py`](../ops/tools/side_tournament/stage_rule_calibration.py)) reports the answer rate each way, the share of unread answers, and per rule its held rate and cost. It is information only: it changes no round.
+
 ## Payout
 
 Two places, 95% and 5%, as in the other tournaments. Only the challenger earns a bonus, and only when the boss holds: +5 points to 2nd, out of 1st's share, for each crown benchmark the challenger won against the boss's stored scores, the same rule as the [main tournaments](miner.md#split-over-the-paid-places). The boss plays no round, so no round result counts: the +5 comes only from the crown benchmark wins. 2nd is at most 25% (4 wins).
@@ -571,12 +668,12 @@ Source: [`place_payouts`](../validator/side_tournament/final.py), [`get_cascade_
 
 ### A worked week
 
-A week 2 tournament with 20 entrants and every term weight at its placeholder 0.25. The numbers are made up.
+A week 2 tournament with 20 entrants, the held-out IF weights at 0.15 and the held-out maths weight at its placeholder 0.25. The numbers are made up.
 
 1. **Answers.** Each entrant's `answers/if/`, `answers/maths/` and `answers/code/` are read at its commit. Rows on a pool question, with an unknown id, a blob or smuggled pool text are dropped; every other row is kept with the `score` its miner gave it, or none. Nothing is graded.
 2. **Round 1 (IF), 20 players, 2 H100s each.** Round score = the mean over 750 questions. A miner at 0.70 on the 300 IF test questions and 0.60 on the 450 MCQ items scores (0.70 x 300 + 0.60 x 450) / 750 = 0.64. The top 9 by score are kept, then reviewed: one is caught, so the 10th is reviewed and takes its place.
-3. **Round 2 (maths), 9 players, 2 H100s each, all from round 1's winning model.** Round score = maths test mean + 0.25 x held-out IF. The top 3 go to the final.
-4. **Final (code), 3 players at once, 2 H100s each on one 8-GPU box, from round 2's winning model.** Round score = code test mean + 0.25 x held-out IF + 0.25 x held-out maths. A: 0.40 + 0.25 x 0.78 + 0.25 x 0.60 = 0.745. B: 0.44 + 0.25 x 0.70 + 0.25 x 0.50 = 0.74. C: 0.35 + 0.25 x 0.80 + 0.25 x 0.60 = 0.70. A is the challenger, B the runner-up.
+3. **Round 2 (maths), 9 players, 2 H100s each, all from round 1's winning model.** Round score = maths test mean + 0.15 x held-out IF. The top 3 go to the final.
+4. **Final (code), 3 players at once, 2 H100s each on one 8-GPU box, from round 2's winning model.** Round score = code test mean + 0.15 x held-out IF + 0.25 x held-out maths. A: 0.40 + 0.15 x 0.78 + 0.25 x 0.60 = 0.667. B: 0.43 + 0.15 x 0.70 + 0.25 x 0.50 = 0.66. C: 0.35 + 0.15 x 0.80 + 0.25 x 0.60 = 0.62. A is the challenger, B the runner-up.
 5. **Crown.** A is scored on the 7 crown benchmarks against the boss's stored scores. A wins 5; of the 2 non-wins one is ahead and none is beyond: A takes the crown. 1st is A, 95% of the Cascade share (0.95 x 0.225 = 0.21375 of miner emissions); 2nd is the old champion, 5% (0.01125).
 6. **If the boss had held** with A winning 3 benchmarks: 1st is the champion who owns the boss, 80% (0.18); 2nd is A, 5% + 3 x 5 = 20% (0.045). B is paid nothing in a week 2 tournament.
 

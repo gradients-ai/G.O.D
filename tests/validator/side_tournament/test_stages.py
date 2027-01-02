@@ -48,12 +48,19 @@ class TestRegistry:
         # WanderingWeights, 2027-01-01: the IF pool holds R2's and the final's held-out gates, the maths pool the final's
         gates = {item.stage: {k: v for k, v in item.split_sizes.items() if k in stages.GATE_SPLITS} for item in stages.CASCADE}
         assert gates == {
-            stages.Stage.IF: {"gate_r2": 300, "gate_final": 500},
+            stages.Stage.IF: {"gate_r2": 200, "gate_final": 200},  # section 12: 200 standard IF questions each
             stages.Stage.MATHS: {"gate_final": 500},
             stages.Stage.CODE: {},
         }
-        assert stages.GATE_QUESTIONS == 300
+        assert stages.IF_GATE_R2_QUESTIONS == stages.IF_FINAL_GATE_QUESTIONS == 200
         assert stages.FINAL_GATE_QUESTIONS == 500  # WanderingWeights, 2027-01-02
+
+    def test_maths_and_code_carry_rules_on_a_fifth_of_each_split(self):
+        assert {item.stage: item.ruled_share for item in stages.CASCADE} == {
+            stages.Stage.IF: 0.0,
+            stages.Stage.MATHS: 0.2,
+            stages.Stage.CODE: 0.2,
+        }
         assert stages.gate_split_name(2) == "gate_r2" and stages.gate_split_name(SIDE_FINAL_ROUND_NUMBER) == "gate_final"
         with pytest.raises(stages.UnknownStageError):
             stages.gate_split_name(1)  # R1 is ungated
@@ -102,9 +109,9 @@ class TestRegistry:
             monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", bad)
             with pytest.raises(ValueError):
                 stages.stage_split_sizes("code")
-        assert stages.stage_split_sizes("if") == {"r1": 300, "gate_r2": 300, "gate_final": 500}
+        assert stages.stage_split_sizes("if") == {"r1": 300, "gate_r2": 200, "gate_final": 200}
         monkeypatch.setenv("SIDE_POOL_SPLITS_IF", "r1=400,gate_final=50")  # a gate split left out keeps its default
-        assert stages.stage_split_sizes("if") == {"r1": 400, "gate_r2": 300, "gate_final": 50}
+        assert stages.stage_split_sizes("if") == {"r1": 400, "gate_r2": 200, "gate_final": 50}
         monkeypatch.setenv("SIDE_POOL_SPLITS_MATHS", "r2=500,spare=10,gate_final=20")
         assert stages.stage_split_sizes("maths") == {"r2": 500, "spare": 10, "gate_final": 20}
         for stage, bad in (("maths", "r2=5,gate_r2=3"), ("code", "final=5,gate_final=3")):  # not a split of that pool
@@ -148,7 +155,7 @@ def _file(*parts):
 
 def _rows(stage, build_id=None, **splits):
     return [
-        {"question_id": f"q{i}", "split": split, "build_id": build_id, "stage": stage}
+        {"question_id": f"q{i}", "split": split, "build_id": build_id, "stage": stage, "seed": f"{stage}-seed"}
         for split, ids in splits.items()
         for i in ids
     ]

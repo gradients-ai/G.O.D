@@ -114,6 +114,7 @@ from validator.side_tournament import round_cut
 from validator.side_tournament import round_terms
 from validator.side_tournament import rounds
 from validator.side_tournament import scan
+from validator.side_tournament import stage_rules
 from validator.side_tournament import stages
 from validator.tasks.quant_input_repo import full_model_rejection
 from validator.tournament.models import RoundStatus
@@ -1161,6 +1162,8 @@ async def _round_terms(run: _Run, n: int, task_id: str) -> bool:
                 parts = {hotkey: round_terms.test_parts(plan, vectors[hotkey], checkable, tail) for hotkey in players}
             except ValueError as e:
                 logger.error(f"Side round {n} of {tid}: no checkable / plain parts stored: {e}")
+    elif item.ruled_share > 0:  # maths: the ruled and plain parts of the test split (information only)
+        parts = await stage_rules.logged_round_test_parts(tid, n, {hotkey: vectors[hotkey] for hotkey in players}, db)
     return await round_terms.run_terms_step(tid, n, players, means, run.config, test_parts=parts, test_sizes=sizes)
 
 

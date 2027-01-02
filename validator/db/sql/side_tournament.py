@@ -228,7 +228,8 @@ async def get_side_round_number_for_task(task_id: str, psql_db: PSQLDB) -> int |
 async def get_side_round_pool_for_task(task_id: str, psql_db: PSQLDB) -> tuple[int, list[dict]] | None:
     """(round number, the pool rows of the stage whose pool holds the round's split) for a task registered on a side
     tournament round; None when the task is on no tournament round yet. Single-stage tournaments have one stage (maths),
-    so that is every pool row. The rows are dicts with question_id, split, build_id, stage and source_ref, ordered by
+    so that is every pool row. The rows are dicts with question_id, split, build_id, stage, source_ref and seed (the
+    maths and code stages' rule draw reads it, stage_rules.py), ordered by
     question id; another stage's rows are never returned (no rows when no stage holds the round's split)."""
     async with await psql_db.connection() as connection:
         connection: Connection
@@ -245,7 +246,7 @@ async def get_side_round_pool_for_task(task_id: str, psql_db: PSQLDB) -> tuple[i
             return None
         rows = await connection.fetch(
             f"""
-            SELECT question_id, split, build_id, stage, source_ref FROM {cst.SIDE_POOL_TABLE}
+            SELECT question_id, split, build_id, stage, source_ref, seed FROM {cst.SIDE_POOL_TABLE}
             WHERE tournament_id = $1
               AND stage IN (SELECT stage FROM {cst.SIDE_POOL_TABLE} WHERE tournament_id = $1 AND split = $2)
             ORDER BY question_id, stage

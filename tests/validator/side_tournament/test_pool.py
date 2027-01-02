@@ -90,8 +90,8 @@ def test_stage_pools_have_their_stage_sizes_and_disjoint_splits(no_split_overrid
     assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "code").items()} == {"final": 500}
     assert {k: len(v) for k, v in pool.draw_stage_pool(_cands(3000), "s", "if").items()} == {
         "r1": 300,
-        "gate_r2": 300,
-        "gate_final": 500,
+        "gate_r2": 200,  # section 12: 200 standard IF questions in each held-out split
+        "gate_final": 200,
     }
     maths = pool.draw_stage_pool(_cands(3000), "s", "maths")
     assert {k: len(v) for k, v in maths.items()} == {"r2": 500, "gate_final": 500}

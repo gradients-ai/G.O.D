@@ -113,9 +113,11 @@ def side_round_split(
 ) -> tuple[Dataset, Dataset]:
     """(train, test) of the round from its stage's one questions file: train is the file without any pool question of
     the round's stage and their prompt_twins (every other question is trainable), test exactly the round split's
-    questions (the first row of each, in file order), without the stage's training-only columns (test_columns).
+    questions (the first row of each, in file order), without the stage's training-only columns (test_columns); on a
+    stage with a ruled share (maths, code) its seeded share of them carries format rules (stage_rules.rule_dataset, seeded
+    by the pool rows' seed). The train file never holds a ruled row.
 
-    pool is the tournament's side_pool rows (question_id, split, build_id and, once the cascade migration ran, stage).
+    pool is the tournament's side_pool rows (question_id, split, build_id, seed and, once the cascade migration ran, stage).
     stage None: the stage whose pool holds the round's split (pool_stage); ids are read under that stage's key.
     Raises SideRoundTestSetError when the round's split is empty, the stage's pool was drawn from another build than the
     task's, or a question of the split is not in the file.
@@ -132,6 +134,15 @@ def side_round_split(
         raise SideRoundTestSetError(f"The side pool is from build(s) {sorted(pool_builds)}, the task from build {build_id}")
     pool_ids = {row["question_id"] for row in pool}
     test = question_rows(questions_ds, round_ids, what=f"{split} questions", key=key, stage=stage)
+    from validator.side_tournament import stage_rules
+
+    if split in stage_rules.ruled_splits(stage):  # maths r2, code final: the split's ruled share gets its rules
+        try:
+            test, _ = stage_rules.rule_dataset(
+                test, stage, stage_rules.pool_seed(pool, stage), split, key, PROMPT_COLUMN, EXTRA_COLUMN
+            )
+        except stage_rules.StageRulesError as e:
+            raise SideRoundTestSetError(str(e)) from e
     ids = _ids(questions_ds, key)
     if PROMPT_COLUMN in questions_ds.column_names:
         pool_ids |= prompt_twins(zip(questions_ds[PROMPT_COLUMN], ids), pool_ids)

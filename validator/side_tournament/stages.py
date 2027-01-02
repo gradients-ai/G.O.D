@@ -25,9 +25,10 @@ file minus the week's drawn ids.
 A round's score is one number (StageSpec.score_terms, the rule in score_terms.py): round 1 the mean over 750 questions, its
 IF test split's R1_IF_QUESTIONS and the pooled MCQ items (MMLU-Pro and the harder source, half of them with format rules),
 each counting 1; round 2 its test score plus weight x held-out IF, the final its test score plus weight x held-out IF and
-weight x held-out maths. The cut keeps the top of the round by that score (advance.rank), with no paired test and no
-extra questions. No stage keeps a pass/fail regression check. Round 1's test split is half checkable IF questions
-(pool.CHECKABLE_SPLITS); an IF set without them holds the draw.
+weight x held-out maths; 20% of every maths and code split carries format rules (ruled_share, stage_rules.py). The cut
+keeps the top of the round by that score (advance.rank), with no paired test and no extra questions. No stage keeps a
+pass/fail regression check. Round 1's test split is half checkable IF questions (pool.CHECKABLE_SPLITS); an IF set
+without them holds the draw.
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
@@ -110,8 +111,15 @@ R1_IF_QUESTIONS = 300
 # dataset_manifest_sha256 (and the docs' row count) to it. Until then the IF pin below has no checkable question and the
 # IF draw holds (pool.CheckableDrawError, the pool-hold alert); it never draws round 1 plain.
 CHECKABLE_IF_POOL_PENDING = "checkable_if_out_v3"
-GATE_QUESTIONS = 300  # bot default: the held-out gate_r2 split; SIDE_POOL_SPLITS_<STAGE> overrides it like any split
-FINAL_GATE_QUESTIONS = 500  # WanderingWeights, 2027-01-02: each held-out gate_final split (IF and maths), up from 300
+FINAL_GATE_QUESTIONS = 500  # WanderingWeights, 2027-01-02: the maths pool's held-out gate_final split, up from 300
+# Section 12 (WanderingWeights, 2027-01-02: "yep thats fine"): the IF pool's two held-out splits, 200 plain IF questions
+# each (pool.py draws them from the plain rows only). SIDE_POOL_SPLITS_IF overrides them like any split.
+IF_GATE_R2_QUESTIONS = 200
+IF_FINAL_GATE_QUESTIONS = 200
+# Section 12 (WanderingWeights, 2027-01-02: "keep it at 100"): the share of every maths and code split whose questions
+# carry format rules (stage_rules.py), 100 of 500; a right answer with a rule broken scores 0.5.
+MATHS_RULED_SHARE = 0.2
+CODE_RULED_SHARE = 0.2
 
 
 class Stage(str, Enum):
@@ -163,6 +171,9 @@ class StageSpec:
     rollouts_column: str | None = None
     sft_column: str | None = None
     system_prompt: str | None = None
+    # The share of each of the stage's splits whose questions carry format rules (stage_rules.py: attached when a split's
+    # test records are cut, graded by the stage's reward_function); 0.0: none.
+    ruled_share: float = 0.0
 
     @property
     def is_final(self) -> bool:
@@ -181,8 +192,8 @@ STAGES: dict[Stage, StageSpec] = {
         # WanderingWeights, 2027-01-01: the IF pool also holds R2's and the final's held-out gates
         split_sizes={
             "r1": R1_IF_QUESTIONS,
-            GATE_SPLIT_R2: GATE_QUESTIONS,
-            GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS,
+            GATE_SPLIT_R2: IF_GATE_R2_QUESTIONS,
+            GATE_SPLIT_FINAL: IF_FINAL_GATE_QUESTIONS,
         },
         question_id_key=IF_QUESTION_ID_KEY_DEFAULT,
         dataset_source="stage_manifest",
@@ -207,7 +218,9 @@ STAGES: dict[Stage, StageSpec] = {
         split_sizes={"r2": ROUND_QUESTIONS, GATE_SPLIT_FINAL: FINAL_GATE_QUESTIONS},
         question_id_key="task_id",  # the Affine build's extra.task_id
         dataset_source="stage_manifest",
-        reward_function="validator.tasks.rewards.math_answer:math_answer_reward_function",
+        # math_rules_reward: every question graded by math_boxed_answer_reward unchanged, the ruled share with its rules
+        # on top (section 12)
+        reward_function="validator.tasks.rewards.stage_rules:math_rules_reward_function",
         keep_after=FINAL_FIELD,
         # WanderingWeights, 2027-01-02: R2 adds the R1 (IF) skill only, on the IF pool's held-out gate_r2 split
         score_terms=R2_TERMS,
@@ -222,6 +235,7 @@ STAGES: dict[Stage, StageSpec] = {
         rollouts_column="rollouts",
         sft_column="sft",
         system_prompt="validator.tasks.synthetics.constants:AFFINE_GRPO_SYSTEM_PROMPT",
+        ruled_share=MATHS_RULED_SHARE,
     ),
     Stage.CODE: StageSpec(
         stage=Stage.CODE,
@@ -231,7 +245,9 @@ STAGES: dict[Stage, StageSpec] = {
         split_sizes={"final": ROUND_QUESTIONS},
         question_id_key="task_id",  # build_code_dataset.question_row writes extra.task_id (and the same value as id)
         dataset_source="stage_manifest",
-        reward_function="validator.tasks.rewards.code_tests:code_tests_reward_function",
+        # code_rules_reward: every question graded by code_tests_reward unchanged (the sandboxed tests), the ruled share with
+        # its rules on top (section 12)
+        reward_function="validator.tasks.rewards.stage_rules:code_rules_reward_function",
         keep_after=None,
         # WanderingWeights, 2027-01-02: the held-out IF (IF pool gate_final) and held-out maths (maths pool gate_final)
         # terms; then the crown against the boss's stored scores: IFEval, maths, BeyondAIME, LCB, MMLU-Pro, IFBench (the
@@ -246,6 +262,7 @@ STAGES: dict[Stage, StageSpec] = {
         # pool exclusions (18 cheatable plus every question of a near-duplicate cluster of two or more), 3,024 drawable
         dataset_pool_audit_file="cheatable.json",
         dataset_pool_audit_sha256="ace3ddff0116422b73dff7b36570c0b73372e51af14bfe6a4a89e696e6f61d42",
+        ruled_share=CODE_RULED_SHARE,
     ),
 }
 

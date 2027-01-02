@@ -678,6 +678,26 @@ def test_self_test_tolerates_a_minority_of_unreadable_gold_answers():
     grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
 
 
+def test_the_maths_stage_reward_passes_its_ruled_rows_gold_at_their_answer_only_credit():
+    """math_rules_reward (the Cascade maths stage): a bare \\boxed{gold} follows no rule, so a ruled row passes the gold
+    check at its answer_only; a plain row still needs 1.0, and a broken gold column still fails."""
+    from validator.tasks.rewards.stage_rules import math_rules_reward_function
+
+    dataset_type = GrpoDatasetType(
+        field_prompt="prompt", extra_column="extra_data", reward_functions=[math_rules_reward_function(reward_weight=1.0)]
+    )
+    ruled = {"answer": "7", "instruction_ids": ["own:no_hedging"], "kwargs": [{}], "answer_only": 0.5, "ruled": True}
+    records = [
+        {"prompt": "Q0", "extra_data": json.dumps(ruled)},
+        {"prompt": "Q1", "extra_data": json.dumps(dict(ruled, answer="9"))},
+        {"prompt": "Q2", "extra_data": '{"answer": "42"}'},
+    ]
+    grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(records, dataset_type), dataset_type, 0)
+    broken = [{"prompt": f"Q{i}", "extra_data": json.dumps(dict(ruled, answer=None))} for i in range(2)]
+    with pytest.raises(grpo_absolute.GrpoSelfTestFailed, match=r"gold answer of test rows \[0, 1\]"):
+        grpo_absolute.self_test(dataset_type.reward_functions, rows_from_records(broken, dataset_type), dataset_type, 0)
+
+
 def test_gold_answer_check_applies_only_to_the_math_answer_reward():
     # ANSWER_FN pays for the answer anywhere in the text; with no gold answers it never grades 1.0, but it is not checked.
     dataset_type = _dataset_type((ANSWER_FN, 1.0))

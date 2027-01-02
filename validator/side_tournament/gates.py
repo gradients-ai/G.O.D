@@ -156,6 +156,7 @@ from validator.evaluation.errors import RepoEvaluationFailed
 from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
+from validator.side_tournament import stage_rules
 from validator.side_tournament import stages
 from validator.side_tournament.advance import accuracy_gap_lower_bound
 from validator.side_tournament.score_terms import MCQ_TERM
@@ -323,6 +324,7 @@ class GateSet:
     cells: dict[str, str] | None = None  # MCQ_TERM: question id -> its cell ("<source>:plain" / "<source>:ruled")
     tail_ids: frozenset[str] = frozenset()  # MCQ_TERM: the ruled items whose primary rule is from the tail
     rule_cost_pairs: dict[str, tuple[str, str, str]] | None = None  # RULE_COST: question id -> (item id, part, side)
+    ruled_ids: frozenset[str] | None = None  # a held-out set of a stage with a ruled share: its ruled questions
 
     @property
     def plan(self) -> list[list[str]]:
@@ -757,7 +759,20 @@ async def build_heldout_gate_set(tournament_id: str, round_number: int, benchmar
         sharded_eval.shard_records(records, evals.split_into_shards(ids), key)  # every question has exactly one record
     except evals.SideEvalError as error:
         raise GateSetError(f"{benchmark}: {error}") from error
-    return GateSet(benchmark, None, ids, records, reward, task=task, split=split)
+    if item.ruled_share <= 0:
+        return GateSet(benchmark, None, ids, records, reward, task=task, split=split)
+    # the maths pool's gate_final: its ruled share carries format rules, as the round's test split does (stage_rules.py)
+    try:
+        records, drawn = stage_rules.rule_records(
+            records, stage, stage_rules.pool_seed(rows, stage), split, stages.question_id_key(stage),
+            STANDARD_GRPO_PROMPT_COLUMN, STANDARD_GRPO_EXTRA_COLUMN,
+        )  # fmt: skip
+    except stage_rules.StageRulesError as error:
+        raise GateSetError(f"{benchmark}: {error}") from error
+    return GateSet(
+        benchmark, None, ids, records, reward, task=task, split=split, records_hash=drawn.records_hash,
+        ruled_ids=drawn.ruled_ids, tail_ids=drawn.tail_ids,
+    )  # fmt: skip
 
 
 _SET_CACHE: dict[tuple, GateSet] = {}
@@ -1499,6 +1514,10 @@ async def _grpo_step(
         if gate_set.cells is not None:  # the vector is in the stored plan's question order (evals.combine_stored_evals)
             row["cells"] = mcq_cells(
                 [qid for shard in plan for qid in shard], list(challenger), gate_set.cells, gate_set.tail_ids
+            )
+        if gate_set.ruled_ids is not None:  # a held-out set with ruled questions: its plain and ruled means
+            row["cells"] = stage_rules.split_parts(
+                [qid for shard in plan for qid in shard], list(challenger), gate_set.ruled_ids, gate_set.tail_ids
             )
         if gate_set.rule_cost_pairs is not None:
             row["rule_cost"] = rule_cost_record(

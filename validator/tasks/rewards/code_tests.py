@@ -800,7 +800,9 @@ def code_tests_reward(completions, extra_data=None, _test_timeout_s=None, **kwar
     return scores
 
 
-CODE_TESTS_REWARD_DEF = re.compile(rf"^def {code_tests_reward.__name__}\(", re.MULTILINE)
+# The code tests reward, and the Cascade code stage's code_rules_reward (validator/tasks/rewards/stage_rules.py), whose body
+# holds this function's source unchanged and which must be graded the same way (the code grader, per-question vectors).
+CODE_TESTS_REWARD_DEF = re.compile(rf"^def (?:{code_tests_reward.__name__}|code_rules_reward)\(", re.MULTILINE)
 
 
 def code_tests_reward_function(reward_weight: float = 1.0) -> RewardFunction:
@@ -811,5 +813,6 @@ def code_tests_reward_function(reward_weight: float = 1.0) -> RewardFunction:
 
 
 def uses_code_tests_reward(reward_functions: list[RewardFunction]) -> bool:
-    """True when one of a task's reward functions is the code tests reward (any version of its body)."""
+    """True when one of a task's reward functions is the code tests reward or the code stage's code_rules_reward (any
+    version of its body)."""
     return any(CODE_TESTS_REWARD_DEF.search(function.reward_func) for function in reward_functions)

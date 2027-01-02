@@ -9,11 +9,11 @@ from validator.side_tournament import score_terms
 from validator.side_tournament import stages
 
 
-def test_each_term_has_one_named_constant_at_its_placeholder_value():
+def test_each_term_has_one_named_constant_at_its_decided_or_placeholder_value():
     assert score_terms.TERM_WEIGHTS == {
         "SIDE_R1_MMLU_PRO_WEIGHT": 0.25,
-        "SIDE_R2_HELDOUT_IF_WEIGHT": 0.25,
-        "SIDE_FINAL_HELDOUT_IF_WEIGHT": 0.25,
+        "SIDE_R2_HELDOUT_IF_WEIGHT": 0.15,  # section 12, decided
+        "SIDE_FINAL_HELDOUT_IF_WEIGHT": 0.15,  # section 12, decided
         "SIDE_FINAL_HELDOUT_MATHS_WEIGHT": 0.25,
     }
     for name, weight in score_terms.TERM_WEIGHTS.items():
@@ -49,7 +49,7 @@ def test_the_caps_are_inclusive(weight):
 
 def test_a_constant_out_of_range_fails_at_import(monkeypatch):
     """The caps are enforced at import: reloading the module with a weight past the cap raises ValueError."""
-    source = open(score_terms.__file__).read().replace("SIDE_R2_HELDOUT_IF_WEIGHT = 0.25", "SIDE_R2_HELDOUT_IF_WEIGHT = 0.9")
+    source = open(score_terms.__file__).read().replace("SIDE_R2_HELDOUT_IF_WEIGHT = 0.15", "SIDE_R2_HELDOUT_IF_WEIGHT = 0.9")
     namespace = {"__name__": "score_terms_bad"}
     with pytest.raises(ValueError, match="SIDE_R2_HELDOUT_IF_WEIGHT"):
         exec(compile(source, "score_terms_bad", "exec"), namespace)
@@ -57,18 +57,18 @@ def test_a_constant_out_of_range_fails_at_import(monkeypatch):
 
 
 def test_the_combined_score_is_the_test_score_plus_each_weight_times_its_accuracy():
-    # R2, worked example: maths test 0.62, held-out IF 0.80, weight 0.25 -> 0.62 + 0.20 = 0.82
+    # R2, worked example: maths test 0.62, held-out IF 0.80, weight 0.15 -> 0.62 + 0.12 = 0.74
     terms = stages.spec(stages.Stage.MATHS).score_terms
     total = score_terms.term_total(terms, {"heldout:if": 0.80})
-    assert total == pytest.approx(0.20) and score_terms.round_score(0.62, 500, terms, {"heldout:if": 0.80}) == pytest.approx(0.82)
+    assert total == pytest.approx(0.12) and score_terms.round_score(0.62, 500, terms, {"heldout:if": 0.80}) == pytest.approx(0.74)
     final_terms = stages.spec(stages.Stage.CODE).score_terms
     both = score_terms.term_total(final_terms, {"heldout:if": 0.8, "heldout:maths": 0.4})
-    assert both == pytest.approx(0.25 * 0.8 + 0.25 * 0.4)
+    assert both == pytest.approx(0.15 * 0.8 + 0.25 * 0.4)
 
 
 def test_a_missing_or_failed_term_counts_zero():
     terms = stages.spec(stages.Stage.CODE).score_terms
-    assert score_terms.term_total(terms, {"heldout:if": 0.8}) == pytest.approx(0.2)
+    assert score_terms.term_total(terms, {"heldout:if": 0.8}) == pytest.approx(0.12)
     assert score_terms.term_total(terms, {"heldout:if": None, "heldout:maths": None}) == 0.0
 
 

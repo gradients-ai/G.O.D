@@ -22,6 +22,7 @@ from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.if_checks import if_constraints_reward_function
 from validator.tasks.rewards.ifbench_checks import ifbench_reward_function
 from validator.tasks.rewards.math_answer import math_answer_reward_function
+from validator.tasks.rewards.stage_rules import math_rules_reward_function
 from validator.tournament import constants as t_cst
 
 
@@ -607,6 +608,7 @@ def _held_pool() -> list[dict]:
                 "stage": stage,
                 "build_id": None,
                 "source_ref": f"side-{stage}:v1",
+                "seed": f"{stage}-seed",
             }
             for split, size in splits.items()
             for i in range(size)
@@ -699,6 +701,26 @@ async def test_a_held_out_gate_set_is_the_rounds_split_with_the_stage_reward(hel
     assert set(_split_ids("if", "gate_r2")).isdisjoint(_split_ids("if", "gate_final"))
 
 
+async def test_the_held_out_maths_set_carries_its_ruled_share_and_the_if_sets_none(held):
+    from validator.side_tournament import stage_rules
+
+    maths = await gates.build_heldout_gate_set(TID, FINAL, "heldout:maths", held.config)
+    ids = _split_ids("maths", "gate_final")
+    rows = [(qid, f"maths question {qid}", json.dumps({"task_id": qid, "stage": "maths"})) for qid in ids]
+    expected_rows, expected = stage_rules.rule_rows("maths", "maths-seed", "gate_final", rows)
+    assert maths.ruled_ids == expected.ruled_ids and len(maths.ruled_ids) == stage_rules.ruled_count(len(ids), 0.2)
+    assert maths.records_hash == expected.records_hash and maths.tail_ids == expected.tail_ids
+    assert [(r["prompt"], r["extra_data"]) for r in maths.records] == expected_rows
+    for record in maths.records:
+        extra = json.loads(record["extra_data"])
+        assert bool(extra.get("ruled")) == (extra["task_id"] in maths.ruled_ids)
+    if_set = await gates.build_heldout_gate_set(TID, FINAL, "heldout:if", held.config)
+    assert if_set.ruled_ids is None and if_set.records_hash is None
+    held.pool = [dict(row, seed=None) for row in _held_pool()]
+    with pytest.raises(gates.GateSetError, match="no seed"):
+        await gates.build_heldout_gate_set(TID, FINAL, "heldout:maths", held.config)
+
+
 async def test_a_held_out_gate_set_refuses_its_own_or_a_later_stage_and_a_missing_split(held):
     with pytest.raises(gates.GateSetError, match="earlier stage"):
         await gates.build_heldout_gate_set(TID, 2, "heldout:maths", held.config)  # R2's own skill
@@ -755,7 +777,7 @@ async def test_the_final_terms_are_held_out_if_and_held_out_maths(held):
     assert run.per_benchmark["heldout:if"]["split"] == run.per_benchmark["heldout:maths"]["split"] == "gate_final"
     # the maths split is graded by the maths stage's own reward function and round task
     maths_tasks = [t for t in held.eval_tasks if t.task_id == held.round_tasks[2].task_id]
-    assert maths_tasks and maths_tasks[0].reward_functions[0].reward_func == math_answer_reward_function().reward_func
+    assert maths_tasks and maths_tasks[0].reward_functions[0].reward_func == math_rules_reward_function().reward_func
     assert key_maths != gates.gate_key(FINAL, "maths")  # never the public maths benchmark (a crown benchmark only)
 
 

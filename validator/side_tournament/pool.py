@@ -22,7 +22,8 @@ before them) is drawn plainly.
 The IF stage's draw gives round 1's test split an exact checkable quota (decision 2027-01-02): CHECKABLE_SHARE of it
 (rounded down) from the questions tagged checkable (build_checkable_if.py writes
 extra.checkable, candidate_tags), the rest from the plain ones, each split in a seeded order; the held-out splits
-(gate_r2, gate_final) keep the plain draw from the questions left over. CheckableDrawError when either kind is short,
+(gate_r2, gate_final: 200 standard IF questions each, section 12) are drawn from the plain questions left over, never a
+checkable one. CheckableDrawError when either kind is short,
 and for an IF set with no checkable tag at all (not the gold-filtered checkable pool: a wrong pin), so the draw holds
 with the pool-hold alert and never falls back to the plain draw. The maths stage keeps the plain draw.
 """
@@ -52,7 +53,7 @@ STRONG_MIN_SHARE = 1 / 3
 STRONG_MAX_DRAWN_SHARE = 1 / 2
 STRATIFIED_STAGES = frozenset({stages.Stage.CODE})
 # The IF stage: round 1's test split (and a spare split, when an override gives one) half checkable, half plain (decision
-# 2027-01-02; the held-out splits keep the plain draw).
+# 2027-01-02); the held-out splits hold plain questions only (section 12).
 CHECKABLE_STAGES = frozenset({stages.Stage.IF})
 CHECKABLE_SPLITS = ("r1", SPARE_SPLIT)
 CHECKABLE_SHARE = 0.5
@@ -214,17 +215,18 @@ def _require_checkable_tags(candidates: list[Candidate]) -> None:
 
 
 def _checkable_counts(sizes: dict[str, int], n_checkable: int, n_eligible: int) -> tuple[int, int]:
-    """(checkable, plain) the quota splits need; CheckableDrawError when the set has fewer of either, or too few
-    questions left for the other splits."""
+    """(checkable, plain) the quota splits need; CheckableDrawError when the set has fewer of either, or too few plain
+    questions left for the other splits (the held-out splits: plain only)."""
     quotas = checkable_quotas(sizes)
     need_c = sum(quotas.values())
     need_p = sum(sizes[name] - quotas[name] for name in sizes if name in CHECKABLE_SPLITS)
+    need_other = sum(size for name, size in sizes.items() if name not in CHECKABLE_SPLITS)
     n_plain = n_eligible - n_checkable
-    if n_checkable < need_c or n_plain < need_p:
+    if n_checkable < need_c or n_plain < need_p + need_other:
         raise CheckableDrawError(
             f"the splits {sizes} need {need_c} checkable and {need_p} plain questions for "
-            f"{', '.join(CHECKABLE_SPLITS)} ({CHECKABLE_SHARE:.0%} checkable), the set has {n_checkable} checkable and "
-            f"{n_plain} plain drawable ones"
+            f"{', '.join(CHECKABLE_SPLITS)} ({CHECKABLE_SHARE:.0%} checkable) and {need_other} plain ones for the "
+            f"held-out splits, the set has {n_checkable} checkable and {n_plain} plain drawable ones"
         )
     if n_eligible < sum(sizes.values()):
         raise InsufficientCandidatesError(f"Need {sum(sizes.values())} distinct candidate questions, got {n_eligible}")
@@ -232,14 +234,14 @@ def _checkable_counts(sizes: dict[str, int], n_checkable: int, n_eligible: int) 
 
 
 def _checkable_draw(rng: random.Random, ids: list[str], checkable: set[str], sizes: dict[str, int]) -> dict[str, list[str]]:
-    """The IF draw with checkable_quotas: the quota splits' checkable and plain questions, then the other splits from the
-    questions left over, each split in a seeded order."""
+    """The IF draw with checkable_quotas: the quota splits' checkable and plain questions, then the other splits (the
+    held-out splits) from the plain questions left over, each split in a seeded order."""
     need_c, need_p = _checkable_counts(sizes, len(checkable), len(ids))
     quotas = checkable_quotas(sizes)
     c_drawn = rng.sample([i for i in ids if i in checkable], need_c)
     p_drawn = rng.sample([i for i in ids if i not in checkable], need_p)
     taken = set(c_drawn) | set(p_drawn)
-    rest = [i for i in ids if i not in taken]
+    rest = [i for i in ids if i not in taken and i not in checkable]
     others = rng.sample(rest, sum(size for name, size in sizes.items() if name not in CHECKABLE_SPLITS))
     splits: dict[str, list[str]] = {}
     c = p = o = 0

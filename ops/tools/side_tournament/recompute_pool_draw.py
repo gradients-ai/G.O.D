@@ -8,7 +8,7 @@ the ids the draw left out (the code audit's exclusions and the benchmark overlap
 the checkable questions that overlap the maths set, driver.maths_overlap_ids, so the maths set is downloaded too).
 
     python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--api-url URL | --base-url URL] [--pool pool.json]
-        [--mcq-term] [--mmlu-pro-term]
+        [--mcq-term] [--mmlu-pro-term] [--stage-rules]
 
 seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, questions file and, for
 code, its pool audit) is downloaded into a temporary directory from the public subnet API (--api-url, default
@@ -21,7 +21,9 @@ the recomputed splits are also compared with it. With --mcq-term it also draws r
 (mcq_term_draw; needs the validator's dependencies, MMLU-Pro from the hub and the pinned file of the harder source,
 bcst.MCQ_TERM_HARD_SOURCE: SuperGPQA, env SIDE_SUPERGPQA_PATH, or GPQA, env SIDE_GPQA_PATH) and prints its ids, set hash
 and records hash (the rules and GPQA's option order); --mmlu-pro-term draws the MMLU-Pro-only term (mmlu_pro_term_draw).
-Exit 1 on any mismatch. Writes nothing but its temporary files.
+With --stage-rules it also draws the format rules of the maths and code splits (validator/side_tournament/stage_rules.py:
+maths r2 and gate_final, code final) from each stage's seed and questions file and prints each split's ruled ids and
+records_hash, the values the round record stores. Exit 1 on any mismatch. Writes nothing but its temporary files.
 """
 
 import argparse
@@ -238,7 +240,39 @@ def with_maths_overlap(source, maths_source):
     return dataclasses.replace(source, pool_excluded=source.pool_excluded | frozenset(overlap)) if overlap else source
 
 
-def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> int:
+def stage_rules_draw(stage: stages.Stage | str, seed: str, splits: dict[str, list[str]], questions) -> dict[str, dict]:
+    """The format rules of the stage's ruled splits (stage_rules.ruled_splits), drawn again from the stage's seed:
+    {split: {"ruled_ids" (sorted), "tail_ids" (sorted), "records_hash"}}. questions: the stage's questions file as
+    (prompt, extra) rows (the first row of an id counts, as the validator cuts them). {} for a stage without rules."""
+    from validator.side_tournament import stage_rules
+    from validator.side_tournament.round_test_set import question_id
+
+    stage = stages.as_stage(stage)
+    wanted = {split: ids for split, ids in splits.items() if ids and split in stage_rules.ruled_splits(stage)}
+    if not wanted:
+        return {}
+    key = stages.question_id_key(stage)
+    needed = {qid for ids in wanted.values() for qid in ids}
+    by_id: dict[str, tuple] = {}
+    for prompt, extra in questions:
+        qid = question_id(extra, key)
+        if qid in needed and qid not in by_id:
+            by_id[qid] = (prompt, extra)
+    missing = needed - set(by_id)
+    if missing:
+        raise DrawMismatch(f"{stage.value}: {len(missing)} drawn questions are not in the questions file")
+    out = {}
+    for split, ids in wanted.items():
+        _, drawn = stage_rules.rule_rows(stage, str(seed), split, [(qid, *by_id[qid]) for qid in sorted(ids)])
+        out[split] = {
+            "ruled_ids": sorted(drawn.ruled_ids),
+            "tail_ids": sorted(drawn.tail_ids),
+            "records_hash": drawn.records_hash,
+        }
+    return out
+
+
+def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str, stage_rules: bool = False) -> int:
     failed = False
     for entry in seeds["stages"]:
         stage = stages.as_stage(entry["stage"])
@@ -254,6 +288,20 @@ def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> i
         for split, ids in splits.items():
             if ids:
                 print(f"{stage.value} {split}: {len(ids)} questions, sha256 {split_sha256(ids)}")
+        if stage_rules:
+            dataset = stages.stage_dataset(stage)
+            questions = _rows(os.path.join(scratch, stage.value, dataset.questions_file))
+            try:
+                drawn = stage_rules_draw(stage, entry["seed"], splits, questions)
+            except DrawMismatch as e:
+                print(f"MISMATCH {e}")
+                failed = True
+                continue
+            for split, rules in drawn.items():
+                print(
+                    f"{stage.value} {split} rules: {len(rules['ruled_ids'])} ruled, records_hash {rules['records_hash']}\n"
+                    f"  ruled: {' '.join(rules['ruled_ids'])}"
+                )
     return 1 if failed else 0
 
 
@@ -264,6 +312,7 @@ def _main(
     pool_path: str | None,
     mmlu_pro_term: bool = False,
     mcq_term: bool = False,
+    stage_rules: bool = False,
 ) -> int:
     with open(seeds_path) as f:
         seeds = json.load(f)
@@ -273,7 +322,7 @@ def _main(
             rows = json.load(f)
     urls = bucket_file_urls(base_url) if base_url else api_file_urls(api_url, seeds["tournament_id"])
     with tempfile.TemporaryDirectory() as scratch:
-        status = run(seeds, urls, rows, scratch)
+        status = run(seeds, urls, rows, scratch, stage_rules)
     if mmlu_pro_term:
         term = mmlu_pro_term_draw(seeds)
         print(
@@ -304,8 +353,13 @@ def main() -> None:
         action="store_true",
         help="also draw round 1's MCQ term (MMLU-Pro from the hub, SuperGPQA or GPQA from its local file)",
     )
+    parser.add_argument(
+        "--stage-rules",
+        action="store_true",
+        help="also draw the maths and code splits' format rules: each split's ruled ids and records_hash",
+    )
     args = parser.parse_args()
-    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool, args.mmlu_pro_term, args.mcq_term))
+    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool, args.mmlu_pro_term, args.mcq_term, args.stage_rules))
 
 
 if __name__ == "__main__":

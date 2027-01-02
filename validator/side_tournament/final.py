@@ -81,6 +81,7 @@ from validator.side_tournament import round_cut
 from validator.side_tournament import round_terms
 from validator.side_tournament import rounds
 from validator.side_tournament import sharded_eval
+from validator.side_tournament import stage_rules
 from validator.side_tournament import stages
 from validator.side_tournament.evals import SIDE_FINAL_ROUND_NUMBER
 from validator.side_tournament.evals import SideEvalError
@@ -707,6 +708,8 @@ async def run_final_step(
 
     raw = await evals.get_round_vectors(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)
     repos = {h: _repo(await task_sql.get_expected_repo_name(UUID(task_id), h, db)) for h in trained}
+    vectors = {h: raw[h] for h in trained if raw.get(h)}
+    parts = await stage_rules.logged_round_test_parts(tournament_id, SIDE_FINAL_ROUND_NUMBER, vectors, db)
     if not await round_terms.run_terms_step(
         tournament_id,
         SIDE_FINAL_ROUND_NUMBER,
@@ -714,6 +717,7 @@ async def run_final_step(
         {h: _mean(raw.get(h) or []) for h in trained},
         config,
         week_one=week_one,
+        test_parts=parts,
     ):
         return False  # the finalists' held-out term evals run at once (or are held: never ranked on a missing term)
     dropped = await round_terms.dropped_players(tournament_id, SIDE_FINAL_ROUND_NUMBER, db)

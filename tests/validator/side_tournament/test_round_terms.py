@@ -112,11 +112,11 @@ async def test_round_1_evaluates_every_entrant_alone_on_the_mcq_term_and_pools_i
     }  # fmt: skip
 
 
-async def test_round_2_worked_example_maths_0_62_and_held_out_if_0_80_is_0_82(world):
+async def test_round_2_worked_example_maths_0_62_and_held_out_if_0_80_is_0_74(world):
     world.accuracy = {("org/x", "heldout:if"): 0.80}
     assert await _step(world, 2, {"h1": "org/x"}, {"h1": 0.62}) is True
     assert world.calls == [(2, None, "org/x", ("heldout:if",), True)]
-    assert world.rows[0]["details"]["combined_score"] == pytest.approx(0.82)
+    assert world.rows[0]["details"]["combined_score"] == pytest.approx(0.62 + 0.15 * 0.80)
 
 
 async def test_the_final_runs_both_held_out_terms_of_all_finalists_in_one_step(world):
@@ -125,7 +125,7 @@ async def test_the_final_runs_both_held_out_terms_of_all_finalists_in_one_step(w
     assert len(world.calls) == 6  # 3 finalists x 2 terms, all started in the same step
     assert {call[3] for call in world.calls} == {("heldout:if",), ("heldout:maths",)}
     h1 = next(r for r in world.rows if r["hotkey"] == "h1")["details"]
-    assert h1["term_total"] == pytest.approx(0.25 * 0.8 + 0.25 * 0.4) and set(h1["terms"]) == {"heldout:if", "heldout:maths"}
+    assert h1["term_total"] == pytest.approx(0.15 * 0.8 + 0.25 * 0.4) and set(h1["terms"]) == {"heldout:if", "heldout:maths"}
 
 
 async def test_a_player_is_stored_only_once_all_its_terms_have_a_result_and_never_evaluated_again(world):
@@ -150,7 +150,7 @@ async def test_a_term_the_evaluator_charges_to_the_model_counts_zero_with_its_re
     h2 = next(r for r in world.rows if r["hotkey"] == "h2")["details"]
     assert h2["terms"]["heldout:maths"]["accuracy"] is None and h2["terms"]["heldout:maths"]["contribution"] == 0.0
     assert h2["terms"]["heldout:maths"]["repo_fault"] is True and "failed 3 times" in h2["terms"]["heldout:maths"]["error"]
-    assert h2["terms"]["heldout:if"]["error"] is None and h2["term_total"] == pytest.approx(0.25 * 0.6)  # the other term stands
+    assert h2["terms"]["heldout:if"]["error"] is None and h2["term_total"] == pytest.approx(0.15 * 0.6)  # the other term stands
     assert len(world.alerts) == 1 and "h2" in world.alerts[0] and "count 0" in world.alerts[0]
     # week 1: ranked in this same step and the verdict follows the challenger's runs: no retry offered, the 0 stands
     assert "terms-retry" not in world.alerts[0] and "week 1" in world.alerts[0] and "the 0 stands" in world.alerts[0]

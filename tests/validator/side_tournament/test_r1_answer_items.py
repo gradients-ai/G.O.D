@@ -43,7 +43,7 @@ def _if_candidates(n_checkable: int, n_plain: int) -> list[pool.Candidate]:
 
 
 @pytest.mark.parametrize("override", [None, "r1=300,spare=900"])
-def test_every_r1_and_spare_split_is_half_checkable_and_the_held_out_splits_keep_the_plain_draw(monkeypatch, override):
+def test_every_r1_and_spare_split_is_half_checkable_and_the_held_out_splits_hold_plain_rows_only(monkeypatch, override):
     if override:
         monkeypatch.setenv("SIDE_POOL_SPLITS_IF", override)
     else:
@@ -56,13 +56,24 @@ def test_every_r1_and_spare_split_is_half_checkable_and_the_held_out_splits_keep
     for name in pool.CHECKABLE_SPLITS:
         assert sum(qid.startswith("c") for qid in splits.get(name, [])) == sizes.get(name, 0) // 2
     held = splits[stages.GATE_SPLIT_R2] + splits[stages.GATE_SPLIT_FINAL]
-    assert 0 < sum(qid.startswith("c") for qid in held) < len(held)  # drawn from what is left, both kinds
+    assert held and not any(qid.startswith("c") for qid in held)  # section 12: plain IF rows only, never a checkable one
+    assert len(splits[stages.GATE_SPLIT_R2]) == len(splits[stages.GATE_SPLIT_FINAL]) == 200
     assert len(pool.pool_ids(splits)) == sum(sizes.values())  # disjoint
     assert pool.draw_stage_pool(candidates, "seed-1", stages.Stage.IF) == splits  # same seed, same draw
     assert pool.draw_stage_pool(list(reversed(candidates)), "seed-1", stages.Stage.IF) == splits  # order does not matter
     assert pool.draw_stage_pool(candidates, "seed-2", stages.Stage.IF) != splits
     r1 = splits["r1"]
     assert r1[:250] != sorted(r1[:250]) or any(q.startswith("p") for q in r1[:250])  # each split in a seeded order
+
+
+def test_too_few_plain_questions_for_the_held_out_splits_raise():
+    sizes = stages.stage_split_sizes(stages.Stage.IF)
+    plain_needed = sizes["r1"] - sizes["r1"] // 2 + sizes[stages.GATE_SPLIT_R2] + sizes[stages.GATE_SPLIT_FINAL]
+    with pytest.raises(pool.CheckableDrawError, match="held-out"):
+        pool.draw_stage_pool(_if_candidates(5000, plain_needed - 1), "s", stages.Stage.IF)
+    assert len(pool.pool_ids(pool.draw_stage_pool(_if_candidates(5000, plain_needed), "s", stages.Stage.IF))) == sum(
+        sizes.values()
+    )
 
 
 def test_too_few_checkable_questions_raise_and_the_pin_time_check_says_so():

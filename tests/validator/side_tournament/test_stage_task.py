@@ -23,7 +23,7 @@ from validator.tasks.models import is_absolutely_scored_grpo
 from validator.tasks.rewards.answer_rules import uses_answer_rules_reward
 from validator.tasks.rewards.code_tests import uses_code_tests_reward
 from validator.tasks.rewards.if_checks import uses_if_constraints_reward
-from validator.tasks.rewards.math_answer import math_answer_reward_function
+from validator.tasks.rewards.stage_rules import math_rules_reward_function
 from validator.tasks.synthetics import constants as synth_cst
 from validator.tasks.synthetics import scheduler
 from validator.tournament import constants as t_cst
@@ -77,7 +77,8 @@ async def test_maths_is_a_task_on_the_frozen_build_copy_with_its_rollouts_sft_an
     assert task.ds == "side-maths:v1"
     assert task.training_data == task.test_data == seams.files["maths"].url  # one file: prep cuts both from it
     assert task.hours_to_complete == 2.0
-    assert [r.reward_func for r in task.reward_functions] == [math_answer_reward_function().reward_func]
+    # section 12: the maths stage's grader with the ruled share's rules on top (plain rows graded as math_boxed_answer_reward)
+    assert [r.reward_func for r in task.reward_functions] == [math_rules_reward_function().reward_func]
     assert is_absolutely_scored_grpo(task)
 
 

@@ -5,9 +5,15 @@ A round's score is one number per model, and the cut and the winner rank by it a
     round 1 (IF)       the mean over 750 questions, each counting 1: the IF test's 300 (r1 split: 150 checkable, 150
                        plain) and the MCQ items' 450 (MMLU-Pro 300 and 150 of the harder source, half of each ruled), a
                        pooled term (R1_TERMS)
-    round 2 (maths)    test score + SIDE_R2_HELDOUT_IF_WEIGHT x held-out IF accuracy (the IF pool's gate_r2 split)
-    final (code)       test score + SIDE_FINAL_HELDOUT_IF_WEIGHT x held-out IF accuracy (the IF pool's gate_final split)
+    round 2 (maths)    test score + SIDE_R2_HELDOUT_IF_WEIGHT (0.15) x held-out IF accuracy (the IF pool's gate_r2
+                       split, 200 plain IF questions)
+    final (code)       test score + SIDE_FINAL_HELDOUT_IF_WEIGHT (0.15) x held-out IF accuracy (the IF pool's gate_final
+                       split, 200 plain IF questions)
                                   + SIDE_FINAL_HELDOUT_MATHS_WEIGHT x held-out maths accuracy (the maths pool's gate_final split)
+
+The maths and code test scores (and the held-out maths accuracy) are means over their 500 questions, 100 of them with format
+rules (stages.StageSpec.ruled_share, stage_rules.py): right answer and every rule held 1, right answer only 0.5, else 0;
+the other 400 graded by the stage's grader alone. Each question counts 1.
 
 A pooled term (weight None) adds its items to the round's questions: round_score takes the mean over the test's and the
 term's questions together (partial credit as the reward gives it, 0.25 / 0.5, unchanged). A weighted term adds weight x
@@ -44,11 +50,13 @@ SIDE_TERM_WEIGHT_MAX = 0.5
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(IF test score) / MAD(MMLU-Pro accuracy) over reference models).
 # Not in R1_TERMS (the pooled MCQ items replaced it, 2027-01-02); kept so the MMLU-Pro-only term can be swapped back.
 SIDE_R1_MMLU_PRO_WEIGHT = 0.25
-# PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(maths test score) / MAD(held-out IF accuracy, gate_r2)).
-SIDE_R2_HELDOUT_IF_WEIGHT = 0.25
-# PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(code test score) / MAD(held-out IF accuracy, gate_final)).
-SIDE_FINAL_HELDOUT_IF_WEIGHT = 0.25
-# PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(code test score) / MAD(held-out maths accuracy, gate_final)).
+# Decided 2027-01-02 (section 12, WanderingWeights "yep thats fine"): the held-out IF term of round 2 and of the final,
+# 200 standard IF questions each (the IF pool's gate_r2 and gate_final, plain rows only), at 0.15: a halved IF score
+# costs about twice the spread between models, the term's own noise stays under it (the design's guesses).
+SIDE_R2_HELDOUT_IF_WEIGHT = 0.15
+SIDE_FINAL_HELDOUT_IF_WEIGHT = 0.15
+# PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(code test score) / MAD(held-out maths accuracy, gate_final));
+# its accuracy includes the split's ruled share (100 of 500, stage_rules.py), so it is calibrated on that split.
 SIDE_FINAL_HELDOUT_MATHS_WEIGHT = 0.25
 
 TERM_WEIGHTS = {

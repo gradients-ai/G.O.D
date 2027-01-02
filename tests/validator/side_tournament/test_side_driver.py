@@ -1825,7 +1825,7 @@ async def test_the_recompute_reads_the_stage_files_from_the_public_api_by_defaul
     seeds = tmp_path / "seeds.json"
     seeds.write_text(json.dumps({"tournament_id": "t-1", "stages": []}))
     used = []
-    monkeypatch.setattr(recompute_pool_draw, "run", lambda seeds, urls, rows, scratch: used.append(urls) or 0)
+    monkeypatch.setattr(recompute_pool_draw, "run", lambda seeds, urls, rows, scratch, stage_rules=False: used.append(urls) or 0)
     monkeypatch.setattr("sys.argv", ["recompute_pool_draw", str(seeds)])
     with pytest.raises(SystemExit):
         recompute_pool_draw.main()
