@@ -92,21 +92,48 @@ def _slots(concurrency: int) -> threading.BoundedSemaphore:
         return _SLOTS[concurrency]
 
 
-class _HostSlot:
-    """`async with _HostSlot(slots)`: hold one of the process-wide slots, waited for in a thread so the loop runs on; a
-    wait cancelled before the slot is got gives it back once got."""
+# How long the waiting thread blocks in one acquire() before it looks whether its waiter gave up.
+_SLOT_POLL_SECONDS = 0.25
 
-    def __init__(self, slots: threading.BoundedSemaphore):
+
+class _HostSlot:
+    """`async with _HostSlot(slots)`: hold one of the process-wide slots, waited for in a thread so the loop runs on.
+
+    The thread never blocks for good: it acquires with a short timeout in a loop and stops once the waiter is abandoned.
+    Who owns a slot the thread got is decided under one lock, so a waiter cancelled at any point (before the slot is
+    got, after it is got but before the waiter resumed, or with the event loop closed right after) leaves no slot
+    held: either the abandoned waiter or the thread gives it back."""
+
+    def __init__(self, slots: threading.BoundedSemaphore, poll_seconds: float = _SLOT_POLL_SECONDS):
         self._slots = slots
+        self._poll_seconds = poll_seconds
 
     async def __aenter__(self) -> None:
         if self._slots.acquire(blocking=False):
             return
-        waiting = asyncio.ensure_future(asyncio.to_thread(self._slots.acquire))
+        lock = threading.Lock()
+        state = {"abandoned": False, "got": False}
+
+        def wait() -> None:
+            while True:
+                with lock:
+                    if state["abandoned"]:
+                        return
+                if self._slots.acquire(timeout=self._poll_seconds):
+                    with lock:
+                        if state["abandoned"]:
+                            self._slots.release()
+                        else:
+                            state["got"] = True
+                    return
+
         try:
-            await asyncio.shield(waiting)
+            await asyncio.to_thread(wait)
         except BaseException:
-            waiting.add_done_callback(lambda done: done.cancelled() or done.exception() or self._slots.release())
+            with lock:
+                state["abandoned"] = True
+                if state["got"]:
+                    self._slots.release()
             raise
 
     async def __aexit__(self, *exc) -> None:

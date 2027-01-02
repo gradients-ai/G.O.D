@@ -923,6 +923,82 @@ def test_a_wait_for_a_slot_that_is_cancelled_gives_the_slot_back():
     slots.release()
 
 
+def test_a_cancelled_wait_whose_event_loop_closes_at_once_leaves_no_slot_held():
+    """_grade_code_jobs cancels the rest on the first failure and asyncio.run then ends: the waiting thread must not get
+    the slot later and keep it (another file's job held it all along and gives it back after the loop closed)."""
+    import threading
+    import time as _time
+
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(1)
+    assert slots.acquire(blocking=False)  # another file's job holds the only slot
+    threading.Timer(0.3, slots.release).start()  # ... and is done after the cancelled loop is gone
+
+    async def job_that_waits():
+        async with code_grader._HostSlot(slots, poll_seconds=0.05):
+            raise AssertionError("never got the slot")
+
+    async def scenario():
+        waiter = asyncio.ensure_future(job_that_waits())
+        await asyncio.sleep(0.05)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    asyncio.run(scenario())
+    deadline = _time.monotonic() + 5
+    while not slots.acquire(blocking=False):
+        assert _time.monotonic() < deadline, "the slot leaked"
+        _time.sleep(0.02)
+    slots.release()
+
+
+def test_a_job_cancelled_while_it_holds_the_slot_gives_it_back():
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(1)
+    entered = []
+
+    async def job():
+        async with code_grader._HostSlot(slots):
+            entered.append(1)
+            await asyncio.sleep(60)
+
+    async def scenario():
+        holder = asyncio.ensure_future(job())
+        await asyncio.sleep(0.05)
+        assert entered and not slots.acquire(blocking=False)
+        holder.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await holder
+
+    asyncio.run(scenario())
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+def test_a_waiter_cancelled_after_its_thread_got_the_slot_gives_it_back():
+    """The thread got the slot but the waiter is cancelled before it resumed: the waiter, not the thread, owns it then."""
+    import time
+
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(1)
+
+    async def scenario():
+        assert slots.acquire(blocking=False)
+        waiter = asyncio.ensure_future(code_grader._HostSlot(slots, poll_seconds=0.05).__aenter__())
+        await asyncio.sleep(0.05)
+        slots.release()
+        # Let the thread take the slot, then cancel before the loop hands the result to the waiter.
+        time.sleep(0.2)  # blocks the loop: the thread finishes, the waiter has not resumed yet
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    asyncio.run(scenario())
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
 def test_a_failed_test_file_fetch_never_carries_the_presigned_url(monkeypatch):
     import httpx
 

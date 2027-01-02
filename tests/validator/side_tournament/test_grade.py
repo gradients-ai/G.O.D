@@ -313,3 +313,33 @@ def test_a_code_job_whose_rows_share_a_question_is_bounded_by_the_longest_chain(
     spread = [{"tests": [{"input": f"{i}\n", "output": f"{i}\n"}]} for i in range(300)]
     apart = grade.code_job(["```python\nprint(2)\n```"] * 300, spread, cpus=16)
     assert apart.grading_timeout_seconds == code_grading.grading_timeout_seconds(300, 16)
+
+
+def test_a_failed_job_never_leaves_the_host_slot_held_by_its_cancelled_sibling(monkeypatch):
+    """Review H1: a piece's first job fails while the second waits for the one grading slot (another file holds it); the
+    second is cancelled and the loop closes. Once the other file gives its slot back, the slot must be free again."""
+    code_grader._SLOTS.clear()
+    slots = code_grader._slots(1)
+    monkeypatch.setattr(code_grader, "_SLOT_POLL_SECONDS", 0.05)
+
+    class SlotRunner:
+        cpus = 2
+        calls = 0
+
+        async def grade(self, job):
+            SlotRunner.calls += 1
+            if SlotRunner.calls == 1:
+                await asyncio.sleep(0.1)  # the sibling is waiting for the slot by now
+                raise RuntimeError("the grader failed on this job")
+            async with code_grader._HostSlot(slots, poll_seconds=0.05):
+                raise AssertionError("never got the slot")
+
+    assert slots.acquire(blocking=False)  # another file's job holds the only slot
+    threading.Timer(0.4, slots.release).start()  # ... and gives it back after this loop is closed
+    with pytest.raises(grade.GraderFailed):
+        grade._run_async(lambda: grade._grade_code_jobs(SlotRunner(), [(["a"], [{}]), (["b"], [{}])]))
+    deadline = time.monotonic() + 5
+    while not slots.acquire(blocking=False):
+        assert time.monotonic() < deadline, "the slot leaked"
+        time.sleep(0.02)
+    slots.release()
