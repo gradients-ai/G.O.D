@@ -41,7 +41,14 @@ def test_lcb_load_items_reads_the_pinned_jsonl_files_and_never_runs_the_repo_scr
     import huggingface_hub
 
     def row(qid, date, tests):
-        return {"question_id": qid, "contest_date": date, "question_content": qid, "public_test_cases": json.dumps(tests)}
+        hidden = [{**t, "input": "7\n", "output": "14\n"} for t in tests]
+        return {
+            "question_id": qid,
+            "contest_date": date,
+            "question_content": qid,
+            "public_test_cases": json.dumps(tests),
+            "private_test_cases": json.dumps(hidden),
+        }
 
     stdin = [{"testtype": "stdin", "input": "1\n", "output": "2\n"}]
     files = {name: [] for name in lcb.cst.LCB_RELEASE_FILES["release_latest"]}
@@ -58,7 +65,7 @@ def test_lcb_load_items_reads_the_pinned_jsonl_files_and_never_runs_the_repo_scr
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
     items = lcb.load_items()
     assert [i.id for i in items] == ["new"]
-    assert items[0].data == {"tests": [{"input": "1\n", "output": "2\n"}]}
+    assert items[0].data == {"tests": [{"input": "7\n", "output": "14\n"}, {"input": "1\n", "output": "2\n"}]}
     assert {c[3] for c in calls} == {lcb.cst.LCB_REVISION} and {c[2] for c in calls} == {"dataset"}
     assert [c[1] for c in calls] == list(lcb.cst.LCB_RELEASE_FILES["release_latest"])
     assert not any(c[1].endswith(".py") for c in calls)
