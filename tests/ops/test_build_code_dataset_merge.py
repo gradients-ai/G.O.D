@@ -208,6 +208,23 @@ def test_train_only_rows_are_tagged_and_the_seed_copy_of_a_main_problem_is_dropp
     assert strength["by_tier"]["train_only"]["weak"] == 2
 
 
+def test_the_validator_never_draws_an_rstar_row_of_the_built_set(built):
+    """The built questions file through the validator's pool source (driver.pool_source_of_rows): the rStar rows carry
+    tier train_only into their candidates, so a draw of every other question leaves them all in the train file."""
+    from validator.side_tournament import driver
+    from validator.side_tournament import pool
+
+    _, rows = built
+    source = driver.pool_source_of_rows("code", ((r["prompt"], r["extra"]) for r in rows.values()), None)
+    rstar = {r["id"] for (src, _), r in rows.items() if src == "rstar_synthetic"}
+    assert rstar and {c.id for c in source.candidates if c.tier == pool.TIER_TRAIN_ONLY} == rstar
+    drawable = len(rows) - len(rstar)
+    drawn = pool.pool_ids(pool.draw_pool(source.candidates, "seed", sizes={"final": drawable}))
+    assert drawn == set(r["id"] for r in rows.values()) - rstar
+    with pytest.raises(pool.InsufficientCandidatesError):
+        pool.draw_pool(source.candidates, "seed", sizes={"final": drawable + 1})
+
+
 def test_stored_tests_keep_the_largest_within_the_byte_cap():
     cfg = b.BuildConfig(stored_tests=4, max_tests=4, min_hidden_tests=2, max_stored_bytes=25_000)
     hidden = [{"input": "x" * n, "output": "1"} for n in (10, 9_000, 20, 12_000, 30, 11_000, 40)]

@@ -286,7 +286,9 @@ def pool_source_of_rows(
 ) -> PoolSource:
     """A stage's PoolSource from the (prompt, extra) rows of its questions file: every question with an id is a candidate
     (its first row, in file order) and a known id; pool_excluded is audit_excluded plus, for IF and maths,
-    the questions overlapping a crown benchmark (contamination.question_set_check); shared_prompts the rows whose
+    the questions overlapping a crown benchmark (contamination.question_set_check); each candidate carries its extra's
+    test_strength and tier (pool.candidate_tags: the code draw is stratified, a train_only question never drawn);
+    shared_prompts the rows whose
     normalised prompt another id shares (round_test_set.prompt_twins). The pool draw and
     ops/tools/side_tournament/recompute_pool_draw.py both build their candidates here."""
     from validator.side_tournament.round_test_set import normalised_prompt
@@ -302,7 +304,7 @@ def pool_source_of_rows(
             by_prompt.setdefault(normalised_prompt(prompt), {}).setdefault(qid, str(prompt))
         if qid is not None and qid not in candidates:
             question, answer = scan.pool_texts(stage, str(prompt), extra)
-            candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer)
+            candidates[qid] = pool.Candidate(id=qid, prompt=question, answer=answer, **pool.candidate_tags(extra))
     bench = contamination.question_set_check(stage, [(c.id, c.prompt) for c in candidates.values()], source_ref)
     return PoolSource(
         build_id=None,

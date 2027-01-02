@@ -185,3 +185,26 @@ def test_the_built_set_every_question_has_an_unseen_hidden_test_and_no_hidden_te
         )
     for check in ("no_unseen_hidden_input", "hidden_test_in_prompt", "no_hidden_test"):
         assert not [qid for qid, checks in failed.items() if check in checks], check
+
+
+def test_the_audit_draws_the_validators_stratified_code_pool_and_never_a_train_only_question(monkeypatch):
+    """near_duplicates checks the pool the validator would draw: the same test_strength / tier tags (driver's
+    pool.candidate_tags of each row's extra), so the draw is stratified and a train_only (rStar) question never drawn."""
+    monkeypatch.setenv("SIDE_POOL_SPLITS_CODE", "final=30,spare=15")
+    extras = {}
+    for qid, strength, tier in (
+        [(f"s{i}", "strong", "main") for i in range(70)]
+        + [(f"w{i}", "weak", "main") for i in range(70)]
+        + [(f"r{i}", "strong", pool.TIER_TRAIN_ONLY) for i in range(40)]
+    ):
+        extras[qid] = json.dumps({"task_id": qid, "test_strength": strength, "tier": tier, "tests": []})
+    tags = {qid: pool.candidate_tags(extra) for qid, extra in extras.items()}
+    splits = audit.draw_code_pool(tags, "seed", exclude={"s0", "w0"})
+
+    drawn = pool.pool_ids(splits)
+    assert len(drawn) == 45 and not any(q.startswith("r") for q in drawn) and not drawn & {"s0", "w0"}
+    for ids in splits.values():
+        assert sum(q.startswith("s") for q in ids) >= len(ids) * pool.STRONG_MIN_SHARE
+    assert sum(q.startswith("s") for q in drawn) <= 69 * pool.STRONG_MAX_DRAWN_SHARE
+    validator = [pool.Candidate(id=q, prompt="p", answer="a", **pool.candidate_tags(e)) for q, e in extras.items()]
+    assert splits == pool.draw_stage_pool(validator, "seed", "code", exclude={"s0", "w0"})

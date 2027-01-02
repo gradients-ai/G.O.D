@@ -1601,6 +1601,38 @@ async def test_the_code_pool_never_draws_an_audit_excluded_question(world, monke
         assert len(rows) == stages.spec(stage).pool_size and all(r["question_id"].startswith(PREFIX[stage]) for r in rows)
 
 
+def _tagged_code_row(qid, strength, tier="main"):
+    extra = {"task_id": qid, "test_strength": strength, "tier": tier, "tests": [{"input": qid, "output": qid[::-1]}]}
+    return {"prompt": f"Print {qid} reversed.", "extra": json.dumps(extra)}
+
+
+async def test_the_code_pool_is_drawn_stratified_and_never_draws_a_train_only_question(world, monkeypatch):
+    """Through the driver (pool_source_of_rows, _draw_pools): the questions file's test_strength and tier tags reach the
+    draw, so every split gets at least a third strong-test questions, at most half of the strong ones are drawn, and a
+    train_only question (rStar: no reference solution) is never drawn, strong tests or not."""
+    rows = [_tagged_code_row(f"s{i}", "strong") for i in range(700)]
+    rows += [_tagged_code_row(f"w{i}", "weak") for i in range(700)]
+    rows += [_tagged_code_row(f"r{i}", "strong", pool.TIER_TRAIN_ONLY) for i in range(300)]
+    rows += [_tagged_code_row(f"rw{i}", "weak", pool.TIER_TRAIN_ONLY) for i in range(300)]
+    _stage_set(monkeypatch, "code", rows, rows, audit=_audit(set()))
+    _real_code_loader(world, monkeypatch)
+    source = await driver.load_stage_source(SimpleNamespace(), "code")
+    tags = {c.id: (c.test_strength, c.tier) for c in source.candidates}
+    assert tags["s1"] == ("strong", "main") and tags["r1"] == ("strong", pool.TIER_TRAIN_ONLY)
+    world.add(A)
+    assert await step(world) == "pool"
+    drawn = [r for r in world.pool if r["stage"] == "code"]
+    assert len(drawn) == stages.spec("code").pool_size
+    assert not any(r["question_id"].startswith("r") for r in drawn)  # no train_only row, in any split
+    by_split: dict[str, list[str]] = {}
+    for r in drawn:
+        by_split.setdefault(r["split"], []).append(r["question_id"])
+    assert set(by_split) == {"final", "spare"}
+    for ids in by_split.values():
+        assert sum(q.startswith("s") for q in ids) >= len(ids) * pool.STRONG_MIN_SHARE
+    assert sum(r["question_id"].startswith("s") for r in drawn) <= 700 * pool.STRONG_MAX_DRAWN_SHARE
+
+
 def _published_seeds(world):
     """What GET /v1/cascade/pool-seeds shows per stage, from the world's pool rows (side_sql.get_side_pool_seeds)."""
     out = {}

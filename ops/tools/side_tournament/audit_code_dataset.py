@@ -54,6 +54,7 @@ import re
 import sys
 import time
 from collections import Counter
+from collections.abc import Collection
 from concurrent.futures import FIRST_COMPLETED
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import wait
@@ -356,6 +357,17 @@ def reference_solutions(refs_dir: Path, wanted: set[str]) -> dict[str, list[str]
     return found
 
 
+def draw_code_pool(tags: dict[str, dict], seed: str, exclude: Collection[str]) -> dict[str, list[str]]:
+    """The code pool the validator draws from these questions ({id: pool.candidate_tags of its extra}, in file order):
+    the same tags as driver.pool_source_of_rows, so the draw is stratified by test strength and a train_only question is
+    never drawn."""
+    from validator.side_tournament import pool as side_pool
+    from validator.side_tournament import stages
+
+    candidates = [side_pool.Candidate(id=qid, prompt="", answer="", **tag) for qid, tag in tags.items()]
+    return side_pool.draw_stage_pool(candidates, seed, stages.Stage.CODE, exclude=exclude)
+
+
 def near_duplicates(set_dir: Path, refs_dir: Path, n: int, seed: str, exclude: set[str], workers: int, parallel: int) -> dict:
     """W1-b case 5 (see the module docstring): the pass rate of the nearest train question's reference solutions on the
     tests of n pool questions, drawn with seed."""
@@ -367,13 +379,14 @@ def near_duplicates(set_dir: Path, refs_dir: Path, n: int, seed: str, exclude: s
 
     grams: dict[str, set[int]] = {}
     tests: dict[str, list[dict]] = {}
+    tags: dict[str, dict] = {}
     with open(set_dir / QUESTIONS_FILE) as f:
         for line in f:
             row = json.loads(line)
             grams[row["id"]] = ngram_hashes(row.get("statement") or row["prompt"], 9)
             tests[row["id"]] = question_tests(row)
-    candidates = [side_pool.Candidate(id=qid, prompt="", answer="") for qid in grams]
-    splits = side_pool.draw_stage_pool(candidates, seed, stages.Stage.CODE, exclude=exclude)
+            tags[row["id"]] = side_pool.candidate_tags(row.get("extra"))
+    splits = draw_code_pool(tags, seed, exclude)
     pool_ids = side_pool.pool_ids(splits)
     train_ids = set(grams) - pool_ids
     refs = reference_solutions(refs_dir, train_ids)
