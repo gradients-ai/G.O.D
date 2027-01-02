@@ -12,6 +12,7 @@ from validator.side_tournament import stages
 def test_each_term_has_one_named_constant_at_its_placeholder_value():
     assert score_terms.TERM_WEIGHTS == {
         "SIDE_R1_MMLU_PRO_WEIGHT": 0.25,
+        "SIDE_R1_MCQ_WEIGHT": 0.5,
         "SIDE_R2_HELDOUT_IF_WEIGHT": 0.25,
         "SIDE_FINAL_HELDOUT_IF_WEIGHT": 0.25,
         "SIDE_FINAL_HELDOUT_MATHS_WEIGHT": 0.25,
@@ -25,7 +26,7 @@ def test_each_term_has_one_named_constant_at_its_placeholder_value():
 def test_the_stages_carry_the_terms_with_their_constants():
     by_round = {item.round_number: {t.benchmark: (t.constant, t.weight) for t in item.score_terms} for item in stages.CASCADE}
     assert by_round == {
-        1: {score_terms.MMLU_PRO_TERM: ("SIDE_R1_MMLU_PRO_WEIGHT", score_terms.SIDE_R1_MMLU_PRO_WEIGHT)},
+        1: {score_terms.MCQ_TERM: ("SIDE_R1_MCQ_WEIGHT", score_terms.SIDE_R1_MCQ_WEIGHT)},
         2: {"heldout:if": ("SIDE_R2_HELDOUT_IF_WEIGHT", score_terms.SIDE_R2_HELDOUT_IF_WEIGHT)},
         4: {
             "heldout:if": ("SIDE_FINAL_HELDOUT_IF_WEIGHT", score_terms.SIDE_FINAL_HELDOUT_IF_WEIGHT),

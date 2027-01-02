@@ -116,7 +116,7 @@ def item_from_row(row: dict[str, Any]) -> BenchmarkItem | None:
     return BenchmarkItem(
         id=str(row["question_id"]),
         prompt=format_prompt(question, options, category),
-        data={"question": question, "answer": answer, "n_options": len(options), "category": category},
+        data={"question": question, "options": options, "answer": answer, "n_options": len(options), "category": category},
     )
 
 

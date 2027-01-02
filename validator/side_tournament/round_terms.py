@@ -11,7 +11,8 @@ weights has no test vector (its eval fails), so it has no terms and is not a pla
 Storage: once every term of a player has a result, one side_benchmarks row (benchmark SCORE_TERMS_BENCHMARK, round, hotkey)
 holds the player's own parts, so the weights can be calibrated again: details carry the test mean (the round's own test
 split), each term's accuracy, weight and constant, the term total c and the combined score (test mean + c); the row's score
-is the combined score. The cut and the winner read the totals (term_totals).
+is the combined score. The cut and the winner read the totals (term_totals). Round 1 also stores test_parts: the test
+split's mean and n over its checkable and its plain questions (test_parts), next to the one test mean the cut reads.
 
 A failure on our side never counts against a player. The term evals run in park mode with charge_repo
 (gates.run_round_gates): a failure the evaluator charges to the model itself (gates.is_repo_fault: no model, an adapter,
@@ -42,8 +43,9 @@ logger = get_logger(__name__)
 SCORE_TERMS_BENCHMARK = "score_terms"  # side_benchmarks: one row per (round, hotkey)
 # What a term's entry records of the set it was measured on (the gate row's): its draw seed, the set hash of its ids'
 # shard plan (the ids are stored in side_eval_sets), the items, the pool split (held-out) and the crown set it excludes
-# (the MMLU-Pro term).
-FINGERPRINT_FIELDS = ("seed", "set_hash", "n_items", "split", "excluded_set_hash")
+# (the MMLU-Pro and MCQ terms), and for the MCQ term the hash of its records (items, rules, option order) and its four
+# cells' means.
+FINGERPRINT_FIELDS = ("seed", "set_hash", "n_items", "split", "excluded_set_hash", "records_hash", "cells")
 DROPPED_KEY = "dropped"  # in a score row's details: an operator took the player out of the round (the reason)
 
 
@@ -130,9 +132,25 @@ async def terms_state(tournament_id: str, round_number: int, players: list[str],
     }
 
 
-def term_record(terms: tuple[ScoreTerm, ...], results: dict[str, dict], test_mean: float) -> dict:
+def test_parts(plan_ids: list[str], vector: list[float], checkable: set[str], tail: set[str] = frozenset()) -> dict:
+    """The test split's parts: {"checkable_mean", "checkable_n", "plain_mean", "plain_n", "tail_mean", "tail_n"} over the
+    vector in the plan's question order (tail: the checkable questions whose primary rule is from the tail; a part
+    without questions has mean None). ValueError when the vector and the plan differ in length."""
+    if len(plan_ids) != len(vector):
+        raise ValueError(f"the vector has {len(vector)} entries, the plan {len(plan_ids)} questions")
+    out = {}
+    for name, keep in (("checkable", True), ("plain", False)):
+        values = [value for qid, value in zip(plan_ids, vector) if (qid in checkable) == keep]
+        out[f"{name}_mean"] = sum(values) / len(values) if values else None
+        out[f"{name}_n"] = len(values)
+    values = [value for qid, value in zip(plan_ids, vector) if qid in tail]
+    out["tail_mean"], out["tail_n"] = (sum(values) / len(values) if values else None), len(values)
+    return out
+
+
+def term_record(terms: tuple[ScoreTerm, ...], results: dict[str, dict], test_mean: float, parts: dict | None = None) -> dict:
     """The stored parts of one player: results maps a term's benchmark to {"accuracy": float | None, "error": str | None}
-    and the set's fingerprint (FINGERPRINT_FIELDS, when the term has a result)."""
+    and the set's fingerprint (FINGERPRINT_FIELDS, when the term has a result); parts (round 1): test_parts."""
     entries = {}
     accuracies = {}
     for term in terms:
@@ -150,7 +168,10 @@ def term_record(terms: tuple[ScoreTerm, ...], results: dict[str, dict], test_mea
             entries[term.benchmark]["repo_fault"] = True
         entries[term.benchmark].update({name: result[name] for name in FINGERPRINT_FIELDS if result.get(name) is not None})
     total = term_total(terms, accuracies)
-    return {"test_mean": test_mean, "terms": entries, "term_total": total, "combined_score": combined_score(test_mean, total)}
+    record = {"test_mean": test_mean, "terms": entries, "term_total": total, "combined_score": combined_score(test_mean, total)}
+    if parts is not None:
+        record["test_parts"] = parts
+    return record
 
 
 async def _term_result(tournament_id: str, round_number: int, repo: str, term: ScoreTerm, config) -> dict | None:
@@ -185,8 +206,7 @@ def zero_term_next_step(tournament_id: str, round_number: int, hotkey: str, week
     hold): terms-retry --hotkey still works while no benchmark run is live and no verdict is recorded, and the final then
     ranks again on the new terms."""
     retry = (
-        f"python -m ops.tools.side_tournament.final_operator terms-retry {tournament_id} --round {round_number} "
-        f"--hotkey {hotkey}"
+        f"python -m ops.tools.side_tournament.final_operator terms-retry {tournament_id} --round {round_number} --hotkey {hotkey}"
     )
     if round_number != stages.SIDE_FINAL_ROUND_NUMBER:
         return f"The round is cut on it; to measure again before the round is published: {retry}"
@@ -209,12 +229,14 @@ async def run_terms_step(
     test_means: dict[str, float],
     config,
     week_one: bool = False,
+    test_parts: dict[str, dict] | None = None,
 ) -> bool:
     """One step of the round's term evals. players: hotkey -> its trained repo, every player with a test vector;
     test_means: hotkey -> its mean on the round's own test split (stored beside the terms). True once every player has its
     row; False while a term eval runs, retries or is parked (call again: the round is held). A round without terms is done
     at once. Every (player, term) without a result is started or polled at once. week_one (the final only): no champion
-    yet, which the alert on a term counted 0 reads (zero_term_next_step)."""
+    yet, which the alert on a term counted 0 reads (zero_term_next_step). test_parts: hotkey -> its test_parts, stored
+    beside the test mean."""
     terms = round_terms(round_number)
     if not terms:
         return True
@@ -239,7 +261,8 @@ async def run_terms_step(
     for hotkey in todo:
         if len(results[hotkey]) < len(terms):
             continue
-        record = term_record(terms, results[hotkey], float(test_means.get(hotkey, 0.0)))
+        parts = (test_parts or {}).get(hotkey)
+        record = term_record(terms, results[hotkey], float(test_means.get(hotkey, 0.0)), parts)
         # never over a row written since this step read them (an operator's drop in another process): the drop stands
         await side_sql.insert_side_benchmark(
             tournament_id,

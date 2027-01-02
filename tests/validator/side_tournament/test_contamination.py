@@ -317,4 +317,4 @@ def test_the_hash_builder_reads_tb2_instructions_and_solutions(tmp_path):
     index = benchmark_hashes.build(str(tmp_path), loaders={name: (lambda p=p: p) for name, p in POOLS.items()})
     assert contamination.text_matches(TB2_ITEM, index) == {"tb2": len(TB2_ITEM.split()) - 12}
     assert contamination.text_matches(MMLU_ITEM, index) == {"mmlu_pro": len(MMLU_ITEM.split()) - 12}
-    assert set(index.names) == set(contamination.SCAN_BENCHMARKS)
+    assert set(index.names) == set(contamination.SCAN_BENCHMARKS) - {"gpqa"}  # no GPQA fixture pool here

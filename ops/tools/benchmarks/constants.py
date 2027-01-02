@@ -28,6 +28,10 @@ TB2_TASKS = 30  # tasks drawn from the pool for one final
 MMLU_PRO_QUESTIONS = 500
 # Bot default: the margin the ops harness (run_benchmark_gates) records next to the lower bound
 MMLU_PRO_MARGIN = 0.02
+# Round 1's MCQ term (WanderingWeights, 2027-01-02): MMLU-Pro 300 + GPQA 200 items per tournament, half of each source
+# ruled (carrying 1 or 2 format rules), half plain.
+MCQ_TERM_MMLU_PRO = 300
+MCQ_TERM_GPQA = 200
 
 # Per benchmark: the paired 99% lower bound of (challenger - boss), recorded next to its margin. The bootstrap itself (99%,
 # seeded) is validator.side_tournament.advance.accuracy_gap_lower_bound. It is reported per benchmark. gates.uplift_rule below is
@@ -170,6 +174,15 @@ IFBENCH_REVISION = "ed7c12452594b7028b15807b86d3938150b663ae"
 MMLU_PRO_DATASET = "TIGER-Lab/MMLU-Pro"  # test split: 12,032 questions, fields question_id, question, options, answer
 MMLU_PRO_SPLIT = "test"
 MMLU_PRO_REVISION = "b189ec765aa7ed75c8acfea42df31fdae71f97be"  # pinned 2027-01-02, the head of main
+# GPQA (round 1's MCQ term only, not a crown benchmark): the extended set, 546 questions (it holds main 448 and diamond
+# 198), one CSV file, gated (the account must accept its terms; its items must not be put online in plain text). The
+# validator reads a local copy pinned by sha256 (GPQA_PATH_ENV), never downloads it at runtime.
+GPQA_DATASET = "Idavidrein/gpqa"
+GPQA_FILE = "gpqa_extended.csv"
+GPQA_REVISION = "83022cefff930aea54f654c0b282e74b9eeda5c6"  # pinned 2027-01-02, the head of main
+GPQA_SHA256 = "0926ee24949d02ed6748eb75a2611546c34479e30ddc42efd01d6f1681aaa48a"
+GPQA_ITEMS = 542  # of the 546 rows: 4 have two equal options and are left out (gpqa.item_from_row)
+GPQA_PATH_ENV = "SIDE_GPQA_PATH"
 
 # Generation.
 MATHS_TEMPERATURE = 0.6

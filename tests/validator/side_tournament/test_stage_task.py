@@ -20,6 +20,7 @@ from validator.side_tournament import stage_task
 from validator.side_tournament import stages
 from validator.tasks.models import grpo_requires_absolute_scoring
 from validator.tasks.models import is_absolutely_scored_grpo
+from validator.tasks.rewards.answer_rules import uses_answer_rules_reward
 from validator.tasks.rewards.code_tests import uses_code_tests_reward
 from validator.tasks.rewards.if_checks import uses_if_constraints_reward
 from validator.tasks.rewards.math_answer import math_answer_reward_function
@@ -82,7 +83,7 @@ async def test_maths_is_a_task_on_the_frozen_build_copy_with_its_rollouts_sft_an
 
 @pytest.mark.parametrize(
     "stage, uses",
-    [("if", uses_if_constraints_reward), ("code", uses_code_tests_reward)],
+    [("if", uses_answer_rules_reward), ("code", uses_code_tests_reward)],
 )
 async def test_if_and_code_tasks_are_grpo_tasks_on_the_affine_model_with_the_stage_reward(seams, stage, uses):
     task = await stage_task.create_side_stage_task(MagicMock(), stages.as_stage(stage), 2.0, source_ref=f"side-{stage}:v1")
@@ -97,8 +98,8 @@ async def test_if_and_code_tasks_are_grpo_tasks_on_the_affine_model_with_the_sta
     assert task.training_data == task.test_data == seams.files[stage].url
     assert task.hours_to_complete == 2.0
     assert len(task.reward_functions) == 1 and uses(task.reward_functions)
-    other = uses_code_tests_reward if stage == "if" else uses_if_constraints_reward
-    assert not other(task.reward_functions)
+    others = [uses_code_tests_reward] if stage == "if" else [uses_if_constraints_reward, uses_answer_rules_reward]
+    assert not any(other(task.reward_functions) for other in others)
     assert is_absolutely_scored_grpo(task)  # a per-question vector per model, like the maths round
 
 

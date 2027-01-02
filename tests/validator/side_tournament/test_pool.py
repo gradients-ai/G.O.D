@@ -219,10 +219,10 @@ def test_untagged_code_sets_and_other_stages_keep_the_plain_draw(no_split_overri
 
 def test_candidate_tags_read_the_question_row_extra():
     extra = {"task_id": "q", "test_strength": "strong", "tier": "train_only", "tests": []}
-    assert pool.candidate_tags(extra) == {"test_strength": "strong", "tier": "train_only"}
-    assert pool.candidate_tags(json.dumps(extra)) == {"test_strength": "strong", "tier": "train_only"}
-    assert pool.candidate_tags({"answer": "4"}) == {"test_strength": None, "tier": None}
-    assert pool.candidate_tags("not json") == {"test_strength": None, "tier": None}
+    assert pool.candidate_tags(extra) == {"test_strength": "strong", "tier": "train_only", "checkable": None, "tail": None}
+    assert pool.candidate_tags(json.dumps(extra)) == pool.candidate_tags(extra)
+    assert pool.candidate_tags({"answer": "4"}) == {"test_strength": None, "tier": None, "checkable": None, "tail": None}
+    assert pool.candidate_tags("not json") == {"test_strength": None, "tier": None, "checkable": None, "tail": None}
     tagged = pool.Candidate(id="q", prompt="p", answer="a", **pool.candidate_tags(extra))
     assert tagged == pool.Candidate(id="q", prompt="p", answer="a")  # tags do not change a candidate's identity
 
@@ -251,7 +251,8 @@ def test_stage_draw_check_gives_the_numbers_and_fails_exactly_when_the_draw_does
     ]
     check = pool.stage_draw_check(strong + weak + synthetic, "code")
     assert check == {"ok": True, "error": None, "sizes": {"final": 30, "spare": 15}, "stratified": True,
-                     "drawable": 140, "strong": 40, "weak": 100, "strong_needed": 30}  # fmt: skip
+                     "drawable": 140, "strong": 40, "weak": 100, "strong_needed": 30,
+                     "checkable_quota": False, "checkable": None, "checkable_needed": None}  # fmt: skip
     pool.draw_stage_pool(strong + weak + synthetic, "seed", "code")
     short = pool.stage_draw_check(strong + weak + synthetic, "code", exclude={f"s{i}" for i in range(11)})
     assert not short["ok"] and short["strong"] == 29 and "at least 30 drawable strong-test" in short["error"]

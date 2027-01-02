@@ -23,8 +23,9 @@ round's test set or a top-up. Each stage's question set is one file (WanderingWe
 file minus the week's drawn ids.
 
 A round's score is its stage's test score plus fixed weights times held-out accuracies (StageSpec.score_terms, the weights
-and the rule in score_terms.py): round 1 MMLU-Pro, round 2 held-out IF, the final held-out IF and held-out maths. No stage
-keeps a pass/fail regression check.
+and the rule in score_terms.py): round 1 the MCQ term (MMLU-Pro + GPQA, half of its items with format rules), round 2
+held-out IF, the final held-out IF and held-out maths. No stage keeps a pass/fail regression check. Round 1's test split
+and top-ups are half checkable IF questions when the IF set holds them (pool.CHECKABLE_SPLITS).
 
 The single-stage path (every round on the maths question set, pool splits r1/r2/r3/final/spare) is the legacy default:
 its pool rows are stage 'maths' (side_pool.stage's default) and pool.draw_pool without sizes still draws it.
@@ -130,9 +131,10 @@ class StageSpec:
     dataset_source: str  # "stage_manifest": a frozen stage file set (stage_dataset), the only source
     reward_function: str  # "module:factory" of the stage's reward function factory (C4, C5, C6)
     keep_after: int | None  # field left after the round's cut; None: the final (the code round's winner, then the crown)
-    # The round's additive score terms (score_terms.py, WanderingWeights, 2027-01-02): R1 MMLU-Pro; R2 the held-out IF
+    # The round's additive score terms (score_terms.py, WanderingWeights, 2027-01-02): R1 the MCQ term; R2 the held-out IF
     # split; the final the held-out IF split and the held-out maths split (the maths pool's gate_final, graded by the maths
-    # stage's reward function; never the public maths benchmark, a crown benchmark only). Never the stage's own skill.
+    # stage's reward function; never the public maths benchmark, a crown benchmark only). Never the stage's own skill,
+    # except on purpose round 1's MCQ term: its ruled half tests rule following on answers that are checked.
     score_terms: tuple[ScoreTerm, ...] = field(default=())
     # The final only: the crown benchmarks the finalist then runs against the boss's stored scores (gates.crown_rule; the
     # boss's vector on each is its first measurement, gates.run_round_gates with a boss reference). gates.boss_benchmarks
@@ -177,9 +179,11 @@ STAGES: dict[Stage, StageSpec] = {
         },
         question_id_key=IF_QUESTION_ID_KEY_DEFAULT,
         dataset_source="stage_manifest",
-        reward_function="validator.tasks.rewards.if_checks:if_constraints_reward_function",
+        # answer_rules: plain IF rows graded exactly as if_constraints_reward, checkable rows with their answer (decision
+        # 2027-01-02)
+        reward_function="validator.tasks.rewards.answer_rules:answer_rules_reward_function",
         keep_after=R2_FIELD,
-        score_terms=R1_TERMS,  # WanderingWeights, 2027-01-02: R1 adds MMLU-Pro accuracy
+        score_terms=R1_TERMS,  # WanderingWeights, 2027-01-02: R1 adds the MCQ term (MMLU-Pro + GPQA, half ruled)
         # The IF set built by build_if_dataset.py (58,091 questions), its train.jsonl and test.jsonl of 2027-01-01 merged
         # into one pool.jsonl by merge_stage_pool.py, in side/datasets/if/2027-01-02/.
         dataset_version="2027-01-02",
@@ -269,7 +273,7 @@ def round_split_name(round_number: int) -> str:
 
 def gate_split_name(round_number: int) -> str:
     """The held-out split a round's term reads (in the earlier stages' pools): round 2 gate_r2, the final gate_final.
-    Raises UnknownStageError for a round with no held-out split (round 1: its term is MMLU-Pro only)."""
+    Raises UnknownStageError for a round with no held-out split (round 1: its term is the MCQ term only)."""
     if round_number == 2:
         return GATE_SPLIT_R2
     if round_number == SIDE_FINAL_ROUND_NUMBER:

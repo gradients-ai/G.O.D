@@ -1,0 +1,396 @@
+"""Round 1's answer items: the IF draw's checkable quota, the MCQ term (MMLU-Pro 300 + GPQA 200, half ruled), the GPQA
+loader, the round record's parts, the draw-time maths overlap guard, and that the crown benchmarks' path is unchanged.
+No network: every pool is a fixture."""
+
+import hashlib
+import inspect
+import json
+import random
+
+import pytest
+
+from ops.tools.benchmarks import constants as bcst
+from ops.tools.benchmarks import gpqa
+from ops.tools.benchmarks import mmlu_pro
+from ops.tools.benchmarks.common import BenchmarkItem
+from validator.side_tournament import driver
+from validator.side_tournament import gates
+from validator.side_tournament import pool
+from validator.side_tournament import round_terms
+from validator.side_tournament import stages
+from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
+from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
+from validator.tasks.rewards.answer_rules import answer_rules_reward
+from validator.tasks.rewards.answer_rules import answer_rules_reward_function
+
+
+BREAD = (
+    "Baking bread at home starts with flour, water, salt and yeast. Mix them into a shaggy dough, then knead it "
+    "for ten minutes until it feels smooth and springy. Let it rise in a warm place for about an hour, shape it "
+    "into a loaf, and let it rise again. Bake it in a hot oven until the crust is deep brown and the bottom "
+    "sounds hollow when tapped. Let it cool before slicing so the crumb can set properly."
+)
+
+
+# ---- the IF draw: round 1's test split and the top-ups half checkable
+
+
+def _if_candidates(n_checkable: int, n_plain: int) -> list[pool.Candidate]:
+    return [pool.Candidate(id=f"c{i:05d}", prompt="p", answer="", checkable=True) for i in range(n_checkable)] + [
+        pool.Candidate(id=f"p{i:05d}", prompt="p", answer="") for i in range(n_plain)
+    ]
+
+
+def test_every_r1_and_top_up_split_is_half_checkable_and_the_held_out_splits_keep_the_plain_draw():
+    candidates = _if_candidates(2000, 6000)
+    splits = pool.draw_stage_pool(candidates, "seed-1", stages.Stage.IF)
+    sizes = stages.stage_split_sizes(stages.Stage.IF)
+    assert {name: len(ids) for name, ids in splits.items()} == sizes
+    for name in pool.CHECKABLE_SPLITS:
+        assert sum(qid.startswith("c") for qid in splits[name]) == sizes[name] // 2
+    held = splits[stages.GATE_SPLIT_R2] + splits[stages.GATE_SPLIT_FINAL]
+    assert 0 < sum(qid.startswith("c") for qid in held) < len(held)  # drawn from what is left, both kinds
+    assert len(pool.pool_ids(splits)) == sum(sizes.values())  # disjoint
+    assert pool.draw_stage_pool(candidates, "seed-1", stages.Stage.IF) == splits  # same seed, same draw
+    assert pool.draw_stage_pool(list(reversed(candidates)), "seed-1", stages.Stage.IF) == splits  # order does not matter
+    assert pool.draw_stage_pool(candidates, "seed-2", stages.Stage.IF) != splits
+    r1 = splits["r1"]
+    assert r1[:250] != sorted(r1[:250]) or any(q.startswith("p") for q in r1[:250])  # each split in a seeded order
+
+
+def test_too_few_checkable_questions_raise_and_the_pin_time_check_says_so():
+    need = sum(pool.checkable_quotas(stages.stage_split_sizes(stages.Stage.IF)).values())
+    assert need == 250 + 750
+    short = _if_candidates(need - 1, 8000)
+    with pytest.raises(pool.CheckableDrawError, match="checkable"):
+        pool.draw_stage_pool(short, "s", stages.Stage.IF)
+    check = pool.stage_draw_check(short, stages.Stage.IF)
+    assert check["ok"] is False and check["checkable"] == need - 1 and check["checkable_needed"] == need
+    assert pool.stage_draw_check(_if_candidates(need, 8000), stages.Stage.IF)["ok"] is True
+    # excluded checkable questions do not count
+    assert pool.stage_draw_check(_if_candidates(need, 8000), stages.Stage.IF, exclude={"c00000"})["ok"] is False
+
+
+def test_an_if_set_without_checkable_tags_and_the_maths_stage_keep_the_plain_draw():
+    plain = _if_candidates(0, 5000)
+    assert pool.draw_stage_pool(plain, "s", stages.Stage.IF) == pool.draw_pool(
+        plain, "s", sizes=stages.stage_split_sizes(stages.Stage.IF)
+    )
+    tagged = _if_candidates(3000, 3000)
+    sizes = stages.stage_split_sizes(stages.Stage.MATHS)
+    assert pool.draw_stage_pool(tagged, "s", stages.Stage.MATHS) == pool.draw_pool(tagged, "s", sizes=sizes)
+
+
+def test_the_recompute_path_reads_the_checkable_tag_from_the_question_rows(monkeypatch):
+    rows = [(f"Q{i}", json.dumps({"id": f"if-{i}", "checkable": i % 2 == 0, "tail": i % 4 == 0})) for i in range(8)]
+    monkeypatch.setattr(driver.contamination, "question_set_check", lambda *a, **k: _NoBench())
+    source = driver.pool_source_of_rows(stages.Stage.IF, rows, "side-if:v")
+    assert {c.id for c in source.candidates if c.checkable} == {"if-0", "if-2", "if-4", "if-6"}
+    assert {c.id for c in source.candidates if c.tail} == {"if-0", "if-4"}
+
+
+class _NoBench:
+    pool_excluded = frozenset()
+    common = frozenset()
+
+
+# ---- the round record: checkable / plain / tail parts beside the one test mean
+
+
+def test_test_parts_split_the_vector_by_the_plan():
+    parts = round_terms.test_parts(["a", "b", "c", "d"], [1.0, 0.0, 0.5, 1.0], {"a", "b"}, {"a"})
+    assert parts == {
+        "checkable_mean": 0.5, "checkable_n": 2, "plain_mean": 0.75, "plain_n": 2, "tail_mean": 1.0, "tail_n": 1
+    }  # fmt: skip
+    with pytest.raises(ValueError):
+        round_terms.test_parts(["a"], [1.0, 0.0], set())
+    record = round_terms.term_record((), {}, 0.6, parts)
+    assert record["test_parts"] == parts and record["test_mean"] == 0.6
+
+
+# ---- the draw-time guard: a checkable IF question overlapping the pinned maths set is never drawn
+
+
+def test_the_maths_overlap_guard_excludes_checkable_twins_only():
+    maths = ["Tom has 3 apples and buys 4 more at the shop near the old mill by the river. How many apples has he now?"]
+    twin = pool.Candidate(id="t", prompt=maths[0] + "\n\nAnswer in 50 words.", answer="", checkable=True)
+    run = pool.Candidate(
+        id="r",
+        prompt="Earlier: Tom has 3 apples and buys 4 more at the shop near the old mill by the river. Say why.\n\nRule.",
+        answer="",
+        checkable=True,
+    )
+    other = pool.Candidate(id="o", prompt="What is the capital of France?\n\nRule.", answer="", checkable=True)
+    plain_twin = pool.Candidate(id="p", prompt=maths[0] + "\n\nRule.", answer="")
+    assert driver.maths_overlap_ids([twin, run, other, plain_twin], maths) == {"t", "r"}
+
+
+async def test_the_guard_alerts_and_leaves_the_twins_out(monkeypatch):
+    maths_source = driver.PoolSource(
+        build_id=None, candidates=[pool.Candidate(id="m", prompt="What is 17 times 23 exactly?", answer="391")],
+        known_ids={"m"}, source_ref="side-maths:v",
+    )  # fmt: skip
+    if_source = driver.PoolSource(
+        build_id=None,
+        candidates=[pool.Candidate(id="t", prompt="What is 17 times 23 exactly?\n\nRule.", answer="", checkable=True)],
+        known_ids={"t"},
+        source_ref="side-if:v",
+    )
+    alerts = []
+
+    class Run:
+        tournament_id = "tid"
+        config = None
+
+        async def source(self, stage):
+            assert stage == "maths"
+            return maths_source
+
+    async def alert(config, message):
+        alerts.append(message)
+
+    monkeypatch.setattr(driver.gates, "alert_operators", alert)
+    guarded = await driver._guard_maths_overlap(Run(), if_source)
+    assert guarded.pool_excluded == {"t"} and len(alerts) == 1 and "rebuild" in alerts[0].lower()
+
+
+# ---- the MCQ term
+
+
+def _mmlu_pool(n=900) -> list[BenchmarkItem]:
+    out = []
+    for i in range(n):
+        options = [f"choice {i}-{k}" for k in range(10 if i % 3 else 4)]
+        row = {"question_id": i, "question": f"Question {i} about a topic?", "options": options, "answer": "B",
+               "category": "physics"}  # fmt: skip
+        out.append(mmlu_pro.item_from_row(row))
+    return out
+
+
+def _gpqa_row(i):
+    return {"Record ID": f"rec{i:04d}", "Question": f"Graduate question {i} on a subject?", "Correct Answer": f"right {i}",
+            "Incorrect Answer 1": f"wrong {i} a", "Incorrect Answer 2": f"wrong {i} b", "Incorrect Answer 3": f"wrong {i} c",
+            "High-level domain": "Chemistry"}  # fmt: skip
+
+
+def _gpqa_pool(n=260) -> list[BenchmarkItem]:
+    return [gpqa.item_from_row(_gpqa_row(i)) for i in range(n)]
+
+
+LOADERS = {"mmlu_pro": _mmlu_pool, "gpqa": _gpqa_pool}
+
+
+def _extras(gate_set):
+    return {
+        json.loads(r[STANDARD_GRPO_EXTRA_COLUMN])["id"]: (
+            r[STANDARD_GRPO_PROMPT_COLUMN],
+            json.loads(r[STANDARD_GRPO_EXTRA_COLUMN]),
+        )
+        for r in gate_set.records
+    }
+
+
+def test_the_mcq_term_has_150_150_100_100_and_none_of_the_crown_items():
+    term = gates.build_mcq_term_set("if-seed", LOADERS)
+    assert len(term.question_ids) == bcst.MCQ_TERM_MMLU_PRO + bcst.MCQ_TERM_GPQA == 500
+    counts = {cell: sum(c == cell for c in term.cells.values()) for cell in gates.MCQ_CELLS}
+    assert counts == {"mmlu_pro:plain": 150, "mmlu_pro:ruled": 150, "gpqa:plain": 100, "gpqa:ruled": 100}
+    crown = gates.build_gate_set("mmlu_pro", gates.public_gate_seed(), LOADERS)
+    assert set(term.question_ids).isdisjoint(crown.question_ids) and term.excluded_set_hash == crown.set_hash
+    assert term.reward_function.reward_func == answer_rules_reward_function().reward_func
+    assert gates.tournament_own_set(gates.MCQ_TERM) and gates.GATE_BENCHMARK_INDEX[gates.MCQ_TERM] == 10
+
+
+def test_the_mcq_term_is_recomputable_and_the_records_hash_pins_rules_and_option_order():
+    one = gates.build_mcq_term_set("if-seed", LOADERS)
+    two = gates.build_mcq_term_set("if-seed", LOADERS)
+    assert one.question_ids == two.question_ids and one.records == two.records and one.records_hash == two.records_hash
+    assert one.seed == gates.term_draw_seed("if-seed")
+    other = gates.build_mcq_term_set("if-seed-2", LOADERS)
+    assert other.question_ids != one.question_ids and other.records_hash != one.records_hash
+
+
+def test_the_gpqa_gold_letter_follows_the_shuffle():
+    term = gates.build_mcq_term_set("if-seed", LOADERS)
+    seen = set()
+    for qid, (prompt, extra) in _extras(term).items():
+        if extra["source"] != "gpqa":
+            continue
+        record = qid.removeprefix("gpqa-rec")
+        line = next(line for line in prompt.splitlines() if line.startswith(f"{extra['answer']}. "))
+        assert line == f"{extra['answer']}. right {int(record)}"  # the gold letter is where the correct option is shown
+        seen.add(extra["answer"])
+        assert extra["n_options"] == 4
+    assert len(seen) == 4  # the correct option is not always first
+
+
+def test_plain_items_are_asked_and_graded_exactly_as_the_benchmark():
+    """WanderingWeights, 2027-01-02: the plain half is the benchmark untouched (standard prompt, standard grader)."""
+    term = gates.build_mcq_term_set("if-seed", LOADERS)
+    by_id = {item.id: item for item in _mmlu_pool()}
+    plain = [(qid, p, e) for qid, (p, e) in _extras(term).items() if term.cells[qid].endswith(":plain")]
+    assert len(plain) == 250
+    for qid, prompt, extra in plain:
+        assert "instruction_ids" not in extra and "answer_kind" not in extra and "stem" not in extra
+        if extra["source"] == "mmlu_pro":
+            assert prompt == by_id[qid].prompt  # byte-identical to the MMLU-Pro benchmark's prompt
+            assert prompt.endswith(mmlu_pro.PROMPT_SUFFIX)
+        else:
+            assert (
+                prompt.endswith(mmlu_pro.PROMPT_SUFFIX)
+                and "The following is a multiple choice question about Chemistry" in prompt
+            )
+        rng = random.Random(qid)
+        replies = ["</think>The answer is (B).", f"</think>The answer is ({extra['answer']}).", "The answer is (J)", BREAD,
+                   f"<think>x</think>Answer: {extra['answer']}", rng.choice(["", "(A)", "\\boxed{C}"])]  # fmt: skip
+        for reply in replies:
+            assert answer_rules_reward([reply], extra_data=[extra]) == mmlu_pro.mmlu_pro_reward([reply], extra_data=[extra])
+
+
+def test_the_bread_paragraph_scores_0_on_every_ruled_term_item_also_with_a_guessed_answer():
+    term = gates.build_mcq_term_set("if-seed", LOADERS)
+    ruled = [(qid, e) for qid, (_, e) in _extras(term).items() if term.cells[qid].endswith(":ruled")]
+    assert len(ruled) == 250
+    for qid, extra in ruled:
+        assert extra["answer_kind"] == "letter" and extra["answer_only"] == 0.5 and extra["instruction_ids"]
+        assert extra["stem"] and len(extra["options"]) == extra["n_options"]
+        wrong = next(letter for letter in "ABCD" if letter != extra["answer"])
+        for reply in (BREAD, BREAD + f" The answer is ({wrong}).", BREAD + f"\nANSWER: {wrong}"):
+            assert answer_rules_reward([reply], extra_data=[extra]) == [0.0], (qid, extra["instruction_ids"])
+
+
+def test_the_rules_of_a_ruled_item_do_not_read_its_gold():
+    term = gates.build_mcq_term_set("if-seed", LOADERS)
+    flipped = {
+        name: (lambda items=loader(): [
+            BenchmarkItem(i.id, i.prompt, {**i.data, "answer": "C"}) for i in items
+        ])
+        for name, loader in LOADERS.items()
+    }  # fmt: skip
+    again = gates.build_mcq_term_set("if-seed", flipped)
+    rules = {qid: (e.get("instruction_ids"), e.get("kwargs")) for qid, (_, e) in _extras(term).items()}
+    assert rules == {qid: (e.get("instruction_ids"), e.get("kwargs")) for qid, (_, e) in _extras(again).items()}
+
+
+def test_the_cells_recombine_to_the_mean_and_refuse_a_vector_that_does_not_line_up():
+    term = gates.build_mcq_term_set("if-seed", LOADERS)
+    vector = [float(i % 3 == 0) for i in range(len(term.question_ids))]
+    cells = gates.mcq_cells(term.question_ids, vector, term.cells, term.tail_ids)
+    total = sum(cells[name]["mean"] * cells[name]["n"] for name in gates.MCQ_CELLS)
+    assert total / 500 == pytest.approx(sum(vector) / 500)
+    assert cells["tail_n"] == len(term.tail_ids) and cells["plain_mean"] is not None
+    with pytest.raises(gates.GateSetError):
+        gates.mcq_cells(term.question_ids[:-1], vector[:-1], term.cells)
+
+
+def test_too_small_pools_raise():
+    with pytest.raises(gates.GateSetError, match="GPQA"):
+        gates.build_mcq_term_set("s", {"mmlu_pro": _mmlu_pool, "gpqa": lambda: _gpqa_pool(150)})
+    with pytest.raises(gates.GateSetError, match="outside the crown set"):
+        gates.build_mcq_term_set("s", {"mmlu_pro": lambda: _mmlu_pool(700), "gpqa": _gpqa_pool})
+
+
+# ---- GPQA: a pinned local file, fail closed
+
+
+def test_the_gpqa_loader_fails_closed_without_the_pinned_file(tmp_path, monkeypatch):
+    monkeypatch.delenv(bcst.GPQA_PATH_ENV, raising=False)
+    with pytest.raises(gpqa.GpqaUnavailableError, match=bcst.GPQA_PATH_ENV):
+        gpqa.load_items()
+    with pytest.raises(gpqa.GpqaUnavailableError, match="does not exist"):
+        gpqa.load_items(str(tmp_path / "missing.csv"))
+    path = tmp_path / "gpqa.csv"
+    import csv
+
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(_gpqa_row(0)))
+        writer.writeheader()
+        writer.writerows([_gpqa_row(i) for i in range(3)] + [{**_gpqa_row(9), "Incorrect Answer 2": "right 9"}])
+    with pytest.raises(gpqa.GpqaUnavailableError, match="not the pinned"):
+        gpqa.load_items(str(path))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setenv(bcst.GPQA_PATH_ENV, str(path))
+    items = gpqa.load_items(sha256=digest)
+    assert [i.id for i in items] == ["gpqa-rec0000", "gpqa-rec0001", "gpqa-rec0002"]  # two equal options: left out
+    assert items[0].data["answer"] == "A" and items[0].data["options"][0] == "right 0"
+
+
+# ---- the crown benchmarks: prompts, items and graders unchanged by this change
+
+# sha256 per crown benchmark of its grader's source and build_gate_set's records on the fixture pools, computed at the
+# commit before the answer-items change (44dde409). A change here changes a crown benchmark's prompts, items or grader.
+CROWN_FINGERPRINT_BEFORE = {
+    "ifeval": "3a9679a5b0cc1e9de2bba2e4d73d47c8db637a6f2033c11ca30e2ca3920e0fd3",
+    "lcb": "8e92c506b273ade2099593498d7a44fe0f7308674485723d6482fe7279973bd9",
+    "maths": "eb74f19c310f2b8940daa00dd6be7f2a51bbddf083695a037c70b67595c50ce0",
+    "beyond_aime": "ba79294d92dcf75405b9951c2b6c5910bc69eedbc0f0d044c6f77b498e342613",
+    "mmlu_pro": "d4efeafbbdf26febab045eddfdcf106b5954bff4257fcb16d58d58d76d405d6f",
+    "ifbench": "50e906c7833948b2e4848ae23ad959d0ea2556dae4911b302d7ea1f464b5949b",
+}
+MMLU_PRO_REWARD_BEFORE = "f9ae395de1d850d93e15a02c6ef448828b50c3cf7e95f345d873fb7adae0f05e"
+MMLU_PRO_SUFFIX_BEFORE = "9fa8f9fe38d5612f43418025f8efe3bc84daa1022b9914f789cb57cddfcd9822"
+
+
+def _crown_pools():
+    items = {
+        "ifeval": [BenchmarkItem(f"if{i}", f"Write {i}.", {"instruction_ids": ["punctuation:no_comma"], "kwargs": [{}]})
+                   for i in range(30)],
+        "lcb": [BenchmarkItem(f"lcb{i}", f"Print {i}.", {"tests": [{"input": "", "output": str(i)}]}) for i in range(30)],
+        "maths": [BenchmarkItem(f"aime{i}", f"What is {i}+0?", {"answer": str(i)}) for i in range(30)],
+        "beyond_aime": [BenchmarkItem(f"{i}", f"What is {i}+1?", {"answer": str(i + 1)}) for i in range(30)],
+        "mmlu_pro": _mmlu_pool(40),
+        "ifbench": [BenchmarkItem(f"ifb{i}", f"Spell {i}.", {"instruction_ids": ["format:no_whitespace"], "kwargs": [{}]})
+                    for i in range(30)],
+    }  # fmt: skip
+    return {name: (lambda v=v: list(v)) for name, v in items.items()}
+
+
+def crown_fingerprint() -> dict[str, str]:
+    """sha256 per crown benchmark of its grader source and its records on the fixture pools (10 items each)."""
+    out = {}
+    loaders = _crown_pools()
+    sizes = dict(gates.GATE_SIZES)
+    try:
+        for name in loaders:
+            gates.GATE_SIZES[name] = 10
+        for name in ("ifeval", "lcb", "maths", "beyond_aime", "mmlu_pro", "ifbench"):
+            gate_set = gates.build_gate_set(name, gates.public_gate_seed(), loaders)
+            blob = json.dumps([gate_set.reward_function.reward_func, gate_set.records], sort_keys=True)
+            out[name] = hashlib.sha256(blob.encode()).hexdigest()
+    finally:
+        gates.GATE_SIZES.clear()
+        gates.GATE_SIZES.update(sizes)
+    return out
+
+
+def test_the_crown_benchmarks_are_byte_identical_to_before():
+    assert crown_fingerprint() == CROWN_FINGERPRINT_BEFORE
+    assert hashlib.sha256(inspect.getsource(mmlu_pro.mmlu_pro_reward).encode()).hexdigest() == MMLU_PRO_REWARD_BEFORE
+    assert hashlib.sha256(mmlu_pro.PROMPT_SUFFIX.encode()).hexdigest() == MMLU_PRO_SUFFIX_BEFORE
+    assert gates.GATE_REWARDS["ifeval"]().reward_func == gates.if_constraints_reward_function().reward_func
+    assert stages.spec(stages.Stage.CODE).boss_benchmarks == ("ifeval", "maths", "beyond_aime", "lcb", "mmlu_pro", "ifbench")
+
+
+def test_the_recompute_tool_draws_the_mcq_term_from_the_published_if_seed():
+    from ops.tools.side_tournament import recompute_pool_draw
+
+    seeds = {"stages": [{"stage": "maths", "seed": "m"}, {"stage": "if", "seed": "if-seed"}]}
+    term = recompute_pool_draw.mcq_term_draw(seeds, build=lambda seed: gates.build_mcq_term_set(seed, LOADERS))
+    expected = gates.build_mcq_term_set("if-seed", LOADERS)
+    assert term["question_ids"] == expected.question_ids and term["records_hash"] == expected.records_hash
+    assert term["cells"] == expected.cells and term["set_hash"] == expected.set_hash
+    with pytest.raises(recompute_pool_draw.DrawMismatch):
+        recompute_pool_draw.mcq_term_draw({"stages": [{"stage": "maths", "seed": "m"}]})
+
+
+def test_gpqa_joins_the_scanned_benchmarks_and_the_hash_file_can_gain_a_benchmark():
+    from ops.tools.side_tournament import benchmark_hashes
+    from validator.side_tournament import contamination
+
+    assert "gpqa" in contamination.SCAN_BENCHMARKS
+    assert all("gpqa" in names for names in contamination.POOL_BENCHMARKS.values())
+    text = "an entirely unusual sentence about quantum chromodynamics and the gluon field strength tensor in detail today"
+    base = contamination.build_index({"mmlu_pro": [BenchmarkItem("1", "Which planet is the largest in our solar system?")]})
+    merged = benchmark_hashes.add_benchmarks(base, {"gpqa": [BenchmarkItem("g", text)]})
+    assert merged.names == ("mmlu_pro", "gpqa") and merged.items == {"mmlu_pro": 1, "gpqa": 1}
+    assert list(merged.hashes) == sorted(merged.hashes) and "gpqa" in set(merged.match(text).values())

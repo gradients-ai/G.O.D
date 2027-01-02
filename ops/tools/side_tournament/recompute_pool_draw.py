@@ -7,7 +7,7 @@ questions.jsonl), exclude
 the ids the draw left out (the code audit's exclusions and the benchmark overlaps, driver.pool_source_of_rows).
 
     python -m ops.tools.side_tournament.recompute_pool_draw seeds.json [--api-url URL | --base-url URL] [--pool pool.json]
-        [--mmlu-pro-term]
+        [--mcq-term] [--mmlu-pro-term]
 
 seeds.json is the endpoint's response. Each stage's file set (stages.stage_dataset: its manifest, questions file and, for
 code, its pool audit) is downloaded into a temporary directory from the public subnet API (--api-url, default
@@ -16,9 +16,10 @@ PUBLIC_API_URL: GET /cascade/stage-files?tournament_id=&stage=&file=, served onc
 every file the sha256 its manifest gives. No key or credential is needed. Checks, per stage: the source_ref, the sha256
 of the candidate ids and of the excluded ids match the published ones, and the split sizes match; prints the sha256 of
 each split's sorted ids. With --pool (a JSON list of {"stage", "split", "question_id"} rows, e.g. an export of side_pool)
-the recomputed splits are also compared with it. With --mmlu-pro-term it also draws round 1's MMLU-Pro term items from
-the IF seed (mmlu_pro_term_draw; needs the validator's dependencies and the hub) and prints their ids and hashes. Exit 1
-on any mismatch. Writes nothing but its temporary files.
+the recomputed splits are also compared with it. With --mcq-term it also draws round 1's MCQ term from the IF seed
+(mcq_term_draw; needs the validator's dependencies, MMLU-Pro from the hub and the pinned GPQA file, env SIDE_GPQA_PATH)
+and prints its ids, set hash and records hash (the rules and GPQA's option order); --mmlu-pro-term draws the MMLU-Pro-only
+term (mmlu_pro_term_draw). Exit 1 on any mismatch. Writes nothing but its temporary files.
 """
 
 import argparse
@@ -203,6 +204,28 @@ def mmlu_pro_term_draw(seeds: dict, build=None) -> dict:
     }
 
 
+def mcq_term_draw(seeds: dict, build=None) -> dict:
+    """Round 1's MCQ term, drawn again from the published IF pool seed (gates.build_mcq_term_set): the draw seed, the ids
+    in question order with their cells, the set hash, the records hash and the crown set's hash it leaves out. build
+    (tests): replaces gates.build_mcq_term_set."""
+    if build is None:
+        from validator.side_tournament import gates
+
+        build = gates.build_mcq_term_set
+    entry = next((e for e in seeds["stages"] if stages.as_stage(e["stage"]).value == "if"), None)
+    if entry is None:
+        raise DrawMismatch("the seeds have no IF stage: the MCQ term is drawn from its seed")
+    drawn = build(entry["seed"])
+    return {
+        "seed": drawn.seed,
+        "question_ids": list(drawn.question_ids),
+        "cells": dict(drawn.cells or {}),
+        "set_hash": drawn.set_hash,
+        "records_hash": drawn.records_hash,
+        "excluded_set_hash": drawn.excluded_set_hash,
+    }
+
+
 def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> int:
     failed = False
     for entry in seeds["stages"]:
@@ -219,7 +242,14 @@ def run(seeds: dict, urls: FileUrls, rows: list[dict] | None, scratch: str) -> i
     return 1 if failed else 0
 
 
-def _main(seeds_path: str, api_url: str, base_url: str | None, pool_path: str | None, mmlu_pro_term: bool = False) -> int:
+def _main(
+    seeds_path: str,
+    api_url: str,
+    base_url: str | None,
+    pool_path: str | None,
+    mmlu_pro_term: bool = False,
+    mcq_term: bool = False,
+) -> int:
     with open(seeds_path) as f:
         seeds = json.load(f)
     rows = None
@@ -235,6 +265,13 @@ def _main(seeds_path: str, api_url: str, base_url: str | None, pool_path: str | 
             f"mmlu_pro_term: {len(term['question_ids'])} items, seed {term['seed']}, set_hash {term['set_hash']}, "
             f"crown set left out {term['excluded_set_hash']}\n  ids: {' '.join(term['question_ids'])}"
         )
+    if mcq_term:
+        term = mcq_term_draw(seeds)
+        print(
+            f"mcq_term: {len(term['question_ids'])} items, seed {term['seed']}, set_hash {term['set_hash']}, "
+            f"records_hash {term['records_hash']}, crown set left out {term['excluded_set_hash']}\n  "
+            + " ".join(f"{qid}:{term['cells'][qid]}" for qid in term["question_ids"])
+        )
     return status
 
 
@@ -247,8 +284,11 @@ def main() -> None:
     parser.add_argument(
         "--mmlu-pro-term", action="store_true", help="also draw round 1's MMLU-Pro term items (loads MMLU-Pro from the hub)"
     )
+    parser.add_argument(
+        "--mcq-term", action="store_true", help="also draw round 1's MCQ term (MMLU-Pro from the hub, GPQA from SIDE_GPQA_PATH)"
+    )
     args = parser.parse_args()
-    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool, args.mmlu_pro_term))
+    sys.exit(_main(args.seeds, args.api_url, args.base_url, args.pool, args.mmlu_pro_term, args.mcq_term))
 
 
 if __name__ == "__main__":

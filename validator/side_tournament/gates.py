@@ -1,7 +1,7 @@
 """The side tournament's benchmark gates on the GRPO eval path (build plan C7).
 
 Score terms (WanderingWeights, 2027-01-02; score_terms.py, round_terms.py): a round's score is its stage's test score plus
-fixed weights times held-out accuracies, and the benchmarks here supply those accuracies: R1 mmlu_pro_term; R2 heldout:if; the
+fixed weights times held-out accuracies, and the benchmarks here supply those accuracies: R1 mcq_term; R2 heldout:if; the
 final heldout:if and heldout:maths (the maths pool's gate_final split, graded by the maths stage's reward function). Each
 model's accuracy on a term is run_round_gates with no reference (start_repo None: the challenger only, its mean is the
 row's challenger_mean). No stage keeps a pass/fail regression check.
@@ -30,12 +30,19 @@ a top-up. Its records are cut from the stage's pinned question set exactly as th
 and evaluated through the stage's round task (its prompt, extra and system prompt columns). A round can only read an
 earlier stage.
 
-Round 1's MMLU-Pro term (MMLU_PRO_TERM, build_mmlu_pro_term_set): MMLU_PRO_QUESTIONS items of MMLU-Pro's pinned test split,
-drawn each tournament, none of them in the crown's fixed mmlu_pro set. The draw seed is term_draw_seed of the IF stage's
-pool seed (made after the last reveal, secret until the tournament is completed, then published with the pool seeds), so
-nobody knows the items before the round and anyone can recompute them afterwards. Its row records the seed, the set hash
-(the drawn ids' shard plan, whose ids are stored in side_eval_sets) and the crown set's hash it excludes. Like a held-out
-set it is the tournament's own (tournament_own_set): no vector is reused from another tournament.
+Round 1's MCQ term (MCQ_TERM, build_mcq_term_set, decided 2027-01-02): MCQ_TERM_MMLU_PRO items of MMLU-Pro's pinned test
+split (none of them in the crown's fixed mmlu_pro set) and MCQ_TERM_GPQA items of GPQA extended (gpqa.load_items, the
+pinned local file), drawn each tournament; half of each source is ruled (1 or 2 format rules from answer_item_rules,
+graded by answer_rules_reward: letter right and every rule held 1, letter right only TERM_ANSWER_ONLY, else 0), half
+plain (the MMLU-Pro prompt, letter right 1). GPQA's options are shuffled per item and week. The draw seed is
+term_draw_seed of the IF stage's pool seed (made after the last reveal, secret until the tournament is completed, then
+published with the pool seeds), so nobody knows the items, which are ruled, their rules or the option order before the
+round, and anyone can recompute them afterwards. Its row records the seed, the set hash (the drawn ids' shard plan, whose
+ids are stored in side_eval_sets), the crown set's hash it excludes, records_hash (the items, rules and option order) and
+cells (mean and n of each source x plain/ruled cell). Like a held-out set it is the tournament's own (tournament_own_set):
+no vector is reused from another tournament. A GPQA file that cannot be loaded holds the term (retried, then parked),
+never a 0. The MMLU-Pro-only term (MMLU_PRO_TERM, build_mmlu_pro_term_set: MMLU_PRO_QUESTIONS items) is kept so it can
+be swapped back into score_terms.R1_TERMS.
 
 TB2 (build plan C8) has no GRPO eval path: it runs on a rented GPU box through tb2_runner (TB2_RUNNER when set, else the
 validator's Lium TB2 runner, lium.LiumTB2Runner: one Lium rental per model; without either TB2 has no result). Its set is a
@@ -121,6 +128,7 @@ import validator.tournament.constants as t_cst
 from core.logging import get_logger
 from core.models.reward_models import RewardFunction
 from ops.tools.benchmarks import constants as bcst
+from ops.tools.benchmarks import gpqa
 from ops.tools.benchmarks import ifbench
 from ops.tools.benchmarks import ifeval
 from ops.tools.benchmarks import lcb
@@ -130,16 +138,19 @@ from ops.tools.benchmarks import tb2_box
 from ops.tools.benchmarks.common import BenchmarkItem
 from ops.tools.benchmarks.common import benchmark_seed
 from ops.tools.benchmarks.common import select_items
+from ops.tools.side_tournament import answer_item_rules
 from validator.evaluation.errors import RepoEvaluationFailed
 from validator.side_tournament import benchmark_jobs
 from validator.side_tournament import evals
 from validator.side_tournament import sharded_eval
 from validator.side_tournament import stages
 from validator.side_tournament.advance import accuracy_gap_lower_bound
+from validator.side_tournament.score_terms import MCQ_TERM
 from validator.side_tournament.score_terms import MMLU_PRO_TERM
 from validator.tasks.datasets.constants import STANDARD_GRPO_EXTRA_COLUMN
 from validator.tasks.datasets.constants import STANDARD_GRPO_PROMPT_COLUMN
 from validator.tasks.models import GrpoRawTask
+from validator.tasks.rewards.answer_rules import answer_rules_reward_function
 from validator.tasks.rewards.code_tests import code_tests_reward_function
 from validator.tasks.rewards.if_checks import if_constraints_reward_function
 from validator.tasks.rewards.ifbench_checks import ifbench_reward_function
@@ -167,6 +178,7 @@ GATE_BENCHMARK_INDEX = {
     "beyond_aime": 7,
     "ifbench": 8,
     MMLU_PRO_TERM: 9,
+    MCQ_TERM: 10,
     **{f"{HELDOUT_PREFIX}{stage}": index for stage, index in stages.HELDOUT_GATE_INDEX.items()},
 }
 GATE_LABEL_PREFIX = "gate:"
@@ -197,6 +209,7 @@ GATE_LOADERS: dict[str, ItemLoader] = {
     "beyond_aime": maths.load_beyond_aime_items,
     "mmlu_pro": mmlu_pro.load_items,
     "ifbench": ifbench.load_items,
+    "gpqa": gpqa.load_items,  # the MCQ term's GPQA source only (no gate of its own)
 }
 GATE_SIZES = {
     "ifeval": bcst.IFEVAL_PROMPTS,
@@ -214,8 +227,9 @@ GATE_REWARDS: dict[str, Callable[[], RewardFunction]] = {
     "mmlu_pro": mmlu_pro.mmlu_pro_reward_function,
     "ifbench": ifbench_reward_function,
     MMLU_PRO_TERM: mmlu_pro.mmlu_pro_reward_function,
+    MCQ_TERM: answer_rules_reward_function,
 }
-# The stage whose pool seed seeds the MMLU-Pro term's draw (round 1's stage: drawn before round 1 starts).
+# The stage whose pool seed seeds the MCQ (and MMLU-Pro) term's draw (round 1's stage: drawn before round 1 starts).
 TERM_DRAW_STAGE = "if"
 
 
@@ -282,7 +296,10 @@ class GateSet:
     reward_function: RewardFunction
     task: GrpoRawTask | None = None  # a held-out set's eval task (the stage's round task); None: _gate_task
     split: str | None = None  # a held-out set's pool split
-    excluded_set_hash: str | None = None  # MMLU_PRO_TERM: the hash of the crown's mmlu_pro set it draws none of
+    excluded_set_hash: str | None = None  # MMLU_PRO_TERM, MCQ_TERM: the hash of the crown's mmlu_pro set it draws none of
+    records_hash: str | None = None  # MCQ_TERM: mcq_records_hash of its records (items, rules, option order)
+    cells: dict[str, str] | None = None  # MCQ_TERM: question id -> its cell ("<source>:plain" / "<source>:ruled")
+    tail_ids: frozenset[str] = frozenset()  # MCQ_TERM: the ruled items whose primary rule is from the tail
 
     @property
     def plan(self) -> list[list[str]]:
@@ -332,36 +349,144 @@ def build_mmlu_pro_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | No
     the MMLU-Pro pool without the crown's fixed mmlu_pro set (build_gate_set at public_gate_seed), so the two never share
     an item. Raises GateSetError when the pool repeats ids or is too small for a full draw."""
     loaders = GATE_LOADERS if loaders is None else loaders
-    pool = loaders["mmlu_pro"]()
-    ids = [item.id for item in pool]
-    if len(set(ids)) != len(ids):
-        raise GateSetError(f"{MMLU_PRO_TERM}: the MMLU-Pro item pool repeats ids")
     size = GATE_SIZES["mmlu_pro"]
-    crown = select_items(pool, size, benchmark_seed(public_gate_seed(), "mmlu_pro"))
-    taken = {item.id for item in crown}
-    rest = [item for item in pool if item.id not in taken]
-    if len(rest) < size:
-        raise GateSetError(f"{MMLU_PRO_TERM}: {len(rest)} MMLU-Pro items outside the crown set, fewer than {size}")
+    rest, crown_hash = _mmlu_pro_outside_crown(loaders["mmlu_pro"](), MMLU_PRO_TERM, size)
     draw_seed = term_draw_seed(stage_seed)
     items = select_items(rest, size, draw_seed)
     question_ids = [item.id for item in items]
-    crown_hash = evals.question_set_sha256(evals.split_into_shards([item.id for item in crown]))
     return GateSet(
         MMLU_PRO_TERM, draw_seed, question_ids, _records(MMLU_PRO_TERM, items), GATE_REWARDS[MMLU_PRO_TERM](),
         excluded_set_hash=crown_hash,
     )  # fmt: skip
 
 
+MCQ_SOURCES = ("mmlu_pro", "gpqa")
+MCQ_CELLS = tuple(f"{source}:{kind}" for source in MCQ_SOURCES for kind in ("plain", "ruled"))
+
+
+def _mmlu_pro_outside_crown(pool: list[BenchmarkItem], what: str, size: int) -> tuple[list[BenchmarkItem], str]:
+    """(the MMLU-Pro pool without the crown's fixed mmlu_pro set, that set's hash); GateSetError when the pool repeats
+    ids or fewer than size items are left."""
+    ids = [item.id for item in pool]
+    if len(set(ids)) != len(ids):
+        raise GateSetError(f"{what}: the MMLU-Pro item pool repeats ids")
+    crown = select_items(pool, GATE_SIZES["mmlu_pro"], benchmark_seed(public_gate_seed(), "mmlu_pro"))
+    taken = {item.id for item in crown}
+    rest = [item for item in pool if item.id not in taken]
+    if len(rest) < size:
+        raise GateSetError(f"{what}: {len(rest)} MMLU-Pro items outside the crown set, fewer than {size}")
+    return rest, evals.question_set_sha256(evals.split_into_shards([item.id for item in crown]))
+
+
+def mcq_records_hash(entries: list[dict]) -> str:
+    """sha256 of the canonical JSON of the MCQ term's records (per item, in question order: id, source, rule ids,
+    kwargs, option order): the set hash pins the ids only, this pins the rules and the option order too."""
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _mcq_item(item: BenchmarkItem, source: str, ruled: bool, base: int) -> tuple[dict, dict, bool]:
+    """(record, records_hash entry, tail) of one MCQ term item. GPQA's options in a seeded order of (base, item id) (the
+    gold letter follows the correct option); MMLU-Pro keeps its order. A plain item is asked exactly as the benchmark asks
+    (mmlu_pro.format_prompt, graded as mmlu_pro_reward grades it). A ruled item's rules are drawn from its question and
+    options (never its gold) with the rng (base, "rules", item id); its prompt is the same question and options block
+    followed by the rule sentences (which say how to state the answer) in place of the benchmark's closing sentence."""
+    data = item.data
+    options = [str(o) for o in data["options"]]
+    order = list(range(len(options)))
+    if source == "gpqa":
+        random.Random(f"{base}:options:{item.id}").shuffle(order)
+    shown = [options[i] for i in order]
+    gold = mmlu_pro.LETTERS[order.index(mmlu_pro.LETTERS.index(data["answer"]))]
+    prompt = mmlu_pro.format_prompt(data["question"], shown, data.get("category"))
+    extra = {"task_id": item.id, "id": item.id, "benchmark": MCQ_TERM, "source": source, "answer": gold,
+             "n_options": len(shown)}  # fmt: skip
+    ids: list[str] = []
+    kwargs_list: list[dict] = []
+    tail = False
+    if ruled:
+        stem = str(data["question"]).strip()
+        draw = answer_item_rules.draw_rules(stem, shown, random.Random(f"{base}:rules:{item.id}"), answer_item_rules.LETTER)
+        ids, kwargs_list, tail = list(draw.ids), [dict(k) for k in draw.kwargs], draw.tail
+        block = prompt[: -len(mmlu_pro.PROMPT_SUFFIX)]
+        prompt = block + "\n\n" + " ".join(draw.sentences)
+        extra.update(answer_item_rules.row_extra(answer_item_rules.LETTER, stem, shown, draw, answer_item_rules.TERM_ANSWER_ONLY))
+    record = {
+        STANDARD_GRPO_PROMPT_COLUMN: prompt,
+        STANDARD_GRPO_EXTRA_COLUMN: json.dumps(extra, ensure_ascii=False),
+    }
+    entry = {"id": item.id, "source": source, "instruction_ids": ids, "kwargs": kwargs_list, "option_order": order}
+    return record, entry, tail
+
+
+def build_mcq_term_set(stage_seed: str, loaders: dict[str, ItemLoader] | None = None) -> GateSet:
+    """Round 1's MCQ term set from base = term_draw_seed(stage_seed), each step with its own benchmark_seed(base, name):
+    MCQ_TERM_MMLU_PRO MMLU-Pro items outside the crown's mmlu_pro set and MCQ_TERM_GPQA GPQA items (select_items), half of
+    each source ruled (a seeded sample), the rules and GPQA's option order seeded per item (_mcq_item); the items in a
+    seeded order. Raises GateSetError when a pool repeats ids or is too small; a GPQA file that cannot be loaded raises
+    gpqa.GpqaUnavailableError (the term is held, never 0)."""
+    loaders = GATE_LOADERS if loaders is None else loaders
+    sizes = {"mmlu_pro": bcst.MCQ_TERM_MMLU_PRO, "gpqa": bcst.MCQ_TERM_GPQA}
+    rest, crown_hash = _mmlu_pro_outside_crown(loaders["mmlu_pro"](), MCQ_TERM, sizes["mmlu_pro"])
+    gpqa_pool = loaders["gpqa"]()
+    if len({item.id for item in gpqa_pool}) != len(gpqa_pool):
+        raise GateSetError(f"{MCQ_TERM}: the GPQA item pool repeats ids")
+    if len(gpqa_pool) < sizes["gpqa"]:
+        raise GateSetError(f"{MCQ_TERM}: {len(gpqa_pool)} GPQA items, fewer than {sizes['gpqa']}")
+    pools = {"mmlu_pro": rest, "gpqa": gpqa_pool}
+    base = term_draw_seed(stage_seed)
+    chosen: list[tuple[BenchmarkItem, str, bool]] = []
+    for source in MCQ_SOURCES:
+        drawn = select_items(pools[source], sizes[source], benchmark_seed(base, source))
+        ruled = {item.id for item in select_items(drawn, sizes[source] // 2, benchmark_seed(base, f"ruled:{source}"))}
+        chosen += [(item, source, item.id in ruled) for item in drawn]
+    random.Random(f"{base}:order").shuffle(chosen)
+    records, entries, cells, tails = [], [], {}, set()
+    for item, source, ruled in chosen:
+        record, entry, tail = _mcq_item(item, source, ruled, base)
+        records.append(record)
+        entries.append(entry)
+        cells[item.id] = f"{source}:{'ruled' if ruled else 'plain'}"
+        if tail:
+            tails.add(item.id)
+    question_ids = [item.id for item, _, _ in chosen]
+    if len(set(question_ids)) != len(question_ids):
+        raise GateSetError(f"{MCQ_TERM}: an MMLU-Pro and a GPQA item share an id")
+    return GateSet(
+        MCQ_TERM, base, question_ids, records, GATE_REWARDS[MCQ_TERM](), excluded_set_hash=crown_hash,
+        records_hash=mcq_records_hash(entries), cells=cells, tail_ids=frozenset(tails),
+    )  # fmt: skip
+
+
+def mcq_cells(
+    question_ids: list[str], vector: list[float], cells: dict[str, str], tail_ids: frozenset[str] = frozenset()
+) -> dict:
+    """The MCQ term's parts from a vector in question_ids' order: {cell: {"mean", "n"}} for MCQ_CELLS plus plain_mean,
+    ruled_mean and tail_mean / tail_n (the ruled items with a tail primary rule: the out-of-distribution number, read on
+    its own). GateSetError when the vector, the ids and the cells do not line up."""
+    if len(question_ids) != len(vector) or set(question_ids) != set(cells):
+        raise GateSetError(f"{MCQ_TERM}: the stored vector ({len(vector)}) does not line up with the set's cells")
+    out: dict = {}
+    for name in MCQ_CELLS:
+        values = [value for qid, value in zip(question_ids, vector) if cells[qid] == name]
+        out[name] = {"mean": sum(values) / len(values) if values else None, "n": len(values)}
+    for kind in ("plain", "ruled"):
+        values = [value for qid, value in zip(question_ids, vector) if cells[qid].endswith(":" + kind)]
+        out[f"{kind}_mean"] = sum(values) / len(values) if values else None
+    values = [value for qid, value in zip(question_ids, vector) if qid in tail_ids]
+    out["tail_mean"], out["tail_n"] = (sum(values) / len(values) if values else None), len(values)
+    return out
+
+
 def tournament_own_set(benchmark: str) -> bool:
-    """The benchmark's set is the tournament's own (a held-out split, the MMLU-Pro term's draw): its sampling seed key names
-    the tournament and no vector on it is looked up in another tournament."""
-    return benchmark == MMLU_PRO_TERM or heldout_stage(benchmark) is not None
+    """The benchmark's set is the tournament's own (a held-out split, the MCQ or MMLU-Pro term's draw): its sampling seed
+    key names the tournament and no vector on it is looked up in another tournament."""
+    return benchmark in (MMLU_PRO_TERM, MCQ_TERM) or heldout_stage(benchmark) is not None
 
 
 async def _term_stage_seed(tournament_id: str, db) -> str:
     seeds = {row.get("seed") for row in await side_sql.get_side_pool(tournament_id, db, stage=TERM_DRAW_STAGE)}
     if len(seeds) != 1 or None in seeds:
-        raise GateSetError(f"{MMLU_PRO_TERM}: the {TERM_DRAW_STAGE} pool of {tournament_id} has no single seed yet")
+        raise GateSetError(f"the score term: the {TERM_DRAW_STAGE} pool of {tournament_id} has no single seed yet")
     return str(next(iter(seeds)))
 
 
@@ -438,11 +563,12 @@ def _gate_set(benchmark: str, seed: int) -> GateSet:
 async def _round_gate_set(tournament_id: str, round_number: int, benchmark: str, seed: int, config) -> GateSet:
     """The round's set of a benchmark: a held-out set (build_heldout_gate_set) or the public draw (_gate_set), kept in
     memory for the next calls. A first load runs in a thread: a loader reads the whole pool (LCB parses GBs of JSON)."""
-    if benchmark == MMLU_PRO_TERM:
+    if benchmark in (MMLU_PRO_TERM, MCQ_TERM):
         key = (tournament_id, benchmark)
         if key not in _SET_CACHE:
             stage_seed = await _term_stage_seed(tournament_id, config.psql_db)
-            _cache(key, await asyncio.to_thread(build_mmlu_pro_term_set, stage_seed))
+            build = build_mcq_term_set if benchmark == MCQ_TERM else build_mmlu_pro_term_set
+            _cache(key, await asyncio.to_thread(build, stage_seed))
         return _SET_CACHE[key]
     if heldout_stage(benchmark) is None:
         return _SET_CACHE.get((benchmark, seed)) or await asyncio.to_thread(_gate_set, benchmark, seed)
@@ -1144,6 +1270,12 @@ async def _grpo_step(
             row["split"] = gate_set.split
         if gate_set.excluded_set_hash is not None:
             row["excluded_set_hash"] = gate_set.excluded_set_hash
+        if gate_set.records_hash is not None:
+            row["records_hash"] = gate_set.records_hash
+        if gate_set.cells is not None:  # the vector is in the stored plan's question order (evals.combine_stored_evals)
+            row["cells"] = mcq_cells(
+                [qid for shard in plan for qid in shard], list(challenger), gate_set.cells, gate_set.tail_ids
+            )
         return "row", (row, None)
     (challenger, c_prints, c_key, _), (boss, b_prints, b_key, b_tournament) = found["challenger"], found["boss"]
     if c_prints != b_prints:

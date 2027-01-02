@@ -17,7 +17,13 @@ stage's draw is stratified by test strength (the set's test_strength tag, candid
 STRONG_MIN_SHARE of its questions with strong tests, more when the eligible questions hold a larger share (the same share
 in every split), and all splits together take at most STRONG_MAX_DRAWN_SHARE of the eligible strong questions, so the
 rest stay in the training set; StratifiedDrawError when both cannot hold. A code set with no strength tags at all (built
-before them) is drawn plainly. Other stages keep the plain draw.
+before them) is drawn plainly.
+
+The IF stage's draw gives round 1's test split and the spare split (the top-ups) an exact checkable quota (decision
+2027-01-02): CHECKABLE_SHARE of each (rounded down) from the questions tagged checkable (build_checkable_if.py writes
+extra.checkable, candidate_tags), the rest from the plain ones, each split in a seeded order; the held-out splits
+(gate_r2, gate_final) keep the plain draw from the questions left over. CheckableDrawError when either kind is short. An
+IF set with no checkable tag at all (built before them) is drawn plainly. The maths stage keeps the plain draw.
 """
 
 import hashlib
@@ -44,6 +50,11 @@ STRONG = "strong"  # build_code_dataset.test_strength
 STRONG_MIN_SHARE = 1 / 3
 STRONG_MAX_DRAWN_SHARE = 1 / 2
 STRATIFIED_STAGES = frozenset({stages.Stage.CODE})
+# The IF stage: round 1's test split and the top-ups half checkable, half plain (decision 2027-01-02; the held-out splits
+# keep the plain draw).
+CHECKABLE_STAGES = frozenset({stages.Stage.IF})
+CHECKABLE_SPLITS = ("r1", SPARE_SPLIT)
+CHECKABLE_SHARE = 0.5
 
 
 class InsufficientCandidatesError(ValueError):
@@ -52,6 +63,10 @@ class InsufficientCandidatesError(ValueError):
 
 class StratifiedDrawError(InsufficientCandidatesError):
     """The stratified draw cannot give every split its strong-test share within the cap on strong questions drawn."""
+
+
+class CheckableDrawError(InsufficientCandidatesError):
+    """The IF draw has too few checkable (or plain) questions for the checkable quota of its splits."""
 
 
 @dataclass(frozen=True)
@@ -65,15 +80,19 @@ class Candidate:
     extra: dict | None = field(default=None, compare=False, hash=False)
     test_strength: str | None = field(default=None, compare=False, hash=False)  # code: "strong" / "weak"; None untagged
     tier: str | None = field(default=None, compare=False, hash=False)  # code: "main" / "train_only" (never drawn)
+    checkable: bool | None = field(default=None, compare=False, hash=False)  # IF: True on a checkable question
+    tail: bool | None = field(default=None, compare=False, hash=False)  # IF: True on a checkable question with a tail rule
 
     def grading_extra(self) -> dict:
         """The extra the stage's grader (grade.py) and scan (scan.pool_texts) read for this question."""
         return self.extra if self.extra is not None else {"answer": self.answer}
 
 
-def candidate_tags(extra: object) -> dict[str, str | None]:
+def candidate_tags(extra: object) -> dict[str, str | bool | None]:
     """The Candidate fields a question set row's extra (a dict or its JSON text) carries: test_strength and tier, as
-    build_code_dataset.question_row writes them; None for a row without them (IF, maths, older code sets)."""
+    build_code_dataset.question_row writes them, and checkable (True only when the extra's checkable is true, as
+    build_checkable_if.py writes it) and tail (True when its primary rule is from the tail, the round record's
+    tail_mean); None for a row without them (maths, older code and IF sets)."""
     if isinstance(extra, str):
         try:
             extra = json.loads(extra)
@@ -84,6 +103,8 @@ def candidate_tags(extra: object) -> dict[str, str | None]:
     return {
         "test_strength": strength if isinstance(strength, str) else None,
         "tier": tier if isinstance(tier, str) else None,
+        "checkable": True if extra.get("checkable") is True else None,
+        "tail": True if extra.get("checkable") is True and extra.get("tail") is True else None,
     }
 
 
@@ -122,6 +143,7 @@ def draw_pool(
     sizes: dict[str, int] | None = None,
     exclude: Collection[str] = (),
     stratify: bool = False,
+    checkable_quota: bool = False,
 ) -> dict[str, list[str]]:
     """Draw ids and split them; splits are disjoint and come in the order of sizes.
 
@@ -130,6 +152,7 @@ def draw_pool(
     exclude: ids never drawn (they stay candidates for training: the caller's train ids are not changed); train_only
     candidates are never drawn either.
     stratify: each split takes its strong_quotas of strong-test candidates (when any candidate is tagged).
+    checkable_quota: each split of CHECKABLE_SPLITS takes checkable_quotas of checkable candidates (when any is tagged).
     """
     if sizes is None:
         pool_size = POOL_SIZE if pool_size is None else pool_size
@@ -148,6 +171,9 @@ def draw_pool(
     if stratify and any(c.test_strength is not None for c in candidates):
         strong = {c.id for c in candidates if c.test_strength == STRONG} & set(ids)
         return _stratified(rng, ids, strong, sizes)
+    if checkable_quota and any(c.checkable for c in candidates):
+        checkable = {c.id for c in candidates if c.checkable} & set(ids)
+        return _checkable_draw(rng, ids, checkable, sizes)
     drawn = rng.sample(ids, total)
     splits: dict[str, list[str]] = {}
     start = 0
@@ -167,18 +193,71 @@ def min_strong_needed(sizes: dict[str, int]) -> int:
     return n
 
 
+def checkable_quotas(sizes: dict[str, int]) -> dict[str, int]:
+    """Checkable questions per split of an IF draw: CHECKABLE_SHARE of each of CHECKABLE_SPLITS (rounded down), 0 for the
+    others (the held-out splits draw from every question left over)."""
+    return {name: math.floor(size * CHECKABLE_SHARE + 1e-9) if name in CHECKABLE_SPLITS else 0 for name, size in sizes.items()}
+
+
+def _checkable_counts(sizes: dict[str, int], n_checkable: int, n_eligible: int) -> tuple[int, int]:
+    """(checkable, plain) the quota splits need; CheckableDrawError when the set has fewer of either, or too few
+    questions left for the other splits."""
+    quotas = checkable_quotas(sizes)
+    need_c = sum(quotas.values())
+    need_p = sum(sizes[name] - quotas[name] for name in sizes if name in CHECKABLE_SPLITS)
+    n_plain = n_eligible - n_checkable
+    if n_checkable < need_c or n_plain < need_p:
+        raise CheckableDrawError(
+            f"the splits {sizes} need {need_c} checkable and {need_p} plain questions for "
+            f"{', '.join(CHECKABLE_SPLITS)} ({CHECKABLE_SHARE:.0%} checkable), the set has {n_checkable} checkable and "
+            f"{n_plain} plain drawable ones"
+        )
+    if n_eligible < sum(sizes.values()):
+        raise InsufficientCandidatesError(f"Need {sum(sizes.values())} distinct candidate questions, got {n_eligible}")
+    return need_c, need_p
+
+
+def _checkable_draw(rng: random.Random, ids: list[str], checkable: set[str], sizes: dict[str, int]) -> dict[str, list[str]]:
+    """The IF draw with checkable_quotas: the quota splits' checkable and plain questions, then the other splits from the
+    questions left over, each split in a seeded order."""
+    need_c, need_p = _checkable_counts(sizes, len(checkable), len(ids))
+    quotas = checkable_quotas(sizes)
+    c_drawn = rng.sample([i for i in ids if i in checkable], need_c)
+    p_drawn = rng.sample([i for i in ids if i not in checkable], need_p)
+    taken = set(c_drawn) | set(p_drawn)
+    rest = [i for i in ids if i not in taken]
+    others = rng.sample(rest, sum(size for name, size in sizes.items() if name not in CHECKABLE_SPLITS))
+    splits: dict[str, list[str]] = {}
+    c = p = o = 0
+    for name, size in sizes.items():
+        if name in CHECKABLE_SPLITS:
+            part = c_drawn[c : c + quotas[name]] + p_drawn[p : p + size - quotas[name]]
+            c, p = c + quotas[name], p + size - quotas[name]
+            rng.shuffle(part)
+        else:
+            part = others[o : o + size]
+            o += size
+        splits[name] = part
+    return splits
+
+
 def stage_draw_check(candidates: list[Candidate], stage: stages.Stage | str, exclude: Collection[str] = ()) -> dict[str, object]:
     """Whether draw_stage_pool can draw these candidates, without drawing (a pin-time check of a question set: the audit
-    runs it): {"ok", "error", "sizes", "stratified", "drawable", "strong", "weak", "strong_needed"} (strong, weak and
-    strong_needed None for a plain draw). error is the InsufficientCandidatesError or StratifiedDrawError text, with the
-    numbers, that draw_stage_pool raises for every seed; None when it draws."""
+    runs it): {"ok", "error", "sizes", "stratified", "drawable", "strong", "weak", "strong_needed", "checkable_quota",
+    "checkable", "checkable_needed"} (strong, weak and strong_needed None unless stratified; checkable and
+    checkable_needed None without the checkable quota). error is the InsufficientCandidatesError, StratifiedDrawError or
+    CheckableDrawError text, with the numbers, that draw_stage_pool raises for every seed; None when it draws."""
     item = stages.as_stage(stage)
     sizes = stages.stage_split_sizes(item)
     excluded = set(exclude) | {c.id for c in candidates if c.tier == TIER_TRAIN_ONLY}
     ids = {c.id for c in candidates} - excluded
     stratified = item in STRATIFIED_STAGES and any(c.test_strength is not None for c in candidates)
     out: dict[str, object] = {"ok": True, "error": None, "sizes": sizes, "stratified": stratified, "drawable": len(ids)}
-    out.update(strong=None, weak=None, strong_needed=None)
+    quota = item in CHECKABLE_STAGES and any(c.checkable for c in candidates)
+    out.update(strong=None, weak=None, strong_needed=None, checkable_quota=quota, checkable=None, checkable_needed=None)
+    if quota:
+        n_checkable = len({c.id for c in candidates if c.checkable} & ids)
+        out.update(checkable=n_checkable, checkable_needed=sum(checkable_quotas(sizes).values()))
     if stratified:
         n_strong = len({c.id for c in candidates if c.test_strength == STRONG} & ids)
         out.update(strong=n_strong, weak=len(ids) - n_strong, strong_needed=min_strong_needed(sizes))
@@ -187,6 +266,8 @@ def stage_draw_check(candidates: list[Candidate], stage: stages.Stage | str, exc
             raise InsufficientCandidatesError(f"Need {sum(sizes.values())} distinct candidate questions, got {len(ids)}")
         if stratified:
             strong_quotas(sizes, n_strong, len(ids))
+        if quota:
+            _checkable_counts(sizes, n_checkable, len(ids))
     except InsufficientCandidatesError as e:
         out.update(ok=False, error=str(e))
     return out
@@ -257,10 +338,14 @@ def draw_stage_pool(
 ) -> dict[str, list[str]]:
     """A cascade stage's pool: stages.stage_split_sizes(stage) drawn from that stage's own candidates and seed, never an
     id of exclude (code: the audit's pool exclusions, audit_excluded_ids) or a train_only candidate; stratified by test
-    strength for the code stage (STRATIFIED_STAGES)."""
+    strength for the code stage (STRATIFIED_STAGES); the IF stage's test split and top-ups half checkable
+    (CHECKABLE_STAGES)."""
     item = stages.as_stage(stage)
     sizes = stages.stage_split_sizes(item)
-    return draw_pool(candidates, seed, sizes=sizes, exclude=exclude, stratify=item in STRATIFIED_STAGES)
+    return draw_pool(
+        candidates, seed, sizes=sizes, exclude=exclude, stratify=item in STRATIFIED_STAGES,
+        checkable_quota=item in CHECKABLE_STAGES,
+    )  # fmt: skip
 
 
 def audit_excluded_ids(audit: dict, questions_sha256: str) -> frozenset[str]:

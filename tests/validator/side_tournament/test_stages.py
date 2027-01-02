@@ -63,7 +63,7 @@ class TestRegistry:
         # WanderingWeights, 2027-01-02: R1 MMLU-Pro; R2 held-out IF; the final held-out IF and held-out maths (never the
         # public maths benchmark, a crown benchmark only)
         terms = {item.round_number: [t.benchmark for t in item.score_terms] for item in stages.CASCADE}
-        assert terms == {1: ["mmlu_pro_term"], 2: ["heldout:if"], SIDE_FINAL_ROUND_NUMBER: ["heldout:if", "heldout:maths"]}
+        assert terms == {1: ["mcq_term"], 2: ["heldout:if"], SIDE_FINAL_ROUND_NUMBER: ["heldout:if", "heldout:maths"]}
         assert not hasattr(stages.STAGES[stages.Stage.IF], "gate_benchmarks")
         assert "maths" in stages.STAGES[stages.Stage.CODE].boss_benchmarks  # the public maths stays a crown benchmark
         # a held-out term reads a split of an earlier stage's pool, drawn for that round

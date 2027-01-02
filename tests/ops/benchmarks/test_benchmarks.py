@@ -369,7 +369,10 @@ def test_mmlu_pro_items_from_rows_and_the_scorer():
     from ops.tools.benchmarks import mmlu_pro
 
     item = mmlu_pro.item_from_row(_mmlu_row())
-    assert item.id == "70" and item.data == {"question": "Which is third?", "answer": "C", "n_options": 10, "category": "math"}
+    assert item.id == "70" and item.data == {
+        "question": "Which is third?", "options": [f"option {i}" for i in range(10)], "answer": "C", "n_options": 10,
+        "category": "math",
+    }  # fmt: skip
     assert "Question: Which is third?" in item.prompt and "J. option 9" in item.prompt and "The answer is (X)" in item.prompt
     assert mmlu_pro.item_from_row(_mmlu_row(answer="E", n=4)) is None  # gold letter outside the options
     assert mmlu_pro.item_from_row(_mmlu_row(question="")) is None

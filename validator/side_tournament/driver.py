@@ -62,6 +62,7 @@ blocks the others.
 """
 
 import asyncio
+import dataclasses
 import json
 import math
 import os
@@ -100,6 +101,7 @@ from validator.side_tournament import embed_job
 from validator.side_tournament import enrol
 from validator.side_tournament import evals
 from validator.side_tournament import extensions
+from validator.side_tournament import gates
 from validator.side_tournament import pool
 from validator.side_tournament import prep_worker
 from validator.side_tournament import publish
@@ -569,6 +571,8 @@ async def _draw_pools(run: _Run) -> str | None:
     for item in missing:
         try:
             source = await load_stage_source(run.config, item.stage)
+            if item.stage == stages.Stage.IF:
+                source = await _guard_maths_overlap(run, source)
             seed = pool.derive_seed(secret, tid, item.stage)
             drawn.append(
                 (item, source, seed, pool.draw_stage_pool(source.candidates, seed, item.stage, exclude=source.pool_excluded))
@@ -590,6 +594,39 @@ async def _draw_pools(run: _Run) -> str | None:
         logger.info(f"Side tournament {tid}: {stage} pool drawn ({source.source_ref}), "
                     f"{len(pool.pool_ids(splits))} questions")  # fmt: skip
     return "pool"
+
+
+def maths_overlap_ids(if_candidates: list[pool.Candidate], maths_prompts: Iterable[str]) -> set[str]:
+    """The checkable IF questions whose base prompt (the prompt before its last blank line: the rule sentences follow it)
+    overlaps a maths pool question: equal normalised text or a shared run of 14 words
+    (build_checkable_if.overlapping). The IF build drops such base prompts; one found at the draw means the maths set was
+    pinned again after the IF build."""
+    from ops.tools.side_tournament.build_checkable_if import overlap_index
+    from ops.tools.side_tournament.build_checkable_if import overlapping
+
+    checkable = [c for c in if_candidates if c.checkable]
+    if not checkable:
+        return set()
+    index = overlap_index(maths_prompts)
+    return {c.id for c in checkable if overlapping(c.prompt.rpartition("\n\n")[0] or c.prompt, index)}
+
+
+async def _guard_maths_overlap(run: _Run, source: PoolSource) -> PoolSource:
+    """The IF source with every checkable question that overlaps the maths stage's pinned set in pool_excluded (never
+    drawn), and the operators alerted: the IF pool must then be rebuilt against the pinned maths set."""
+    if not any(c.checkable for c in source.candidates):
+        return source
+    maths = await run.source(stages.Stage.MATHS.value)
+    overlap = await asyncio.to_thread(maths_overlap_ids, source.candidates, [c.prompt for c in maths.candidates])
+    if not overlap:
+        return source
+    message = (
+        f"Side tournament {run.tournament_id}: {len(overlap)} checkable IF questions overlap the pinned maths set "
+        f"({maths.source_ref}); they are left out of the IF draw. Rebuild the IF pool against the pinned maths set "
+        "(ops/tools/side_tournament/build_checkable_if.py)."
+    )
+    await gates.alert_operators(run.config, message)
+    return dataclasses.replace(source, pool_excluded=source.pool_excluded | frozenset(overlap))
 
 
 async def _alert_pool_hold(run: _Run, stage: str, held: list[str], error: Exception) -> None:
@@ -1081,7 +1118,21 @@ async def _round_terms(run: _Run, n: int, task_id: str) -> bool:
         if name:
             players[hotkey] = _output_repo(name)
     means = {hotkey: _mean(vectors[hotkey]) for hotkey in players}
-    return await round_terms.run_terms_step(tid, n, players, means, run.config)
+    parts = None
+    item = stages.spec(stages.stage_of_round(n))
+    if item.stage in pool.CHECKABLE_STAGES:
+        candidates = (await run.source(item.stage.value)).candidates
+        checkable = {c.id for c in candidates if c.checkable}
+        tail = {c.id for c in candidates if c.tail}
+        if checkable:  # information only (the cut reads the one mean): a plan that does not line up stores no parts
+            plan = [qid for shard in await side_sql.get_side_eval_sets(tid, n, db) for qid in shard["question_ids"]]
+            try:
+                parts = {hotkey: round_terms.test_parts(plan, vectors[hotkey], checkable, tail) for hotkey in players}
+            except ValueError as e:
+                logger.error(f"Side round {n} of {tid}: no checkable / plain parts stored: {e}")
+    if parts is None:
+        return await round_terms.run_terms_step(tid, n, players, means, run.config)
+    return await round_terms.run_terms_step(tid, n, players, means, run.config, test_parts=parts)
 
 
 async def _publish_round(run: _Run, item: stages.StageSpec, task_id: str, result: dict, field_: list[str]) -> str:

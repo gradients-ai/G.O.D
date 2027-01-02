@@ -82,25 +82,25 @@ async def _step(w, n, players=PLAYERS, means=MEANS, week_one=False):
     return await round_terms.run_terms_step(TID, n, players, means, w.config, week_one=week_one)
 
 
-async def test_round_1_evaluates_every_entrant_alone_on_mmlu_pro_and_stores_the_parts(world):
-    term = "mmlu_pro_term"
+async def test_round_1_evaluates_every_entrant_alone_on_the_mcq_term_and_stores_the_parts(world):
+    term = "mcq_term"
     world.accuracy = {("org/r1-h1", term): 0.40, ("org/r1-h2", term): 0.80, ("org/r1-h3", term): 0.0}
     assert await _step(world, 1) is True
-    assert sorted(world.calls) == sorted((1, None, repo, ("mmlu_pro_term",), True) for repo in PLAYERS.values())  # alone, at once
+    assert sorted(world.calls) == sorted((1, None, repo, ("mcq_term",), True) for repo in PLAYERS.values())  # alone, at once
     by_hotkey = {r["hotkey"]: r for r in world.rows}
     h2 = by_hotkey["h2"]["details"]
-    assert h2["test_mean"] == 0.50 and h2["term_total"] == pytest.approx(0.20) and h2["combined_score"] == pytest.approx(0.70)
-    assert h2["terms"]["mmlu_pro_term"] == {
+    assert h2["test_mean"] == 0.50 and h2["term_total"] == pytest.approx(0.40) and h2["combined_score"] == pytest.approx(0.90)
+    assert h2["terms"]["mcq_term"] == {
         "accuracy": 0.80,
-        "weight": 0.25,
-        "constant": "SIDE_R1_MMLU_PRO_WEIGHT",
-        "contribution": pytest.approx(0.20),
+        "weight": 0.5,
+        "constant": "SIDE_R1_MCQ_WEIGHT",
+        "contribution": pytest.approx(0.40),
         "error": None,
         "n_items": 10,  # the set's fingerprint, as the gate row gives it
     }
-    assert by_hotkey["h2"]["score"] == pytest.approx(0.70) and by_hotkey["h2"]["benchmark"] == round_terms.SCORE_TERMS_BENCHMARK
+    assert by_hotkey["h2"]["score"] == pytest.approx(0.90) and by_hotkey["h2"]["benchmark"] == round_terms.SCORE_TERMS_BENCHMARK
     assert await round_terms.term_totals(TID, 1, world.config.psql_db) == {
-        "h1": pytest.approx(0.10), "h2": pytest.approx(0.20), "h3": 0.0
+        "h1": pytest.approx(0.20), "h2": pytest.approx(0.40), "h3": 0.0
     }  # fmt: skip
 
 
@@ -121,12 +121,12 @@ async def test_the_final_runs_both_held_out_terms_of_all_finalists_in_one_step(w
 
 
 async def test_a_player_is_stored_only_once_all_its_terms_have_a_result_and_never_evaluated_again(world):
-    world.pending = {("org/r1-h3", "mmlu_pro_term")}
+    world.pending = {("org/r1-h3", "mcq_term")}
     assert await _step(world, 1) is False
     assert sorted(r["hotkey"] for r in world.rows) == ["h1", "h2"]  # the finished players are stored at once
     world.calls.clear()
     assert await _step(world, 1) is False
-    assert world.calls == [(1, None, "org/r1-h3", ("mmlu_pro_term",), True)]  # only the unfinished one is polled again
+    assert world.calls == [(1, None, "org/r1-h3", ("mcq_term",), True)]  # only the unfinished one is polled again
     world.pending = set()
     assert await _step(world, 1) is True and len(world.rows) == 3
     world.calls.clear()
@@ -161,7 +161,7 @@ async def test_from_week_2_a_final_term_charged_to_the_model_offers_a_retry_befo
 
 
 async def test_a_round_term_charged_to_the_model_offers_a_retry_before_the_round_is_published(world):
-    world.repo_fault = {("org/r1-h2", "mmlu_pro_term"): "the model has no full weights"}
+    world.repo_fault = {("org/r1-h2", "mcq_term"): "the model has no full weights"}
     assert await _step(world, 1) is True
     assert len(world.alerts) == 1 and "count 0" in world.alerts[0]
     assert "terms-retry tourn-terms --round 1 --hotkey h2" in world.alerts[0]
@@ -176,7 +176,7 @@ async def test_a_drop_written_while_the_step_runs_is_never_overwritten(world):
             await round_terms.drop_player(TID, 1, "h2", "pod never starts", world.config.psql_db)
 
     world.before_insert = drop_first
-    world.repo_fault = {("org/r1-h2", "mmlu_pro_term"): "the model has no full weights"}
+    world.repo_fault = {("org/r1-h2", "mcq_term"): "the model has no full weights"}
     assert await _step(world, 1) is True
     assert await round_terms.dropped_players(TID, 1, None) == {"h2": "pod never starts"}
     assert set(await round_terms.term_totals(TID, 1, None)) == {"h1", "h3"}
@@ -209,6 +209,6 @@ async def test_a_round_without_terms_is_done_at_once(world, monkeypatch):
 
 
 def test_the_terms_of_each_round_are_the_stage_terms():
-    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mmlu_pro_term"]
+    assert [t.benchmark for t in round_terms.round_terms(1)] == ["mcq_term"]
     assert [t.benchmark for t in round_terms.round_terms(2)] == ["heldout:if"]
     assert [t.benchmark for t in round_terms.round_terms(FINAL)] == ["heldout:if", "heldout:maths"]

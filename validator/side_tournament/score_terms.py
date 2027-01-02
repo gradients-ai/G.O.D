@@ -3,15 +3,18 @@
 A round's score is its stage's test score plus fixed weights times held-out accuracies, as G.O.D main's Affine task adds
 its IFEval term (validator/evaluation/constants.py IFEVAL_WEIGHT, grpo_scoring.combine_affine_ifeval: final = A + w x I):
 
-    round 1 (IF)       test score + SIDE_R1_MMLU_PRO_WEIGHT x MMLU-Pro accuracy
+    round 1 (IF)       test score + SIDE_R1_MCQ_WEIGHT x MCQ term accuracy (MMLU-Pro 300 + GPQA 200, half of each ruled)
     round 2 (maths)    test score + SIDE_R2_HELDOUT_IF_WEIGHT x held-out IF accuracy (the IF pool's gate_r2 split)
     final (code)       test score + SIDE_FINAL_HELDOUT_IF_WEIGHT x held-out IF accuracy (the IF pool's gate_final split)
                                   + SIDE_FINAL_HELDOUT_MATHS_WEIGHT x held-out maths accuracy (the maths pool's gate_final split)
 
 No stage keeps a pass/fail regression check. The public maths benchmark (AIME, HMMT) is a crown benchmark only.
 
-Weights. Each is one named constant, fixed offline before the week and never computed at runtime from the entrants. The
-calibration formula, with robust spreads (MAD, the median absolute deviation) over a set of reference models:
+Weights. Each is one named constant, fixed offline before the week and never computed at runtime from the entrants.
+Round 1's MCQ term weight is a decided constant (2027-01-02: 0.5, the cap), not the formula below: about half of an
+honest model's round 1 score comes from items with a checked answer (the checkable half of the IF test and the term). The
+calibration formula of the other terms, with robust spreads (MAD, the median absolute deviation) over a set of reference
+models:
 
     w = 0.25 x MAD(stage test score across models) / MAD(held-out score across models)
 
@@ -37,7 +40,10 @@ SIDE_TERM_WEIGHT_MIN = 0.0
 SIDE_TERM_WEIGHT_MAX = 0.5
 
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(IF test score) / MAD(MMLU-Pro accuracy) over reference models).
+# Not in R1_TERMS (the MCQ term replaced it, 2027-01-02); kept so the MMLU-Pro-only term can be swapped back.
 SIDE_R1_MMLU_PRO_WEIGHT = 0.25
+# Decided 2027-01-02 (the design's proposal): round 1's MCQ term. The ruled half tests rule following on purpose.
+SIDE_R1_MCQ_WEIGHT = 0.5
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(maths test score) / MAD(held-out IF accuracy, gate_r2)).
 SIDE_R2_HELDOUT_IF_WEIGHT = 0.25
 # PLACEHOLDER: 0.25 until calibrated offline (w = 0.25 x MAD(code test score) / MAD(held-out IF accuracy, gate_final)).
@@ -47,6 +53,7 @@ SIDE_FINAL_HELDOUT_MATHS_WEIGHT = 0.25
 
 TERM_WEIGHTS = {
     "SIDE_R1_MMLU_PRO_WEIGHT": SIDE_R1_MMLU_PRO_WEIGHT,
+    "SIDE_R1_MCQ_WEIGHT": SIDE_R1_MCQ_WEIGHT,
     "SIDE_R2_HELDOUT_IF_WEIGHT": SIDE_R2_HELDOUT_IF_WEIGHT,
     "SIDE_FINAL_HELDOUT_IF_WEIGHT": SIDE_FINAL_HELDOUT_IF_WEIGHT,
     "SIDE_FINAL_HELDOUT_MATHS_WEIGHT": SIDE_FINAL_HELDOUT_MATHS_WEIGHT,
@@ -66,8 +73,8 @@ for _name, _weight in TERM_WEIGHTS.items():
 
 @dataclass(frozen=True)
 class ScoreTerm:
-    """One term of a round's score: the benchmark (a gates benchmark name: MMLU_PRO_TERM, "heldout:if", "heldout:maths") and its
-    fixed weight."""
+    """One term of a round's score: the benchmark (a gates benchmark name: MCQ_TERM, MMLU_PRO_TERM, "heldout:if",
+    "heldout:maths") and its fixed weight."""
 
     benchmark: str
     weight: float
@@ -77,10 +84,14 @@ class ScoreTerm:
         check_weight(self.constant, self.weight)
 
 
-# Round 1's MMLU-Pro term: its own draw of MMLU-Pro test items each tournament, none of the crown's fixed mmlu_pro set
-# (gates.build_mmlu_pro_term_set).
+# The MMLU-Pro-only term: its own draw of MMLU-Pro test items each tournament, none of the crown's fixed mmlu_pro set
+# (gates.build_mmlu_pro_term_set). Not in a round's terms; kept so it can be swapped back.
 MMLU_PRO_TERM = "mmlu_pro_term"
-R1_TERMS = (ScoreTerm(MMLU_PRO_TERM, SIDE_R1_MMLU_PRO_WEIGHT, "SIDE_R1_MMLU_PRO_WEIGHT"),)
+# Round 1's MCQ term (gates.build_mcq_term_set): MMLU-Pro (none of the crown's set) and GPQA items drawn each tournament,
+# half of each source with format rules (graded by answer_rules_reward: letter right and every rule held 1, letter right
+# only 0.5, else 0), half plain (letter right 1).
+MCQ_TERM = "mcq_term"
+R1_TERMS = (ScoreTerm(MCQ_TERM, SIDE_R1_MCQ_WEIGHT, "SIDE_R1_MCQ_WEIGHT"),)
 R2_TERMS = (ScoreTerm("heldout:if", SIDE_R2_HELDOUT_IF_WEIGHT, "SIDE_R2_HELDOUT_IF_WEIGHT"),)
 FINAL_TERMS = (
     ScoreTerm("heldout:if", SIDE_FINAL_HELDOUT_IF_WEIGHT, "SIDE_FINAL_HELDOUT_IF_WEIGHT"),
